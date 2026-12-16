@@ -1,9 +1,9 @@
-# CLAUDE.md — Engineering Spec for `skydive-oss`
+# CLAUDE.md — Engineering Spec for `opendive`
 
 Read `PLAN.md` in full before designing or writing code.
 
 ## Resolved Product & Architecture Decisions
-1. **License:** Dual-licensed `MIT OR Apache-2.0`.
+1. **Project Name & License:** **`opendive`** — workspace crates `opendive-*` (`opendive-core`, `opendive-platform-macos`, `opendive-platform-win`, `opendive-platform-linux`, `opendive-cdp`, `opendive-brain`, `opendive-mcp`, `opendive-bench`, `opendive-cli`), binary name `opendive`, macOS app `OpenDive.app` (bundle ID `dev.opendive.app`). Dual-licensed `MIT OR Apache-2.0`.
 2. **Platform Strategy:** **macOS-first (Apple Silicon, macOS 14+ / 26.0)** for Phases 0–3, built behind clean cross-OS Rust traits (`PlatformCapture`, `PlatformAccessibility`, `PlatformInput`, `PlatformAudio`, `PlatformOverlay`) so Windows (`DXGI` + `UIA`) and Linux (`PipeWire` + `AT-SPI2`) plug into `crates/platform-win` and `crates/platform-linux` in Phase 4 without touching core crates.
 3. **Zero Runtime Bloat:** Single compiled **Rust** workspace + thin native **Swift 6.3** macOS bridge (for `ScreenCaptureKit`, `AXUIElement`, `CGEvent`/`CGEventTap`, Apple `Vision` OCR, `AVAudioEngine` `VoiceProcessingIO` AEC, and click-through `NSWindow` 120 fps overlay). **No Python `.venv`, no Electron.**
 4. **Browser Fast-Path:** Native Chromium DevTools Protocol client (`crates/cdp`) targeting an existing opt-in Chromium/Chrome/Arc debugging endpoint for semantic DOM/a11y queries, element refs, and background web actions.
