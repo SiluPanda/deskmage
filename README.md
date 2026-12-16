@@ -182,6 +182,29 @@ modelled platform latencies and synthetic audio. Phase 1's real-device measureme
 are in the test suites of `opendive-platform-macos` and `opendive-cdp`; BENCHMARKS.md
 collects them at the end of the phase.
 
+## Building the app
+
+```sh
+scripts/package-macos.sh
+```
+
+This builds `target/package/OpenDive.app` and `OpenDive-<version>.dmg`.
+
+- **The app.** A menu-bar app (bundle ID `dev.opendive.app`). Opened with no
+  arguments it starts the daemon. On first launch it asks macOS for the permissions it
+  is missing, then says where to turn them on. Its executable is also the CLI:
+  `OpenDive.app/Contents/MacOS/OpenDive doctor`.
+- **Signing.** Without settings the build is signed ad-hoc: it runs on the Mac that
+  built it, and Gatekeeper refuses it anywhere else.
+  - Set `DEVELOPER_ID` and `NOTARY_PROFILE` to sign with Developer ID, notarize and
+    staple.
+  - Set `CODESIGN_IDENTITY` to a local code-signing certificate to keep macOS
+    privacy grants across rebuilds.
+
+  The script's header explains each setting.
+- **The build.** It uses locked dependencies and its own target directory, and
+  refuses to package a binary that holds a path from the build machine.
+
 ## Development
 
 ```sh

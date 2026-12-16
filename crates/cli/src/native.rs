@@ -62,6 +62,9 @@ pub struct NativeOptions {
     pub scope_pid: Option<i32>,
     /// The menu-bar item and the ⌃⌥Space command bar.
     pub shell: bool,
+    /// Started as OpenDive.app: ask macOS for missing permissions (it shows
+    /// its prompts and lists the app in System Settings) before failing.
+    pub ask: bool,
 }
 
 impl Default for NativeOptions {
@@ -71,6 +74,7 @@ impl Default for NativeOptions {
             browser: None,
             scope_pid: None,
             shell: true,
+            ask: false,
         }
     }
 }
@@ -103,7 +107,23 @@ pub fn missing_permissions(
 /// Run `work` against the native engine. AppKit takes this thread (which
 /// must be the main thread) until the work finishes or the user quits.
 pub fn run<T: Send + 'static>(opts: NativeOptions, work: Work<T>) -> Result<T, String> {
-    let missing = missing_permissions(&Permissions::current(), &opts);
+    let granted = Permissions::current();
+    let missing = missing_permissions(&granted, &opts);
+    if !missing.is_empty() && opts.ask {
+        Permissions::request(&Permissions {
+            accessibility: !granted.accessibility,
+            screen_recording: opts.capture && !granted.screen_recording,
+            input_monitoring: !granted.input_monitoring,
+            post_events: !granted.post_events,
+        });
+        let list: Vec<&str> = missing.iter().map(|(_, pane)| *pane).collect();
+        return Err(format!(
+            "OpenDive needs your permission. In System Settings, turn on OpenDive under:\n\n{}\n\n\
+             Then open OpenDive again. (Input Monitoring arms the Esc Esc kill switch; \
+             OpenDive does not run without it.)",
+            list.join("\n")
+        ));
+    }
     if !missing.is_empty() {
         let list: Vec<String> = missing
             .iter()

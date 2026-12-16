@@ -64,6 +64,15 @@ fn main() {
     .arg("-o")
     .arg(&lib)
     .args(&sources);
+    if release {
+        // Release binaries do not carry where they were built (the
+        // builder's home directory): source paths read /opendive/….
+        let crate_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+        if let Some(root) = crate_dir.parent().and_then(|p| p.parent()) {
+            cmd.arg("-file-prefix-map")
+                .arg(format!("{}=/opendive", root.display()));
+        }
+    }
     let status = cmd
         .status()
         .unwrap_or_else(|e| panic!("running {}: {e}", swiftc.display()));

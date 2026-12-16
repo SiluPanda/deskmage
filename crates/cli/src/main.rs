@@ -127,6 +127,24 @@ struct NativeArgs {
     /// app only").
     #[arg(long, value_name = "PID")]
     scope_pid: Option<i32>,
+    /// Behave as OpenDive.app: ask macOS for missing permissions.
+    #[arg(long, hide = true)]
+    app: bool,
+}
+
+/// Started as OpenDive.app: the bundle's executable is `OpenDive` and it
+/// gets no arguments (old macOS versions may add a `-psn_…` one). A CLI
+/// invocation, under any name, has a subcommand.
+fn launched_as_app(args: &[std::ffi::OsString]) -> bool {
+    let named_app = args
+        .first()
+        .and_then(|a| std::path::Path::new(a).file_name())
+        .is_some_and(|n| n == "OpenDive");
+    named_app
+        && args
+            .iter()
+            .skip(1)
+            .all(|a| a.to_string_lossy().starts_with("-psn_"))
 }
 
 #[cfg(target_os = "macos")]
@@ -140,6 +158,7 @@ fn native_options(a: &NativeArgs, shell: bool) -> opendive_cli::native::NativeOp
         }),
         scope_pid: a.scope_pid,
         shell,
+        ask: a.app,
     }
 }
 
@@ -184,10 +203,31 @@ async fn interrupted() {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse().cmd) {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let app = launched_as_app(&args);
+    let cmd = if app {
+        Cmd::Daemon {
+            sim: false,
+            socket: None,
+            native: NativeArgs {
+                no_capture: false,
+                cdp: None,
+                scope_pid: None,
+                app: true,
+            },
+        }
+    } else {
+        Cli::parse().cmd
+    };
+    match run(cmd) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("opendive: {e}");
+            // An app has no terminal to read this in.
+            #[cfg(target_os = "macos")]
+            if app {
+                opendive_platform_macos::system::alert("OpenDive could not start", &e);
+            }
             ExitCode::from(2)
         }
     }
@@ -443,4 +483,26 @@ fn native_run(batch: opendive_core::action::Batch, args: &NativeArgs) -> Result<
 #[cfg(not(target_os = "macos"))]
 fn native_run(_: opendive_core::action::Batch, _: &NativeArgs) -> Result<RunOutput, String> {
     Err(NO_NATIVE_BACKEND.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::launched_as_app;
+    use std::ffi::OsString;
+
+    fn args(a: &[&str]) -> Vec<OsString> {
+        a.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn the_app_bundle_starts_the_daemon_and_the_cli_does_not() {
+        assert!(launched_as_app(&args(&[
+            "/Applications/OpenDive.app/Contents/MacOS/OpenDive"
+        ])));
+        assert!(launched_as_app(&args(&["OpenDive", "-psn_0_1234"])));
+        assert!(!launched_as_app(&args(&["OpenDive", "doctor"])));
+        assert!(!launched_as_app(&args(&["/usr/local/bin/opendive"])));
+        assert!(!launched_as_app(&args(&["opendive", "daemon"])));
+        assert!(!launched_as_app(&args(&[])));
+    }
 }

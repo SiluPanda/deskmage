@@ -27,6 +27,8 @@ type FrameCallback =
 unsafe extern "C" {
     fn od_free(p: *mut c_void);
     fn od_permissions() -> u32;
+    fn od_request_permissions(mask: u32) -> u32;
+    fn od_alert(title: *const c_char, text: *const c_char) -> bool;
     fn od_displays(out: *mut f64, capacity: i32) -> i32;
 
     fn od_ax_frontmost_pid() -> i32;
@@ -122,6 +124,21 @@ unsafe extern "C" {
 pub(crate) fn permission_bits() -> u32 {
     // SAFETY: takes no arguments and only calls TCC preflight functions.
     unsafe { od_permissions() }
+}
+
+pub(crate) fn request_permissions(mask: u32) -> u32 {
+    // SAFETY: scalar argument; calls TCC request functions.
+    unsafe { od_request_permissions(mask) }
+}
+
+/// False off the main thread (or if a string holds a NUL).
+pub(crate) fn alert(title: &str, text: &str) -> bool {
+    let (Some(t), Some(m)) = (c_string(title), c_string(text)) else {
+        return false;
+    };
+    // SAFETY: both pointers are NUL-terminated and outlive the call, which
+    // copies them before returning.
+    unsafe { od_alert(t.as_ptr(), m.as_ptr()) }
 }
 
 /// One record per active display, or `None` if CoreGraphics failed.

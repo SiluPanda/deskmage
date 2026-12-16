@@ -23,7 +23,21 @@ pub struct Permissions {
 
 impl Permissions {
     pub fn current() -> Self {
-        let b = ffi::permission_bits();
+        Self::from_bits(ffi::permission_bits())
+    }
+
+    /// Ask macOS for what is missing here among `wanted`: it prompts where
+    /// it can and lists the app under Privacy & Security. Returns what is
+    /// granted now (most grants need a relaunch to take effect).
+    pub fn request(wanted: &Permissions) -> Self {
+        let mask = u32::from(wanted.accessibility)
+            | u32::from(wanted.screen_recording) << 1
+            | u32::from(wanted.input_monitoring) << 2
+            | u32::from(wanted.post_events) << 3;
+        Self::from_bits(ffi::request_permissions(mask))
+    }
+
+    fn from_bits(b: u32) -> Self {
         Self {
             accessibility: b & 1 != 0,
             screen_recording: b & 2 != 0,
@@ -85,9 +99,25 @@ pub fn displays() -> PlatformResult<Vec<DisplayInfo>> {
     Ok(out.into_iter().map(|(_, d)| d).collect())
 }
 
+/// A modal alert with an OK button, for an app started without a
+/// terminal. Must be called on the main thread; false otherwise.
+pub fn alert(title: &str, text: &str) -> bool {
+    ffi::alert(title, text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alerts_open_only_on_the_main_thread() {
+        // Off the main thread the bridge refuses before touching AppKit, so
+        // this shows nothing.
+        let shown = std::thread::spawn(|| alert("opendive test", "never shown"))
+            .join()
+            .unwrap();
+        assert!(!shown);
+    }
 
     #[test]
     fn displays_come_from_the_window_server() {
