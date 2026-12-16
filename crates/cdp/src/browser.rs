@@ -71,6 +71,21 @@ impl Browser {
         })
     }
 
+    /// The browser process's pid, as the OS knows it.
+    pub async fn pid(&self) -> Result<u32, ClientError> {
+        const METHOD: &str = "SystemInfo.getProcessInfo";
+        let v = self.conn.call(METHOD, json!({}), None).await?;
+        v["processInfo"]
+            .as_array()
+            .and_then(|ps| ps.iter().find(|p| p["type"] == "browser"))
+            .and_then(|p| p["id"].as_u64())
+            .and_then(|id| u32::try_from(id).ok())
+            .ok_or_else(|| ClientError::Unexpected {
+                method: METHOD.into(),
+                detail: "no browser process listed".into(),
+            })
+    }
+
     /// Open tabs (page targets).
     pub async fn pages(&self) -> Result<Vec<TargetInfo>, ClientError> {
         let v = self.conn.call("Target.getTargets", json!({}), None).await?;
@@ -216,6 +231,18 @@ impl Page {
             });
         }
         Ok(r["result"]["value"].clone())
+    }
+
+    /// End this session; the tab is left as it is.
+    pub async fn detach(&self) -> Result<(), ClientError> {
+        self.conn
+            .call(
+                "Target.detachFromTarget",
+                json!({ "sessionId": self.session }),
+                None,
+            )
+            .await
+            .map(drop)
     }
 
     /// Close the tab.

@@ -8,6 +8,8 @@ pub mod daemon;
 pub mod doctor;
 pub mod inspect;
 pub mod mcp;
+#[cfg(target_os = "macos")]
+pub mod native;
 
 use opendive_core::action::ExecMode;
 

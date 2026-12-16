@@ -514,3 +514,122 @@ async fn a_covered_button_is_refused_and_hit_testing_finds_the_cover() {
         Err(PlatformError::ElementGone)
     ));
 }
+
+/// Two tabs and a tab follower over the browser; the follower is the
+/// engine's backend.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tab_in_front_is_followed_and_handles_stay_with_their_tab() {
+    use opendive_cdp::tabs::BrowserTabs;
+    use opendive_core::snapshot::NativeHandle;
+    if find_chrome().is_none() {
+        eprintln!("skipped: no Chrome installed");
+        return;
+    }
+    let chrome = HeadlessChrome::launch(&LaunchOptions::default()).expect("launch");
+    let browser = Browser::connect(chrome.endpoint()).await.unwrap();
+    assert_eq!(browser.pid().await.unwrap(), chrome.pid(), "the OS pid");
+    let tab = |name: &str| {
+        data_url(&format!(
+            "<!doctype html><title>{name}</title><button onclick=\"window.clicks=(window.clicks||0)+1\">{name}</button>"
+        ))
+    };
+    let a = browser.new_page(&tab("Alpha")).await.unwrap();
+    let b = browser.new_page(&tab("Beta")).await.unwrap();
+    let activate = |p: &Page| {
+        let (conn, id) = (browser.connection().clone(), p.target_id().to_string());
+        async move {
+            conn.call(
+                "Target.activateTarget",
+                serde_json::json!({ "targetId": id }),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+    };
+    let app = AppContext {
+        bundle_id: Some("com.google.Chrome".into()),
+        name: "Google Chrome".into(),
+        pid: Some(chrome.pid() as i32),
+        window_title: None,
+        url: None,
+    };
+    let tabs = Arc::new(BrowserTabs::new(
+        browser.clone(),
+        chrome.endpoint().clone(),
+        app,
+    ));
+    let engine = Engine::new(EngineParts {
+        primary: tabs.clone(),
+        primary_source: ElementSource::Cdp,
+        extra: Vec::new(),
+        input: Arc::new(RecordingInput::default()),
+        overlay: None,
+        gate: Arc::new(DenyAllGate),
+        firewall: Firewall::default(),
+        config: EngineConfig::default(),
+    });
+    tabs.attach(engine.router().clone());
+    let buttons = |s: &opendive_core::snapshot::Snapshot| -> Vec<String> {
+        s.elements
+            .iter()
+            .filter(|e| e.role == Role::Button)
+            .map(|e| e.label.clone())
+            .collect()
+    };
+
+    activate(&a).await;
+    let seen = engine.observe().await.unwrap();
+    assert_eq!(buttons(&seen), ["Alpha"]);
+    assert_eq!(tabs.active_target().await.as_deref(), Some(a.target_id()));
+    let alpha = seen
+        .elements
+        .iter()
+        .find(|e| e.label == "Alpha")
+        .unwrap()
+        .token;
+
+    // The user switches tabs. The next look follows, and the switch
+    // voids the refs into the old tab at once.
+    activate(&b).await;
+    let t = Instant::now();
+    let in_front = tabs.snapshot(&ObserveScope::default()).await.unwrap();
+    let took = t.elapsed();
+    assert_eq!(in_front[0].app.window_title.as_deref(), Some("Beta"));
+    assert!(
+        engine.registry().lock().unwrap().resolve(alpha).is_err(),
+        "a ref into the old tab is void"
+    );
+    let seen = engine.observe().await.unwrap();
+    assert_eq!(buttons(&seen), ["Beta"]);
+    eprintln!("tab switch noticed and the new tab snapshotted in {took:?}");
+
+    // A handle names its tab: reading and pressing an element of the tab
+    // the user left reach that tab, not the one in front.
+    activate(&a).await;
+    let alpha_part = tabs.snapshot(&ObserveScope::default()).await.unwrap();
+    let alpha_handle: NativeHandle = alpha_part[0]
+        .elements
+        .iter()
+        .find(|e| e.role == Role::Button && e.label == "Alpha")
+        .unwrap()
+        .handle;
+    activate(&b).await;
+    tabs.snapshot(&ObserveScope::default()).await.unwrap();
+    let live = tabs.read_live(alpha_handle).await.unwrap();
+    assert_eq!(live.label, "Alpha");
+    tabs.perform(alpha_handle, ElementOp::Press).await.unwrap();
+    assert_eq!(a.evaluate("window.clicks || 0").await.unwrap(), 1);
+    assert_eq!(b.evaluate("window.clicks || 0").await.unwrap(), 0);
+
+    // Not its pid: not its business.
+    let other = ObserveScope {
+        pid: Some(1),
+        ..Default::default()
+    };
+    assert!(matches!(
+        tabs.snapshot(&other).await,
+        Err(PlatformError::NotFound(_))
+    ));
+    drop(chrome);
+}

@@ -701,12 +701,21 @@ final class KeyablePanel: NSPanel {
     @objc func openBar() { bar?.show() }
 
     @objc func togglePause() {
-        paused.toggle()
-        pauseItem.title = paused ? "Resume" : "Pause"
+        setPaused(!paused)
         notify(paused ? .menuPause : .menuResume)
     }
 
-    @objc func stopNow() { notify(.menuStop) }
+    /// Show the state the engine is in: after a stop, a panic or a mouse
+    /// yield, the item offers Resume.
+    func setPaused(_ p: Bool) {
+        paused = p
+        pauseItem.title = p ? "Resume" : "Pause"
+    }
+
+    @objc func stopNow() {
+        setPaused(true)
+        notify(.menuStop)
+    }
     @objc func quitApp() { notify(.menuQuit) }
 
     func remove() {
@@ -1008,6 +1017,13 @@ public func od_overlay_command_bar(_ show: Bool) {
             guard let o = Overlay.shared else { return }
             show ? o.bar.show() : o.bar.hide()
         }
+    }
+}
+
+@_cdecl("od_overlay_set_paused")
+public func od_overlay_set_paused(_ paused: Bool) {
+    DispatchQueue.main.async {
+        MainActor.assumeIsolated { Overlay.shared?.status?.setPaused(paused) }
     }
 }
 

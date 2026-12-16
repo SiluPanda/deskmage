@@ -76,8 +76,9 @@ connection stays open so the client can retry.
 
 There is deliberately **no `approve` message**:
 
-- A Red-tier action asks a human, through the daemon's own confirmation gate (an
-  overlay prompt in Phase 1).
+- A Red-tier action asks a human, through the daemon's own confirmation gate: on a
+  Mac, a review card on screen that only a physical click answers (a click carrying
+  opendive's synthetic-event tag is ignored).
 - The client sees `confirm_pending` and `confirm_resolved` events but cannot answer
   them.
 - So an agent can never approve its own dangerous actions.

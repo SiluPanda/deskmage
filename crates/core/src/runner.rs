@@ -58,7 +58,7 @@ use crate::snapshot::{
     SnapshotDelta, SnapshotRegistry, TokenError, diff, label_matches, pick_label_match,
 };
 use crate::sovereignty::{
-    AbortCause, HumanSovereignty, KillSwitch, SovereigntyConfig, YieldControl,
+    AbortCause, HumanSovereignty, KillSwitch, SovereigntyConfig, SovereigntySignal, YieldControl,
 };
 use crate::telemetry::{Clock, TurnClocks};
 use crate::token::ElementToken;
@@ -513,6 +513,51 @@ enum StepEnd {
     Stop(BatchStatus),
 }
 
+/// Drop the elements inside `part`'s web areas (the areas themselves
+/// stay): a page backend reports that content. Parent links are remapped.
+pub fn prune_web_content(part: &mut RawSnapshot) {
+    let els = &part.elements;
+    let n = els.len();
+    // inside[i]: a proper ancestor of element i is a web area.
+    let mut inside: Vec<Option<bool>> = vec![None; n];
+    for start in 0..n {
+        let mut chain = Vec::new();
+        let mut at = start;
+        let verdict = loop {
+            if let Some(v) = inside[at] {
+                break v;
+            }
+            chain.push(at);
+            match els[at].parent.map(|p| p as usize).filter(|&p| p < n) {
+                Some(p) if els[p].role == Role::WebArea => break true,
+                // A malformed cycle reads as outside.
+                Some(p) if chain.len() <= n => at = p,
+                _ => break false,
+            }
+        };
+        for i in chain {
+            inside[i] = Some(verdict);
+        }
+    }
+    if !inside.contains(&Some(true)) {
+        return;
+    }
+    let mut index = vec![None; n];
+    let mut kept = Vec::with_capacity(n);
+    for (i, e) in part.elements.drain(..).enumerate() {
+        if inside[i] != Some(true) {
+            index[i] = Some(kept.len() as u32);
+            kept.push(e);
+        }
+    }
+    for e in &mut kept {
+        e.parent = e
+            .parent
+            .and_then(|p| index.get(p as usize).copied().flatten());
+    }
+    part.elements = kept;
+}
+
 impl Engine {
     pub fn new(parts: EngineParts) -> Arc<Self> {
         let registry = Arc::new(Mutex::new(SnapshotRegistry::new()));
@@ -570,11 +615,24 @@ impl Engine {
     /// cancelled the batch before the tap callback returns, whatever the
     /// async runtime is doing. Dropping the handle removes the tap.
     pub fn guard_physical_input(&self) -> PlatformResult<StreamHandle> {
+        self.guard_physical_input_with(|_| {})
+    }
+
+    /// [`Engine::guard_physical_input`], and `notify` hears each signal
+    /// once the watchdog has acted on it (an Esc×2 abort has already
+    /// released and cancelled). It runs on the tap thread: it must not
+    /// block.
+    pub fn guard_physical_input_with(
+        &self,
+        notify: impl Fn(&SovereigntySignal) + Send + 'static,
+    ) -> PlatformResult<StreamHandle> {
         let mut watchdog = self.watchdog();
         self.input
             .backend()
             .watch_physical_input(Box::new(move |ev| {
-                watchdog.on_event(ev);
+                if let Some(signal) = watchdog.on_event(ev) {
+                    notify(&signal);
+                }
             }))
     }
 
@@ -600,19 +658,44 @@ impl Engine {
     }
 
     /// Walk every source without installing a generation.
+    ///
+    /// Extra (page) backends report the pages of an app the primary
+    /// backend observed, asked by its pid; a backend that does not serve
+    /// that app answers `NotFound`. Where one answers, its elements replace
+    /// the primary's view of the content inside that app's web areas, so
+    /// a page is never listed twice. An extra backend that fails is left
+    /// out and the primary's view kept: the OS tree is still true.
     async fn raw_snapshot(&self) -> Result<Vec<RawSnapshot>, StepError> {
         let scope = ObserveScope {
             visible_only: true,
             ..Default::default()
         };
         let mut parts = self.primary.snapshot(&scope).await?;
+        if self.extra.is_empty() {
+            return Ok(parts);
+        }
+        let mut pids: Vec<Option<i32>> = parts.iter().map(|p| p.app.pid).collect();
+        pids.sort_unstable();
+        pids.dedup();
+        if pids.is_empty() {
+            pids.push(None);
+        }
+        let mut pages = Vec::new();
         for (_, b) in &self.extra {
-            match b.snapshot(&scope).await {
-                Ok(p) => parts.extend(p),
-                Err(PlatformError::Unsupported(_) | PlatformError::NotFound(_)) => {}
-                Err(e) => return Err(e.into()),
+            for &pid in &pids {
+                let scope = ObserveScope { pid, ..scope };
+                let Ok(found) = b.snapshot(&scope).await else {
+                    continue;
+                };
+                if pid.is_some() {
+                    for part in parts.iter_mut().filter(|p| p.app.pid == pid) {
+                        prune_web_content(part);
+                    }
+                }
+                pages.extend(found);
             }
         }
+        parts.extend(pages);
         Ok(parts)
     }
 
@@ -2236,5 +2319,202 @@ fn pick_raw<'a>(
             label: label.to_string(),
             count: loose.len(),
         }),
+    }
+}
+
+#[cfg(test)]
+mod page_backend_tests {
+    use super::*;
+    use crate::gate::DenyAllGate;
+    use crate::input::recording::RecordingInput;
+    use crate::platform::{LiveElement, PlatformFuture};
+    use crate::snapshot::NativeHandle;
+
+    /// A backend that serves fixed parts, answering `NotFound` for apps it
+    /// does not have (as a page backend does).
+    struct Fixed {
+        parts: Vec<RawSnapshot>,
+        asked: Mutex<Vec<Option<i32>>>,
+        fail: bool,
+    }
+
+    impl Fixed {
+        fn new(parts: Vec<RawSnapshot>) -> Arc<Self> {
+            Arc::new(Self {
+                parts,
+                asked: Mutex::default(),
+                fail: false,
+            })
+        }
+    }
+
+    impl PlatformAccessibility for Fixed {
+        fn name(&self) -> &'static str {
+            "fixed"
+        }
+        fn snapshot<'a>(&'a self, scope: &'a ObserveScope) -> PlatformFuture<'a, Vec<RawSnapshot>> {
+            self.asked.lock().unwrap().push(scope.pid);
+            let mine: Vec<RawSnapshot> = self
+                .parts
+                .iter()
+                .filter(|p| scope.pid.is_none() || p.app.pid == scope.pid)
+                .cloned()
+                .collect();
+            let r = if self.fail {
+                Err(PlatformError::Backend("the browser went away".into()))
+            } else if mine.is_empty() {
+                Err(PlatformError::NotFound("not this app".into()))
+            } else {
+                Ok(mine)
+            };
+            Box::pin(async move { r })
+        }
+        fn read_live(&self, _: NativeHandle) -> PlatformFuture<'_, LiveElement> {
+            Box::pin(async { Err(PlatformError::ElementGone) })
+        }
+        fn perform(&self, _: NativeHandle, _: ElementOp) -> PlatformFuture<'_, ()> {
+            Box::pin(async { Err(PlatformError::ElementGone) })
+        }
+        fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn hit_test(&self, _: Point) -> PlatformFuture<'_, Option<LiveElement>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn frontmost(&self) -> PlatformFuture<'_, AppContext> {
+            let app = self.parts[0].app.clone();
+            Box::pin(async move { Ok(app) })
+        }
+    }
+
+    fn el(id: u64, role: Role, label: &str, parent: Option<u32>) -> RawElement {
+        RawElement {
+            handle: NativeHandle(id),
+            identity: id,
+            role,
+            label: label.into(),
+            value: None,
+            frame: Rect::new(0.0, 0.0, 10.0, 10.0),
+            enabled: true,
+            focused: false,
+            secure: false,
+            parent,
+        }
+    }
+
+    fn app(name: &str, pid: i32) -> AppContext {
+        AppContext {
+            bundle_id: None,
+            name: name.into(),
+            pid: Some(pid),
+            window_title: None,
+            url: None,
+        }
+    }
+
+    /// The OS tree of a browser: its own UI, then a web area with the page.
+    fn browser_ax(pid: i32) -> RawSnapshot {
+        RawSnapshot {
+            source: ElementSource::Ax,
+            app: app("Browser", pid),
+            elements: vec![
+                el(1, Role::Window, "Inbox", None),
+                el(2, Role::Button, "Back", Some(0)),
+                el(3, Role::WebArea, "Inbox", Some(0)),
+                el(4, Role::Group, "", Some(2)),
+                el(5, Role::Button, "Compose", Some(3)),
+                el(6, Role::TextField, "Address", Some(0)),
+            ],
+        }
+    }
+
+    fn page(pid: i32) -> RawSnapshot {
+        RawSnapshot {
+            source: ElementSource::Cdp,
+            app: app("Browser", pid),
+            elements: vec![el(50, Role::Button, "Compose", None)],
+        }
+    }
+
+    fn engine(primary: Arc<Fixed>, extra: Arc<Fixed>) -> Arc<Engine> {
+        Engine::new(EngineParts {
+            primary,
+            primary_source: ElementSource::Ax,
+            extra: vec![(ElementSource::Cdp, extra)],
+            input: Arc::new(RecordingInput::default()),
+            overlay: None,
+            gate: Arc::new(DenyAllGate),
+            firewall: Firewall::default(),
+            config: EngineConfig::default(),
+        })
+    }
+
+    fn labels(s: &Snapshot) -> Vec<(ElementSource, &str)> {
+        s.elements
+            .iter()
+            .map(|e| (e.source, e.label.as_str()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_page_backend_replaces_the_os_view_of_its_own_page() {
+        let extra = Fixed::new(vec![page(7)]);
+        let e = engine(Fixed::new(vec![browser_ax(7)]), extra.clone());
+        let s = e.observe().await.unwrap();
+        assert_eq!(
+            labels(&s),
+            [
+                (ElementSource::Ax, "Inbox"),
+                (ElementSource::Ax, "Back"),
+                (ElementSource::Ax, "Inbox"),
+                (ElementSource::Ax, "Address"),
+                (ElementSource::Cdp, "Compose"),
+            ]
+        );
+        assert_eq!(*extra.asked.lock().unwrap(), [Some(7)], "asked by pid");
+        // Parents survive the pruning.
+        let ax: Vec<Option<u32>> = s.elements[..4].iter().map(|e| e.parent).collect();
+        assert_eq!(ax[1], Some(0));
+        assert_eq!(ax[3], Some(0));
+    }
+
+    #[tokio::test]
+    async fn a_browser_in_the_background_is_not_observed() {
+        let notes = RawSnapshot {
+            source: ElementSource::Ax,
+            app: app("Notes", 9),
+            elements: vec![el(1, Role::Window, "Notes", None)],
+        };
+        let e = engine(Fixed::new(vec![notes]), Fixed::new(vec![page(7)]));
+        let s = e.observe().await.unwrap();
+        assert_eq!(labels(&s), [(ElementSource::Ax, "Notes")]);
+    }
+
+    #[tokio::test]
+    async fn a_failing_page_backend_leaves_the_os_view_whole() {
+        let extra = Arc::new(Fixed {
+            parts: vec![page(7)],
+            asked: Mutex::default(),
+            fail: true,
+        });
+        let e = engine(Fixed::new(vec![browser_ax(7)]), extra);
+        let s = e.observe().await.unwrap();
+        assert_eq!(s.elements.len(), 6);
+        assert!(s.elements.iter().all(|e| e.source == ElementSource::Ax));
+    }
+
+    #[test]
+    fn pruning_keeps_the_web_area_and_survives_bad_parents() {
+        let mut p = browser_ax(7);
+        p.elements.push(el(7, Role::Button, "Loop", Some(6))); // its own parent
+        p.elements.push(el(8, Role::Button, "Dangling", Some(99)));
+        prune_web_content(&mut p);
+        let kept: Vec<&str> = p.elements.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(
+            kept,
+            ["Inbox", "Back", "Inbox", "Address", "Loop", "Dangling"]
+        );
+        assert_eq!(p.elements[4].parent, Some(4));
+        assert_eq!(p.elements[5].parent, None);
     }
 }

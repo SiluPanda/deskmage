@@ -79,13 +79,17 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Serve the protocol on a Unix socket.
+    /// Serve the protocol on a Unix socket, driving this Mac: the overlay,
+    /// the menu-bar item, the ⌃⌥Space command bar and the Esc×2 kill switch
+    /// come with it.
     Daemon {
         /// Drive the built-in simulated desktop instead of this Mac.
         #[arg(long)]
         sim: bool,
         #[arg(long)]
         socket: Option<PathBuf>,
+        #[command(flatten)]
+        native: NativeArgs,
     },
     /// Serve MCP on stdin/stdout, so other agents can use opendive. Tool
     /// calls go to the running daemon, through its firewall.
@@ -102,11 +106,46 @@ enum Cmd {
         sim: bool,
         #[arg(long)]
         mode: Option<String>,
+        #[command(flatten)]
+        native: NativeArgs,
     },
 }
 
+/// How to drive this Mac (ignored with --sim).
+#[derive(clap::Args, Debug, Clone)]
+struct NativeArgs {
+    /// Do not capture the screen: no Screen Recording needed, but no
+    /// frame-diff waits (`frame_diff_pct`, `ui_settled`) either.
+    #[arg(long)]
+    no_capture: bool,
+    /// Also drive a Chromium browser over DevTools: `auto`, or the
+    /// user-data directory of the browser to use. Its remote debugging
+    /// must be on; opendive only uses an endpoint you turned on.
+    #[arg(long, value_name = "DIR|auto")]
+    cdp: Option<String>,
+    /// Observe and act only in this process (testing, or "work in this
+    /// app only").
+    #[arg(long, value_name = "PID")]
+    scope_pid: Option<i32>,
+}
+
+#[cfg(target_os = "macos")]
+fn native_options(a: &NativeArgs, shell: bool) -> opendive_cli::native::NativeOptions {
+    use opendive_cli::native::{BrowserChoice, NativeOptions};
+    NativeOptions {
+        capture: !a.no_capture,
+        browser: a.cdp.as_deref().map(|c| match c {
+            "auto" => BrowserChoice::Auto,
+            dir => BrowserChoice::Profile(PathBuf::from(dir)),
+        }),
+        scope_pid: a.scope_pid,
+        shell,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 const NO_NATIVE_BACKEND: &str =
-    "the native macOS backend lands in Phase 1; pass --sim to use the simulated desktop";
+    "this OS has no native backend yet (Windows and Linux arrive in Phase 4); pass --sim";
 
 fn read_input(file: Option<PathBuf>) -> Result<String, String> {
     match file {
@@ -120,6 +159,27 @@ fn read_input(file: Option<PathBuf>) -> Result<String, String> {
                 .map_err(|e| format!("stdin: {e}"))?;
             Ok(s)
         }
+    }
+}
+
+/// Ctrl-C or SIGTERM: either way, shut down cleanly (abort and release
+/// input, remove the socket).
+async fn interrupted() {
+    #[cfg(unix)]
+    let term = async {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        () = term => {}
     }
 }
 
@@ -201,10 +261,17 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
                 print!("{}", inspect::render(&v));
             }
         }
-        Cmd::Daemon { sim, socket } => {
-            if !sim {
-                return Err(NO_NATIVE_BACKEND.into());
-            }
+        Cmd::Daemon {
+            sim: false,
+            socket,
+            native,
+        } => {
+            let path = socket.unwrap_or_else(daemon::default_socket_path);
+            native_daemon(path, &native)?;
+        }
+        Cmd::Daemon {
+            sim: true, socket, ..
+        } => {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -219,10 +286,8 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
                     "opendive daemon (simulated desktop) listening on {}",
                     path.display()
                 );
-                let shutdown = async {
-                    let _ = tokio::signal::ctrl_c().await;
-                };
-                let served = daemon::serve(listener, owner, rig.engine.clone(), shutdown).await;
+                let served =
+                    daemon::serve(listener, owner, rig.engine.clone(), interrupted()).await;
                 let _ = std::fs::remove_file(&path);
                 served.map_err(|e| e.to_string())
             })?;
@@ -240,10 +305,33 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             rt.shutdown_timeout(std::time::Duration::from_millis(100));
             served.map_err(|e| e.to_string())?;
         }
-        Cmd::Run { file, sim, mode } => {
-            if !sim {
-                return Err(NO_NATIVE_BACKEND.into());
+        Cmd::Run {
+            file,
+            sim: false,
+            mode,
+            native,
+        } => {
+            let mode = mode.as_deref().map(parse_mode).transpose()?;
+            let checked = check::check(&read_input(file)?, mode)?;
+            let (result, clocks) = native_run(checked.batch, &native)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
+            );
+            eprintln!(
+                "{}",
+                serde_json::to_string(&clocks).map_err(|e| e.to_string())?
+            );
+            if !result.is_completed() {
+                return Ok(ExitCode::from(1));
             }
+        }
+        Cmd::Run {
+            file,
+            sim: true,
+            mode,
+            ..
+        } => {
             let mode = mode.as_deref().map(parse_mode).transpose()?;
             let checked = check::check(&read_input(file)?, mode)?;
             let rt = tokio::runtime::Builder::new_multi_thread()
@@ -278,4 +366,81 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(target_os = "macos")]
+fn native_daemon(path: PathBuf, args: &NativeArgs) -> Result<(), String> {
+    use opendive_cli::native::{self, Native};
+    native::run(
+        native_options(args, true),
+        Box::new(move |n: Native| {
+            Box::pin(async move {
+                let (listener, owner) = daemon::bind(&path).await.map_err(|e| e.to_string())?;
+                eprintln!(
+                    "opendive daemon listening on {}{}",
+                    path.display(),
+                    n.browser
+                        .as_ref()
+                        .map(|b| format!(" (with {} over DevTools)", b.name))
+                        .unwrap_or_default()
+                );
+                let quit = n.quit.clone();
+                let shutdown = async move {
+                    tokio::select! {
+                        () = interrupted() => {}
+                        () = quit.cancelled() => {}
+                    }
+                };
+                let served = daemon::serve(listener, owner, n.engine.clone(), shutdown).await;
+                let _ = std::fs::remove_file(&path);
+                served.map_err(|e| e.to_string())
+            })
+        }),
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+fn native_daemon(_: PathBuf, _: &NativeArgs) -> Result<(), String> {
+    Err(NO_NATIVE_BACKEND.into())
+}
+
+type RunOutput = (
+    opendive_core::runner::BatchResult,
+    opendive_core::telemetry::ClockRecord,
+);
+
+#[cfg(target_os = "macos")]
+fn native_run(batch: opendive_core::action::Batch, args: &NativeArgs) -> Result<RunOutput, String> {
+    use opendive_cli::native::{self, Native};
+    use opendive_core::runner::BatchCancel;
+    use opendive_core::sovereignty::AbortCause;
+    native::run(
+        native_options(args, false),
+        Box::new(move |n: Native| {
+            Box::pin(async move {
+                let clocks = Arc::new(TurnClocks::new(tokio::time::Instant::now()));
+                clocks.mark(Clock::Endpoint);
+                let cancel = BatchCancel::new();
+                let run =
+                    n.engine
+                        .run_batch_with(batch, Some(clocks.clone()), None, cancel.clone());
+                tokio::pin!(run);
+                // Ctrl-C or SIGTERM stops the batch the safe way: held
+                // input is released.
+                let result = tokio::select! {
+                    r = &mut run => r,
+                    () = interrupted() => {
+                        cancel.cancel(AbortCause::ClientRequest);
+                        run.await
+                    }
+                };
+                Ok((result, clocks.record("run", 0)))
+            })
+        }),
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+fn native_run(_: opendive_core::action::Batch, _: &NativeArgs) -> Result<RunOutput, String> {
+    Err(NO_NATIVE_BACKEND.into())
 }

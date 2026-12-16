@@ -417,6 +417,7 @@ dependencies = [
  "clap",
  "opendive-bench",
  "opendive-brain",
+ "opendive-cdp",
  "opendive-core",
  "opendive-mcp",
  "opendive-platform-macos",

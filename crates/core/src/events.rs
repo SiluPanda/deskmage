@@ -179,6 +179,11 @@ impl EventBus {
     }
 }
 
+/// Not a DevTools event: a page backend that follows the browser's
+/// active tab reports a switch to another tab with it. Like a navigation,
+/// it voids every CDP token.
+pub const ACTIVE_PAGE_CHANGED: &str = "Opendive.activePageChanged";
+
 /// Entry point for all platform events.
 #[derive(Debug)]
 pub struct EventRouter {
@@ -259,7 +264,7 @@ impl EventRouter {
     /// invalidate every CDP-sourced token.
     pub fn cdp_event(&self, method: &str) -> u64 {
         let cause = match method {
-            "Page.frameNavigated" | "Page.navigatedWithinDocument" => {
+            "Page.frameNavigated" | "Page.navigatedWithinDocument" | ACTIVE_PAGE_CHANGED => {
                 Some(InvalidationCause::CdpNavigated)
             }
             "DOM.documentUpdated"

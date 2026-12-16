@@ -38,6 +38,36 @@ pub enum DiscoveryError {
 
 /// The most a `/json/version` response may be.
 const MAX_RESPONSE: usize = 64 * 1024;
+/// The most a `/json/list` response may be (hundreds of tabs).
+const MAX_LIST_RESPONSE: usize = 8 * 1024 * 1024;
+
+/// One target as `/json/list` reports it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+pub struct ListedTarget {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub url: String,
+}
+
+/// `GET /json/list`: the browser's targets, most recently active first
+/// (Chromium sorts them by last activity, which a tab gains when it is
+/// shown).
+pub async fn fetch_list(
+    addr: SocketAddr,
+    timeout: Duration,
+) -> Result<Vec<ListedTarget>, DiscoveryError> {
+    if !addr.ip().is_loopback() {
+        return Err(DiscoveryError::NotLoopback(addr));
+    }
+    let body = tokio::time::timeout(timeout, get_bounded(addr, "/json/list", MAX_LIST_RESPONSE))
+        .await
+        .map_err(|_| DiscoveryError::Timeout(timeout.as_millis()))??;
+    serde_json::from_str(&body).map_err(|e| DiscoveryError::Http(format!("/json/list: {e}")))
+}
 
 /// `GET /json/version` from a loopback debugging port.
 pub async fn fetch_version(
@@ -77,6 +107,10 @@ pub async fn discover(
 
 /// A minimal HTTP/1.1 GET: status 200 and a Content-Length body.
 async fn get(addr: SocketAddr, path: &str) -> Result<String, DiscoveryError> {
+    get_bounded(addr, path, MAX_RESPONSE).await
+}
+
+async fn get_bounded(addr: SocketAddr, path: &str, max: usize) -> Result<String, DiscoveryError> {
     let mut stream = TcpStream::connect(addr).await?;
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
@@ -92,7 +126,7 @@ async fn get(addr: SocketAddr, path: &str) -> Result<String, DiscoveryError> {
             ));
         }
         buf.extend_from_slice(&chunk[..n]);
-        if buf.len() > MAX_RESPONSE {
+        if buf.len() > max {
             return Err(DiscoveryError::Http("response too large".into()));
         }
         if let Some(end) = find(&buf, b"\r\n\r\n") {
@@ -101,7 +135,7 @@ async fn get(addr: SocketAddr, path: &str) -> Result<String, DiscoveryError> {
             break (end + 4, parse_head(head)?);
         }
     };
-    if body_len > MAX_RESPONSE {
+    if body_len > max {
         return Err(DiscoveryError::Http("response too large".into()));
     }
     while buf.len() < head_len + body_len {

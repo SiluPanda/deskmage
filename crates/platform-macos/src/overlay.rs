@@ -176,6 +176,12 @@ impl MacOverlay {
         ffi::overlay_command_bar(show);
     }
 
+    /// Set the menu-bar item's Pause / Resume entry: `true` offers Resume
+    /// (after a stop, a panic or a yield to the user's mouse).
+    pub fn set_paused(&self, paused: bool) {
+        ffi::overlay_set_paused(paused);
+    }
+
     pub fn status_item_present(&self) -> bool {
         ffi::overlay_status_item_present()
     }

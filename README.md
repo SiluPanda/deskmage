@@ -29,8 +29,10 @@ Python and no Electron.
 > - the overlay and its review card;
 > - the DevTools backend.
 >
-> `opendive daemon` still needs `--sim`: wiring the native backends into it is the
-> next step. See [PLAN.md](PLAN.md) for the roadmap.
+> `opendive daemon` runs them together on this Mac, with the menu-bar item, the
+> ⌃⌥Space command bar and the Esc×2 kill switch. Packaging (`OpenDive.app`, a DMG) and
+> the real-device benchmark table finish the phase. See [PLAN.md](PLAN.md) for the
+> roadmap.
 
 ## What works today
 
@@ -38,10 +40,10 @@ Python and no Electron.
 |---|---|
 | `opendive-core` | **Phase 0 complete.** Everything that decides or acts on the screen: the protocol v1.0 state machine, the micro-batch runner and the safety layer. See [Inside opendive-core](#inside-opendive-core). |
 | `opendive-bench` | **Phase 0 complete.** A deterministic simulated desktop and synthetic audio. It runs the 6-clock benchmark that writes [BENCHMARKS.md](BENCHMARKS.md). |
-| `opendive-cli` | **Working.** The `opendive` binary: `doctor`, `check`, `firewall`, `run --sim`, `daemon --sim`, and `mcp`, an MCP server in front of the daemon. |
+| `opendive-cli` | **Working.** The `opendive` binary: `doctor`, `check`, `firewall`, `run`, `daemon`, and `mcp`, an MCP server in front of the daemon. `daemon` and `run` drive this Mac (or, with `--sim`, the simulated desktop). |
 | `opendive-brain` | **Tier 0 and skills done; the planner is Phase 2.** Three parts. A streaming plan parser that runs each action the moment its JSON object closes; it is chunking-invariant (property-tested). The Tier 0 grammar, which turns 33 kinds of command ("scroll down a lot", "new tab", "open github.com", "press command shift t") into actions in microseconds, with no model call. It also tells a partial transcript whether to keep listening. A [SKILL.md](https://agentskills.io/specification) loader with progressive disclosure, which never reads outside a skill's directory. |
 | `opendive-platform-macos` | **Phase 1, tested on real macOS.** The Swift 6.3 bridge. Accessibility snapshots and semantic actions. Input scoped to one app and tagged as synthetic. The event-tap kill switch and mouse yield. ScreenCaptureKit capture that blacks out secure fields before the pixels leave it. Vision OCR. The click-through overlay with its review card. |
-| `opendive-cdp` | **Phase 1, tested on Chrome 159.** A live DevTools client and page backend: accessibility snapshots, hit-tested trusted clicks, and text input. It attaches only to a validated loopback endpoint or to a disposable headless Chrome that it launches with a temporary profile. |
+| `opendive-cdp` | **Phase 1, tested on Chrome 159.** A live DevTools client and page backend: accessibility snapshots, hit-tested trusted clicks, and text input. A browser-wide backend follows the tab the user is looking at; its refs name their tab, and a tab switch voids them. It attaches only to a validated loopback endpoint the user turned on, or to a disposable headless Chrome that it launches with a temporary profile. |
 | `opendive-mcp` | **Phase 1.** An MCP server and client over stdio, speaking the current revision (2026-07-28) and the 2025 revisions, with cancellation and progress. |
 | `opendive-platform-win`, `opendive-platform-linux` | **Placeholders for Phase 4.** Every capability reports `Unsupported`; none pretends to work. |
 
@@ -82,8 +84,16 @@ echo '[{"op":"press","target":{"label":"New Note"}}]' \
   | ./target/release/opendive run --sim          # run a batch on the simulated desktop
 ./target/release/opendive firewall '{"op":"key","combo":"Return"}' \
   --app com.apple.Terminal --terminal-line 'rm -rf ~'   # → RED
+./target/release/opendive daemon                 # drive this Mac (⌃⌥Space: command bar)
 ./target/release/opendive daemon --sim --socket /path/to/private-dir/d.sock
 ```
+
+`opendive daemon` needs Accessibility, Input Monitoring (for the kill switch, which it
+does not run without) and Screen Recording (`--no-capture` runs without it, minus
+frame-diff waits). macOS grants these to the app that starts opendive, such as your
+terminal. `opendive doctor` shows what is missing. To include a Chromium browser's
+pages, turn on its remote debugging and pass `--cdp auto` or `--cdp <user-data-dir>`.
+opendive never turns debugging on itself.
 
 The daemon speaks newline-delimited JSON over a Unix socket that only your user can
 reach. [PROTOCOL.md](PROTOCOL.md) documents every message.

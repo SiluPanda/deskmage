@@ -491,6 +491,13 @@ impl CdpAccessibility {
     }
 
     async fn snap(&self, scope: &ObserveScope) -> PlatformResult<RawSnapshot> {
+        if let (Some(asked), Some(mine)) = (scope.pid, self.app.pid)
+            && asked != mine
+        {
+            return Err(PlatformError::NotFound(format!(
+                "pid {asked} is not this browser (pid {mine})"
+            )));
+        }
         let (tree, metrics, ctx) = tokio::join!(
             self.page.call("Accessibility.getFullAXTree", json!({})),
             self.page.call("Page.getLayoutMetrics", json!({})),

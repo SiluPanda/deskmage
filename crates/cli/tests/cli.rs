@@ -18,7 +18,21 @@ const PLAN: &str = r#"[
   {"op": "wait_for", "any": [{"ax_changed": true}, {"frame_diff_pct": 1.5}], "timeout_ms": 1500}
 ]"#;
 
+/// Tests never drive the real desktop: `daemon` and `run` must be
+/// simulated (`--sim`) or confined to a test app (`--scope-pid`).
+fn assert_contained(args: &[&str]) {
+    if matches!(args.first(), Some(&"daemon" | &"run")) {
+        assert!(
+            args.iter().any(|a| *a == "--sim" || *a == "--scope-pid"),
+            "a test must not start opendive on the real desktop: {args:?}"
+        );
+    }
+}
+
 fn opendive(args: &[&str], stdin: &str) -> Output {
+    if cfg!(target_os = "macos") {
+        assert_contained(args);
+    }
     let mut child = Command::new(env!("CARGO_BIN_EXE_opendive"))
         .args(args)
         .stdin(Stdio::piped())
@@ -131,17 +145,30 @@ fn doctor_reports_the_real_machine() {
     assert!(text(&human.stdout).contains("permissions") || !cfg!(target_os = "macos"));
 }
 
+/// Where there is no native backend, none is pretended. (On macOS the
+/// real daemon is tested in `tests/native.rs`, confined to a test app.)
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn native_backend_is_not_pretended() {
     for args in [&["daemon"][..], &["run"][..]] {
         let out = opendive(args, PLAN);
         assert_eq!(out.status.code(), Some(2));
         assert!(
-            text(&out.stderr).contains("Phase 1"),
+            text(&out.stderr).contains("no native backend"),
             "{}",
             text(&out.stderr)
         );
     }
+}
+
+#[test]
+fn tests_cannot_start_opendive_on_the_real_desktop() {
+    let refused = std::panic::catch_unwind(|| assert_contained(&["daemon"]));
+    assert!(refused.is_err());
+    assert!(std::panic::catch_unwind(|| assert_contained(&["run", "--no-capture"])).is_err());
+    assert_contained(&["daemon", "--sim", "--socket", "/x"]);
+    assert_contained(&["run", "--scope-pid", "42"]);
+    assert_contained(&["doctor"]);
 }
 
 struct Conn {

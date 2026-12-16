@@ -100,6 +100,7 @@ unsafe extern "C" {
     fn od_overlay_stats(out: *mut f64, reset: bool);
     fn od_overlay_measure_idle_cpu(ms: i32) -> f64;
     fn od_overlay_command_bar(show: bool);
+    fn od_overlay_set_paused(paused: bool);
     fn od_overlay_status_item_present() -> bool;
     fn od_overlay_test_menu(index: i32);
     fn od_overlay_test_click(which: i32, tagged: bool) -> bool;
@@ -775,6 +776,11 @@ pub(crate) fn overlay_measure_idle_cpu(ms: i32) -> f64 {
 pub(crate) fn overlay_command_bar(show: bool) {
     // SAFETY: scalar argument.
     unsafe { od_overlay_command_bar(show) }
+}
+
+pub(crate) fn overlay_set_paused(paused: bool) {
+    // SAFETY: scalar argument.
+    unsafe { od_overlay_set_paused(paused) }
 }
 
 pub(crate) fn overlay_status_item_present() -> bool {
