@@ -50,7 +50,8 @@ use crate::input::{InputError, SafeInput};
 use crate::keys::{Key, KeyCombo, Modifier, Modifiers, NamedKey};
 use crate::platform::{
     ElementOp, KeyDest, LiveElement, ObserveScope, OverlayCommand, PillMode, PlatformAccessibility,
-    PlatformError, PlatformInput, PlatformOverlay, ReviewCard, terminal_line_candidates,
+    PlatformError, PlatformInput, PlatformOverlay, PlatformResult, ReviewCard, StreamHandle,
+    terminal_line_candidates,
 };
 use crate::snapshot::{
     AppContext, Element, ElementSource, RawElement, RawSnapshot, Role, Snapshot, SnapshotDelta,
@@ -561,6 +562,20 @@ impl Engine {
     }
     pub fn firewall(&self) -> &Firewall {
         &self.firewall
+    }
+
+    /// Install the input backend's physical-input tap with this engine's
+    /// watchdog behind it. Each raw event reaches the watchdog on the tap's
+    /// own thread: Esc×2 has released every held key and button and
+    /// cancelled the batch before the tap callback returns, whatever the
+    /// async runtime is doing. Dropping the handle removes the tap.
+    pub fn guard_physical_input(&self) -> PlatformResult<StreamHandle> {
+        let mut watchdog = self.watchdog();
+        self.input
+            .backend()
+            .watch_physical_input(Box::new(move |ev| {
+                watchdog.on_event(ev);
+            }))
     }
 
     /// The physical-input watchdog wired to this engine; feed it from the

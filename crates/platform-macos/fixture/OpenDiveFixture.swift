@@ -1,0 +1,330 @@
+// OpenDiveFixture — a small, deterministic AppKit app that opendive's macOS
+// tests and real-device benchmarks drive instead of the user's own apps.
+//
+// It shows a window with a text field ("Name"), a secure field ("Password"),
+// buttons ("Save", "Delete", "Add Row"), a table, a large OCR caption and an
+// animated banner, and it reports everything that happens to it on stdout,
+// one event per line, so tests can verify effects without trusting the
+// accessibility API they are testing:
+//
+//   ready pid=<pid> window=<id> frame=<x>,<y>,<w>,<h> banner=<x>,<y>,<w>,<h> …
+//   event pressed Save
+//   event value Name=<text>
+//   event value Password len=<n>        (never the password itself)
+//   event key down code=<kc> synthetic=<0|1>
+//   event mouse down at=<x>,<y> synthetic=<0|1>
+//   event moved frame=<x>,<y>,<w>,<h>
+//
+// Frames are in global points with a top-left origin (CoreGraphics space).
+// Commands arrive on stdin, one per line: `quit`, `move <x> <y>`,
+// `add-row <text>`, `set-status <text>`, `set-password <text>`,
+// `banner on|off`, `activate`, `close-row`, `ping` (→ `pong`), and `dump`
+// (→ `state name=… password_len=… status=… rows=… selected=…`, read from
+// the controls themselves). The app exits when stdin closes,
+// so a crashed test never leaves a fixture behind.
+//
+// Options: --x <pt> --y <pt> (top-left of the window), --no-banner,
+// --regular (Dock icon; default is an accessory app that never takes focus).
+
+import AppKit
+import QuartzCore
+
+/// Tag carried by opendive's synthetic events (eventSourceUserData). Must
+/// match `OD_SYNTHETIC_TAG` in the bridge.
+let odSyntheticTag: Int64 = 0x6F70_656E_6469_7665  // "opendive"
+
+func emit(_ line: String) {
+    FileHandle.standardOutput.write(Data((line + "\n").utf8))
+}
+
+@MainActor
+func topLeftFrame(_ r: NSRect) -> NSRect {
+    // AppKit's global space has a bottom-left origin on the primary screen.
+    let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+    return NSRect(x: r.minX, y: primaryHeight - r.maxY, width: r.width, height: r.height)
+}
+
+func fmt(_ r: NSRect) -> String {
+    String(format: "%.0f,%.0f,%.0f,%.0f", r.minX, r.minY, r.width, r.height)
+}
+
+func isSynthetic(_ e: NSEvent) -> Int {
+    guard let cg = e.cgEvent else { return 0 }
+    return cg.getIntegerValueField(.eventSourceUserData) == odSyntheticTag ? 1 : 0
+}
+
+struct Options {
+    var x: CGFloat = 40
+    var y: CGFloat = 80
+    var banner = true
+    var regular = false
+
+    init(_ args: [String]) {
+        var it = args.dropFirst().makeIterator()
+        while let a = it.next() {
+            switch a {
+            case "--x": x = CGFloat(Double(it.next() ?? "") ?? 40)
+            case "--y": y = CGFloat(Double(it.next() ?? "") ?? 80)
+            case "--no-banner": banner = false
+            case "--regular": regular = true
+            default: break
+            }
+        }
+    }
+}
+
+@MainActor
+final class Fixture: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate,
+    NSTextFieldDelegate, NSWindowDelegate
+{
+    let opts: Options
+    var window: NSWindow!
+    let name = NSTextField()
+    let password = NSSecureTextField()
+    let status = NSTextField(labelWithString: "Ready")
+    let caption = NSTextField(labelWithString: "Quarterly Report 2026")
+    let table = NSTableView()
+    let banner = NSView()
+    let stripe = CALayer()
+    var rows = ["Groceries", "Trip ideas", "Q4 deck"]
+    var saves = 0
+    var monitors: [Any] = []
+
+    init(_ opts: Options) {
+        self.opts = opts
+    }
+
+    func applicationDidFinishLaunching(_ note: Notification) {
+        let w: CGFloat = 520
+        let h: CGFloat = 440
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? 900
+        let rect = NSRect(x: opts.x, y: primaryHeight - opts.y - h, width: w, height: h)
+        window = NSWindow(
+            contentRect: rect, styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.title = "OpenDive Fixture"
+        window.isReleasedWhenClosed = false
+        window.level = .floating
+        window.delegate = self
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: w, height: h))
+        window.contentView = root
+
+        // Animated banner along the top: changes on every display refresh,
+        // driven by the render server (no work in this process).
+        banner.frame = NSRect(x: 0, y: h - 36, width: w, height: 36)
+        banner.wantsLayer = true
+        banner.layer?.backgroundColor = NSColor(calibratedRed: 0.1, green: 0.2, blue: 0.5, alpha: 1).cgColor
+        stripe.frame = CGRect(x: -120, y: 0, width: 120, height: 36)
+        stripe.backgroundColor = NSColor(calibratedRed: 1.0, green: 0.8, blue: 0.2, alpha: 1).cgColor
+        banner.layer?.addSublayer(stripe)
+        banner.setAccessibilityElement(true)
+        banner.setAccessibilityRole(.group)
+        banner.setAccessibilityLabel("Promo banner")
+        root.addSubview(banner)
+        setBanner(opts.banner)
+
+        caption.font = NSFont.systemFont(ofSize: 28, weight: .semibold)
+        caption.frame = NSRect(x: 20, y: h - 86, width: 480, height: 40)
+        root.addSubview(caption)
+
+        let nameLabel = NSTextField(labelWithString: "Name")
+        nameLabel.frame = NSRect(x: 20, y: h - 124, width: 90, height: 22)
+        root.addSubview(nameLabel)
+        name.frame = NSRect(x: 120, y: h - 126, width: 240, height: 24)
+        name.placeholderString = "Your name"
+        name.setAccessibilityLabel("Name")
+        name.delegate = self
+        root.addSubview(name)
+
+        let passLabel = NSTextField(labelWithString: "Password")
+        passLabel.frame = NSRect(x: 20, y: h - 158, width: 90, height: 22)
+        root.addSubview(passLabel)
+        password.frame = NSRect(x: 120, y: h - 160, width: 240, height: 24)
+        password.setAccessibilityLabel("Password")
+        password.delegate = self
+        root.addSubview(password)
+
+        let save = NSButton(title: "Save", target: self, action: #selector(pressed(_:)))
+        save.frame = NSRect(x: 380, y: h - 128, width: 110, height: 28)
+        root.addSubview(save)
+        let delete = NSButton(title: "Delete", target: self, action: #selector(pressed(_:)))
+        delete.frame = NSRect(x: 380, y: h - 162, width: 110, height: 28)
+        root.addSubview(delete)
+        let add = NSButton(title: "Add Row", target: self, action: #selector(addRowPressed(_:)))
+        add.frame = NSRect(x: 380, y: h - 196, width: 110, height: 28)
+        root.addSubview(add)
+
+        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("item"))
+        column.title = "Item"
+        column.width = 320
+        table.addTableColumn(column)
+        table.headerView = nil
+        table.dataSource = self
+        table.delegate = self
+        table.setAccessibilityLabel("Items")
+        let scroll = NSScrollView(frame: NSRect(x: 20, y: 50, width: 340, height: 180))
+        scroll.documentView = table
+        scroll.hasVerticalScroller = true
+        root.addSubview(scroll)
+
+        status.frame = NSRect(x: 20, y: 16, width: 480, height: 22)
+        status.setAccessibilityLabel("Status")
+        root.addSubview(status)
+
+        monitors.append(
+            NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { e in
+                emit("event key \(e.type == .keyDown ? "down" : "up") code=\(e.keyCode) synthetic=\(isSynthetic(e))")
+                return e
+            } as Any)
+        monitors.append(
+            NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged]) { e in
+                emit("event flags \(e.modifierFlags.intersection(.deviceIndependentFlagsMask).rawValue) synthetic=\(isSynthetic(e))")
+                return e
+            } as Any)
+        monitors.append(
+            NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { e in
+                MainActor.assumeIsolated {
+                    let p = NSEvent.mouseLocation
+                    let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+                    emit(String(format: "event mouse %@ at=%.0f,%.0f synthetic=%d",
+                                e.type == .leftMouseDown ? "down" : "up", p.x, primaryHeight - p.y,
+                                isSynthetic(e)))
+                }
+                return e
+            } as Any)
+
+        if opts.regular {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+        } else {
+            // Visible above other windows, but never takes keyboard focus.
+            window.orderFrontRegardless()
+        }
+        readCommands()
+        reportReady()
+    }
+
+    func reportReady() {
+        let frame = topLeftFrame(window.frame)
+        let bannerRect = topLeftFrame(window.convertToScreen(banner.convert(banner.bounds, to: nil)))
+        let secure = topLeftFrame(window.convertToScreen(password.convert(password.bounds, to: nil)))
+        let cap = topLeftFrame(window.convertToScreen(caption.convert(caption.bounds, to: nil)))
+        emit("ready pid=\(getpid()) window=\(window.windowNumber) frame=\(fmt(frame)) banner=\(fmt(bannerRect)) secure=\(fmt(secure)) caption=\(fmt(cap))")
+    }
+
+    func setBanner(_ on: Bool) {
+        stripe.removeAllAnimations()
+        guard on else { return }
+        let a = CABasicAnimation(keyPath: "position.x")
+        a.fromValue = -60
+        a.toValue = banner.frame.width + 60
+        a.duration = 1.2
+        a.repeatCount = .infinity
+        stripe.add(a, forKey: "slide")
+    }
+
+    @objc func pressed(_ sender: NSButton) {
+        emit("event pressed \(sender.title)")
+        if sender.title == "Save" {
+            saves += 1
+            status.stringValue = "Saved \(saves)"
+        } else {
+            status.stringValue = "\(sender.title) pressed"
+        }
+    }
+
+    @objc func addRowPressed(_ sender: NSButton) {
+        emit("event pressed Add Row")
+        addRow("Row \(rows.count + 1)")
+    }
+
+    func addRow(_ text: String) {
+        rows.append(text)
+        table.reloadData()
+        emit("event rows \(rows.count)")
+    }
+
+    func controlTextDidChange(_ note: Notification) {
+        guard let field = note.object as? NSTextField else { return }
+        if field === password {
+            emit("event value Password len=\(password.stringValue.count)")
+        } else if field === name {
+            emit("event value Name=\(name.stringValue)")
+        }
+    }
+
+    func windowDidMove(_ note: Notification) {
+        emit("event moved frame=\(fmt(topLeftFrame(window.frame)))")
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
+
+    func tableView(_ tableView: NSTableView, viewFor col: NSTableColumn?, row: Int) -> NSView? {
+        let cell = NSTextField(labelWithString: rows[row])
+        cell.identifier = NSUserInterfaceItemIdentifier("cell")
+        return cell
+    }
+
+    func tableViewSelectionDidChange(_ note: Notification) {
+        let r = table.selectedRow
+        emit("event selected \(r >= 0 && r < rows.count ? rows[r] : "-")")
+    }
+
+    func handle(_ line: String) {
+        let parts = line.split(separator: " ", maxSplits: 1).map(String.init)
+        guard let cmd = parts.first else { return }
+        let arg = parts.count > 1 ? parts[1] : ""
+        switch cmd {
+        case "quit":
+            NSApp.terminate(nil)
+        case "move":
+            let xy = arg.split(separator: " ").compactMap { Double($0) }
+            guard xy.count == 2 else { return emit("error move needs x y") }
+            let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+            window.setFrameOrigin(NSPoint(x: xy[0], y: primaryHeight - xy[1] - window.frame.height))
+        case "add-row":
+            addRow(arg)
+        case "close-row":
+            if !rows.isEmpty { rows.removeLast(); table.reloadData(); emit("event rows \(rows.count)") }
+        case "set-status":
+            status.stringValue = arg
+            emit("event status \(arg)")
+        case "set-password":
+            password.stringValue = arg
+            emit("event value Password len=\(arg.count)")
+        case "banner":
+            setBanner(arg == "on")
+            emit("event banner \(arg)")
+        case "activate":
+            NSApp.activate()
+            window.makeKeyAndOrderFront(nil)
+            emit("event activated")
+        case "ping":
+            emit("pong")
+        case "dump":
+            // Ground truth from the controls themselves (never the password).
+            let sel = table.selectedRow
+            emit("state name=\(name.stringValue) password_len=\(password.stringValue.count) status=\(status.stringValue) rows=\(rows.count) selected=\(sel >= 0 && sel < rows.count ? rows[sel] : "-")")
+        default:
+            emit("error unknown command \(cmd)")
+        }
+    }
+
+    func readCommands() {
+        Thread.detachNewThread {
+            while let line = readLine() {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { self.handle(line) }
+                }
+            }
+            // stdin closed: the test that owns us is gone.
+            DispatchQueue.main.async { exit(0) }
+        }
+    }
+}
+
+let options = Options(CommandLine.arguments)
+let app = NSApplication.shared
+app.setActivationPolicy(options.regular ? .regular : .accessory)
+let fixture = Fixture(options)
+app.delegate = fixture
+app.run()

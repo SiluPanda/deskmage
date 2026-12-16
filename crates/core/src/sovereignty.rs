@@ -456,6 +456,52 @@ mod tests {
     );
 
     #[test]
+    fn the_guarded_tap_kills_synchronously_and_ignores_synthetic_input() {
+        use crate::firewall::Firewall;
+        use crate::gate::DenyAllGate;
+        use crate::platform::UnsupportedPlatform;
+        use crate::runner::{Engine, EngineConfig, EngineParts};
+        use crate::snapshot::ElementSource;
+
+        let rec = Arc::new(RecordingInput::default());
+        let engine = Engine::new(EngineParts {
+            primary: Arc::new(UnsupportedPlatform { platform: "test" }),
+            primary_source: ElementSource::Ax,
+            extra: Vec::new(),
+            input: rec.clone(),
+            overlay: None,
+            gate: Arc::new(DenyAllGate),
+            firewall: Firewall::default(),
+            config: EngineConfig::default(),
+        });
+        let guard = engine.guard_physical_input().unwrap();
+        let alt = Key::Modifier(Modifier::Alt);
+        engine.input().key_down(alt, KeyDest::Hid).unwrap();
+
+        // The agent's own Escs (tagged synthetic) never trip the switch.
+        assert!(rec.inject(&key(ESC, 0, true)));
+        assert!(rec.inject(&key(ESC, 100, true)));
+        assert!(!engine.kill_switch().is_latched());
+        assert_eq!(rec.os_held_keys(), vec![alt]);
+
+        // The human's Esc×2: by the time the tap callback for the second
+        // Esc returns, everything is released, input is fused and the
+        // switch is latched.
+        assert!(rec.inject(&key(ESC, 1_000, false)));
+        assert!(rec.inject(&key(ESC, 1_200, false)));
+        assert!(rec.os_held_keys().is_empty());
+        assert!(engine.input().is_fused());
+        assert!(engine.kill_switch().is_latched());
+        assert_eq!(
+            engine.kill_switch().last_record().map(|r| r.cause),
+            Some(AbortCause::DoubleEscape)
+        );
+        // Dropping the guard removes the tap.
+        drop(guard);
+        assert!(!rec.inject(&key(ESC, 2_000, false)));
+    }
+
+    #[test]
     fn a_cancelled_runner_always_finds_the_cause() {
         // Whoever observes the cancellation must already be able to read
         // why it happened (the runner reports it as the abort cause).

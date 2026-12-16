@@ -4,14 +4,25 @@
 //! static library of plain C functions and wrapped here in safe Rust.
 //! `unsafe` is confined to the [`ffi`] module.
 //!
-//! Phase 0 ships the bridge pipeline and [`system`] (TCC permission
-//! preflight and display enumeration). ScreenCaptureKit capture,
-//! AXUIElement, CGEvent/CGEventTap, Vision OCR, VoiceProcessingIO and the
-//! overlay land in Phase 1.
+//! * [`system`] — TCC permission preflight and display enumeration.
+//! * [`ax`] — [`opendive_core::platform::PlatformAccessibility`] over
+//!   AXUIElement: snapshots, live reads, semantic actions, notifications.
+//! * [`input`] — [`opendive_core::platform::PlatformInput`] over CGEvent,
+//!   and the CGEventTap physical-input watchdog tap.
+//! * [`fixture`] — the `OpenDiveFixture` app that tests and benchmarks act
+//!   on instead of the user's own apps.
 
 #![deny(unsafe_code)]
 
+pub mod keymap;
+
+#[cfg(target_os = "macos")]
+pub mod ax;
 #[cfg(target_os = "macos")]
 mod ffi;
+#[cfg(target_os = "macos")]
+pub mod fixture;
+#[cfg(target_os = "macos")]
+pub mod input;
 #[cfg(target_os = "macos")]
 pub mod system;

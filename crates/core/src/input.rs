@@ -322,6 +322,22 @@ impl SafeInput {
 #[cfg(any(test, feature = "testkit"))]
 pub mod recording {
     use super::*;
+    use crate::platform::{RawEventHandler, StreamHandle};
+    use crate::sovereignty::RawInputEvent;
+    use std::sync::atomic::AtomicU64;
+
+    /// The installed physical-input tap, if any.
+    #[derive(Default)]
+    pub struct TapSlot(Arc<Mutex<Option<(u64, RawEventHandler)>>>, AtomicU64);
+
+    impl std::fmt::Debug for TapSlot {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let installed = self.0.lock().map(|t| t.is_some()).unwrap_or(false);
+            f.debug_struct("TapSlot")
+                .field("installed", &installed)
+                .finish()
+        }
+    }
 
     #[derive(Clone, Debug, PartialEq)]
     pub enum Posted {
@@ -336,9 +352,22 @@ pub mod recording {
         pub log: Mutex<Vec<(Instant, Posted)>>,
         pub os_keys: Mutex<Vec<Key>>,
         pub os_buttons: Mutex<Vec<MouseButton>>,
+        pub tap: TapSlot,
     }
 
     impl RecordingInput {
+        /// Deliver `ev` to the installed tap, as the OS would, on the
+        /// calling thread. False when no tap is installed.
+        pub fn inject(&self, ev: &RawInputEvent) -> bool {
+            let mut tap = self.tap.0.lock().unwrap();
+            match tap.as_mut() {
+                Some((_, handler)) => {
+                    handler(ev);
+                    true
+                }
+                None => false,
+            }
+        }
         pub fn posted(&self) -> Vec<Posted> {
             self.log
                 .lock()
@@ -402,6 +431,20 @@ pub mod recording {
         }
         fn cursor_position(&self) -> Result<Point, PlatformError> {
             Ok(Point::default())
+        }
+        fn watch_physical_input(
+            &self,
+            handler: RawEventHandler,
+        ) -> Result<StreamHandle, PlatformError> {
+            let id = self.tap.1.fetch_add(1, Ordering::SeqCst);
+            *self.tap.0.lock().unwrap() = Some((id, handler));
+            let slot = self.tap.0.clone();
+            Ok(StreamHandle::new(move || {
+                let mut tap = slot.lock().unwrap();
+                if tap.as_ref().is_some_and(|(i, _)| *i == id) {
+                    *tap = None;
+                }
+            }))
         }
     }
 }

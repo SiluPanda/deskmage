@@ -343,6 +343,8 @@ version = "0.1.0"
 dependencies = [
  "opendive-core",
  "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

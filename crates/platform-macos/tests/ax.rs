@@ -1,0 +1,291 @@
+//! Real AXUIElement against the real fixture app. Every effect is checked
+//! through the fixture's own report (`event …` / `state …` lines), not
+//! through the accessibility API under test.
+
+#![cfg(target_os = "macos")]
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::{default_engine, find, percentile, visible};
+use opendive_core::action::{Action, Batch, ExecMode, Target};
+use opendive_core::events::{AxNotification, UiEventKind};
+use opendive_core::platform::{ElementOp, PlatformAccessibility, PlatformError};
+use opendive_core::snapshot::{ElementSource, Role, TokenError};
+use opendive_platform_macos::ax::{self, MacAccessibility};
+use opendive_platform_macos::fixture::Fixture;
+
+const WAIT: Duration = Duration::from_secs(5);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn snapshot_sees_every_control_with_its_role_and_label() {
+    let f = Fixture::launch(0.0, 30.0, &["--no-banner"]).unwrap();
+    let ax = MacAccessibility::scoped_to(f.pid);
+    let snaps = ax.snapshot(&visible()).await.unwrap();
+    assert_eq!(snaps.len(), 1);
+    let s = &snaps[0];
+    assert_eq!(s.source, ElementSource::Ax);
+    assert_eq!(s.app.pid, Some(f.pid));
+    assert_eq!(s.app.window_title.as_deref(), Some("OpenDive Fixture"));
+
+    let save = find(s, "Save", Role::Button);
+    assert!(
+        f.frame.contains(save.frame.center()),
+        "{:?} outside {:?}",
+        save.frame,
+        f.frame
+    );
+    find(s, "Delete", Role::Button);
+    find(s, "Add Row", Role::Button);
+    find(s, "Name", Role::TextField);
+    find(s, "Quarterly Report 2026", Role::StaticText);
+    for row in ["Groceries", "Trip ideas", "Q4 deck"] {
+        find(s, row, Role::Row);
+    }
+    let pw = find(s, "Password", Role::SecureTextField);
+    assert!(pw.secure && pw.value.is_none());
+    assert_eq!(
+        pw.frame.center().x.round(),
+        f.secure.center().x.round(),
+        "the secure field is where the fixture drew it"
+    );
+    // Parents precede their children, so the tree can be rebuilt in order.
+    for (i, e) in s.elements.iter().enumerate() {
+        if let Some(p) = e.parent {
+            assert!((p as usize) < i, "element {i} has parent {p}");
+        }
+    }
+    // Handles and identities are distinct per element.
+    let mut handles: Vec<u64> = s.elements.iter().map(|e| e.handle.0).collect();
+    handles.sort_unstable();
+    handles.dedup();
+    assert_eq!(handles.len(), s.elements.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn secure_field_values_never_cross_into_opendive() {
+    let mut f = Fixture::launch(0.0, 30.0, &["--no-banner"]).unwrap();
+    f.send("set-password hunter2-correct-horse");
+    assert!(
+        f.expect(|l| l == "event value Password len=21", WAIT)
+            .is_some()
+    );
+    let json = String::from_utf8(ax::raw_snapshot_json(f.pid)).unwrap();
+    assert!(json.contains("\"secure\":true"), "{json}");
+    assert!(
+        !json.contains("hunter2"),
+        "the password reached opendive's process"
+    );
+    // Live reads of the field carry no value either.
+    let ax = MacAccessibility::scoped_to(f.pid);
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let pw = find(s, "Password", Role::SecureTextField);
+    let live = ax.read_live(pw.handle).await.unwrap();
+    assert!(live.secure && live.value.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn press_is_semantic_and_reaches_the_app_without_pointer_events() {
+    let mut f = Fixture::launch(0.0, 30.0, &["--no-banner"]).unwrap();
+    let ax = MacAccessibility::scoped_to(f.pid);
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let save = find(s, "Save", Role::Button);
+    ax.perform(save.handle, ElementOp::Press).await.unwrap();
+    assert!(f.expect(|l| l == "event pressed Save", WAIT).is_some());
+    f.send("dump");
+    let state = f.expect(|l| l.starts_with("state "), WAIT).unwrap();
+    assert!(state.contains("status=Saved 1"), "{state}");
+    // AXPress is not a click: the app saw no mouse events at all.
+    let rest = f.sync();
+    assert!(
+        rest.iter().all(|l| !l.starts_with("event mouse")),
+        "{rest:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn focus_set_value_and_insert_text_edit_the_real_field() {
+    let mut f = Fixture::launch(0.0, 30.0, &["--no-banner"]).unwrap();
+    let ax = MacAccessibility::scoped_to(f.pid);
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let name = find(s, "Name", Role::TextField);
+    ax.perform(name.handle, ElementOp::Focus).await.unwrap();
+    ax.perform(name.handle, ElementOp::SetValue("Ada".into()))
+        .await
+        .unwrap();
+    f.send("dump");
+    let state = f.expect(|l| l.starts_with("state "), WAIT).unwrap();
+    assert!(state.contains("name=Ada "), "{state}");
+
+    ax.perform(name.handle, ElementOp::InsertText(" Lovelace".into()))
+        .await
+        .unwrap();
+    f.send("dump");
+    let state = f.expect(|l| l.starts_with("state "), WAIT).unwrap();
+    assert!(state.contains("Lovelace"), "{state}");
+
+    let live = ax.read_live(name.handle).await.unwrap();
+    assert!(
+        live.value
+            .as_deref()
+            .is_some_and(|v| v.contains("Lovelace")),
+        "{live:?}"
+    );
+    let focused = ax.focused().await.unwrap().expect("a focused element");
+    assert_eq!(focused.role, Role::TextField);
+    assert_eq!(focused.label, "Name");
+    assert_eq!(focused.app.pid, Some(f.pid));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_destroyed_element_reads_as_gone() {
+    let mut f = Fixture::launch(0.0, 30.0, &["--no-banner"]).unwrap();
+    let ax = MacAccessibility::scoped_to(f.pid);
+    f.send("add-row Temporary");
+    assert!(f.expect(|l| l == "event rows 4", WAIT).is_some());
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let row = find(s, "Temporary", Role::Row);
+    assert_eq!(ax.read_live(row.handle).await.unwrap().label, "Temporary");
+    f.send("close-row");
+    assert!(f.expect(|l| l == "event rows 3", WAIT).is_some());
+    let gone = ax.read_live(row.handle).await;
+    assert!(matches!(gone, Err(PlatformError::ElementGone)), "{gone:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hit_test_finds_the_element_under_a_point() {
+    // A spot no other test's fixture overlaps.
+    let f = Fixture::launch(950.0, 480.0, &["--no-banner"]).unwrap();
+    let ax = MacAccessibility::scoped_to(f.pid);
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let save = find(s, "Save", Role::Button);
+    let hit = ax
+        .hit_test(save.frame.center())
+        .await
+        .unwrap()
+        .expect("an element under the point");
+    assert_eq!(hit.app.pid, Some(f.pid));
+    assert_eq!(hit.label, "Save");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn notifications_arrive_and_invalidate_tokens() {
+    let mut f = Fixture::launch(0.0, 30.0, &["--no-banner"]).unwrap();
+    let (engine, ax) = default_engine(f.pid);
+    assert_eq!(ax::watched_pids(&ax), vec![f.pid]);
+    let snap = engine.observe().await.unwrap();
+    let token = snap
+        .elements
+        .iter()
+        .find(|e| e.label == "Save")
+        .unwrap()
+        .token;
+    let mut rx = engine.router().bus().subscribe();
+    f.send("move 20 60");
+    assert!(f.expect(|l| l.starts_with("event moved"), WAIT).is_some());
+    let deadline = Instant::now() + WAIT;
+    let moved = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(left, rx.recv()).await {
+            Ok(Ok(ev)) => {
+                if let UiEventKind::Ax {
+                    notification, pid, ..
+                } = ev.kind
+                    && pid == Some(f.pid)
+                    && matches!(
+                        notification,
+                        AxNotification::WindowMoved | AxNotification::Moved
+                    )
+                {
+                    break true;
+                }
+            }
+            _ => break false,
+        }
+    };
+    assert!(moved, "no AXWindowMoved for the fixture");
+    // The move invalidated the old snapshot's tokens: never act on them.
+    let res = engine
+        .router()
+        .registry()
+        .lock()
+        .unwrap()
+        .resolve(token)
+        .map(|_| ());
+    assert!(
+        matches!(
+            res,
+            Err(TokenError::Invalidated { .. }) | Err(TokenError::Stale { .. })
+        ),
+        "{res:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn semantic_click_through_the_engine_meets_the_40_ms_gate() {
+    let mut f = Fixture::launch(0.0, 30.0, &["--no-banner"]).unwrap();
+    let (engine, _ax) = default_engine(f.pid);
+    engine.observe().await.unwrap();
+    let mut step_ms = Vec::new();
+    let mut batch_ms = Vec::new();
+    for _ in 0..25 {
+        let t0 = Instant::now();
+        let r = engine
+            .run_batch(
+                Batch {
+                    id: None,
+                    mode: ExecMode::Background,
+                    actions: vec![Action::Press {
+                        target: Target::label("Save"),
+                    }],
+                },
+                None,
+                None,
+            )
+            .await;
+        batch_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        assert!(r.is_completed(), "{:?}", r.status);
+        step_ms.push(r.steps[0].elapsed_us as f64 / 1e3);
+    }
+    f.send("dump");
+    let state = f.expect(|l| l.starts_with("state "), WAIT).unwrap();
+    assert!(state.contains("status=Saved 25"), "{state}");
+    step_ms.sort_by(f64::total_cmp);
+    batch_ms.sort_by(f64::total_cmp);
+    let (p50, p90) = (percentile(&step_ms, 0.5), percentile(&step_ms, 0.9));
+    eprintln!(
+        "semantic click step p50 {p50:.2} ms p90 {p90:.2} ms; whole batch p50 {:.2} ms p90 {:.2} ms",
+        percentile(&batch_ms, 0.5),
+        percentile(&batch_ms, 0.9)
+    );
+    assert!(p90 < 40.0, "semantic click p90 {p90:.2} ms");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn app_identity_does_not_depend_on_launch_services() {
+    // A plain process (this test binary) is unknown to LaunchServices: its
+    // identity comes from its executable instead.
+    let me = std::process::id() as i32;
+    let app = MacAccessibility::scoped_to(me).frontmost().await.unwrap();
+    assert_eq!(app.pid, Some(me));
+    let exe = std::env::current_exe().unwrap();
+    assert_eq!(app.name, exe.file_name().unwrap().to_string_lossy());
+    assert_eq!(app.bundle_id, None);
+
+    // A bundled app reads the same through either path.
+    let f = Fixture::launch(0.0, 30.0, &["--no-banner"]).unwrap();
+    let app = MacAccessibility::scoped_to(f.pid)
+        .frontmost()
+        .await
+        .unwrap();
+    assert_eq!(app.name, "OpenDiveFixture");
+    assert_eq!(app.bundle_id.as_deref(), Some("dev.opendive.fixture"));
+
+    // A process that has exited is not found, not mistaken for another.
+    let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+    let pid = child.id() as i32;
+    child.wait().unwrap();
+    let gone = MacAccessibility::scoped_to(pid).frontmost().await;
+    assert!(matches!(gone, Err(PlatformError::NotFound(_))), "{gone:?}");
+}

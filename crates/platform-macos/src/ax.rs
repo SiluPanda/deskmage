@@ -1,0 +1,441 @@
+//! [`PlatformAccessibility`] over AXUIElement.
+//!
+//! * Snapshots walk the target app's windows in the bridge (one IPC round
+//!   trip per element) and come back as JSON with an opaque handle per
+//!   element.
+//! * Every app that is snapshotted gets an AX observer, so value, layout,
+//!   window and focus changes reach the [`EventRouter`] (and invalidate
+//!   tokens) as they happen.
+//! * AX calls block on IPC with the target app, so they run on tokio's
+//!   blocking pool, never on the async workers.
+
+use std::sync::{Arc, Mutex};
+
+use opendive_core::events::{AxNotification, EventRouter};
+use opendive_core::geometry::{Point, Rect};
+use opendive_core::platform::{
+    ElementOp, LiveElement, ObserveScope, PlatformAccessibility, PlatformError, PlatformFuture,
+    PlatformResult, StreamHandle,
+};
+use opendive_core::snapshot::{
+    AppContext, ElementSource, NativeHandle, RawElement, RawSnapshot, Role,
+};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+
+use crate::ffi;
+
+/// Most apps that are watched at once; the least recently observed is
+/// dropped first.
+const MAX_WATCHED: usize = 8;
+
+#[derive(Debug, Deserialize)]
+struct AppJson {
+    pid: i32,
+    name: String,
+    bundle_id: Option<String>,
+    #[serde(default)]
+    window_title: Option<String>,
+}
+
+impl AppJson {
+    fn context(self) -> AppContext {
+        AppContext {
+            bundle_id: self.bundle_id,
+            name: self.name,
+            pid: Some(self.pid),
+            window_title: self.window_title,
+            url: None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ElementJson {
+    handle: u64,
+    identity: u64,
+    role: String,
+    subrole: Option<String>,
+    label: String,
+    value: Option<String>,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    enabled: bool,
+    focused: bool,
+    secure: bool,
+    parent: i64,
+    #[serde(default)]
+    parent_label: Option<String>,
+    #[serde(default)]
+    app: Option<AppJson>,
+}
+
+impl ElementJson {
+    fn role(&self) -> Role {
+        Role::from_ax(&self.role, self.subrole.as_deref())
+    }
+
+    fn frame(&self) -> Rect {
+        Rect::new(self.x, self.y, self.w, self.h)
+    }
+
+    fn raw(self) -> RawElement {
+        RawElement {
+            handle: NativeHandle(self.handle),
+            identity: self.identity,
+            role: self.role(),
+            label: self.label.clone(),
+            value: if self.secure {
+                None
+            } else {
+                self.value.clone()
+            },
+            frame: self.frame(),
+            enabled: self.enabled,
+            focused: self.focused,
+            secure: self.secure,
+            parent: u32::try_from(self.parent).ok(),
+        }
+    }
+
+    fn live(self) -> PlatformResult<LiveElement> {
+        let role = self.role();
+        let frame = self.frame();
+        let app = self
+            .app
+            .ok_or_else(|| PlatformError::Backend("live element without its app".into()))?
+            .context();
+        Ok(LiveElement {
+            role,
+            label: self.label,
+            value: if self.secure { None } else { self.value },
+            frame,
+            enabled: self.enabled,
+            focused: self.focused,
+            secure: self.secure,
+            parent_label: self.parent_label,
+            autocomplete: None,
+            input_type: None,
+            identity: self.identity,
+            handle: NativeHandle(self.handle),
+            app,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SnapshotJson {
+    app: AppJson,
+    elements: Vec<ElementJson>,
+    #[allow(dead_code)]
+    truncated: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct AppOnly {
+    app: AppJson,
+}
+
+#[derive(Debug, Deserialize)]
+struct BridgeError {
+    code: String,
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum Reply<T> {
+    Err { error: BridgeError },
+    Ok(T),
+}
+
+fn bridge_error(e: BridgeError) -> PlatformError {
+    match e.code.as_str() {
+        "permission" => PlatformError::PermissionDenied(e.message),
+        "gone" => PlatformError::ElementGone,
+        "timeout" => PlatformError::Timeout(e.message),
+        "unsupported" => PlatformError::Unsupported(e.message),
+        "not_found" => PlatformError::NotFound(e.message),
+        _ => PlatformError::Backend(e.message),
+    }
+}
+
+fn parse<T: DeserializeOwned>(bytes: Option<Vec<u8>>) -> PlatformResult<T> {
+    let bytes = bytes.ok_or_else(|| PlatformError::Backend("bridge returned nothing".into()))?;
+    match serde_json::from_slice::<Reply<T>>(&bytes) {
+        Ok(Reply::Ok(v)) => Ok(v),
+        Ok(Reply::Err { error }) => Err(bridge_error(error)),
+        Err(e) => Err(PlatformError::Backend(format!("bad bridge reply: {e}"))),
+    }
+}
+
+/// `od_ax_perform` result codes → errors.
+fn perform_error(code: i32) -> PlatformError {
+    match code {
+        -1 | -25202 => PlatformError::ElementGone,
+        -2 => PlatformError::Backend("text contains a NUL byte".into()),
+        -25211 => PlatformError::PermissionDenied("Accessibility".into()),
+        -25204 => PlatformError::Timeout("the app did not complete the AX request".into()),
+        -25205 | -25206 | -25208 => {
+            PlatformError::Unsupported("the element does not support this operation".into())
+        }
+        other => PlatformError::Backend(format!("AXError {other}")),
+    }
+}
+
+/// Run blocking bridge work off the async workers.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> PlatformResult<T> + Send + 'static,
+) -> PlatformResult<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| PlatformError::Backend(format!("bridge task failed: {e}")))?
+}
+
+/// The macOS accessibility backend.
+pub struct MacAccessibility {
+    /// Only this process (tests, "work in this app"); `None` follows the
+    /// frontmost app.
+    scope: Option<i32>,
+    max_depth: i32,
+    max_elements: i32,
+    router: Mutex<Option<Arc<EventRouter>>>,
+    watches: Mutex<Vec<(i32, ffi::AxWatch)>>,
+}
+
+impl std::fmt::Debug for MacAccessibility {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MacAccessibility")
+            .field("scope", &self.scope)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for MacAccessibility {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MacAccessibility {
+    /// Follows the frontmost app.
+    pub fn new() -> Self {
+        Self {
+            scope: None,
+            max_depth: 64,
+            max_elements: 5000,
+            router: Mutex::new(None),
+            watches: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Only ever observes and acts in `pid`.
+    pub fn scoped_to(pid: i32) -> Self {
+        Self {
+            scope: Some(pid),
+            ..Self::new()
+        }
+    }
+
+    pub fn scope(&self) -> Option<i32> {
+        self.scope
+    }
+
+    /// Deliver AX notifications of every app this backend observes to
+    /// `router` (token invalidation, `ax_changed`, runner wake-ups).
+    pub fn attach(&self, router: Arc<EventRouter>) {
+        *self.router.lock().unwrap_or_else(|e| e.into_inner()) = Some(router);
+        if let Some(pid) = self.scope {
+            self.ensure_watch(pid);
+        }
+    }
+
+    /// Start observing `pid` if a router is attached and it is not watched.
+    fn ensure_watch(&self, pid: i32) {
+        let Some(router) = self
+            .router
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
+            return;
+        };
+        let mut watches = self.watches.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = watches.iter().position(|(p, _)| *p == pid) {
+            // Most recently used last.
+            let w = watches.remove(i);
+            watches.push(w);
+            return;
+        }
+        let handler: ffi::AxHandler = Box::new(move |pid, name, identity| {
+            router.ax_notification(
+                ElementSource::Ax,
+                AxNotification::from_ax_name(name),
+                Some(identity),
+                Some(pid),
+            );
+        });
+        if let Some(w) = ffi::ax_watch(pid, handler) {
+            if watches.len() >= MAX_WATCHED {
+                watches.remove(0);
+            }
+            watches.push((pid, w));
+        }
+    }
+
+    fn target_pid(&self) -> i32 {
+        self.scope.unwrap_or(0)
+    }
+}
+
+/// Watch `pid`'s notifications into `router` until the handle is dropped.
+pub fn watch_app(pid: i32, router: Arc<EventRouter>) -> PlatformResult<StreamHandle> {
+    let handler: ffi::AxHandler = Box::new(move |pid, name, identity| {
+        router.ax_notification(
+            ElementSource::Ax,
+            AxNotification::from_ax_name(name),
+            Some(identity),
+            Some(pid),
+        );
+    });
+    let watch = ffi::ax_watch(pid, handler).ok_or_else(|| {
+        PlatformError::Backend(format!("could not observe pid {pid} (is it running?)"))
+    })?;
+    Ok(StreamHandle::new(move || drop(watch)))
+}
+
+/// Secure text fields of other apps' on-screen windows within `region`.
+pub fn secure_field_rects(region: Rect) -> PlatformResult<Vec<Rect>> {
+    ffi::ax_secure_rects(region.x, region.y, region.w, region.h)
+        .map(|v| {
+            v.into_iter()
+                .map(|r| Rect::new(r[0], r[1], r[2], r[3]))
+                .collect()
+        })
+        .ok_or_else(|| PlatformError::PermissionDenied("Accessibility".into()))
+}
+
+/// The bridge's raw snapshot reply for `pid`: tests use it to prove what
+/// does (and does not) cross from the app into opendive's process.
+#[doc(hidden)]
+pub fn raw_snapshot_json(pid: i32) -> Vec<u8> {
+    ffi::ax_snapshot(pid, 64, 5000, true).unwrap_or_default()
+}
+
+/// The frontmost app's pid (0 if none).
+pub fn frontmost_pid() -> i32 {
+    ffi::ax_frontmost_pid()
+}
+
+impl PlatformAccessibility for MacAccessibility {
+    fn name(&self) -> &'static str {
+        "macos-ax"
+    }
+
+    fn snapshot<'a>(&'a self, scope: &'a ObserveScope) -> PlatformFuture<'a, Vec<RawSnapshot>> {
+        let pid = scope.pid.or(self.scope).unwrap_or(0);
+        let depth = scope
+            .max_depth
+            .map_or(self.max_depth, |d| i32::try_from(d).unwrap_or(i32::MAX));
+        let max = self.max_elements;
+        let visible = scope.visible_only;
+        Box::pin(async move {
+            let snap: SnapshotJson =
+                blocking(move || parse(ffi::ax_snapshot(pid, depth, max, visible))).await?;
+            let pid = snap.app.pid;
+            let raw = RawSnapshot {
+                source: ElementSource::Ax,
+                app: snap.app.context(),
+                elements: snap.elements.into_iter().map(ElementJson::raw).collect(),
+            };
+            self.ensure_watch(pid);
+            Ok(vec![raw])
+        })
+    }
+
+    fn read_live(&self, handle: NativeHandle) -> PlatformFuture<'_, LiveElement> {
+        Box::pin(async move {
+            let el: ElementJson = blocking(move || parse(ffi::ax_read(handle.0))).await?;
+            el.live()
+        })
+    }
+
+    fn perform(&self, handle: NativeHandle, op: ElementOp) -> PlatformFuture<'_, ()> {
+        Box::pin(async move {
+            blocking(move || {
+                let code = match &op {
+                    ElementOp::Press => ffi::ax_perform(handle.0, ffi::AxOp::Press),
+                    ElementOp::Focus => ffi::ax_perform(handle.0, ffi::AxOp::Focus),
+                    ElementOp::SetValue(v) => ffi::ax_perform(handle.0, ffi::AxOp::SetValue(v)),
+                    ElementOp::InsertText(t) => ffi::ax_perform(handle.0, ffi::AxOp::InsertText(t)),
+                    ElementOp::ScrollBy { dx, dy } => {
+                        ffi::ax_perform(handle.0, ffi::AxOp::ScrollBy(*dx, *dy))
+                    }
+                    ElementOp::Raise => ffi::ax_perform(handle.0, ffi::AxOp::Raise),
+                };
+                // 1: a press was delivered and the app is handling it.
+                if code == 0 || (code == 1 && matches!(op, ElementOp::Press)) {
+                    Ok(())
+                } else {
+                    Err(perform_error(code))
+                }
+            })
+            .await
+        })
+    }
+
+    fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {
+        let pid = self.target_pid();
+        Box::pin(async move {
+            let el: Option<ElementJson> = blocking(move || parse(ffi::ax_focused(pid))).await?;
+            el.map(ElementJson::live).transpose()
+        })
+    }
+
+    fn hit_test(&self, at: Point) -> PlatformFuture<'_, Option<LiveElement>> {
+        Box::pin(async move {
+            let el: Option<ElementJson> =
+                blocking(move || parse(ffi::ax_hit_test(at.x, at.y))).await?;
+            el.map(ElementJson::live).transpose()
+        })
+    }
+
+    fn frontmost(&self) -> PlatformFuture<'_, AppContext> {
+        let pid = self.target_pid();
+        Box::pin(async move {
+            let app: AppOnly = blocking(move || parse(ffi::ax_app_info(pid))).await?;
+            Ok(app.app.context())
+        })
+    }
+
+    fn open_app<'a>(&'a self, name: &'a str) -> PlatformFuture<'a, AppContext> {
+        let name = name.to_string();
+        Box::pin(async move {
+            if self.scope.is_some() {
+                return Err(PlatformError::Unsupported(
+                    "open_app on a backend scoped to one process".into(),
+                ));
+            }
+            let app: AppOnly = blocking(move || parse(ffi::ax_open_app(&name))).await?;
+            // Watch before returning, so the activation is never missed.
+            self.ensure_watch(app.app.pid);
+            Ok(app.app.context())
+        })
+    }
+
+    fn watch(&self, pid: i32, router: Arc<EventRouter>) -> PlatformResult<StreamHandle> {
+        watch_app(pid, router)
+    }
+}
+
+/// How many watches are active (diagnostics and tests).
+pub fn watched_pids(ax: &MacAccessibility) -> Vec<i32> {
+    ax.watches
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(p, _)| *p)
+        .collect()
+}

@@ -11,6 +11,11 @@ build = "build.rs"
 [dependencies]
 opendive-core = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "sync"] }
 
 [lints]
 workspace = true

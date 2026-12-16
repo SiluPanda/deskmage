@@ -1,4 +1,6 @@
-//! Compiles `swift/*.swift` into a static library with `swiftc` and links it.
+//! Compiles `swift/*.swift` into a static library with `swiftc` and links it,
+//! and builds the `OpenDiveFixture.app` test app (`fixture/`), whose path is
+//! exported to the crate as `OPENDIVE_FIXTURE_APP`.
 //!
 //! Only the Command Line Tools are needed (no Xcode project, no SwiftPM).
 //! The Swift runtime comes from the OS (`/usr/lib/swift`), as it has since
@@ -11,6 +13,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=swift");
+    println!("cargo:rerun-if-changed=fixture");
     println!("cargo:rerun-if-env-changed=SWIFTC");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
@@ -79,9 +82,58 @@ fn main() {
         "cargo:rustc-link-search=native={}",
         toolchain.join("lib/swift/macosx").display()
     );
-    for fw in ["ApplicationServices", "CoreGraphics", "Foundation"] {
+    for fw in [
+        "ApplicationServices",
+        "CoreGraphics",
+        "Foundation",
+        "AppKit",
+    ] {
         println!("cargo:rustc-link-lib=framework={fw}");
     }
+
+    build_fixture(&swiftc, &sdk, &target, &out);
+}
+
+/// The fixture app the macOS tests and real-device benchmarks drive, so
+/// they never touch the user's own apps.
+fn build_fixture(swiftc: &Path, sdk: &str, target: &str, out: &Path) {
+    let app = out.join("OpenDiveFixture.app");
+    let contents = app.join("Contents");
+    let bin_dir = contents.join("MacOS");
+    std::fs::create_dir_all(&bin_dir).expect("fixture bundle directory");
+    let status = Command::new(swiftc)
+        .args(["-swift-version", "6", "-O", "-target", target, "-sdk", sdk])
+        .arg("-module-cache-path")
+        .arg(out.join("module-cache"))
+        .arg("-o")
+        .arg(bin_dir.join("OpenDiveFixture"))
+        .arg("fixture/OpenDiveFixture.swift")
+        .status()
+        .unwrap_or_else(|e| panic!("running {}: {e}", swiftc.display()));
+    assert!(
+        status.success(),
+        "building OpenDiveFixture failed ({status})"
+    );
+    std::fs::write(
+        contents.join("Info.plist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>dev.opendive.fixture</string>
+  <key>CFBundleName</key><string>OpenDiveFixture</string>
+  <key>CFBundleExecutable</key><string>OpenDiveFixture</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+"#,
+    )
+    .expect("fixture Info.plist");
+    println!("cargo:rustc-env=OPENDIVE_FIXTURE_APP={}", app.display());
 }
 
 fn xcrun(args: &[&str]) -> String {
