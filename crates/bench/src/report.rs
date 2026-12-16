@@ -379,7 +379,7 @@ pub fn markdown(
     let _ = writeln!(
         s,
         "Freefall's figures are from its own published benchmark as quoted in the competitive audit (PLAN.md §1); they are **not** re-measured here. \
-         opendive's figures come from the offline simulator above — modeled platform latencies and synthetic audio — so treat the ratios as indicative until real-device measurements land in Phase 1.\n"
+         opendive's figures come from the offline simulator above — modeled platform latencies and synthetic audio — so treat the ratios as indicative. The real-device section further down measures the backends themselves.\n"
     );
     let _ = writeln!(
         s,
@@ -473,10 +473,16 @@ pub fn markdown(
 
 /// Replace the generated section of `doc` (or append it).
 pub fn splice(doc: &str, generated: &str) -> String {
-    match (doc.find(BEGIN_MARKER), doc.find(END_MARKER)) {
+    splice_between(doc, BEGIN_MARKER, END_MARKER, generated)
+}
+
+/// Replace the text from `begin` through `end` (markers included) with
+/// `generated`, or append `generated` if the markers are missing.
+pub fn splice_between(doc: &str, begin: &str, end: &str, generated: &str) -> String {
+    match (doc.find(begin), doc.find(end)) {
         (Some(b), Some(e)) if e > b => {
-            let end = e + END_MARKER.len();
-            let rest = doc[end..].strip_prefix('\n').unwrap_or(&doc[end..]);
+            let stop = e + end.len();
+            let rest = doc[stop..].strip_prefix('\n').unwrap_or(&doc[stop..]);
             format!("{}{}{}", &doc[..b], generated, rest)
         }
         _ => format!("{}\n{}", doc.trim_end(), generated),

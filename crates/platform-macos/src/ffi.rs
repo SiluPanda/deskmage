@@ -45,7 +45,15 @@ unsafe extern "C" {
     fn od_ax_hit_test(x: f64, y: f64, len: *mut isize) -> *mut u8;
     fn od_ax_perform(handle: u64, op: i32, text: *const c_char, dx: i32, dy: i32) -> i32;
     fn od_ax_open_app(name: *const c_char, len: *mut isize) -> *mut u8;
-    fn od_ax_secure_rects(x: f64, y: f64, w: f64, h: f64, out: *mut f64, capacity: i32) -> i32;
+    fn od_ax_secure_rects(
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        window: u32,
+        out: *mut f64,
+        capacity: i32,
+    ) -> i32;
     fn od_ax_watch(pid: i32, callback: Option<AxCallback>, context: *mut c_void) -> u64;
     fn od_ax_unwatch(id: u64);
 
@@ -257,19 +265,40 @@ pub(crate) fn ax_open_app(name: &str) -> Option<Vec<u8>> {
     json(|len| unsafe { od_ax_open_app(name.as_ptr(), len) })
 }
 
-/// Secure text fields in on-screen windows of other processes that
-/// intersect the region, as `[x, y, w, h]` in global points.
-pub(crate) fn ax_secure_rects(x: f64, y: f64, w: f64, h: f64) -> Option<Vec<[f64; 4]>> {
-    // SAFETY: a null buffer only counts; nothing is written.
-    let n = unsafe { od_ax_secure_rects(x, y, w, h, std::ptr::null_mut(), 0) };
-    let n = usize::try_from(n).ok()?;
-    let mut buf = vec![[0f64; 4]; n];
-    let capacity = i32::try_from(n).ok()?;
-    // SAFETY: `buf` holds `n` records of 4 f64s; at most `capacity` are written.
-    let m = unsafe { od_ax_secure_rects(x, y, w, h, buf.as_mut_ptr().cast(), capacity) };
-    // The UI may have changed between the calls; keep what was written.
-    buf.truncate(usize::try_from(m).ok()?.min(n));
-    Some(buf)
+/// Why the secure fields could not be listed.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SecureRectsError {
+    /// Accessibility is not granted, or the window is gone.
+    Unavailable,
+    /// More fields kept appearing than the buffer had room for.
+    Unsettled,
+}
+
+/// Secure text fields that can show in a capture of the region (of
+/// `window` alone, if not 0), as `[x, y, w, h]` in global points.
+///
+/// The walk is the slow part of a screenshot, so it runs once into a
+/// buffer with room to spare, and again only if more fields than that
+/// turned up.
+pub(crate) fn ax_secure_rects(
+    [x, y, w, h]: [f64; 4],
+    window: u32,
+) -> Result<Vec<[f64; 4]>, SecureRectsError> {
+    let mut buf = vec![[0f64; 4]; 64];
+    for _ in 0..3 {
+        let capacity = i32::try_from(buf.len()).map_err(|_| SecureRectsError::Unsettled)?;
+        // SAFETY: `buf` holds `capacity` records of 4 f64s, and the bridge
+        // writes at most `capacity` of them.
+        let n =
+            unsafe { od_ax_secure_rects(x, y, w, h, window, buf.as_mut_ptr().cast(), capacity) };
+        let n = usize::try_from(n).map_err(|_| SecureRectsError::Unavailable)?;
+        if n <= buf.len() {
+            buf.truncate(n);
+            return Ok(buf);
+        }
+        buf = vec![[0f64; 4]; n];
+    }
+    Err(SecureRectsError::Unsettled)
 }
 
 /// Receives (pid, notification name, element identity) on the AX thread.

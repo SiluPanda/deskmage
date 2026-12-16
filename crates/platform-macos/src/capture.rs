@@ -117,7 +117,7 @@ fn masked_screenshot(
         .ok_or_else(|| PlatformError::NotFound("the region is not on any display".into()))?;
     let region = Rect::new(x, y, w, h);
     // Enumerate secure fields first: without them, no pixels at all.
-    let secure = ax::secure_field_rects(region)?;
+    let secure = ax::secure_field_rects(region, (window != 0).then_some(window))?;
     let px =
         ffi::capture_screenshot(0, window, [x, y, w, h], 0.0, exclude).map_err(capture_error)?;
     for r in secure {

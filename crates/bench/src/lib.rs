@@ -7,10 +7,13 @@
 //! Everything that is opendive's own code (endpointer, runner, firewall,
 //! frame pipeline, settle detection, kill switch) runs for real; the desktop,
 //! the apps' reaction times and the audio are modeled and documented as such.
+//!
+//! [`device`] measures the real backends instead, on this Mac (`--device`).
 
 #![forbid(unsafe_code)]
 
 pub mod audio;
+pub mod device;
 pub mod report;
 pub mod rig;
 pub mod rng;

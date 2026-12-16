@@ -1,7 +1,9 @@
-//! `opendive-bench`: run the offline 6-clock benchmark.
+//! `opendive-bench`: run the offline 6-clock benchmark, or with `--device`
+//! measure the real backends on this Mac.
 //!
 //! ```text
 //! cargo run --release -p opendive-bench -- --runs 20 --update-benchmarks-md BENCHMARKS.md
+//! cargo run --release -p opendive-bench -- --device --update-benchmarks-md BENCHMARKS.md
 //! ```
 
 #![forbid(unsafe_code)]
@@ -37,10 +39,17 @@ struct Args {
     /// Replace the generated section of this markdown file.
     #[arg(long)]
     update_benchmarks_md: Option<PathBuf>,
+    /// Measure the real backends on this Mac instead of the simulator:
+    /// OpenDiveFixture, a disposable headless Chrome, and the overlay.
+    #[arg(long)]
+    device: bool,
 }
 
 fn main() -> std::io::Result<()> {
     let args = Args::parse();
+    if args.device {
+        return device_main(&args);
+    }
     let cfg = BenchConfig {
         runs: args.runs.max(1),
         seed: args.seed,
@@ -82,15 +91,81 @@ fn main() -> std::io::Result<()> {
     eprintln!("wrote {}", args.jsonl.display());
 
     let md = report::markdown(&reports, &sweep, &cfg, &sim, &Environment::detect());
-    match args.update_benchmarks_md {
+    publish(&md, args.update_benchmarks_md.as_ref(), report::splice)
+}
+
+/// Writes `md` into `path`'s generated section, or prints it.
+fn publish(
+    md: &str,
+    path: Option<&PathBuf>,
+    splice: impl Fn(&str, &str) -> String,
+) -> std::io::Result<()> {
+    match path {
         Some(path) => {
-            let doc = std::fs::read_to_string(&path).unwrap_or_default();
-            std::fs::write(&path, report::splice(&doc, &md))?;
+            let doc = std::fs::read_to_string(path).unwrap_or_default();
+            std::fs::write(path, splice(&doc, md))?;
             eprintln!("updated {}", path.display());
         }
-        None => {
-            std::io::stdout().write_all(md.as_bytes())?;
-        }
+        None => std::io::stdout().write_all(md.as_bytes())?,
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn device_main(args: &Args) -> std::io::Result<()> {
+    use opendive_bench::device;
+    use opendive_platform_macos::overlay::{self, MacOverlay, OverlayFeatures, run_main_loop};
+
+    let runs = args.runs.max(1) as usize;
+    let started = std::time::Instant::now();
+    // Subscribed before the loop starts, so "ready" is not missed.
+    let events = MacOverlay::shared().events();
+    let worker = std::thread::spawn(move || {
+        let report = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            device::macos::run(runs, &events)
+        }));
+        overlay::quit();
+        report
+    });
+    // AppKit owns the main thread until the worker is done.
+    if !run_main_loop(OverlayFeatures {
+        status_item: false,
+        hotkey: false,
+        regular_app: false,
+    }) {
+        return Err(std::io::Error::other(
+            "the device benchmark must run on the main thread",
+        ));
+    }
+    let report = match worker.join() {
+        Ok(Ok(report)) => report,
+        _ => return Err(std::io::Error::other("the device benchmark panicked")),
+    };
+    eprintln!(
+        "measured {} sections on this Mac in {:.1} s",
+        report.sections.len(),
+        started.elapsed().as_secs_f64()
+    );
+
+    let jsonl = args.jsonl.with_file_name("device.jsonl");
+    if let Some(dir) = jsonl.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut w = JsonlWriter::new(std::io::BufWriter::new(std::fs::File::create(&jsonl)?));
+    for section in &report.sections {
+        w.write(section)?;
+    }
+    eprintln!("wrote {}", jsonl.display());
+
+    let md = device::markdown(&report, &Environment::detect(), runs);
+    publish(&md, args.update_benchmarks_md.as_ref(), device::splice)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn device_main(_: &Args) -> std::io::Result<()> {
+    Err(std::io::Error::other(
+        "--device measures the macOS backends; Windows and Linux arrive in Phase 4",
+    ))
 }

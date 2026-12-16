@@ -11,9 +11,11 @@ use common::percentile;
 use opendive_core::events::{EventRouter, UiEventKind};
 use opendive_core::frame::FramePipeline;
 use opendive_core::geometry::Rect;
+use opendive_core::platform::PlatformError;
 use opendive_core::platform::{CaptureConfig, PlatformCapture};
 use opendive_core::privacy::SecureFieldMask;
 use opendive_core::snapshot::SnapshotRegistry;
+use opendive_platform_macos::ax::secure_field_rects;
 use opendive_platform_macos::capture::{MacCapture, OcrLevel, recognize};
 use opendive_platform_macos::fixture::Fixture;
 use std::sync::{Arc, Mutex};
@@ -86,6 +88,44 @@ async fn secure_field_pixels_are_black_even_with_an_empty_caller_mask() {
         lit > 100,
         "the caption area is not blank ({lit} lit samples)"
     );
+}
+
+/// A capture of one window shows that window alone, so only its own app's
+/// secure fields are looked up, even when another app's secure field lies
+/// in the same region. A window that is gone stops the capture.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_window_capture_looks_up_only_its_own_apps_secure_fields() {
+    let a = Fixture::launch(300.0, 80.0, &["--no-banner"]).unwrap();
+    let b = Fixture::launch(340.0, 120.0, &["--no-banner"]).unwrap();
+    assert!(
+        a.frame.intersects(&b.secure),
+        "the other fixture's secure field {:?} must lie in {:?}",
+        b.secure,
+        a.frame
+    );
+    let found = secure_field_rects(a.frame, Some(a.window_id)).unwrap();
+    // What the mask uses covers the field as drawn (AX adds the bezel).
+    let covers = |outer: Rect, inner: Rect| {
+        outer.x <= inner.x
+            && outer.y <= inner.y
+            && outer.max_x() >= inner.max_x()
+            && outer.max_y() >= inner.max_y()
+    };
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        covers(found[0], a.secure) && covers(a.secure.outset(2.0), found[0]),
+        "{:?} vs {:?}",
+        found[0],
+        a.secure
+    );
+    assert!(
+        matches!(
+            secure_field_rects(a.frame, Some(u32::MAX)),
+            Err(PlatformError::NotFound(_))
+        ),
+        "no window, no list, no capture"
+    );
+    let _ = &b;
 }
 
 #[tokio::test(flavor = "multi_thread")]

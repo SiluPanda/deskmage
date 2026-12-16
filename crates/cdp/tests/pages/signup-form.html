@@ -1,0 +1,48 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Create your profile</title>
+<style>body{font:16px system-ui;margin:40px} label{display:block;margin-top:12px} [hidden]{display:none}</style>
+</head><body>
+<h1>Create your profile</h1>
+<form id="f" novalidate>
+  <fieldset id="step1"><legend>Step 1 of 2</legend>
+    <label for="name">Full name</label><input id="name" name="name" autocomplete="name">
+    <label for="email">Email</label><input id="email" name="email" type="email" autocomplete="email">
+    <label for="pw">Password</label><input id="pw" name="pw" type="password" autocomplete="new-password">
+    <button type="button" id="next">Next</button>
+  </fieldset>
+  <fieldset id="step2" hidden><legend>Step 2 of 2</legend>
+    <label for="country">Country</label>
+    <select id="country" name="country"><option value="">Choose one</option><option value="no">Norway</option><option value="uk">United Kingdom</option></select>
+    <label><input type="checkbox" id="terms" name="terms"> I agree to the terms</label>
+    <button type="submit" id="create">Create profile</button>
+  </fieldset>
+</form>
+<p id="status" role="status"></p>
+<script>
+  const $ = id => document.getElementById(id);
+  window.formLog = [];
+  for (const id of ['name', 'email', 'pw', 'country', 'terms'])
+    $(id).addEventListener('input', e => formLog.push(id + ':input:' + e.isTrusted));
+  $('next').addEventListener('click', e => {
+    formLog.push('next:click:' + e.isTrusted);
+    if (!$('name').value || !$('email').value.includes('@')) {
+      $('status').textContent = 'Please fill in your name and email';
+      return;
+    }
+    $('step1').hidden = true;
+    $('step2').hidden = false;
+  });
+  $('f').addEventListener('submit', e => {
+    e.preventDefault();
+    formLog.push('submit:' + e.isTrusted);
+    if (!$('terms').checked || !$('country').value) {
+      $('status').textContent = 'Please choose a country and accept the terms';
+      return;
+    }
+    const done = document.createElement('h2');
+    done.textContent = 'Profile created for ' + $('name').value;
+    document.body.appendChild(done);
+    document.title = 'Profile created';
+  });
+</script>
+</body></html>

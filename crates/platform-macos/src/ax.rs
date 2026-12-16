@@ -306,15 +306,32 @@ pub fn watch_app(pid: i32, router: Arc<EventRouter>) -> PlatformResult<StreamHan
     Ok(StreamHandle::new(move || drop(watch)))
 }
 
-/// Secure text fields of other apps' on-screen windows within `region`.
-pub fn secure_field_rects(region: Rect) -> PlatformResult<Vec<Rect>> {
-    ffi::ax_secure_rects(region.x, region.y, region.w, region.h)
-        .map(|v| {
-            v.into_iter()
-                .map(|r| Rect::new(r[0], r[1], r[2], r[3]))
-                .collect()
-        })
-        .ok_or_else(|| PlatformError::PermissionDenied("Accessibility".into()))
+/// Secure text fields that can show in a capture of `region`: those of
+/// other apps' on-screen windows within it or, for a capture of `window`
+/// alone (a CGWindowID), those of that window's app.
+pub fn secure_field_rects(region: Rect, window: Option<u32>) -> PlatformResult<Vec<Rect>> {
+    match ffi::ax_secure_rects(
+        [region.x, region.y, region.w, region.h],
+        window.unwrap_or(0),
+    ) {
+        Ok(v) => Ok(v
+            .into_iter()
+            .map(|r| Rect::new(r[0], r[1], r[2], r[3]))
+            .collect()),
+        Err(ffi::SecureRectsError::Unavailable)
+            if window.is_some() && crate::system::Permissions::current().accessibility =>
+        {
+            Err(PlatformError::NotFound(
+                "the window to capture is gone".into(),
+            ))
+        }
+        Err(ffi::SecureRectsError::Unavailable) => {
+            Err(PlatformError::PermissionDenied("Accessibility".into()))
+        }
+        Err(ffi::SecureRectsError::Unsettled) => Err(PlatformError::Backend(
+            "secure fields kept appearing while they were being listed".into(),
+        )),
+    }
 }
 
 /// The bridge's raw snapshot reply for `pid`: tests use it to prove what

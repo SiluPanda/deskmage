@@ -18,6 +18,15 @@ serde_json = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "rt", "rt-multi-thread", "macros", "io-util"] }
 clap = { workspace = true }
 
+# The real-device benchmark (`--device`): the macOS backends, the DevTools
+# client, Tier 0, and core's recording input (to prove a page action used
+# no OS input).
+[target.'cfg(target_os = "macos")'.dependencies]
+opendive-platform-macos = { workspace = true }
+opendive-cdp = { workspace = true }
+opendive-brain = { workspace = true }
+opendive-core = { workspace = true, features = ["testkit"] }
+
 [dev-dependencies]
 opendive-core = { workspace = true, features = ["testkit"] }
 proptest = { workspace = true }

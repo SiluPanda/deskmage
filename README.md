@@ -178,9 +178,26 @@ It records six clocks per turn:
 
 They are measured under several scenarios: a quiet screen, an animated banner, fan
 noise, a cough, and a mid-sentence pause. These numbers come from the simulator, with
-modelled platform latencies and synthetic audio. Phase 1's real-device measurements
-are in the test suites of `opendive-platform-macos` and `opendive-cdp`; BENCHMARKS.md
-collects them at the end of the phase.
+modelled platform latencies and synthetic audio.
+
+`--device` measures the real backends on a Mac instead. It acts only on
+`OpenDiveFixture` and a disposable headless Chrome:
+
+```sh
+cargo run --release -p opendive-bench -- --device --update-benchmarks-md BENCHMARKS.md
+```
+
+On an M4 with a 60 Hz display:
+
+| measurement | p90 |
+|---|---:|
+| semantic click (AXPress, the whole batch) | 13 ms |
+| two-step browser form over DevTools, one batch | 29 ms |
+| kill switch: second Esc → held keys released | 0.21 ms |
+| screenshot with secure fields blacked out | 58 ms |
+| overlay work per frame (p95) | 0.12 ms |
+
+BENCHMARKS.md has the full tables.
 
 ## Building the app
 

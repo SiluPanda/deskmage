@@ -637,25 +637,39 @@ public func od_ax_open_app(_ name: UnsafePointer<CChar>?, _ len: UnsafeMutablePo
 // MARK: - Secure fields (for screenshot masking)
 
 /// Writes up to `capacity` rects (x, y, w, h in global points) of secure
-/// text fields in on-screen windows of other processes that intersect the
-/// region; returns how many were found (may exceed `capacity`), or -1.
+/// text fields that can show in a capture of the region, and returns how
+/// many were found (may exceed `capacity`), or -1.
+///
+/// With `windowId` 0 that means every other process's on-screen window that
+/// intersects the region. A window-only capture (`windowId` set) shows that
+/// window alone, so only its app is walked; if the window is gone, -1, so
+/// the caller captures nothing rather than something unmasked.
 @_cdecl("od_ax_secure_rects")
 public func od_ax_secure_rects(
-    _ x: Double, _ y: Double, _ width: Double, _ height: Double,
+    _ x: Double, _ y: Double, _ width: Double, _ height: Double, _ windowId: UInt32,
     _ out: UnsafeMutablePointer<Double>?, _ capacity: Int32
 ) -> Int32 {
     guard AXIsProcessTrusted() else { return -1 }
     let region = CGRect(x: x, y: y, width: width, height: height)
-    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: AnyObject]] else {
-        return -1
-    }
     var pids = Set<pid_t>()
-    for info in list {
-        guard let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, pid != getpid(),
-            let b = info[kCGWindowBounds as String] as? NSDictionary,
-            let bounds = CGRect(dictionaryRepresentation: b as CFDictionary), bounds.intersects(region)
-        else { continue }
-        pids.insert(pid)
+    if windowId != 0 {
+        // Off-screen windows too: a window-only capture can show them.
+        guard let info = (CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(windowId))
+                as? [[String: AnyObject]])?.first,
+            let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
+        else { return -1 }
+        if pid != getpid() { pids.insert(pid) }
+    } else {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: AnyObject]]
+        else { return -1 }
+        for info in list {
+            guard let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, pid != getpid(),
+                let b = info[kCGWindowBounds as String] as? NSDictionary,
+                let bounds = CGRect(dictionaryRepresentation: b as CFDictionary), bounds.intersects(region)
+            else { continue }
+            pids.insert(pid)
+        }
     }
     var rects: [CGRect] = []
     for pid in pids {
