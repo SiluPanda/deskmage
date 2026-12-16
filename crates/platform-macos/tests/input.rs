@@ -109,6 +109,27 @@ async fn a_click_posted_to_one_app_lands_on_the_control_under_the_point() {
     );
 }
 
+/// opendive scrolls like the DOM: `dy > 0` is down, `dx > 0` is right.
+/// AppKit counts the other way, so the app sees the deltas negated.
+#[tokio::test(flavor = "multi_thread")]
+async fn scroll_deltas_follow_the_dom_convention() {
+    let f = Fixture::launch(120.0, 160.0, &["--no-banner"]).unwrap();
+    let input = MacInput::scoped_to(f.pid);
+    let inside = Point::new(f.frame.x + f.frame.w / 2.0, f.frame.y + f.frame.h / 2.0);
+    input.post_scroll(inside, 0, 40).unwrap();
+    assert!(
+        f.expect(|l| l == "event scroll dx=0 dy=-40 synthetic=1", WAIT)
+            .is_some(),
+        "dy > 0 scrolls down"
+    );
+    input.post_scroll(inside, 25, -30).unwrap();
+    assert!(
+        f.expect(|l| l == "event scroll dx=-25 dy=30 synthetic=1", WAIT)
+            .is_some(),
+        "dx > 0 scrolls right, dy < 0 up"
+    );
+}
+
 #[test]
 fn the_tap_reports_physical_and_synthetic_events_apart() {
     let f = Fixture::launch(40.0, 60.0, &["--no-banner"]).unwrap();

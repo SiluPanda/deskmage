@@ -10,13 +10,14 @@ rust-version = "1.88"
 authors = ["The opendive contributors"]
 
 [workspace.dependencies]
-# Internal crates are listed once a member depends on them (cdp and mcp join
-# the CLI in Phase 1; the Windows and Linux backends in Phase 4).
+# Internal crates are listed once a member depends on them (the Windows and
+# Linux backends join in Phase 4).
 opendive-core = { path = "crates/core", version = "0.1.0" }
 opendive-brain = { path = "crates/brain", version = "0.1.0" }
 opendive-bench = { path = "crates/bench", version = "0.1.0" }
 opendive-platform-macos = { path = "crates/platform-macos", version = "0.1.0" }
 opendive-cdp = { path = "crates/cdp", version = "0.1.0" }
+opendive-mcp = { path = "crates/mcp", version = "0.1.0" }
 
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"

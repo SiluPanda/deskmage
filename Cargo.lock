@@ -418,10 +418,12 @@ dependencies = [
  "opendive-bench",
  "opendive-brain",
  "opendive-core",
+ "opendive-mcp",
  "opendive-platform-macos",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -444,6 +446,8 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

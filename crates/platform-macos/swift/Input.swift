@@ -156,9 +156,15 @@ private func address(_ e: CGEvent, pid: Int32, at p: CGPoint) -> Int32 {
 
 /// A pixel-precise scroll-wheel event at a global point: 0 posted, -1 no
 /// event, -3 / -4 as for `address`.
+///
+/// opendive's convention is the DOM's: `dy > 0` scrolls down (towards the
+/// end of the content), `dx > 0` scrolls right. CGEvent wheels count the
+/// other way (positive = up / left), so both are negated here, the one
+/// place every scroll passes through.
 func postScroll(x: Double, y: Double, dx: Int32, dy: Int32, pid: Int32) -> Int32 {
+    let flip = { (v: Int32) -> Int32 in v == Int32.min ? Int32.max : -v }
     guard let e = CGEvent(scrollWheelEvent2Source: eventSource.value, units: .pixel,
-                          wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0)
+                          wheelCount: 2, wheel1: flip(dy), wheel2: flip(dx), wheel3: 0)
     else { return -1 }
     e.location = CGPoint(x: x, y: y)
     e.flags = heldFlags(pid)

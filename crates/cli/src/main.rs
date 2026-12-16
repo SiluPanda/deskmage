@@ -87,6 +87,13 @@ enum Cmd {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
+    /// Serve MCP on stdin/stdout, so other agents can use opendive. Tool
+    /// calls go to the running daemon, through its firewall.
+    Mcp {
+        /// The daemon's socket (default: the one `opendive daemon` uses).
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
     /// Run one batch and print its result and six clocks.
     Run {
         file: Option<PathBuf>,
@@ -219,6 +226,19 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
                 let _ = std::fs::remove_file(&path);
                 served.map_err(|e| e.to_string())
             })?;
+        }
+        Cmd::Mcp { socket } => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            let served = rt.block_on(opendive_cli::mcp::serve_stdio(
+                socket.unwrap_or_else(daemon::default_socket_path),
+            ));
+            // Stdin's reader thread cannot be interrupted: do not wait on it.
+            rt.shutdown_timeout(std::time::Duration::from_millis(100));
+            served.map_err(|e| e.to_string())?;
         }
         Cmd::Run { file, sim, mode } => {
             if !sim {

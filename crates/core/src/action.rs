@@ -193,6 +193,8 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<Target>,
     },
+    /// Scroll by points, as in the DOM: `dy > 0` scrolls down (towards the
+    /// end of the content), `dx > 0` scrolls right.
     Scroll {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<Target>,

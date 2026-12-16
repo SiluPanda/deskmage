@@ -7,6 +7,7 @@ pub mod check;
 pub mod daemon;
 pub mod doctor;
 pub mod inspect;
+pub mod mcp;
 
 use opendive_core::action::ExecMode;
 

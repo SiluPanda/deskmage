@@ -1,6 +1,6 @@
 [package]
 name = "opendive-mcp"
-description = "opendive Model Context Protocol support: strict JSON-RPC 2.0 codec (the MCP server and client land in Phase 1)"
+description = "opendive Model Context Protocol support: a dual-era (2026-07-28 and 2025) stdio MCP server and client over a strict JSON-RPC 2.0 codec"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,6 +11,11 @@ authors.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "io-util", "process", "time", "macros"] }
+tokio-util = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "io-util", "process", "time", "macros"] }
 
 [lints]
 workspace = true

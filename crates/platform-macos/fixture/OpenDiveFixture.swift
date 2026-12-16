@@ -13,6 +13,7 @@
 //   event value Password len=<n>        (never the password itself)
 //   event key down code=<kc> synthetic=<0|1>
 //   event mouse down at=<x>,<y> synthetic=<0|1>
+//   event scroll dx=<dx> dy=<dy> synthetic=<0|1>   (AppKit deltas: dy > 0 is up)
 //   event moved frame=<x>,<y>,<w>,<h>
 //
 // Frames are in global points with a top-left origin (CoreGraphics space).
@@ -178,6 +179,14 @@ final class Fixture: NSObject, NSApplicationDelegate, NSTableViewDataSource, NST
         monitors.append(
             NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged]) { e in
                 emit("event flags \(e.modifierFlags.intersection(.deviceIndependentFlagsMask).rawValue) synthetic=\(isSynthetic(e))")
+                return e
+            } as Any)
+        monitors.append(
+            NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel]) { e in
+                MainActor.assumeIsolated {
+                    emit(String(format: "event scroll dx=%.0f dy=%.0f synthetic=%d",
+                                e.scrollingDeltaX, e.scrollingDeltaY, isSynthetic(e)))
+                }
                 return e
             } as Any)
         monitors.append(

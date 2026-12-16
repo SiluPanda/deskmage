@@ -18,10 +18,19 @@ step, reporting each step as it finishes.
 It is a single Rust workspace plus a thin Swift bridge for the macOS APIs. There is no
 Python and no Electron.
 
-> **Status: Phase 0 of 4.** The engine, protocol, safety layer and benchmark harness
-> work and are tested, but they run against a *simulated* desktop. The native macOS
-> backend (screen capture, accessibility, input, overlay) is Phase 1 and has not landed
-> yet. See [PLAN.md](PLAN.md) for the roadmap.
+> **Status: Phase 1 of 4, in progress.** The engine, protocol and safety layer run
+> against a simulated desktop and, crate by crate, against the real Mac and a real
+> Chrome. The native pieces each pass tests against `OpenDiveFixture`, a native test
+> app, or a disposable headless Chrome:
+>
+> - accessibility and input;
+> - capture with secure-field masking;
+> - OCR;
+> - the overlay and its review card;
+> - the DevTools backend.
+>
+> `opendive daemon` still needs `--sim`: wiring the native backends into it is the
+> next step. See [PLAN.md](PLAN.md) for the roadmap.
 
 ## What works today
 
@@ -29,11 +38,11 @@ Python and no Electron.
 |---|---|
 | `opendive-core` | **Phase 0 complete.** Everything that decides or acts on the screen: the protocol v1.0 state machine, the micro-batch runner and the safety layer. See [Inside opendive-core](#inside-opendive-core). |
 | `opendive-bench` | **Phase 0 complete.** A deterministic simulated desktop and synthetic audio. It runs the 6-clock benchmark that writes [BENCHMARKS.md](BENCHMARKS.md). |
-| `opendive-cli` | **Working.** The `opendive` binary: `doctor`, `check`, `firewall`, `run --sim`, `daemon --sim`. |
-| `opendive-brain` | **Foundation.** A streaming plan parser: each action runs the moment its JSON object closes. It is chunking-invariant (property-tested) and strict about bad input. The planner itself is Phase 2. |
-| `opendive-platform-macos` | **Started.** The Swift 6.3 bridge builds and links through `build.rs` and reports permissions and displays. Capture, accessibility, input, Vision OCR and the overlay are Phase 1. |
-| `opendive-cdp` | **Foundation.** Validates a local Chromium DevTools endpoint: loopback only, with tricks like `0x7f.1`, `127.1` and userinfo rejected. A strict wire codec. The live connection is Phase 1. |
-| `opendive-mcp` | **Foundation.** A strict JSON-RPC 2.0 codec. The MCP server and client are Phase 1. |
+| `opendive-cli` | **Working.** The `opendive` binary: `doctor`, `check`, `firewall`, `run --sim`, `daemon --sim`, and `mcp`, an MCP server in front of the daemon. |
+| `opendive-brain` | **Tier 0 and skills done; the planner is Phase 2.** Three parts. A streaming plan parser that runs each action the moment its JSON object closes; it is chunking-invariant (property-tested). The Tier 0 grammar, which turns 33 kinds of command ("scroll down a lot", "new tab", "open github.com", "press command shift t") into actions in microseconds, with no model call. It also tells a partial transcript whether to keep listening. A [SKILL.md](https://agentskills.io/specification) loader with progressive disclosure, which never reads outside a skill's directory. |
+| `opendive-platform-macos` | **Phase 1, tested on real macOS.** The Swift 6.3 bridge. Accessibility snapshots and semantic actions. Input scoped to one app and tagged as synthetic. The event-tap kill switch and mouse yield. ScreenCaptureKit capture that blacks out secure fields before the pixels leave it. Vision OCR. The click-through overlay with its review card. |
+| `opendive-cdp` | **Phase 1, tested on Chrome 159.** A live DevTools client and page backend: accessibility snapshots, hit-tested trusted clicks, and text input. It attaches only to a validated loopback endpoint or to a disposable headless Chrome that it launches with a temporary profile. |
+| `opendive-mcp` | **Phase 1.** An MCP server and client over stdio, speaking the current revision (2026-07-28) and the 2025 revisions, with cancellation and progress. |
 | `opendive-platform-win`, `opendive-platform-linux` | **Placeholders for Phase 4.** Every capability reports `Unsupported`; none pretends to work. |
 
 ### Inside `opendive-core`
@@ -78,6 +87,25 @@ echo '[{"op":"press","target":{"label":"New Note"}}]' \
 
 The daemon speaks newline-delimited JSON over a Unix socket that only your user can
 reach. [PROTOCOL.md](PROTOCOL.md) documents every message.
+
+### From an MCP client
+
+`opendive mcp` serves [MCP](https://modelcontextprotocol.io) on stdio. Register it with
+your client like this:
+
+```json
+{ "mcpServers": { "opendive": { "command": "/path/to/opendive", "args": ["mcp"] } } }
+```
+
+It offers three tools:
+
+- `observe`: the screen as elements with refs;
+- `run_batch`: 1–64 actions, with progress per step;
+- `guide_highlight`: point at something without acting.
+
+The tools forward to the running daemon, so an agent's actions meet the same firewall
+as yours. A Red action waits for a human to approve it on screen, and the agent has no
+way to approve it. Cancelling a call aborts its batch.
 
 ## Safety is code, not a prompt
 
@@ -139,9 +167,10 @@ It records six clocks per turn:
 - `done`
 
 They are measured under several scenarios: a quiet screen, an animated banner, fan
-noise, a cough, and a mid-sentence pause. Phase 0 numbers come from the simulator, with
-modelled platform latencies and synthetic audio. Real-device numbers arrive with
-Phase 1.
+noise, a cough, and a mid-sentence pause. These numbers come from the simulator, with
+modelled platform latencies and synthetic audio. Phase 1's real-device measurements
+are in the test suites of `opendive-platform-macos` and `opendive-cdp`; BENCHMARKS.md
+collects them at the end of the phase.
 
 ## Development
 
@@ -153,7 +182,8 @@ cargo fmt --all --check
 
 `crates/bench/tests/workspace_policy.rs` enforces two project rules:
 
-- **No blind sleeps.** No `sleep(` anywhere outside the simulator.
+- **No blind sleeps.** No `sleep(` anywhere outside the simulator. A deadline raced
+  against an event (`sleep_until` in a `select!`) is allowed.
 - **`unsafe` is confined.** It may appear only in `crates/platform-macos/src/ffi.rs`,
   and every block there needs a `SAFETY:` comment.
 

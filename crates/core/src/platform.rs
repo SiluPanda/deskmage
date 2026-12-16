@@ -167,7 +167,8 @@ pub enum ElementOp {
     SetValue(String),
     /// Insert text at the element's caret (`AXSelectedText` / `Input.insertText`).
     InsertText(String),
-    /// Scroll the element's scroll container.
+    /// Scroll the element's scroll container (`dy > 0` down, `dx > 0`
+    /// right, as in the DOM).
     ScrollBy { dx: i32, dy: i32 },
     /// Bring the element's window to the front.
     Raise,

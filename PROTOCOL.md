@@ -187,7 +187,7 @@ until a human re-arms the daemon.
 | `set_value` | `target`, `value` |
 | `type` | `text`, *`clear_first`*, *`target`* (default: the focused element) |
 | `key` | `combo` (`"Return"`, `"cmd+shift+t"`, …), *`target`* |
-| `scroll` | *`target`*, *`dx`*, *`dy`* |
+| `scroll` | *`target`*, *`dx`*, *`dy`*: points, as in the DOM: `dy > 0` scrolls down (towards the end), `dx > 0` scrolls right |
 | `drag` | `from`, `to`, *`modifiers`*, *`duration_ms`* (default 300) |
 | `wait_for` | *`any`*, *`all`*, `timeout_ms` |
 | `expect` | *`any`*, *`all`*, *`timeout_ms`* (default 250) |
