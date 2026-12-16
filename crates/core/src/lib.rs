@@ -1,0 +1,42 @@
+//! # opendive-core
+//!
+//! The platform-independent heart of opendive:
+//!
+//! * [`token`] / [`snapshot`] — snapshot-bound element tokens (`s<gen>:<idx>`)
+//!   with explicit staleness and invalidation;
+//! * [`action`] — the strict micro-batch schema;
+//! * [`firewall`] — the deterministic Green/Yellow/Red risk firewall;
+//! * [`gate`] — human confirmation bound to exact action fingerprints;
+//! * [`input`] / [`sovereignty`] — fusible tracked input, Esc×2 kill switch
+//!   and physical-mouse yield;
+//! * [`privacy`] — type-enforced secure-field masking;
+//! * [`frame`] / [`events`] — dirty-tile diffing, busy-region suppression and
+//!   the event bus that drives `wait_for` / `expect`;
+//! * [`endpoint`] — noise-robust voice endpointing;
+//! * [`runner`] — the micro-batch runner;
+//! * [`protocol`] — the versioned NDJSON client protocol;
+//! * [`telemetry`] — 6-clock JSONL telemetry;
+//! * [`platform`] — the cross-OS traits backends implement.
+
+#![forbid(unsafe_code)]
+
+pub mod action;
+pub mod endpoint;
+pub mod events;
+pub mod firewall;
+pub mod frame;
+pub mod gate;
+pub mod geometry;
+pub mod input;
+pub mod keys;
+pub mod platform;
+pub mod privacy;
+pub mod protocol;
+pub mod runner;
+pub mod snapshot;
+pub mod sovereignty;
+pub mod telemetry;
+pub mod token;
+
+/// Crate version (also reported in the protocol `welcome`).
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

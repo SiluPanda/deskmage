@@ -1,0 +1,4 @@
+# The Swift bridge targets macOS 14+; keep rustc's object files consistent with it
+# so the linker does not warn about mixed deployment targets.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "14.0"

@@ -1,0 +1,690 @@
+//! Cross-OS platform traits.
+//!
+//! The core never calls an OS API directly. Each backend crate
+//! (`opendive-platform-macos`, `-win`, `-linux`) and the browser bridge
+//! (`opendive-cdp`) implements these traits; the offline benchmark implements
+//! them over a simulated desktop. A capability a backend does not have is
+//! reported as [`PlatformError::Unsupported`], never faked.
+//!
+//! * [`PlatformAccessibility`] — semantic element trees (AX / UIA / AT-SPI2,
+//!   or a browser's DOM/a11y tree over CDP), background element actions,
+//!   live re-reads for dispatch-time validation, and workspace operations.
+//! * [`PlatformInput`] — synthetic keyboard/mouse posting (system-wide or to
+//!   one process) and the physical-input watchdog tap.
+//! * [`PlatformCapture`] — low-res luma frame stream for dirty-rect gating,
+//!   masked screenshots, on-device OCR.
+//! * [`PlatformAudio`] — echo-cancelled microphone capture.
+//! * [`PlatformOverlay`] — click-through overlay (pill, companion cursor,
+//!   highlights, review card).
+
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::action::MouseButton;
+use crate::events::EventRouter;
+use crate::geometry::{DisplayInfo, Point, Rect};
+use crate::keys::{Key, Modifiers};
+use crate::privacy::{MaskedFrame, SecureFieldMask};
+use crate::snapshot::{AppContext, NativeHandle, RawSnapshot, Role};
+use crate::sovereignty::RawInputEvent;
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum PlatformError {
+    #[error("permission missing: {0}")]
+    PermissionDenied(String),
+    #[error("not supported by this backend: {0}")]
+    Unsupported(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("element is gone")]
+    ElementGone,
+    #[error("operation timed out: {0}")]
+    Timeout(String),
+    #[error("backend error: {0}")]
+    Backend(String),
+}
+
+impl PlatformError {
+    pub fn unsupported(what: impl Into<String>) -> Self {
+        PlatformError::Unsupported(what.into())
+    }
+}
+
+pub type PlatformResult<T> = Result<T, PlatformError>;
+/// Boxed future returned by async platform methods (object-safe traits).
+pub type PlatformFuture<'a, T> = Pin<Box<dyn Future<Output = PlatformResult<T>> + Send + 'a>>;
+
+/// Where synthetic keyboard input goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyDest {
+    /// System-wide HID stream (the frontmost app receives it).
+    Hid,
+    /// Directly to one process, without activating it (background mode).
+    Pid(i32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseEventKind {
+    Move,
+    Down(MouseButton),
+    Up(MouseButton),
+    Drag(MouseButton),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MouseEvent {
+    pub kind: MouseEventKind,
+    pub at: Point,
+    pub click_count: u8,
+    pub modifiers: Modifiers,
+}
+
+/// Stops a stream/tap/observer when dropped.
+pub struct StreamHandle(Option<Box<dyn FnOnce() + Send>>);
+
+impl StreamHandle {
+    pub fn new(stop: impl FnOnce() + Send + 'static) -> Self {
+        Self(Some(Box::new(stop)))
+    }
+
+    /// A handle with nothing to stop.
+    pub fn noop() -> Self {
+        Self(None)
+    }
+
+    pub fn stop(mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
+
+impl Drop for StreamHandle {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
+
+impl fmt::Debug for StreamHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("StreamHandle")
+    }
+}
+
+/// Live facts about one element, read at dispatch time.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LiveElement {
+    pub role: Role,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    pub frame: Rect,
+    pub enabled: bool,
+    pub focused: bool,
+    pub secure: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_label: Option<String>,
+    /// Web only: `autocomplete` attribute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autocomplete: Option<String>,
+    /// Web only: `<input type>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_type: Option<String>,
+    pub identity: u64,
+    pub handle: NativeHandle,
+    pub app: AppContext,
+}
+
+impl LiveElement {
+    pub fn firewall_info(&self) -> crate::firewall::ElementInfo {
+        crate::firewall::ElementInfo {
+            role: self.role.clone(),
+            label: self.label.clone(),
+            secure: self.secure,
+            parent_label: self.parent_label.clone(),
+            autocomplete: self.autocomplete.clone(),
+            input_type: self.input_type.clone(),
+        }
+    }
+}
+
+/// Semantic element operations (no pointer, no focus stealing).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ElementOp {
+    /// `AXPress` / DOM click.
+    Press,
+    /// Give keyboard focus to the element.
+    Focus,
+    /// Replace the value (`AXValue` / DOM value + input events).
+    SetValue(String),
+    /// Insert text at the element's caret (`AXSelectedText` / `Input.insertText`).
+    InsertText(String),
+    /// Scroll the element's scroll container.
+    ScrollBy { dx: i32, dy: i32 },
+    /// Bring the element's window to the front.
+    Raise,
+}
+
+/// What to observe.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ObserveScope {
+    /// Specific process; `None` = the frontmost application.
+    pub pid: Option<i32>,
+    /// Maximum tree depth to walk.
+    pub max_depth: Option<u32>,
+    /// Only on-screen (visible) elements.
+    pub visible_only: bool,
+}
+
+/// Semantic tree backend: OS accessibility, browser CDP, or the simulator.
+pub trait PlatformAccessibility: Send + Sync {
+    /// Human-readable backend name ("macos-ax", "cdp", "sim").
+    fn name(&self) -> &'static str;
+
+    /// Walk the element tree(s) in scope.
+    fn snapshot<'a>(&'a self, scope: &'a ObserveScope) -> PlatformFuture<'a, Vec<RawSnapshot>>;
+
+    /// Re-read one element now.
+    fn read_live(&self, handle: NativeHandle) -> PlatformFuture<'_, LiveElement>;
+
+    /// Perform a semantic operation on an element.
+    fn perform(&self, handle: NativeHandle, op: ElementOp) -> PlatformFuture<'_, ()>;
+
+    /// The focused element of the frontmost app, if any.
+    fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>>;
+
+    /// The element under a global point.
+    fn hit_test(&self, at: Point) -> PlatformFuture<'_, Option<LiveElement>>;
+
+    /// The frontmost application (and page, for browser backends).
+    fn frontmost(&self) -> PlatformFuture<'_, AppContext>;
+
+    /// Launch/activate an application by name or bundle id.
+    fn open_app<'a>(&'a self, name: &'a str) -> PlatformFuture<'a, AppContext> {
+        Box::pin(async move {
+            Err(PlatformError::unsupported(format!(
+                "open_app({name}) on {}",
+                self.name()
+            )))
+        })
+    }
+
+    /// Navigate (browser backends) or open a URL with its default handler.
+    fn navigate<'a>(&'a self, url: &'a str) -> PlatformFuture<'a, ()> {
+        Box::pin(async move {
+            Err(PlatformError::unsupported(format!(
+                "navigate({url}) on {}",
+                self.name()
+            )))
+        })
+    }
+
+    /// Start pushing change notifications for `pid` into the router.
+    fn watch(&self, _pid: i32, _router: Arc<EventRouter>) -> PlatformResult<StreamHandle> {
+        Err(PlatformError::unsupported(format!(
+            "watch on {}",
+            self.name()
+        )))
+    }
+}
+
+/// Handler for raw physical-input events. Called on the tap thread; must not
+/// block.
+pub type RawEventHandler = Box<dyn FnMut(&RawInputEvent) + Send>;
+
+/// Synthetic input + the physical-input watchdog.
+pub trait PlatformInput: Send + Sync {
+    fn post_key(&self, key: Key, down: bool, dest: KeyDest) -> PlatformResult<()>;
+    /// Type unicode text without key mapping (no modifiers involved).
+    fn post_text(&self, text: &str, dest: KeyDest) -> PlatformResult<()>;
+    fn post_mouse(&self, ev: MouseEvent) -> PlatformResult<()>;
+    fn post_scroll(&self, at: Point, dx: i32, dy: i32) -> PlatformResult<()>;
+    fn cursor_position(&self) -> PlatformResult<Point>;
+
+    /// Install the physical-input tap; every raw event is passed to
+    /// `handler` (tagged synthetic or not).
+    fn watch_physical_input(&self, _handler: RawEventHandler) -> PlatformResult<StreamHandle> {
+        Err(PlatformError::unsupported("physical input tap"))
+    }
+}
+
+/// Frame-stream configuration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CaptureConfig {
+    pub display_id: Option<u32>,
+    /// Restrict capture to one window (e.g. a fixture app in tests).
+    pub window_id: Option<u32>,
+    /// Long side of the analysis frame in pixels.
+    pub analysis_width: u32,
+    pub max_fps: u32,
+    /// Bundle ids whose windows are excluded at the compositor.
+    pub exclude_bundle_ids: Vec<String>,
+}
+
+impl Default for CaptureConfig {
+    fn default() -> Self {
+        Self {
+            display_id: None,
+            window_id: None,
+            analysis_width: 256,
+            max_fps: 30,
+            exclude_bundle_ids: crate::firewall::CREDENTIAL_STORE_APPS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OcrText {
+    pub text: String,
+    pub confidence: f32,
+    /// Global points.
+    pub frame: Rect,
+}
+
+/// Screen capture and perception.
+pub trait PlatformCapture: Send + Sync {
+    fn displays(&self) -> PlatformResult<Vec<DisplayInfo>>;
+
+    /// Stream low-res luma frames into `router.frame()` until the handle drops.
+    fn start_frames(
+        &self,
+        cfg: CaptureConfig,
+        router: Arc<EventRouter>,
+    ) -> PlatformResult<StreamHandle>;
+
+    /// Capture a region; the result is masked by construction.
+    fn screenshot<'a>(
+        &'a self,
+        region: Rect,
+        mask: &'a SecureFieldMask,
+    ) -> PlatformFuture<'a, MaskedFrame>;
+
+    /// On-device OCR over an already-masked frame.
+    fn recognize_text<'a>(&'a self, _frame: &'a MaskedFrame) -> PlatformFuture<'a, Vec<OcrText>> {
+        Box::pin(async { Err(PlatformError::unsupported("ocr")) })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioConfig {
+    pub sample_rate: u32,
+    /// Hardware echo cancellation / noise suppression.
+    pub voice_processing: bool,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            sample_rate: 16_000,
+            voice_processing: true,
+        }
+    }
+}
+
+/// Mono f32 sample sink, called from the audio thread.
+pub type AudioSink = Box<dyn FnMut(&[f32]) + Send>;
+
+/// Echo-cancelled microphone capture.
+pub trait PlatformAudio: Send + Sync {
+    fn start_capture(&self, cfg: AudioConfig, sink: AudioSink) -> PlatformResult<StreamHandle>;
+}
+
+/// Overlay execution mode shown on the pill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PillMode {
+    Idle,
+    Listening,
+    Thinking,
+    Guide,
+    Act,
+    Review,
+    Paused,
+    Stopped,
+}
+
+/// Red-tier review card contents.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReviewCard {
+    pub request_id: u64,
+    pub title: String,
+    pub detail: String,
+    /// Spotlight on the exact target.
+    pub target: Option<Rect>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum OverlayCommand {
+    Pill {
+        mode: PillMode,
+        text: String,
+    },
+    Cursor {
+        at: Point,
+        visible: bool,
+    },
+    Highlight {
+        id: u32,
+        rect: Rect,
+        label: Option<String>,
+    },
+    ClearHighlights,
+    Review {
+        card: Option<ReviewCard>,
+    },
+}
+
+/// Human decision on a review card, as reported by the overlay. Produced
+/// only from physical (non-synthetic) clicks on the card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewDecision {
+    Continue(u64),
+    Cancel(u64),
+}
+
+pub type ReviewHandler = Box<dyn Fn(ReviewDecision) + Send + Sync>;
+
+/// Click-through overlay.
+pub trait PlatformOverlay: Send + Sync {
+    fn apply(&self, cmd: OverlayCommand) -> PlatformResult<()>;
+
+    /// Screen regions synthetic input must never click (the review card).
+    fn guard_rects(&self) -> Vec<Rect>;
+
+    /// Register for review-card decisions.
+    fn on_review(&self, _handler: ReviewHandler) -> PlatformResult<()> {
+        Err(PlatformError::unsupported("review card"))
+    }
+}
+
+/// The backend for a platform whose implementation has not landed yet.
+/// Every capability reports [`PlatformError::Unsupported`] naming the
+/// platform, so an unfinished backend can never appear to act.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnsupportedPlatform {
+    pub platform: &'static str,
+}
+
+impl UnsupportedPlatform {
+    fn err(&self, what: &str) -> PlatformError {
+        PlatformError::Unsupported(format!(
+            "{what} is not implemented on {} yet",
+            self.platform
+        ))
+    }
+}
+
+impl PlatformAccessibility for UnsupportedPlatform {
+    fn name(&self) -> &'static str {
+        self.platform
+    }
+    fn snapshot<'a>(&'a self, _scope: &'a ObserveScope) -> PlatformFuture<'a, Vec<RawSnapshot>> {
+        Box::pin(async move { Err(self.err("accessibility snapshots")) })
+    }
+    fn read_live(&self, _handle: NativeHandle) -> PlatformFuture<'_, LiveElement> {
+        Box::pin(async move { Err(self.err("accessibility reads")) })
+    }
+    fn perform(&self, _handle: NativeHandle, _op: ElementOp) -> PlatformFuture<'_, ()> {
+        Box::pin(async move { Err(self.err("element actions")) })
+    }
+    fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {
+        Box::pin(async move { Err(self.err("focus queries")) })
+    }
+    fn hit_test(&self, _at: Point) -> PlatformFuture<'_, Option<LiveElement>> {
+        Box::pin(async move { Err(self.err("hit testing")) })
+    }
+    fn frontmost(&self) -> PlatformFuture<'_, AppContext> {
+        Box::pin(async move { Err(self.err("frontmost-app queries")) })
+    }
+    fn open_app<'a>(&'a self, _name: &'a str) -> PlatformFuture<'a, AppContext> {
+        Box::pin(async move { Err(self.err("opening apps")) })
+    }
+    fn navigate<'a>(&'a self, _url: &'a str) -> PlatformFuture<'a, ()> {
+        Box::pin(async move { Err(self.err("navigation")) })
+    }
+    fn watch(&self, _pid: i32, _router: Arc<EventRouter>) -> PlatformResult<StreamHandle> {
+        Err(self.err("accessibility notifications"))
+    }
+}
+
+impl PlatformInput for UnsupportedPlatform {
+    fn post_key(&self, _key: Key, _down: bool, _dest: KeyDest) -> PlatformResult<()> {
+        Err(self.err("keyboard input"))
+    }
+    fn post_text(&self, _text: &str, _dest: KeyDest) -> PlatformResult<()> {
+        Err(self.err("text input"))
+    }
+    fn post_mouse(&self, _ev: MouseEvent) -> PlatformResult<()> {
+        Err(self.err("mouse input"))
+    }
+    fn post_scroll(&self, _at: Point, _dx: i32, _dy: i32) -> PlatformResult<()> {
+        Err(self.err("scrolling"))
+    }
+    fn cursor_position(&self) -> PlatformResult<Point> {
+        Err(self.err("cursor queries"))
+    }
+    fn watch_physical_input(&self, _handler: RawEventHandler) -> PlatformResult<StreamHandle> {
+        Err(self.err("the physical-input tap"))
+    }
+}
+
+impl PlatformCapture for UnsupportedPlatform {
+    fn displays(&self) -> PlatformResult<Vec<DisplayInfo>> {
+        Err(self.err("display queries"))
+    }
+    fn start_frames(
+        &self,
+        _cfg: CaptureConfig,
+        _router: Arc<EventRouter>,
+    ) -> PlatformResult<StreamHandle> {
+        Err(self.err("screen capture"))
+    }
+    fn screenshot<'a>(
+        &'a self,
+        _region: Rect,
+        _mask: &'a SecureFieldMask,
+    ) -> PlatformFuture<'a, MaskedFrame> {
+        Box::pin(async move { Err(self.err("screenshots")) })
+    }
+    fn recognize_text<'a>(&'a self, _frame: &'a MaskedFrame) -> PlatformFuture<'a, Vec<OcrText>> {
+        Box::pin(async move { Err(self.err("OCR")) })
+    }
+}
+
+impl PlatformAudio for UnsupportedPlatform {
+    fn start_capture(&self, _cfg: AudioConfig, _sink: AudioSink) -> PlatformResult<StreamHandle> {
+        Err(self.err("audio capture"))
+    }
+}
+
+impl PlatformOverlay for UnsupportedPlatform {
+    fn apply(&self, _cmd: OverlayCommand) -> PlatformResult<()> {
+        Err(self.err("the overlay"))
+    }
+    fn guard_rects(&self) -> Vec<Rect> {
+        Vec::new()
+    }
+    fn on_review(&self, _handler: ReviewHandler) -> PlatformResult<()> {
+        Err(self.err("the review card"))
+    }
+}
+
+/// Extract candidate readings of the line a terminal would execute from the
+/// text of its focused text area: the last non-empty line, plus that line
+/// with common shell prompt prefixes removed. The firewall classifies every
+/// candidate and keeps the worst.
+pub fn terminal_line_candidates(buffer: &str) -> Vec<String> {
+    let Some(last) = buffer.lines().rev().find(|l| !l.trim().is_empty()) else {
+        return Vec::new();
+    };
+    let mut out = vec![last.to_string()];
+    for prompt in ["$ ", "% ", "# ", "> ", "❯ ", "➜ ", "λ "] {
+        if let Some(i) = last.rfind(prompt) {
+            let rest = last[i + prompt.len()..].to_string();
+            if !out.contains(&rest) {
+                out.push(rest);
+            }
+        }
+        if let Some(i) = last.find(prompt) {
+            let rest = last[i + prompt.len()..].to_string();
+            if !out.contains(&rest) {
+                out.push(rest);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Poll a future that must already be complete.
+    fn ready<T>(mut f: PlatformFuture<'_, T>) -> PlatformResult<T> {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match f.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(r) => r,
+            std::task::Poll::Pending => panic!("an unsupported backend never waits"),
+        }
+    }
+
+    #[test]
+    fn unsupported_platform_reports_every_capability_as_unsupported() {
+        use crate::events::EventRouter;
+        use crate::frame::FramePipeline;
+        use crate::privacy::{PixelFormat, RawFrame};
+        use crate::snapshot::SnapshotRegistry;
+
+        let p = UnsupportedPlatform { platform: "plan9" };
+        let router = || {
+            EventRouter::new(
+                Arc::new(std::sync::Mutex::new(SnapshotRegistry::new())),
+                FramePipeline::default(),
+            )
+        };
+        let mask = SecureFieldMask::new();
+        let frame = mask.apply(
+            RawFrame::new(
+                1,
+                1,
+                1,
+                PixelFormat::Luma8,
+                vec![0],
+                Rect::new(0.0, 0.0, 1.0, 1.0),
+            )
+            .unwrap(),
+        );
+        let check = |r: PlatformResult<()>, what: &str| match r {
+            Err(PlatformError::Unsupported(m)) => assert!(m.contains("plan9"), "{what}: {m}"),
+            other => panic!("{what}: {other:?}"),
+        };
+        assert_eq!(PlatformAccessibility::name(&p), "plan9");
+        check(
+            ready(p.snapshot(&ObserveScope::default())).map(drop),
+            "snapshot",
+        );
+        check(ready(p.read_live(NativeHandle(1))).map(drop), "read_live");
+        check(
+            ready(p.perform(NativeHandle(1), ElementOp::Press)),
+            "perform",
+        );
+        check(ready(p.focused()).map(drop), "focused");
+        check(
+            ready(p.hit_test(Point::new(1.0, 1.0))).map(drop),
+            "hit_test",
+        );
+        check(ready(p.frontmost()).map(drop), "frontmost");
+        check(ready(p.open_app("Notes")).map(drop), "open_app");
+        check(ready(p.navigate("https://example.com")), "navigate");
+        check(p.watch(1, router()).map(drop), "watch");
+        check(
+            p.post_key(
+                Key::Named(crate::keys::NamedKey::Return),
+                true,
+                KeyDest::Hid,
+            ),
+            "post_key",
+        );
+        check(p.post_text("x", KeyDest::Pid(1)), "post_text");
+        let ev = MouseEvent {
+            kind: MouseEventKind::Move,
+            at: Point::new(0.0, 0.0),
+            click_count: 1,
+            modifiers: Modifiers::default(),
+        };
+        check(p.post_mouse(ev), "post_mouse");
+        check(p.post_scroll(Point::new(0.0, 0.0), 0, 1), "post_scroll");
+        check(p.cursor_position().map(drop), "cursor_position");
+        check(
+            p.watch_physical_input(Box::new(|_| {})).map(drop),
+            "watch_physical_input",
+        );
+        check(p.displays().map(drop), "displays");
+        check(
+            p.start_frames(CaptureConfig::default(), router()).map(drop),
+            "start_frames",
+        );
+        check(
+            ready(p.screenshot(Rect::new(0.0, 0.0, 1.0, 1.0), &mask)).map(drop),
+            "screenshot",
+        );
+        check(ready(p.recognize_text(&frame)).map(drop), "recognize_text");
+        check(
+            p.start_capture(AudioConfig::default(), Box::new(|_| {}))
+                .map(drop),
+            "start_capture",
+        );
+        check(p.apply(OverlayCommand::ClearHighlights), "apply");
+        check(p.on_review(Box::new(|_| {})), "on_review");
+        assert!(p.guard_rects().is_empty());
+    }
+
+    #[test]
+    fn stream_handle_stops_once() {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let s = stopped.clone();
+        let h = StreamHandle::new(move || assert!(!s.swap(true, Ordering::SeqCst)));
+        drop(h);
+        assert!(stopped.load(Ordering::SeqCst));
+        let s2 = Arc::new(AtomicBool::new(false));
+        let s3 = s2.clone();
+        StreamHandle::new(move || s3.store(true, Ordering::SeqCst)).stop();
+        assert!(s2.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn terminal_candidates() {
+        let buf = "Last login: Mon\nuser@mac ~ % ls\nfile\nuser@mac ~ % rm -rf build\n\n";
+        let c = terminal_line_candidates(buf);
+        assert_eq!(c[0], "user@mac ~ % rm -rf build");
+        assert!(c.contains(&"rm -rf build".to_string()));
+        assert!(terminal_line_candidates("   \n").is_empty());
+        // A prompt-like sequence inside the command also yields the
+        // conservative reading.
+        let c = terminal_line_candidates("$ echo '$ ' && rm -rf x");
+        assert!(c.contains(&"echo '$ ' && rm -rf x".to_string()));
+    }
+
+    #[test]
+    fn overlay_commands_serialize_tagged() {
+        let c = OverlayCommand::Pill {
+            mode: PillMode::Act,
+            text: "Clicking Send".into(),
+        };
+        let s = serde_json::to_string(&c).unwrap();
+        assert_eq!(s, r#"{"cmd":"pill","mode":"act","text":"Clicking Send"}"#);
+    }
+}

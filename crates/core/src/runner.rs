@@ -1,0 +1,2226 @@
+//! Micro-batch runner.
+//!
+//! For every step the runner:
+//!
+//! 1. resolves the target against **live** state — a token must resolve in
+//!    the current generation, not be invalidated, and still match its
+//!    snapshot role/frame/label when re-read (otherwise the batch diverges);
+//!    a label target is looked up in the snapshot, re-observed once if
+//!    missing, and must be unambiguous;
+//! 2. classifies the action with the deterministic [`Firewall`] using the
+//!    live element, app, URL, focused field and terminal line;
+//! 3. for Red, pauses on the human [`ConfirmationGate`]; the approval must
+//!    carry this request's id and fingerprint, and the target is re-read and
+//!    re-fingerprinted before dispatch;
+//! 4. waits while the human has the pointer (Drive mode), then dispatches
+//!    through [`SafeInput`] (fusible, tracked) or a semantic backend op;
+//! 5. synchronizes on events only: AX/CDP notifications and frame-diff
+//!    settle, each with an explicit deadline. There are no blind sleeps; the
+//!    only timer that is not a deadline is the 120 Hz drag-motion pacing.
+//!
+//! Any divergence stops the batch and returns a fresh observation plus the
+//! delta from the batch's starting snapshot so the planner can re-plan.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::{Serialize, Serializer};
+use thiserror::Error;
+use tokio::sync::{broadcast, mpsc};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use crate::action::{
+    Action, Batch, Condition, ElementQuerySpec, ExecMode, MAX_BATCH_LEN, PointSpec, Target,
+    check_action_mode,
+};
+use crate::events::{EventRouter, UiEvent, UiEventKind};
+use crate::firewall::normalize::normalize_label;
+use crate::firewall::{
+    ActionContext, ElementInfo, Firewall, RiskTier, TERMINAL_APPS, TerminalLine, Verdict,
+};
+use crate::frame::{BusyConfig, FrameDiffConfig, FramePipeline, TileSet};
+use crate::gate::{
+    ApprovalProof, ConfirmationGate, ConfirmationRequest, Fingerprint, HumanDecision,
+    TargetIdentity,
+};
+use crate::geometry::{NormPoint, Point, Rect};
+use crate::input::{InputError, SafeInput};
+use crate::keys::{Key, KeyCombo, Modifier, Modifiers, NamedKey};
+use crate::platform::{
+    ElementOp, KeyDest, LiveElement, ObserveScope, OverlayCommand, PillMode, PlatformAccessibility,
+    PlatformError, PlatformInput, PlatformOverlay, ReviewCard, terminal_line_candidates,
+};
+use crate::snapshot::{
+    AppContext, Element, ElementSource, RawElement, RawSnapshot, Role, Snapshot, SnapshotDelta,
+    SnapshotRegistry, TokenError, diff, label_matches,
+};
+use crate::sovereignty::{
+    AbortCause, HumanSovereignty, KillSwitch, SovereigntyConfig, YieldControl,
+};
+use crate::telemetry::{Clock, TurnClocks};
+use crate::token::ElementToken;
+
+#[derive(Clone, Debug)]
+pub struct EngineConfig {
+    /// Global-point rectangle normalized points refer to (primary display).
+    pub screen: Rect,
+    /// Live frame may differ from the snapshot by this much (points).
+    pub frame_tolerance_pt: f64,
+    /// Settled after this many quiet frames following an observed change…
+    pub settle_quiet_after_change: u32,
+    /// …or this many quiet frames when nothing changed at all.
+    pub settle_quiet_no_change: u32,
+    /// After the last input action, wait (at most this long) for the UI to
+    /// settle to record the `ui_settled` clock. `None` skips it.
+    pub final_settle_timeout: Option<Duration>,
+    /// How long a Red confirmation may stay pending before it is denied.
+    pub confirm_timeout: Duration,
+    /// Drag motion pacing.
+    pub drag_hz: u32,
+    /// How long `open_app` waits for the app to become frontmost (cold
+    /// launches take seconds).
+    pub app_activation_timeout: Duration,
+    pub sovereignty: SovereigntyConfig,
+    /// Frame differencing and busy-region suppression.
+    pub frame_diff: FrameDiffConfig,
+    pub busy: BusyConfig,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            screen: Rect::new(0.0, 0.0, 1470.0, 956.0),
+            frame_tolerance_pt: 2.0,
+            settle_quiet_after_change: 2,
+            settle_quiet_no_change: 6,
+            final_settle_timeout: Some(Duration::from_millis(1_500)),
+            confirm_timeout: Duration::from_secs(120),
+            drag_hz: 120,
+            app_activation_timeout: Duration::from_secs(5),
+            sovereignty: SovereigntyConfig::default(),
+            frame_diff: FrameDiffConfig::default(),
+            busy: BusyConfig::default(),
+        }
+    }
+}
+
+/// Everything an engine is built from.
+pub struct EngineParts {
+    /// The OS-level semantic backend (AX on macOS, or the simulator).
+    pub primary: Arc<dyn PlatformAccessibility>,
+    pub primary_source: ElementSource,
+    /// Additional element sources (e.g. CDP), consulted for elements they
+    /// own and for pages of the frontmost browser.
+    pub extra: Vec<(ElementSource, Arc<dyn PlatformAccessibility>)>,
+    pub input: Arc<dyn PlatformInput>,
+    pub overlay: Option<Arc<dyn PlatformOverlay>>,
+    pub gate: Arc<dyn ConfirmationGate>,
+    pub firewall: Firewall,
+    pub config: EngineConfig,
+}
+
+#[derive(Debug, Error, Clone, PartialEq)]
+pub enum StepError {
+    #[error("invalid step: {0}")]
+    Invalid(String),
+    #[error(transparent)]
+    Token(#[from] TokenError),
+    #[error("no element matches {0:?}")]
+    NotFound(String),
+    #[error("{count} elements match {label:?}; target one by ref")]
+    Ambiguous { label: String, count: usize },
+    #[error("ref resolves to {actual:?}, not {expected:?}")]
+    LabelMismatch { expected: String, actual: String },
+    #[error("element changed since the snapshot: {0}")]
+    Shifted(String),
+    #[error("element is disabled")]
+    Disabled,
+    #[error("no backend for {0:?} elements")]
+    NoBackend(ElementSource),
+    #[error(transparent)]
+    Platform(#[from] PlatformError),
+    #[error(transparent)]
+    Input(#[from] InputError),
+    #[error("{op} timed out after {ms} ms")]
+    Timeout { op: &'static str, ms: u32 },
+    #[error("condition unavailable: {0}")]
+    ConditionUnavailable(String),
+    #[error("{0}")]
+    Unsupported(String),
+    #[error("target changed while awaiting confirmation")]
+    ChangedDuringConfirmation,
+}
+
+impl StepError {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            StepError::Invalid(_) => "invalid",
+            StepError::Token(TokenError::Stale { .. }) => "stale_ref",
+            StepError::Token(TokenError::FromFuture { .. }) => "future_ref",
+            StepError::Token(TokenError::UnknownIndex { .. }) => "unknown_ref",
+            StepError::Token(TokenError::Invalidated { .. }) => "invalidated_ref",
+            StepError::Token(TokenError::NoSnapshot) => "no_snapshot",
+            StepError::NotFound(_) => "not_found",
+            StepError::Ambiguous { .. } => "ambiguous",
+            StepError::LabelMismatch { .. } => "label_mismatch",
+            StepError::Shifted(_) => "shifted",
+            StepError::Disabled => "disabled",
+            StepError::NoBackend(_) => "no_backend",
+            StepError::Platform(_) => "platform",
+            StepError::Input(InputError::Fused) => "fused",
+            StepError::Input(_) => "input",
+            StepError::Timeout { .. } => "timeout",
+            StepError::ConditionUnavailable(_) => "condition_unavailable",
+            StepError::Unsupported(_) => "unsupported",
+            StepError::ChangedDuringConfirmation => "changed_during_confirmation",
+        }
+    }
+
+    /// Errors meaning "the world is not what the plan assumed".
+    pub fn is_divergence(&self) -> bool {
+        matches!(
+            self,
+            StepError::Token(_)
+                | StepError::Shifted(_)
+                | StepError::LabelMismatch { .. }
+                | StepError::ChangedDuringConfirmation
+                | StepError::Platform(PlatformError::ElementGone)
+        )
+    }
+}
+
+impl Serialize for StepError {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut st = s.serialize_struct("StepError", 2)?;
+        st.serialize_field("kind", self.kind())?;
+        st.serialize_field("message", &self.to_string())?;
+        st.end()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum StepOutcome {
+    Done,
+    /// Dry run: resolved and classified, not dispatched.
+    WouldRun,
+    Failed {
+        error: StepError,
+    },
+    Denied,
+    Aborted,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct StepReport {
+    pub index: usize,
+    pub op: &'static str,
+    /// The firewall's verdict. Absent when the step ended before it was
+    /// classified (stopped, invalid, or its target could not be resolved);
+    /// nothing was dispatched then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tier: Option<RiskTier>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    #[serde(flatten)]
+    pub outcome: StepOutcome,
+    pub elapsed_us: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum BatchStatus {
+    Completed,
+    Aborted { cause: AbortCause },
+    Failed { step: usize, error: StepError },
+    Diverged { step: usize, error: StepError },
+    Denied { step: usize },
+    Rejected { reason: String },
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BatchResult {
+    pub id: String,
+    #[serde(flatten)]
+    pub status: BatchStatus,
+    pub steps: Vec<StepReport>,
+    /// Current snapshot generation when the batch ended.
+    pub generation: u64,
+    /// On failure/divergence: what changed since the batch started.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delta: Option<SnapshotDelta>,
+    /// On failure/divergence or after `observe`: the fresh observation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observation: Option<Arc<Snapshot>>,
+}
+
+impl BatchResult {
+    pub fn is_completed(&self) -> bool {
+        self.status == BatchStatus::Completed
+    }
+}
+
+/// Streamed while a batch runs.
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum BatchEvent {
+    Step(StepReport),
+    ConfirmPending {
+        request_id: u64,
+        step: usize,
+        summary: String,
+        reason: String,
+    },
+    ConfirmResolved {
+        request_id: u64,
+        approved: bool,
+    },
+    Yielded {
+        step: usize,
+    },
+    Resumed {
+        step: usize,
+    },
+}
+
+/// A target resolved against live state.
+#[derive(Clone, Debug)]
+struct Resolved {
+    source: ElementSource,
+    live: Option<LiveElement>,
+    point: Point,
+}
+
+impl Resolved {
+    fn backend_handle(&self) -> Option<crate::snapshot::NativeHandle> {
+        self.live.as_ref().map(|l| l.handle)
+    }
+
+    fn identity(&self) -> Option<TargetIdentity> {
+        self.live.as_ref().map(|l| {
+            TargetIdentity::new(self.source, l.identity, l.role.as_str(), &l.label, &l.frame)
+        })
+    }
+}
+
+/// The engine: one per daemon.
+pub struct Engine {
+    registry: Arc<Mutex<SnapshotRegistry>>,
+    router: Arc<EventRouter>,
+    primary: Arc<dyn PlatformAccessibility>,
+    primary_source: ElementSource,
+    extra: Vec<(ElementSource, Arc<dyn PlatformAccessibility>)>,
+    input: Arc<SafeInput>,
+    overlay: Option<Arc<dyn PlatformOverlay>>,
+    gate: Arc<dyn ConfirmationGate>,
+    firewall: Firewall,
+    kill: Arc<KillSwitch>,
+    yield_ctl: Arc<YieldControl>,
+    pointer_active: Arc<AtomicBool>,
+    cfg: EngineConfig,
+    confirm_seq: AtomicU64,
+    /// Source of generated batch ids (`b1`, `b2`, …), unique per engine.
+    batch_seq: AtomicU64,
+    busy: tokio::sync::Mutex<()>,
+}
+
+impl std::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine")
+            .field("primary", &self.primary.name())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Resets per-batch flags however the batch ends.
+struct ActiveGuard<'a> {
+    engine: &'a Engine,
+}
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.engine.router.set_agent_active(false);
+        self.engine.pointer_active.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Frame/notification bookkeeping for one wait.
+struct WaitState {
+    since: u64,
+    union: Option<TileSet>,
+    union_total: u32,
+    quiet: u32,
+    changed_seen: bool,
+    frames: u32,
+    semantic_dirty: bool,
+    visual_dirty: bool,
+}
+
+impl WaitState {
+    fn new(since: u64) -> Self {
+        Self {
+            since,
+            union: None,
+            union_total: 1,
+            quiet: 0,
+            changed_seen: false,
+            frames: 0,
+            semantic_dirty: true,
+            visual_dirty: false,
+        }
+    }
+
+    fn absorb(&mut self, ev: &UiEvent) {
+        if ev.seq <= self.since {
+            return;
+        }
+        match &ev.kind {
+            UiEventKind::Frame(f) => {
+                self.frames += 1;
+                if f.reset {
+                    self.union = None;
+                    self.quiet = 0;
+                    return;
+                }
+                match &mut self.union {
+                    Some(u) if u.same_shape(&f.changed) => u.union_with(&f.changed),
+                    _ => self.union = Some((*f.changed).clone()),
+                }
+                self.union_total = f.tiles_total.saturating_sub(f.busy_tiles).max(1);
+                if f.changed_tiles > 0 {
+                    self.changed_seen = true;
+                    self.quiet = 0;
+                    self.visual_dirty = true;
+                } else {
+                    self.quiet += 1;
+                }
+            }
+            UiEventKind::Ax { .. } | UiEventKind::Cdp { .. } => {
+                self.quiet = 0;
+                self.semantic_dirty = true;
+            }
+        }
+    }
+
+    fn changed_pct(&self) -> f32 {
+        self.union
+            .as_ref()
+            .map_or(0.0, |u| u.count() as f32 * 100.0 / self.union_total as f32)
+    }
+
+    fn settled(&self, cfg: &EngineConfig) -> bool {
+        if self.changed_seen {
+            self.quiet >= cfg.settle_quiet_after_change
+        } else {
+            self.quiet >= cfg.settle_quiet_no_change
+        }
+    }
+}
+
+/// Abort handle for one batch, made when the batch is accepted. Cancelling
+/// it stops that batch whether it is running or has not started yet (an
+/// abort is never lost to that race) and never touches another batch.
+#[derive(Clone, Debug, Default)]
+pub struct BatchCancel(Arc<Mutex<CancelState>>);
+
+#[derive(Debug, Default)]
+struct CancelState {
+    cause: Option<AbortCause>,
+    token: Option<CancellationToken>,
+}
+
+impl BatchCancel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Stop the batch. The first cause wins.
+    pub fn cancel(&self, cause: AbortCause) {
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        s.cause.get_or_insert(cause);
+        if let Some(t) = &s.token {
+            t.cancel();
+        }
+    }
+
+    pub fn cause(&self) -> Option<AbortCause> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).cause
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cause().is_some()
+    }
+
+    /// Attach the running batch's token (under the same lock as `cancel`,
+    /// so an earlier cancel is applied and a later one reaches the token).
+    fn bind(&self, token: CancellationToken) {
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if s.cause.is_some() {
+            token.cancel();
+        }
+        s.token = Some(token);
+    }
+}
+
+/// Per-batch state.
+struct Run {
+    id: String,
+    mode: ExecMode,
+    /// Cancelled by this batch's [`BatchCancel`] or by the kill switch.
+    cancel: CancellationToken,
+    abort: BatchCancel,
+    rx: broadcast::Receiver<UiEvent>,
+    /// Bus sequence just before the most recent input dispatch.
+    since: u64,
+    inputs: usize,
+    settled_since: Option<u64>,
+    clocks: Option<Arc<TurnClocks>>,
+    events: Option<mpsc::UnboundedSender<BatchEvent>>,
+    steps: Vec<StepReport>,
+    start: Option<Arc<Snapshot>>,
+    observation: Option<Arc<Snapshot>>,
+    highlight_id: u32,
+}
+
+impl Run {
+    fn emit(&self, e: BatchEvent) {
+        if let Some(tx) = &self.events {
+            let _ = tx.send(e);
+        }
+    }
+
+    fn mark(&self, c: Clock) {
+        if let Some(cl) = &self.clocks {
+            cl.mark(c);
+        }
+    }
+
+    fn mark_at(&self, c: Clock, at: Instant) {
+        if let Some(cl) = &self.clocks {
+            cl.mark_at(c, at);
+        }
+    }
+}
+
+enum StepEnd {
+    Continue,
+    Stop(BatchStatus),
+}
+
+impl Engine {
+    pub fn new(parts: EngineParts) -> Arc<Self> {
+        let registry = Arc::new(Mutex::new(SnapshotRegistry::new()));
+        let router = EventRouter::new(
+            registry.clone(),
+            FramePipeline::new(parts.config.frame_diff, parts.config.busy),
+        );
+        let input = Arc::new(SafeInput::new(parts.input));
+        let kill = KillSwitch::new(input.clone());
+        Arc::new(Self {
+            registry,
+            router,
+            primary: parts.primary,
+            primary_source: parts.primary_source,
+            extra: parts.extra,
+            input,
+            overlay: parts.overlay,
+            gate: parts.gate,
+            firewall: parts.firewall,
+            kill,
+            yield_ctl: Arc::new(YieldControl::default()),
+            pointer_active: Arc::new(AtomicBool::new(false)),
+            cfg: parts.config,
+            confirm_seq: AtomicU64::new(1),
+            batch_seq: AtomicU64::new(1),
+            busy: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    pub fn router(&self) -> &Arc<EventRouter> {
+        &self.router
+    }
+    pub fn registry(&self) -> &Arc<Mutex<SnapshotRegistry>> {
+        &self.registry
+    }
+    pub fn kill_switch(&self) -> &Arc<KillSwitch> {
+        &self.kill
+    }
+    pub fn yield_control(&self) -> &Arc<YieldControl> {
+        &self.yield_ctl
+    }
+    pub fn input(&self) -> &Arc<SafeInput> {
+        &self.input
+    }
+    pub fn config(&self) -> &EngineConfig {
+        &self.cfg
+    }
+    pub fn firewall(&self) -> &Firewall {
+        &self.firewall
+    }
+
+    /// The physical-input watchdog wired to this engine; feed it from the
+    /// platform's event tap.
+    pub fn watchdog(&self) -> HumanSovereignty {
+        HumanSovereignty::new(
+            self.cfg.sovereignty,
+            self.kill.clone(),
+            self.yield_ctl.clone(),
+            self.pointer_active.clone(),
+        )
+    }
+
+    fn backend(&self, source: ElementSource) -> Option<&Arc<dyn PlatformAccessibility>> {
+        if source == self.primary_source {
+            return Some(&self.primary);
+        }
+        self.extra
+            .iter()
+            .find(|(s, _)| *s == source)
+            .map(|(_, b)| b)
+    }
+
+    /// Walk every source without installing a generation.
+    async fn raw_snapshot(&self) -> Result<Vec<RawSnapshot>, StepError> {
+        let scope = ObserveScope {
+            visible_only: true,
+            ..Default::default()
+        };
+        let mut parts = self.primary.snapshot(&scope).await?;
+        for (_, b) in &self.extra {
+            match b.snapshot(&scope).await {
+                Ok(p) => parts.extend(p),
+                Err(PlatformError::Unsupported(_) | PlatformError::NotFound(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(parts)
+    }
+
+    /// Observe all sources and install a new generation.
+    pub async fn observe(&self) -> Result<Arc<Snapshot>, StepError> {
+        let parts = self.raw_snapshot().await?;
+        let snap = self
+            .registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .install(parts)
+            .map_err(|e| StepError::Platform(PlatformError::Backend(e.to_string())))?;
+        Ok(snap)
+    }
+
+    fn current_snapshot(&self) -> Option<Arc<Snapshot>> {
+        self.registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current()
+    }
+
+    /// Frontmost app, enriched with the page context of an extra backend
+    /// (CDP) that owns the same process.
+    async fn frontmost(&self) -> Result<(AppContext, ElementSource), StepError> {
+        let app = self.primary.frontmost().await?;
+        for (src, b) in &self.extra {
+            if let Ok(page) = b.frontmost().await
+                && page.pid.is_some()
+                && page.pid == app.pid
+            {
+                return Ok((page, *src));
+            }
+        }
+        Ok((app, self.primary_source))
+    }
+
+    async fn focused(&self, source: ElementSource) -> Result<Option<LiveElement>, StepError> {
+        let b = self.backend(source).ok_or(StepError::NoBackend(source))?;
+        Ok(b.focused().await?)
+    }
+
+    fn overlay(&self, run: &Run, cmd: OverlayCommand) {
+        let Some(o) = &self.overlay else { return };
+        let is_pill = matches!(cmd, OverlayCommand::Pill { .. });
+        let is_cursor = matches!(cmd, OverlayCommand::Cursor { visible: true, .. });
+        if o.apply(cmd).is_ok() {
+            if is_pill {
+                run.mark(Clock::Feedback);
+            }
+            if is_cursor {
+                run.mark(Clock::Pointer);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- resolve
+
+    async fn read_and_verify(
+        &self,
+        el: &Element,
+        label_assert: Option<&str>,
+        role_assert: Option<&str>,
+    ) -> Result<LiveElement, StepError> {
+        let backend = self
+            .backend(el.source)
+            .ok_or(StepError::NoBackend(el.source))?;
+        let handle = self
+            .registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resolve(el.token)?
+            .handle;
+        let live = backend.read_live(handle).await.map_err(|e| match e {
+            PlatformError::ElementGone | PlatformError::NotFound(_) => {
+                StepError::Shifted("element no longer exists".into())
+            }
+            e => StepError::Platform(e),
+        })?;
+        if live.role != el.role {
+            return Err(StepError::Shifted(format!(
+                "role {} became {}",
+                el.role, live.role
+            )));
+        }
+        if !live.frame.approx_eq(&el.frame, self.cfg.frame_tolerance_pt) {
+            return Err(StepError::Shifted(format!(
+                "moved from ({:.0},{:.0} {:.0}×{:.0}) to ({:.0},{:.0} {:.0}×{:.0})",
+                el.frame.x,
+                el.frame.y,
+                el.frame.w,
+                el.frame.h,
+                live.frame.x,
+                live.frame.y,
+                live.frame.w,
+                live.frame.h
+            )));
+        }
+        if normalize_label(&live.label) != normalize_label(&el.label) {
+            return Err(StepError::Shifted(format!(
+                "label {:?} became {:?}",
+                el.label, live.label
+            )));
+        }
+        if let Some(want) = label_assert {
+            let (have, want_n) = (normalize_label(&live.label), normalize_label(want));
+            if want_n.is_empty() || !label_matches(&have, &want_n, false) {
+                return Err(StepError::LabelMismatch {
+                    expected: want.to_string(),
+                    actual: live.label.clone(),
+                });
+            }
+        }
+        if let Some(r) = role_assert
+            && Role::from_name(r) != live.role
+        {
+            return Err(StepError::LabelMismatch {
+                expected: format!("role {r}"),
+                actual: format!("role {}", live.role),
+            });
+        }
+        Ok(live)
+    }
+
+    fn find_label(
+        &self,
+        label: &str,
+        role: Option<&Role>,
+    ) -> Result<Option<ElementToken>, StepError> {
+        let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        if reg.current().is_none() || reg.needs_refresh() {
+            return Ok(None);
+        }
+        let all = reg.find_by_label(label, role, false);
+        match all.len() {
+            0 => Ok(None),
+            1 => Ok(Some(all[0])),
+            n => {
+                let exact = reg.find_by_label(label, role, true);
+                if exact.len() == 1 {
+                    return Ok(Some(exact[0]));
+                }
+                // Prefer the single enabled candidate, if there is one.
+                let snap = reg.current().expect("checked above");
+                let pool = if exact.is_empty() { &all } else { &exact };
+                let enabled: Vec<_> = pool
+                    .iter()
+                    .filter(|t| snap.get(t.index).is_some_and(|e| e.enabled))
+                    .collect();
+                if enabled.len() == 1 {
+                    return Ok(Some(*enabled[0]));
+                }
+                Err(StepError::Ambiguous {
+                    label: label.to_string(),
+                    count: n,
+                })
+            }
+        }
+    }
+
+    async fn resolve(&self, run: &mut Run, t: &Target) -> Result<Resolved, StepError> {
+        if let Some(tok) = t.element {
+            let el = self
+                .registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .resolve(tok)?
+                .element;
+            let live = self
+                .read_and_verify(&el, t.label.as_deref(), t.role.as_deref())
+                .await?;
+            return Ok(Resolved {
+                source: el.source,
+                point: live.frame.center(),
+                live: Some(live),
+            });
+        }
+        if let Some(label) = &t.label {
+            let role = t.role.as_deref().map(Role::from_name);
+            // 1. The installed snapshot.
+            if let Some(tok) = self.find_label(label, role.as_ref())? {
+                let el = self
+                    .registry
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .resolve(tok)?
+                    .element;
+                match self.read_and_verify(&el, None, None).await {
+                    Ok(live) => {
+                        return Ok(Resolved {
+                            source: el.source,
+                            point: live.frame.center(),
+                            live: Some(live),
+                        });
+                    }
+                    Err(StepError::Shifted(_) | StepError::Token(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            // 2. A fresh look that does not install a new generation, so the
+            //    planner's other tokens stay valid.
+            let parts = self.raw_snapshot().await?;
+            let (source, raw) = pick_raw(&parts, label, role.as_ref())?
+                .ok_or_else(|| StepError::NotFound(label.clone()))?;
+            let backend = self.backend(source).ok_or(StepError::NoBackend(source))?;
+            let live = backend.read_live(raw.handle).await.map_err(|e| match e {
+                PlatformError::ElementGone | PlatformError::NotFound(_) => {
+                    StepError::NotFound(label.clone())
+                }
+                e => StepError::Platform(e),
+            })?;
+            if live.role != raw.role || normalize_label(&live.label) != normalize_label(&raw.label)
+            {
+                return Err(StepError::Shifted(format!(
+                    "{:?} changed while resolving",
+                    raw.label
+                )));
+            }
+            let _ = run;
+            return Ok(Resolved {
+                source,
+                point: live.frame.center(),
+                live: Some(live),
+            });
+        }
+        if let Some(p) = t.point {
+            let at = match p {
+                PointSpec::Global { x, y } => Point::new(x, y),
+                PointSpec::Norm { x, y } => NormPoint::new(u32::from(x), u32::from(y))
+                    .and_then(|n| n.to_global(&self.cfg.screen))
+                    .map_err(|e| StepError::Invalid(e.to_string()))?,
+            };
+            let mut live = None;
+            let mut source = self.primary_source;
+            for (src, b) in self
+                .extra
+                .iter()
+                .map(|(s, b)| (*s, b))
+                .chain(std::iter::once((self.primary_source, &self.primary)))
+            {
+                if let Ok(Some(l)) = b.hit_test(at).await {
+                    live = Some(l);
+                    source = src;
+                    break;
+                }
+            }
+            return Ok(Resolved {
+                source,
+                live,
+                point: at,
+            });
+        }
+        Err(StepError::Unsupported(
+            "visual grounding (vla_hint without ref/label/point) is not available yet".into(),
+        ))
+    }
+
+    // --------------------------------------------------------------- classify
+
+    async fn terminal_line(&self, field: Option<&LiveElement>) -> TerminalLine {
+        match field.and_then(|f| f.value.as_deref()) {
+            Some(buf) => TerminalLine::Known(terminal_line_candidates(buf)),
+            None => TerminalLine::Unknown,
+        }
+    }
+
+    // --------------------------------------------------------------- confirm
+
+    #[allow(clippy::too_many_arguments)]
+    async fn confirm(
+        &self,
+        run: &mut Run,
+        index: usize,
+        action: &Action,
+        verdict: &Verdict,
+        target: Option<&Resolved>,
+        app: &AppContext,
+    ) -> Result<bool, StepEnd> {
+        let id = self.confirm_seq.fetch_add(1, Ordering::SeqCst);
+        let summary = describe(action, target.and_then(|t| t.live.as_ref()), app);
+        let fingerprint =
+            Fingerprint::of(action, target.and_then(Resolved::identity).as_ref(), app);
+        let req = ConfirmationRequest {
+            id,
+            batch_id: run.id.clone(),
+            step: index,
+            action: action.clone(),
+            summary: summary.clone(),
+            verdict: verdict.clone(),
+            target_rect: target.and_then(|t| t.live.as_ref()).map(|l| l.frame),
+            app: app.clone(),
+            fingerprint,
+        };
+        run.emit(BatchEvent::ConfirmPending {
+            request_id: id,
+            step: index,
+            summary: summary.clone(),
+            reason: verdict.summary(),
+        });
+        self.overlay(
+            run,
+            OverlayCommand::Review {
+                card: Some(ReviewCard {
+                    request_id: id,
+                    title: summary,
+                    detail: verdict.summary(),
+                    target: req.target_rect,
+                }),
+            },
+        );
+        self.overlay(
+            run,
+            OverlayCommand::Pill {
+                mode: PillMode::Review,
+                text: "Waiting for your OK".into(),
+            },
+        );
+        if let Some(o) = &self.overlay {
+            self.input.set_guard_rects(o.guard_rects());
+        }
+        let rx = self.gate.request(req.clone());
+        let deadline = Instant::now() + self.cfg.confirm_timeout;
+        // Biased: a stop always beats a simultaneous approval, and an
+        // approval that lands exactly at the deadline is too late.
+        let decision = tokio::select! {
+            biased;
+            _ = run.cancel.cancelled() => {
+                self.gate.dismiss(id);
+                self.overlay(run, OverlayCommand::Review { card: None });
+                return Err(StepEnd::Stop(BatchStatus::Aborted { cause: self.abort_cause(run) }));
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                self.gate.dismiss(id);
+                None
+            }
+            d = rx => d.ok(),
+        };
+        self.overlay(run, OverlayCommand::Review { card: None });
+        self.overlay(
+            run,
+            OverlayCommand::Pill {
+                mode: PillMode::Act,
+                text: String::new(),
+            },
+        );
+        let approved = match decision {
+            Some(HumanDecision::Approve(proof)) => verify_proof(&proof, &req),
+            _ => false,
+        };
+        run.emit(BatchEvent::ConfirmResolved {
+            request_id: id,
+            approved,
+        });
+        if !approved {
+            return Ok(false);
+        }
+        // Re-read the target: the approval covers exactly what was shown.
+        if let Some(t) = target
+            && let Some(live) = &t.live
+        {
+            let Some(backend) = self.backend(t.source) else {
+                return Err(StepEnd::Stop(BatchStatus::Failed {
+                    step: index,
+                    error: StepError::NoBackend(t.source),
+                }));
+            };
+            let now = backend.read_live(live.handle).await.ok();
+            let same = now.as_ref().is_some_and(|n| {
+                let ident =
+                    TargetIdentity::new(t.source, n.identity, n.role.as_str(), &n.label, &n.frame);
+                let fp = Fingerprint::of(action, Some(&ident), &n.app);
+                let proof = ApprovalProof::for_request(&req);
+                proof.matches_fingerprint(&fp)
+            });
+            if !same {
+                return Err(StepEnd::Stop(BatchStatus::Diverged {
+                    step: index,
+                    error: StepError::ChangedDuringConfirmation,
+                }));
+            }
+        }
+        Ok(true)
+    }
+
+    /// Why `run` was cancelled: its own abort handle's cause, else the kill
+    /// switch's.
+    fn abort_cause(&self, run: &Run) -> AbortCause {
+        run.abort.cause().unwrap_or_else(|| {
+            self.kill
+                .last_record()
+                .map_or(AbortCause::ClientRequest, |r| r.cause)
+        })
+    }
+
+    // --------------------------------------------------------------- waiting
+
+    async fn wait_resumed(&self, run: &Run, index: usize) -> Result<(), StepEnd> {
+        if !self.yield_ctl.is_yielded() {
+            return Ok(());
+        }
+        run.emit(BatchEvent::Yielded { step: index });
+        self.overlay(
+            run,
+            OverlayCommand::Pill {
+                mode: PillMode::Paused,
+                text: "Paused — you have the mouse".into(),
+            },
+        );
+        tokio::select! {
+            biased;
+            _ = run.cancel.cancelled() => return Err(StepEnd::Stop(BatchStatus::Aborted { cause: self.abort_cause(run) })),
+            _ = self.yield_ctl.wait_resumed() => {}
+        }
+        run.emit(BatchEvent::Resumed { step: index });
+        self.overlay(
+            run,
+            OverlayCommand::Pill {
+                mode: PillMode::Act,
+                text: String::new(),
+            },
+        );
+        Ok(())
+    }
+
+    async fn element_query(&self, q: &ElementQuerySpec) -> Result<bool, StepError> {
+        let parts = self.raw_snapshot().await?;
+        let want = q.label.as_deref().map(normalize_label);
+        let role = q.role.as_deref().map(Role::from_name);
+        Ok(parts.iter().flat_map(|p| p.elements.iter()).any(|e| {
+            role.as_ref().is_none_or(|r| *r == e.role)
+                && want
+                    .as_ref()
+                    .is_none_or(|w| label_matches(&normalize_label(&e.label), w, q.exact))
+        }))
+    }
+
+    async fn eval_semantic(&self, run: &mut Run, c: &Condition) -> Result<bool, StepError> {
+        Ok(match c {
+            Condition::ElementExists(q) => self.element_query(q).await?,
+            Condition::ElementGone(q) => !self.element_query(q).await?,
+            Condition::ValueEquals(v) => match self.resolve(run, &v.target).await {
+                Ok(r) => r
+                    .live
+                    .and_then(|l| l.value)
+                    .is_some_and(|have| have.trim() == v.value.trim()),
+                Err(StepError::NotFound(_) | StepError::Shifted(_) | StepError::Token(_)) => false,
+                Err(e) => return Err(e),
+            },
+            Condition::Focused(t) => match self.resolve(run, t).await {
+                Ok(r) => r.live.is_some_and(|l| l.focused),
+                Err(StepError::NotFound(_) | StepError::Shifted(_) | StepError::Token(_)) => false,
+                Err(e) => return Err(e),
+            },
+            Condition::TitleContains(s) => {
+                let (app, _) = self.frontmost().await?;
+                app.window_title
+                    .as_deref()
+                    .is_some_and(|t| t.to_lowercase().contains(&s.to_lowercase()))
+            }
+            Condition::UrlContains(s) => {
+                let (app, _) = self.frontmost().await?;
+                app.url
+                    .as_deref()
+                    .is_some_and(|u| u.to_lowercase().contains(&s.to_lowercase()))
+            }
+            _ => false,
+        })
+    }
+
+    async fn eval_condition(
+        &self,
+        run: &mut Run,
+        st: &WaitState,
+        semantic: bool,
+        c: &Condition,
+    ) -> Result<bool, StepError> {
+        match self.eval_fast(st, c) {
+            Some(v) => Ok(v),
+            None if semantic => self.eval_semantic(run, c).await,
+            None => Ok(false),
+        }
+    }
+
+    fn eval_fast(&self, st: &WaitState, c: &Condition) -> Option<bool> {
+        match c {
+            Condition::AxChanged(_) => Some(self.router.last_semantic_seq() > st.since),
+            Condition::FrameDiffPct(p) => Some(st.changed_pct() >= *p),
+            Condition::UiSettled(_) => Some(st.settled(&self.cfg)),
+            _ => None,
+        }
+    }
+
+    /// Wait until the conditions hold (all of `all` and, if non-empty, any of
+    /// `any`), driven by bus events, until `timeout`.
+    async fn wait_conditions(
+        &self,
+        run: &mut Run,
+        any: &[Condition],
+        all: &[Condition],
+        timeout: Duration,
+    ) -> Result<bool, StepEnd> {
+        let needs_frames = any
+            .iter()
+            .chain(all)
+            .any(|c| matches!(c, Condition::FrameDiffPct(_) | Condition::UiSettled(_)));
+        if needs_frames && self.router.frames_seen() == 0 {
+            return Err(StepEnd::Stop(BatchStatus::Failed {
+                step: run.steps.len(),
+                error: StepError::ConditionUnavailable(
+                    "frame conditions need a running capture stream".into(),
+                ),
+            }));
+        }
+        let deadline = Instant::now() + timeout;
+        let mut st = WaitState::new(run.since);
+        loop {
+            // Drain everything already buffered (coalesces bursts).
+            loop {
+                match run.rx.try_recv() {
+                    Ok(ev) => st.absorb(&ev),
+                    Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                        st.quiet = 0;
+                        st.semantic_dirty = true;
+                    }
+                    Err(_) => break,
+                }
+            }
+            let semantic = st.semantic_dirty || st.visual_dirty;
+            st.semantic_dirty = false;
+            st.visual_dirty = false;
+            let mut all_ok = true;
+            for c in all {
+                match self.eval_condition(run, &st, semantic, c).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        all_ok = false;
+                        break;
+                    }
+                    Err(e) => {
+                        return Err(StepEnd::Stop(BatchStatus::Failed {
+                            step: run.steps.len(),
+                            error: e,
+                        }));
+                    }
+                }
+            }
+            let mut any_ok = any.is_empty();
+            if all_ok && !any_ok {
+                for c in any {
+                    match self.eval_condition(run, &st, semantic, c).await {
+                        Ok(true) => {
+                            any_ok = true;
+                            break;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            return Err(StepEnd::Stop(BatchStatus::Failed {
+                                step: run.steps.len(),
+                                error: e,
+                            }));
+                        }
+                    }
+                }
+            }
+            if all_ok && any_ok {
+                if any
+                    .iter()
+                    .chain(all)
+                    .any(|c| matches!(c, Condition::UiSettled(_)))
+                {
+                    run.settled_since = Some(st.since);
+                    if run.inputs > 0 {
+                        run.mark(Clock::UiSettled);
+                    }
+                }
+                return Ok(true);
+            }
+            // Biased: a stop wins; an event already queued is absorbed
+            // before the deadline fires (it happened in time).
+            tokio::select! {
+                biased;
+                _ = run.cancel.cancelled() => return Err(StepEnd::Stop(BatchStatus::Aborted { cause: self.abort_cause(run) })),
+                ev = run.rx.recv() => match ev {
+                    Ok(ev) => st.absorb(&ev),
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        st.quiet = 0;
+                        st.semantic_dirty = true;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return Ok(false),
+                },
+                _ = tokio::time::sleep_until(deadline) => return Ok(false),
+            }
+        }
+    }
+
+    // --------------------------------------------------------------- dispatch
+
+    fn key_dest(&self, run: &Run, app: &AppContext) -> Result<KeyDest, StepError> {
+        match (run.mode, app.pid) {
+            (ExecMode::Drive, _) => Ok(KeyDest::Hid),
+            (_, Some(pid)) => Ok(KeyDest::Pid(pid)),
+            _ => Err(StepError::Unsupported(
+                "background keyboard input needs a target process".into(),
+            )),
+        }
+    }
+
+    async fn perform(&self, r: &Resolved, op: ElementOp) -> Result<(), StepError> {
+        let handle = r
+            .backend_handle()
+            .ok_or_else(|| StepError::Unsupported("no element at that point".into()))?;
+        let b = self
+            .backend(r.source)
+            .ok_or(StepError::NoBackend(r.source))?;
+        Ok(b.perform(handle, op).await?)
+    }
+
+    async fn type_segments(
+        &self,
+        run: &Run,
+        text: &str,
+        field: Option<&Resolved>,
+        dest: KeyDest,
+    ) -> Result<(), StepError> {
+        let segments: Vec<&str> = text.split('\n').collect();
+        for (i, seg) in segments.iter().enumerate() {
+            let seg = seg.strip_suffix('\r').unwrap_or(seg);
+            if !seg.is_empty() {
+                let semantic =
+                    run.mode != ExecMode::Drive && field.is_some_and(|f| f.live.is_some());
+                let done = if semantic {
+                    match self
+                        .perform(
+                            field.expect("checked"),
+                            ElementOp::InsertText(seg.to_string()),
+                        )
+                        .await
+                    {
+                        Ok(()) => true,
+                        Err(StepError::Platform(PlatformError::Unsupported(_))) => false,
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    false
+                };
+                if !done {
+                    self.input.type_text(seg, dest)?;
+                }
+            }
+            if i + 1 < segments.len() {
+                self.input.tap(&KeyCombo::named(NamedKey::Return), dest)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn drag(
+        &self,
+        run: &Run,
+        index: usize,
+        from: Point,
+        to: Point,
+        mods: &[Modifier],
+        duration_ms: u32,
+    ) -> Result<(), StepEnd> {
+        let fail = |e: StepError| {
+            StepEnd::Stop(BatchStatus::Failed {
+                step: index,
+                error: e,
+            })
+        };
+        let dest = KeyDest::Hid;
+        let m = Modifiers::from_list(mods);
+        let mut pressed: Vec<Modifier> = Vec::new();
+        let result: Result<(), StepEnd> = async {
+            for md in m.iter() {
+                self.input.key_down(Key::Modifier(md), dest).map_err(|e| fail(e.into()))?;
+                pressed.push(md);
+            }
+            self.input.mouse_move(from).map_err(|e| fail(e.into()))?;
+            self.input.mouse_down(crate::action::MouseButton::Left, from, 1, m).map_err(|e| fail(e.into()))?;
+            let steps = (u64::from(duration_ms) * u64::from(self.cfg.drag_hz.max(1)) / 1000).max(1);
+            // Motion pacing (not synchronization): one pointer sample per
+            // display refresh so apps see a continuous drag.
+            let mut tick = tokio::time::interval(Duration::from_secs_f64(1.0 / f64::from(self.cfg.drag_hz.max(1))));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            for s in 1..=steps {
+                tokio::select! {
+                    biased;
+                    _ = run.cancel.cancelled() => return Err(StepEnd::Stop(BatchStatus::Aborted { cause: self.abort_cause(run) })),
+                    _ = tick.tick() => {}
+                }
+                if self.yield_ctl.is_yielded() {
+                    // Never fight the human mid-drag: let go and stop.
+                    return Err(StepEnd::Stop(BatchStatus::Aborted { cause: AbortCause::UserTookControl }));
+                }
+                let t = s as f64 / steps as f64;
+                let p = Point::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+                self.input.mouse_move(p).map_err(|e| fail(e.into()))?;
+                self.overlay(run, OverlayCommand::Cursor { at: p, visible: true });
+            }
+            self.input.mouse_up(crate::action::MouseButton::Left, to, 1, m).map_err(|e| fail(e.into()))?;
+            Ok(())
+        }
+        .await;
+        if result.is_err() {
+            self.input.release_held();
+        } else {
+            for md in pressed.into_iter().rev() {
+                let _ = self.input.key_up(Key::Modifier(md), dest);
+            }
+        }
+        result
+    }
+
+    /// Dispatch one (already approved) action.
+    /// Open (or switch to) an app, then wait — on accessibility events,
+    /// never a timer — until it is frontmost, so the next step's lookups see
+    /// its window rather than the previous app's.
+    async fn open_app(&self, run: &Run, index: usize, name: &str) -> Result<String, StepEnd> {
+        use tokio::sync::broadcast::error::RecvError;
+        let fail = |e: StepError| {
+            StepEnd::Stop(BatchStatus::Failed {
+                step: index,
+                error: e,
+            })
+        };
+        // Subscribe first: the activation may be announced before
+        // `open_app` returns.
+        let mut rx = self.router.bus().subscribe();
+        let app = self
+            .primary
+            .open_app(name)
+            .await
+            .map_err(|e| fail(e.into()))?;
+        let opened = app.bundle_id.clone().unwrap_or_else(|| app.name.clone());
+        let timeout = self.cfg.app_activation_timeout;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let (front, _) = self.frontmost().await.map_err(fail)?;
+            let same = match (front.pid, app.pid) {
+                (Some(a), Some(b)) => a == b,
+                _ => front.bundle_id.is_some() && front.bundle_id == app.bundle_id,
+            };
+            if same {
+                return Ok(opened);
+            }
+            // Re-check on the next accessibility notification.
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = run.cancel.cancelled() => return Err(StepEnd::Stop(BatchStatus::Aborted { cause: self.abort_cause(run) })),
+                    ev = rx.recv() => match ev {
+                        Ok(UiEvent { kind: UiEventKind::Ax { .. }, .. }) | Err(RecvError::Lagged(_)) => break,
+                        Ok(_) => {}
+                        Err(RecvError::Closed) => return Err(fail(StepError::Platform(PlatformError::Backend("event bus closed".into())))),
+                    },
+                    _ = tokio::time::sleep_until(deadline) => {
+                        return Err(fail(StepError::Timeout { op: "open_app", ms: timeout.as_millis().min(u128::from(u32::MAX)) as u32 }));
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch(
+        &self,
+        run: &mut Run,
+        index: usize,
+        action: &Action,
+        target: Option<&Resolved>,
+        drop_target: Option<&Resolved>,
+        app: &AppContext,
+        focus_source: ElementSource,
+    ) -> Result<Option<String>, StepEnd> {
+        let fail = |e: StepError| {
+            if e.is_divergence() {
+                StepEnd::Stop(BatchStatus::Diverged {
+                    step: index,
+                    error: e,
+                })
+            } else {
+                StepEnd::Stop(BatchStatus::Failed {
+                    step: index,
+                    error: e,
+                })
+            }
+        };
+        if let Some(o) = &self.overlay {
+            self.input.set_guard_rects(o.guard_rects());
+        }
+        if let Some(t) = target {
+            self.overlay(
+                run,
+                OverlayCommand::Cursor {
+                    at: t.point,
+                    visible: true,
+                },
+            );
+        }
+        if action.is_input() && run.mode == ExecMode::Drive {
+            self.wait_resumed(run, index).await?;
+        }
+        let drive = run.mode == ExecMode::Drive;
+        if let Action::Drag {
+            modifiers,
+            duration_ms,
+            ..
+        } = action
+        {
+            let from = target.expect("drag source").point;
+            let to = drop_target.expect("drag destination").point;
+            self.drag(run, index, from, to, modifiers, *duration_ms)
+                .await?;
+            return Ok(None);
+        }
+        if let Action::OpenApp { name } = action {
+            return self.open_app(run, index, name).await.map(Some);
+        }
+        let activatable_check = |t: &Resolved| -> Result<(), StepError> {
+            match &t.live {
+                Some(l) if !l.enabled => Err(StepError::Disabled),
+                _ => Ok(()),
+            }
+        };
+        let r: Result<Option<String>, StepError> = async {
+            match action {
+                Action::Observe {} => {
+                    let snap = self.observe().await?;
+                    let detail =
+                        format!("gen {} · {} elements", snap.generation, snap.elements.len());
+                    run.observation = Some(snap);
+                    Ok(Some(detail))
+                }
+                Action::Highlight { label, .. } => {
+                    let t = target.expect("highlight has a target");
+                    let rect = t.live.as_ref().map_or(
+                        Rect::new(t.point.x - 12.0, t.point.y - 12.0, 24.0, 24.0),
+                        |l| l.frame,
+                    );
+                    if self.overlay.is_none() {
+                        return Err(StepError::Unsupported("no overlay available".into()));
+                    }
+                    run.highlight_id += 1;
+                    self.overlay(
+                        run,
+                        OverlayCommand::Highlight {
+                            id: run.highlight_id,
+                            rect,
+                            label: label.clone(),
+                        },
+                    );
+                    Ok(None)
+                }
+                Action::Navigate { url } => {
+                    let (_, src) = self.frontmost().await?;
+                    let b = self.backend(src).ok_or(StepError::NoBackend(src))?;
+                    match b.navigate(url).await {
+                        Err(PlatformError::Unsupported(_)) if src != self.primary_source => {
+                            self.primary.navigate(url).await?
+                        }
+                        r => r?,
+                    }
+                    Ok(None)
+                }
+                Action::OpenApp { .. } => unreachable!("handled above"),
+                Action::Press { .. } => {
+                    let t = target.expect("press has a target");
+                    activatable_check(t)?;
+                    self.perform(t, ElementOp::Press).await?;
+                    Ok(None)
+                }
+                Action::Focus { .. } => {
+                    self.perform(target.expect("focus has a target"), ElementOp::Focus)
+                        .await?;
+                    Ok(None)
+                }
+                Action::FocusOrClick { .. } => {
+                    let t = target.expect("focus_or_click has a target");
+                    activatable_check(t)?;
+                    let text = t.live.as_ref().is_some_and(|l| l.role.is_text_input());
+                    if drive && t.live.is_none() {
+                        self.input.click(
+                            t.point,
+                            crate::action::MouseButton::Left,
+                            1,
+                            &[],
+                            KeyDest::Hid,
+                        )?;
+                    } else {
+                        self.perform(
+                            t,
+                            if text {
+                                ElementOp::Focus
+                            } else {
+                                ElementOp::Press
+                            },
+                        )
+                        .await?;
+                    }
+                    Ok(None)
+                }
+                Action::Click {
+                    button,
+                    count,
+                    modifiers,
+                    ..
+                } => {
+                    let t = target.expect("click has a target");
+                    activatable_check(t)?;
+                    if drive {
+                        self.input
+                            .click(t.point, *button, *count, modifiers, KeyDest::Hid)?;
+                    } else {
+                        // Background: semantic activation of the element.
+                        self.perform(t, ElementOp::Press).await?;
+                    }
+                    Ok(None)
+                }
+                Action::SetValue { value, .. } => {
+                    self.perform(
+                        target.expect("set_value has a target"),
+                        ElementOp::SetValue(value.clone()),
+                    )
+                    .await?;
+                    Ok(None)
+                }
+                Action::Type {
+                    text, clear_first, ..
+                } => {
+                    let field = match target {
+                        Some(t) => {
+                            self.perform(t, ElementOp::Focus).await?;
+                            Some(t.clone())
+                        }
+                        None => self.focused(focus_source).await?.map(|l| Resolved {
+                            source: focus_source,
+                            point: l.frame.center(),
+                            live: Some(l),
+                        }),
+                    };
+                    let dest = self.key_dest(run, app)?;
+                    if *clear_first {
+                        let cleared = match (&field, drive) {
+                            (Some(f), false) if f.live.is_some() => {
+                                match self.perform(f, ElementOp::SetValue(String::new())).await {
+                                    Ok(()) => true,
+                                    Err(StepError::Platform(PlatformError::Unsupported(_))) => {
+                                        false
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                            _ => false,
+                        };
+                        if !cleared {
+                            self.input
+                                .tap(&"cmd+a".parse().expect("valid combo"), dest)?;
+                            self.input.tap(&KeyCombo::named(NamedKey::Delete), dest)?;
+                        }
+                    }
+                    self.type_segments(run, text, field.as_ref(), dest).await?;
+                    Ok(None)
+                }
+                Action::Key { combo, .. } => {
+                    if let Some(t) = target {
+                        self.perform(t, ElementOp::Focus).await?;
+                    }
+                    let dest = self.key_dest(run, app)?;
+                    self.input.tap(combo, dest)?;
+                    Ok(None)
+                }
+                Action::Scroll { dx, dy, .. } => {
+                    match target {
+                        Some(t) if !drive && t.live.is_some() => {
+                            match self
+                                .perform(t, ElementOp::ScrollBy { dx: *dx, dy: *dy })
+                                .await
+                            {
+                                Err(StepError::Platform(PlatformError::Unsupported(_))) => {
+                                    self.input.scroll(t.point, *dx, *dy)?
+                                }
+                                r => r?,
+                            }
+                        }
+                        Some(t) => {
+                            if drive {
+                                self.input.mouse_move(t.point)?;
+                            }
+                            self.input.scroll(t.point, *dx, *dy)?;
+                        }
+                        None => {
+                            let at = self.input.backend().cursor_position()?;
+                            self.input.scroll(at, *dx, *dy)?;
+                        }
+                    }
+                    Ok(None)
+                }
+                Action::Drag { .. } | Action::WaitFor { .. } | Action::Expect { .. } => {
+                    unreachable!("handled by run_step")
+                }
+            }
+        }
+        .await;
+        r.map_err(fail)
+    }
+
+    // --------------------------------------------------------------- steps
+
+    async fn run_step(&self, run: &mut Run, index: usize, action: Action) -> StepEnd {
+        let started = Instant::now();
+        let finish = |run: &mut Run,
+                      tier: Option<RiskTier>,
+                      reason: String,
+                      outcome: StepOutcome,
+                      detail: Option<String>| {
+            let rep = StepReport {
+                index,
+                op: action.op_name(),
+                tier,
+                reason,
+                outcome,
+                elapsed_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                detail,
+            };
+            run.emit(BatchEvent::Step(rep.clone()));
+            run.steps.push(rep);
+        };
+        let stop_with =
+            |run: &mut Run, end: StepEnd, tier: Option<RiskTier>, reason: String| -> StepEnd {
+                let outcome = match &end {
+                    StepEnd::Stop(
+                        BatchStatus::Failed { error, .. } | BatchStatus::Diverged { error, .. },
+                    ) => StepOutcome::Failed {
+                        error: error.clone(),
+                    },
+                    StepEnd::Stop(BatchStatus::Denied { .. }) => StepOutcome::Denied,
+                    StepEnd::Stop(BatchStatus::Aborted { .. }) => StepOutcome::Aborted,
+                    _ => StepOutcome::Done,
+                };
+                finish(run, tier, reason, outcome, None);
+                end
+            };
+        let err_end = |e: StepError| {
+            if e.is_divergence() {
+                StepEnd::Stop(BatchStatus::Diverged {
+                    step: index,
+                    error: e,
+                })
+            } else {
+                StepEnd::Stop(BatchStatus::Failed {
+                    step: index,
+                    error: e,
+                })
+            }
+        };
+
+        if run.cancel.is_cancelled() {
+            let cause = self.abort_cause(run);
+            return stop_with(
+                run,
+                StepEnd::Stop(BatchStatus::Aborted { cause }),
+                None,
+                String::new(),
+            );
+        }
+        if let Err(e) = action.validate() {
+            return stop_with(
+                run,
+                err_end(StepError::Invalid(e.to_string())),
+                None,
+                String::new(),
+            );
+        }
+        if let Err(e) = check_action_mode(run.mode, index, &action) {
+            return stop_with(
+                run,
+                err_end(StepError::Invalid(e.to_string())),
+                None,
+                String::new(),
+            );
+        }
+
+        // Synchronization steps.
+        if let Action::WaitFor {
+            any,
+            all,
+            timeout_ms,
+        }
+        | Action::Expect {
+            any,
+            all,
+            timeout_ms,
+        } = &action
+        {
+            if run.mode == ExecMode::DryRun {
+                finish(
+                    run,
+                    Some(RiskTier::Green),
+                    String::new(),
+                    StepOutcome::WouldRun,
+                    None,
+                );
+                return StepEnd::Continue;
+            }
+            let expect = matches!(action, Action::Expect { .. });
+            let (any, all, ms) = (any.clone(), all.clone(), *timeout_ms);
+            return match self
+                .wait_conditions(run, &any, &all, Duration::from_millis(u64::from(ms)))
+                .await
+            {
+                Ok(true) => {
+                    finish(
+                        run,
+                        Some(RiskTier::Green),
+                        String::new(),
+                        StepOutcome::Done,
+                        None,
+                    );
+                    StepEnd::Continue
+                }
+                Ok(false) => {
+                    let e = StepError::Timeout {
+                        op: action.op_name(),
+                        ms,
+                    };
+                    let end = if expect {
+                        StepEnd::Stop(BatchStatus::Diverged {
+                            step: index,
+                            error: e,
+                        })
+                    } else {
+                        StepEnd::Stop(BatchStatus::Failed {
+                            step: index,
+                            error: e,
+                        })
+                    };
+                    stop_with(run, end, Some(RiskTier::Green), String::new())
+                }
+                Err(end) => {
+                    let end = match end {
+                        StepEnd::Stop(BatchStatus::Failed { error, .. }) => {
+                            StepEnd::Stop(BatchStatus::Failed { step: index, error })
+                        }
+                        e => e,
+                    };
+                    stop_with(run, end, Some(RiskTier::Green), String::new())
+                }
+            };
+        }
+
+        // Resolve targets against live state.
+        let target = match action.target() {
+            Some(t) => match self.resolve(run, t).await {
+                Ok(r) => Some(r),
+                Err(e) => return stop_with(run, err_end(e), None, String::new()),
+            },
+            None => None,
+        };
+        let drop_target = match &action {
+            Action::Drag { to, .. } => match self.resolve(run, to).await {
+                Ok(r) => Some(r),
+                Err(e) => return stop_with(run, err_end(e), None, String::new()),
+            },
+            _ => None,
+        };
+
+        // Context for the firewall: the app the action lands in, the focused
+        // field, and (for terminals) the line a Return would execute.
+        let (front, front_src) = match self.frontmost().await {
+            Ok(f) => f,
+            Err(e) => return stop_with(run, err_end(e), None, String::new()),
+        };
+        let app = target
+            .as_ref()
+            .and_then(|t| t.live.as_ref())
+            .map_or_else(|| front.clone(), |l| l.app.clone());
+        let focus_source = target.as_ref().map_or(front_src, |t| t.source);
+        let needs_focus = matches!(
+            action,
+            Action::Type { .. } | Action::Key { .. } | Action::SetValue { .. }
+        );
+        let focused = if needs_focus && target.is_none() {
+            match self.focused(focus_source).await {
+                Ok(f) => f,
+                Err(e) => return stop_with(run, err_end(e), None, String::new()),
+            }
+        } else {
+            None
+        };
+        let is_terminal = app
+            .bundle_id
+            .as_deref()
+            .is_some_and(|b| TERMINAL_APPS.iter().any(|t| t.eq_ignore_ascii_case(b)));
+        let line_field = target
+            .as_ref()
+            .and_then(|t| t.live.as_ref())
+            .or(focused.as_ref());
+        let terminal_line = if is_terminal {
+            self.terminal_line(line_field).await
+        } else {
+            TerminalLine::Unknown
+        };
+        let t_info: Option<ElementInfo> = target
+            .as_ref()
+            .and_then(|t| t.live.as_ref())
+            .map(LiveElement::firewall_info);
+        let d_info: Option<ElementInfo> = drop_target
+            .as_ref()
+            .and_then(|t| t.live.as_ref())
+            .map(LiveElement::firewall_info);
+        let f_info: Option<ElementInfo> = focused.as_ref().map(LiveElement::firewall_info);
+        let verdict = self.firewall.classify(&ActionContext {
+            action: &action,
+            mode: run.mode,
+            app: &app,
+            target: t_info.as_ref(),
+            drop_target: d_info.as_ref(),
+            focused: f_info.as_ref(),
+            terminal_line: &terminal_line,
+        });
+        let tier = Some(verdict.tier);
+        let reason = verdict.summary();
+
+        if run.mode == ExecMode::DryRun {
+            finish(run, tier, reason, StepOutcome::WouldRun, None);
+            return StepEnd::Continue;
+        }
+
+        if verdict.requires_confirmation() {
+            match self
+                .confirm(run, index, &action, &verdict, target.as_ref(), &app)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    return stop_with(
+                        run,
+                        StepEnd::Stop(BatchStatus::Denied { step: index }),
+                        tier,
+                        reason,
+                    );
+                }
+                Err(end) => return stop_with(run, end, tier, reason),
+            }
+        }
+
+        // Last gate before anything reaches the machine: a stop that landed
+        // while resolving, classifying or confirming wins.
+        if run.cancel.is_cancelled() {
+            let cause = self.abort_cause(run);
+            return stop_with(
+                run,
+                StepEnd::Stop(BatchStatus::Aborted { cause }),
+                tier,
+                reason,
+            );
+        }
+        let seq_before = self.router.bus().last_seq();
+        let t_dispatch = Instant::now();
+        match self
+            .dispatch(
+                run,
+                index,
+                &action,
+                target.as_ref(),
+                drop_target.as_ref(),
+                &app,
+                focus_source,
+            )
+            .await
+        {
+            Ok(detail) => {
+                if action.is_input() {
+                    run.since = seq_before;
+                    run.inputs += 1;
+                    run.settled_since = None;
+                    run.mark_at(Clock::Pointer, t_dispatch);
+                    run.mark_at(Clock::Action, t_dispatch);
+                }
+                if run.cancel.is_cancelled() {
+                    let cause = self.abort_cause(run);
+                    return stop_with(
+                        run,
+                        StepEnd::Stop(BatchStatus::Aborted { cause }),
+                        tier,
+                        reason,
+                    );
+                }
+                finish(run, tier, reason, StepOutcome::Done, detail);
+                StepEnd::Continue
+            }
+            Err(StepEnd::Stop(BatchStatus::Failed {
+                error: StepError::Input(InputError::Fused),
+                ..
+            })) => {
+                let cause = self.abort_cause(run);
+                stop_with(
+                    run,
+                    StepEnd::Stop(BatchStatus::Aborted { cause }),
+                    tier,
+                    reason,
+                )
+            }
+            Err(end) => stop_with(run, end, tier, reason),
+        }
+    }
+
+    /// Run a complete batch.
+    pub async fn run_batch(
+        &self,
+        batch: Batch,
+        clocks: Option<Arc<TurnClocks>>,
+        events: Option<mpsc::UnboundedSender<BatchEvent>>,
+    ) -> BatchResult {
+        self.run_batch_with(batch, clocks, events, BatchCancel::new())
+            .await
+    }
+
+    /// [`run_batch`](Self::run_batch) with an abort handle the caller made
+    /// when it accepted the batch: cancelling it stops this batch only, and
+    /// is honored even if it happens before the batch starts.
+    pub async fn run_batch_with(
+        &self,
+        batch: Batch,
+        clocks: Option<Arc<TurnClocks>>,
+        events: Option<mpsc::UnboundedSender<BatchEvent>>,
+        abort: BatchCancel,
+    ) -> BatchResult {
+        let id = batch
+            .id
+            .clone()
+            .unwrap_or_else(|| format!("b{}", self.batch_seq.fetch_add(1, Ordering::SeqCst)));
+        if let Err(e) = batch.validate() {
+            return self.rejected(id, e.to_string());
+        }
+        let (tx, rx) = mpsc::channel(batch.actions.len().max(1));
+        for a in batch.actions {
+            let _ = tx.try_send(a);
+        }
+        drop(tx);
+        self.run_stream_with(id, batch.mode, rx, clocks, events, abort)
+            .await
+    }
+
+    fn rejected(&self, id: String, reason: String) -> BatchResult {
+        BatchResult {
+            id,
+            status: BatchStatus::Rejected { reason },
+            steps: Vec::new(),
+            generation: self
+                .registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .generation(),
+            delta: None,
+            observation: None,
+        }
+    }
+
+    /// Run actions as they arrive (each executes as soon as its line has
+    /// streamed in). The batch ends when the channel closes.
+    pub async fn run_stream(
+        &self,
+        id: String,
+        mode: ExecMode,
+        actions: mpsc::Receiver<Action>,
+        clocks: Option<Arc<TurnClocks>>,
+        events: Option<mpsc::UnboundedSender<BatchEvent>>,
+    ) -> BatchResult {
+        self.run_stream_with(id, mode, actions, clocks, events, BatchCancel::new())
+            .await
+    }
+
+    /// [`run_stream`](Self::run_stream) with a caller-made abort handle (see
+    /// [`run_batch_with`](Self::run_batch_with)).
+    pub async fn run_stream_with(
+        &self,
+        id: String,
+        mode: ExecMode,
+        mut actions: mpsc::Receiver<Action>,
+        clocks: Option<Arc<TurnClocks>>,
+        events: Option<mpsc::UnboundedSender<BatchEvent>>,
+        abort: BatchCancel,
+    ) -> BatchResult {
+        let Ok(_busy) = self.busy.try_lock() else {
+            return self.rejected(id, "another batch is running".into());
+        };
+        if self.kill.is_latched() {
+            return self.rejected(
+                id,
+                "stopped by the user (Esc×2); a human must re-arm before agents may act".into(),
+            );
+        }
+        // A child of the kill switch's token: Esc×2 still stops it, and an
+        // abort that arrived before the start cancels it right away.
+        let cancel = self.kill.token().child_token();
+        abort.bind(cancel.clone());
+        let mut run = Run {
+            id: id.clone(),
+            mode,
+            cancel,
+            abort,
+            rx: self.router.bus().subscribe(),
+            since: self.router.bus().last_seq(),
+            inputs: 0,
+            settled_since: None,
+            clocks,
+            events,
+            steps: Vec::new(),
+            start: self.current_snapshot(),
+            observation: None,
+            highlight_id: 0,
+        };
+        let _guard = ActiveGuard { engine: self };
+        self.router
+            .set_agent_active(mode != ExecMode::Guide && mode != ExecMode::DryRun);
+        self.pointer_active
+            .store(mode == ExecMode::Drive, Ordering::SeqCst);
+        let pill = match mode {
+            ExecMode::Guide => PillMode::Guide,
+            ExecMode::DryRun => PillMode::Thinking,
+            _ => PillMode::Act,
+        };
+        self.overlay(
+            &run,
+            OverlayCommand::Pill {
+                mode: pill,
+                text: String::new(),
+            },
+        );
+
+        let mut index = 0usize;
+        let mut status = BatchStatus::Completed;
+        loop {
+            // Biased: once stopped, no further action is even dequeued.
+            let next = tokio::select! {
+                biased;
+                _ = run.cancel.cancelled() => {
+                    status = BatchStatus::Aborted { cause: self.abort_cause(&run) };
+                    break;
+                }
+                a = actions.recv() => a,
+            };
+            let Some(action) = next else { break };
+            if index >= MAX_BATCH_LEN {
+                status = BatchStatus::Rejected {
+                    reason: format!("more than {MAX_BATCH_LEN} actions"),
+                };
+                break;
+            }
+            match self.run_step(&mut run, index, action).await {
+                StepEnd::Continue => index += 1,
+                StepEnd::Stop(s) => {
+                    status = s;
+                    break;
+                }
+            }
+        }
+        if index == 0 && status == BatchStatus::Completed {
+            status = BatchStatus::Rejected {
+                reason: "batch is empty".into(),
+            };
+        }
+
+        // Final settle for the ui_settled clock.
+        if status == BatchStatus::Completed && run.inputs > 0 && mode != ExecMode::DryRun {
+            if run.settled_since == Some(run.since) {
+                // Already observed settling after the last input.
+            } else if let Some(timeout) = self.cfg.final_settle_timeout
+                && self.router.frames_seen() > 0
+            {
+                let _ = self
+                    .wait_conditions(&mut run, &[], &[Condition::UiSettled(true)], timeout)
+                    .await;
+            }
+        }
+
+        let (delta, observation) = match &status {
+            BatchStatus::Failed { .. } | BatchStatus::Diverged { .. } => match self.observe().await
+            {
+                Ok(fresh) => (run.start.as_ref().map(|s| diff(s, &fresh)), Some(fresh)),
+                Err(_) => (None, run.observation.take()),
+            },
+            _ => (None, run.observation.take()),
+        };
+        if matches!(status, BatchStatus::Aborted { .. }) {
+            // Defense in depth: nothing this batch pressed stays held.
+            self.input.release_held();
+        }
+        let end_pill = match &status {
+            BatchStatus::Aborted { .. } => PillMode::Stopped,
+            _ => PillMode::Idle,
+        };
+        self.overlay(
+            &run,
+            OverlayCommand::Cursor {
+                at: Point::default(),
+                visible: false,
+            },
+        );
+        self.overlay(
+            &run,
+            OverlayCommand::Pill {
+                mode: end_pill,
+                text: String::new(),
+            },
+        );
+        run.mark(Clock::Done);
+        BatchResult {
+            id,
+            status,
+            steps: std::mem::take(&mut run.steps),
+            generation: self
+                .registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .generation(),
+            delta,
+            observation,
+        }
+    }
+
+    /// Protocol-level abort of the running batch (non-latching).
+    /// Cancel whichever batch is running, from any session. Prefer
+    /// [`abort_batch`](Self::abort_batch), which is scoped to one batch.
+    pub fn abort_current(&self) {
+        self.kill.cancel_current(AbortCause::ClientRequest);
+    }
+
+    /// Cancel one batch — running or not yet started — and no other.
+    pub fn abort_batch(&self, abort: &BatchCancel) {
+        abort.cancel(AbortCause::ClientRequest);
+    }
+}
+
+fn verify_proof(proof: &ApprovalProof, req: &ConfirmationRequest) -> bool {
+    proof.matches(req)
+}
+
+/// One-line human description of an action for the review card.
+pub fn describe(action: &Action, target: Option<&LiveElement>, app: &AppContext) -> String {
+    let what = target
+        .map(|t| format!("{} “{}”", t.role, t.label))
+        .unwrap_or_default();
+    let app_name = if app.name.is_empty() {
+        app.bundle_id.clone().unwrap_or_default()
+    } else {
+        app.name.clone()
+    };
+    let s = match action {
+        Action::Click { .. } | Action::Press { .. } | Action::FocusOrClick { .. } => {
+            format!("Click {what}")
+        }
+        Action::Type { text, .. } => format!("Type {:?}", truncate(text, 60)),
+        Action::SetValue { value, .. } => format!("Set {what} to {:?}", truncate(value, 60)),
+        Action::Key { combo, .. } => format!("Press {combo}"),
+        Action::Drag { .. } => format!("Drag {what}"),
+        Action::Navigate { url } => format!("Open {}", truncate(url, 80)),
+        Action::OpenApp { name } => format!("Open {name}"),
+        a => a.op_name().to_string(),
+    };
+    if app_name.is_empty() {
+        s
+    } else {
+        format!("{s} in {app_name}")
+    }
+}
+
+fn truncate(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        format!("{}…", s.chars().take(n).collect::<String>())
+    }
+}
+
+/// Pick the element a label refers to in a fresh (uninstalled) observation:
+/// a unique whole-word match, else a unique exact match, else a unique
+/// enabled one; otherwise the label is ambiguous.
+fn pick_raw<'a>(
+    parts: &'a [RawSnapshot],
+    label: &str,
+    role: Option<&Role>,
+) -> Result<Option<(ElementSource, &'a RawElement)>, StepError> {
+    let want = normalize_label(label);
+    if want.is_empty() {
+        return Ok(None);
+    }
+    let mut loose: Vec<(ElementSource, &RawElement, bool)> = Vec::new();
+    for p in parts {
+        for e in &p.elements {
+            if role.is_some_and(|r| *r != e.role) {
+                continue;
+            }
+            let have = normalize_label(&e.label);
+            if label_matches(&have, &want, false) {
+                loose.push((p.source, e, have == want));
+            }
+        }
+    }
+    match loose.len() {
+        0 => Ok(None),
+        1 => Ok(Some((loose[0].0, loose[0].1))),
+        n => {
+            let exact: Vec<_> = loose.iter().filter(|x| x.2).collect();
+            if exact.len() == 1 {
+                return Ok(Some((exact[0].0, exact[0].1)));
+            }
+            let pool: Vec<_> = if exact.is_empty() {
+                loose.iter().collect()
+            } else {
+                exact
+            };
+            let enabled: Vec<_> = pool.into_iter().filter(|x| x.1.enabled).collect();
+            if enabled.len() == 1 {
+                return Ok(Some((enabled[0].0, enabled[0].1)));
+            }
+            Err(StepError::Ambiguous {
+                label: label.to_string(),
+                count: n,
+            })
+        }
+    }
+}

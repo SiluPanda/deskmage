@@ -1,0 +1,18 @@
+//! # opendive-bench
+//!
+//! The offline 6-clock latency benchmark: a deterministic simulated desktop
+//! ([`sim`]), synthetic noisy audio fixtures ([`audio`]), the scenarios
+//! ([`scenarios`]) and the report generator ([`report`]).
+//!
+//! Everything that is opendive's own code (endpointer, runner, firewall,
+//! frame pipeline, settle detection, kill switch) runs for real; the desktop,
+//! the apps' reaction times and the audio are modeled and documented as such.
+
+#![forbid(unsafe_code)]
+
+pub mod audio;
+pub mod report;
+pub mod rig;
+pub mod rng;
+pub mod scenarios;
+pub mod sim;

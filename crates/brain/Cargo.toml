@@ -1,0 +1,21 @@
+[package]
+name = "opendive-brain"
+description = "opendive planner side: incremental streaming plan parser that hands each action to the runner the instant its JSON closes (model router, live clients and local deciders land in later phases)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[dependencies]
+opendive-core = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tokio = { workspace = true, features = ["sync", "rt", "macros", "time", "test-util"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,592 @@
+//! Tracked, fusible input.
+//!
+//! Every synthetic key-down / mouse-down the agent issues goes through
+//! [`SafeInput`], which records what is held. [`SafeInput::emergency_release`]
+//! (called synchronously from the kill switch) blows a **fuse** and posts the
+//! matching key-ups / button-ups, so:
+//!
+//! * after it returns, nothing the agent pressed is still held, and
+//! * no new key-down / button-down can be posted until a human re-arms input.
+//!
+//! The fuse check and the post happen under the same lock as the release, so
+//! there is no window in which a concurrent step can sneak a press in after
+//! the release (property-tested with racing threads).
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use thiserror::Error;
+
+use crate::action::MouseButton;
+use crate::geometry::{Point, Rect};
+use crate::keys::{Key, KeyCombo, Modifier, Modifiers};
+use crate::platform::{KeyDest, MouseEvent, MouseEventKind, PlatformError, PlatformInput};
+
+#[derive(Debug, Error, Clone, PartialEq)]
+pub enum InputError {
+    #[error("input is fused by the kill switch; a human must re-arm it")]
+    Fused,
+    #[error("refusing synthetic input inside a protected region at {0:?}")]
+    Guarded(Point),
+    #[error(transparent)]
+    Platform(#[from] PlatformError),
+}
+
+/// What an emergency release did.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReleaseReport {
+    pub keys: Vec<Key>,
+    pub buttons: Vec<MouseButton>,
+    pub elapsed: Duration,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct Held {
+    /// Keys in press order, with their destination.
+    keys: Vec<(Key, KeyDest)>,
+    buttons: Vec<MouseButton>,
+    pointer: Option<Point>,
+}
+
+/// Input wrapper enforcing held-key tracking, the kill fuse and protected
+/// regions (e.g. the overlay's own review card, which synthetic input must
+/// never be able to click).
+pub struct SafeInput {
+    backend: Arc<dyn PlatformInput>,
+    held: Mutex<Held>,
+    fused: AtomicBool,
+    guards: Mutex<Vec<Rect>>,
+}
+
+impl std::fmt::Debug for SafeInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SafeInput")
+            .field("fused", &self.is_fused())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SafeInput {
+    pub fn new(backend: Arc<dyn PlatformInput>) -> Self {
+        Self {
+            backend,
+            held: Mutex::new(Held::default()),
+            fused: AtomicBool::new(false),
+            guards: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Held> {
+        // Safety-critical paths must survive a panic elsewhere.
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn backend(&self) -> &Arc<dyn PlatformInput> {
+        &self.backend
+    }
+
+    pub fn is_fused(&self) -> bool {
+        self.fused.load(Ordering::SeqCst)
+    }
+
+    /// Re-arm after an emergency stop. Only human-originated paths call this.
+    pub fn rearm(&self) {
+        self.fused.store(false, Ordering::SeqCst);
+    }
+
+    pub fn set_guard_rects(&self, rects: Vec<Rect>) {
+        *self.guards.lock().unwrap_or_else(|e| e.into_inner()) = rects;
+    }
+
+    fn check_guard(&self, p: Point) -> Result<(), InputError> {
+        let guards = self.guards.lock().unwrap_or_else(|e| e.into_inner());
+        if guards.iter().any(|r| r.contains(p)) {
+            Err(InputError::Guarded(p))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn held_keys(&self) -> Vec<Key> {
+        self.lock().keys.iter().map(|(k, _)| *k).collect()
+    }
+
+    pub fn held_buttons(&self) -> Vec<MouseButton> {
+        self.lock().buttons.clone()
+    }
+
+    pub fn key_down(&self, key: Key, dest: KeyDest) -> Result<(), InputError> {
+        let mut held = self.lock();
+        if self.is_fused() {
+            return Err(InputError::Fused);
+        }
+        self.backend.post_key(key, true, dest)?;
+        held.keys.push((key, dest));
+        Ok(())
+    }
+
+    /// Releasing is always allowed; releasing something not held is a no-op
+    /// (never posts stray key-ups).
+    pub fn key_up(&self, key: Key, dest: KeyDest) -> Result<(), InputError> {
+        let mut held = self.lock();
+        if let Some(pos) = held.keys.iter().rposition(|(k, d)| *k == key && *d == dest) {
+            held.keys.remove(pos);
+            self.backend.post_key(key, false, dest)?;
+        }
+        Ok(())
+    }
+
+    /// Press a combo: modifiers down in canonical order, key down/up,
+    /// modifiers up in reverse. On failure, whatever this call pressed is
+    /// released before returning.
+    pub fn tap(&self, combo: &KeyCombo, dest: KeyDest) -> Result<(), InputError> {
+        let mut pressed: Vec<Key> = Vec::new();
+        let result = (|| {
+            for m in combo.mods.iter() {
+                self.key_down(Key::Modifier(m), dest)?;
+                pressed.push(Key::Modifier(m));
+            }
+            self.key_down(combo.key, dest)?;
+            pressed.push(combo.key);
+            Ok(())
+        })();
+        for k in pressed.into_iter().rev() {
+            self.key_up(k, dest)?;
+        }
+        result
+    }
+
+    /// Type unicode text one character at a time, checking the fuse between
+    /// characters (abort granularity: one character).
+    pub fn type_text(&self, text: &str, dest: KeyDest) -> Result<(), InputError> {
+        let mut buf = [0u8; 4];
+        for c in text.chars() {
+            let _held = self.lock();
+            if self.is_fused() {
+                return Err(InputError::Fused);
+            }
+            self.backend.post_text(c.encode_utf8(&mut buf), dest)?;
+        }
+        Ok(())
+    }
+
+    pub fn mouse_move(&self, at: Point) -> Result<(), InputError> {
+        let mut held = self.lock();
+        if self.is_fused() {
+            return Err(InputError::Fused);
+        }
+        let kind = match held.buttons.last() {
+            Some(b) => MouseEventKind::Drag(*b),
+            None => MouseEventKind::Move,
+        };
+        self.backend.post_mouse(MouseEvent {
+            kind,
+            at,
+            click_count: 1,
+            modifiers: Modifiers::NONE,
+        })?;
+        held.pointer = Some(at);
+        Ok(())
+    }
+
+    pub fn mouse_down(
+        &self,
+        button: MouseButton,
+        at: Point,
+        click_count: u8,
+        modifiers: Modifiers,
+    ) -> Result<(), InputError> {
+        self.check_guard(at)?;
+        let mut held = self.lock();
+        if self.is_fused() {
+            return Err(InputError::Fused);
+        }
+        self.backend.post_mouse(MouseEvent {
+            kind: MouseEventKind::Down(button),
+            at,
+            click_count,
+            modifiers,
+        })?;
+        held.buttons.push(button);
+        held.pointer = Some(at);
+        Ok(())
+    }
+
+    pub fn mouse_up(
+        &self,
+        button: MouseButton,
+        at: Point,
+        click_count: u8,
+        modifiers: Modifiers,
+    ) -> Result<(), InputError> {
+        let mut held = self.lock();
+        if let Some(pos) = held.buttons.iter().rposition(|b| *b == button) {
+            held.buttons.remove(pos);
+            self.backend.post_mouse(MouseEvent {
+                kind: MouseEventKind::Up(button),
+                at,
+                click_count,
+                modifiers,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Click at a point, holding `modifiers` (as real key-downs, so apps that
+    /// read the modifier state see them) for the duration of the click.
+    pub fn click(
+        &self,
+        at: Point,
+        button: MouseButton,
+        count: u8,
+        modifiers: &[Modifier],
+        dest: KeyDest,
+    ) -> Result<(), InputError> {
+        self.check_guard(at)?;
+        let mods = Modifiers::from_list(modifiers);
+        let mut pressed: Vec<Modifier> = Vec::new();
+        let result = (|| {
+            for m in mods.iter() {
+                self.key_down(Key::Modifier(m), dest)?;
+                pressed.push(m);
+            }
+            self.mouse_move(at)?;
+            for n in 1..=count.max(1) {
+                self.mouse_down(button, at, n, mods)?;
+                self.mouse_up(button, at, n, mods)?;
+            }
+            Ok(())
+        })();
+        for m in pressed.into_iter().rev() {
+            self.key_up(Key::Modifier(m), dest)?;
+        }
+        result
+    }
+
+    pub fn scroll(&self, at: Point, dx: i32, dy: i32) -> Result<(), InputError> {
+        let _held = self.lock();
+        if self.is_fused() {
+            return Err(InputError::Fused);
+        }
+        self.backend.post_scroll(at, dx, dy)?;
+        Ok(())
+    }
+
+    fn release_locked(&self, held: &mut Held, started: Instant) -> ReleaseReport {
+        let mut report = ReleaseReport::default();
+        let at = held.pointer.unwrap_or_default();
+        for b in held.buttons.drain(..).rev() {
+            match self.backend.post_mouse(MouseEvent {
+                kind: MouseEventKind::Up(b),
+                at,
+                click_count: 1,
+                modifiers: Modifiers::NONE,
+            }) {
+                Ok(()) => report.buttons.push(b),
+                Err(e) => report.errors.push(e.to_string()),
+            }
+        }
+        // Ordinary keys first, then modifiers, each in reverse press order.
+        let (mods, keys): (Vec<_>, Vec<_>) =
+            held.keys.drain(..).partition(|(k, _)| k.is_modifier());
+        for (k, dest) in keys.into_iter().rev().chain(mods.into_iter().rev()) {
+            match self.backend.post_key(k, false, dest) {
+                Ok(()) => report.keys.push(k),
+                Err(e) => report.errors.push(e.to_string()),
+            }
+        }
+        report.elapsed = started.elapsed();
+        report
+    }
+
+    /// Kill-switch path: blow the fuse, then release everything held.
+    pub fn emergency_release(&self) -> ReleaseReport {
+        let started = Instant::now();
+        self.fused.store(true, Ordering::SeqCst);
+        let mut held = self.lock();
+        self.release_locked(&mut held, started)
+    }
+
+    /// Release everything held without fusing (after a failed step).
+    pub fn release_held(&self) -> ReleaseReport {
+        let started = Instant::now();
+        let mut held = self.lock();
+        self.release_locked(&mut held, started)
+    }
+}
+
+/// A recording [`PlatformInput`] for tests: tracks the OS-level pressed
+/// state exactly as a real event system would.
+#[cfg(any(test, feature = "testkit"))]
+pub mod recording {
+    use super::*;
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum Posted {
+        Key { key: Key, down: bool, dest: KeyDest },
+        Text(String),
+        Mouse(MouseEvent),
+        Scroll { at: Point, dx: i32, dy: i32 },
+    }
+
+    #[derive(Debug, Default)]
+    pub struct RecordingInput {
+        pub log: Mutex<Vec<(Instant, Posted)>>,
+        pub os_keys: Mutex<Vec<Key>>,
+        pub os_buttons: Mutex<Vec<MouseButton>>,
+    }
+
+    impl RecordingInput {
+        pub fn posted(&self) -> Vec<Posted> {
+            self.log
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, p)| p.clone())
+                .collect()
+        }
+        pub fn os_held_keys(&self) -> Vec<Key> {
+            self.os_keys.lock().unwrap().clone()
+        }
+        pub fn os_held_buttons(&self) -> Vec<MouseButton> {
+            self.os_buttons.lock().unwrap().clone()
+        }
+    }
+
+    impl PlatformInput for RecordingInput {
+        fn post_key(&self, key: Key, down: bool, dest: KeyDest) -> Result<(), PlatformError> {
+            let mut os = self.os_keys.lock().unwrap();
+            if down {
+                os.push(key);
+            } else if let Some(p) = os.iter().rposition(|k| *k == key) {
+                os.remove(p);
+            }
+            self.log
+                .lock()
+                .unwrap()
+                .push((Instant::now(), Posted::Key { key, down, dest }));
+            Ok(())
+        }
+        fn post_text(&self, text: &str, _dest: KeyDest) -> Result<(), PlatformError> {
+            self.log
+                .lock()
+                .unwrap()
+                .push((Instant::now(), Posted::Text(text.to_string())));
+            Ok(())
+        }
+        fn post_mouse(&self, ev: MouseEvent) -> Result<(), PlatformError> {
+            let mut os = self.os_buttons.lock().unwrap();
+            match ev.kind {
+                MouseEventKind::Down(b) => os.push(b),
+                MouseEventKind::Up(b) => {
+                    if let Some(p) = os.iter().rposition(|x| *x == b) {
+                        os.remove(p);
+                    }
+                }
+                _ => {}
+            }
+            self.log
+                .lock()
+                .unwrap()
+                .push((Instant::now(), Posted::Mouse(ev)));
+            Ok(())
+        }
+        fn post_scroll(&self, at: Point, dx: i32, dy: i32) -> Result<(), PlatformError> {
+            self.log
+                .lock()
+                .unwrap()
+                .push((Instant::now(), Posted::Scroll { at, dx, dy }));
+            Ok(())
+        }
+        fn cursor_position(&self) -> Result<Point, PlatformError> {
+            Ok(Point::default())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::recording::*;
+    use super::*;
+    use crate::keys::NamedKey;
+
+    fn setup() -> (Arc<RecordingInput>, SafeInput) {
+        let rec = Arc::new(RecordingInput::default());
+        let input = SafeInput::new(rec.clone());
+        (rec, input)
+    }
+
+    #[test]
+    fn tap_leaves_nothing_held() {
+        let (rec, input) = setup();
+        input
+            .tap(&"cmd+shift+t".parse().unwrap(), KeyDest::Hid)
+            .unwrap();
+        assert!(input.held_keys().is_empty());
+        assert!(rec.os_held_keys().is_empty());
+        let downs: Vec<_> = rec
+            .posted()
+            .into_iter()
+            .filter_map(|p| match p {
+                Posted::Key {
+                    key, down: true, ..
+                } => Some(key),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            downs,
+            vec![
+                Key::Modifier(Modifier::Command),
+                Key::Modifier(Modifier::Shift),
+                Key::Char('t')
+            ]
+        );
+    }
+
+    #[test]
+    fn emergency_release_frees_everything_and_fuses() {
+        let (rec, input) = setup();
+        input
+            .key_down(Key::Modifier(Modifier::Command), KeyDest::Hid)
+            .unwrap();
+        input
+            .key_down(Key::Modifier(Modifier::Shift), KeyDest::Pid(42))
+            .unwrap();
+        input.key_down(Key::Char('a'), KeyDest::Hid).unwrap();
+        input
+            .mouse_down(MouseButton::Left, Point::new(5.0, 5.0), 1, Modifiers::NONE)
+            .unwrap();
+        let report = input.emergency_release();
+        assert_eq!(
+            report.keys,
+            vec![
+                Key::Char('a'),
+                Key::Modifier(Modifier::Shift),
+                Key::Modifier(Modifier::Command)
+            ]
+        );
+        assert_eq!(report.buttons, vec![MouseButton::Left]);
+        assert!(rec.os_held_keys().is_empty() && rec.os_held_buttons().is_empty());
+        assert!(
+            report.elapsed < Duration::from_millis(5),
+            "release took {:?}",
+            report.elapsed
+        );
+        // Fused: no new presses, typing or clicks.
+        assert_eq!(
+            input.key_down(Key::Char('b'), KeyDest::Hid),
+            Err(InputError::Fused)
+        );
+        assert_eq!(input.type_text("x", KeyDest::Hid), Err(InputError::Fused));
+        assert_eq!(
+            input.tap(&KeyCombo::named(NamedKey::Return), KeyDest::Hid),
+            Err(InputError::Fused)
+        );
+        assert!(
+            rec.os_held_keys().is_empty(),
+            "a failed tap must not leave modifiers down"
+        );
+        input.rearm();
+        assert!(input.key_down(Key::Char('b'), KeyDest::Hid).is_ok());
+    }
+
+    #[test]
+    fn key_up_of_unheld_key_posts_nothing() {
+        let (rec, input) = setup();
+        input.key_up(Key::Char('z'), KeyDest::Hid).unwrap();
+        assert!(rec.posted().is_empty());
+    }
+
+    #[test]
+    fn guarded_regions_reject_synthetic_clicks() {
+        let (rec, input) = setup();
+        input.set_guard_rects(vec![Rect::new(100.0, 100.0, 50.0, 20.0)]);
+        let r = input.click(
+            Point::new(110.0, 105.0),
+            MouseButton::Left,
+            1,
+            &[Modifier::Command],
+            KeyDest::Hid,
+        );
+        assert!(matches!(r, Err(InputError::Guarded(_))));
+        assert!(rec.posted().is_empty());
+        assert!(
+            input
+                .click(
+                    Point::new(10.0, 10.0),
+                    MouseButton::Left,
+                    1,
+                    &[],
+                    KeyDest::Hid
+                )
+                .is_ok()
+        );
+    }
+
+    /// Race the kill switch against a thread hammering combos and typing:
+    /// once `emergency_release` returns, nothing may be held and nothing new
+    /// may be pressed.
+    #[test]
+    fn release_wins_every_race() {
+        for round in 0..200 {
+            let (rec, input) = setup();
+            let input = Arc::new(input);
+            let worker = {
+                let input = input.clone();
+                std::thread::spawn(move || {
+                    for i in 0..10_000u32 {
+                        let combo: KeyCombo = if i % 2 == 0 {
+                            "cmd+alt+shift+k".parse().unwrap()
+                        } else {
+                            "ctrl+x".parse().unwrap()
+                        };
+                        if input.tap(&combo, KeyDest::Hid).is_err() {
+                            break;
+                        }
+                        if input
+                            .click(
+                                Point::new(1.0, 1.0),
+                                MouseButton::Left,
+                                1,
+                                &[Modifier::Shift],
+                                KeyDest::Hid,
+                            )
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+            };
+            if round % 2 == 0 {
+                std::thread::yield_now();
+            }
+            input.emergency_release();
+            let posted_at_release = rec.posted().len();
+            worker.join().unwrap();
+            assert!(input.held_keys().is_empty());
+            assert!(
+                rec.os_held_keys().is_empty(),
+                "round {round}: OS still holds {:?}",
+                rec.os_held_keys()
+            );
+            assert!(rec.os_held_buttons().is_empty());
+            // After the release returned, only releases may follow.
+            for p in &rec.posted()[posted_at_release..] {
+                match p {
+                    Posted::Key { down: true, .. } => {
+                        panic!("round {round}: key pressed after release")
+                    }
+                    Posted::Mouse(MouseEvent {
+                        kind: MouseEventKind::Down(_),
+                        ..
+                    }) => panic!("round {round}: button pressed after release"),
+                    _ => {}
+                }
+            }
+        }
+    }
+}

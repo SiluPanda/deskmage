@@ -1,0 +1,16 @@
+[package]
+name = "opendive-platform-macos"
+description = "opendive macOS backend: a thin Swift 6 bridge (ScreenCaptureKit, AXUIElement, CGEvent/CGEventTap, Vision, VoiceProcessingIO, overlay) linked statically into Rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+build = "build.rs"
+
+[dependencies]
+opendive-core = { workspace = true }
+serde = { workspace = true }
+
+[lints]
+workspace = true

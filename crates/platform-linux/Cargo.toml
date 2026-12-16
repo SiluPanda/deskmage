@@ -1,0 +1,14 @@
+[package]
+name = "opendive-platform-linux"
+description = "opendive Linux backend (Phase 4: PipeWire screencast portal, AT-SPI2, libei/uinput input, PipeWire echo-cancel, layer-shell overlay). Until then every capability reports Unsupported."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[dependencies]
+opendive-core = { workspace = true }
+
+[lints]
+workspace = true

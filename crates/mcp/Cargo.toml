@@ -1,0 +1,16 @@
+[package]
+name = "opendive-mcp"
+description = "opendive Model Context Protocol support: strict JSON-RPC 2.0 codec (the MCP server and client land in Phase 1)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

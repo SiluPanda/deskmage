@@ -1,0 +1,593 @@
+//! Human sovereignty: the physical-input watchdog and the kill switch.
+//!
+//! The platform event tap (a `CGEventTap` on macOS) forwards every raw
+//! keyboard/mouse event here, tagged with whether *we* synthesized it. Pure,
+//! deterministic state machines decide:
+//!
+//! * **Double-Esc** (two physical, non-autorepeat Esc presses within the
+//!   window, nothing in between) → [`KillSwitch::panic`]: input is fused and
+//!   every held key/button is released *synchronously on the tap thread*, the
+//!   running batch is cancelled, and agent-originated work stays refused until
+//!   a human re-arms.
+//! * **Physical mouse movement** beyond a displacement threshold within a
+//!   short window, or a physical click, while the agent drives the pointer →
+//!   yield: the runner pauses before its next pointer action. Desk nudges
+//!   (small or back-and-forth jitter) do not trigger it.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+
+use crate::geometry::Point;
+use crate::input::{ReleaseReport, SafeInput};
+use crate::keys::{Key, NamedKey};
+
+/// Raw input as seen by the event tap.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RawInputKind {
+    KeyDown { key: Key, autorepeat: bool },
+    KeyUp { key: Key },
+    FlagsChanged,
+    MouseMoved { at: Point },
+    MouseDown { at: Point },
+    MouseUp { at: Point },
+    Scroll,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RawInputEvent {
+    pub kind: RawInputKind,
+    /// Monotonic event timestamp in nanoseconds (from the event itself).
+    pub at_ns: u64,
+    /// True when the event carries our synthetic-event tag.
+    pub synthetic: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SovereigntyConfig {
+    pub esc_window_ms: u64,
+    pub yield_threshold_pt: f64,
+    pub yield_window_ms: u64,
+    pub yield_on_click: bool,
+}
+
+impl Default for SovereigntyConfig {
+    fn default() -> Self {
+        Self {
+            esc_window_ms: 450,
+            yield_threshold_pt: 25.0,
+            yield_window_ms: 150,
+            yield_on_click: true,
+        }
+    }
+}
+
+/// Two physical Esc presses within the window, with no other key pressed in
+/// between. Autorepeat (holding Esc) does not count.
+#[derive(Clone, Debug)]
+pub struct EscDetector {
+    window_ns: u64,
+    last_press: Option<u64>,
+}
+
+impl EscDetector {
+    pub fn new(window_ms: u64) -> Self {
+        Self {
+            window_ns: window_ms * 1_000_000,
+            last_press: None,
+        }
+    }
+
+    pub fn on_event(&mut self, ev: &RawInputEvent) -> bool {
+        if ev.synthetic {
+            return false;
+        }
+        match ev.kind {
+            RawInputKind::KeyDown {
+                key: Key::Named(NamedKey::Escape),
+                autorepeat: false,
+            } => {
+                if let Some(prev) = self.last_press
+                    && ev.at_ns.saturating_sub(prev) <= self.window_ns
+                {
+                    self.last_press = None;
+                    return true;
+                }
+                self.last_press = Some(ev.at_ns);
+                false
+            }
+            RawInputKind::KeyDown {
+                key: Key::Named(NamedKey::Escape),
+                autorepeat: true,
+            } => false,
+            RawInputKind::KeyDown { .. } => {
+                self.last_press = None;
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Net pointer displacement over a sliding window. Using net displacement
+/// (not path length) makes back-and-forth jitter from a bumped desk harmless.
+#[derive(Clone, Debug)]
+pub struct MouseYieldDetector {
+    threshold: f64,
+    window_ns: u64,
+    samples: VecDeque<(u64, Point)>,
+}
+
+impl MouseYieldDetector {
+    pub fn new(threshold_pt: f64, window_ms: u64) -> Self {
+        Self {
+            threshold: threshold_pt,
+            window_ns: window_ms * 1_000_000,
+            samples: VecDeque::new(),
+        }
+    }
+
+    pub fn on_event(&mut self, ev: &RawInputEvent) -> bool {
+        if ev.synthetic {
+            return false;
+        }
+        let RawInputKind::MouseMoved { at } = ev.kind else {
+            return false;
+        };
+        self.samples.push_back((ev.at_ns, at));
+        while let Some((t, _)) = self.samples.front() {
+            if ev.at_ns.saturating_sub(*t) > self.window_ns {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+        let max = self
+            .samples
+            .iter()
+            .map(|(_, p)| p.distance(at))
+            .fold(0.0, f64::max);
+        if max > self.threshold {
+            self.samples.clear();
+            return true;
+        }
+        false
+    }
+}
+
+/// Why execution stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AbortCause {
+    DoubleEscape,
+    PanicHotkey,
+    /// A protocol client asked to stop its batch.
+    ClientRequest,
+    /// The human took the pointer mid-drag; the agent let go.
+    UserTookControl,
+    Shutdown,
+}
+
+#[derive(Clone, Debug)]
+pub struct KillRecord {
+    pub cause: AbortCause,
+    pub latching: bool,
+    pub release: ReleaseReport,
+    pub triggered_at: Instant,
+}
+
+/// Cancels running work and releases held input.
+///
+/// * [`KillSwitch::panic`] (human panic: Esc×2 / hotkey) **latches**: input
+///   stays fused and agent-originated batches are refused until a human
+///   re-arms via [`KillSwitch::rearm`].
+/// * [`KillSwitch::cancel_current`] (a client stopping its own batch)
+///   releases held input and cancels the batch but does not latch.
+pub struct KillSwitch {
+    input: Arc<SafeInput>,
+    latched: AtomicBool,
+    token: Mutex<CancellationToken>,
+    last: Mutex<Option<KillRecord>>,
+}
+
+impl std::fmt::Debug for KillSwitch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KillSwitch")
+            .field("latched", &self.is_latched())
+            .finish_non_exhaustive()
+    }
+}
+
+impl KillSwitch {
+    pub fn new(input: Arc<SafeInput>) -> Arc<Self> {
+        Arc::new(Self {
+            input,
+            latched: AtomicBool::new(false),
+            token: Mutex::new(CancellationToken::new()),
+            last: Mutex::new(None),
+        })
+    }
+
+    /// Token for the batch about to run (a fresh one after each trigger).
+    pub fn token(&self) -> CancellationToken {
+        self.token.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn is_latched(&self) -> bool {
+        self.latched.load(Ordering::SeqCst)
+    }
+
+    fn trigger(&self, cause: AbortCause, latching: bool) -> KillRecord {
+        let triggered_at = Instant::now();
+        if latching {
+            self.latched.store(true, Ordering::SeqCst);
+        }
+        // Release first: physical safety does not wait for the runner.
+        let release = if latching {
+            self.input.emergency_release()
+        } else {
+            self.input.release_held()
+        };
+        // Publish why before cancelling: a runner woken by the cancellation
+        // reads this record to report the cause.
+        let record = KillRecord {
+            cause,
+            latching,
+            release,
+            triggered_at,
+        };
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(record.clone());
+        {
+            let mut tok = self.token.lock().unwrap_or_else(|e| e.into_inner());
+            tok.cancel();
+            *tok = CancellationToken::new();
+        }
+        record
+    }
+
+    /// Human panic (Esc×2, panic hotkey): fuse input, release, cancel, latch.
+    pub fn panic(&self, cause: AbortCause) -> KillRecord {
+        self.trigger(cause, true)
+    }
+
+    /// Stop the current batch without latching.
+    pub fn cancel_current(&self, cause: AbortCause) -> KillRecord {
+        self.trigger(cause, false)
+    }
+
+    /// Human re-arm after a panic.
+    pub fn rearm(&self) {
+        self.latched.store(false, Ordering::SeqCst);
+        self.input.rearm();
+    }
+
+    pub fn last_record(&self) -> Option<KillRecord> {
+        self.last.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+/// Pause/resume handshake between the watchdog and the runner.
+#[derive(Debug, Default)]
+pub struct YieldControl {
+    yielded: AtomicBool,
+    resumed: Notify,
+}
+
+impl YieldControl {
+    pub fn request_yield(&self) {
+        self.yielded.store(true, Ordering::SeqCst);
+    }
+
+    pub fn resume(&self) {
+        self.yielded.store(false, Ordering::SeqCst);
+        self.resumed.notify_waiters();
+    }
+
+    pub fn is_yielded(&self) -> bool {
+        self.yielded.load(Ordering::SeqCst)
+    }
+
+    /// Resolves once not yielded (immediately if not yielded now).
+    pub async fn wait_resumed(&self) {
+        loop {
+            let notified = self.resumed.notified();
+            if !self.is_yielded() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// What the watchdog decided for one event.
+#[derive(Clone, Debug)]
+pub enum SovereigntySignal {
+    Abort(KillRecord),
+    Yield,
+}
+
+/// The watchdog: owns the detectors; the platform tap calls
+/// [`HumanSovereignty::on_event`] for every raw event.
+pub struct HumanSovereignty {
+    esc: EscDetector,
+    mouse: MouseYieldDetector,
+    cfg: SovereigntyConfig,
+    kill: Arc<KillSwitch>,
+    yield_ctl: Arc<YieldControl>,
+    pointer_active: Arc<AtomicBool>,
+}
+
+impl HumanSovereignty {
+    pub fn new(
+        cfg: SovereigntyConfig,
+        kill: Arc<KillSwitch>,
+        yield_ctl: Arc<YieldControl>,
+        pointer_active: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            esc: EscDetector::new(cfg.esc_window_ms),
+            mouse: MouseYieldDetector::new(cfg.yield_threshold_pt, cfg.yield_window_ms),
+            cfg,
+            kill,
+            yield_ctl,
+            pointer_active,
+        }
+    }
+
+    pub fn on_event(&mut self, ev: &RawInputEvent) -> Option<SovereigntySignal> {
+        if self.esc.on_event(ev) {
+            return Some(SovereigntySignal::Abort(
+                self.kill.panic(AbortCause::DoubleEscape),
+            ));
+        }
+        if !self.pointer_active.load(Ordering::SeqCst) || ev.synthetic {
+            // Keep the detector warm but never yield when we are not driving
+            // the pointer (background mode needs no handover).
+            self.mouse.on_event(ev);
+            return None;
+        }
+        let clicked = self.cfg.yield_on_click && matches!(ev.kind, RawInputKind::MouseDown { .. });
+        if (self.mouse.on_event(ev) || clicked) && !self.yield_ctl.is_yielded() {
+            self.yield_ctl.request_yield();
+            return Some(SovereigntySignal::Yield);
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::recording::RecordingInput;
+    use crate::keys::Modifier;
+    use crate::platform::KeyDest;
+    use proptest::prelude::*;
+
+    fn key(k: Key, t_ms: u64, synthetic: bool) -> RawInputEvent {
+        RawInputEvent {
+            kind: RawInputKind::KeyDown {
+                key: k,
+                autorepeat: false,
+            },
+            at_ns: t_ms * 1_000_000,
+            synthetic,
+        }
+    }
+    const ESC: Key = Key::Named(NamedKey::Escape);
+
+    #[test]
+    fn double_escape_rules() {
+        let mut d = EscDetector::new(450);
+        assert!(!d.on_event(&key(ESC, 0, false)));
+        assert!(d.on_event(&key(ESC, 300, false)));
+        // Too slow.
+        let mut d = EscDetector::new(450);
+        d.on_event(&key(ESC, 0, false));
+        assert!(!d.on_event(&key(ESC, 600, false)));
+        // Synthetic Escs never count (the agent cannot abort itself nor be
+        // aborted by its own key presses).
+        let mut d = EscDetector::new(450);
+        d.on_event(&key(ESC, 0, true));
+        assert!(!d.on_event(&key(ESC, 10, true)));
+        // Another key in between resets.
+        let mut d = EscDetector::new(450);
+        d.on_event(&key(ESC, 0, false));
+        d.on_event(&key(Key::Char('a'), 50, false));
+        assert!(!d.on_event(&key(ESC, 100, false)));
+        // Holding Esc (autorepeat) is not a double press.
+        let mut d = EscDetector::new(450);
+        d.on_event(&key(ESC, 0, false));
+        let rep = RawInputEvent {
+            kind: RawInputKind::KeyDown {
+                key: ESC,
+                autorepeat: true,
+            },
+            at_ns: 50_000_000,
+            synthetic: false,
+        };
+        assert!(!d.on_event(&rep));
+    }
+
+    fn mv(x: f64, y: f64, t_ms: u64) -> RawInputEvent {
+        RawInputEvent {
+            kind: RawInputKind::MouseMoved {
+                at: Point::new(x, y),
+            },
+            at_ns: t_ms * 1_000_000,
+            synthetic: false,
+        }
+    }
+
+    #[test]
+    fn mouse_yield_ignores_nudges() {
+        let mut d = MouseYieldDetector::new(25.0, 150);
+        // Jitter back and forth by 10 pt for a second: never yields.
+        for i in 0..100 {
+            let x = if i % 2 == 0 { 100.0 } else { 110.0 };
+            assert!(!d.on_event(&mv(x, 100.0, i * 10)));
+        }
+        // A slow drift of 30 pt over 3 s (well outside the window): no yield.
+        let mut d = MouseYieldDetector::new(25.0, 150);
+        for i in 0..300 {
+            assert!(!d.on_event(&mv(
+                100.0 + f64::from(i) * 0.1,
+                100.0,
+                10_000 + u64::from(i as u32) * 10
+            )));
+        }
+        // A deliberate 40 pt move within 80 ms yields.
+        let mut d = MouseYieldDetector::new(25.0, 150);
+        d.on_event(&mv(0.0, 0.0, 0));
+        d.on_event(&mv(20.0, 0.0, 40));
+        assert!(d.on_event(&mv(40.0, 0.0, 80)));
+    }
+
+    type Rig = (
+        Arc<RecordingInput>,
+        Arc<SafeInput>,
+        Arc<KillSwitch>,
+        Arc<YieldControl>,
+        Arc<AtomicBool>,
+    );
+
+    #[test]
+    fn a_cancelled_runner_always_finds_the_cause() {
+        // Whoever observes the cancellation must already be able to read
+        // why it happened (the runner reports it as the abort cause).
+        for _ in 0..2_000 {
+            let (_, _, kill, _, _) = rig();
+            let token = kill.token();
+            let k = kill.clone();
+            let observer = std::thread::spawn(move || {
+                while !token.is_cancelled() {
+                    std::hint::spin_loop();
+                }
+                k.last_record().map(|r| r.cause)
+            });
+            kill.panic(AbortCause::DoubleEscape);
+            assert_eq!(observer.join().unwrap(), Some(AbortCause::DoubleEscape));
+        }
+    }
+
+    fn rig() -> Rig {
+        let rec = Arc::new(RecordingInput::default());
+        let input = Arc::new(SafeInput::new(rec.clone()));
+        let kill = KillSwitch::new(input.clone());
+        (
+            rec,
+            input,
+            kill,
+            Arc::new(YieldControl::default()),
+            Arc::new(AtomicBool::new(true)),
+        )
+    }
+
+    #[test]
+    fn double_escape_releases_modifiers_within_budget() {
+        let (rec, input, kill, y, p) = rig();
+        input
+            .key_down(Key::Modifier(Modifier::Command), KeyDest::Hid)
+            .unwrap();
+        input
+            .key_down(Key::Modifier(Modifier::Alt), KeyDest::Hid)
+            .unwrap();
+        let token = kill.token();
+        let mut hs = HumanSovereignty::new(SovereigntyConfig::default(), kill.clone(), y, p);
+        assert!(hs.on_event(&key(ESC, 0, false)).is_none());
+        let t0 = Instant::now();
+        let Some(SovereigntySignal::Abort(rec_)) = hs.on_event(&key(ESC, 120, false)) else {
+            panic!("no abort")
+        };
+        let elapsed = t0.elapsed();
+        assert!(elapsed.as_micros() < 5_000, "kill switch took {elapsed:?}");
+        assert_eq!(rec_.release.keys.len(), 2);
+        assert!(rec.os_held_keys().is_empty());
+        assert!(token.is_cancelled());
+        assert!(kill.is_latched());
+        assert!(input.key_down(Key::Char('x'), KeyDest::Hid).is_err());
+        kill.rearm();
+        assert!(!kill.is_latched());
+        assert!(
+            !kill.token().is_cancelled(),
+            "a fresh token after the trigger"
+        );
+    }
+
+    #[test]
+    fn yield_only_while_driving_the_pointer() {
+        let (_rec, _input, kill, y, p) = rig();
+        let mut hs =
+            HumanSovereignty::new(SovereigntyConfig::default(), kill, y.clone(), p.clone());
+        p.store(false, Ordering::SeqCst);
+        hs.on_event(&mv(0.0, 0.0, 0));
+        assert!(hs.on_event(&mv(100.0, 0.0, 20)).is_none());
+        assert!(!y.is_yielded());
+        p.store(true, Ordering::SeqCst);
+        hs.on_event(&mv(0.0, 0.0, 1000));
+        assert!(matches!(
+            hs.on_event(&mv(100.0, 0.0, 1020)),
+            Some(SovereigntySignal::Yield)
+        ));
+        assert!(y.is_yielded());
+        y.resume();
+        assert!(!y.is_yielded());
+        // A physical click also yields.
+        let click = RawInputEvent {
+            kind: RawInputKind::MouseDown {
+                at: Point::new(1.0, 1.0),
+            },
+            at_ns: 2_000_000_000,
+            synthetic: false,
+        };
+        assert!(matches!(
+            hs.on_event(&click),
+            Some(SovereigntySignal::Yield)
+        ));
+    }
+
+    #[tokio::test]
+    async fn wait_resumed_wakes_on_resume() {
+        let y = Arc::new(YieldControl::default());
+        y.request_yield();
+        let y2 = y.clone();
+        let h = tokio::spawn(async move { y2.wait_resumed().await });
+        tokio::task::yield_now().await;
+        assert!(!h.is_finished());
+        y.resume();
+        h.await.unwrap();
+    }
+
+    proptest! {
+        /// No sequence of synthetic events can trigger the kill switch or a
+        /// yield, and a physical Esc pair always does (within the window).
+        #[test]
+        fn synthetic_events_never_trigger(
+            events in proptest::collection::vec((0u8..4, 0u64..2_000, -500.0f64..500.0, -500.0f64..500.0), 0..200),
+        ) {
+            let (_rec, _input, kill, y, p) = rig();
+            let mut hs = HumanSovereignty::new(SovereigntyConfig::default(), kill.clone(), y.clone(), p);
+            let mut t = 0u64;
+            for (k, dt, x, yy) in events {
+                t += dt;
+                let kind = match k {
+                    0 => RawInputKind::KeyDown { key: ESC, autorepeat: false },
+                    1 => RawInputKind::MouseMoved { at: Point::new(x, yy) },
+                    2 => RawInputKind::MouseDown { at: Point::new(x, yy) },
+                    _ => RawInputKind::KeyUp { key: ESC },
+                };
+                let ev = RawInputEvent { kind, at_ns: t * 1_000_000, synthetic: true };
+                prop_assert!(hs.on_event(&ev).is_none());
+            }
+            prop_assert!(!kill.is_latched());
+            prop_assert!(!y.is_yielded());
+            let t0 = t + 10_000;
+            prop_assert!(hs.on_event(&key(ESC, t0, false)).is_none());
+            prop_assert!(matches!(hs.on_event(&key(ESC, t0 + 200, false)), Some(SovereigntySignal::Abort(_))));
+        }
+    }
+}

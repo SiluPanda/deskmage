@@ -1,0 +1,977 @@
+//! Observations of the UI and the registry that binds element tokens to them.
+//!
+//! # Token invariants (checked by unit + property tests)
+//!
+//! 1. Generations are strictly monotonic: every installed snapshot gets
+//!    `previous + 1` (checked arithmetic, never wraps).
+//! 2. A token resolves **only** if `token.generation == current generation`,
+//!    the index exists, and neither the whole snapshot nor that element has
+//!    been invalidated by a UI-change notification since it was taken.
+//! 3. A token from an older generation is rejected as [`TokenError::Stale`];
+//!    one from a generation that was never issued as
+//!    [`TokenError::FromFuture`] (forged/corrupted).
+//! 4. Secure-field values are stripped at install time regardless of what
+//!    the platform backend reported (code-enforced redaction).
+//!
+//! Resolution alone is not enough to act: the runner additionally re-reads
+//! the live element through its native handle and rejects the action when the
+//! role or geometry no longer matches the snapshot ("shifted element").
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::events::AxNotification;
+use crate::geometry::Rect;
+use crate::token::ElementToken;
+
+/// Which backend produced an element (and therefore must act on it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElementSource {
+    /// OS accessibility tree (AXUIElement / UIA / AT-SPI2).
+    Ax,
+    /// Chromium DevTools Protocol (DOM / accessibility tree of a page).
+    Cdp,
+    /// Deterministic simulator (tests and offline benchmarks).
+    Sim,
+}
+
+/// Opaque backend handle (a Swift handle-table id, a CDP backend node id,
+/// a simulator element id…). Only meaningful to the backend that issued it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct NativeHandle(pub u64);
+
+/// Normalized element role.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Role {
+    Application,
+    Window,
+    Dialog,
+    Button,
+    CheckBox,
+    RadioButton,
+    TextField,
+    SecureTextField,
+    SearchField,
+    TextArea,
+    ComboBox,
+    PopUpButton,
+    MenuItem,
+    MenuButton,
+    Link,
+    StaticText,
+    Image,
+    Group,
+    List,
+    Row,
+    Cell,
+    Table,
+    Tab,
+    TabGroup,
+    Slider,
+    ScrollArea,
+    Toolbar,
+    WebArea,
+    Heading,
+    Other(String),
+}
+
+impl Role {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Role::Application => "application",
+            Role::Window => "window",
+            Role::Dialog => "dialog",
+            Role::Button => "button",
+            Role::CheckBox => "check_box",
+            Role::RadioButton => "radio_button",
+            Role::TextField => "text_field",
+            Role::SecureTextField => "secure_text_field",
+            Role::SearchField => "search_field",
+            Role::TextArea => "text_area",
+            Role::ComboBox => "combo_box",
+            Role::PopUpButton => "pop_up_button",
+            Role::MenuItem => "menu_item",
+            Role::MenuButton => "menu_button",
+            Role::Link => "link",
+            Role::StaticText => "static_text",
+            Role::Image => "image",
+            Role::Group => "group",
+            Role::List => "list",
+            Role::Row => "row",
+            Role::Cell => "cell",
+            Role::Table => "table",
+            Role::Tab => "tab",
+            Role::TabGroup => "tab_group",
+            Role::Slider => "slider",
+            Role::ScrollArea => "scroll_area",
+            Role::Toolbar => "toolbar",
+            Role::WebArea => "web_area",
+            Role::Heading => "heading",
+            Role::Other(s) => s.as_str(),
+        }
+    }
+
+    /// Parse the canonical snake_case name (what [`Role::as_str`] produces).
+    /// Unknown names become [`Role::Other`].
+    pub fn from_name(s: &str) -> Role {
+        match s {
+            "application" => Role::Application,
+            "window" => Role::Window,
+            "dialog" => Role::Dialog,
+            "button" => Role::Button,
+            "check_box" | "checkbox" => Role::CheckBox,
+            "radio_button" => Role::RadioButton,
+            "text_field" => Role::TextField,
+            "secure_text_field" => Role::SecureTextField,
+            "search_field" => Role::SearchField,
+            "text_area" => Role::TextArea,
+            "combo_box" => Role::ComboBox,
+            "pop_up_button" => Role::PopUpButton,
+            "menu_item" => Role::MenuItem,
+            "menu_button" => Role::MenuButton,
+            "link" => Role::Link,
+            "static_text" => Role::StaticText,
+            "image" => Role::Image,
+            "group" => Role::Group,
+            "list" => Role::List,
+            "row" => Role::Row,
+            "cell" => Role::Cell,
+            "table" => Role::Table,
+            "tab" => Role::Tab,
+            "tab_group" => Role::TabGroup,
+            "slider" => Role::Slider,
+            "scroll_area" => Role::ScrollArea,
+            "toolbar" => Role::Toolbar,
+            "web_area" => Role::WebArea,
+            "heading" => Role::Heading,
+            other => Role::Other(other.to_string()),
+        }
+    }
+
+    /// Map an `AXRole` (+ optional `AXSubrole`) to a normalized role.
+    pub fn from_ax(role: &str, subrole: Option<&str>) -> Role {
+        match subrole {
+            Some("AXSecureTextField") => return Role::SecureTextField,
+            Some("AXSearchField") => return Role::SearchField,
+            Some("AXDialog") | Some("AXSystemDialog") => return Role::Dialog,
+            Some("AXTabButton") => return Role::Tab,
+            _ => {}
+        }
+        match role {
+            "AXApplication" => Role::Application,
+            "AXWindow" => Role::Window,
+            "AXSheet" => Role::Dialog,
+            "AXButton" => Role::Button,
+            "AXCheckBox" => Role::CheckBox,
+            "AXRadioButton" => Role::RadioButton,
+            "AXTextField" => Role::TextField,
+            "AXSecureTextField" => Role::SecureTextField,
+            "AXSearchField" => Role::SearchField,
+            "AXTextArea" => Role::TextArea,
+            "AXComboBox" => Role::ComboBox,
+            "AXPopUpButton" => Role::PopUpButton,
+            "AXMenuItem" | "AXMenuBarItem" => Role::MenuItem,
+            "AXMenuButton" => Role::MenuButton,
+            "AXLink" => Role::Link,
+            "AXStaticText" => Role::StaticText,
+            "AXImage" => Role::Image,
+            "AXGroup" | "AXSplitGroup" | "AXLayoutArea" => Role::Group,
+            "AXList" | "AXOutline" => Role::List,
+            "AXRow" => Role::Row,
+            "AXCell" => Role::Cell,
+            "AXTable" => Role::Table,
+            "AXTabGroup" => Role::TabGroup,
+            "AXSlider" => Role::Slider,
+            "AXScrollArea" => Role::ScrollArea,
+            "AXToolbar" => Role::Toolbar,
+            "AXWebArea" => Role::WebArea,
+            "AXHeading" => Role::Heading,
+            other => Role::Other(other.trim_start_matches("AX").to_ascii_lowercase()),
+        }
+    }
+
+    /// Map an ARIA / Chromium accessibility role.
+    pub fn from_aria(role: &str) -> Role {
+        match role {
+            "button" => Role::Button,
+            "checkbox" | "switch" => Role::CheckBox,
+            "radio" => Role::RadioButton,
+            "textbox" => Role::TextField,
+            "searchbox" => Role::SearchField,
+            "combobox" => Role::ComboBox,
+            "menuitem" | "menuitemcheckbox" | "menuitemradio" => Role::MenuItem,
+            "link" => Role::Link,
+            "StaticText" | "text" | "paragraph" | "LabelText" => Role::StaticText,
+            "img" | "image" => Role::Image,
+            "group" | "generic" | "region" | "section" => Role::Group,
+            "list" | "listbox" | "tree" => Role::List,
+            "listitem" | "option" | "treeitem" | "row" => Role::Row,
+            "cell" | "gridcell" => Role::Cell,
+            "table" | "grid" => Role::Table,
+            "tab" => Role::Tab,
+            "tablist" => Role::TabGroup,
+            "slider" => Role::Slider,
+            "dialog" | "alertdialog" => Role::Dialog,
+            "heading" => Role::Heading,
+            "RootWebArea" | "WebArea" => Role::WebArea,
+            "toolbar" => Role::Toolbar,
+            other => Role::Other(other.to_ascii_lowercase()),
+        }
+    }
+
+    pub fn is_text_input(&self) -> bool {
+        matches!(
+            self,
+            Role::TextField
+                | Role::SecureTextField
+                | Role::SearchField
+                | Role::TextArea
+                | Role::ComboBox
+        )
+    }
+
+    /// Roles a click "activates" (buttons, menu items, links…).
+    pub fn is_activatable(&self) -> bool {
+        matches!(
+            self,
+            Role::Button
+                | Role::CheckBox
+                | Role::RadioButton
+                | Role::PopUpButton
+                | Role::MenuItem
+                | Role::MenuButton
+                | Role::Link
+                | Role::Tab
+        )
+    }
+}
+
+impl fmt::Display for Role {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for Role {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Role {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = <std::borrow::Cow<'de, str>>::deserialize(d)?;
+        Ok(Role::from_name(&s))
+    }
+}
+
+/// The application (and, for browsers, page) an observation belongs to.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// One element as reported by a backend, before a token is assigned.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RawElement {
+    pub handle: NativeHandle,
+    /// Backend-stable identity used for diffing and targeted invalidation
+    /// (e.g. `CFHash` of the AXUIElement, a CDP backend node id).
+    pub identity: u64,
+    pub role: Role,
+    pub label: String,
+    pub value: Option<String>,
+    pub frame: Rect,
+    pub enabled: bool,
+    pub focused: bool,
+    pub secure: bool,
+    /// Index of the parent within the same [`RawSnapshot`].
+    pub parent: Option<u32>,
+}
+
+/// A backend's observation of one app / page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RawSnapshot {
+    pub source: ElementSource,
+    pub app: AppContext,
+    pub elements: Vec<RawElement>,
+}
+
+/// One element of an installed snapshot.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Element {
+    #[serde(rename = "ref")]
+    pub token: ElementToken,
+    pub source: ElementSource,
+    pub role: Role,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    pub frame: Rect,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub focused: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secure: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<u32>,
+    #[serde(skip)]
+    pub identity: u64,
+}
+
+impl Element {
+    pub fn is_secure(&self) -> bool {
+        self.secure || self.role == Role::SecureTextField
+    }
+}
+
+/// An installed, token-bearing observation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Snapshot {
+    #[serde(rename = "gen")]
+    pub generation: u64,
+    /// App context per source part, in install order.
+    pub apps: Vec<(ElementSource, AppContext)>,
+    pub elements: Vec<Element>,
+}
+
+impl Snapshot {
+    pub fn get(&self, index: u32) -> Option<&Element> {
+        self.elements.get(index as usize)
+    }
+
+    pub fn app_for(&self, source: ElementSource) -> Option<&AppContext> {
+        self.apps.iter().find(|(s, _)| *s == source).map(|(_, a)| a)
+    }
+
+    /// Compact, model-facing text rendering (one element per line).
+    pub fn to_compact_text(&self) -> String {
+        let mut out = String::new();
+        for (src, app) in &self.apps {
+            out.push_str(&format!(
+                "# {} app={:?} bundle={} title={:?}{}\n",
+                match src {
+                    ElementSource::Ax => "ax",
+                    ElementSource::Cdp => "cdp",
+                    ElementSource::Sim => "sim",
+                },
+                app.name,
+                app.bundle_id.as_deref().unwrap_or("-"),
+                app.window_title.as_deref().unwrap_or(""),
+                app.url
+                    .as_deref()
+                    .map(|u| format!(" url={u}"))
+                    .unwrap_or_default(),
+            ));
+        }
+        for e in &self.elements {
+            out.push_str(&format!(
+                "{} {} {:?} [{:.0},{:.0} {:.0}x{:.0}]",
+                e.token, e.role, e.label, e.frame.x, e.frame.y, e.frame.w, e.frame.h
+            ));
+            if let Some(v) = &e.value {
+                let v: String = v.chars().take(80).collect();
+                out.push_str(&format!(" ={v:?}"));
+            }
+            if e.focused {
+                out.push_str(" focused");
+            }
+            if !e.enabled {
+                out.push_str(" disabled");
+            }
+            if e.is_secure() {
+                out.push_str(" secure");
+            }
+            out.push('\n');
+        }
+        out
+    }
+}
+
+/// Why a snapshot (or part of it) stopped being trustworthy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InvalidationCause {
+    Ax(AxNotification),
+    CdpDocumentUpdated,
+    CdpNavigated,
+    Manual,
+}
+
+/// What a UI change invalidates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InvalidationScope {
+    /// Everything in the current snapshot.
+    All,
+    /// Every element from one source.
+    Source(ElementSource),
+    /// Elements with this identity; with `subtree`, their descendants too.
+    Identity {
+        source: ElementSource,
+        identity: u64,
+        subtree: bool,
+    },
+}
+
+#[derive(Debug, Error, Clone, PartialEq)]
+pub enum TokenError {
+    #[error("no snapshot has been taken yet")]
+    NoSnapshot,
+    #[error("token {token} is stale (current generation is {current})")]
+    Stale { token: ElementToken, current: u64 },
+    #[error("token {token} is from a generation that was never issued (current {current})")]
+    FromFuture { token: ElementToken, current: u64 },
+    #[error("token {token} has no element (snapshot has {len})")]
+    UnknownIndex { token: ElementToken, len: usize },
+    #[error("token {token} was invalidated by a UI change ({cause:?})")]
+    Invalidated {
+        token: ElementToken,
+        cause: InvalidationCause,
+    },
+}
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum RegistryError {
+    #[error("snapshot generation counter exhausted")]
+    GenerationExhausted,
+    #[error("snapshot has {0} elements; the limit is {1}")]
+    TooManyElements(usize, usize),
+    #[error("element {child} names parent {parent}, which is not an earlier element")]
+    BadParent { child: usize, parent: u32 },
+}
+
+/// A token that resolved against the current snapshot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Resolved {
+    pub element: Element,
+    pub handle: NativeHandle,
+    pub app: AppContext,
+}
+
+/// Hard cap on elements per snapshot (keeps observation and diffing bounded).
+pub const MAX_ELEMENTS: usize = 20_000;
+
+/// Owns the current generation and its element table.
+#[derive(Debug, Default)]
+pub struct SnapshotRegistry {
+    generation: u64,
+    current: Option<Arc<Snapshot>>,
+    previous: Option<Arc<Snapshot>>,
+    handles: Vec<NativeHandle>,
+    children: Vec<Vec<u32>>,
+    by_identity: HashMap<(ElementSource, u64), Vec<u32>>,
+    invalid_all: Option<InvalidationCause>,
+    invalid: HashMap<u32, InvalidationCause>,
+}
+
+impl SnapshotRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Current generation (0 = nothing installed yet).
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn current(&self) -> Option<Arc<Snapshot>> {
+        self.current.clone()
+    }
+
+    /// True if no snapshot exists or the current one was invalidated wholesale.
+    pub fn needs_refresh(&self) -> bool {
+        self.current.is_none() || self.invalid_all.is_some()
+    }
+
+    /// Install a new observation (one or more source parts) as the next
+    /// generation. All earlier tokens become stale.
+    pub fn install(&mut self, parts: Vec<RawSnapshot>) -> Result<Arc<Snapshot>, RegistryError> {
+        let total: usize = parts.iter().map(|p| p.elements.len()).sum();
+        if total > MAX_ELEMENTS {
+            return Err(RegistryError::TooManyElements(total, MAX_ELEMENTS));
+        }
+        let generation = self
+            .generation
+            .checked_add(1)
+            .ok_or(RegistryError::GenerationExhausted)?;
+
+        let mut elements = Vec::with_capacity(total);
+        let mut handles = Vec::with_capacity(total);
+        let mut apps = Vec::with_capacity(parts.len());
+        for part in parts {
+            let base = elements.len() as u32;
+            apps.push((part.source, part.app));
+            for (i, raw) in part.elements.into_iter().enumerate() {
+                let parent = match raw.parent {
+                    Some(p) if (p as usize) < i => Some(base + p),
+                    Some(p) => {
+                        return Err(RegistryError::BadParent {
+                            child: i,
+                            parent: p,
+                        });
+                    }
+                    None => None,
+                };
+                let secure = raw.secure || raw.role == Role::SecureTextField;
+                let index = base + i as u32;
+                elements.push(Element {
+                    token: ElementToken::new(generation, index),
+                    source: part.source,
+                    role: raw.role,
+                    label: raw.label,
+                    // Code-enforced redaction: never keep secure values.
+                    value: if secure { None } else { raw.value },
+                    frame: raw.frame,
+                    enabled: raw.enabled,
+                    focused: raw.focused,
+                    secure,
+                    parent,
+                    identity: raw.identity,
+                });
+                handles.push(raw.handle);
+            }
+        }
+
+        let mut children = vec![Vec::new(); elements.len()];
+        let mut by_identity: HashMap<(ElementSource, u64), Vec<u32>> = HashMap::new();
+        for e in &elements {
+            if let Some(p) = e.parent {
+                children[p as usize].push(e.token.index);
+            }
+            by_identity
+                .entry((e.source, e.identity))
+                .or_default()
+                .push(e.token.index);
+        }
+
+        let snap = Arc::new(Snapshot {
+            generation,
+            apps,
+            elements,
+        });
+        self.generation = generation;
+        self.previous = self.current.replace(snap.clone());
+        self.handles = handles;
+        self.children = children;
+        self.by_identity = by_identity;
+        self.invalid_all = None;
+        self.invalid.clear();
+        Ok(snap)
+    }
+
+    /// Resolve a token against the current generation.
+    pub fn resolve(&self, token: ElementToken) -> Result<Resolved, TokenError> {
+        let snap = self.current.as_ref().ok_or(TokenError::NoSnapshot)?;
+        if token.generation < self.generation {
+            return Err(TokenError::Stale {
+                token,
+                current: self.generation,
+            });
+        }
+        if token.generation > self.generation {
+            return Err(TokenError::FromFuture {
+                token,
+                current: self.generation,
+            });
+        }
+        let element = snap.get(token.index).ok_or(TokenError::UnknownIndex {
+            token,
+            len: snap.elements.len(),
+        })?;
+        if let Some(cause) = &self.invalid_all {
+            return Err(TokenError::Invalidated {
+                token,
+                cause: cause.clone(),
+            });
+        }
+        if let Some(cause) = self.invalid.get(&token.index) {
+            return Err(TokenError::Invalidated {
+                token,
+                cause: cause.clone(),
+            });
+        }
+        let app = snap.app_for(element.source).cloned().unwrap_or_default();
+        Ok(Resolved {
+            element: element.clone(),
+            handle: self.handles[token.index as usize],
+            app,
+        })
+    }
+
+    /// Mark (part of) the current snapshot untrustworthy. Returns how many
+    /// elements became invalid.
+    pub fn invalidate(&mut self, scope: InvalidationScope, cause: InvalidationCause) -> usize {
+        let Some(snap) = self.current.clone() else {
+            return 0;
+        };
+        match scope {
+            InvalidationScope::All => {
+                let n = snap.elements.len() - self.invalid.len();
+                if self.invalid_all.is_none() {
+                    self.invalid_all = Some(cause);
+                }
+                n
+            }
+            InvalidationScope::Source(source) => {
+                let mut n = 0;
+                for e in snap.elements.iter().filter(|e| e.source == source) {
+                    if self.invalid.insert(e.token.index, cause.clone()).is_none() {
+                        n += 1;
+                    }
+                }
+                n
+            }
+            InvalidationScope::Identity {
+                source,
+                identity,
+                subtree,
+            } => {
+                let Some(roots) = self.by_identity.get(&(source, identity)).cloned() else {
+                    return 0;
+                };
+                let mut n = 0;
+                let mut queue: VecDeque<u32> = roots.into();
+                let mut seen = HashSet::new();
+                while let Some(i) = queue.pop_front() {
+                    if !seen.insert(i) {
+                        continue;
+                    }
+                    if self.invalid.insert(i, cause.clone()).is_none() {
+                        n += 1;
+                    }
+                    if subtree {
+                        queue.extend(self.children[i as usize].iter().copied());
+                    }
+                }
+                n
+            }
+        }
+    }
+
+    /// Valid elements of the current snapshot whose normalized label matches
+    /// `label` (exactly, or as a whole-word substring when `exact` is false),
+    /// optionally restricted to `role`.
+    pub fn find_by_label(
+        &self,
+        label: &str,
+        role: Option<&Role>,
+        exact: bool,
+    ) -> Vec<ElementToken> {
+        let Some(snap) = &self.current else {
+            return Vec::new();
+        };
+        if self.invalid_all.is_some() {
+            return Vec::new();
+        }
+        let want = crate::firewall::normalize::normalize_label(label);
+        if want.is_empty() {
+            return Vec::new();
+        }
+        snap.elements
+            .iter()
+            .filter(|e| !self.invalid.contains_key(&e.token.index))
+            .filter(|e| role.is_none_or(|r| *r == e.role))
+            .filter(|e| {
+                label_matches(
+                    &crate::firewall::normalize::normalize_label(&e.label),
+                    &want,
+                    exact,
+                )
+            })
+            .map(|e| e.token)
+            .collect()
+    }
+}
+
+/// Whole-word label match on normalized strings.
+pub fn label_matches(have: &str, want: &str, exact: bool) -> bool {
+    if exact || have.len() == want.len() {
+        return have == want;
+    }
+    if want.len() > have.len() {
+        return false;
+    }
+    // Whole-word containment: `want` must start and end on word boundaries.
+    let hw: Vec<&str> = have.split(' ').collect();
+    let ww: Vec<&str> = want.split(' ').collect();
+    hw.windows(ww.len()).any(|w| w == ww.as_slice())
+}
+
+/// Bit flags describing what changed about an element between snapshots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangedFields(pub u8);
+
+impl ChangedFields {
+    pub const ROLE: u8 = 1;
+    pub const LABEL: u8 = 2;
+    pub const VALUE: u8 = 4;
+    pub const FRAME: u8 = 8;
+    pub const ENABLED: u8 = 16;
+    pub const FOCUSED: u8 = 32;
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ElementChange {
+    pub index: u32,
+    pub previous_index: u32,
+    pub fields: ChangedFields,
+}
+
+/// Incremental difference between two snapshots: what a planner needs to see
+/// instead of the whole tree.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SnapshotDelta {
+    pub from_gen: u64,
+    pub to_gen: u64,
+    /// Indices (in `to`) of elements that did not exist before.
+    pub added: Vec<u32>,
+    /// Indices (in `from`) of elements that disappeared.
+    pub removed: Vec<u32>,
+    pub changed: Vec<ElementChange>,
+}
+
+impl SnapshotDelta {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty() && self.changed.is_empty()
+    }
+}
+
+/// Diff two snapshots by `(source, identity)`. Duplicate identities are
+/// matched in order of appearance.
+pub fn diff(from: &Snapshot, to: &Snapshot) -> SnapshotDelta {
+    let mut pool: HashMap<(ElementSource, u64), VecDeque<u32>> = HashMap::new();
+    for e in &from.elements {
+        pool.entry((e.source, e.identity))
+            .or_default()
+            .push_back(e.token.index);
+    }
+    let mut delta = SnapshotDelta {
+        from_gen: from.generation,
+        to_gen: to.generation,
+        ..Default::default()
+    };
+    let mut matched = HashSet::new();
+    for e in &to.elements {
+        match pool
+            .get_mut(&(e.source, e.identity))
+            .and_then(VecDeque::pop_front)
+        {
+            Some(pi) => {
+                matched.insert(pi);
+                let p = &from.elements[pi as usize];
+                let mut f = 0u8;
+                if p.role != e.role {
+                    f |= ChangedFields::ROLE;
+                }
+                if p.label != e.label {
+                    f |= ChangedFields::LABEL;
+                }
+                if p.value != e.value {
+                    f |= ChangedFields::VALUE;
+                }
+                if !p.frame.approx_eq(&e.frame, 0.5) {
+                    f |= ChangedFields::FRAME;
+                }
+                if p.enabled != e.enabled {
+                    f |= ChangedFields::ENABLED;
+                }
+                if p.focused != e.focused {
+                    f |= ChangedFields::FOCUSED;
+                }
+                if f != 0 {
+                    delta.changed.push(ElementChange {
+                        index: e.token.index,
+                        previous_index: pi,
+                        fields: ChangedFields(f),
+                    });
+                }
+            }
+            None => delta.added.push(e.token.index),
+        }
+    }
+    delta.removed = (0..from.elements.len() as u32)
+        .filter(|i| !matched.contains(i))
+        .collect();
+    delta
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(crate) fn raw(id: u64, role: Role, label: &str, parent: Option<u32>) -> RawElement {
+        RawElement {
+            handle: NativeHandle(id),
+            identity: id,
+            role,
+            label: label.into(),
+            value: None,
+            frame: Rect::new(id as f64 * 10.0, 0.0, 10.0, 10.0),
+            enabled: true,
+            focused: false,
+            secure: false,
+            parent,
+        }
+    }
+
+    fn part(elements: Vec<RawElement>) -> RawSnapshot {
+        RawSnapshot {
+            source: ElementSource::Sim,
+            app: AppContext::default(),
+            elements,
+        }
+    }
+
+    #[test]
+    fn resolve_requires_current_generation() {
+        let mut reg = SnapshotRegistry::new();
+        assert_eq!(
+            reg.resolve(ElementToken::new(1, 0)),
+            Err(TokenError::NoSnapshot)
+        );
+        let s1 = reg
+            .install(vec![part(vec![raw(1, Role::Button, "OK", None)])])
+            .unwrap();
+        assert_eq!(s1.generation, 1);
+        assert!(reg.resolve(ElementToken::new(1, 0)).is_ok());
+        assert!(matches!(
+            reg.resolve(ElementToken::new(1, 5)),
+            Err(TokenError::UnknownIndex { .. })
+        ));
+        assert!(matches!(
+            reg.resolve(ElementToken::new(9, 0)),
+            Err(TokenError::FromFuture { .. })
+        ));
+        reg.install(vec![part(vec![raw(1, Role::Button, "OK", None)])])
+            .unwrap();
+        assert!(matches!(
+            reg.resolve(ElementToken::new(1, 0)),
+            Err(TokenError::Stale { .. })
+        ));
+        assert!(reg.resolve(ElementToken::new(2, 0)).is_ok());
+    }
+
+    #[test]
+    fn subtree_invalidation_spares_siblings() {
+        let mut reg = SnapshotRegistry::new();
+        reg.install(vec![part(vec![
+            raw(10, Role::Window, "w", None),
+            raw(11, Role::Group, "toolbar", Some(0)),
+            raw(12, Role::Button, "Back", Some(1)),
+            raw(13, Role::Button, "Send", Some(0)),
+        ])])
+        .unwrap();
+        let n = reg.invalidate(
+            InvalidationScope::Identity {
+                source: ElementSource::Sim,
+                identity: 11,
+                subtree: true,
+            },
+            InvalidationCause::Ax(AxNotification::Moved),
+        );
+        assert_eq!(n, 2);
+        assert!(matches!(
+            reg.resolve(ElementToken::new(1, 2)),
+            Err(TokenError::Invalidated { .. })
+        ));
+        assert!(reg.resolve(ElementToken::new(1, 3)).is_ok());
+        reg.invalidate(InvalidationScope::All, InvalidationCause::Manual);
+        assert!(reg.needs_refresh());
+        assert!(matches!(
+            reg.resolve(ElementToken::new(1, 3)),
+            Err(TokenError::Invalidated { .. })
+        ));
+    }
+
+    #[test]
+    fn secure_values_are_stripped_at_install() {
+        let mut reg = SnapshotRegistry::new();
+        let mut pw = raw(1, Role::SecureTextField, "Password", None);
+        pw.value = Some("hunter2".into());
+        let mut flagged = raw(2, Role::TextField, "PIN", None);
+        flagged.secure = true;
+        flagged.value = Some("1234".into());
+        let snap = reg.install(vec![part(vec![pw, flagged])]).unwrap();
+        assert!(
+            snap.elements
+                .iter()
+                .all(|e| e.value.is_none() && e.is_secure())
+        );
+        assert!(!snap.to_compact_text().contains("hunter2"));
+    }
+
+    #[test]
+    fn rejects_forward_parent_references() {
+        let mut reg = SnapshotRegistry::new();
+        let err = reg
+            .install(vec![part(vec![raw(1, Role::Group, "g", Some(0))])])
+            .unwrap_err();
+        assert!(matches!(err, RegistryError::BadParent { .. }));
+        // A failed install must not burn a generation.
+        assert_eq!(reg.generation(), 0);
+    }
+
+    #[test]
+    fn label_search_is_whole_word_and_normalized() {
+        let mut reg = SnapshotRegistry::new();
+        reg.install(vec![part(vec![
+            raw(1, Role::Button, "Send Message", None),
+            raw(2, Role::Button, "Sender", None),
+            raw(3, Role::TextField, "Search", None),
+        ])])
+        .unwrap();
+        assert_eq!(
+            reg.find_by_label("send", None, false),
+            vec![ElementToken::new(1, 0)]
+        );
+        assert_eq!(
+            reg.find_by_label("SEND  message", Some(&Role::Button), true),
+            vec![ElementToken::new(1, 0)]
+        );
+        assert!(
+            reg.find_by_label("send", Some(&Role::TextField), false)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn diff_tracks_added_removed_changed() {
+        let mut reg = SnapshotRegistry::new();
+        let a = reg
+            .install(vec![part(vec![
+                raw(1, Role::Button, "A", None),
+                raw(2, Role::Button, "B", None),
+            ])])
+            .unwrap();
+        let mut b2 = raw(2, Role::Button, "B2", None);
+        b2.frame.x += 40.0;
+        let b = reg
+            .install(vec![part(vec![b2, raw(3, Role::Button, "C", None)])])
+            .unwrap();
+        let d = diff(&a, &b);
+        assert_eq!(d.removed, vec![0]);
+        assert_eq!(d.added, vec![1]);
+        assert_eq!(d.changed.len(), 1);
+        assert_eq!(
+            d.changed[0].fields.0,
+            ChangedFields::LABEL | ChangedFields::FRAME
+        );
+    }
+}

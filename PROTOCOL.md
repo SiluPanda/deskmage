@@ -1,0 +1,332 @@
+# opendive daemon protocol, v1.0
+
+The daemon is controlled over a local socket by an agent: a planner, an MCP bridge, a
+script. The agent observes the screen as a snapshot of elements, then sends micro-batches
+of actions. The daemon resolves each target against live state, classifies it with the
+risk firewall, and executes it. It streams a report for every step, then returns one
+result.
+
+The reference implementation is `crates/core/src/protocol.rs` and
+`crates/core/src/runner.rs`. If this document and the code disagree, the code is right
+and this document has a bug.
+
+## Transport
+
+- **A Unix domain socket.** The default path is `$XDG_RUNTIME_DIR/opendive/daemon.sock`,
+  falling back to `$TMPDIR` and then `/tmp`. Override it with `--socket`.
+- **Access is limited to your own user account**:
+  - the socket's directory must be mode `0700`, owned by your user, and not a symlink;
+  - the socket itself is mode `0600`;
+  - every connection's peer uid is checked, and connections from other users are
+    refused.
+- **Messages are JSON Lines.** Each message is one UTF-8 JSON object followed by `\n`.
+- **A line may be at most 1 MiB** (1,048,576 bytes). A longer line gets a
+  `line_too_long` error and the daemon closes the connection.
+- **Disconnecting aborts.** If the client disconnects while its batch is running, that
+  batch is aborted.
+
+Try it without touching the real desktop. This starts a daemon backed by a simulated
+notes app:
+
+```sh
+opendive daemon --sim --socket /path/to/private-dir/d.sock
+```
+
+## Envelope
+
+Every message carries the envelope version `v` and a request `id`:
+
+```json
+{"v": 1, "id": 7, "type": "observe"}
+```
+
+- **`v` is the envelope's major version**, currently `1`. A different value gets
+  `unsupported_version` and the daemon closes the connection.
+- **`id` is any unsigned 64-bit integer the client chooses.** Every server message
+  repeats the `id` of the request it belongs to; that includes each `event` and the
+  final `batch_result` of a `run_batch`. A message without a numeric `id` is answered
+  with an error that has no `id`.
+- **Client messages are strict.** Unknown fields, unknown `type`s and unknown ops are
+  rejected with `bad_request`. Client mistakes fail loudly; they are never guessed at.
+
+## Handshake
+
+The first message must be `hello`. Anything else gets `hello_required`, and the
+connection stays open so the client can retry.
+
+```json
+→ {"v":1,"id":2,"type":"hello","client":"my-agent","protocol":{"major":1,"minor":0}}
+← {"v":1,"id":2,"type":"welcome","server":"opendive","version":"0.1.0","protocol":{"major":1,"minor":0},"session":1}
+```
+
+- **Majors must match.** Otherwise the reply is `unsupported_version` and the daemon
+  closes the connection.
+- **The session runs at the lower of the two minor versions.**
+- **`client`** is a free-form name, at most 128 characters; anything longer is cut.
+- **A second `hello`** gets `already_greeted`.
+
+## Requests
+
+| `type` | reply |
+|---|---|
+| `ping` | `pong` |
+| `observe` | `snapshot`, or the error `observe_failed` |
+| `run_batch` | zero or more `event`s, then exactly one `batch_result` |
+| `abort` | no reply of its own: the running batch's `batch_result` (status `aborted`) is the acknowledgement. If no batch is running, the reply is `no_batch_running`. |
+
+There is deliberately **no `approve` message**:
+
+- A Red-tier action asks a human, through the daemon's own confirmation gate (an
+  overlay prompt in Phase 1).
+- The client sees `confirm_pending` and `confirm_resolved` events but cannot answer
+  them.
+- So an agent can never approve its own dangerous actions.
+- `opendive daemon --sim` has no human in the loop, so it denies every confirmation.
+
+### `observe` → `snapshot`
+
+```json
+← {"v":1,"id":3,"type":"snapshot","snapshot":{"gen":1,"apps":[["sim",{"bundle_id":"dev.opendive.fixture.notes","name":"Notes Fixture","pid":4242,"window_title":"Notes — Groceries"}]],"elements":[{"ref":"s1:0","source":"sim","role":"window","label":"Notes","frame":{"x":100.0,"y":100.0,"w":800.0,"h":600.0},"enabled":true}, …]},"text":"…"}
+```
+
+- **`gen`** is the snapshot generation. It increases monotonically.
+- **`apps`** lists, for each source (`ax`, `cdp`, `sim`), the app the elements came from.
+- **`elements`** each have the following fields:
+  - `ref`: the element token `s<gen>:<idx>`
+  - `source`
+  - `role`
+  - `label`
+  - `value` (optional)
+  - `frame`, in global screen points
+  - `enabled`
+  - `focused` (optional)
+  - `secure` (optional)
+  - `parent` (optional, an index into `elements`)
+- **Secure fields carry no `value`.** Password and other secure text fields have it
+  stripped when the snapshot is built. This is enforced in code; it does not depend on
+  the client behaving.
+- **`text`** is the same snapshot as compact text, one element per line. It is meant
+  for a model's context.
+
+**Element tokens are bound to their snapshot.** The daemon checks `s<gen>:<idx>` against
+live state before acting, and rejects it if:
+
+- **`stale_ref`**: a newer snapshot has been taken;
+- **`invalidated_ref`**: a UI change touched that element;
+- **`shifted` or `label_mismatch`**: the element moved or changed.
+
+It never clicks remembered coordinates. Each `observe` starts a new generation.
+
+### `run_batch`
+
+```json
+→ {"v":1,"id":4,"type":"run_batch","batch":{"mode":"background","actions":[
+    {"op":"focus_or_click","target":{"ref":"s1:2","label":"Search"}},
+    {"op":"type","text":"Q4 revenue deck","clear_first":true},
+    {"op":"wait_for","any":[{"ax_changed":true},{"frame_diff_pct":1.5}],"timeout_ms":1500}]}}
+← {"v":1,"id":4,"type":"event","event":"step","index":0,"op":"focus_or_click","tier":"green","reason":"focus: text field","outcome":"done","elapsed_us":5479}
+← {"v":1,"id":4,"type":"event","event":"step","index":1,"op":"type","tier":"yellow","reason":"typing: 15 chars","outcome":"done","elapsed_us":11523}
+← {"v":1,"id":4,"type":"event","event":"step","index":2,"op":"wait_for","tier":"green","outcome":"done","elapsed_us":17}
+← {"v":1,"id":4,"type":"batch_result","result":{"id":"b1","status":"completed","steps":[…],"generation":1}}
+```
+
+These transcripts were captured from `opendive daemon --sim`; elapsed times will vary.
+
+**Concurrency**
+
+- **Within a session:** one batch at a time. A second `run_batch` while one is running
+  gets `busy`.
+- **Across sessions:** the desktop runs one batch at a time. A batch submitted while
+  another session's batch is running comes back `rejected` with reason
+  `another batch is running`.
+
+**Kill switch.** After a human stops the agent with Esc×2, every batch is `rejected`
+until a human re-arms the daemon.
+
+#### Batch
+
+| field | type | |
+|---|---|---|
+| `id` | string, optional | echoed in the result; generated as `b1`, `b2`, … if absent |
+| `mode` | `background` (default), `drive`, `guide`, `dry_run` | see below |
+| `actions` | array, 1–64 | |
+
+| mode | meaning |
+|---|---|
+| `background` | Semantic actions only (AXPress / AXSetValue / CDP). Never moves the user's pointer or steals focus. |
+| `drive` | Full foreground control with the companion pointer. |
+| `guide` | Overlay annotations only. Input actions are rejected. |
+| `dry_run` | Resolve and classify every step, dispatch nothing. Steps report `would_run`. |
+
+#### Targets
+
+```json
+{"ref": "s12:4", "label": "Search", "role": "text_field", "point": {"norm": {"x": 500, "y": 80}}, "vla_hint": "top search bar"}
+```
+
+- **Locators are tried in order:** `ref`, then `label` (plus `role`) in the current
+  snapshot, then `point`.
+- **`ax` is accepted as an alias for `ref`.**
+- **With a `ref`, `label` is an assertion.** The element's live label must match it,
+  or the step fails with `label_mismatch`.
+- **A label that matches several elements** fails with `ambiguous`; target one by ref
+  instead.
+- **`point`** is one of:
+  - `{"norm": {"x", "y"}}`: 0–1000 in each axis, relative to the primary display;
+  - `{"global": {"x", "y"}}`: global screen points.
+- **`vla_hint`** is reserved for the local visual grounder (Phase 3).
+
+#### Actions
+
+| `op` | fields (optional in *italics*) |
+|---|---|
+| `click` | `target`, *`button`* (`left`, `right`, `middle`), *`count`* (default 1), *`modifiers`* |
+| `focus_or_click` | `target` |
+| `press` | `target`: semantic activation (AXPress / DOM click), no pointer movement |
+| `focus` | `target` |
+| `set_value` | `target`, `value` |
+| `type` | `text`, *`clear_first`*, *`target`* (default: the focused element) |
+| `key` | `combo` (`"Return"`, `"cmd+shift+t"`, …), *`target`* |
+| `scroll` | *`target`*, *`dx`*, *`dy`* |
+| `drag` | `from`, `to`, *`modifiers`*, *`duration_ms`* (default 300) |
+| `wait_for` | *`any`*, *`all`*, `timeout_ms` |
+| `expect` | *`any`*, *`all`*, *`timeout_ms`* (default 250) |
+| `navigate` | `url` |
+| `open_app` | `name`: finishes once the app is frontmost, waiting on accessibility events |
+| `observe` | (none) |
+| `highlight` | `target`, *`label`*: a Guide-mode annotation, never input |
+
+**Limits:**
+
+- `text` and `value`: at most 10,000 characters;
+- labels: at most 512 characters;
+- URLs: at most 8,192 characters;
+- timeouts: at most 60,000 ms.
+
+**Modifiers:** `cmd`, `ctrl`, `alt`/`opt`, `shift`, `fn`.
+
+#### Conditions
+
+`wait_for` and `expect` are event-driven: the daemon never sleeps blindly. Each condition
+is a one-key object:
+
+| condition | holds when |
+|---|---|
+| `{"ax_changed": true}` | an accessibility notification arrived since the last dispatch |
+| `{"frame_diff_pct": 1.5}` | at least this percentage of non-busy screen tiles changed since the last dispatch |
+| `{"ui_settled": true}` | the screen is quiet again after the last dispatch (animated "busy" regions such as spinners and banners are ignored) |
+| `{"element_exists": {"label", "role", "exact"}}` | a matching element is present |
+| `{"element_gone": {…}}` | no matching element is present |
+| `{"value_equals": {"target", "value"}}` | the target's value equals `value` |
+| `{"focused": <target>}` | the target has keyboard focus |
+| `{"title_contains": "…"}` | the front window's title contains the text |
+| `{"url_contains": "…"}` | the page URL contains the text |
+
+**When the step succeeds:** every `all` condition holds, and at least one `any`
+condition holds (if `any` is non-empty).
+
+**When it times out:**
+
+- an unmet `wait_for` makes the step `failed`;
+- an unmet `expect` makes the batch `diverged`: the world is not what the plan assumed.
+
+**Missing capture:** frame conditions fail immediately with `condition_unavailable` when
+no frames are arriving. They never wait out the timeout.
+
+#### Events
+
+| `event` | fields |
+|---|---|
+| `step` | a step report (below), sent as each step finishes |
+| `confirm_pending` | `request_id`, `step`, `summary`, `reason`: a Red step is waiting for the human |
+| `confirm_resolved` | `request_id`, `approved` |
+| `yielded` | `step`: in `drive` mode the human moved or clicked the physical mouse, so the agent let go of the pointer and paused |
+| `resumed` | `step`: the human left the pointer alone and the agent continued |
+
+A **step report** has these fields:
+
+- `index`
+- `op`
+- `tier` (`green`, `yellow`, `red`)
+- `reason`
+- `outcome`, one of:
+  - `done`
+  - `would_run`
+  - `failed`
+  - `denied`
+  - `aborted`
+- `error` (`{kind, message}`, when failed)
+- `elapsed_us`
+- `detail`
+
+`tier` is absent when the step ended before the firewall classified it, for example when
+its target could not be resolved; nothing was dispatched then.
+
+#### Result
+
+```json
+{"id":"b1","status":"denied","step":0,"steps":[…],"generation":1}
+```
+
+| `status` | extra fields | meaning |
+|---|---|---|
+| `completed` | | every step ran |
+| `failed` | `step`, `error`, `observation` | a step could not be carried out |
+| `diverged` | `step`, `error`, `observation` | the UI is not what the plan assumed; replan from the fresh `observation` |
+| `denied` | `step` | the human declined a Red step |
+| `aborted` | `cause` | stopped: `client_request`, `double_escape`, `panic_hotkey`, `user_took_control`, `shutdown` |
+| `rejected` | `reason` | not started: invalid batch, another batch running, or the kill switch is latched |
+
+Every result also carries:
+
+- `steps`: the step reports;
+- `generation`: the snapshot generation at the end.
+
+On `failed` and `diverged` the daemon observes again before replying:
+
+- `observation` is the fresh snapshot. It is absent only if that observation itself
+  failed.
+- `delta` lists what changed since the snapshot the batch started from. It is present
+  when there was one.
+
+**Step error kinds:**
+
+| kind | category |
+|---|---|
+| `invalid` | invalid request |
+| `stale_ref`, `future_ref`, `unknown_ref`, `invalidated_ref`, `no_snapshot` | the element token is no longer valid |
+| `not_found`, `ambiguous`, `label_mismatch`, `shifted`, `disabled` | target resolution |
+| `no_backend`, `platform`, `input`, `unsupported` | the backend or OS could not act |
+| `fused` | input is fused after a human stop |
+| `timeout`, `condition_unavailable` | waiting |
+| `changed_during_confirmation` | the target changed while the human was deciding |
+
+## Errors
+
+```json
+← {"v":1,"id":10,"type":"error","code":"bad_request","message":"unknown variant `approve`, expected one of `hello`, `observe`, `run_batch`, `abort`, `ping`"}
+```
+
+| `code` | when | connection |
+|---|---|---|
+| `bad_request` | invalid JSON, a missing `id` or `v`, an unknown type or field | stays open |
+| `line_too_long` | a line over 1 MiB | closed |
+| `unsupported_version` | envelope `v` or protocol major mismatch | closed |
+| `hello_required` | a request before `hello` | stays open |
+| `already_greeted` | a second `hello` | stays open |
+| `busy` | `run_batch` while this session's batch runs | stays open |
+| `no_batch_running` | `abort` with nothing to abort | stays open |
+| `observe_failed` | the backend could not take a snapshot | stays open |
+
+## Versioning
+
+The protocol version is `major.minor`, currently `1.0`. Within a major version the
+daemon only *adds*:
+
+- optional fields in its messages;
+- new event kinds;
+- new ops, conditions and error kinds.
+
+Clients should ignore fields and event kinds they do not recognise. The daemon stays
+strict about what it receives, so a client must not send anything newer than the
+negotiated minor. Breaking changes bump the major, and with it the envelope `v`.

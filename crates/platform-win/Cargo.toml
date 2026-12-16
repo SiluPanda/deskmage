@@ -1,0 +1,14 @@
+[package]
+name = "opendive-platform-win"
+description = "opendive Windows backend (Phase 4: DXGI Desktop Duplication, UI Automation, SendInput + low-level hooks, WASAPI AEC, layered overlay). Until then every capability reports Unsupported."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[dependencies]
+opendive-core = { workspace = true }
+
+[lints]
+workspace = true

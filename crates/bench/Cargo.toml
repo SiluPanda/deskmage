@@ -1,0 +1,27 @@
+[package]
+name = "opendive-bench"
+description = "opendive offline 6-clock latency benchmark: deterministic simulated desktop, synthetic noisy audio fixtures, scenario runner and report generator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "opendive-bench"
+path = "src/main.rs"
+
+[dependencies]
+opendive-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time", "rt", "rt-multi-thread", "macros", "io-util"] }
+clap = { workspace = true }
+
+[dev-dependencies]
+opendive-core = { workspace = true, features = ["testkit"] }
+proptest = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time", "rt", "rt-multi-thread", "macros", "io-util", "test-util"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,6 @@
+/target
+/bench-results
+**/.build
+**/.swiftpm
+.DS_Store
+*.profraw
