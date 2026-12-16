@@ -4,18 +4,29 @@
 //! only to a debugging endpoint the user opted into, and only on this
 //! machine.
 //!
-//! Phase 0 ships the parts the client is built on:
-//!
-//! * [`endpoint`] — loopback-only endpoint validation, `DevToolsActivePort`
-//!   discovery and `/json/version` parsing. Validation yields a socket
-//!   address, which is the only thing a connection may use.
-//! * [`wire`] — CDP command encoding and strict decoding of responses and
-//!   events.
-//!
-//! The WebSocket client, target/session management and the DOM/a11y
-//! `PlatformAccessibility` backend land in Phase 1.
+//! * [`endpoint`]: loopback-only endpoint validation, `DevToolsActivePort`
+//!   and `/json/version` parsing. Validation yields a socket address, the
+//!   only thing a connection may use.
+//! * [`discovery`]: opt-in attach. It reads a named profile's
+//!   `DevToolsActivePort` and cross-checks it with the live browser.
+//! * [`transport`]: the WebSocket client. Commands are pipelined,
+//!   responses are matched by id, and events fan out without loss.
+//! * [`browser`]: browser and flattened page sessions, and navigation
+//!   that waits for its own document's `load`.
+//! * [`access`]: a page's accessibility tree as a
+//!   [`PlatformAccessibility`](opendive_core::platform::PlatformAccessibility)
+//!   backend. Its actions are trusted, hit-tested and run in the
+//!   background, and password values are never read.
+//! * [`launch`]: a disposable headless Chrome on a throwaway profile, for
+//!   tests and benchmarks.
+//! * [`wire`]: CDP command encoding and strict decoding.
 
 #![forbid(unsafe_code)]
 
+pub mod access;
+pub mod browser;
+pub mod discovery;
 pub mod endpoint;
+pub mod launch;
+pub mod transport;
 pub mod wire;

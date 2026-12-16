@@ -1,0 +1,1139 @@
+//! A page's accessibility tree as a [`PlatformAccessibility`] backend.
+//!
+//! * **Snapshot.** One pipelined round trip fetches Chrome's full
+//!   accessibility tree, the layout metrics and the page context. A second
+//!   fetches every kept element's box (`DOM.getContentQuads`) and the input
+//!   type of text fields. Handles and identities are DOM backend node ids:
+//!   a handle names one node for its whole life, never a position.
+//! * **Actions.** Actions are background actions in the page. They never
+//!   touch the OS pointer or keyboard.
+//!   - `Press` is a *trusted* mouse click (`Input.dispatchMouseEvent`). It
+//!     is sent only after an in-page hit test shows the element itself
+//!     (or its `<label>`) is what a click there would reach. A covered
+//!     element is refused, not clicked through.
+//!   - `SetValue` and `InsertText` go through `Input.insertText`, which
+//!     fires real `beforeinput` / `input` events.
+//! * **Secure fields.** Chrome reports a password field's value as bullets.
+//!   The typed text never crosses the wire (verified by the
+//!   `password_never_crosses_the_wire` test). The backend marks such
+//!   fields `secure` and drops their value.
+//! * **Coordinates.** Frames are global points: CSS pixels relative to the
+//!   viewport, mapped by a [`Viewport`]. By default the viewport origin is
+//!   estimated from the window geometry the page reports, at 100% zoom; a
+//!   platform layer that knows better calls [`CdpAccessibility::set_viewport`].
+//!   Only the main frame is walked (out-of-process iframes are other
+//!   targets).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures_util::future::join_all;
+use opendive_core::events::EventRouter;
+use opendive_core::geometry::{Point, Rect};
+use opendive_core::platform::{
+    ElementOp, LiveElement, ObserveScope, PlatformAccessibility, PlatformError, PlatformFuture,
+    PlatformResult, StreamHandle,
+};
+use opendive_core::snapshot::{
+    AppContext, ElementSource, NativeHandle, RawElement, RawSnapshot, Role,
+};
+use serde_json::{Value, json};
+
+use crate::browser::Page;
+use crate::transport::ClientError;
+
+/// Where the page's viewport is on screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Viewport {
+    /// Global position (points) of the viewport's top-left corner.
+    pub origin: Point,
+    /// Points per CSS pixel (page zoom).
+    pub scale: f64,
+    /// Visible size, CSS pixels.
+    pub width: f64,
+    pub height: f64,
+}
+
+impl Viewport {
+    fn to_global(self, r: CssRect) -> Rect {
+        Rect::new(
+            self.origin.x + r.x * self.scale,
+            self.origin.y + r.y * self.scale,
+            r.w * self.scale,
+            r.h * self.scale,
+        )
+    }
+
+    /// A global point in viewport CSS pixels, if it is inside the viewport.
+    fn to_css(self, p: Point) -> Option<(f64, f64)> {
+        let x = (p.x - self.origin.x) / self.scale;
+        let y = (p.y - self.origin.y) / self.scale;
+        (x >= 0.0 && y >= 0.0 && x < self.width && y < self.height).then_some((x, y))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct CssRect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+/// The most elements one snapshot reports.
+const MAX_ELEMENTS: usize = 5000;
+/// Remote objects opendive creates live in this group.
+const OBJECT_GROUP: &str = "opendive";
+
+/// The page context in one expression: title, URL and window geometry.
+const CONTEXT_JS: &str = "[document.title, location.href, screenX, screenY, \
+     outerWidth, outerHeight, innerWidth, innerHeight]";
+
+/// The deepest focused element (through open shadow roots), or null.
+const FOCUSED_JS: &str = "(() => { let a = document.activeElement; \
+     while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement; \
+     return a && a !== document.body && a !== document.documentElement ? a : null; })()";
+
+/// Bring the node into view and check that a click at its centre would
+/// reach it (or its label). Returns `{ok, x, y, reason}` in viewport CSS px.
+const PRESS_JS: &str = r#"function () {
+  const el = this.nodeType === 1 ? this : this.parentElement;
+  if (!el || !el.isConnected) return { ok: false, reason: 'detached' };
+  const box = () => {
+    if (this.nodeType === 1) return el.getBoundingClientRect();
+    const r = document.createRange(); r.selectNodeContents(this); return r.getBoundingClientRect();
+  };
+  let r = box();
+  if (r.width === 0 && r.height === 0) return { ok: false, reason: 'not rendered' };
+  const vw = window.innerWidth, vh = window.innerHeight;
+  if (r.top < 0 || r.left < 0 || r.bottom > vh || r.right > vw) {
+    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    r = box();
+  }
+  const x = Math.min(Math.max(r.left + r.width / 2, 0), vw - 1);
+  const y = Math.min(Math.max(r.top + r.height / 2, 0), vh - 1);
+  let hit = document.elementFromPoint(x, y);
+  while (hit && hit.shadowRoot) {
+    const inner = hit.shadowRoot.elementFromPoint(x, y);
+    if (!inner || inner === hit) break;
+    hit = inner;
+  }
+  const ok = !!hit && (hit === el || el.contains(hit) ||
+    Array.from(el.labels || []).some(l => l === hit || l.contains(hit)));
+  return { ok, x, y, reason: ok ? '' : 'covered by <' + (hit ? hit.tagName.toLowerCase() : 'nothing') + '>' };
+}"#;
+
+/// Prepare a value change: pick a `<select>` option outright, or focus the
+/// field and select its contents for the text that follows.
+const SET_VALUE_JS: &str = r#"function (v) {
+  const el = this;
+  if (el instanceof HTMLSelectElement) {
+    const want = v.trim().toLowerCase();
+    const opt = Array.from(el.options).find(o => o.value === v) ||
+      Array.from(el.options).find(o => o.label.trim().toLowerCase() === want || o.text.trim().toLowerCase() === want);
+    if (!opt) return { mode: 'error', detail: 'no option ' + JSON.stringify(v) };
+    el.focus();
+    el.value = opt.value;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    return { mode: 'done' };
+  }
+  if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+    if (el.disabled || el.readOnly) return { mode: 'error', detail: 'not editable' };
+    el.focus();
+    el.select();
+    return { mode: v === '' ? 'clear' : 'insert' };
+  }
+  if (el.isContentEditable) {
+    el.focus();
+    const r = document.createRange(); r.selectNodeContents(el);
+    const s = getSelection(); s.removeAllRanges(); s.addRange(r);
+    return { mode: v === '' ? 'clear' : 'insert' };
+  }
+  return { mode: 'error', detail: 'not editable' };
+}"#;
+
+fn gone(message: &str) -> bool {
+    [
+        "No node with given id",
+        "Could not find node",
+        "No node found",
+        "Node is detached",
+        "Cannot find context with specified id",
+    ]
+    .iter()
+    .any(|m| message.contains(m))
+}
+
+fn map_err(e: ClientError) -> PlatformError {
+    match e {
+        ClientError::Cdp(c) if gone(&c.message) => PlatformError::ElementGone,
+        ClientError::Cdp(c) => PlatformError::Backend(format!("CDP: {}", c.message)),
+        ClientError::Timeout { what, ms } => PlatformError::Timeout(format!("{what} ({ms} ms)")),
+        other => PlatformError::Backend(format!("DevTools: {other}")),
+    }
+}
+
+fn norm(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn ax_str(v: &Value) -> Option<String> {
+    match &v["value"] {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+/// One node of Chrome's accessibility tree.
+#[derive(Clone, Debug)]
+struct AxNode {
+    id: String,
+    parent: Option<String>,
+    children: Vec<String>,
+    ignored: bool,
+    role: String,
+    name: String,
+    value: Option<String>,
+    props: HashMap<String, Value>,
+    backend: Option<u64>,
+}
+
+impl AxNode {
+    fn parse(v: &Value) -> Option<AxNode> {
+        let props = v["properties"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|p| {
+                        Some((p["name"].as_str()?.to_string(), p["value"]["value"].clone()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(AxNode {
+            id: v["nodeId"].as_str()?.to_string(),
+            parent: v["parentId"].as_str().map(str::to_string),
+            children: v["childIds"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|c| c.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            ignored: v["ignored"].as_bool().unwrap_or(false),
+            role: v["role"]["value"].as_str().unwrap_or_default().to_string(),
+            name: norm(v["name"]["value"].as_str().unwrap_or_default()),
+            value: ax_str(&v["value"]),
+            props,
+            backend: v["backendDOMNodeId"].as_u64(),
+        })
+    }
+
+    fn prop_true(&self, name: &str) -> bool {
+        matches!(self.props.get(name), Some(Value::Bool(true)))
+            || matches!(self.props.get(name), Some(Value::String(s)) if s == "true")
+    }
+
+    fn checked(&self) -> Option<String> {
+        match self.props.get("checked")? {
+            Value::String(s) => Some(s.clone()),
+            Value::Bool(b) => Some(b.to_string()),
+            _ => None,
+        }
+    }
+
+    /// Roles whose subtree is the control's own rendering (a text field's
+    /// inner editor and its copy of the value).
+    fn is_text_control(&self) -> bool {
+        matches!(
+            self.role.as_str(),
+            "textbox" | "searchbox" | "combobox" | "spinbutton"
+        )
+    }
+
+    /// Structural noise: kept out of snapshots, children kept.
+    fn is_noise(&self) -> bool {
+        match self.role.as_str() {
+            "none" | "presentation" | "InlineTextBox" | "LineBreak" | "ListMarker" => true,
+            "generic" | "LabelText" | "paragraph" | "div" | "section" => self.name.is_empty(),
+            _ => false,
+        }
+    }
+}
+
+/// The DOM facts opendive reads about an input (never its value).
+#[derive(Clone, Debug, Default)]
+struct DomFacts {
+    input_type: Option<String>,
+    autocomplete: Option<String>,
+}
+
+impl DomFacts {
+    fn parse(described: &Value) -> DomFacts {
+        let node = &described["node"];
+        let mut f = DomFacts::default();
+        let is_input = node["nodeName"].as_str() == Some("INPUT");
+        if let Some(a) = node["attributes"].as_array() {
+            for pair in a.chunks(2) {
+                if let [Value::String(k), Value::String(v)] = pair {
+                    match k.as_str() {
+                        "type" if is_input => f.input_type = Some(v.to_ascii_lowercase()),
+                        "autocomplete" => f.autocomplete = Some(v.to_ascii_lowercase()),
+                        _ => {}
+                    }
+                }
+            }
+            if is_input && f.input_type.is_none() {
+                f.input_type = Some("text".into());
+            }
+        }
+        f
+    }
+
+    fn secure(&self) -> bool {
+        self.input_type.as_deref() == Some("password")
+    }
+}
+
+fn role_of(node: &AxNode, secure: bool) -> Role {
+    if secure {
+        return Role::SecureTextField;
+    }
+    Role::from_aria(&node.role)
+}
+
+fn value_of(node: &AxNode, secure: bool) -> Option<String> {
+    if secure {
+        return None;
+    }
+    node.checked().or_else(|| node.value.clone())
+}
+
+fn quads_rect(v: &Value) -> Option<CssRect> {
+    let quads = v["quads"].as_array()?;
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    for q in quads {
+        let pts: Vec<f64> = q.as_array()?.iter().filter_map(Value::as_f64).collect();
+        for p in pts.chunks(2) {
+            if let [x, y] = p {
+                x0 = x0.min(*x);
+                y0 = y0.min(*y);
+                x1 = x1.max(*x);
+                y1 = y1.max(*y);
+            }
+        }
+    }
+    (x1 > x0 && y1 > y0).then_some(CssRect {
+        x: x0,
+        y: y0,
+        w: x1 - x0,
+        h: y1 - y0,
+    })
+}
+
+/// The page context: title, URL and window geometry.
+struct PageContext {
+    title: String,
+    url: String,
+    window: [f64; 6],
+}
+
+impl PageContext {
+    fn parse(v: &Value) -> PageContext {
+        let a = v.as_array().cloned().unwrap_or_default();
+        let s = |i: usize| {
+            a.get(i)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let n = |i: usize| a.get(i).and_then(Value::as_f64).unwrap_or(0.0);
+        PageContext {
+            title: s(0),
+            url: s(1),
+            window: [n(2), n(3), n(4), n(5), n(6), n(7)],
+        }
+    }
+}
+
+/// The page backend.
+pub struct CdpAccessibility {
+    page: Page,
+    app: AppContext,
+    viewport: Mutex<Option<Viewport>>,
+    pinned: Mutex<Option<(Point, f64)>>,
+}
+
+impl std::fmt::Debug for CdpAccessibility {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CdpAccessibility")
+            .field("target", &self.page.target_id())
+            .finish_non_exhaustive()
+    }
+}
+
+impl CdpAccessibility {
+    /// Drive `page`; `app` names the browser (name, bundle id, pid). The
+    /// page's domains are enabled before this returns.
+    pub async fn new(page: Page, app: AppContext) -> Result<Self, ClientError> {
+        page.enable().await?;
+        Ok(Self {
+            page,
+            app,
+            viewport: Mutex::new(None),
+            pinned: Mutex::new(None),
+        })
+    }
+
+    pub fn page(&self) -> &Page {
+        &self.page
+    }
+
+    /// Pin the viewport's global origin and zoom (points per CSS pixel),
+    /// e.g. from the OS accessibility frame of the browser's web area.
+    pub fn set_viewport(&self, origin: Point, scale: f64) {
+        *self.pinned.lock().unwrap_or_else(|e| e.into_inner()) = Some((origin, scale));
+    }
+
+    /// The viewport as of the last snapshot or lookup.
+    pub fn viewport(&self) -> Option<Viewport> {
+        *self.viewport.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Forward the page's DOM and navigation events to `router` (they
+    /// invalidate CDP tokens and satisfy change waits). Every node is
+    /// requested first, so structural mutation events flow from the moment
+    /// this returns.
+    pub async fn attach(&self, router: Arc<EventRouter>) -> PlatformResult<StreamHandle> {
+        let mut events = self.page.events();
+        self.request_document().await.map_err(map_err)?;
+        let page = self.page.clone();
+        let task = tokio::spawn(async move {
+            while let Some(ev) = events.next().await {
+                if ev.method.starts_with("DOM.") || ev.method.starts_with("Page.") {
+                    router.cdp_event(&ev.method);
+                }
+                // The old nodes are void: request the new document so that
+                // mutation events keep coming.
+                if ev.method == "DOM.documentUpdated" {
+                    let p = page.clone();
+                    tokio::spawn(async move {
+                        let _ = p
+                            .call("DOM.getDocument", json!({ "depth": -1, "pierce": true }))
+                            .await;
+                    });
+                }
+            }
+        });
+        Ok(StreamHandle::new(move || task.abort()))
+    }
+
+    async fn request_document(&self) -> Result<(), ClientError> {
+        self.page
+            .call("DOM.getDocument", json!({ "depth": -1, "pierce": true }))
+            .await
+            .map(drop)
+    }
+
+    fn context_call(&self) -> impl std::future::Future<Output = Result<Value, ClientError>> + '_ {
+        self.page.call(
+            "Runtime.evaluate",
+            json!({ "expression": CONTEXT_JS, "returnByValue": true }),
+        )
+    }
+
+    fn app_context(&self, ctx: &PageContext) -> AppContext {
+        AppContext {
+            window_title: Some(ctx.title.clone()),
+            url: Some(ctx.url.clone()),
+            ..self.app.clone()
+        }
+    }
+
+    /// Work out (and remember) where the viewport is.
+    fn update_viewport(&self, metrics: &Value, ctx: &PageContext) -> Viewport {
+        let css = &metrics["cssVisualViewport"];
+        let width = css["clientWidth"].as_f64().unwrap_or(0.0);
+        let height = css["clientHeight"].as_f64().unwrap_or(0.0);
+        let pinned = *self.pinned.lock().unwrap_or_else(|e| e.into_inner());
+        let (origin, scale) = pinned.unwrap_or_else(|| {
+            let [sx, sy, ow, oh, iw, ih] = ctx.window;
+            (
+                Point::new(sx + ((ow - iw).max(0.0)) / 2.0, sy + (oh - ih).max(0.0)),
+                1.0,
+            )
+        });
+        let vp = Viewport {
+            origin,
+            scale,
+            width,
+            height,
+        };
+        *self.viewport.lock().unwrap_or_else(|e| e.into_inner()) = Some(vp);
+        vp
+    }
+
+    async fn current_viewport(&self) -> PlatformResult<Viewport> {
+        if let Some(vp) = self.viewport() {
+            return Ok(vp);
+        }
+        let (metrics, ctx) = tokio::join!(
+            self.page.call("Page.getLayoutMetrics", json!({})),
+            self.context_call()
+        );
+        let ctx = PageContext::parse(&ctx.map_err(map_err)?["result"]["value"]);
+        Ok(self.update_viewport(&metrics.map_err(map_err)?, &ctx))
+    }
+
+    async fn snap(&self, scope: &ObserveScope) -> PlatformResult<RawSnapshot> {
+        let (tree, metrics, ctx) = tokio::join!(
+            self.page.call("Accessibility.getFullAXTree", json!({})),
+            self.page.call("Page.getLayoutMetrics", json!({})),
+            self.context_call(),
+        );
+        let tree = tree.map_err(map_err)?;
+        let ctx = PageContext::parse(&ctx.map_err(map_err)?["result"]["value"]);
+        let vp = self.update_viewport(&metrics.map_err(map_err)?, &ctx);
+
+        let nodes: Vec<AxNode> = tree["nodes"]
+            .as_array()
+            .map(|a| a.iter().filter_map(AxNode::parse).collect())
+            .unwrap_or_default();
+        let by_id: HashMap<&str, &AxNode> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+        let Some(root) = nodes
+            .iter()
+            .find(|n| n.parent.as_deref().is_none_or(|p| !by_id.contains_key(p)))
+        else {
+            return Err(PlatformError::Backend("empty accessibility tree".into()));
+        };
+
+        // Depth-first, keeping meaningful nodes; each kept node remembers
+        // its nearest kept ancestor.
+        let max_depth = scope.max_depth.unwrap_or(u32::MAX);
+        let mut kept: Vec<(&AxNode, Option<usize>)> = Vec::new();
+        let mut stack: Vec<(&AxNode, Option<usize>, u32)> = vec![(root, None, 0)];
+        while let Some((node, parent, depth)) = stack.pop() {
+            if kept.len() >= MAX_ELEMENTS {
+                break;
+            }
+            let duplicate_text =
+                node.role == "StaticText" && parent.is_some_and(|p| kept[p].0.name == node.name);
+            let keep = !node.ignored && !node.is_noise() && !duplicate_text;
+            let here = if keep {
+                kept.push((node, parent));
+                Some(kept.len() - 1)
+            } else {
+                parent
+            };
+            if (keep && node.is_text_control()) || depth >= max_depth {
+                continue;
+            }
+            for c in node.children.iter().rev() {
+                if let Some(child) = by_id.get(c.as_str()) {
+                    stack.push((child, here, depth + 1));
+                }
+            }
+        }
+
+        // Boxes for everything but the page itself; input facts for fields.
+        let boxes = join_all(kept.iter().map(|(n, _)| async move {
+            match (n.role.as_str(), n.backend) {
+                ("RootWebArea", _) | (_, None) => None,
+                (_, Some(b)) => self
+                    .page
+                    .call("DOM.getContentQuads", json!({ "backendNodeId": b }))
+                    .await
+                    .ok()
+                    .and_then(|v| quads_rect(&v)),
+            }
+        }));
+        let facts = join_all(kept.iter().map(|(n, _)| async move {
+            match n.backend {
+                Some(b) if n.is_text_control() => self
+                    .page
+                    .call("DOM.describeNode", json!({ "backendNodeId": b }))
+                    .await
+                    .ok()
+                    .map(|v| DomFacts::parse(&v))
+                    .unwrap_or_default(),
+                _ => DomFacts::default(),
+            }
+        }));
+        let (boxes, facts) = tokio::join!(boxes, facts);
+
+        let page_rect = CssRect {
+            x: 0.0,
+            y: 0.0,
+            w: vp.width,
+            h: vp.height,
+        };
+        let mut index: Vec<Option<u32>> = Vec::with_capacity(kept.len());
+        let mut elements = Vec::with_capacity(kept.len());
+        for (i, (node, parent)) in kept.iter().enumerate() {
+            let is_page = node.role == "RootWebArea";
+            let rect = if is_page { Some(page_rect) } else { boxes[i] };
+            // Unrendered (no box): not part of what the page shows.
+            let parent_index = parent.and_then(|p| index[p]);
+            let Some(rect) = rect.filter(|_| node.backend.is_some()) else {
+                index.push(parent_index);
+                continue;
+            };
+            if scope.visible_only && !is_page && (rect.w <= 0.0 || rect.h <= 0.0) {
+                index.push(parent_index);
+                continue;
+            }
+            let backend = node.backend.expect("filtered above");
+            let secure = facts[i].secure();
+            index.push(Some(elements.len() as u32));
+            elements.push(RawElement {
+                handle: NativeHandle(backend),
+                identity: backend,
+                role: if is_page {
+                    Role::WebArea
+                } else {
+                    role_of(node, secure)
+                },
+                label: if is_page && node.name.is_empty() {
+                    ctx.title.clone()
+                } else {
+                    node.name.clone()
+                },
+                value: value_of(node, secure),
+                frame: vp.to_global(rect),
+                enabled: !node.prop_true("disabled"),
+                focused: node.prop_true("focused"),
+                secure,
+                parent: parent_index,
+            });
+        }
+        Ok(RawSnapshot {
+            source: ElementSource::Cdp,
+            app: self.app_context(&ctx),
+            elements,
+        })
+    }
+
+    async fn live(&self, backend: u64) -> PlatformResult<LiveElement> {
+        let (ax, quads, described, ctx, vp) = tokio::join!(
+            self.page.call(
+                "Accessibility.getPartialAXTree",
+                json!({ "backendNodeId": backend, "fetchRelatives": true }),
+            ),
+            self.page
+                .call("DOM.getContentQuads", json!({ "backendNodeId": backend })),
+            self.page
+                .call("DOM.describeNode", json!({ "backendNodeId": backend })),
+            self.context_call(),
+            self.current_viewport(),
+        );
+        let described = described.map_err(map_err)?;
+        let ax = ax.map_err(map_err)?;
+        let ctx = PageContext::parse(&ctx.map_err(map_err)?["result"]["value"]);
+        let vp = vp?;
+        let nodes: Vec<AxNode> = ax["nodes"]
+            .as_array()
+            .map(|a| a.iter().filter_map(AxNode::parse).collect())
+            .unwrap_or_default();
+        let node = nodes
+            .iter()
+            .find(|n| n.backend == Some(backend))
+            .ok_or(PlatformError::ElementGone)?;
+        // A removed node lives on in memory (its id still resolves), but
+        // accessibility reports it as an orphan; so may a hidden one. Ask
+        // the page which it is.
+        if node.ignored
+            && node.parent.is_none()
+            && node.role != "RootWebArea"
+            && !self.connected(backend).await?
+        {
+            return Err(PlatformError::ElementGone);
+        }
+        let by_id: HashMap<&str, &AxNode> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+        // The nearest named ancestor (a dialog, form, group…), not the page.
+        let mut parent_label = None;
+        let mut up = node.parent.as_deref();
+        while let Some(p) = up.and_then(|id| by_id.get(id)) {
+            if p.role == "RootWebArea" {
+                break;
+            }
+            if !p.ignored && !p.name.is_empty() {
+                parent_label = Some(p.name.clone());
+                break;
+            }
+            up = p.parent.as_deref();
+        }
+        let facts = DomFacts::parse(&described);
+        let secure = facts.secure();
+        let is_page = node.role == "RootWebArea";
+        let rect = if is_page {
+            Some(CssRect {
+                x: 0.0,
+                y: 0.0,
+                w: vp.width,
+                h: vp.height,
+            })
+        } else {
+            quads.ok().and_then(|v| quads_rect(&v))
+        };
+        Ok(LiveElement {
+            role: if is_page {
+                Role::WebArea
+            } else {
+                role_of(node, secure)
+            },
+            label: if is_page && node.name.is_empty() {
+                ctx.title.clone()
+            } else {
+                node.name.clone()
+            },
+            value: value_of(node, secure),
+            frame: vp.to_global(rect.unwrap_or_default()),
+            enabled: !node.prop_true("disabled"),
+            focused: node.prop_true("focused"),
+            secure,
+            parent_label,
+            autocomplete: facts.autocomplete,
+            input_type: facts.input_type,
+            identity: backend,
+            handle: NativeHandle(backend),
+            app: self.app_context(&ctx),
+        })
+    }
+
+    /// Whether the node is still part of its document.
+    async fn connected(&self, backend: u64) -> PlatformResult<bool> {
+        let object = self.resolve(backend).await?;
+        let r = self
+            .call_on(
+                &object,
+                "function () { return this.isConnected; }",
+                Vec::new(),
+            )
+            .await;
+        self.release(object);
+        Ok(r? == Value::Bool(true))
+    }
+
+    async fn resolve(&self, backend: u64) -> PlatformResult<String> {
+        let r = self
+            .page
+            .call(
+                "DOM.resolveNode",
+                json!({ "backendNodeId": backend, "objectGroup": OBJECT_GROUP }),
+            )
+            .await
+            .map_err(map_err)?;
+        r["object"]["objectId"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or(PlatformError::ElementGone)
+    }
+
+    /// Call `function` on the remote object; its return value as JSON.
+    async fn call_on(
+        &self,
+        object: &str,
+        function: &str,
+        args: Vec<Value>,
+    ) -> PlatformResult<Value> {
+        let r = self
+            .page
+            .call(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": object,
+                    "functionDeclaration": function,
+                    "arguments": args.into_iter().map(|v| json!({ "value": v })).collect::<Vec<_>>(),
+                    "returnByValue": true,
+                }),
+            )
+            .await
+            .map_err(map_err)?;
+        if let Some(ex) = r.get("exceptionDetails") {
+            return Err(PlatformError::Backend(format!(
+                "page script: {}",
+                ex["exception"]["description"]
+                    .as_str()
+                    .unwrap_or("exception")
+            )));
+        }
+        Ok(r["result"]["value"].clone())
+    }
+
+    fn release(&self, object: String) {
+        let page = self.page.clone();
+        tokio::spawn(async move {
+            let _ = page
+                .call("Runtime.releaseObject", json!({ "objectId": object }))
+                .await;
+        });
+    }
+
+    async fn mouse(&self, events: &[Value]) -> PlatformResult<()> {
+        // Pipelined; the page handles them in order.
+        let results = join_all(
+            events
+                .iter()
+                .map(|e| self.page.call("Input.dispatchMouseEvent", e.clone())),
+        )
+        .await;
+        results
+            .into_iter()
+            .try_for_each(|r| r.map(drop))
+            .map_err(map_err)
+    }
+
+    async fn press(&self, backend: u64) -> PlatformResult<()> {
+        let object = self.resolve(backend).await?;
+        let r = self.call_on(&object, PRESS_JS, Vec::new()).await;
+        self.release(object);
+        let r = r?;
+        if r["ok"] != true {
+            let reason = r["reason"].as_str().unwrap_or("unreachable");
+            return Err(PlatformError::Backend(format!(
+                "refusing to click: the element is {reason}"
+            )));
+        }
+        let (x, y) = (
+            r["x"].as_f64().unwrap_or(0.0),
+            r["y"].as_f64().unwrap_or(0.0),
+        );
+        self.mouse(&[
+            json!({ "type": "mouseMoved", "x": x, "y": y }),
+            json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1 }),
+            json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1 }),
+        ])
+        .await
+    }
+
+    async fn insert_text(&self, text: &str) -> PlatformResult<()> {
+        self.page
+            .call("Input.insertText", json!({ "text": text }))
+            .await
+            .map(drop)
+            .map_err(map_err)
+    }
+
+    async fn set_value(&self, backend: u64, value: &str) -> PlatformResult<()> {
+        let object = self.resolve(backend).await?;
+        let r = self
+            .call_on(&object, SET_VALUE_JS, vec![json!(value)])
+            .await;
+        self.release(object);
+        let r = r?;
+        match r["mode"].as_str() {
+            Some("done") => Ok(()),
+            Some("insert") => self.insert_text(value).await,
+            Some("clear") => {
+                // A trusted Backspace deletes the selected contents.
+                let key = |t: &str| {
+                    json!({ "type": t, "key": "Backspace", "code": "Backspace",
+                            "windowsVirtualKeyCode": 8, "nativeVirtualKeyCode": 8 })
+                };
+                let (a, b) = tokio::join!(
+                    self.page.call("Input.dispatchKeyEvent", key("keyDown")),
+                    self.page.call("Input.dispatchKeyEvent", key("keyUp")),
+                );
+                a.and(b).map(drop).map_err(map_err)
+            }
+            _ => Err(PlatformError::Unsupported(format!(
+                "set_value: {}",
+                r["detail"].as_str().unwrap_or("not editable")
+            ))),
+        }
+    }
+
+    async fn op(&self, backend: u64, op: ElementOp) -> PlatformResult<()> {
+        match op {
+            ElementOp::Press => self.press(backend).await,
+            ElementOp::Focus => self
+                .page
+                .call("DOM.focus", json!({ "backendNodeId": backend }))
+                .await
+                .map(drop)
+                .map_err(map_err),
+            ElementOp::SetValue(v) => self.set_value(backend, &v).await,
+            ElementOp::InsertText(t) => {
+                self.page
+                    .call("DOM.focus", json!({ "backendNodeId": backend }))
+                    .await
+                    .map_err(map_err)?;
+                self.insert_text(&t).await
+            }
+            ElementOp::ScrollBy { dx, dy } => {
+                let q = self
+                    .page
+                    .call("DOM.getContentQuads", json!({ "backendNodeId": backend }))
+                    .await
+                    .map_err(map_err)?;
+                let vp = self.current_viewport().await?;
+                let r = quads_rect(&q).ok_or_else(|| {
+                    PlatformError::Backend("scroll: the element is not rendered".into())
+                })?;
+                let x = (r.x + r.w / 2.0).clamp(0.0, (vp.width - 1.0).max(0.0));
+                let y = (r.y + r.h / 2.0).clamp(0.0, (vp.height - 1.0).max(0.0));
+                self.mouse(&[json!({ "type": "mouseWheel", "x": x, "y": y,
+                                     "deltaX": dx, "deltaY": dy })])
+                    .await
+            }
+            ElementOp::Raise => self
+                .page
+                .call("Page.bringToFront", json!({}))
+                .await
+                .map(drop)
+                .map_err(map_err),
+        }
+    }
+
+    async fn focused_element(&self) -> PlatformResult<Option<LiveElement>> {
+        let r = self
+            .page
+            .call(
+                "Runtime.evaluate",
+                json!({ "expression": FOCUSED_JS, "objectGroup": OBJECT_GROUP }),
+            )
+            .await
+            .map_err(map_err)?;
+        let Some(object) = r["result"]["objectId"].as_str().map(str::to_string) else {
+            return Ok(None);
+        };
+        let d = self
+            .page
+            .call("DOM.describeNode", json!({ "objectId": object }))
+            .await;
+        self.release(object);
+        let backend = d.map_err(map_err)?["node"]["backendNodeId"]
+            .as_u64()
+            .ok_or(PlatformError::ElementGone)?;
+        self.live(backend).await.map(Some)
+    }
+
+    async fn element_at(&self, at: Point) -> PlatformResult<Option<LiveElement>> {
+        let vp = self.current_viewport().await?;
+        let Some((x, y)) = vp.to_css(at) else {
+            return Ok(None);
+        };
+        let hit = self
+            .page
+            .call(
+                "DOM.getNodeForLocation",
+                json!({ "x": x.floor() as i64, "y": y.floor() as i64,
+                        "includeUserAgentShadowDOM": false, "ignorePointerEventsNone": true }),
+            )
+            .await;
+        let backend = match hit {
+            Ok(v) => v["backendNodeId"].as_u64(),
+            Err(ClientError::Cdp(_)) => None,
+            Err(e) => return Err(map_err(e)),
+        };
+        let Some(backend) = backend else {
+            return Ok(None);
+        };
+        // The nearest node accessibility does not ignore.
+        let ax = self
+            .page
+            .call(
+                "Accessibility.getPartialAXTree",
+                json!({ "backendNodeId": backend, "fetchRelatives": true }),
+            )
+            .await
+            .map_err(map_err)?;
+        let nodes: Vec<AxNode> = ax["nodes"]
+            .as_array()
+            .map(|a| a.iter().filter_map(AxNode::parse).collect())
+            .unwrap_or_default();
+        let by_id: HashMap<&str, &AxNode> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+        let mut cur = nodes.iter().find(|n| n.backend == Some(backend));
+        while let Some(n) = cur {
+            if !n.ignored && !n.is_noise() && n.backend.is_some() {
+                break;
+            }
+            cur = n.parent.as_deref().and_then(|p| by_id.get(p).copied());
+        }
+        match cur.and_then(|n| n.backend) {
+            Some(b) => self.live(b).await.map(Some),
+            None => Ok(None),
+        }
+    }
+}
+
+impl PlatformAccessibility for CdpAccessibility {
+    fn name(&self) -> &'static str {
+        "cdp"
+    }
+
+    fn snapshot<'a>(&'a self, scope: &'a ObserveScope) -> PlatformFuture<'a, Vec<RawSnapshot>> {
+        Box::pin(async move { Ok(vec![self.snap(scope).await?]) })
+    }
+
+    fn read_live(&self, handle: NativeHandle) -> PlatformFuture<'_, LiveElement> {
+        Box::pin(self.live(handle.0))
+    }
+
+    fn perform(&self, handle: NativeHandle, op: ElementOp) -> PlatformFuture<'_, ()> {
+        Box::pin(self.op(handle.0, op))
+    }
+
+    fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {
+        Box::pin(self.focused_element())
+    }
+
+    fn hit_test(&self, at: Point) -> PlatformFuture<'_, Option<LiveElement>> {
+        Box::pin(self.element_at(at))
+    }
+
+    fn frontmost(&self) -> PlatformFuture<'_, AppContext> {
+        Box::pin(async move {
+            let v = self.context_call().await.map_err(map_err)?;
+            Ok(self.app_context(&PageContext::parse(&v["result"]["value"])))
+        })
+    }
+
+    fn navigate<'a>(&'a self, url: &'a str) -> PlatformFuture<'a, ()> {
+        Box::pin(async move {
+            self.page
+                .navigate(url, Duration::from_secs(30))
+                .await
+                .map_err(map_err)?;
+            // A new document: positions and the viewport are recomputed.
+            *self.viewport.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            Ok(())
+        })
+    }
+
+    fn watch(&self, _pid: i32, router: Arc<EventRouter>) -> PlatformResult<StreamHandle> {
+        let rt = tokio::runtime::Handle::try_current()
+            .map_err(|_| PlatformError::Backend("CDP watch needs a tokio runtime".into()))?;
+        let page = self.page.clone();
+        let mut events = page.events();
+        let task = rt.spawn(async move {
+            let _ = page
+                .call("DOM.getDocument", json!({ "depth": -1, "pierce": true }))
+                .await;
+            while let Some(ev) = events.next().await {
+                if ev.method.starts_with("DOM.") || ev.method.starts_with("Page.") {
+                    router.cdp_event(&ev.method);
+                }
+                if ev.method == "DOM.documentUpdated" {
+                    let p = page.clone();
+                    tokio::spawn(async move {
+                        let _ = p
+                            .call("DOM.getDocument", json!({ "depth": -1, "pierce": true }))
+                            .await;
+                    });
+                }
+            }
+        });
+        Ok(StreamHandle::new(move || task.abort()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(v: Value) -> AxNode {
+        AxNode::parse(&v).unwrap()
+    }
+
+    #[test]
+    fn ax_nodes_parse_roles_names_values_and_properties() {
+        let n = node(json!({
+            "nodeId": "4", "ignored": false, "parentId": "2", "childIds": ["14"],
+            "role": {"type": "role", "value": "textbox"},
+            "name": {"type": "computedString", "value": "  Pass\n word "},
+            "value": {"type": "string", "value": "••••"},
+            "properties": [
+                {"name": "focused", "value": {"type": "booleanOrUndefined", "value": true}},
+                {"name": "disabled", "value": {"type": "boolean", "value": false}}
+            ],
+            "backendDOMNodeId": 4
+        }));
+        assert_eq!(n.name, "Pass word");
+        assert!(n.prop_true("focused") && !n.prop_true("disabled"));
+        assert!(n.is_text_control());
+        // A password field: its (bulleted) value never leaves the backend.
+        assert_eq!(value_of(&n, true), None);
+        assert_eq!(role_of(&n, true), Role::SecureTextField);
+        assert_eq!(value_of(&n, false).as_deref(), Some("••••"));
+        let cb = node(json!({
+            "nodeId": "5", "role": {"value": "checkbox"}, "name": {"value": "I agree"},
+            "properties": [{"name": "checked", "value": {"type": "tristate", "value": "false"}}],
+            "backendDOMNodeId": 5
+        }));
+        assert_eq!(value_of(&cb, false).as_deref(), Some("false"));
+        assert_eq!(role_of(&cb, false), Role::CheckBox);
+        assert!(
+            node(json!({"nodeId": "7", "role": {"value": "generic"}, "name": {"value": ""}}))
+                .is_noise()
+        );
+        assert!(
+            !node(json!({"nodeId": "7", "role": {"value": "generic"}, "name": {"value": "Card"}}))
+                .is_noise()
+        );
+    }
+
+    #[test]
+    fn dom_facts_read_type_and_autocomplete_only() {
+        let f = DomFacts::parse(&json!({"node": {
+            "nodeName": "INPUT",
+            "attributes": ["id", "p", "type", "Password", "autocomplete", "current-password", "value", "prefilled"]
+        }}));
+        assert!(f.secure());
+        assert_eq!(f.input_type.as_deref(), Some("password"));
+        assert_eq!(f.autocomplete.as_deref(), Some("current-password"));
+        let plain = DomFacts::parse(&json!({"node": {"nodeName": "INPUT", "attributes": []}}));
+        assert_eq!(plain.input_type.as_deref(), Some("text"));
+        assert!(!plain.secure());
+        let area = DomFacts::parse(
+            &json!({"node": {"nodeName": "TEXTAREA", "attributes": ["type", "password"]}}),
+        );
+        assert!(
+            !area.secure(),
+            "only <input type=password> is a password field"
+        );
+    }
+
+    #[test]
+    fn quads_and_viewport_mapping() {
+        let r = quads_rect(&json!({"quads": [[10, 20, 110, 20, 110, 50, 10, 50], [10, 50, 60, 50, 60, 70, 10, 70]]})).unwrap();
+        assert_eq!((r.x, r.y, r.w, r.h), (10.0, 20.0, 100.0, 50.0));
+        assert!(quads_rect(&json!({"quads": []})).is_none());
+        let vp = Viewport {
+            origin: Point::new(100.0, 200.0),
+            scale: 2.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        assert_eq!(vp.to_global(r), Rect::new(120.0, 240.0, 200.0, 100.0));
+        assert_eq!(vp.to_css(Point::new(120.0, 240.0)), Some((10.0, 20.0)));
+        assert_eq!(vp.to_css(Point::new(99.0, 240.0)), None);
+        assert_eq!(vp.to_css(Point::new(100.0 + 1600.0, 240.0)), None);
+    }
+
+    #[test]
+    fn errors_for_missing_nodes_map_to_element_gone() {
+        let e = ClientError::Cdp(crate::wire::CdpError {
+            code: -32000,
+            message: "No node with given id found".into(),
+            data: None,
+        });
+        assert!(matches!(map_err(e), PlatformError::ElementGone));
+        assert!(matches!(
+            map_err(ClientError::Timeout {
+                what: "x".into(),
+                ms: 5
+            }),
+            PlatformError::Timeout(_)
+        ));
+        assert!(matches!(
+            map_err(ClientError::Closed),
+            PlatformError::Backend(_)
+        ));
+    }
+}

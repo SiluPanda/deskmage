@@ -1,0 +1,232 @@
+//! Browser and page sessions over one DevTools connection.
+//!
+//! Pages are attached in flattened mode: every page session shares the
+//! browser's socket, and its commands and events carry its session id.
+
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::endpoint::LocalEndpoint;
+use crate::transport::{ClientError, Connection, EventStream};
+
+/// A connection to the browser target.
+#[derive(Clone, Debug)]
+pub struct Browser {
+    conn: Connection,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct BrowserVersion {
+    /// e.g. `HeadlessChrome/159.0.8154.59` or `Chrome/159.0.8154.59`.
+    pub product: String,
+    #[serde(rename = "protocolVersion")]
+    pub protocol_version: String,
+    #[serde(rename = "userAgent")]
+    pub user_agent: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct TargetInfo {
+    #[serde(rename = "targetId")]
+    pub target_id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub title: String,
+    pub url: String,
+    #[serde(default)]
+    pub attached: bool,
+}
+
+fn field<'a>(v: &'a Value, method: &str, key: &str) -> Result<&'a str, ClientError> {
+    v.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| ClientError::Unexpected {
+            method: method.to_string(),
+            detail: format!("no {key}"),
+        })
+}
+
+impl Browser {
+    /// Connect to a browser-level endpoint (`/devtools/browser/<id>`).
+    pub async fn connect(endpoint: &LocalEndpoint) -> Result<Self, ClientError> {
+        Ok(Self {
+            conn: Connection::connect(endpoint).await?,
+        })
+    }
+
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub async fn version(&self) -> Result<BrowserVersion, ClientError> {
+        let v = self
+            .conn
+            .call("Browser.getVersion", json!({}), None)
+            .await?;
+        serde_json::from_value(v).map_err(|e| ClientError::Unexpected {
+            method: "Browser.getVersion".into(),
+            detail: e.to_string(),
+        })
+    }
+
+    /// Open tabs (page targets).
+    pub async fn pages(&self) -> Result<Vec<TargetInfo>, ClientError> {
+        let v = self.conn.call("Target.getTargets", json!({}), None).await?;
+        let all: Vec<TargetInfo> =
+            serde_json::from_value(v["targetInfos"].clone()).map_err(|e| {
+                ClientError::Unexpected {
+                    method: "Target.getTargets".into(),
+                    detail: e.to_string(),
+                }
+            })?;
+        Ok(all.into_iter().filter(|t| t.kind == "page").collect())
+    }
+
+    /// Open a new tab at `url` and attach to it.
+    pub async fn new_page(&self, url: &str) -> Result<Page, ClientError> {
+        let v = self
+            .conn
+            .call("Target.createTarget", json!({ "url": url }), None)
+            .await?;
+        let id = field(&v, "Target.createTarget", "targetId")?.to_string();
+        self.attach(&id).await
+    }
+
+    /// Attach to an existing tab.
+    pub async fn attach(&self, target_id: &str) -> Result<Page, ClientError> {
+        let v = self
+            .conn
+            .call(
+                "Target.attachToTarget",
+                json!({ "targetId": target_id, "flatten": true }),
+                None,
+            )
+            .await?;
+        Ok(Page {
+            conn: self.conn.clone(),
+            session: field(&v, "Target.attachToTarget", "sessionId")?.to_string(),
+            target_id: target_id.to_string(),
+        })
+    }
+}
+
+/// One attached tab.
+#[derive(Clone, Debug)]
+pub struct Page {
+    conn: Connection,
+    session: String,
+    target_id: String,
+}
+
+impl Page {
+    pub fn session_id(&self) -> &str {
+        &self.session
+    }
+
+    pub fn target_id(&self) -> &str {
+        &self.target_id
+    }
+
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// One command in this page's session.
+    pub async fn call(&self, method: &str, params: Value) -> Result<Value, ClientError> {
+        self.conn.call(method, params, Some(&self.session)).await
+    }
+
+    /// This page's events from now on.
+    pub fn events(&self) -> EventStream {
+        self.conn.events(Some(&self.session))
+    }
+
+    /// Turn on the domains the backend relies on (one round trip).
+    pub async fn enable(&self) -> Result<(), ClientError> {
+        let (a, b, c, d) = tokio::join!(
+            self.call("Page.enable", json!({})),
+            self.call("Page.setLifecycleEventsEnabled", json!({ "enabled": true })),
+            self.call("DOM.enable", json!({})),
+            self.call("Accessibility.enable", json!({})),
+        );
+        a.and(b).and(c).and(d).map(drop)
+    }
+
+    /// Navigate the tab and wait for that document's `load`.
+    pub async fn navigate(&self, url: &str, timeout: Duration) -> Result<(), ClientError> {
+        // Subscribed before navigating: the load event cannot slip past.
+        let mut events = self.events();
+        let r = self.call("Page.navigate", json!({ "url": url })).await?;
+        if let Some(err) = r.get("errorText").and_then(Value::as_str) {
+            return Err(ClientError::Unexpected {
+                method: "Page.navigate".into(),
+                detail: err.to_string(),
+            });
+        }
+        // No loader: a same-document navigation, already done.
+        let Some(loader) = r.get("loaderId").and_then(Value::as_str) else {
+            return Ok(());
+        };
+        events
+            .wait_for(&format!("load of {url}"), timeout, |e| {
+                e.method == "Page.lifecycleEvent"
+                    && e.params["name"] == "load"
+                    && e.params["loaderId"] == loader
+            })
+            .await
+            .map(drop)
+    }
+
+    /// Replace the main frame's document with `html`.
+    pub async fn set_content(&self, html: &str) -> Result<(), ClientError> {
+        let tree = self.call("Page.getFrameTree", json!({})).await?;
+        let frame = tree["frameTree"]["frame"]["id"]
+            .as_str()
+            .ok_or_else(|| ClientError::Unexpected {
+                method: "Page.getFrameTree".into(),
+                detail: "no main frame".into(),
+            })?
+            .to_string();
+        self.call(
+            "Page.setDocumentContent",
+            json!({ "frameId": frame, "html": html }),
+        )
+        .await
+        .map(drop)
+    }
+
+    /// Evaluate an expression in the page; its value is returned as JSON.
+    pub async fn evaluate(&self, expression: &str) -> Result<Value, ClientError> {
+        let r = self
+            .call(
+                "Runtime.evaluate",
+                json!({ "expression": expression, "returnByValue": true, "awaitPromise": true }),
+            )
+            .await?;
+        if let Some(ex) = r.get("exceptionDetails") {
+            return Err(ClientError::Unexpected {
+                method: "Runtime.evaluate".into(),
+                detail: ex["exception"]["description"]
+                    .as_str()
+                    .or_else(|| ex["text"].as_str())
+                    .unwrap_or("exception")
+                    .to_string(),
+            });
+        }
+        Ok(r["result"]["value"].clone())
+    }
+
+    /// Close the tab.
+    pub async fn close(&self) -> Result<(), ClientError> {
+        self.conn
+            .call(
+                "Target.closeTarget",
+                json!({ "targetId": self.target_id }),
+                None,
+            )
+            .await
+            .map(drop)
+    }
+}

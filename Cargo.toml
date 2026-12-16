@@ -16,12 +16,17 @@ opendive-core = { path = "crates/core", version = "0.1.0" }
 opendive-brain = { path = "crates/brain", version = "0.1.0" }
 opendive-bench = { path = "crates/bench", version = "0.1.0" }
 opendive-platform-macos = { path = "crates/platform-macos", version = "0.1.0" }
+opendive-cdp = { path = "crates/cdp", version = "0.1.0" }
 
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", default-features = false }
 tokio-util = { version = "0.7", default-features = false }
+# WebSocket for the DevTools client: handshake + framing only (no TLS, no
+# connector: the client dials the validated loopback address itself).
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 unicode-normalization = "0.1"
 proptest = "1"
 clap = { version = "4", features = ["derive"] }

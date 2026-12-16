@@ -1,0 +1,516 @@
+//! The DevTools client and page backend against a real Chrome.
+//!
+//! Every test launches its own disposable headless Chrome on a throwaway
+//! profile (deleted afterwards) and loads local pages only: the user's own
+//! browser and profiles are never touched, and no page reaches the network.
+//! Without a Chrome installation these tests report that and pass.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use opendive_cdp::access::CdpAccessibility;
+use opendive_cdp::browser::{Browser, Page};
+use opendive_cdp::discovery::discover;
+use opendive_cdp::launch::{HeadlessChrome, LaunchOptions, find_chrome};
+use opendive_core::action::{Action, Batch, Condition, ElementQuerySpec, ExecMode, Target};
+use opendive_core::firewall::Firewall;
+use opendive_core::gate::DenyAllGate;
+use opendive_core::geometry::Rect;
+use opendive_core::input::recording::RecordingInput;
+use opendive_core::platform::{ElementOp, ObserveScope, PlatformAccessibility, PlatformError};
+use opendive_core::runner::{BatchStatus, Engine, EngineConfig, EngineParts, StepError};
+use opendive_core::snapshot::{AppContext, ElementSource, RawSnapshot, Role};
+use serde_json::Value;
+
+const WAIT: Duration = Duration::from_secs(15);
+
+/// The two-step sign-up form the benchmark fills.
+const FORM: &str = r#"<!doctype html>
+<html><head><meta charset="utf-8"><title>Create your profile</title>
+<style>body{font:16px system-ui;margin:40px} label{display:block;margin-top:12px} [hidden]{display:none}</style>
+</head><body>
+<h1>Create your profile</h1>
+<form id="f" novalidate>
+  <fieldset id="step1"><legend>Step 1 of 2</legend>
+    <label for="name">Full name</label><input id="name" name="name" autocomplete="name">
+    <label for="email">Email</label><input id="email" name="email" type="email" autocomplete="email">
+    <label for="pw">Password</label><input id="pw" name="pw" type="password" autocomplete="new-password">
+    <button type="button" id="next">Next</button>
+  </fieldset>
+  <fieldset id="step2" hidden><legend>Step 2 of 2</legend>
+    <label for="country">Country</label>
+    <select id="country" name="country"><option value="">Choose one</option><option value="no">Norway</option><option value="uk">United Kingdom</option></select>
+    <label><input type="checkbox" id="terms" name="terms"> I agree to the terms</label>
+    <button type="submit" id="create">Create profile</button>
+  </fieldset>
+</form>
+<p id="status" role="status"></p>
+<script>
+  const $ = id => document.getElementById(id);
+  window.formLog = [];
+  for (const id of ['name', 'email', 'pw', 'country', 'terms'])
+    $(id).addEventListener('input', e => formLog.push(id + ':input:' + e.isTrusted));
+  $('next').addEventListener('click', e => {
+    formLog.push('next:click:' + e.isTrusted);
+    if (!$('name').value || !$('email').value.includes('@')) {
+      $('status').textContent = 'Please fill in your name and email';
+      return;
+    }
+    $('step1').hidden = true;
+    $('step2').hidden = false;
+  });
+  $('f').addEventListener('submit', e => {
+    e.preventDefault();
+    formLog.push('submit:' + e.isTrusted);
+    if (!$('terms').checked || !$('country').value) {
+      $('status').textContent = 'Please choose a country and accept the terms';
+      return;
+    }
+    const done = document.createElement('h2');
+    done.textContent = 'Profile created for ' + $('name').value;
+    document.body.appendChild(done);
+    document.title = 'Profile created';
+  });
+</script>
+</body></html>"#;
+
+/// A `data:` URL (base64) for a local page.
+fn data_url(html: &str) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(html.len() * 4 / 3 + 4);
+    for c in html.as_bytes().chunks(3) {
+        let n = u32::from(c[0]) << 16
+            | u32::from(*c.get(1).unwrap_or(&0)) << 8
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= c.len() {
+                out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    format!("data:text/html;base64,{out}")
+}
+
+struct Session {
+    chrome: HeadlessChrome,
+    page: Page,
+    cdp: Arc<CdpAccessibility>,
+}
+
+/// A fresh Chrome with one tab on `html`; `None` if Chrome is not installed.
+async fn session(html: &str) -> Option<Session> {
+    if find_chrome().is_none() {
+        eprintln!("skipped: no Chrome installed");
+        return None;
+    }
+    let chrome = HeadlessChrome::launch(&LaunchOptions::default()).expect("launch");
+    let browser = Browser::connect(chrome.endpoint()).await.unwrap();
+    let page = browser.new_page("about:blank").await.unwrap();
+    let app = AppContext {
+        bundle_id: Some("com.google.Chrome".into()),
+        name: "Google Chrome".into(),
+        pid: Some(chrome.pid() as i32),
+        window_title: None,
+        url: None,
+    };
+    let cdp = Arc::new(CdpAccessibility::new(page.clone(), app).await.unwrap());
+    cdp.navigate(&data_url(html)).await.unwrap();
+    Some(Session { chrome, page, cdp })
+}
+
+fn engine_for(cdp: &Arc<CdpAccessibility>) -> (Arc<Engine>, Arc<RecordingInput>) {
+    let input = Arc::new(RecordingInput::default());
+    let engine = Engine::new(EngineParts {
+        primary: cdp.clone(),
+        primary_source: ElementSource::Cdp,
+        extra: Vec::new(),
+        input: input.clone(),
+        overlay: None,
+        gate: Arc::new(DenyAllGate),
+        firewall: Firewall::default(),
+        config: EngineConfig {
+            screen: Rect::new(0.0, 0.0, 1280.0, 800.0),
+            ..Default::default()
+        },
+    });
+    (engine, input)
+}
+
+fn find<'a>(
+    s: &'a RawSnapshot,
+    label: &str,
+    role: Role,
+) -> &'a opendive_core::snapshot::RawElement {
+    s.elements
+        .iter()
+        .find(|e| e.label == label && e.role == role)
+        .unwrap_or_else(|| {
+            let all: Vec<_> = s
+                .elements
+                .iter()
+                .map(|e| (e.role.as_str(), e.label.as_str()))
+                .collect();
+            panic!("no {role:?} {label:?} in {all:?}")
+        })
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    sorted[((sorted.len() - 1) as f64 * p).round() as usize]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_finds_the_disposable_profile_and_its_live_browser() {
+    let Some(s) = session("<title>t</title>").await else {
+        return;
+    };
+    // Chrome wrote DevToolsActivePort into the throwaway profile only.
+    let ep = discover(s.chrome.profile_dir(), WAIT).await.unwrap();
+    assert_eq!(&ep, s.chrome.endpoint());
+    assert!(ep.addr.ip().is_loopback());
+    let browser = Browser::connect(&ep).await.unwrap();
+    let v = browser.version().await.unwrap();
+    assert!(v.product.contains("Chrome/"), "{v:?}");
+    let pages = browser.pages().await.unwrap();
+    assert!(
+        pages.iter().any(|p| p.target_id == s.page.target_id()),
+        "{pages:?}"
+    );
+    println!("attached to {} at {}", v.product, ep.ws_url());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn snapshot_reads_the_form_and_a_typed_password_never_crosses_the_wire() {
+    let Some(s) = session(FORM).await else { return };
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let tap = seen.clone();
+    s.page
+        .connection()
+        .inspect_incoming(move |t| tap.lock().unwrap().push(t.to_string()));
+    let scope = ObserveScope {
+        visible_only: true,
+        ..Default::default()
+    };
+    let snap = &s.cdp.snapshot(&scope).await.unwrap()[0];
+    assert_eq!(snap.source, ElementSource::Cdp);
+    assert_eq!(
+        snap.app.window_title.as_deref(),
+        Some("Create your profile")
+    );
+    let web = &snap.elements[0];
+    assert_eq!(
+        (web.role.clone(), web.label.as_str()),
+        (Role::WebArea, "Create your profile")
+    );
+    let name = find(snap, "Full name", Role::TextField);
+    let pw = find(snap, "Password", Role::SecureTextField);
+    assert!(pw.secure);
+    find(snap, "Next", Role::Button);
+    find(snap, "Create your profile", Role::Heading);
+    // Step 2 is hidden: not part of what the page shows.
+    assert!(!snap.elements.iter().any(|e| e.label == "Country"));
+    // Every element's parent comes before it.
+    assert!(
+        snap.elements
+            .iter()
+            .enumerate()
+            .all(|(i, e)| e.parent.is_none_or(|p| (p as usize) < i))
+    );
+
+    // Type into both fields through the backend, then read everything back.
+    let secret = "Tr0ub4dor&3-not-on-the-wire";
+    s.cdp
+        .perform(name.handle, ElementOp::SetValue("Ada Lovelace".into()))
+        .await
+        .unwrap();
+    s.cdp
+        .perform(pw.handle, ElementOp::SetValue(secret.into()))
+        .await
+        .unwrap();
+    let live = s.cdp.read_live(pw.handle).await.unwrap();
+    assert!(live.secure && live.value.is_none(), "{live:?}");
+    assert_eq!(live.input_type.as_deref(), Some("password"));
+    assert_eq!(live.autocomplete.as_deref(), Some("new-password"));
+    let focused = s
+        .cdp
+        .focused()
+        .await
+        .unwrap()
+        .expect("the password field has focus");
+    assert_eq!(focused.handle, pw.handle);
+    assert!(focused.value.is_none());
+    let snap2 = &s.cdp.snapshot(&scope).await.unwrap()[0];
+    assert_eq!(
+        find(snap2, "Full name", Role::TextField).value.as_deref(),
+        Some("Ada Lovelace")
+    );
+    assert!(
+        find(snap2, "Password", Role::SecureTextField)
+            .value
+            .is_none()
+    );
+    // The page did get the password (typed with trusted input events)…
+    let typed = s
+        .page
+        .evaluate("[document.getElementById('pw').value.length, formLog.join(' ')]")
+        .await
+        .unwrap();
+    assert_eq!(typed[0], secret.len());
+    assert!(
+        typed[1].as_str().unwrap().contains("pw:input:true"),
+        "{typed}"
+    );
+    // …but no message from the browser ever carried it.
+    let seen = seen.lock().unwrap();
+    assert!(seen.len() > 10, "the inspector saw the traffic");
+    assert!(
+        !seen.iter().any(|m| m.contains(secret)),
+        "the password crossed the wire"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_engine_fills_a_two_step_form_well_under_300_ms() {
+    let Some(s) = session(FORM).await else { return };
+    let (engine, input) = engine_for(&s.cdp);
+    let _watch = s.cdp.attach(engine.router().clone()).await.unwrap();
+    let form = data_url(FORM);
+    let batch = || Batch {
+        id: None,
+        mode: ExecMode::Background,
+        actions: vec![
+            Action::SetValue {
+                target: Target::label("Full name"),
+                value: "Ada Lovelace".into(),
+            },
+            Action::SetValue {
+                target: Target::label("Email"),
+                value: "ada@example.com".into(),
+            },
+            Action::Press {
+                target: Target::label("Next"),
+            },
+            Action::SetValue {
+                target: Target::label("Country"),
+                value: "Norway".into(),
+            },
+            Action::Press {
+                target: Target::label("I agree to the terms"),
+            },
+            Action::Press {
+                target: Target::label("Create profile"),
+            },
+            Action::Expect {
+                any: Vec::new(),
+                all: vec![Condition::ElementExists(ElementQuerySpec {
+                    label: Some("Profile created for Ada Lovelace".into()),
+                    role: None,
+                    exact: true,
+                })],
+                timeout_ms: 2_000,
+            },
+        ],
+    };
+    const RUNS: usize = 12;
+    let mut total = Vec::with_capacity(RUNS);
+    let mut observe = Vec::with_capacity(RUNS);
+    let mut steps: Vec<Vec<f64>> = (0..7).map(|_| Vec::with_capacity(RUNS)).collect();
+    for run in 0..RUNS {
+        s.cdp.navigate(&form).await.unwrap();
+        let t = Instant::now();
+        engine.observe().await.unwrap();
+        observe.push(t.elapsed().as_secs_f64() * 1e3);
+        let t = Instant::now();
+        let r = engine.run_batch(batch(), None, None).await;
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(
+            r.status,
+            BatchStatus::Completed,
+            "run {run}: {:#?}",
+            r.steps
+        );
+        for st in &r.steps {
+            steps[st.index].push(st.elapsed_us as f64 / 1e3);
+        }
+        total.push(ms);
+        // The page saw exactly what a person filling it in would cause.
+        let state = s
+            .page
+            .evaluate(
+                "(() => { const $ = id => document.getElementById(id); \
+                 return [$('name').value, $('email').value, $('country').value, \
+                         $('terms').checked, document.title, formLog]; })()",
+            )
+            .await
+            .unwrap();
+        assert_eq!(state[0], "Ada Lovelace");
+        assert_eq!(state[1], "ada@example.com");
+        assert_eq!(state[2], "no");
+        assert_eq!(state[3], true);
+        assert_eq!(state[4], "Profile created");
+        let log: Vec<&str> = state[5]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for want in [
+            "name:input:true",
+            "email:input:true",
+            "next:click:true",
+            "terms:input:true",
+            "submit:true",
+        ] {
+            assert!(
+                log.contains(&want),
+                "run {run}: {want} missing from {log:?}"
+            );
+        }
+    }
+    // Everything went through the page: no OS keyboard or pointer at all.
+    assert!(input.posted().is_empty(), "{:?}", input.posted());
+    total.sort_by(f64::total_cmp);
+    observe.sort_by(f64::total_cmp);
+    println!(
+        "two-step form, 6 actions + expect, {RUNS} runs: p50 {:.1} ms, p90 {:.1} ms, max {:.1} ms (observe before: p50 {:.1} ms)",
+        percentile(&total, 0.5),
+        percentile(&total, 0.9),
+        total[RUNS - 1],
+        percentile(&observe, 0.5)
+    );
+    let names = [
+        "set_value name",
+        "set_value email",
+        "press Next",
+        "set_value country",
+        "press terms",
+        "press Create",
+        "expect",
+    ];
+    for (i, mut v) in steps.into_iter().enumerate() {
+        v.sort_by(f64::total_cmp);
+        println!(
+            "  step {i} {:<18} p50 {:>6.2} ms",
+            names[i],
+            percentile(&v, 0.5)
+        );
+    }
+    assert!(
+        percentile(&total, 0.5) < 300.0,
+        "p50 {:.1} ms",
+        percentile(&total, 0.5)
+    );
+    assert!(
+        percentile(&total, 0.9) < 300.0,
+        "p90 {:.1} ms",
+        percentile(&total, 0.9)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_from_before_a_navigation_is_rejected_not_clicked() {
+    let Some(s) = session(FORM).await else { return };
+    let (engine, _input) = engine_for(&s.cdp);
+    let _watch = s.cdp.attach(engine.router().clone()).await.unwrap();
+    let snap = engine.observe().await.unwrap();
+    let next = snap
+        .elements
+        .iter()
+        .find(|e| e.label == "Next")
+        .expect("Next")
+        .token;
+    // A new document: every CDP token from before is void.
+    s.cdp.navigate(&data_url(FORM)).await.unwrap();
+    let r = engine
+        .run_batch(
+            Batch {
+                id: None,
+                mode: ExecMode::Background,
+                actions: vec![Action::Press {
+                    target: Target {
+                        element: Some(next),
+                        ..Default::default()
+                    },
+                }],
+            },
+            None,
+            None,
+        )
+        .await;
+    // The plan's view of the page is void: the batch stops at its first
+    // step, reporting the token as invalidated by the new document.
+    match &r.status {
+        BatchStatus::Diverged {
+            step: 0,
+            error: StepError::Token(_),
+        } => {}
+        other => panic!("{other:?}"),
+    }
+    let log = s.page.evaluate("formLog.length").await.unwrap();
+    assert_eq!(log, 0, "nothing was clicked");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_covered_button_is_refused_and_hit_testing_finds_the_cover() {
+    const PAGE: &str = r#"<!doctype html><title>Covered</title>
+<button id="b" style="position:absolute;left:40px;top:40px;width:160px;height:40px">Accept all</button>
+<div role="dialog" aria-label="Cookie banner" style="position:fixed;inset:0 0 auto 0;height:200px;background:#eee"></div>
+<script>window.clicked = 0; document.getElementById('b').onclick = () => window.clicked++;</script>"#;
+    let Some(s) = session(PAGE).await else { return };
+    let scope = ObserveScope {
+        visible_only: true,
+        ..Default::default()
+    };
+    let snap = &s.cdp.snapshot(&scope).await.unwrap()[0];
+    let button = find(snap, "Accept all", Role::Button);
+    match s.cdp.perform(button.handle, ElementOp::Press).await {
+        Err(PlatformError::Backend(m)) => assert!(m.contains("covered by <div>"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(s.page.evaluate("window.clicked").await.unwrap(), 0);
+    // The point the button occupies belongs to the banner.
+    let hit = s
+        .cdp
+        .hit_test(button.frame.center())
+        .await
+        .unwrap()
+        .expect("something is there");
+    assert_eq!(
+        (hit.role, hit.label.as_str()),
+        (Role::Dialog, "Cookie banner")
+    );
+    // Once the banner is gone, the same press goes through.
+    s.page
+        .evaluate("document.querySelector('[role=dialog]').remove()")
+        .await
+        .unwrap();
+    s.cdp
+        .perform(button.handle, ElementOp::Press)
+        .await
+        .unwrap();
+    assert_eq!(s.page.evaluate("window.clicked").await.unwrap(), 1);
+    let hit = s
+        .cdp
+        .hit_test(button.frame.center())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(hit.handle, button.handle);
+    // Hidden is not gone: the element is still there to read.
+    s.page
+        .evaluate("document.getElementById('b').style.display = 'none'")
+        .await
+        .unwrap();
+    let hidden = s.cdp.read_live(button.handle).await.unwrap();
+    assert_eq!(hidden.frame.area(), 0.0, "{hidden:?}");
+    // A removed element reads as gone.
+    s.page
+        .evaluate("document.getElementById('b').remove()")
+        .await
+        .unwrap();
+    assert!(matches!(
+        s.cdp.read_live(button.handle).await,
+        Err(PlatformError::ElementGone)
+    ));
+}
