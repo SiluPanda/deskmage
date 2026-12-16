@@ -17,5 +17,10 @@ tokio = { workspace = true, features = ["rt"] }
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "sync"] }
 
+# AppKit must own the main thread: this test runs its own main().
+[[test]]
+name = "overlay"
+harness = false
+
 [lints]
 workspace = true

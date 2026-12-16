@@ -164,9 +164,8 @@ private final class FrameOutput: NSObject, SCStreamOutput, SCStreamDelegate, @un
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        let ctx = UnsafeMutableRawPointer(bitPattern: self.ctx)
         queue.async { [self] in
-            deliver { callback(ctx, nil, 0, 0, 0, nil, 0, uptimeNs(), 2) }
+            deliver { callback(UnsafeMutableRawPointer(bitPattern: ctx), nil, 0, 0, 0, nil, 0, uptimeNs(), 2) }
         }
     }
 }

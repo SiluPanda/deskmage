@@ -148,6 +148,76 @@ impl ConfirmationGate for DenyAllGate {
     }
 }
 
+/// The overlay's review card as the gate: the engine shows the card, and the
+/// overlay reports which button a *physical* click chose
+/// ([`PlatformOverlay::on_review`] only ever reports untagged clicks). A
+/// decision resolves only the request it names; decisions for requests that
+/// are no longer pending (dismissed, timed out, unknown) are dropped.
+type Pending = std::sync::Arc<
+    std::sync::Mutex<
+        std::collections::HashMap<u64, (oneshot::Sender<HumanDecision>, ApprovalProof)>,
+    >,
+>;
+
+pub struct OverlayGate {
+    pending: Pending,
+}
+
+impl std::fmt::Debug for OverlayGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let n = self.pending.lock().map(|p| p.len()).unwrap_or(0);
+        f.debug_struct("OverlayGate").field("pending", &n).finish()
+    }
+}
+
+impl OverlayGate {
+    /// Subscribe to `overlay`'s review decisions.
+    pub fn new(
+        overlay: &dyn crate::platform::PlatformOverlay,
+    ) -> crate::platform::PlatformResult<Self> {
+        let pending: Pending = Default::default();
+        let resolve = pending.clone();
+        overlay.on_review(Box::new(move |d| {
+            let (id, approve) = match d {
+                crate::platform::ReviewDecision::Continue(id) => (id, true),
+                crate::platform::ReviewDecision::Cancel(id) => (id, false),
+            };
+            let entry = resolve
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+            if let Some((tx, proof)) = entry {
+                let _ = tx.send(if approve {
+                    HumanDecision::Approve(proof)
+                } else {
+                    HumanDecision::Deny
+                });
+            }
+        }))?;
+        Ok(Self { pending })
+    }
+}
+
+impl ConfirmationGate for OverlayGate {
+    fn request(&self, req: ConfirmationRequest) -> oneshot::Receiver<HumanDecision> {
+        let (tx, rx) = oneshot::channel();
+        let proof = ApprovalProof::for_request(&req);
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(req.id, (tx, proof));
+        rx
+    }
+
+    fn dismiss(&self, request_id: u64) {
+        // Dropping the sender resolves the receiver as a denial.
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&request_id);
+    }
+}
+
 /// Scripted decisions for tests and the offline benchmark. Never wire this
 /// to a model-controlled channel.
 #[cfg(any(test, feature = "testkit"))]
@@ -274,6 +344,75 @@ mod tests {
         let a = req(1, Action::Observe {}, Rect::default());
         let b = req(1, Action::Observe {}, Rect::default());
         assert_eq!(a.fingerprint, b.fingerprint);
+    }
+
+    /// An overlay whose review decisions the test drives by hand.
+    #[derive(Default)]
+    struct FakeOverlay {
+        handlers: std::sync::Mutex<Vec<crate::platform::ReviewHandler>>,
+    }
+
+    impl FakeOverlay {
+        fn click(&self, d: crate::platform::ReviewDecision) {
+            for h in self.handlers.lock().unwrap().iter() {
+                h(d);
+            }
+        }
+    }
+
+    impl crate::platform::PlatformOverlay for FakeOverlay {
+        fn apply(
+            &self,
+            _cmd: crate::platform::OverlayCommand,
+        ) -> crate::platform::PlatformResult<()> {
+            Ok(())
+        }
+        fn guard_rects(&self) -> Vec<Rect> {
+            Vec::new()
+        }
+        fn on_review(
+            &self,
+            h: crate::platform::ReviewHandler,
+        ) -> crate::platform::PlatformResult<()> {
+            self.handlers.lock().unwrap().push(h);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn overlay_gate_resolves_only_the_named_pending_request() {
+        use crate::platform::ReviewDecision::{Cancel, Continue};
+        let overlay = FakeOverlay::default();
+        let gate = OverlayGate::new(&overlay).unwrap();
+        let send = Action::Press {
+            target: Target::label("Send"),
+        };
+        let r7 = req(7, send.clone(), Rect::new(0.0, 0.0, 10.0, 10.0));
+        let r8 = req(8, send.clone(), Rect::new(0.0, 0.0, 10.0, 10.0));
+        let rx7 = gate.request(r7.clone());
+        let mut rx8 = gate.request(r8.clone());
+        // A decision for an unknown request changes nothing.
+        overlay.click(Continue(99));
+        overlay.click(Continue(7));
+        match rx7.await.unwrap() {
+            HumanDecision::Approve(p) => {
+                assert!(p.matches(&r7));
+                assert!(!p.matches(&r8), "a proof never transfers");
+            }
+            HumanDecision::Deny => panic!("approved"),
+        }
+        assert!(rx8.try_recv().is_err(), "still pending");
+        // A second decision for an already decided request is dropped.
+        overlay.click(Cancel(7));
+        overlay.click(Cancel(8));
+        assert!(matches!(rx8.await.unwrap(), HumanDecision::Deny));
+        // Dismissed (timeout, abort): resolves as a denial, and a late click
+        // cannot approve it.
+        let r9 = req(9, send, Rect::default());
+        let rx9 = gate.request(r9);
+        gate.dismiss(9);
+        overlay.click(Continue(9));
+        assert!(rx9.await.is_err(), "dropped sender = denial");
     }
 
     #[tokio::test]

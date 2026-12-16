@@ -11,6 +11,9 @@
 //!   and the CGEventTap physical-input watchdog tap.
 //! * [`capture`] — [`opendive_core::platform::PlatformCapture`] over
 //!   ScreenCaptureKit (luma stream, masked screenshots) and Vision OCR.
+//! * [`overlay`] — [`opendive_core::platform::PlatformOverlay`]: pill,
+//!   companion pointer, Guide-mode drawing, review card, menu-bar item and
+//!   command bar.
 //! * [`fixture`] — the `OpenDiveFixture` app that tests and benchmarks act
 //!   on instead of the user's own apps.
 
@@ -28,5 +31,7 @@ mod ffi;
 pub mod fixture;
 #[cfg(target_os = "macos")]
 pub mod input;
+#[cfg(target_os = "macos")]
+pub mod overlay;
 #[cfg(target_os = "macos")]
 pub mod system;

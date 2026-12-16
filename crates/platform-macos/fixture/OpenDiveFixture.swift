@@ -183,7 +183,9 @@ final class Fixture: NSObject, NSApplicationDelegate, NSTableViewDataSource, NST
         monitors.append(
             NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { e in
                 MainActor.assumeIsolated {
-                    let p = NSEvent.mouseLocation
+                    // Where AppKit will hit-test the event (not where the
+                    // pointer is: posted events need not move it).
+                    let p = e.window.map { $0.convertPoint(toScreen: e.locationInWindow) } ?? NSEvent.mouseLocation
                     let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
                     emit(String(format: "event mouse %@ at=%.0f,%.0f synthetic=%d",
                                 e.type == .leftMouseDown ? "down" : "up", p.x, primaryHeight - p.y,

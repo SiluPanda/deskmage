@@ -89,6 +89,8 @@ fn main() {
         "CoreVideo",
         "Foundation",
         "AppKit",
+        "Carbon",
+        "QuartzCore",
         "ScreenCaptureKit",
         "Vision",
     ] {

@@ -20,6 +20,7 @@ pub(crate) const DISPLAY_RECORD: usize = 8;
 
 type AxCallback = extern "C" fn(*mut c_void, i32, *const c_char, u64);
 type TapCallback = extern "C" fn(*mut c_void, i32, i32, bool, f64, f64, u64, bool);
+type OverlayCallback = extern "C" fn(*mut c_void, i32, u64, *const c_char);
 type FrameCallback =
     extern "C" fn(*mut c_void, *const u8, i32, i32, isize, *const i32, i32, u64, i32);
 
@@ -90,6 +91,19 @@ unsafe extern "C" {
         err_len: *mut isize,
     ) -> *mut u8;
     fn od_capture_clip_region(r: *mut f64) -> bool;
+
+    fn od_overlay_set_callback(callback: Option<OverlayCallback>, context: *mut c_void);
+    fn od_overlay_run(flags: u32) -> bool;
+    fn od_overlay_quit();
+    fn od_overlay_apply(json: *const c_char) -> i32;
+    fn od_overlay_guard_rects(out: *mut f64, capacity: i32) -> i32;
+    fn od_overlay_stats(out: *mut f64, reset: bool);
+    fn od_overlay_measure_idle_cpu(ms: i32) -> f64;
+    fn od_overlay_command_bar(show: bool);
+    fn od_overlay_status_item_present() -> bool;
+    fn od_overlay_test_menu(index: i32);
+    fn od_overlay_test_click(which: i32, tagged: bool) -> bool;
+    fn od_overlay_canvas_window() -> u32;
 
     fn od_ocr_recognize(
         pixels: *const u8,
@@ -673,4 +687,112 @@ pub(crate) fn ocr_recognize(
     // SAFETY: `pixels` holds `height` rows of `stride` bytes (checked above)
     // and outlives the call; Vision does not retain it.
     json(|len| unsafe { od_ocr_recognize(pixels.as_ptr(), w, h, st, i32::from(gray), fast, len) })
+}
+
+// ----------------------------------------------------------------- overlay
+
+pub(crate) type OverlayHandler = std::sync::Arc<dyn Fn(i32, u64, Option<&str>) + Send + Sync>;
+
+/// The overlay is a process-wide singleton (AppKit's NSApplication is), so
+/// its handler lives in a static rather than a leaked context.
+static OVERLAY_HANDLER: Mutex<Option<OverlayHandler>> = Mutex::new(None);
+
+extern "C" fn overlay_trampoline(_ctx: *mut c_void, kind: i32, id: u64, text: *const c_char) {
+    let handler = OVERLAY_HANDLER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let Some(handler) = handler else { return };
+    let text = if text.is_null() {
+        None
+    } else {
+        // SAFETY: a non-null `text` is a NUL-terminated string the bridge
+        // keeps alive for the duration of this call.
+        Some(
+            unsafe { CStr::from_ptr(text) }
+                .to_string_lossy()
+                .into_owned(),
+        )
+    };
+    let _ = catch_unwind(AssertUnwindSafe(|| handler(kind, id, text.as_deref())));
+}
+
+/// Route every overlay event to `handler` (replacing any previous one).
+pub(crate) fn overlay_set_handler(handler: OverlayHandler) {
+    *OVERLAY_HANDLER.lock().unwrap_or_else(|e| e.into_inner()) = Some(handler);
+    // SAFETY: the trampoline ignores its context and reads the static.
+    unsafe { od_overlay_set_callback(Some(overlay_trampoline), std::ptr::null_mut()) };
+}
+
+/// Run AppKit on the calling (main) thread until `overlay_quit`.
+pub(crate) fn overlay_run(flags: u32) -> bool {
+    // SAFETY: scalar argument; the bridge refuses to run off the main thread.
+    unsafe { od_overlay_run(flags) }
+}
+
+pub(crate) fn overlay_quit() {
+    // SAFETY: no arguments; schedules the stop on the main queue.
+    unsafe { od_overlay_quit() }
+}
+
+/// 0 applied (or queued), -1 rejected, -2 the main loop did not respond.
+pub(crate) fn overlay_apply(json: &str) -> i32 {
+    let Some(c) = c_string(json) else { return -1 };
+    // SAFETY: `c` is NUL-terminated and outlives the call (it is parsed
+    // before the call returns).
+    unsafe { od_overlay_apply(c.as_ptr()) }
+}
+
+pub(crate) fn overlay_guard_rects() -> Vec<[f64; 4]> {
+    // SAFETY: a null buffer only counts; nothing is written.
+    let n = unsafe { od_overlay_guard_rects(std::ptr::null_mut(), 0) };
+    let Ok(n) = usize::try_from(n) else {
+        return Vec::new();
+    };
+    let mut buf = vec![[0f64; 4]; n];
+    let cap = i32::try_from(n).unwrap_or(0);
+    // SAFETY: `buf` holds `n` records of 4 f64s; at most `cap` are written.
+    let m = unsafe { od_overlay_guard_rects(buf.as_mut_ptr().cast(), cap) };
+    buf.truncate(usize::try_from(m).unwrap_or(0).min(n));
+    buf
+}
+
+/// Doubles written by `od_overlay_stats`.
+pub(crate) const OVERLAY_STATS: usize = 11;
+
+pub(crate) fn overlay_stats(reset: bool) -> [f64; OVERLAY_STATS] {
+    let mut out = [0f64; OVERLAY_STATS];
+    // SAFETY: `out` has room for the OVERLAY_STATS doubles the bridge writes.
+    unsafe { od_overlay_stats(out.as_mut_ptr(), reset) };
+    out
+}
+
+pub(crate) fn overlay_measure_idle_cpu(ms: i32) -> f64 {
+    // SAFETY: scalar argument; blocks this thread for the window.
+    unsafe { od_overlay_measure_idle_cpu(ms) }
+}
+
+pub(crate) fn overlay_command_bar(show: bool) {
+    // SAFETY: scalar argument.
+    unsafe { od_overlay_command_bar(show) }
+}
+
+pub(crate) fn overlay_status_item_present() -> bool {
+    // SAFETY: no arguments.
+    unsafe { od_overlay_status_item_present() }
+}
+
+pub(crate) fn overlay_test_menu(index: i32) {
+    // SAFETY: scalar argument; out-of-range indices are ignored.
+    unsafe { od_overlay_test_menu(index) }
+}
+
+pub(crate) fn overlay_test_click(which: i32, tagged: bool) -> bool {
+    // SAFETY: scalar arguments.
+    unsafe { od_overlay_test_click(which, tagged) }
+}
+
+pub(crate) fn overlay_canvas_window() -> u32 {
+    // SAFETY: no arguments.
+    unsafe { od_overlay_canvas_window() }
 }

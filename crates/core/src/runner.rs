@@ -911,6 +911,8 @@ impl Engine {
             summary: summary.clone(),
             reason: verdict.summary(),
         });
+        // Pending before the card exists: a decision always finds its request.
+        let rx = self.gate.request(req.clone());
         self.overlay(
             run,
             OverlayCommand::Review {
@@ -929,10 +931,10 @@ impl Engine {
                 text: "Waiting for your OK".into(),
             },
         );
+        // The card is on screen now: fence it off from our own input.
         if let Some(o) = &self.overlay {
             self.input.set_guard_rects(o.guard_rects());
         }
-        let rx = self.gate.request(req.clone());
         let deadline = Instant::now() + self.cfg.confirm_timeout;
         // Biased: a stop always beats a simultaneous approval, and an
         // approval that lands exactly at the deadline is too late.
@@ -950,6 +952,10 @@ impl Engine {
             d = rx => d.ok(),
         };
         self.overlay(run, OverlayCommand::Review { card: None });
+        // The card is gone: its region no longer refuses the approved action.
+        if let Some(o) = &self.overlay {
+            self.input.set_guard_rects(o.guard_rects());
+        }
         self.overlay(
             run,
             OverlayCommand::Pill {

@@ -5,6 +5,7 @@
 // * UTF-8 JSON in a buffer this side allocates with malloc. Rust copies it
 //   out and returns it with `od_free`. Nothing else is ever freed by Rust.
 
+import CoreGraphics
 import Foundation
 
 /// Tag carried in `eventSourceUserData` by every synthetic event opendive
@@ -162,4 +163,55 @@ public func od_free(_ p: UnsafeMutableRawPointer?) {
 func odString(_ p: UnsafePointer<CChar>?) -> String {
     guard let p else { return "" }
     return String(cString: p)
+}
+
+// ------------------------------------------- events posted to a process
+//
+// The window server fills in the target window and the window-relative
+// location of the events it routes. An event posted straight to a process
+// (`CGEvent.postToPid`) carries neither: AppKit then hit-tests the window's
+// top-left corner (measured), so the event must be addressed by hand.
+
+/// The CGEvent field AppKit reads as the event's window number
+/// (undocumented; measured: `NSEvent(cgEvent:).windowNumber` reads field 51
+/// and ignores the documented "window under mouse pointer" fields).
+private let appKitWindowNumberField = CGEventField(rawValue: 51)
+
+private typealias SetWindowLocation = @convention(c) (CGEvent, CGPoint) -> Void
+
+/// `CGEventSetWindowLocation` (private, resolved at run time): the
+/// window-relative, top-left-origin point AppKit hit-tests with.
+nonisolated(unsafe) private let setWindowLocation: SetWindowLocation? = {
+    guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGEventSetWindowLocation") else { return nil }
+    return unsafeBitCast(sym, to: SetWindowLocation.self)
+}()
+
+/// Address a process-posted event to `window` at `local` (top-left origin,
+/// in the window's points). False if this macOS offers no way to: the
+/// caller must not post it, or it would land on the window's corner.
+func setTargetWindow(_ e: CGEvent, window: Int, local: CGPoint) -> Bool {
+    guard let setWindowLocation, let field = appKitWindowNumberField else { return false }
+    e.setIntegerValueField(field, value: Int64(window))
+    e.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(window))
+    e.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(window))
+    setWindowLocation(e, local)
+    return true
+}
+
+/// The frontmost on-screen window of `pid` containing the global point `p`,
+/// and `p` in that window's coordinates (top-left origin).
+func windowOf(pid: Int32, at p: CGPoint) -> (window: Int, local: CGPoint)? {
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+        as? [[String: Any]]
+    else { return nil }
+    for w in list {  // front to back
+        guard (w[kCGWindowOwnerPID as String] as? Int32) == pid,
+            (w[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+            let b = w[kCGWindowBounds as String] as? NSDictionary,
+            let r = CGRect(dictionaryRepresentation: b as CFDictionary), r.contains(p),
+            let n = w[kCGWindowNumber as String] as? Int
+        else { continue }
+        return (n, CGPoint(x: p.x - r.minX, y: p.y - r.minY))
+    }
+    return nil
 }

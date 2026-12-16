@@ -11,10 +11,16 @@ use std::sync::Arc;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
-use common::{engine_for, percentile};
-use opendive_core::keys::{Key, Modifier};
-use opendive_core::platform::{KeyDest, PlatformInput};
+use common::{engine_for, find, percentile, visible};
+use opendive_core::action::MouseButton;
+use opendive_core::geometry::Point;
+use opendive_core::keys::{Key, Modifier, Modifiers};
+use opendive_core::platform::{
+    KeyDest, MouseEvent, MouseEventKind, PlatformAccessibility, PlatformInput,
+};
+use opendive_core::snapshot::Role;
 use opendive_core::sovereignty::{AbortCause, RawInputKind};
+use opendive_platform_macos::ax::MacAccessibility;
 use opendive_platform_macos::fixture::Fixture;
 use opendive_platform_macos::input::{ESCAPE, MacInput, post_untagged_key};
 
@@ -59,6 +65,48 @@ fn posted_events_carry_the_tag_and_untagged_ones_do_not() {
     );
     let rest = f.sync();
     assert!(rest.iter().all(|l| !l.contains("synthetic=0")), "{rest:?}");
+}
+
+/// A click posted to one app (never the system-wide stream) lands on the
+/// control under the point: the event is addressed to that app's window.
+/// Unaddressed, AppKit would hit-test the window's top-left corner.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_click_posted_to_one_app_lands_on_the_control_under_the_point() {
+    let mut f = Fixture::launch(80.0, 120.0, &["--no-banner"]).unwrap();
+    let ax = MacAccessibility::scoped_to(f.pid);
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let at = find(s, "Delete", Role::Button).frame.center();
+    let input = MacInput::scoped_to(f.pid);
+    let click = |kind| MouseEvent {
+        kind,
+        at,
+        click_count: 1,
+        modifiers: Modifiers::NONE,
+    };
+    input
+        .post_mouse(click(MouseEventKind::Down(MouseButton::Left)))
+        .unwrap();
+    input
+        .post_mouse(click(MouseEventKind::Up(MouseButton::Left)))
+        .unwrap();
+    let down = format!("event mouse down at={:.0},{:.0} synthetic=1", at.x, at.y);
+    assert!(
+        f.expect(|l| l == down, WAIT).is_some(),
+        "the press landed where it was aimed"
+    );
+    assert!(f.expect(|l| l == "event pressed Delete", WAIT).is_some());
+    // Where the app has no window, nothing is posted at all.
+    let nowhere = Point::new(f.frame.x - 40.0, f.frame.y - 40.0);
+    let err = input.post_mouse(MouseEvent {
+        at: nowhere,
+        ..click(MouseEventKind::Down(MouseButton::Left))
+    });
+    assert!(err.is_err(), "{err:?}");
+    let rest = f.sync();
+    assert!(
+        !rest.iter().any(|l| l.starts_with("event mouse")),
+        "{rest:?}"
+    );
 }
 
 #[test]

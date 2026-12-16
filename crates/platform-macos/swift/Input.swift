@@ -139,24 +139,40 @@ public func od_input_post_mouse(
     else { return -1 }
     e.setIntegerValueField(.mouseEventClickState, value: Int64(max(clicks, 1)))
     e.flags = heldFlags(pid).union(flags(fromBits: mods))
+    if pid > 0 {
+        let code = address(e, pid: pid, at: CGPoint(x: x, y: y))
+        if code != 0 && (kind != 0 || code == -4) { return code }
+    }
     tagAndPost(e, pid: pid)
     return 0
 }
 
-/// A pixel-precise scroll-wheel event at a global point.
-func postScroll(x: Double, y: Double, dx: Int32, dy: Int32, pid: Int32) -> Bool {
+/// Address a pointer event for `pid` to its window under `p`: 0 done,
+/// -3 no window of the process there, -4 this macOS cannot address it.
+private func address(_ e: CGEvent, pid: Int32, at p: CGPoint) -> Int32 {
+    guard let (window, local) = windowOf(pid: pid, at: p) else { return -3 }
+    return setTargetWindow(e, window: window, local: local) ? 0 : -4
+}
+
+/// A pixel-precise scroll-wheel event at a global point: 0 posted, -1 no
+/// event, -3 / -4 as for `address`.
+func postScroll(x: Double, y: Double, dx: Int32, dy: Int32, pid: Int32) -> Int32 {
     guard let e = CGEvent(scrollWheelEvent2Source: eventSource.value, units: .pixel,
                           wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0)
-    else { return false }
+    else { return -1 }
     e.location = CGPoint(x: x, y: y)
     e.flags = heldFlags(pid)
+    if pid > 0 {
+        let code = address(e, pid: pid, at: e.location)
+        if code != 0 { return code }
+    }
     tagAndPost(e, pid: pid)
-    return true
+    return 0
 }
 
 @_cdecl("od_input_post_scroll")
 public func od_input_post_scroll(_ x: Double, _ y: Double, _ dx: Int32, _ dy: Int32, _ pid: Int32) -> Int32 {
-    postScroll(x: x, y: y, dx: dx, dy: dy, pid: pid) ? 0 : -1
+    postScroll(x: x, y: y, dx: dx, dy: dy, pid: pid)
 }
 
 /// The pointer's global position; false if it could not be read.

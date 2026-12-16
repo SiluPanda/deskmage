@@ -57,10 +57,16 @@ impl MacInput {
 }
 
 fn post_error(what: &str, code: i32) -> PlatformError {
-    if code == -2 {
-        PlatformError::Backend(format!("{what}: text contains a NUL byte"))
-    } else {
-        PlatformError::Backend(format!("{what}: CGEvent could not be created ({code})"))
+    match code {
+        -2 => PlatformError::Backend(format!("{what}: text contains a NUL byte")),
+        // Never post it unaddressed: it would land on the window's corner.
+        -3 => PlatformError::Backend(format!(
+            "{what}: the target app has no window under the point"
+        )),
+        -4 => PlatformError::Unsupported(
+            "pointer events for a single app: this macOS cannot address them to a window".into(),
+        ),
+        _ => PlatformError::Backend(format!("{what}: CGEvent could not be created ({code})")),
     }
 }
 

@@ -100,6 +100,14 @@ impl SafeInput {
         *self.guards.lock().unwrap_or_else(|e| e.into_inner()) = rects;
     }
 
+    /// The regions synthetic clicks are refused in (e.g. a review card).
+    pub fn guard_rects(&self) -> Vec<Rect> {
+        self.guards
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     fn check_guard(&self, p: Point) -> Result<(), InputError> {
         let guards = self.guards.lock().unwrap_or_else(|e| e.into_inner());
         if guards.iter().any(|r| r.contains(p)) {

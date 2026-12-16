@@ -73,7 +73,7 @@ private let setupOnce: Void = {
 
 private func isAXError(_ v: AnyObject) -> Bool {
     CFGetTypeID(v) == AXValueGetTypeID()
-        && AXValueGetType(unsafeBitCast(v, to: AXValue.self)) == .axError
+        && AXValueGetType(unsafeDowncast(v, to: AXValue.self)) == .axError
 }
 
 private func copyAttr(_ el: AXUIElement, _ name: String) -> AnyObject? {
@@ -109,7 +109,7 @@ private func asBool(_ v: AnyObject?) -> Bool? {
 
 private func asElement(_ v: AnyObject?) -> AXUIElement? {
     guard let v, CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
-    return unsafeBitCast(v, to: AXUIElement.self)
+    return unsafeDowncast(v, to: AXUIElement.self)
 }
 
 private func asElements(_ v: AnyObject?) -> [AXUIElement] {
@@ -120,13 +120,13 @@ private func asElements(_ v: AnyObject?) -> [AXUIElement] {
 private func asPoint(_ v: AnyObject?) -> CGPoint? {
     guard let v, CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
     var p = CGPoint.zero
-    return AXValueGetValue(unsafeBitCast(v, to: AXValue.self), .cgPoint, &p) ? p : nil
+    return AXValueGetValue(unsafeDowncast(v, to: AXValue.self), .cgPoint, &p) ? p : nil
 }
 
 private func asSize(_ v: AnyObject?) -> CGSize? {
     guard let v, CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
     var s = CGSize.zero
-    return AXValueGetValue(unsafeBitCast(v, to: AXValue.self), .cgSize, &s) ? s : nil
+    return AXValueGetValue(unsafeDowncast(v, to: AXValue.self), .cgSize, &s) ? s : nil
 }
 
 private func clip(_ s: String, _ n: Int) -> String {
@@ -289,7 +289,8 @@ private func appIdentity(_ pid: pid_t) -> (name: String, bundleId: String?) {
     }
     var buf = [CChar](repeating: 0, count: 4096)
     guard proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 else { return ("pid \(pid)", nil) }
-    let exe = URL(fileURLWithPath: String(cString: buf))
+    let path = String(decoding: buf.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    let exe = URL(fileURLWithPath: path)
     var dir = exe.deletingLastPathComponent()
     while dir.path != "/" && dir.pathExtension != "app" {
         dir = dir.deletingLastPathComponent()
@@ -559,7 +560,7 @@ public func od_ax_perform(
         }
         // A scroll-wheel event addressed to the app at the element's center:
         // no pointer movement, no activation.
-        return postScroll(x: p.x + s.width / 2, y: p.y + s.height / 2, dx: dx, dy: dy, pid: entry.pid) ? 0 : AXError.failure.rawValue
+        return postScroll(x: p.x + s.width / 2, y: p.y + s.height / 2, dx: dx, dy: dy, pid: entry.pid) == 0 ? 0 : AXError.failure.rawValue
     case .raise:
         let window = asElement(copyAttr(el, "AXWindow")) ?? el
         let err = AXUIElementPerformAction(window, "AXRaise" as CFString)
