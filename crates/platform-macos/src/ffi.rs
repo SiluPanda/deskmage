@@ -20,6 +20,8 @@ pub(crate) const DISPLAY_RECORD: usize = 8;
 
 type AxCallback = extern "C" fn(*mut c_void, i32, *const c_char, u64);
 type TapCallback = extern "C" fn(*mut c_void, i32, i32, bool, f64, f64, u64, bool);
+type FrameCallback =
+    extern "C" fn(*mut c_void, *const u8, i32, i32, isize, *const i32, i32, u64, i32);
 
 unsafe extern "C" {
     fn od_free(p: *mut c_void);
@@ -60,6 +62,44 @@ unsafe extern "C" {
     fn od_test_post_untagged_key(keycode: u16, down: bool, pid: i32) -> i32;
     fn od_input_tap_start(pid: i32, callback: Option<TapCallback>, context: *mut c_void) -> u64;
     fn od_input_tap_stop(id: u64);
+
+    fn od_capture_start(
+        display_id: u32,
+        window_id: u32,
+        analysis_width: i32,
+        max_fps: i32,
+        exclude: *const c_char,
+        callback: Option<FrameCallback>,
+        context: *mut c_void,
+        info: *mut f64,
+        err: *mut *mut u8,
+        err_len: *mut isize,
+    ) -> i64;
+    fn od_capture_stop(id: i64);
+    fn od_capture_screenshot(
+        display_id: u32,
+        window_id: u32,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        scale: f64,
+        exclude: *const c_char,
+        geom: *mut isize,
+        err: *mut *mut u8,
+        err_len: *mut isize,
+    ) -> *mut u8;
+    fn od_capture_clip_region(r: *mut f64) -> bool;
+
+    fn od_ocr_recognize(
+        pixels: *const u8,
+        width: i32,
+        height: i32,
+        stride: isize,
+        format: i32,
+        fast: bool,
+        len: *mut isize,
+    ) -> *mut u8;
 }
 
 // ------------------------------------------------------------------ system
@@ -373,4 +413,264 @@ impl Drop for Tap {
         // SAFETY: `ctx` was leaked in `tap_start` and is unreferenced now.
         drop(unsafe { Box::from_raw(self.ctx) });
     }
+}
+
+// ----------------------------------------------------------------- capture
+
+/// One callback from a capture stream.
+pub(crate) enum CaptureFrame<'a> {
+    /// New luma pixels (`stride` bytes per row) with the compositor's dirty
+    /// rects in frame pixels (`None`: unknown).
+    Luma {
+        data: &'a [u8],
+        width: u32,
+        height: u32,
+        stride: usize,
+        dirty: Option<&'a [[i32; 4]]>,
+    },
+    /// Identical to the previous frame.
+    Unchanged,
+    /// The stream ended on its own.
+    Stopped,
+}
+
+pub(crate) type FrameHandler = Box<dyn FnMut(CaptureFrame<'_>) + Send>;
+
+#[allow(clippy::too_many_arguments)]
+extern "C" fn frame_trampoline(
+    ctx: *mut c_void,
+    luma: *const u8,
+    width: i32,
+    height: i32,
+    stride: isize,
+    rects: *const i32,
+    rect_count: i32,
+    _at_ns: u64,
+    kind: i32,
+) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` is the `Mutex<FrameHandler>` leaked by `capture_start`;
+    // it stays alive until `od_capture_stop` has returned.
+    let handler = unsafe { &*ctx.cast::<Mutex<FrameHandler>>() };
+    let frame = match kind {
+        0 => {
+            let (Ok(w), Ok(h), Ok(stride)) = (
+                u32::try_from(width),
+                u32::try_from(height),
+                usize::try_from(stride),
+            ) else {
+                return;
+            };
+            if luma.is_null() || w == 0 || h == 0 || stride < w as usize {
+                return;
+            }
+            // SAFETY: the bridge passes the locked Y plane of the frame:
+            // `height` rows of `stride` bytes, valid until we return.
+            let data = unsafe { std::slice::from_raw_parts(luma, stride * h as usize) };
+            let dirty = match usize::try_from(rect_count) {
+                Ok(0) => Some(&[][..]),
+                Ok(n) if !rects.is_null() => {
+                    // SAFETY: `rects` holds `rect_count` quads of i32,
+                    // valid until we return.
+                    Some(unsafe { std::slice::from_raw_parts(rects.cast::<[i32; 4]>(), n) })
+                }
+                _ => None,
+            };
+            CaptureFrame::Luma {
+                data,
+                width: w,
+                height: h,
+                stride,
+                dirty,
+            }
+        }
+        1 => CaptureFrame::Unchanged,
+        _ => CaptureFrame::Stopped,
+    };
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let mut h = handler.lock().unwrap_or_else(|e| e.into_inner());
+        h(frame);
+    }));
+}
+
+/// A bridge error as `(code, message)`.
+fn bridge_err(p: *mut u8, len: isize) -> (String, String) {
+    let fallback = || ("backend".to_string(), "unknown capture error".to_string());
+    let Some(bytes) = take(p, len) else {
+        return fallback();
+    };
+    #[derive(serde::Deserialize)]
+    struct E {
+        code: String,
+        message: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct W {
+        error: E,
+    }
+    serde_json::from_slice::<W>(&bytes)
+        .map_or_else(|_| fallback(), |w| (w.error.code, w.error.message))
+}
+
+/// A running capture stream; dropping it stops the stream.
+pub(crate) struct CaptureStream {
+    id: i64,
+    ctx: *mut Mutex<FrameHandler>,
+}
+
+// SAFETY: the context is only used by the capture queue (via the
+// trampoline, under the mutex) and by `drop` after the stream stopped.
+unsafe impl Send for CaptureStream {}
+
+/// Start streaming; returns the stream and the global-point region the
+/// frames cover.
+pub(crate) fn capture_start(
+    display_id: u32,
+    window_id: u32,
+    analysis_width: i32,
+    max_fps: i32,
+    exclude: &[String],
+    handler: FrameHandler,
+) -> Result<(CaptureStream, [f64; 4]), (String, String)> {
+    let exclude = c_string(&exclude.join(",")).ok_or_else(|| {
+        (
+            "backend".to_string(),
+            "bundle id with a NUL byte".to_string(),
+        )
+    })?;
+    let ctx = Box::into_raw(Box::new(Mutex::new(handler)));
+    let mut info = [0f64; 4];
+    let mut err: *mut u8 = std::ptr::null_mut();
+    let mut err_len: isize = 0;
+    // SAFETY: `ctx` is a valid leaked Box that outlives the stream; `exclude`
+    // is NUL-terminated; `info` has room for 4 doubles; the error
+    // out-pointers are valid for the call.
+    let id = unsafe {
+        od_capture_start(
+            display_id,
+            window_id,
+            analysis_width,
+            max_fps,
+            exclude.as_ptr(),
+            Some(frame_trampoline),
+            ctx.cast(),
+            info.as_mut_ptr(),
+            &mut err,
+            &mut err_len,
+        )
+    };
+    if id == 0 {
+        // SAFETY: no stream was created, so Swift holds no reference to `ctx`.
+        drop(unsafe { Box::from_raw(ctx) });
+        return Err(bridge_err(err, err_len));
+    }
+    Ok((CaptureStream { id, ctx }, info))
+}
+
+impl Drop for CaptureStream {
+    fn drop(&mut self) {
+        // SAFETY: `id` came from `od_capture_start`; once stop returns no
+        // callback is running and none will start.
+        unsafe { od_capture_stop(self.id) };
+        // SAFETY: `ctx` was leaked in `capture_start` and is unreferenced now.
+        drop(unsafe { Box::from_raw(self.ctx) });
+    }
+}
+
+/// BGRA pixels of a screenshot.
+pub(crate) struct Bgra {
+    pub data: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub stride: usize,
+}
+
+pub(crate) fn capture_screenshot(
+    display_id: u32,
+    window_id: u32,
+    region: [f64; 4],
+    scale: f64,
+    exclude: &[String],
+) -> Result<Bgra, (String, String)> {
+    let exclude = c_string(&exclude.join(",")).ok_or_else(|| {
+        (
+            "backend".to_string(),
+            "bundle id with a NUL byte".to_string(),
+        )
+    })?;
+    let mut geom = [0isize; 3];
+    let mut err: *mut u8 = std::ptr::null_mut();
+    let mut err_len: isize = 0;
+    // SAFETY: `exclude` is NUL-terminated; `geom` has room for 3 values;
+    // the error out-pointers are valid for the call.
+    let p = unsafe {
+        od_capture_screenshot(
+            display_id,
+            window_id,
+            region[0],
+            region[1],
+            region[2],
+            region[3],
+            scale,
+            exclude.as_ptr(),
+            geom.as_mut_ptr(),
+            &mut err,
+            &mut err_len,
+        )
+    };
+    if p.is_null() {
+        return Err(bridge_err(err, err_len));
+    }
+    let (w, h, stride) = (
+        usize::try_from(geom[0]).unwrap_or(0),
+        usize::try_from(geom[1]).unwrap_or(0),
+        usize::try_from(geom[2]).unwrap_or(0),
+    );
+    // `take` copies `stride * h` bytes (what the bridge allocated) and frees.
+    let len = isize::try_from(stride * h).unwrap_or(0);
+    let data = take(p, len).unwrap_or_default();
+    Ok(Bgra {
+        data,
+        width: u32::try_from(w).unwrap_or(0),
+        height: u32::try_from(h).unwrap_or(0),
+        stride,
+    })
+}
+
+/// Clip a global-point region to the display holding its center.
+pub(crate) fn capture_clip_region(r: [f64; 4]) -> Option<[f64; 4]> {
+    let mut r = r;
+    // SAFETY: `r` holds the 4 doubles the bridge reads and rewrites.
+    unsafe { od_capture_clip_region(r.as_mut_ptr()) }.then_some(r)
+}
+
+// --------------------------------------------------------------------- ocr
+
+/// Vision text recognition over `pixels` (BGRA when `!gray`).
+pub(crate) fn ocr_recognize(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    gray: bool,
+    fast: bool,
+) -> Option<Vec<u8>> {
+    let bpp = if gray { 1 } else { 4 };
+    let rows_ok = height > 0
+        && stride >= width as usize * bpp
+        && pixels.len() >= stride * (height as usize - 1) + width as usize * bpp;
+    // Vision reads whole rows of `stride` bytes.
+    if !rows_ok || pixels.len() < stride * height as usize {
+        return None;
+    }
+    let (w, h, st) = (
+        i32::try_from(width).ok()?,
+        i32::try_from(height).ok()?,
+        isize::try_from(stride).ok()?,
+    );
+    // SAFETY: `pixels` holds `height` rows of `stride` bytes (checked above)
+    // and outlives the call; Vision does not retain it.
+    json(|len| unsafe { od_ocr_recognize(pixels.as_ptr(), w, h, st, i32::from(gray), fast, len) })
 }

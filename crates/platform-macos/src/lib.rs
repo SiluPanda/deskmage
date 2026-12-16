@@ -9,6 +9,8 @@
 //!   AXUIElement: snapshots, live reads, semantic actions, notifications.
 //! * [`input`] — [`opendive_core::platform::PlatformInput`] over CGEvent,
 //!   and the CGEventTap physical-input watchdog tap.
+//! * [`capture`] — [`opendive_core::platform::PlatformCapture`] over
+//!   ScreenCaptureKit (luma stream, masked screenshots) and Vision OCR.
 //! * [`fixture`] — the `OpenDiveFixture` app that tests and benchmarks act
 //!   on instead of the user's own apps.
 
@@ -18,6 +20,8 @@ pub mod keymap;
 
 #[cfg(target_os = "macos")]
 pub mod ax;
+#[cfg(target_os = "macos")]
+pub mod capture;
 #[cfg(target_os = "macos")]
 mod ffi;
 #[cfg(target_os = "macos")]

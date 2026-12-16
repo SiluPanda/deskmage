@@ -249,6 +249,46 @@ impl Role {
                 | Role::Tab
         )
     }
+
+    /// Roles a person acts on (rather than reads): activatable controls,
+    /// text inputs, sliders, and the rows and cells of lists and tables.
+    pub fn is_interactive(&self) -> bool {
+        self.is_activatable()
+            || self.is_text_input()
+            || matches!(self, Role::Slider | Role::Row | Role::Cell)
+    }
+}
+
+/// One element whose label matched a target label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LabelCandidate {
+    /// The whole label matched (not just some of its words).
+    pub exact: bool,
+    pub interactive: bool,
+    pub enabled: bool,
+}
+
+/// Which of several label matches the caller means, or `None` if it is
+/// still ambiguous. Exact matches beat word matches; then the only
+/// interactive one wins (a text field over the caption it takes its label
+/// from); then the only enabled one. A preference that rules out every
+/// candidate is skipped.
+pub fn pick_label_match(c: &[LabelCandidate]) -> Option<usize> {
+    let mut pool: Vec<usize> = (0..c.len()).filter(|&i| c[i].exact).collect();
+    if pool.is_empty() {
+        pool = (0..c.len()).collect();
+    }
+    let prefs: [fn(&LabelCandidate) -> bool; 2] = [|x| x.interactive, |x| x.enabled];
+    for pref in prefs {
+        if pool.len() == 1 {
+            break;
+        }
+        let narrowed: Vec<usize> = pool.iter().copied().filter(|&i| pref(&c[i])).collect();
+        if !narrowed.is_empty() {
+            pool = narrowed;
+        }
+    }
+    (pool.len() == 1).then(|| pool[0])
 }
 
 impl fmt::Display for Role {
@@ -949,6 +989,76 @@ mod tests {
             reg.find_by_label("send", Some(&Role::TextField), false)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn label_ties_prefer_exact_then_interactive_then_enabled() {
+        let c = |exact, interactive, enabled| LabelCandidate {
+            exact,
+            interactive,
+            enabled,
+        };
+        // "Name:" caption and the "Name" field it labels: the field.
+        assert_eq!(
+            pick_label_match(&[c(true, false, true), c(true, true, true)]),
+            Some(1)
+        );
+        // An exact match beats a word match even if that one is interactive.
+        assert_eq!(
+            pick_label_match(&[c(false, true, true), c(true, false, true)]),
+            Some(1)
+        );
+        // Two buttons, one disabled: the enabled one.
+        assert_eq!(
+            pick_label_match(&[c(true, true, false), c(true, true, true)]),
+            Some(1)
+        );
+        // A caption and a disabled button: still the button (pressing it
+        // reports "disabled" rather than silently pressing the caption).
+        assert_eq!(
+            pick_label_match(&[c(true, false, true), c(true, true, false)]),
+            Some(1)
+        );
+        // Two enabled fields: genuinely ambiguous.
+        assert_eq!(
+            pick_label_match(&[
+                c(true, true, true),
+                c(true, true, true),
+                c(true, false, true)
+            ]),
+            None
+        );
+        // No preference applies: ambiguous, not "first wins".
+        assert_eq!(
+            pick_label_match(&[c(true, false, true), c(true, false, true)]),
+            None
+        );
+        assert_eq!(pick_label_match(&[c(false, false, false)]), Some(0));
+        assert_eq!(pick_label_match(&[]), None);
+    }
+
+    #[test]
+    fn interactive_roles() {
+        for r in [
+            Role::Button,
+            Role::TextField,
+            Role::SecureTextField,
+            Role::Row,
+            Role::Cell,
+            Role::Link,
+            Role::Slider,
+        ] {
+            assert!(r.is_interactive(), "{r}");
+        }
+        for r in [
+            Role::StaticText,
+            Role::Image,
+            Role::Group,
+            Role::Window,
+            Role::Heading,
+        ] {
+            assert!(!r.is_interactive(), "{r}");
+        }
     }
 
     #[test]

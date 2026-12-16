@@ -54,8 +54,8 @@ use crate::platform::{
     terminal_line_candidates,
 };
 use crate::snapshot::{
-    AppContext, Element, ElementSource, RawElement, RawSnapshot, Role, Snapshot, SnapshotDelta,
-    SnapshotRegistry, TokenError, diff, label_matches,
+    AppContext, Element, ElementSource, LabelCandidate, RawElement, RawSnapshot, Role, Snapshot,
+    SnapshotDelta, SnapshotRegistry, TokenError, diff, label_matches, pick_label_match,
 };
 use crate::sovereignty::{
     AbortCause, HumanSovereignty, KillSwitch, SovereigntyConfig, YieldControl,
@@ -747,29 +747,28 @@ impl Engine {
             return Ok(None);
         }
         let all = reg.find_by_label(label, role, false);
-        match all.len() {
-            0 => Ok(None),
-            1 => Ok(Some(all[0])),
-            n => {
-                let exact = reg.find_by_label(label, role, true);
-                if exact.len() == 1 {
-                    return Ok(Some(exact[0]));
+        if all.len() <= 1 {
+            return Ok(all.first().copied());
+        }
+        let exact = reg.find_by_label(label, role, true);
+        let snap = reg.current().expect("checked above");
+        let candidates: Vec<LabelCandidate> = all
+            .iter()
+            .map(|t| {
+                let e = snap.get(t.index);
+                LabelCandidate {
+                    exact: exact.contains(t),
+                    interactive: e.is_some_and(|e| e.role.is_interactive()),
+                    enabled: e.is_some_and(|e| e.enabled),
                 }
-                // Prefer the single enabled candidate, if there is one.
-                let snap = reg.current().expect("checked above");
-                let pool = if exact.is_empty() { &all } else { &exact };
-                let enabled: Vec<_> = pool
-                    .iter()
-                    .filter(|t| snap.get(t.index).is_some_and(|e| e.enabled))
-                    .collect();
-                if enabled.len() == 1 {
-                    return Ok(Some(*enabled[0]));
-                }
-                Err(StepError::Ambiguous {
-                    label: label.to_string(),
-                    count: n,
-                })
-            }
+            })
+            .collect();
+        match pick_label_match(&candidates) {
+            Some(i) => Ok(Some(all[i])),
+            None => Err(StepError::Ambiguous {
+                label: label.to_string(),
+                count: all.len(),
+            }),
         }
     }
 
@@ -2191,9 +2190,8 @@ fn truncate(s: &str, n: usize) -> String {
     }
 }
 
-/// Pick the element a label refers to in a fresh (uninstalled) observation:
-/// a unique whole-word match, else a unique exact match, else a unique
-/// enabled one; otherwise the label is ambiguous.
+/// Pick the element a label refers to in a fresh (uninstalled) observation,
+/// with the same rules as the installed snapshot ([`pick_label_match`]).
 fn pick_raw<'a>(
     parts: &'a [RawSnapshot],
     label: &str,
@@ -2215,27 +2213,22 @@ fn pick_raw<'a>(
             }
         }
     }
-    match loose.len() {
-        0 => Ok(None),
-        1 => Ok(Some((loose[0].0, loose[0].1))),
-        n => {
-            let exact: Vec<_> = loose.iter().filter(|x| x.2).collect();
-            if exact.len() == 1 {
-                return Ok(Some((exact[0].0, exact[0].1)));
-            }
-            let pool: Vec<_> = if exact.is_empty() {
-                loose.iter().collect()
-            } else {
-                exact
-            };
-            let enabled: Vec<_> = pool.into_iter().filter(|x| x.1.enabled).collect();
-            if enabled.len() == 1 {
-                return Ok(Some((enabled[0].0, enabled[0].1)));
-            }
-            Err(StepError::Ambiguous {
-                label: label.to_string(),
-                count: n,
-            })
-        }
+    if loose.len() <= 1 {
+        return Ok(loose.first().map(|x| (x.0, x.1)));
+    }
+    let candidates: Vec<LabelCandidate> = loose
+        .iter()
+        .map(|(_, e, exact)| LabelCandidate {
+            exact: *exact,
+            interactive: e.role.is_interactive(),
+            enabled: e.enabled,
+        })
+        .collect();
+    match pick_label_match(&candidates) {
+        Some(i) => Ok(Some((loose[i].0, loose[i].1))),
+        None => Err(StepError::Ambiguous {
+            label: label.to_string(),
+            count: loose.len(),
+        }),
     }
 }

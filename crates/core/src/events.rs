@@ -292,6 +292,29 @@ impl EventRouter {
         self.bus.publish(UiEventKind::Frame(summary.clone()));
         summary
     }
+
+    /// The regions currently suppressed as busy (animations, video), in
+    /// global points.
+    pub fn busy_rects(&self) -> Vec<crate::geometry::Rect> {
+        self.frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .busy_rects()
+    }
+
+    /// The capture layer reports a frame identical to the previous one: a
+    /// quiet frame, without pixels. Ignored (`None`) before the first
+    /// real frame.
+    pub fn unchanged_frame(&self, seq: u64) -> Option<FrameSummary> {
+        let summary = self
+            .frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .process_unchanged(seq, self.agent_active())?;
+        self.frames_seen.fetch_add(1, Ordering::SeqCst);
+        self.bus.publish(UiEventKind::Frame(summary.clone()));
+        Some(summary)
+    }
 }
 
 #[cfg(test)]

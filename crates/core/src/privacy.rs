@@ -75,6 +75,25 @@ pub struct MaskedFrame {
     masked: Vec<IRect>,
 }
 
+/// Copying masked pixels is safe (unlike [`RawFrame`], which has no
+/// `Clone`): the copy is as masked as the original.
+impl Clone for MaskedFrame {
+    fn clone(&self) -> Self {
+        let f = &self.frame;
+        Self {
+            frame: RawFrame {
+                width: f.width,
+                height: f.height,
+                stride: f.stride,
+                format: f.format,
+                data: f.data.clone(),
+                region: f.region,
+            },
+            masked: self.masked.clone(),
+        }
+    }
+}
+
 impl MaskedFrame {
     pub fn width(&self) -> u32 {
         self.frame.width

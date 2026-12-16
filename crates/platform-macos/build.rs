@@ -85,8 +85,12 @@ fn main() {
     for fw in [
         "ApplicationServices",
         "CoreGraphics",
+        "CoreMedia",
+        "CoreVideo",
         "Foundation",
         "AppKit",
+        "ScreenCaptureKit",
+        "Vision",
     ] {
         println!("cargo:rustc-link-lib=framework={fw}");
     }

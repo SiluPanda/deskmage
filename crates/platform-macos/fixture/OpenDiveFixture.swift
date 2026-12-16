@@ -200,10 +200,33 @@ final class Fixture: NSObject, NSApplicationDelegate, NSTableViewDataSource, NST
             window.orderFrontRegardless()
         }
         readCommands()
-        reportReady()
+        reportReadyWhenOnScreen()
+    }
+
+    private var readyReported = false
+    private var occlusionObserver: Any?
+
+    /// `ready` means the window server shows the window (so screen capture
+    /// and window lists can see it), not merely that AppKit ordered it in.
+    func reportReadyWhenOnScreen() {
+        if window.occlusionState.contains(.visible) {
+            reportReady()
+            return
+        }
+        occlusionObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.window.occlusionState.contains(.visible) else { return }
+                self.reportReady()
+            }
+        }
     }
 
     func reportReady() {
+        guard !readyReported else { return }
+        readyReported = true
+        if let o = occlusionObserver { NotificationCenter.default.removeObserver(o) }
         let frame = topLeftFrame(window.frame)
         let bannerRect = topLeftFrame(window.convertToScreen(banner.convert(banner.bounds, to: nil)))
         let secure = topLeftFrame(window.convertToScreen(password.convert(password.bounds, to: nil)))

@@ -289,3 +289,39 @@ async fn app_identity_does_not_depend_on_launch_services() {
     let gone = MacAccessibility::scoped_to(pid).frontmost().await;
     assert!(matches!(gone, Err(PlatformError::NotFound(_))), "{gone:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_field_is_targeted_by_the_caption_it_shares_its_label_with() {
+    let mut f = Fixture::launch(0.0, 30.0, &["--no-banner"]).unwrap();
+    let (engine, _ax) = default_engine(f.pid);
+    let snap = engine.observe().await.unwrap();
+    // AppKit gives the field its caption's label: two elements say "Name".
+    let named: Vec<_> = snap
+        .elements
+        .iter()
+        .filter(|e| e.label == "Name")
+        .map(|e| e.role.clone())
+        .collect();
+    assert!(
+        named.contains(&Role::StaticText) && named.contains(&Role::TextField),
+        "{named:?}"
+    );
+    let r = engine
+        .run_batch(
+            Batch {
+                id: None,
+                mode: ExecMode::Background,
+                actions: vec![Action::SetValue {
+                    target: Target::label("Name"),
+                    value: "Grace Hopper".into(),
+                }],
+            },
+            None,
+            None,
+        )
+        .await;
+    assert!(r.is_completed(), "{:?}", r.status);
+    f.send("dump");
+    let state = f.expect(|l| l.starts_with("state "), WAIT).unwrap();
+    assert!(state.contains("name=Grace Hopper "), "{state}");
+}

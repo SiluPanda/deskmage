@@ -241,6 +241,11 @@ impl FrameDiffer {
         (self.cols, self.rows)
     }
 
+    /// Whether a first frame has set the grid and the reference image.
+    pub fn is_primed(&self) -> bool {
+        self.primed
+    }
+
     pub fn config(&self) -> FrameDiffConfig {
         self.cfg
     }
@@ -327,14 +332,23 @@ impl FrameDiffer {
     }
 }
 
+/// Busy-region learning: fast attack, slow release.
+///
+/// A tile becomes busy once its own changes (while the agent is idle)
+/// push its change-rate average above `on_rate`: with the defaults, two
+/// consecutive changed frames do, a single change or a blinking caret does
+/// not. It is released only after `hold_frames` frames without any change,
+/// so a sweeping animation (marquee, carousel, shimmer) stays suppressed
+/// along its whole track between passes instead of leaking at its leading
+/// edge.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BusyConfig {
     /// EMA smoothing factor per frame.
     pub alpha: f32,
     /// Change rate above which a tile becomes busy.
     pub on_rate: f32,
-    /// Change rate below which a busy tile is released.
-    pub off_rate: f32,
+    /// Consecutive unchanged frames after which a busy tile is released.
+    pub hold_frames: u32,
     /// Frames observed before anything may be declared busy.
     pub min_frames: u32,
 }
@@ -343,8 +357,8 @@ impl Default for BusyConfig {
     fn default() -> Self {
         Self {
             alpha: 0.1,
-            on_rate: 0.5,
-            off_rate: 0.2,
+            on_rate: 0.15,
+            hold_frames: 45,
             min_frames: 12,
         }
     }
@@ -356,6 +370,8 @@ impl Default for BusyConfig {
 pub struct BusyRegionTracker {
     cfg: BusyConfig,
     rate: Vec<f32>,
+    /// Frames since each tile last changed.
+    quiet: Vec<u32>,
     busy: TileSet,
     mask: TileSet,
     frames: u32,
@@ -366,6 +382,7 @@ impl BusyRegionTracker {
         Self {
             cfg,
             rate: vec![0.0; (cols * rows) as usize],
+            quiet: vec![0; (cols * rows) as usize],
             busy: TileSet::new(cols, rows),
             mask: TileSet::new(cols, rows),
             frames: 0,
@@ -382,13 +399,18 @@ impl BusyRegionTracker {
         let a = self.cfg.alpha;
         let mut dirty = false;
         for i in 0..self.rate.len() {
-            let x = if changed.get(i) { 1.0 } else { 0.0 };
-            self.rate[i] = (1.0 - a) * self.rate[i] + a * x;
+            let hit = changed.get(i);
+            self.rate[i] = (1.0 - a) * self.rate[i] + if hit { a } else { 0.0 };
+            self.quiet[i] = if hit {
+                0
+            } else {
+                self.quiet[i].saturating_add(1)
+            };
             let was = self.busy.get(i);
             if !was && self.frames >= self.cfg.min_frames && self.rate[i] > self.cfg.on_rate {
                 self.busy.set(i);
                 dirty = true;
-            } else if was && self.rate[i] < self.cfg.off_rate {
+            } else if was && self.quiet[i] >= self.cfg.hold_frames {
                 self.busy.clear(i);
                 dirty = true;
             }
@@ -434,6 +456,8 @@ pub struct FramePipeline {
     busy_cfg: BusyConfig,
     differ: FrameDiffer,
     busy: Option<BusyRegionTracker>,
+    /// Geometry of the last real frame: (width, height, global region).
+    last: Option<(u32, u32, Rect)>,
 }
 
 impl Default for FramePipeline {
@@ -449,6 +473,7 @@ impl FramePipeline {
             busy_cfg,
             differ: FrameDiffer::new(diff_cfg),
             busy: None,
+            last: None,
         }
     }
 
@@ -456,8 +481,49 @@ impl FramePipeline {
         self.busy.as_ref().map(BusyRegionTracker::mask)
     }
 
+    /// The suppressed (busy) regions, in global points.
+    pub fn busy_rects(&self) -> Vec<Rect> {
+        let (Some(mask), Some((w, h, region))) = (self.busy_mask(), self.last) else {
+            return Vec::new();
+        };
+        let tile = self.diff_cfg.tile;
+        mask.components()
+            .into_iter()
+            .map(|t| {
+                let px = IRect::new(t.x * tile, t.y * tile, t.w * tile, t.h * tile).clip(w, h);
+                image_pixels_to_rect(&px, &region, w, h)
+            })
+            .collect()
+    }
+
+    /// A frame the compositor reports as identical to the previous one
+    /// (ScreenCaptureKit's idle frames): a quiet frame with nothing to diff,
+    /// which still teaches the busy tracker that nothing moved. `None`
+    /// until a real frame has primed the grid.
+    pub fn process_unchanged(&mut self, seq: u64, agent_active: bool) -> Option<FrameSummary> {
+        if !self.differ.is_primed() {
+            return None;
+        }
+        let (cols, rows) = self.differ.grid();
+        let none = TileSet::new(cols, rows);
+        let busy = self.busy.as_mut()?;
+        busy.observe(&none, !agent_active);
+        Some(FrameSummary {
+            seq,
+            reset: false,
+            tiles_total: cols * rows,
+            busy_tiles: busy.mask().count(),
+            changed: Arc::new(none),
+            changed_tiles: 0,
+            raw_changed_tiles: 0,
+            changed_pct: 0.0,
+            dirty: Vec::new(),
+        })
+    }
+
     pub fn process(&mut self, f: &LumaView<'_>, agent_active: bool) -> FrameSummary {
         let d = self.differ.diff(f);
+        self.last = Some((f.width, f.height, f.region));
         let (cols, rows) = self.differ.grid();
         if d.reset
             || self
@@ -592,6 +658,15 @@ mod tests {
         assert!(s.raw_changed_tiles > 0, "banner keeps changing");
         assert_eq!(s.changed_tiles, 0, "but it is suppressed once learned");
         assert!(s.busy_tiles >= 8);
+        // In global points (here 1 px = 1 pt), around the banner only
+        // (dilated by at most one tile).
+        let busy = p.busy_rects();
+        assert!(!busy.is_empty());
+        let around = Rect::new(32.0 - 16.0, 16.0 - 16.0, 64.0 + 32.0, 16.0 + 32.0);
+        for r in &busy {
+            assert!(r.x >= around.x && r.max_x() <= around.max_x(), "{r:?}");
+            assert!(r.y >= around.y && r.max_y() <= around.max_y(), "{r:?}");
+        }
         // A real change elsewhere still registers while the agent acts.
         for y in 70..80u32 {
             for x in 120..140u32 {
@@ -603,6 +678,106 @@ mod tests {
         assert!(s.changed_tiles >= 2);
         assert!(!s.dirty.is_empty());
         assert!(s.dirty.iter().all(|r| r.x >= 112.0));
+    }
+
+    #[test]
+    fn unchanged_frames_are_quiet_and_let_busy_regions_decay() {
+        let (w, h) = (160u32, 96u32);
+        let mut p = FramePipeline::default();
+        assert!(
+            p.process_unchanged(0, false).is_none(),
+            "nothing to compare yet"
+        );
+        let mut buf = vec![50u8; (w * h) as usize];
+        for t in 0..40u32 {
+            for y in 16..32u32 {
+                for x in 32..96u32 {
+                    buf[(y * w + x) as usize] = if (x + t * 3) % 12 < 6 { 220 } else { 30 };
+                }
+            }
+            p.process(&view(&buf, w, h, u64::from(t)), false);
+        }
+        let busy = p.busy_mask().unwrap().count();
+        assert!(busy >= 8);
+        let s = p.process_unchanged(40, false).unwrap();
+        assert_eq!((s.changed_tiles, s.raw_changed_tiles), (0, 0));
+        assert!(!s.reset && s.dirty.is_empty());
+        assert_eq!(s.tiles_total, p.differ.grid().0 * p.differ.grid().1);
+        // The banner stopped: unchanged frames release it, as real frames
+        // without change would.
+        for seq in 41..200 {
+            p.process_unchanged(seq, false).unwrap();
+        }
+        assert_eq!(p.busy_mask().unwrap().count(), 0);
+        // And the reference image is untouched: the same pixels again are
+        // still no change.
+        let s = p.process(&view(&buf, w, h, 200), false);
+        assert_eq!(s.raw_changed_tiles, 0);
+    }
+
+    /// The fixture's banner as seen through a window-cropped stream: a
+    /// 59 px stripe sweeping a 256 px banner every 36 frames. Each tile
+    /// changes only while an edge of the stripe passes over it.
+    #[test]
+    fn a_sweeping_stripe_is_suppressed_along_its_whole_track() {
+        let (w, h) = (256u32, 96u32);
+        let mut p = FramePipeline::default();
+        let draw = |t: u32| -> Vec<u8> {
+            let mut buf = vec![40u8; (w * h) as usize];
+            let left = (t % 36) as f64 * (256.0 + 59.0) / 36.0 - 59.0;
+            for y in 16..34u32 {
+                for x in 0..w {
+                    let xf = f64::from(x);
+                    if xf >= left && xf < left + 59.0 {
+                        buf[(y * w + x) as usize] = 230;
+                    }
+                }
+            }
+            buf
+        };
+        let mut leaked_late = 0;
+        for t in 0..36 * 6 {
+            let s = p.process(&view(&draw(t), w, h, u64::from(t)), false);
+            // After two full passes, no frame reports change.
+            if t >= 72 && s.changed_tiles > 0 {
+                leaked_late += 1;
+            }
+        }
+        assert_eq!(leaked_late, 0, "the stripe leaked after being learned");
+        // The whole track is busy, nothing else is: the stripe's rows
+        // (16..34, tile rows 1-2) plus the one-tile dilation, y 0..64.
+        let busy = p.busy_rects();
+        assert!(
+            busy.iter().all(|r| r.y >= 0.0 && r.max_y() <= 64.0),
+            "{busy:?}"
+        );
+        assert!(busy.iter().map(|r| r.w).sum::<f64>() >= 240.0, "{busy:?}");
+    }
+
+    #[test]
+    fn a_blinking_caret_and_a_one_off_change_are_not_busy() {
+        let (w, h) = (64u32, 64u32);
+        let mut p = FramePipeline::default();
+        let mut buf = vec![50u8; (w * h) as usize];
+        for t in 0..120u32 {
+            // Caret at x 20..22, y 20..36: toggles every 15 frames.
+            let on = (t / 15) % 2 == 0;
+            for y in 20..36u32 {
+                for x in 20..22u32 {
+                    buf[(y * w + x) as usize] = if on { 0 } else { 50 };
+                }
+            }
+            // A one-off change at frame 60.
+            if t == 60 {
+                for y in 40..56u32 {
+                    for x in 40..56u32 {
+                        buf[(y * w + x) as usize] = 255;
+                    }
+                }
+            }
+            p.process(&view(&buf, w, h, u64::from(t)), false);
+        }
+        assert_eq!(p.busy_mask().unwrap().count(), 0, "{:?}", p.busy_rects());
     }
 
     #[test]
