@@ -1,0 +1,397 @@
+//! Turn-based planners: a frontier model reads the request, the masked
+//! screen and the conversation so far, and streams back a micro-batch of
+//! actions. Each action runs the moment its JSON closes
+//! ([`stream_plan`] feeds [`pump`]), so step 1 is underway while the
+//! model is still writing step 2.
+//!
+//! One [`Planner`] trait covers every provider:
+//!
+//! * [`anthropic`]: Claude, through the official Anthropic SDK;
+//! * [`openai`]: the OpenAI Responses API;
+//! * [`gemini`]: Gemini `streamGenerateContent`;
+//! * [`ollama`]: a local Ollama server;
+//! * [`compat`]: any OpenAI-compatible Chat Completions server (DeepSeek,
+//!   OpenRouter, vLLM, LM Studio, llama.cpp, …).
+//!
+//! The conversation ([`PlanRequest::turns`]) is neutral and append-only, so
+//! the router can switch providers between turns. A reply keeps its
+//! provider's own record ([`Native`]: thinking blocks, signatures), which
+//! goes back verbatim to the same provider. Others get the text.
+//!
+//! Every adapter streams. Dropping a [`PlanReply`] (barge-in, or a plan the
+//! runner refused) closes the connection, and the provider stops
+//! generating. Keys travel only in headers, never in URLs or errors, and
+//! plain `http://` is accepted only for this machine.
+//!
+//! Nothing here decides whether an action may run: every action still
+//! passes the engine's firewall.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::time::{Duration, Instant};
+
+use opendive_core::action::Action;
+use serde_json::Value;
+use thiserror::Error;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::stream::{PumpError, pump};
+
+pub use crate::live::{Attachment, Usage};
+
+pub mod anthropic;
+pub mod compat;
+pub mod gemini;
+pub mod ollama;
+pub mod openai;
+pub mod prompt;
+
+mod http;
+mod sse;
+
+pub use http::Timeouts;
+
+#[cfg(any(test, feature = "testkit"))]
+pub mod mock;
+
+/// A piece of a user turn.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Part {
+    Text(String),
+    /// A (masked) screenshot or crop.
+    Image(Attachment),
+}
+
+/// A provider's own record of a reply, replayed verbatim to that provider.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Native {
+    pub provider: &'static str,
+    pub model: String,
+    pub content: Value,
+}
+
+/// What the model said.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Reply {
+    pub text: String,
+    pub native: Option<Native>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Turn {
+    User(Vec<Part>),
+    Assistant(Reply),
+}
+
+impl Turn {
+    pub fn user(text: impl Into<String>) -> Self {
+        Turn::User(vec![Part::Text(text.into())])
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanRequest {
+    /// Stable instructions (the action vocabulary and rules). Providers
+    /// that cache prefixes reuse it across turns.
+    pub system: String,
+    /// The conversation, oldest first. It only ever grows: editing an
+    /// earlier turn would void the provider's cached prefix and, for
+    /// Claude, the reasoning kept from earlier replies.
+    pub turns: Vec<Turn>,
+    pub max_tokens: u32,
+}
+
+/// Why a reply ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StopReason {
+    /// The model finished.
+    Done,
+    /// It ran out of output tokens: the plan may be cut short.
+    MaxTokens,
+    /// The model or a safety system declined. Steps already streamed must
+    /// not be taken for a complete plan.
+    Refused { category: Option<String> },
+    /// Nobody was reading any more, so the request was cancelled.
+    Abandoned,
+    /// Anything else the provider reported.
+    Other(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanOutcome {
+    /// Append it to the conversation for the next turn.
+    pub reply: Reply,
+    pub stop: StopReason,
+    pub usage: Usage,
+    /// The model that answered, which a fallback may have changed.
+    pub model: String,
+    /// From sending the request to the first text of the reply.
+    pub first_text: Option<Duration>,
+    /// From sending the request to the end of the reply.
+    pub total: Duration,
+}
+
+#[derive(Clone, Debug, Error, PartialEq)]
+pub enum PlannerError {
+    #[error("planner configuration: {0}")]
+    Config(String),
+    #[error("could not reach the planner: {0}")]
+    Connect(String),
+    #[error("the planner answered {status}: {message}")]
+    Status {
+        status: u16,
+        message: String,
+        retry_after: Option<Duration>,
+    },
+    #[error("the planner timed out {0}")]
+    Timeout(&'static str),
+    #[error("the planner's reply broke off: {0}")]
+    Stream(String),
+    #[error("the planner sent something unexpected: {0}")]
+    Protocol(String),
+}
+
+/// A reply being streamed.
+pub struct PlanReply {
+    /// The text as it arrives.
+    pub text: mpsc::Receiver<String>,
+    /// How it ended. It arrives once `text` has closed.
+    pub outcome: oneshot::Receiver<Result<PlanOutcome, PlannerError>>,
+    /// Cancels the request when dropped.
+    pub guard: Cancel,
+}
+
+/// Aborts the task streaming a reply (and so its request) when dropped.
+pub struct Cancel(tokio::task::JoinHandle<()>);
+
+impl Drop for Cancel {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl PlanReply {
+    /// Read the whole reply.
+    pub async fn finish(self) -> Result<PlanOutcome, PlannerError> {
+        let PlanReply {
+            mut text,
+            outcome,
+            guard,
+        } = self;
+        while text.recv().await.is_some() {}
+        let out = outcome
+            .await
+            .unwrap_or_else(|_| Err(PlannerError::Stream("the reply task ended".into())));
+        drop(guard);
+        out
+    }
+}
+
+pub type PlanFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<PlanReply, PlannerError>> + Send + 'a>>;
+
+/// A turn-based planner.
+pub trait Planner: Send + Sync {
+    /// The provider, as in [`Native::provider`].
+    fn name(&self) -> &'static str;
+    /// The model asked for.
+    fn model(&self) -> &str;
+    /// Send the request. Resolves once the provider has accepted it (so a
+    /// refused key or a rate limit is an `Err` here); the reply then
+    /// streams through the returned [`PlanReply`].
+    fn plan<'a>(&'a self, req: &'a PlanRequest) -> PlanFuture<'a>;
+}
+
+/// Where an adapter puts the reply's text.
+pub(crate) struct TextSink {
+    tx: mpsc::Sender<String>,
+    started: Instant,
+    first: Option<Duration>,
+    text: String,
+}
+
+impl TextSink {
+    /// Forward a piece of the reply. False once nobody is reading.
+    pub(crate) async fn push(&mut self, t: &str) -> bool {
+        if t.is_empty() {
+            return true;
+        }
+        self.first.get_or_insert_with(|| self.started.elapsed());
+        self.text.push_str(t);
+        self.tx.send(t.to_string()).await.is_ok()
+    }
+
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// The outcome of a reply that ended this way.
+    pub(crate) fn outcome(
+        self,
+        stop: StopReason,
+        usage: Usage,
+        model: String,
+        native: Option<Native>,
+    ) -> PlanOutcome {
+        PlanOutcome {
+            reply: Reply {
+                text: self.text,
+                native,
+            },
+            stop,
+            usage,
+            model,
+            first_text: self.first,
+            total: self.started.elapsed(),
+        }
+    }
+}
+
+/// Stream a reply from `run`, which gets the sink for its text. Its errors
+/// lose any key a server quoted (see [`http::Redact`]).
+pub(crate) fn spawn_reply<F, Fut>(started: Instant, redact: http::Redact, run: F) -> PlanReply
+where
+    F: FnOnce(TextSink) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<PlanOutcome, PlannerError>> + Send + 'static,
+{
+    let (tx, text) = mpsc::channel(256);
+    let (done, outcome) = oneshot::channel();
+    let sink = TextSink {
+        tx,
+        started,
+        first: None,
+        text: String::new(),
+    };
+    let task = tokio::spawn(async move {
+        let out = run(sink).await.map_err(|e| redact.error(e));
+        let _ = done.send(out);
+    });
+    PlanReply {
+        text,
+        outcome,
+        guard: Cancel(task),
+    }
+}
+
+/// The conversation as providers take it: empty turns dropped (a reply
+/// with no text too, whatever its native record: providers reject empty
+/// assistant turns), turns of the same speaker merged, starting and ending
+/// with the user.
+pub(crate) fn conversation(req: &PlanRequest) -> Result<Vec<Turn>, PlannerError> {
+    let mut out: Vec<Turn> = Vec::new();
+    for t in &req.turns {
+        match t {
+            Turn::User(parts) => {
+                let parts: Vec<Part> = parts
+                    .iter()
+                    .filter(|p| !matches!(p, Part::Text(s) if s.trim().is_empty()))
+                    .cloned()
+                    .collect();
+                if parts.is_empty() {
+                    continue;
+                }
+                match out.last_mut() {
+                    Some(Turn::User(prev)) => prev.extend(parts),
+                    _ => out.push(Turn::User(parts)),
+                }
+            }
+            Turn::Assistant(r) => {
+                if r.text.trim().is_empty() {
+                    continue;
+                }
+                match out.last_mut() {
+                    Some(Turn::Assistant(prev)) => {
+                        prev.text.push('\n');
+                        prev.text.push_str(&r.text);
+                        prev.native = None;
+                    }
+                    _ => out.push(Turn::Assistant(r.clone())),
+                }
+            }
+        }
+    }
+    match (out.first(), out.last()) {
+        (Some(Turn::User(_)), Some(Turn::User(_))) => Ok(out),
+        (None, _) => Err(PlannerError::Config("the conversation is empty".into())),
+        (Some(Turn::Assistant(_)), _) => Err(PlannerError::Config(
+            "the conversation must start with the user".into(),
+        )),
+        _ => Err(PlannerError::Config(
+            "the conversation must end with the user's turn".into(),
+        )),
+    }
+}
+
+/// The text of a user turn's parts, joined.
+pub(crate) fn joined_text(parts: &[Part]) -> String {
+    let texts: Vec<&str> = parts
+        .iter()
+        .filter_map(|p| match p {
+            Part::Text(t) => Some(t.as_str()),
+            Part::Image(_) => None,
+        })
+        .collect();
+    texts.join("\n\n")
+}
+
+/// One planner turn, run into the engine.
+#[derive(Debug, PartialEq)]
+pub struct PlanTurn {
+    /// Actions handed to the runner.
+    pub accepted: usize,
+    pub outcome: PlanOutcome,
+}
+
+#[derive(Debug, Error, PartialEq)]
+pub enum TurnError {
+    #[error(transparent)]
+    Planner(#[from] PlannerError),
+    /// The plan text was invalid, or the runner stopped taking actions.
+    /// The request was cancelled.
+    #[error("{0}")]
+    Plan(PumpError),
+    /// The model declined. Abort what was already handed over: it is not
+    /// a complete plan.
+    #[error("the planner declined after {accepted} actions")]
+    Refused {
+        accepted: usize,
+        outcome: Box<PlanOutcome>,
+    },
+}
+
+/// Ask `planner` for a plan and hand each action to the runner the moment
+/// it is complete (see [`pump`]); prose lines go to `on_note`.
+pub async fn stream_plan(
+    planner: &dyn Planner,
+    req: &PlanRequest,
+    actions: mpsc::Sender<Action>,
+    on_note: impl FnMut(String),
+) -> Result<PlanTurn, TurnError> {
+    let PlanReply {
+        text,
+        outcome,
+        guard,
+    } = planner.plan(req).await?;
+    let accepted = match pump(text, actions, on_note).await {
+        Ok(n) => n,
+        Err(e) => {
+            // Stop the model too: nothing more of this plan will run.
+            drop(guard);
+            return Err(TurnError::Plan(e));
+        }
+    };
+    let outcome = outcome
+        .await
+        .unwrap_or_else(|_| Err(PlannerError::Stream("the reply task ended".into())))?;
+    drop(guard);
+    if let StopReason::Refused { .. } = outcome.stop {
+        return Err(TurnError::Refused {
+            accepted,
+            outcome: Box::new(outcome),
+        });
+    }
+    Ok(PlanTurn { accepted, outcome })
+}
+
+#[cfg(test)]
+mod tests;

@@ -77,14 +77,15 @@ pub enum Message {
 #[error("{error}")]
 pub struct DecodeError {
     pub id: Option<Id>,
-    pub error: ErrorObject,
+    /// Boxed, so a `Result` carrying it stays small on the happy path.
+    pub error: Box<ErrorObject>,
 }
 
 impl DecodeError {
     fn new(id: Option<Id>, code: i64, message: &str) -> Self {
         Self {
             id,
-            error: ErrorObject::new(code, message),
+            error: Box::new(ErrorObject::new(code, message)),
         }
     }
 
@@ -92,7 +93,7 @@ impl DecodeError {
     pub fn reply(&self) -> Message {
         Message::Error {
             id: self.id.clone(),
-            error: self.error.clone(),
+            error: (*self.error).clone(),
         }
     }
 }

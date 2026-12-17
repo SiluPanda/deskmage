@@ -6,7 +6,7 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-rust-version = "1.88"
+rust-version = "1.94.1"
 authors = ["The opendive contributors"]
 
 [workspace.dependencies]
@@ -34,6 +34,12 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 rustls-platform-verifier = "0.7"
+# The official Claude SDK (beta), for the Anthropic planner. Its TLS is the
+# same rustls on aws-lc, post-quantum first, that the live clients use.
+anthropic = { version = "0.2", default-features = false, features = ["rustls"] }
+# HTTP for the other turn-based planners (already in the tree through the
+# SDK above).
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 base64 = "0.23"
 # Wipes API keys from memory when they are dropped.
 zeroize = "1"

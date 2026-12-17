@@ -74,7 +74,7 @@ Python and no Electron.
 You need:
 
 - macOS 14 or later;
-- Rust 1.88 or later;
+- Rust 1.94.1 or later (the official Anthropic SDK needs it);
 - the Swift 6.3 toolchain. The Command Line Tools are enough; Xcode is not needed.
 
 ```sh

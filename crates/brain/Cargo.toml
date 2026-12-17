@@ -1,6 +1,6 @@
 [package]
 name = "opendive-brain"
-description = "opendive planner side: streaming plan parser, Tier 0 command grammar, skills, and live speech-to-speech model clients (gemini-4-live, gpt-realtime-2.1)"
+description = "opendive planner side: streaming plan parser, Tier 0 command grammar, skills, live speech-to-speech model clients (gemini-4-live, gpt-realtime-2.1), and streaming turn-based planners (Claude, OpenAI, Gemini, Ollama, OpenAI-compatible)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -24,6 +24,9 @@ rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls-platform-verifier = { workspace = true }
 base64 = { workspace = true }
+anthropic = { workspace = true }
+reqwest = { workspace = true }
+httparse = "1"
 
 [dev-dependencies]
 proptest = { workspace = true }

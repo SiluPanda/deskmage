@@ -17,16 +17,22 @@
 //!   `gpt-realtime-2.1` sessions behind one [`live::LiveBackend`] trait,
 //!   with tool results carrying masked screenshots, barge-in, and Gemini
 //!   session resumption.
+//! * [`planner`] is the turn-based planners behind one
+//!   [`planner::Planner`] trait: Claude (through the official Anthropic
+//!   SDK), OpenAI, Gemini, Ollama and any OpenAI-compatible server. Each
+//!   streams its plan into the parser, so actions start before the reply
+//!   ends, and dropping a reply cancels it at the provider.
 //!
 //! Everything here proposes actions; none of it decides whether they are
 //! allowed. That is the engine's firewall, for every tier alike.
 //!
-//! Not here yet (later phases, per PLAN.md): the model router and local
-//! decider runners.
+//! Not here yet (later phases, per PLAN.md): the model router, local
+//! decider runners, and the zero-key Codex and Claude Code CLI planners.
 
 #![forbid(unsafe_code)]
 
 pub mod instant;
 pub mod live;
+pub mod planner;
 pub mod skills;
 pub mod stream;

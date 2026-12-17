@@ -262,26 +262,48 @@ pub enum ActionError {
     Invalid { op: &'static str, msg: String },
 }
 
+/// Every op, in protocol order. A new action must be added here too:
+/// [`Action::op_name`] indexes into it.
+pub const OPS: [&str; 16] = [
+    "click",
+    "focus_or_click",
+    "press",
+    "focus",
+    "set_value",
+    "type",
+    "key",
+    "scroll",
+    "drag",
+    "wait_for",
+    "expect",
+    "navigate",
+    "open_app",
+    "mute",
+    "observe",
+    "highlight",
+];
+
 impl Action {
     pub fn op_name(&self) -> &'static str {
-        match self {
-            Action::Click { .. } => "click",
-            Action::FocusOrClick { .. } => "focus_or_click",
-            Action::Press { .. } => "press",
-            Action::Focus { .. } => "focus",
-            Action::SetValue { .. } => "set_value",
-            Action::Type { .. } => "type",
-            Action::Key { .. } => "key",
-            Action::Scroll { .. } => "scroll",
-            Action::Drag { .. } => "drag",
-            Action::WaitFor { .. } => "wait_for",
-            Action::Expect { .. } => "expect",
-            Action::Navigate { .. } => "navigate",
-            Action::OpenApp { .. } => "open_app",
-            Action::Mute { .. } => "mute",
-            Action::Observe {} => "observe",
-            Action::Highlight { .. } => "highlight",
-        }
+        let i = match self {
+            Action::Click { .. } => 0,
+            Action::FocusOrClick { .. } => 1,
+            Action::Press { .. } => 2,
+            Action::Focus { .. } => 3,
+            Action::SetValue { .. } => 4,
+            Action::Type { .. } => 5,
+            Action::Key { .. } => 6,
+            Action::Scroll { .. } => 7,
+            Action::Drag { .. } => 8,
+            Action::WaitFor { .. } => 9,
+            Action::Expect { .. } => 10,
+            Action::Navigate { .. } => 11,
+            Action::OpenApp { .. } => 12,
+            Action::Mute { .. } => 13,
+            Action::Observe {} => 14,
+            Action::Highlight { .. } => 15,
+        };
+        OPS[i]
     }
 
     /// Does this action deliver input to the machine (as opposed to
@@ -722,5 +744,35 @@ mod tests {
             r#"{"op":"click","target":{"ref":"s3:1"},"modifiers":["cmd","shift"]}"#
         );
         assert_eq!(parse(&s).unwrap(), a);
+    }
+
+    #[test]
+    fn op_names_are_the_protocol_tags() {
+        let sample = |op: &str| {
+            let fields = match op {
+                "click" | "focus_or_click" | "press" | "focus" | "highlight" => {
+                    r#","target":{"ref":"s1:0"}"#
+                }
+                "set_value" => r#","target":{"ref":"s1:0"},"value":"v""#,
+                "type" => r#","text":"t""#,
+                "key" => r#","combo":"Return""#,
+                "scroll" => r#","dy":1"#,
+                "drag" => r#","from":{"ref":"s1:0"},"to":{"ref":"s1:1"}"#,
+                "wait_for" => r#","any":[{"ax_changed":true}],"timeout_ms":100"#,
+                "expect" => r#","any":[{"ax_changed":true}]"#,
+                "navigate" => r#","url":"https://example.com""#,
+                "open_app" => r#","name":"Notes""#,
+                "mute" => r#","muted":true"#,
+                "observe" => "",
+                other => panic!("add a sample for {other}"),
+            };
+            format!(r#"{{"op":"{op}"{fields}}}"#)
+        };
+        for op in OPS {
+            let a: Action =
+                serde_json::from_str(&sample(op)).unwrap_or_else(|e| panic!("{op}: {e}"));
+            assert_eq!(a.op_name(), op);
+            assert_eq!(serde_json::to_value(&a).unwrap()["op"], op);
+        }
     }
 }
