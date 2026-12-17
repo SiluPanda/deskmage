@@ -388,11 +388,12 @@ async fn an_instant_command_runs_once_when_the_user_stops_and_the_model_gets_tha
         }
     ));
     assert_eq!(l.scrolls(), 1);
-    // A whole command: the endpointer waited the quick hangover, not the
-    // usual 300 ms.
+    // A whole command, but on a transcript with no timing: the usual
+    // pause, since a lagging transcript can show a whole command ("search")
+    // while the user is still speaking ("search for trip ideas").
     let endpoint = l.voice.stats().last_endpoint_ms.expect("measured");
     assert!(
-        (110.0..=140.0).contains(&endpoint),
+        (290.0..=330.0).contains(&endpoint),
         "ended after {endpoint} ms"
     );
 

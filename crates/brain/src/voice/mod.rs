@@ -15,14 +15,14 @@
 //!   through the engine and its firewall. Each result carries the steps'
 //!   outcomes, a fresh snapshot and a masked screenshot. A call the model
 //!   cancels is stopped, and its result is not sent.
-//! * **Instant commands.** Each transcript update is routed through Tier 0
-//!   as it comes (speculative endpointing). Once what the user said is a
-//!   whole command ("scroll down", "next tab"), a short pause ends the
-//!   utterance; an unfinished sentence waits longer. When the endpointer
-//!   says the user stopped and the transcript has settled, the command
-//!   runs at once, without waiting for the model. If the model then asks
-//!   for the same actions, it is answered with that run instead of running
-//!   them twice. Whichever comes first, an utterance's actions run once.
+//! * **Instant commands.** Each transcript update is matched against
+//!   Tier 0 as it comes, and shapes the endpoint ([`pause_for`]): an
+//!   unfinished sentence, or the start of a command ("go to"), waits
+//!   longer. When the endpointer says the user stopped and the transcript
+//!   has settled, a whole command ("scroll down", "next tab") runs at
+//!   once, without waiting for the model. If the model then asks for the
+//!   same actions, it is answered with that run instead of running them
+//!   twice. Whichever comes first, an utterance's actions run once.
 //!
 //! Every time here is on the audio clock
 //! ([`PlatformAudio::clock_ns`](opendive_core::platform::PlatformAudio::clock_ns)),
@@ -49,7 +49,7 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::instant::{Route, Tier0};
+use crate::instant::{Partial, Route, Tier0};
 use crate::live::{
     Attachment, ClientMsg, LiveBackend, LiveError, LiveEvent, LiveSender, LiveSession, LiveSetup,
     OUTPUT_RATE, Scheduling, ToolCall, ToolResult,
@@ -244,6 +244,28 @@ pub struct VoiceStats {
     pub deduplicated: u64,
     /// Microphone chunks the model's session could not take.
     pub mic_dropped: u64,
+}
+
+/// How long a pause ends the user's turn, given what they have said so
+/// far. The session and the benchmarks both use this rule. It waits
+/// longer ([`Pause::Hold`]) when the words look unfinished ("search for",
+/// "open the settings and"), or are the start of an instant command that
+/// is not whole yet ("scroll", "go to", "type"). Otherwise it waits the
+/// usual pause ([`Pause::Normal`]).
+///
+/// A whole command gets no shorter wait. The acoustic endpointer hears
+/// unvoiced consonants as silence: "search" (a whole command, which opens
+/// the find bar) then "for" can leave a gap longer than a short wait. And
+/// a transcript can lag the speech, showing a whole command while the
+/// user is still talking. See `opendive_core::endpoint`.
+pub fn pause_for(tier0: &Tier0, said: &str) -> Pause {
+    let starts_a_command =
+        !said.trim().is_empty() && tier0.grammar().parse_partial(said) == Partial::Prefix;
+    if looks_incomplete(said) || starts_a_command {
+        Pause::Hold
+    } else {
+        Pause::Normal
+    }
 }
 
 enum Cmd {
@@ -809,21 +831,14 @@ impl Session {
         self.maybe_instant().await;
     }
 
-    /// Once the user stopped and the transcript settled, run a whole
-    /// instant command (or a control word) at once.
-    /// Speculative endpointing: how long a pause ends the utterance, from
-    /// what the user has said so far. A whole instant command ends after a
-    /// short pause, so it runs sooner; an unfinished sentence waits longer.
+    /// How long a pause ends the utterance, from what the user has said so
+    /// far ([`pause_for`]).
     fn pause_for(&self, said: &str) -> Pause {
-        if looks_incomplete(said) {
-            Pause::Hold
-        } else if self.tier0.route(said) != Route::Planner {
-            Pause::Quick
-        } else {
-            Pause::Normal
-        }
+        pause_for(&self.tier0, said)
     }
 
+    /// Once the user stopped and the transcript settled, run a whole
+    /// instant command (or a control word) at once.
     async fn maybe_instant(&mut self) {
         let u = &self.utter;
         if !u.ended || u.handled || u.model_acted || !u.guess.trim().is_empty() {

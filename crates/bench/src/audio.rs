@@ -15,6 +15,8 @@
 //! Each fixture also carries an *oracle* word timeline that stands in for a
 //! streaming recognizer's partial transcripts (with a modeled lag).
 
+use opendive_brain::instant::{Grammar, KeyStyle, Tier0};
+use opendive_brain::voice::pause_for;
 use opendive_core::endpoint::{EndpointEvent, Vad};
 
 use crate::rng::SplitMix64;
@@ -345,28 +347,21 @@ pub struct EndpointRun {
     pub cpu_max_us: f64,
 }
 
-/// Feed a fixture hop by hop, as a microphone would deliver it. When
-/// `semantic_hold` is set, the oracle partial transcript (lagging the audio
-/// by `asr_lag_ms`) drives the endpointer's hold.
-pub fn run_vad(
-    vad: &mut dyn Vad,
-    fx: &Fixture,
-    semantic_hold: bool,
-    asr_lag_ms: f64,
-) -> EndpointRun {
+/// Feed a fixture hop by hop, as a microphone would deliver it. With
+/// `semantic`, the oracle partial transcript (lagging the audio by
+/// `asr_lag_ms`) sets the endpointer's pause by the voice session's rule
+/// ([`opendive_brain::voice::pause_for`]): a hold while it looks
+/// unfinished or is the start of a command.
+pub fn run_vad(vad: &mut dyn Vad, fx: &Fixture, semantic: bool, asr_lag_ms: f64) -> EndpointRun {
     let hop = (SR / 100) as usize;
     let mut events = Vec::new();
     let mut cpu = Vec::new();
     let mut decided = None;
+    let tier0 = semantic.then(|| Tier0::new(Grammar::new(KeyStyle::Mac)));
     for (k, chunk) in fx.samples.chunks(hop).enumerate() {
         let pos = k * hop;
-        if semantic_hold {
-            let partial = fx.partial_at(pos, asr_lag_ms);
-            vad.set_pause(if opendive_core::endpoint::looks_incomplete(&partial) {
-                opendive_core::endpoint::Pause::Hold
-            } else {
-                opendive_core::endpoint::Pause::Normal
-            });
+        if let Some(t) = &tier0 {
+            vad.set_pause(pause_for(t, &fx.partial_at(pos, asr_lag_ms)));
         }
         let t = std::time::Instant::now();
         vad.push(chunk, &mut events);
@@ -446,6 +441,40 @@ mod tests {
                 naive.decided_at.is_none(),
                 "naive VAD should hang under fan noise"
             );
+        }
+    }
+
+    /// "search" is a whole command (it opens the find bar), and also how
+    /// "search for … trip ideas" begins: the turn must not end in the
+    /// gap after it. "scroll" is the start of a command, so a thinking
+    /// pause after it is bridged.
+    #[test]
+    fn neither_a_command_inside_a_sentence_nor_the_start_of_one_ends_a_turn() {
+        for seed in 0..20 {
+            for (words, pause_after, said) in [
+                (
+                    &["search", "for", "trip", "ideas"][..],
+                    (1, 600.0),
+                    "search for trip ideas",
+                ),
+                (&["scroll", "down"][..], (0, 500.0), "scroll down"),
+            ] {
+                let fx = scene(
+                    words,
+                    Noise::Room { dbfs: -65.0 },
+                    Some(pause_after),
+                    None,
+                    seed,
+                );
+                let r = run_vad(
+                    &mut Endpointer::new(EndpointerConfig::default()),
+                    &fx,
+                    true,
+                    150.0,
+                );
+                assert!(!r.premature, "{said:?} seed {seed}");
+                assert_eq!(r.transcript_at_endpoint, said, "seed {seed}");
+            }
         }
     }
 

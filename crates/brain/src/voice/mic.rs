@@ -68,16 +68,14 @@ impl SharedPause {
     pub fn set(&self, pause: Pause) {
         let code = match pause {
             Pause::Normal => 0,
-            Pause::Quick => 1,
-            Pause::Hold => 2,
+            Pause::Hold => 1,
         };
         self.0.store(code, Ordering::Relaxed);
     }
 
     pub fn get(&self) -> Pause {
         match self.0.load(Ordering::Relaxed) {
-            1 => Pause::Quick,
-            2 => Pause::Hold,
+            1 => Pause::Hold,
             _ => Pause::Normal,
         }
     }

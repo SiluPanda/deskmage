@@ -55,7 +55,7 @@ They are not end-to-end timings on real apps. For those, see
 Comparisons with other projects' published numbers are indicative only, because they
 come from different harnesses.
 <!-- BEGIN GENERATED: opendive-bench -->
-_Generated 2026-12-16 23:44 UTC by `cargo run --release -p opendive-bench -- --update-benchmarks-md BENCHMARKS.md` on Apple M4 · macOS 26.7.3 · rustc 1.100.1 (20ddd0171 2026-11-25) · release build · 20 runs per variant, 100 per sweep level · seed 1._
+_Generated 2026-12-17 04:04 UTC by `cargo run --release -p opendive-bench -- --update-benchmarks-md BENCHMARKS.md` on Apple M4 · macOS 26.7.3 · rustc 1.100.1 (20ddd0171 2026-11-25) · release build · 20 runs per variant, 100 per sweep level · seed 1._
 
 ### 6-clock turn latency
 
@@ -63,15 +63,16 @@ Milliseconds after the **true end of speech**, `p50 / p90` over successful runs.
 
 | scenario | variant | endpoint | feedback | pointer | action | ui_settled | done | ok |
 |---|---|---:|---:|---:|---:|---:|---:|---|
-| `quiet_screen` | opendive | 311.3 / 317.4 | 311.3 / 317.4 | 313.8 / 319.9 | 313.8 / 319.9 | 494.7 / 501.2 | 494.7 / 501.2 | 20/20 |
-| `busy_banner` | opendive | 313.5 / 316.3 | 313.6 / 316.3 | 316.0 / 319.8 | 316.0 / 319.8 | 496.1 / 499.8 | 496.1 / 499.8 | 20/20 |
-| `busy_banner` | no busy-region suppression | 313.6 / 316.3 | 313.6 / 316.3 | 316.1 / 318.7 | 316.1 / 318.7 | — | 1820.4 / 1823.3 | 20/20 |
-| `fan_endpointing` | opendive | 307.1 / 313.3 | 307.1 / 313.3 | 310.3 / 315.8 | 310.3 / 315.8 | 490.3 / 497.5 | 490.3 / 497.5 | 20/20 |
+| `quiet_screen` | opendive | 311.3 / 317.5 | 311.3 / 317.5 | 314.0 / 320.2 | 314.0 / 320.2 | 494.2 / 500.8 | 494.2 / 500.8 | 20/20 |
+| `busy_banner` | opendive | 313.5 / 316.3 | 313.5 / 316.3 | 316.3 / 319.8 | 316.3 / 319.8 | 497.0 / 499.3 | 497.0 / 499.3 | 20/20 |
+| `busy_banner` | no busy-region suppression | 313.5 / 316.3 | 313.5 / 316.3 | 316.2 / 319.9 | 316.2 / 319.9 | — | 1821.6 / 1825.8 | 20/20 |
+| `fan_endpointing` | opendive | 307.1 / 313.3 | 307.1 / 313.3 | 309.8 / 316.1 | 309.8 / 316.1 | 491.5 / 496.5 | 491.5 / 496.5 | 20/20 |
 | `fan_endpointing` | naive energy VAD (-40 dBFS, 300 ms hangover) | — | — | — | — | — | — | 0/20 (20× no_endpoint) |
-| `cough_endpointing` | opendive | 311.3 / 319.8 | 311.3 / 319.8 | 313.8 / 322.3 | 313.8 / 322.3 | 495.2 / 502.7 | 495.2 / 502.7 | 20/20 |
-| `cough_endpointing` | naive energy VAD (-40 dBFS, 300 ms hangover) | 533.3 / 539.3 | 533.3 / 539.3 | 537.0 / 541.8 | 537.0 / 541.8 | 717.0 / 722.4 | 717.0 / 722.4 | 20/20 |
-| `mid_sentence_pause` | opendive | 238.9 / 257.2 | 238.9 / 257.2 | 242.5 / 259.6 | 242.5 / 259.6 | 438.7 / 457.2 | 438.7 / 457.2 | 20/20 |
+| `cough_endpointing` | opendive | 311.3 / 319.8 | 311.3 / 319.8 | 314.1 / 322.5 | 314.1 / 322.5 | 495.2 / 503.0 | 495.2 / 503.0 | 20/20 |
+| `cough_endpointing` | naive energy VAD (-40 dBFS, 300 ms hangover) | 533.3 / 539.3 | 533.3 / 539.3 | 537.3 / 542.0 | 537.3 / 542.0 | 717.5 / 723.1 | 717.5 / 723.1 | 20/20 |
+| `mid_sentence_pause` | opendive | 238.9 / 257.2 | 238.9 / 257.2 | 242.8 / 259.8 | 242.8 / 259.8 | 439.8 / 457.3 | 439.8 / 457.3 | 20/20 |
 | `mid_sentence_pause` | naive energy VAD (-40 dBFS, 300 ms hangover) | — | — | — | — | — | — | 0/20 (20× premature) |
+| `instant_command` | opendive | 310.3 / 315.3 | 310.3 / 315.4 | 311.6 / 316.7 | 311.6 / 316.7 | 410.5 / 414.9 | 410.5 / 415.0 | 20/20 |
 
 `—` = no successful run reached that clock (see **ok**); in the `ui_settled` column alone it means the screen never settled before the 1.5 s final-settle timeout, so the turn ended on the timeout.
 
@@ -80,6 +81,7 @@ Milliseconds after the **true end of speech**, `p50 / p90` over successful runs.
 - `fan_endpointing` — same command over a steady -38 dBFS fan
 - `cough_endpointing` — same command, then a cough 80 ms after the last word
 - `mid_sentence_pause` — "search for … trip ideas" with a 600 ms thinking pause after "for" (4-step batch: focus, type, Return, wait_for)
+- `instant_command` — "scroll down", a whole Tier 0 command, in a quiet room: the grammar's own actions run as soon as the turn ends, with no model call
 
 ### Endpointing margin under a steady fan
 
@@ -104,8 +106,8 @@ Simulated physical Esc×2 — fed to the same watchdog entry point the CGEventTa
 
 | metric | p50 | p90 | max | gate |
 |---|---:|---:|---:|---|
-| second Esc → every held key & button released | 26.3 µs | 29.7 µs | 85.8 µs | < 5 ms ✅ |
-| second Esc → running batch returned `aborted` | 0.07 ms | 0.08 ms | 0.12 ms | — |
+| second Esc → every held key & button released | 29.2 µs | 33.2 µs | 37.6 µs | < 5 ms ✅ |
+| second Esc → running batch returned `aborted` | 0.08 ms | 0.09 ms | 0.09 ms | — |
 
 Runs passing every check (all released, no pointer events after the release, batch aborted with `double_escape`, next agent batch refused until a human re-arms): 20/20.
 
@@ -115,10 +117,10 @@ The PLAN.md 4-step batch (focus_or_click by ref, type, Return, wait_for ax_chang
 
 | metric | p50 | p90 |
 |---|---:|---:|
-| first action dispatched | 2.4 ms | 3.5 ms |
-| batch done (4 steps, then the final UI settle) | 200.2 ms | 200.7 ms |
+| first action dispatched | 2.7 ms | 3.9 ms |
+| batch done (4 steps, then the final UI settle) | 199.6 ms | 201.3 ms |
 
-With a **modeled** 600 ms planner round trip: one round trip for the batch ≈ 800 ms vs one per step ≈ 2600 ms (3.2× faster).
+With a **modeled** 600 ms planner round trip: one round trip for the batch ≈ 800 ms vs one per step ≈ 2600 ms (3.3× faster).
 Successful runs: 20/20.
 
 ### Against published reference numbers
@@ -130,7 +132,7 @@ Freefall's figures are from its own published benchmark as quoted in the competi
 | instant command: end of speech → first action | 878 ms | 314 ms | 2.8× faster |
 | endpoint detection (quiet room) | 542 ms | 311 ms | 1.7× faster |
 | endpoint under steady fan noise | naive endpointing hung until a noise-escape filter was added | 307 ms | — |
-| multi-step search (end of speech → first action) | 2058 ms (`search` p50, LLM-planned) | 242 ms (Tier 0 plan) | not like-for-like |
+| multi-step search (end of speech → first action) | 2058 ms (`search` p50, LLM-planned) | 243 ms (Tier 0 plan) | not like-for-like |
 
 <details><summary>Modeled inputs for this run</summary>
 

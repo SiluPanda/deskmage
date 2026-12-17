@@ -6,9 +6,11 @@ use opendive_core::sovereignty::AbortCause;
 use serde_json::{Value, json};
 
 use super::tools::{self, ACT, OBSERVE};
-use super::{Utterance, scheduling};
+use super::{Utterance, pause_for, scheduling};
+use crate::instant::{Grammar, KeyStyle, Tier0};
 use crate::live::Scheduling;
 use crate::planner::prompt::EXAMPLES;
+use opendive_core::endpoint::Pause;
 
 /// Every key path in `v` (`target.point.norm.x`), arrays looked through.
 fn key_paths(v: &Value, prefix: &str, out: &mut BTreeSet<String>) {
@@ -194,4 +196,38 @@ fn an_utterance_is_its_settled_text_and_the_current_guess() {
     u.settled.push_str(" down ");
     u.guess = " a  lot".into();
     assert_eq!(u.text(), "scroll down a lot");
+}
+
+#[test]
+fn an_unfinished_sentence_or_the_start_of_a_command_waits_longer() {
+    let mut t = Tier0::new(Grammar::new(KeyStyle::Mac));
+    for said in [
+        "search for",
+        "scroll down and",
+        "scroll",
+        "go to",
+        "type",
+        "open",
+    ] {
+        assert_eq!(pause_for(&t, said), Pause::Hold, "{said:?}");
+    }
+    // A whole command gets the usual pause, never a shorter one: "search"
+    // is a whole command, and how "search for trip ideas" begins.
+    for said in [
+        "",
+        "search",
+        "scroll down",
+        "new tab",
+        "type hello",
+        "what is on my screen",
+        "do it again",
+    ] {
+        assert_eq!(pause_for(&t, said), Pause::Normal, "{said:?}");
+    }
+    t.remember(&[Action::Scroll {
+        target: None,
+        dx: 0,
+        dy: 300,
+    }]);
+    assert_eq!(pause_for(&t, "do it again"), Pause::Normal);
 }

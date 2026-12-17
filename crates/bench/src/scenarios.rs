@@ -10,6 +10,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use opendive_brain::instant::{Grammar, KeyStyle, Route, Tier0};
 use opendive_core::action::{Action, Batch, Condition, ExecMode, Target};
 use opendive_core::endpoint::{Endpointer, EndpointerConfig, NaiveEnergyVad};
 use opendive_core::frame::BusyConfig;
@@ -137,6 +138,25 @@ fn trip_selected(r: &Rig) -> bool {
     r.sim.selected_title().as_deref() == Some("Trip ideas")
 }
 
+/// What Tier 0 makes of "scroll down", run in the background.
+fn tier0_scroll_down() -> Batch {
+    match Tier0::new(Grammar::new(KeyStyle::Mac)).route("scroll down") {
+        Route::Run { actions, .. } => Batch {
+            id: Some("scroll".into()),
+            mode: ExecMode::Background,
+            actions,
+        },
+        other => panic!("\"scroll down\" is an instant command, not {other:?}"),
+    }
+}
+
+fn scrolled(r: &Rig) -> bool {
+    r.sim
+        .log()
+        .iter()
+        .any(|l| matches!(l, SimLog::Scroll { .. }))
+}
+
 const SPECS: &[VoiceSpec] = &[
     VoiceSpec {
         name: "quiet_screen",
@@ -192,6 +212,17 @@ const SPECS: &[VoiceSpec] = &[
         busy_banner: false,
         batch: search_trip,
         expect: trip_selected,
+    },
+    VoiceSpec {
+        name: "instant_command",
+        description: "\"scroll down\", a whole Tier 0 command, in a quiet room: the grammar's own actions run as soon as the turn ends, with no model call",
+        words: &["scroll", "down"],
+        noise: Noise::Room { dbfs: -65.0 },
+        pause_after: None,
+        cough: None,
+        busy_banner: false,
+        batch: tier0_scroll_down,
+        expect: scrolled,
     },
 ];
 

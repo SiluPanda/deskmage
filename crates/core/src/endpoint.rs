@@ -20,13 +20,16 @@
 //! the 940 turns at 6 dB SNR or better.
 //!
 //! The streaming transcript shapes the wait ([`Pause`]). When it looks
-//! syntactically unfinished ("…open the settings and"), the caller sets a
-//! semantic *hold* and the longer `hold_hangover` applies, so mid-sentence
-//! thinking pauses do not cut the user off. When it is already a whole
-//! command ("scroll down"), the caller says so and the short
-//! `quick_hangover` applies: speculative endpointing, so an instant command
-//! runs well before the usual hangover is over. Either lasts until the
-//! endpoint it shapes.
+//! unfinished ("…open the settings and", or the start of a command such as
+//! "go to"), the caller sets a semantic *hold* and the longer
+//! `hold_hangover` applies, so mid-sentence thinking pauses do not cut the
+//! user off. The hold lasts until the endpoint it shapes. A whole command
+//! gets no shorter wait than the usual one. This detector hears unvoiced
+//! consonants as silence, so "search" (a whole command) then "for" can
+//! leave a gap longer than a short hangover. And a transcript can lag the
+//! speech, showing a whole command while the user is still talking. The
+//! bench's `mid_sentence_pause` cut 6 of 20 turns at "search" with a
+//! 120 ms wait.
 
 use serde::{Deserialize, Serialize};
 
@@ -43,9 +46,6 @@ pub struct EndpointerConfig {
     pub max_lag: usize,
     pub onset_ms: u32,
     pub hangover_ms: u32,
-    /// The hangover after a whole command ([`Pause::Quick`]).
-    #[serde(default = "default_quick_hangover_ms")]
-    pub quick_hangover_ms: u32,
     pub hold_hangover_ms: u32,
     pub resume_ms: u32,
     pub floor_window_ms: u32,
@@ -66,7 +66,6 @@ impl Default for EndpointerConfig {
             max_lag: 200,
             onset_ms: 60,
             hangover_ms: 300,
-            quick_hangover_ms: default_quick_hangover_ms(),
             hold_hangover_ms: 700,
             resume_ms: 60,
             floor_window_ms: 1_500,
@@ -76,17 +75,11 @@ impl Default for EndpointerConfig {
     }
 }
 
-fn default_quick_hangover_ms() -> u32 {
-    120
-}
-
 /// How long a pause ends the utterance, as the streaming transcript so far
 /// suggests ([`Vad::set_pause`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Pause {
-    /// It is already a whole command ("scroll down"): `quick_hangover`.
-    Quick,
     /// `hangover`.
     #[default]
     Normal,
@@ -313,8 +306,6 @@ impl SpeechDetector for AcousticDetector {
 pub struct EndpointTiming {
     pub onset_ms: u32,
     pub hangover_ms: u32,
-    #[serde(default = "default_quick_hangover_ms")]
-    pub quick_hangover_ms: u32,
     pub hold_hangover_ms: u32,
     pub resume_ms: u32,
 }
@@ -330,7 +321,6 @@ impl From<&EndpointerConfig> for EndpointTiming {
         Self {
             onset_ms: c.onset_ms,
             hangover_ms: c.hangover_ms,
-            quick_hangover_ms: c.quick_hangover_ms,
             hold_hangover_ms: c.hold_hangover_ms,
             resume_ms: c.resume_ms,
         }
@@ -351,7 +341,6 @@ pub struct Endpointing<D> {
     threshold: f32,
     onset_frames: u32,
     hangover_frames: u32,
-    quick_frames: u32,
     hold_frames: u32,
     resume_frames: u32,
     pending: Vec<f32>,
@@ -386,7 +375,6 @@ impl<D: SpeechDetector> Endpointing<D> {
             threshold: 0.5,
             onset_frames: hops(timing.onset_ms, hop, rate),
             hangover_frames: hops(timing.hangover_ms, hop, rate),
-            quick_frames: hops(timing.quick_hangover_ms, hop, rate),
             hold_frames: hops(timing.hold_hangover_ms, hop, rate),
             resume_frames: hops(timing.resume_ms, hop, rate),
             pending: Vec::with_capacity(hop * 4),
@@ -470,7 +458,6 @@ impl<D: SpeechDetector> Endpointing<D> {
         self.resume_run = 0;
         self.trail += 1;
         let limit = match self.pause {
-            Pause::Quick => self.quick_frames,
             Pause::Normal => self.hangover_frames,
             Pause::Hold => self.hold_frames,
         };
@@ -905,32 +892,6 @@ mod tests {
         // applies only while the caller keeps it set.
         let ms = endpoint_ms(&out, end).unwrap();
         assert!((290.0..=720.0).contains(&ms), "{ms}");
-    }
-
-    /// A whole command ends after the quick hangover, and only that
-    /// utterance: the next one waits the usual hangover again.
-    #[test]
-    fn a_whole_command_ends_after_the_quick_hangover() {
-        let mut phase = 0.0;
-        let mut a = silence(300);
-        a.extend(utterance(&mut phase));
-        let first_end = a.len();
-        a.extend(silence(600));
-        let second_start = a.len();
-        a.extend(utterance(&mut phase));
-        let second_end = a.len();
-        a.extend(silence(600));
-        let mut ep = Endpointer::new(EndpointerConfig::default());
-        let mut out = Vec::new();
-        ep.push(&a[..first_end], &mut out);
-        ep.set_pause(Pause::Quick);
-        ep.push(&a[first_end..second_start], &mut out);
-        let quick = endpoint_ms(&out, first_end).expect("an endpoint");
-        assert!((110.0..=140.0).contains(&quick), "{quick} ms");
-        out.clear();
-        ep.push(&a[second_start..], &mut out);
-        let normal = endpoint_ms(&out, second_end).expect("an endpoint");
-        assert!((290.0..=320.0).contains(&normal), "{normal} ms");
     }
 
     #[test]

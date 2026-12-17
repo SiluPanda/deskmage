@@ -143,9 +143,9 @@ async fn a_voice_session_on_the_simulated_desktop_end_to_end() {
     let stats = &end["stats"];
     assert_eq!(stats["instant_runs"], 1, "{stats}");
     assert_eq!(stats["model_calls"], 1, "{stats}");
-    // A whole instant command ended the utterance after the quick
-    // hangover, measured on the device's clock.
+    // The endpoint, on the device's clock: the usual pause, since the
+    // model's transcript carries no timing.
     let endpoint = stats["last_endpoint_ms"].as_f64().unwrap();
-    assert!((110.0..=140.0).contains(&endpoint), "{stats}");
+    assert!((290.0..=330.0).contains(&endpoint), "{stats}");
     let _ = std::fs::remove_dir_all(&dir);
 }
