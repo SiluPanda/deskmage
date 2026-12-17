@@ -18,20 +18,20 @@ step, reporting each step as it finishes.
 It is a single Rust workspace plus a thin Swift bridge for the macOS APIs. There is no
 Python and no Electron.
 
-> **Status: Phase 1 of 4, in progress.** The engine, protocol and safety layer run
-> against a simulated desktop and, crate by crate, against the real Mac and a real
-> Chrome. The native pieces each pass tests against `OpenDiveFixture`, a native test
-> app, or a disposable headless Chrome:
+> **Status: Phase 2 of 4, awaiting review.** Phase 1 runs the engine, protocol and
+> safety layer on this Mac and in a real Chrome. `opendive daemon` brings them
+> together with the menu-bar item, the ⌃⌥Space command bar and the Esc×2 kill switch,
+> packaged as `OpenDive.app`. Phase 2 adds full-duplex voice:
 >
-> - accessibility and input;
-> - capture with secure-field masking;
-> - OCR;
-> - the overlay and its review card;
-> - the DevTools backend.
+> - echo-cancelled audio (VoiceProcessingIO). After a barge-in the model's voice is
+>   silent at the speaker within 19.7 ms (p95, measured on this Mac);
+> - live model clients for Gemini Live and OpenAI Realtime, and streaming turn-based
+>   planners (OpenAI, Anthropic, Gemini, Ollama, any OpenAI-compatible server);
+> - aim verification: a named target is found on screen, never taken from a model's
+>   pixels;
+> - `opendive voice`, which ties them together.
 >
-> `opendive daemon` runs them together on this Mac, with the menu-bar item, the
-> ⌃⌥Space command bar and the Esc×2 kill switch. Packaging (`OpenDive.app`, a DMG) and
-> the real-device benchmark table finish the phase. See [PLAN.md](PLAN.md) for the
+> Notarization waits for Developer ID credentials. See [PLAN.md](PLAN.md) for the
 > roadmap.
 
 ## What works today
@@ -40,10 +40,10 @@ Python and no Electron.
 |---|---|
 | `opendive-core` | **Phase 0 complete.** Everything that decides or acts on the screen: the protocol v1.0 state machine, the micro-batch runner and the safety layer. See [Inside opendive-core](#inside-opendive-core). |
 | `opendive-bench` | **Phase 0 complete.** A deterministic simulated desktop and synthetic audio. It runs the 6-clock benchmark that writes [BENCHMARKS.md](BENCHMARKS.md). |
-| `opendive-cli` | **Working.** The `opendive` binary: `doctor`, `check`, `firewall`, `run`, `daemon`, and `mcp`, an MCP server in front of the daemon. `daemon` and `run` drive this Mac (or, with `--sim`, the simulated desktop). |
-| `opendive-brain` | **Tier 0 and skills done; the planner is Phase 2.** Three parts. A streaming plan parser that runs each action the moment its JSON object closes; it is chunking-invariant (property-tested). The Tier 0 grammar, which turns 33 kinds of command ("scroll down a lot", "new tab", "open github.com", "press command shift t") into actions in microseconds, with no model call. It also tells a partial transcript whether to keep listening. A [SKILL.md](https://agentskills.io/specification) loader with progressive disclosure, which never reads outside a skill's directory. |
-| `opendive-platform-macos` | **Phase 1, tested on real macOS.** The Swift 6.3 bridge. Accessibility snapshots and semantic actions. Input scoped to one app and tagged as synthetic. The event-tap kill switch and mouse yield. ScreenCaptureKit capture that blacks out secure fields before the pixels leave it. Vision OCR. The click-through overlay with its review card. |
-| `opendive-cdp` | **Phase 1, tested on Chrome 159.** A live DevTools client and page backend: accessibility snapshots, hit-tested trusted clicks, and text input. A browser-wide backend follows the tab the user is looking at; its refs name their tab, and a tab switch voids them. It attaches only to a validated loopback endpoint the user turned on, or to a disposable headless Chrome that it launches with a temporary profile. |
+| `opendive-cli` | **Working.** The `opendive` binary: `doctor`, `check`, `firewall`, `run`, `daemon`, `voice`, and `mcp`, an MCP server in front of the daemon. `daemon`, `run` and `voice` drive this Mac (or, with `--sim`, the simulated desktop). |
+| `opendive-brain` | **Phase 2.** The Tier 0 grammar turns 33 kinds of command ("scroll down a lot", "new tab", "open github.com", "press command shift t") into actions in microseconds, with no model call. It also tells a partial transcript whether to keep listening. A streaming plan parser runs each action the moment its JSON object closes, and is chunking-invariant (property-tested). Streaming turn-based planners: OpenAI, Anthropic, Gemini, Ollama, and any OpenAI-compatible server. Live model clients: `gemini-4-live` (BidiGenerateContent, with session resumption, GoAway handling and context compression) and `gpt-realtime-2.1`. The voice session joins a live model to the engine: barge-in, tool calls with masked screenshots, and instant commands that run once. A [SKILL.md](https://agentskills.io/specification) loader with progressive disclosure, which never reads outside a skill's directory. |
+| `opendive-platform-macos` | **Phase 2, tested on real macOS.** The Swift 6.3 bridge. Accessibility snapshots and semantic actions. Input scoped to one app and tagged as synthetic. The event-tap kill switch and mouse yield. ScreenCaptureKit capture that blacks out secure fields before the pixels leave it. Vision OCR. The click-through overlay with its review card. Voice audio through VoiceProcessingIO (echo cancellation, noise suppression), with playback that a barge-in silences. The keychain, read-only, for API keys. |
+| `opendive-cdp` | **Phase 2, tested on Chrome 159.** A live DevTools client and page backend: accessibility snapshots, hit-tested trusted clicks, text input, and keys (Return, Tab, shortcuts) as DevTools key events, never OS input. A browser-wide backend follows the tab the user is looking at; its refs name their tab, and a tab switch voids them. Page events void refs in wire order, before any reply that came after them is handled. It attaches only to a validated loopback endpoint the user turned on, or to a disposable headless Chrome that it launches with a temporary profile. |
 | `opendive-mcp` | **Phase 1.** An MCP server and client over stdio, speaking the current revision (2026-07-28) and the 2025 revisions, with cancellation and progress. |
 | `opendive-platform-win`, `opendive-platform-linux` | **Placeholders for Phase 4.** Every capability reports `Unsupported`; none pretends to work. |
 
@@ -55,6 +55,9 @@ Python and no Electron.
 - Snapshot-bound element tokens (`s<gen>:<idx>`) with staleness rejection.
 - The micro-batch runner.
 - Event-driven `wait_for` / `expect`, with no blind sleeps.
+- Aim verification. A named target snaps to the real control, found by accessibility,
+  DevTools or on-device text recognition, however far off the model's point is. Bare
+  points are corrected by each screen's landmarks.
 
 **Safety**
 
@@ -66,7 +69,10 @@ Python and no Electron.
 **Perception and telemetry**
 
 - Busy-region-aware frame diffing.
-- A noise-robust speech endpointer.
+- A noise-robust speech endpointer behind a pluggable speech-detector trait, so a
+  neural VAD can drop in.
+- Real-time audio rings: playback that a barge-in flushes within one device period.
+- API keys from the environment or the keychain, held in memory only.
 - 6-clock telemetry.
 
 ## Quick start
@@ -97,6 +103,30 @@ opendive never turns debugging on itself.
 
 The daemon speaks newline-delimited JSON over a Unix socket that only your user can
 reach. [PROTOCOL.md](PROTOCOL.md) documents every message.
+
+### Talking to it
+
+```sh
+security add-generic-password -s dev.opendive.app -a gemini -w   # asks for your Gemini key
+./target/release/opendive voice                    # Gemini Live, on this Mac
+./target/release/opendive voice --backend openai   # OpenAI Realtime (account: openai)
+./target/release/opendive voice --sim --mic speech.wav   # the simulated desktop
+```
+
+A key can also come from `GEMINI_API_KEY` or `OPENAI_API_KEY`. `opendive doctor` says
+where it found each key, by name, never by value.
+
+- **How a session runs.** The model hears the microphone and answers aloud. It acts
+  through the engine and its firewall, like any other agent, and sees a masked
+  screenshot after each step.
+- **Interrupting.** Talk over it to cut it off and stop what it is doing. A single Esc
+  only silences it. Esc×2 stops everything, as always.
+- **Instant commands.** Whole Tier 0 commands ("scroll down", "next tab") run the
+  moment you stop speaking, without waiting for the model, and never twice.
+- **Typing and output.** Typed lines go to the model as text. Every event prints as a
+  JSON line (`user_said`, `agent_said`, `acting`, `acted`, `instant`, …).
+- **Permissions.** Voice needs the Microphone permission, which macOS asks for the
+  first time.
 
 ### From an MCP client
 
@@ -148,7 +178,13 @@ breaks.
 - **Secure field values never leave the snapshot.** Snapshots omit the values of
   password and other secure fields.
 - **Pixels are masked by the type system.** Frames can only leave the capture layer
-  after `SecureFieldMask` has blacked out secure fields.
+  after `SecureFieldMask` has blacked out secure fields. The screenshots sent to a live
+  model are JPEGs of masked frames, so secure fields are black in them too.
+- **API keys stay in memory.**
+  - They are read from the environment or the keychain, and never with a prompt.
+  - They are sent only in a connection header: over TLS, or plain `ws://` to this
+    machine alone.
+  - They never appear in a log, an error, debug output or a file.
 
 **Human override**
 
@@ -158,6 +194,9 @@ breaks.
   human re-arms opendive.
 - **The human always wins the mouse.** Moving the physical mouse while the agent is
   driving makes it let go and pause.
+- **The human always wins the conversation.** Speaking over the agent silences it and
+  stops its running actions, so you can steer. A single Esc silences it on the event
+  tap's own thread, before anything else hears of the key.
 
 ## Benchmarks
 
@@ -177,11 +216,11 @@ It records six clocks per turn:
 - `done`
 
 They are measured under several scenarios: a quiet screen, an animated banner, fan
-noise, a cough, and a mid-sentence pause. These numbers come from the simulator, with
-modelled platform latencies and synthetic audio.
+noise, a cough, a mid-sentence pause, and an instant command. These numbers come from
+the simulator, with modelled platform latencies and synthetic audio.
 
 `--device` measures the real backends on a Mac instead. It acts only on
-`OpenDiveFixture` and a disposable headless Chrome:
+`OpenDiveFixture` and a disposable headless Chrome, and plays only silence:
 
 ```sh
 cargo run --release -p opendive-bench -- --device --update-benchmarks-md BENCHMARKS.md
@@ -192,9 +231,10 @@ On an M4 with a 60 Hz display:
 | measurement | p90 |
 |---|---:|
 | semantic click (AXPress, the whole batch) | 13 ms |
-| two-step browser form over DevTools, one batch | 29 ms |
-| kill switch: second Esc → held keys released | 0.21 ms |
-| screenshot with secure fields blacked out | 58 ms |
+| two-step browser form over DevTools, one batch | 28 ms |
+| kill switch: second Esc → held keys released | 0.29 ms |
+| screenshot with secure fields blacked out | 57 ms |
+| barge-in: flush → silence at the speaker (p95) | 19.7 ms |
 | overlay work per frame (p95) | 0.12 ms |
 
 BENCHMARKS.md has the full tables.

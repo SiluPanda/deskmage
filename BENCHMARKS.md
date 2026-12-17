@@ -51,7 +51,7 @@ Their inputs are modelled:
 
 So these numbers measure opendive's own overhead and decisions under modelled conditions.
 They are not end-to-end timings on real apps. For those, see
-[Real device](#real-device-phase-1).
+[Real device](#real-device).
 Comparisons with other projects' published numbers are indicative only, because they
 come from different harnesses.
 <!-- BEGIN GENERATED: opendive-bench -->
@@ -151,14 +151,15 @@ Freefall's figures are from its own published benchmark as quoted in the competi
 </details>
 <!-- END GENERATED: opendive-bench -->
 
-## Real device (Phase 1)
+## Real device
 
-The Phase 1 backends, measured on this Mac:
+The native backends, measured on this Mac:
 
 - accessibility actions;
 - Tier 0 commands;
 - the kill switch on the real event tap;
 - ScreenCaptureKit capture with secure-field masking;
+- barge-in: the model's voice silenced on the real sound output (Phase 2);
 - Vision OCR;
 - a headless Chrome over DevTools;
 - the overlay.
@@ -172,25 +173,29 @@ run says why instead.
 
 **Scope.** It acts only on `OpenDiveFixture` (input is delivered to that process alone)
 and on a disposable headless Chrome with a temporary profile and local pages. The overlay
-draws on screen, click-through, for a few seconds.
+draws on screen, click-through, for a few seconds. The sound output plays only silence,
+and its mute is never changed. `--microphone` adds rows for voice processing (echo
+cancellation), which opens the microphone for a few seconds.
 
-These are opendive's own latencies. Speech endpointing and the planner are not in them:
-on-device audio is Phase 2, and the simulated section above covers endpointing.
+These are opendive's own latencies. Speech endpointing and the models are not in them.
+The simulated section above covers endpointing. Calling a model would need keys and
+would send data out, so the benchmarks never do.
 
 <!-- BEGIN GENERATED: opendive-bench --device -->
-_Generated 2026-12-16 23:45 UTC by `cargo run --release -p opendive-bench -- --device --update-benchmarks-md BENCHMARKS.md` on Apple M4 · macOS 26.7.3 · 60 Hz main display · Chrome/159.0.8154.59 (headless) · release build · 20 runs per measurement unless a row says otherwise._
+_Generated 2026-12-17 04:07 UTC by `cargo run --release -p opendive-bench -- --device --update-benchmarks-md BENCHMARKS.md` on Apple M4 · macOS 26.7.3 · 60 Hz main display · Chrome/159.0.8154.59 (headless) · release build · 20 runs per measurement unless a row says otherwise._
 
 ### Gates on this machine
 
 | section | metric | measured | gate |
 |---|---|---:|---|
 | Semantic actions (accessibility) | press `Save`: the click (resolve the ref, AXPress) | 13.0 ms | p90 < 40.0 ms ✅ |
-| Semantic actions (accessibility) | press `Save`: the whole batch | 13.0 ms | p90 < 40.0 ms ✅ |
-| Kill switch on the real event tap | second Escape posted → all 4 held modifiers released | 210.2 µs | p90 < 5.00 ms ✅ |
-| Browser form over DevTools | fill in and submit the two-step form: 6 actions and an expect, one batch | 28.7 ms | p90 < 300.0 ms ✅ |
+| Semantic actions (accessibility) | press `Save`: the whole batch | 13.2 ms | p90 < 40.0 ms ✅ |
+| Kill switch on the real event tap | second Escape posted → all 4 held modifiers released | 287.2 µs | p90 < 5.00 ms ✅ |
+| Barge-in: silencing the model's voice | Flush to silence at the speaker | 19.7 ms | p95 < 30.0 ms ✅ |
+| Browser form over DevTools | fill in and submit the two-step form: 6 actions and an expect, one batch | 27.5 ms | p90 < 300.0 ms ✅ |
 | Overlay: frame pacing and idle cost | frame interval while the pointer flies (60 Hz display; up to 120 Hz requested) | 16.7 ms | p95 < 20.8 ms ✅ |
 | Overlay: frame pacing and idle cost | main-thread work per frame (layout and commit) | 0.12 ms | p95 < 4.00 ms ✅ |
-| Overlay: frame pacing and idle cost | idle CPU over 1.5 s, nothing moving (0 frames drawn) | 0.03 % | < 1.00 % ✅ |
+| Overlay: frame pacing and idle cost | idle CPU over 1.5 s, nothing moving (0 frames drawn) | 0.04 % | < 1.00 % ✅ |
 
 ### Semantic actions (accessibility)
 
@@ -198,10 +203,10 @@ OpenDiveFixture, a native AppKit test app, acted on through the engine the way a
 
 | metric | n | p50 | p90 | p95 | max | gate |
 |---|---:|---:|---:|---:|---:|---|
-| press `Save`: the click (resolve the ref, AXPress) | 20 | 11.5 ms | 13.0 ms | 13.1 ms | 13.2 ms | p90 < 40.0 ms ✅ |
-| press `Save`: the whole batch | 20 | 11.5 ms | 13.0 ms | 13.1 ms | 13.3 ms | p90 < 40.0 ms ✅ |
-| set_value `Name`: the action (AXSetValue) | 20 | 0.41 ms | 0.58 ms | 1.53 ms | 3.90 ms |  |
-| set_value `Name`: the whole batch | 20 | 0.42 ms | 0.58 ms | 1.54 ms | 3.91 ms |  |
+| press `Save`: the click (resolve the ref, AXPress) | 20 | 10.9 ms | 13.0 ms | 13.4 ms | 15.1 ms | p90 < 40.0 ms ✅ |
+| press `Save`: the whole batch | 20 | 10.9 ms | 13.2 ms | 13.4 ms | 15.1 ms | p90 < 40.0 ms ✅ |
+| set_value `Name`: the action (AXSetValue) | 20 | 0.51 ms | 0.61 ms | 0.62 ms | 4.57 ms |  |
+| set_value `Name`: the whole batch | 20 | 0.51 ms | 0.62 ms | 0.63 ms | 4.58 ms |  |
 
 ### Tier 0 instant commands
 
@@ -209,8 +214,8 @@ The instant-command grammar, with no model call. First routing alone, then "pres
 
 | metric | n | p50 | p90 | p95 | max | gate |
 |---|---:|---:|---:|---:|---:|---|
-| parse and route one utterance (12 phrases: 8 instant, 4 for the planner) | 12000 | 0.5 µs | 1.0 µs | 1.1 µs | 109.0 µs |  |
-| "press escape": parse, route, run, and deliver the key to the app | 20 | 0.80 ms | 1.76 ms | 4.43 ms | 12.4 ms |  |
+| parse and route one utterance (12 phrases: 8 instant, 4 for the planner) | 12000 | 0.5 µs | 1.1 µs | 1.3 µs | 145.3 µs |  |
+| "press escape": parse, route, run, and deliver the key to the app | 20 | 0.91 ms | 2.06 ms | 13.7 ms | 19.5 ms |  |
 
 ### Kill switch on the real event tap
 
@@ -218,8 +223,8 @@ The event tap, armed as the daemon arms it. Four modifiers are held through open
 
 | metric | n | p50 | p90 | p95 | max | gate |
 |---|---:|---:|---:|---:|---:|---|
-| second Escape posted → all 4 held modifiers released | 20 | 143.2 µs | 210.2 µs | 228.8 µs | 361.8 µs | p90 < 5.00 ms ✅ |
-| the release itself (kill switch fired → keys up) | 20 | 15.3 µs | 37.0 µs | 37.2 µs | 62.8 µs |  |
+| second Escape posted → all 4 held modifiers released | 20 | 185.8 µs | 287.2 µs | 385.6 µs | 398.2 µs | p90 < 5.00 ms ✅ |
+| the release itself (kill switch fired → keys up) | 20 | 25.5 µs | 47.7 µs | 48.0 µs | 89.6 µs |  |
 
 ### Capture and secure-field masking (ScreenCaptureKit)
 
@@ -227,8 +232,17 @@ Capture confined to the fixture's window, with a password typed into its secure 
 
 | metric | n | p50 | p90 | p95 | max | gate |
 |---|---:|---:|---:|---:|---:|---|
-| screenshot of the window (1040×936 px), password field blacked out | 20 | 47.9 ms | 58.1 ms | 71.1 ms | 143.1 ms |  |
-| the app changes a line of text → the differ sees changed tiles | 20 | 33.8 ms | 35.3 ms | 35.8 ms | 36.8 ms |  |
+| screenshot of the window (1040×936 px), password field blacked out | 20 | 50.1 ms | 57.2 ms | 57.8 ms | 147.1 ms |  |
+| the app changes a line of text → the differ sees changed tiles | 20 | 34.0 ms | 35.2 ms | 35.2 ms | 38.0 ms |  |
+
+### Barge-in: silencing the model's voice
+
+The real default output, playing only silence, through the same engine voice mode uses (a 128-frame IO buffer). The queue is flushed as a barge-in or Esc flushes it, at phases spread over the render period; each latency runs from the request to the first sample after it reaching the speaker, as CoreAudio schedules it: the render's presentation time plus the device's own output latency (on built-in speakers, mostly their DSP). With --microphone, the same through voice processing (echo cancellation) with the microphone open. No acoustic loopback: that would need sound.
+
+| metric | n | p50 | p90 | p95 | max | gate |
+|---|---:|---:|---:|---:|---:|---|
+| Flush to silence at the speaker | 40 | 18.6 ms | 19.6 ms | 19.7 ms | 19.8 ms | p95 < 30.0 ms ✅ |
+| … of which the output device's own latency | — | 12.8 ms | — | — | — |  |
 
 ### OCR (Apple Vision)
 
@@ -236,8 +250,8 @@ Text recognition on a screenshot of the fixture's window. Each recognizer must f
 
 | metric | n | p50 | p90 | p95 | max | gate |
 |---|---:|---:|---:|---:|---:|---|
-| Fast recognizer, the whole window (1040×936 px) | 20 | 7.18 ms | 9.37 ms | 9.71 ms | 10.4 ms |  |
-| Accurate recognizer, the whole window (1040×936 px) | 20 | 78.1 ms | 81.3 ms | 84.0 ms | 93.5 ms |  |
+| Fast recognizer, the whole window (1040×936 px) | 20 | 6.90 ms | 9.60 ms | 9.79 ms | 9.86 ms |  |
+| Accurate recognizer, the whole window (1040×936 px) | 20 | 77.5 ms | 80.1 ms | 86.6 ms | 88.3 ms |  |
 
 ### Browser form over DevTools
 
@@ -245,15 +259,15 @@ A disposable headless Chrome on a temporary profile, on a local two-step sign-up
 
 | metric | n | p50 | p90 | p95 | max | gate |
 |---|---:|---:|---:|---:|---:|---|
-| fill in and submit the two-step form: 6 actions and an expect, one batch | 20 | 21.4 ms | 28.7 ms | 32.3 ms | 41.7 ms | p90 < 300.0 ms ✅ |
-| observe the page before the batch | 20 | 4.78 ms | 7.33 ms | 9.86 ms | 15.8 ms |  |
-| step: set_value Full name | 20 | 1.82 ms | 7.08 ms | 7.56 ms | 14.0 ms |  |
-| step: set_value Email | 20 | 2.66 ms | 9.66 ms | 9.79 ms | 10.1 ms |  |
-| step: press Next | 20 | 3.68 ms | 10.3 ms | 11.0 ms | 13.4 ms |  |
-| step: set_value Country | 20 | 1.81 ms | 2.14 ms | 2.38 ms | 2.95 ms |  |
-| step: press I agree | 20 | 1.79 ms | 1.92 ms | 3.38 ms | 9.77 ms |  |
-| step: press Create profile | 20 | 2.54 ms | 8.16 ms | 9.09 ms | 9.45 ms |  |
-| step: expect the confirmation | 20 | 0.80 ms | 1.63 ms | 1.69 ms | 1.92 ms |  |
+| fill in and submit the two-step form: 6 actions and an expect, one batch | 20 | 22.8 ms | 27.5 ms | 29.3 ms | 40.5 ms | p90 < 300.0 ms ✅ |
+| observe the page before the batch | 20 | 4.76 ms | 5.19 ms | 5.88 ms | 25.0 ms |  |
+| step: set_value Full name | 20 | 2.05 ms | 7.50 ms | 8.52 ms | 11.8 ms |  |
+| step: set_value Email | 20 | 2.79 ms | 4.33 ms | 7.81 ms | 8.56 ms |  |
+| step: press Next | 20 | 6.05 ms | 11.1 ms | 11.2 ms | 12.6 ms |  |
+| step: set_value Country | 20 | 1.81 ms | 2.19 ms | 2.22 ms | 2.34 ms |  |
+| step: press I agree | 20 | 1.80 ms | 1.90 ms | 1.96 ms | 2.24 ms |  |
+| step: press Create profile | 20 | 4.06 ms | 7.91 ms | 7.96 ms | 8.91 ms |  |
+| step: expect the confirmation | 20 | 0.81 ms | 1.08 ms | 1.61 ms | 4.24 ms |  |
 
 ### Following the browser tab in front
 
@@ -261,7 +275,7 @@ Two tabs in a headless Chrome, with the tab follower as the engine's backend. Af
 
 | metric | n | p50 | p90 | p95 | max | gate |
 |---|---:|---:|---:|---:|---:|---|
-| the user switches tabs → the next look follows and snapshots the new tab | 20 | 1.39 ms | 5.24 ms | 6.15 ms | 6.70 ms |  |
+| the user switches tabs → the next look follows and snapshots the new tab | 20 | 2.14 ms | 5.97 ms | 6.56 ms | 7.46 ms |  |
 
 ### Overlay: frame pacing and idle cost
 
@@ -269,8 +283,34 @@ The click-through overlay on the main display. The companion pointer flies betwe
 
 | metric | n | p50 | p90 | p95 | max | gate |
 |---|---:|---:|---:|---:|---:|---|
-| frame interval while the pointer flies (60 Hz display; up to 120 Hz requested) | 373 | 16.7 ms | — | 16.7 ms | 16.8 ms | p95 < 20.8 ms ✅ |
-| main-thread work per frame (layout and commit) | 373 | 0.09 ms | — | 0.12 ms | 0.15 ms | p95 < 4.00 ms ✅ |
+| frame interval while the pointer flies (60 Hz display; up to 120 Hz requested) | 373 | 16.7 ms | — | 16.7 ms | 16.7 ms | p95 < 20.8 ms ✅ |
+| main-thread work per frame (layout and commit) | 373 | 0.09 ms | — | 0.12 ms | 0.17 ms | p95 < 4.00 ms ✅ |
 | frames dropped (an interval over 1.5 periods), of 373 | — | 0 | — | — | — |  |
-| idle CPU over 1.5 s, nothing moving (0 frames drawn) | — | 0.03 % | — | — | — | < 1.00 % ✅ |
+| idle CPU over 1.5 s, nothing moving (0 frames drawn) | — | 0.04 % | — | — | — | < 1.00 % ✅ |
 <!-- END GENERATED: opendive-bench --device -->
+
+## Voice (Phase 2)
+
+Where each Phase 2 number comes from:
+
+- **Barge-in on real hardware.** The device section's barge-in table, above. It times
+  a flush of the playback queue until silence reaches the speaker. The gate is p95
+  under 30 ms.
+- **Barge-in in a whole session.** `crates/bench/tests/voice.rs` runs the voice session
+  against the simulator's virtual sound device, whose clock moves only when the test
+  drives it. The checks are exact:
+  - when the user talks over a reply, the speaker is silent 15 ms after the flush:
+    one 10 ms device period, plus the modelled 5 ms output latency;
+  - the model is told how much of its reply was heard;
+  - the agent's running actions stop, and their results go back silently.
+- **Endpointing a voice turn.** The simulated 6-clock table above. The endpointer's
+  wait follows the voice session's own rule (`opendive_brain::voice::pause_for`): it
+  holds while the words look unfinished or are the start of a command. The
+  `instant_command` scenario runs the grammar's own actions for "scroll down".
+- **No shorter wait for a whole command.** One was tried, and it cut
+  `mid_sentence_pause` at "search", which is a whole command. The acoustic detector
+  hears unvoiced consonants as silence, and transcripts lag the speech.
+  `opendive_core::endpoint` explains both.
+- **Not measured: model latency.** End of speech to the model's first audio needs a
+  live model. `opendive voice` reports it as `last_reply_ms`, on the device clock,
+  when a session ends. The live-API probes are `#[ignore]`d and need keys.
