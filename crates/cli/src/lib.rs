@@ -5,6 +5,7 @@
 
 pub mod check;
 pub mod daemon;
+pub mod decider;
 pub mod doctor;
 pub mod inspect;
 pub mod mcp;

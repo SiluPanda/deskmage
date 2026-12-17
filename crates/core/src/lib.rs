@@ -34,6 +34,7 @@
 pub mod action;
 pub mod aim;
 pub mod audio;
+pub mod decide;
 pub mod endpoint;
 pub mod events;
 pub mod firewall;

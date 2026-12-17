@@ -90,6 +90,12 @@ impl Redact {
         }
     }
 
+    /// `s`, with the key taken out.
+    pub(crate) fn text(&self, mut s: String) -> String {
+        self.scrub(&mut s);
+        s
+    }
+
     /// The error, with the key taken out of its message.
     pub(crate) fn error(&self, mut e: PlannerError) -> PlannerError {
         match &mut e {

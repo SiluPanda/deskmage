@@ -516,6 +516,7 @@ mod tests {
             capture: None,
             tools: None,
             grounder: None,
+            decisions: None,
             gate: Arc::new(DenyAllGate),
             firewall: Firewall::default(),
             config: EngineConfig::default(),

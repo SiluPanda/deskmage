@@ -23,6 +23,7 @@ use opendive_cdp::browser::Browser;
 use opendive_cdp::discovery;
 use opendive_cdp::tabs::BrowserTabs;
 use opendive_core::action::{Batch, ExecMode};
+use opendive_core::decide::DecisionGate;
 use opendive_core::firewall::Firewall;
 use opendive_core::gate::OverlayGate;
 use opendive_core::ground::Grounder;
@@ -71,6 +72,8 @@ pub struct NativeOptions {
     pub tools: Option<Arc<ShadowTools>>,
     /// The grounding model for described targets (`vla_hint`).
     pub grounder: Option<Arc<dyn Grounder>>,
+    /// The decision gate: a semantic risk check on Yellow steps.
+    pub decisions: Option<DecisionGate>,
 }
 
 impl std::fmt::Debug for NativeOptions {
@@ -83,6 +86,7 @@ impl std::fmt::Debug for NativeOptions {
             .field("ask", &self.ask)
             .field("tools", &self.tools)
             .field("grounder", &self.grounder.as_ref().map(|g| g.model()))
+            .field("decisions", &self.decisions.as_ref().map(|d| d.model()))
             .finish()
     }
 }
@@ -97,6 +101,7 @@ impl Default for NativeOptions {
             ask: false,
             tools: None,
             grounder: None,
+            decisions: None,
         }
     }
 }
@@ -277,6 +282,7 @@ async fn session<T>(
             .then(|| Arc::new(MacCapture::new()) as Arc<dyn PlatformCapture>),
         tools: opts.tools.clone(),
         grounder: opts.grounder.clone(),
+        decisions: opts.decisions.clone(),
         gate: Arc::new(gate),
         firewall: Firewall::default(),
         config: EngineConfig {

@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use opendive_core::decide::DecisionGate;
 use opendive_core::events::UiEventKind;
 use opendive_core::firewall::Firewall;
 use opendive_core::gate::{ConfirmationGate, DenyAllGate};
@@ -21,6 +22,8 @@ pub struct RigExtras {
     pub tools: Option<Arc<ShadowTools>>,
     /// A grounding model for described targets (`vla_hint`).
     pub grounder: Option<Arc<dyn Grounder>>,
+    /// The decision gate (a semantic risk check on Yellow steps).
+    pub decisions: Option<DecisionGate>,
 }
 
 pub struct Rig {
@@ -38,7 +41,7 @@ impl Rig {
         Self::with(sim_cfg, engine_cfg, gate, RigExtras::default())
     }
 
-    /// With optional parts: tools, a grounding model.
+    /// With optional parts: tools, a grounding model, a decision gate.
     pub fn with(
         sim_cfg: SimConfig,
         mut engine_cfg: EngineConfig,
@@ -57,6 +60,7 @@ impl Rig {
             capture: Some(sim.clone() as Arc<dyn PlatformCapture>),
             tools: extras.tools,
             grounder: extras.grounder,
+            decisions: extras.decisions,
             gate,
             firewall: Firewall::default(),
             config: engine_cfg,

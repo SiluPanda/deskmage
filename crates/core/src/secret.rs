@@ -65,10 +65,17 @@ pub enum Provider {
     Gemini,
     OpenAi,
     Anthropic,
+    /// TypeSafe's decision models (Jev).
+    TypeSafe,
 }
 
 impl Provider {
-    pub const ALL: [Provider; 3] = [Provider::Gemini, Provider::OpenAi, Provider::Anthropic];
+    pub const ALL: [Provider; 4] = [
+        Provider::Gemini,
+        Provider::OpenAi,
+        Provider::Anthropic,
+        Provider::TypeSafe,
+    ];
 
     /// The keychain account (and the name users type).
     pub fn id(self) -> &'static str {
@@ -76,6 +83,7 @@ impl Provider {
             Provider::Gemini => "gemini",
             Provider::OpenAi => "openai",
             Provider::Anthropic => "anthropic",
+            Provider::TypeSafe => "typesafe",
         }
     }
 
@@ -85,6 +93,7 @@ impl Provider {
             Provider::Gemini => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
             Provider::OpenAi => &["OPENAI_API_KEY"],
             Provider::Anthropic => &["ANTHROPIC_API_KEY"],
+            Provider::TypeSafe => &["TYPESAFE_API_KEY"],
         }
     }
 }

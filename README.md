@@ -40,8 +40,8 @@ Python and no Electron.
 |---|---|
 | `opendive-core` | **Phase 0 complete.** Everything that decides or acts on the screen: the protocol v1.1 state machine, the micro-batch runner and the safety layer. See [Inside opendive-core](#inside-opendive-core). |
 | `opendive-bench` | **Phase 0 complete.** A deterministic simulated desktop and synthetic audio. It runs the 6-clock benchmark that writes [BENCHMARKS.md](BENCHMARKS.md). |
-| `opendive-cli` | **Working.** The `opendive` binary: `doctor`, `check`, `firewall`, `run`, `daemon`, `voice`, `models`, and `mcp`, an MCP server in front of the daemon. `daemon`, `run` and `voice` drive this Mac (or, with `--sim`, the simulated desktop). |
-| `opendive-brain` | **Phase 2.** The Tier 0 grammar turns 33 kinds of command ("scroll down a lot", "new tab", "open github.com", "press command shift t") into actions in microseconds, with no model call. It also tells a partial transcript whether to keep listening. A streaming plan parser runs each action the moment its JSON object closes, and is chunking-invariant (property-tested). Streaming turn-based planners: OpenAI, Anthropic, Gemini, Ollama, and any OpenAI-compatible server. Live model clients: `gemini-4-live` (BidiGenerateContent, with session resumption, GoAway handling and context compression) and `gpt-realtime-2.1`. The voice session joins a live model to the engine: barge-in, tool calls with masked screenshots, and instant commands that run once. A [SKILL.md](https://agentskills.io/specification) loader with progressive disclosure, which never reads outside a skill's directory. Phase 3: local grounding models (Deixis, Holo) that find described targets on the masked screen, behind llama.cpp's server, from a catalog of pinned models that are downloaded only on request. |
+| `opendive-cli` | **Working.** The `opendive` binary: `doctor`, `check`, `firewall`, `run`, `daemon`, `voice`, `models`, `decide`, and `mcp`, an MCP server in front of the daemon. `daemon`, `run` and `voice` drive this Mac (or, with `--sim`, the simulated desktop). |
+| `opendive-brain` | **Phase 2.** The Tier 0 grammar turns 33 kinds of command ("scroll down a lot", "new tab", "open github.com", "press command shift t") into actions in microseconds, with no model call. It also tells a partial transcript whether to keep listening. A streaming plan parser runs each action the moment its JSON object closes, and is chunking-invariant (property-tested). Streaming turn-based planners: OpenAI, Anthropic, Gemini, Ollama, and any OpenAI-compatible server. Live model clients: `gemini-4-live` (BidiGenerateContent, with session resumption, GoAway handling and context compression) and `gpt-realtime-2.1`. The voice session joins a live model to the engine: barge-in, tool calls with masked screenshots, and instant commands that run once. A [SKILL.md](https://agentskills.io/specification) loader with progressive disclosure, which never reads outside a skill's directory. Phase 3: local grounding models (Deixis, Holo) that find described targets on the masked screen, behind llama.cpp's server, from a catalog of pinned models that are downloaded only on request. A 1-pass decision gate: bounded questions answered by one forward pass, with exact probabilities from log-probabilities (llama.cpp, Ollama, LM Studio, vLLM), the System One API (TypeSafe's Jev, llama.cpp's decision models) or OpenAI's Decisions API, and per-question temperature calibration (ECE, Brier, log loss). Advisor escalation to a frontier model, only when a task is stuck, within a strict budget. |
 | `opendive-platform-macos` | **Phase 2, tested on real macOS.** The Swift 6.3 bridge. Accessibility snapshots and semantic actions. Input scoped to one app and tagged as synthetic. The event-tap kill switch and mouse yield. ScreenCaptureKit capture that blacks out secure fields before the pixels leave it. Vision OCR. The click-through overlay with its review card. Voice audio through VoiceProcessingIO (echo cancellation, noise suppression), with playback that a barge-in silences. The keychain, read-only, for API keys. |
 | `opendive-cdp` | **Phase 2, tested on Chrome 159.** A live DevTools client and page backend: accessibility snapshots, hit-tested trusted clicks, text input, and keys (Return, Tab, shortcuts) as DevTools key events, never OS input. A browser-wide backend follows the tab the user is looking at; its refs name their tab, and a tab switch voids them. Page events void refs in wire order, before any reply that came after them is handled. It attaches only to a validated loopback endpoint the user turned on, or to a disposable headless Chrome that it launches with a temporary profile. |
 | `opendive-mcp` | **Phase 1.** An MCP server and client over stdio, speaking the current revision (2026-07-28) and the 2025 revisions, with cancellation and progress. |
@@ -65,7 +65,8 @@ Python and no Electron.
 **Safety**
 
 - The Green / Yellow / Red risk firewall, including shell-command analysis for
-  terminals.
+  terminals. An optional decision model double-checks Yellow steps and can only make
+  them Red.
 - `SecureFieldMask` privacy masking.
 - The Esc×2 kill switch and the physical-mouse yield.
 
@@ -159,6 +160,37 @@ brew install llama.cpp                                # provides llama-server
   point is acted on at its centre. The firewall judges the description as it judges a
   label. A model that says the target is not there is believed: the step fails rather
   than guessing.
+
+### A second opinion in one pass
+
+A decision model double-checks every Yellow step: does this click send, delete, buy,
+publish or share something? It answers in one forward pass, while the pointer moves to
+the target. From 0.5 on, the step is Red and waits for your OK. The rules stay in charge:
+the model can raise a step, never lower one, and a model that fails or is slow (2 s)
+changes nothing.
+
+```sh
+llama-server -m MODEL.gguf --port 8080        # any instruct model, or Ollama 0.12.11+
+./target/release/opendive daemon --decider logprob \
+    --decider-url http://127.0.0.1:8080/v1 --decider-model MODEL
+./target/release/opendive decide ask "Is this the sign-in page?" \
+    --choice yes --choice no --decider logprob \
+    --decider-url http://127.0.0.1:8080/v1 --decider-model MODEL
+```
+
+- **Exact probabilities.** The answers are lettered and the model writes one token:
+  every answer's probability is read off it (tokens that spell the same letter are
+  added). An answer the server did not list is given the most it could have had. When
+  the letters get less than half the probability, the model wanted to say something
+  else, and its answer is not used.
+- **Other APIs.** `--decider systemone` for a native decision model under llama.cpp's
+  `/v1/systemone`. `--decider typesafe` (Jev) and `--decider openai` (the Decisions API)
+  are cloud services: they need `--decider-remote`, and a key in `TYPESAFE_API_KEY` or
+  `OPENAI_API_KEY` (or the keychain).
+- **Calibrated.** `opendive decide calibrate decisions.jsonl --model NAME --out cal.json`
+  fits a temperature per kind of question to recorded decisions, and prints the expected
+  calibration error, Brier score and log loss before and after. Pass the file with
+  `--decider-calibration`; it applies only to the model it was fitted for.
 
 ### From an MCP client
 

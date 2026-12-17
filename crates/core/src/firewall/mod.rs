@@ -76,6 +76,13 @@ impl Verdict {
         });
     }
 
+    /// Add a reason from outside the rules (the decision gate's semantic
+    /// check). The tier is the highest of the reasons, so this can only
+    /// raise it.
+    pub fn raise(&mut self, tier: RiskTier, code: &str, detail: impl Into<String>) {
+        self.add(tier, code, detail);
+    }
+
     pub fn requires_confirmation(&self) -> bool {
         self.tier == RiskTier::Red
     }

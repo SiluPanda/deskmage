@@ -36,6 +36,7 @@ use crate::action::{
     check_action_mode,
 };
 use crate::aim::{AimCalibration, AimHow, AimReport, ScreenKey, pick_by_aim};
+use crate::decide::{Choice, DecisionGate, Question, QuestionKind};
 use crate::events::{EventRouter, UiEvent, UiEventKind};
 use crate::firewall::normalize::normalize_label;
 use crate::firewall::{
@@ -103,6 +104,17 @@ pub struct EngineConfig {
     /// control, acted on at its centre; a bigger one (a canvas) is acted
     /// on at the point itself.
     pub ground_snap_max: (f64, f64),
+    /// With a decision gate, a Yellow step is also asked whether it sends,
+    /// deletes, buys, publishes or shares something; from this probability
+    /// on, it is Red and waits for the user's OK. The gate can only raise
+    /// a step's tier, never lower it.
+    pub risk_threshold: f64,
+    /// The longest the gate is waited for. The pointer moves to the target
+    /// meanwhile.
+    pub risk_timeout: Duration,
+    /// When the gate does not answer (in time): `true` asks the user, as
+    /// if it had said the step is risky; `false` keeps the rules' tier.
+    pub risk_fail_closed: bool,
 }
 
 impl Default for EngineConfig {
@@ -122,6 +134,9 @@ impl Default for EngineConfig {
             ground_region_pt: 480.0,
             ground_min_confidence: 0.35,
             ground_snap_max: (320.0, 160.0),
+            risk_threshold: 0.5,
+            risk_timeout: Duration::from_secs(2),
+            risk_fail_closed: false,
         }
     }
 }
@@ -148,6 +163,9 @@ pub struct EngineParts {
     /// `None`: they are found by their quoted text, or at the planner's
     /// point.
     pub grounder: Option<Arc<dyn Grounder>>,
+    /// The 1-pass decision gate: it double-checks Yellow steps for risk
+    /// the rules cannot see. `None`: the rules alone decide.
+    pub decisions: Option<DecisionGate>,
     pub gate: Arc<dyn ConfirmationGate>,
     pub firewall: Firewall,
     pub config: EngineConfig,
@@ -273,6 +291,27 @@ pub struct StepReport {
     /// What a `tool` step returned (secrets redacted).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<serde_json::Value>,
+    /// What the decision gate said about the step's risk.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub risk: Option<RiskCheck>,
+}
+
+/// The decision gate's answer about a Yellow step.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RiskCheck {
+    pub model: String,
+    /// The probability the step sends, deletes, buys, publishes or shares
+    /// something (calibrated when a temperature was fitted). Absent when
+    /// the gate did not answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p: Option<f64>,
+    pub calibrated: bool,
+    /// Whether it made the step Red.
+    pub raised: bool,
+    pub elapsed_ms: f64,
+    /// Why there is no answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -385,6 +424,7 @@ pub struct Engine {
     capture: Option<Arc<dyn PlatformCapture>>,
     tools: Option<Arc<ShadowTools>>,
     grounder: Option<Arc<dyn Grounder>>,
+    decisions: Option<DecisionGate>,
     /// The current screen's aim landmarks.
     aim: Mutex<AimCalibration>,
     gate: Arc<dyn ConfirmationGate>,
@@ -559,6 +599,8 @@ struct Run {
     aim: Option<AimReport>,
     /// The current step's tool output, for its report.
     output: Option<serde_json::Value>,
+    /// The current step's risk check, for its report.
+    risk: Option<RiskCheck>,
 }
 
 impl Run {
@@ -652,6 +694,7 @@ impl Engine {
             capture: parts.capture,
             tools: parts.tools,
             grounder: parts.grounder,
+            decisions: parts.decisions,
             aim: Mutex::new(AimCalibration::default()),
             gate: parts.gate,
             firewall: parts.firewall,
@@ -1147,6 +1190,72 @@ impl Engine {
                     .into(),
             })),
         }
+    }
+
+    /// Ask the decision gate whether a step is risky, waiting no longer
+    /// than `risk_timeout` and stopping at once for a stop. A model that
+    /// looks is shown the (masked) screen around the target.
+    async fn check_risk(
+        &self,
+        run: &Run,
+        gate: &DecisionGate,
+        q: &Question,
+        at: Option<Point>,
+    ) -> Result<RiskCheck, StepEnd> {
+        let started = Instant::now();
+        let ask = async {
+            let frame = if gate.sees() {
+                self.masked_screenshot(self.cfg.screen).await.ok()
+            } else {
+                None
+            };
+            let frame = match (frame, at) {
+                (Some(f), Some(p)) => {
+                    let side = self.cfg.ground_region_pt * 1.5;
+                    match ground::region_around(&f, p, side).and_then(|r| f.crop(r)) {
+                        Some(c) => Some(c),
+                        None => Some(f),
+                    }
+                }
+                (f, None) => f,
+                (None, _) => None,
+            };
+            gate.ask(q, frame.as_ref()).await
+        };
+        let got = tokio::select! {
+            biased;
+            _ = run.cancel.cancelled() => {
+                return Err(StepEnd::Stop(BatchStatus::Aborted { cause: self.abort_cause(run) }));
+            }
+            r = tokio::time::timeout(self.cfg.risk_timeout, ask) => r,
+        };
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let unanswered = |error: String| RiskCheck {
+            model: gate.model().to_string(),
+            p: None,
+            calibrated: false,
+            raised: self.cfg.risk_fail_closed,
+            elapsed_ms,
+            error: Some(error),
+        };
+        Ok(match got {
+            Ok(Ok(d)) => {
+                let p = d.p(q, RISKY).unwrap_or(0.0);
+                RiskCheck {
+                    model: d.model,
+                    p: Some(p),
+                    calibrated: d.calibrated,
+                    raised: p >= self.cfg.risk_threshold,
+                    elapsed_ms,
+                    error: None,
+                }
+            }
+            Ok(Err(e)) => unanswered(e.to_string()),
+            Err(_) => unanswered(format!(
+                "no answer in {} ms",
+                self.cfg.risk_timeout.as_millis()
+            )),
+        })
     }
 
     /// Ask `g` where `hint` is: first in the region around the planner's
@@ -2232,6 +2341,7 @@ impl Engine {
                 detail,
                 aim: run.aim.take(),
                 output: run.output.take(),
+                risk: run.risk.take(),
             };
             run.emit(BatchEvent::Step(rep.clone()));
             run.steps.push(rep);
@@ -2266,6 +2376,7 @@ impl Engine {
         };
 
         run.aim = None;
+        run.risk = None;
         if run.cancel.is_cancelled() {
             let cause = self.abort_cause(run);
             return stop_with(
@@ -2492,7 +2603,7 @@ impl Engine {
         let t_info: Option<ElementInfo> = target.as_ref().and_then(Resolved::firewall_info);
         let d_info: Option<ElementInfo> = drop_target.as_ref().and_then(Resolved::firewall_info);
         let f_info: Option<ElementInfo> = focused.as_ref().map(LiveElement::firewall_info);
-        let verdict = self.firewall.classify(&ActionContext {
+        let mut verdict = self.firewall.classify(&ActionContext {
             action: &action,
             mode: run.mode,
             app: &app,
@@ -2501,13 +2612,56 @@ impl Engine {
             focused: f_info.as_ref(),
             terminal_line: &terminal_line,
         });
-        let tier = Some(verdict.tier);
-        let reason = verdict.summary();
-
         if run.mode == ExecMode::DryRun {
-            finish(run, tier, reason, StepOutcome::WouldRun, None);
+            finish(
+                run,
+                Some(verdict.tier),
+                verdict.summary(),
+                StepOutcome::WouldRun,
+                None,
+            );
             return StepEnd::Continue;
         }
+
+        // The decision gate double-checks a Yellow step, while the pointer
+        // moves to the target. It can only make the step Red.
+        if verdict.tier == RiskTier::Yellow
+            && let Some(gate) = self.decisions.clone()
+        {
+            if let Some(t) = &target {
+                self.overlay(
+                    run,
+                    OverlayCommand::Cursor {
+                        at: t.point,
+                        visible: true,
+                    },
+                );
+            }
+            let live = target.as_ref().and_then(|t| t.live.as_ref());
+            let q = risk_question(&action, live, &app, t_info.as_ref());
+            match self
+                .check_risk(run, &gate, &q, target.as_ref().map(|t| t.point))
+                .await
+            {
+                Ok(check) => {
+                    if check.raised {
+                        let detail = match check.p {
+                            Some(p) => format!("{} says {:.0}%", check.model, p * 100.0),
+                            None => format!(
+                                "{} could not check it: {}",
+                                check.model,
+                                check.error.as_deref().unwrap_or_default()
+                            ),
+                        };
+                        verdict.raise(RiskTier::Red, "semantic_risk", detail);
+                    }
+                    run.risk = Some(check);
+                }
+                Err(end) => return stop_with(run, end, Some(verdict.tier), verdict.summary()),
+            }
+        }
+        let tier = Some(verdict.tier);
+        let reason = verdict.summary();
 
         if verdict.requires_confirmation() {
             match self
@@ -2695,6 +2849,7 @@ impl Engine {
             highlight_id: 0,
             aim: None,
             output: None,
+            risk: None,
         };
         let _guard = ActiveGuard { engine: self };
         self.router
@@ -2851,6 +3006,59 @@ pub fn describe(action: &Action, target: Option<&LiveElement>, app: &AppContext)
         s
     } else {
         format!("{s} in {app_name}")
+    }
+}
+
+/// The answer a risk question is asked about.
+const RISKY: &str = "risky";
+
+/// The decision gate's question about a step: does it send, delete, buy,
+/// publish or share something?
+fn risk_question(
+    action: &Action,
+    target: Option<&LiveElement>,
+    app: &AppContext,
+    info: Option<&ElementInfo>,
+) -> Question {
+    let mut context = String::new();
+    let name = if app.name.is_empty() {
+        app.bundle_id.as_deref().unwrap_or("unknown")
+    } else {
+        app.name.as_str()
+    };
+    context.push_str(&format!("App: {name}\n"));
+    if let Some(w) = app.window_title.as_deref().filter(|w| !w.is_empty()) {
+        context.push_str(&format!("Window: {}\n", truncate(w, 80)));
+    }
+    context.push_str(&format!("Action: {}\n", describe(action, target, app)));
+    if let Some(i) = info {
+        if let Some(p) = i.parent_label.as_deref().filter(|p| !p.is_empty()) {
+            context.push_str(&format!("Inside: {}\n", truncate(p, 80)));
+        }
+        if let Some(r) = &i.recognized {
+            context.push_str(&format!("Text at the target: {}\n", truncate(r, 80)));
+        }
+        if let Some(d) = &i.described {
+            context.push_str(&format!("The target, as described: {}\n", truncate(d, 120)));
+        }
+    }
+    Question {
+        kind: QuestionKind::Risk,
+        context: context.trim_end().to_string(),
+        instructions: "Will this action send, submit, delete, buy, pay for, publish or share \
+                       something, or do something else that cannot be undone?"
+            .into(),
+        choices: vec![
+            Choice::new(
+                RISKY,
+                "Yes: it sends, submits, deletes, buys, pays, publishes or shares something, \
+                 or cannot be undone",
+            ),
+            Choice::new(
+                "safe",
+                "No: it only moves, opens, selects, types or changes something that can be undone",
+            ),
+        ],
     }
 }
 
@@ -3058,6 +3266,7 @@ mod page_backend_tests {
             capture: None,
             tools: None,
             grounder: None,
+            decisions: None,
             gate: Arc::new(DenyAllGate),
             firewall: Firewall::default(),
             config: EngineConfig::default(),
@@ -3146,6 +3355,7 @@ mod page_backend_tests {
                 capture: None,
                 tools: None,
                 grounder: None,
+                decisions: None,
                 gate: Arc::new(DenyAllGate),
                 firewall: Firewall::default(),
                 config: EngineConfig::default(),

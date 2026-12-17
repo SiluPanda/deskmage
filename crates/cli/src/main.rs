@@ -10,8 +10,10 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand};
 use opendive_bench::rig::{Rig, RigExtras};
 use opendive_bench::sim::SimConfig;
+use opendive_cli::decider::DeciderChoice;
 use opendive_cli::models::{GrounderChoice, Grounding};
-use opendive_cli::{check, daemon, doctor, inspect, models, parse_mode, voice};
+use opendive_cli::{check, daemon, decider, doctor, inspect, models, parse_mode, voice};
+use opendive_core::decide::DecisionGate;
 use opendive_core::shadow::ShadowTools;
 use opendive_core::telemetry::{Clock, TurnClocks};
 
@@ -99,6 +101,8 @@ enum Cmd {
         #[command(flatten)]
         grounder: GrounderArg,
         #[command(flatten)]
+        decider: DeciderArg,
+        #[command(flatten)]
         native: NativeArgs,
     },
     /// Serve MCP on stdin/stdout, so other agents can use opendive. Tool
@@ -148,6 +152,8 @@ enum Cmd {
         #[command(flatten)]
         grounder: GrounderArg,
         #[command(flatten)]
+        decider: DeciderArg,
+        #[command(flatten)]
         native: NativeArgs,
     },
     /// The local grounding models that find what a plan describes on the
@@ -156,6 +162,12 @@ enum Cmd {
     Models {
         #[command(subcommand)]
         cmd: Option<ModelsCmd>,
+    },
+    /// The 1-pass decision gate: ask its model a question, or fit its
+    /// calibration to recorded decisions.
+    Decide {
+        #[command(subcommand)]
+        cmd: DecideCmd,
     },
     /// Run one batch and print its result and six clocks.
     Run {
@@ -169,6 +181,8 @@ enum Cmd {
         workspace: WorkspaceArg,
         #[command(flatten)]
         grounder: GrounderArg,
+        #[command(flatten)]
+        decider: DeciderArg,
         #[command(flatten)]
         native: NativeArgs,
     },
@@ -192,6 +206,43 @@ enum ModelsCmd {
     Remove { model: String },
     /// Print the folder models are kept in ($OPENDIVE_MODELS overrides it).
     Dir,
+}
+
+#[derive(Subcommand)]
+enum DecideCmd {
+    /// Ask the decision model one question, and print each answer's
+    /// probability.
+    Ask {
+        /// The question.
+        question: String,
+        /// An answer, as ID=MEANING (give two or more).
+        #[arg(long = "choice", value_name = "ID=MEANING", required = true)]
+        choices: Vec<String>,
+        /// What the model reads before the question.
+        #[arg(long, default_value = "")]
+        context: String,
+        /// Its kind, for calibration: done, stale, risk, addressed or other.
+        #[arg(long, default_value = "other")]
+        kind: String,
+        #[command(flatten)]
+        decider: DeciderArg,
+    },
+    /// Fit a temperature for each kind of question to recorded decisions
+    /// (JSON lines of kind, probs and truth), and print how well
+    /// calibrated they were before and after.
+    Calibrate {
+        samples: PathBuf,
+        /// The decision model they were recorded from.
+        #[arg(long)]
+        model: String,
+        /// Write the fitted temperatures here (for --decider-calibration);
+        /// without it they are printed.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// A kind needs this many samples to be fitted (default 30).
+        #[arg(long)]
+        min_samples: Option<usize>,
+    },
 }
 
 /// The grounding model that finds targets a plan describes (`vla_hint`).
@@ -235,11 +286,75 @@ impl GrounderArg {
     }
 }
 
-/// The engine's optional parts: tools, a grounding model.
-fn extras(workspace: &WorkspaceArg, grounding: &Grounding) -> Result<RigExtras, String> {
+/// The 1-pass decision gate: a model that double-checks each Yellow step
+/// for risk the rules cannot see (a send button drawn as an icon), and can
+/// only make a step Red, never less.
+#[derive(clap::Args, Default, Clone, Debug)]
+struct DeciderArg {
+    /// The decision model's API: logprob (an instruct model on a local
+    /// server that returns log-probabilities: llama-server, Ollama 0.12.11
+    /// or newer, LM Studio, vLLM), systemone (a native decision model under
+    /// llama.cpp), typesafe (Jev, TypeSafe's cloud) or openai (OpenAI's
+    /// Decisions API).
+    #[arg(long, value_name = "API")]
+    decider: Option<String>,
+    /// The server's root, such as http://127.0.0.1:8080/v1 (the cloud's by
+    /// default for typesafe and openai).
+    #[arg(long, value_name = "URL", requires = "decider")]
+    decider_url: Option<String>,
+    /// The model's name (default for typesafe: jev-1.16.0; for openai:
+    /// gpt-6-luna).
+    #[arg(long, value_name = "NAME", requires = "decider")]
+    decider_model: Option<String>,
+    /// The model takes images: show it the masked screen around the target.
+    #[arg(long, requires = "decider")]
+    decider_vision: bool,
+    /// Let a decider on another machine (https) be sent each checked step's
+    /// context (and with --decider-vision, the masked screen). typesafe and
+    /// openai need it.
+    #[arg(long, requires = "decider")]
+    decider_remote: bool,
+    /// Fitted temperatures for the model, from `opendive decide calibrate`.
+    #[arg(long, value_name = "FILE", requires = "decider")]
+    decider_calibration: Option<PathBuf>,
+}
+
+impl DeciderArg {
+    fn open(&self) -> Result<Option<DecisionGate>, String> {
+        let Some(api) = &self.decider else {
+            return Ok(None);
+        };
+        decider::open_decider(
+            &DeciderChoice {
+                api: api.clone(),
+                url: self.decider_url.clone(),
+                model: self.decider_model.clone(),
+                vision: self.decider_vision,
+                allow_remote: self.decider_remote,
+                calibration: self.decider_calibration.clone(),
+            },
+            |p| {
+                decider::cloud_key(
+                    p,
+                    opendive_core::secret::process_env,
+                    opendive_cli::keychain(),
+                )
+            },
+        )
+        .map(Some)
+    }
+}
+
+/// The engine's optional parts: tools, a grounding model, a decision gate.
+fn extras(
+    workspace: &WorkspaceArg,
+    grounding: &Grounding,
+    decider: &DeciderArg,
+) -> Result<RigExtras, String> {
     Ok(RigExtras {
         tools: workspace.open()?,
         grounder: grounding.grounder.clone(),
+        decisions: decider.open()?,
     })
 }
 
@@ -327,6 +442,7 @@ fn native_options(
         ask: a.app,
         tools: parts.tools,
         grounder: parts.grounder,
+        decisions: parts.decisions,
     }
 }
 
@@ -377,9 +493,11 @@ fn main() -> ExitCode {
         Cmd::Daemon {
             sim: false,
             socket: None,
-            // Tools and grounding are opt-in: the app starts without them.
+            // Tools, grounding and the decision gate are opt-in: the app
+            // starts without them.
             workspace: WorkspaceArg::default(),
             grounder: GrounderArg::default(),
+            decider: DeciderArg::default(),
             native: NativeArgs {
                 no_capture: false,
                 cdp: None,
@@ -479,22 +597,24 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             socket,
             workspace,
             grounder,
+            decider,
             native,
         } => {
             let path = socket.unwrap_or_else(daemon::default_socket_path);
             // Started first, stopped last: the session's grounding model.
             let grounding = grounder.open()?;
-            native_daemon(path, &native, extras(&workspace, &grounding)?)?;
+            native_daemon(path, &native, extras(&workspace, &grounding, &decider)?)?;
         }
         Cmd::Daemon {
             sim: true,
             socket,
             workspace,
             grounder,
+            decider,
             ..
         } => {
             let grounding = grounder.open()?;
-            let parts = extras(&workspace, &grounding)?;
+            let parts = extras(&workspace, &grounding, &decider)?;
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -526,6 +646,39 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             }?;
             print!("{out}");
         }
+        Cmd::Decide { cmd } => match cmd {
+            DecideCmd::Ask {
+                question,
+                choices,
+                context,
+                kind,
+                decider,
+            } => {
+                let gate = decider
+                    .open()?
+                    .ok_or("pass --decider (and --decider-url) to choose the model")?;
+                let kind = kind.parse()?;
+                let choices = decider::parse_choices(&choices)?;
+                print!("{}", decider::ask(&gate, kind, context, question, choices)?);
+            }
+            DecideCmd::Calibrate {
+                samples,
+                model,
+                out,
+                min_samples,
+            } => {
+                let text = std::fs::read_to_string(&samples)
+                    .map_err(|e| format!("{}: {e}", samples.display()))?;
+                let (cal, table) = decider::calibrate(&text, &model, min_samples)?;
+                let json = serde_json::to_string_pretty(&cal).map_err(|e| e.to_string())?;
+                eprint!("{table}");
+                match out {
+                    Some(p) => std::fs::write(&p, json + "\n")
+                        .map_err(|e| format!("{}: {e}", p.display()))?,
+                    None => println!("{json}"),
+                }
+            }
+        },
         Cmd::Mcp { socket } => {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -550,6 +703,7 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             mic,
             workspace,
             grounder,
+            decider,
             native,
         } => {
             let backend = voice::Backend::parse(&backend)?;
@@ -578,7 +732,7 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             let live = voice::live_backend(backend, key, url.as_deref(), model.as_deref())?;
             let mic = mic.as_deref().map(voice::read_wav).transpose()?;
             let grounding = grounder.open()?;
-            let parts = extras(&workspace, &grounding)?;
+            let parts = extras(&workspace, &grounding, &decider)?;
             let (stats, ended) = if sim {
                 sim_voice(live, cfg, mic.unwrap_or_default(), parts)?
             } else {
@@ -600,13 +754,17 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             mode,
             workspace,
             grounder,
+            decider,
             native,
         } => {
             let mode = mode.as_deref().map(parse_mode).transpose()?;
             let checked = check::check(&read_input(file)?, mode)?;
             let grounding = grounder.open()?;
-            let (result, clocks) =
-                native_run(checked.batch, &native, extras(&workspace, &grounding)?)?;
+            let (result, clocks) = native_run(
+                checked.batch,
+                &native,
+                extras(&workspace, &grounding, &decider)?,
+            )?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
@@ -625,12 +783,13 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             mode,
             workspace,
             grounder,
+            decider,
             ..
         } => {
             let mode = mode.as_deref().map(parse_mode).transpose()?;
             let checked = check::check(&read_input(file)?, mode)?;
             let grounding = grounder.open()?;
-            let parts = extras(&workspace, &grounding)?;
+            let parts = extras(&workspace, &grounding, &decider)?;
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()

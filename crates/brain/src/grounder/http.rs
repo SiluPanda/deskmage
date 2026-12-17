@@ -6,16 +6,11 @@ use std::time::Duration;
 use opendive_core::ground::{GroundError, GroundFuture, Grounded, Grounder};
 use opendive_core::privacy::MaskedFrame;
 use opendive_core::secret::Secret;
-use reqwest::Client;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap};
 use serde_json::{Value, json};
 
 use super::answer::{Answer, PromptStyle, parse_answer};
 use crate::live::b64;
-use crate::planner::http::{checked_base, error_message, is_loopback, secret_value};
-
-/// The most of a reply that is read: an answer is a few dozen bytes.
-const MAX_REPLY: usize = 1024 * 1024;
+use crate::wire::{JsonPost, PostError, clip};
 
 #[derive(Clone, Debug)]
 pub struct HttpGrounderConfig {
@@ -58,45 +53,21 @@ impl HttpGrounderConfig {
 
 pub struct HttpGrounder {
     cfg: HttpGrounderConfig,
-    client: Client,
-    endpoint: String,
+    post: JsonPost,
 }
 
 impl HttpGrounder {
     pub fn new(cfg: HttpGrounderConfig) -> Result<Self, GroundError> {
-        let bad = |m: String| GroundError::Unavailable(m);
-        let base = checked_base(&cfg.url).map_err(|e| bad(e.to_string()))?;
-        let local = base.host_str().is_some_and(is_loopback);
-        if !local && !cfg.allow_remote {
-            return Err(bad(format!(
-                "{} is another machine, and the grounding model sees the screen: allow it \
-                 explicitly to use it",
-                base.host_str().unwrap_or_default()
-            )));
-        }
-        let mut headers = HeaderMap::new();
-        if let Some(k) = &cfg.key {
-            headers.insert(
-                AUTHORIZATION,
-                secret_value("Bearer ", k.expose()).map_err(|e| bad(e.to_string()))?,
-            );
-        }
-        let mut b = Client::builder()
-            .default_headers(headers)
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(cfg.timeout)
-            .tcp_nodelay(true);
-        if local {
-            b = b.no_proxy();
-        }
-        let client = b.build().map_err(|e| bad(format!("HTTP client: {e}")))?;
-        let endpoint = format!("{}/chat/completions", base.as_str().trim_end_matches('/'));
-        Ok(HttpGrounder {
-            cfg,
-            client,
-            endpoint,
-        })
+        let post = JsonPost::new(
+            &cfg.url,
+            "chat/completions",
+            cfg.key.as_ref(),
+            cfg.allow_remote,
+            cfg.timeout,
+            "the (masked) screen",
+        )
+        .map_err(GroundError::Unavailable)?;
+        Ok(HttpGrounder { cfg, post })
     }
 
     pub fn config(&self) -> &HttpGrounderConfig {
@@ -126,37 +97,17 @@ impl HttpGrounder {
     }
 
     async fn ask(&self, frame: &MaskedFrame, target: &str) -> Result<Grounded, GroundError> {
-        let unavailable = GroundError::Unavailable;
         let jpeg = frame
             .to_jpeg(self.cfg.max_side, self.cfg.jpeg_quality)
-            .map_err(|e| unavailable(format!("encoding the screenshot: {e}")))?;
-        let body = serde_json::to_vec(&self.body(&b64(&jpeg), target))
-            .map_err(|e| unavailable(e.to_string()))?;
-        let mut resp = self
-            .client
-            .post(&self.endpoint)
-            .header(CONTENT_TYPE, "application/json")
-            .body(body)
-            .send()
+            .map_err(|e| GroundError::Unavailable(format!("encoding the screenshot: {e}")))?;
+        let v = self
+            .post
+            .post(&self.body(&b64(&jpeg), target), &[])
             .await
-            .map_err(|e| unavailable(sent(&e)))?;
-        let status = resp.status();
-        let mut reply = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(|e| unavailable(sent(&e)))? {
-            reply.extend_from_slice(&chunk);
-            if reply.len() > MAX_REPLY {
-                return Err(GroundError::BadAnswer("the reply is too long".into()));
-            }
-        }
-        if !status.is_success() {
-            return Err(unavailable(format!(
-                "the server answered {}: {}",
-                status.as_u16(),
-                error_message(&reply)
-            )));
-        }
-        let v: Value = serde_json::from_slice(&reply)
-            .map_err(|e| GroundError::BadAnswer(format!("the reply is not JSON: {e}")))?;
+            .map_err(|e| match e {
+                PostError::Unavailable(m) => GroundError::Unavailable(m),
+                PostError::Bad(m) => GroundError::BadAnswer(m),
+            })?;
         let text = v["choices"][0]["message"]["content"]
             .as_str()
             .ok_or_else(|| GroundError::BadAnswer("the reply has no message".into()))?;
@@ -182,24 +133,5 @@ impl Grounder for HttpGrounder {
 
     fn ground<'a>(&'a self, frame: &'a MaskedFrame, hint: &'a str) -> GroundFuture<'a> {
         Box::pin(self.ask(frame, hint))
-    }
-}
-
-/// A send error, without the request (which holds the screen).
-fn sent(e: &reqwest::Error) -> String {
-    if e.is_timeout() {
-        "no answer in time".into()
-    } else if e.is_connect() {
-        "could not connect to the server".into()
-    } else {
-        e.to_string()
-    }
-}
-
-fn clip(s: &str) -> String {
-    const MAX: usize = 200;
-    match s.char_indices().nth(MAX) {
-        Some((i, _)) => format!("{:?}…", &s[..i]),
-        None => format!("{s:?}"),
     }
 }

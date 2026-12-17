@@ -304,6 +304,7 @@ mod macos {
             capture: None,
             tools: None,
             grounder: None,
+            decisions: None,
             gate: Arc::new(OverlayGate::new(o.as_ref()).unwrap()),
             firewall: Firewall::default(),
             config: EngineConfig {

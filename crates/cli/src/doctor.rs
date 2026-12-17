@@ -316,7 +316,11 @@ mod tests {
                 }
             }
         }
-        let env = |v: &str| (v == "GOOGLE_API_KEY").then(|| "g-from-env-7".to_string());
+        let env = |v: &str| match v {
+            "GOOGLE_API_KEY" => Some("g-from-env-7".to_string()),
+            "TYPESAFE_API_KEY" => Some("ts-from-env-5".to_string()),
+            _ => None,
+        };
         let keys = key_statuses(env, Some(&Store));
         let found: Vec<_> = keys.iter().map(|k| k.found.clone()).collect();
         assert_eq!(
@@ -324,7 +328,8 @@ mod tests {
             [
                 Some(KeySource::Env("GOOGLE_API_KEY")),
                 Some(KeySource::Keychain),
-                None
+                None,
+                Some(KeySource::Env("TYPESAFE_API_KEY")),
             ]
         );
         assert!(keys[2].problem.as_deref().unwrap().contains("approval"));
@@ -337,7 +342,7 @@ mod tests {
         };
         let r = gather_with(env, keys);
         let shown = format!("{}{}", render(&r), serde_json::to_string(&r).unwrap());
-        for secret in ["g-from-env-7", "sk-from-keychain-9"] {
+        for secret in ["g-from-env-7", "sk-from-keychain-9", "ts-from-env-5"] {
             assert!(!shown.contains(secret), "{shown}");
         }
         assert!(shown.contains("GOOGLE_API_KEY") && shown.contains("needs your approval"));

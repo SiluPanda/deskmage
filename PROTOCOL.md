@@ -337,9 +337,34 @@ A **step report** has these fields:
     landmarks the correction rests on.
 - `output` (`tool` steps, since 1.1): what the tool returned, with secrets redacted. For a
   `shell` step that timed out, what it printed before it was stopped.
+- `risk` (Yellow steps, when the daemon has a decision gate, since 1.1): what the gate
+  said about the step:
+  - `model`;
+  - `p`: the probability that the step sends, submits, deletes, buys, publishes or shares
+    something, or cannot be undone (calibrated when `calibrated` is true). Absent when
+    the gate did not answer;
+  - `raised`: whether it made the step Red, which then waits for the user like any Red
+    step (its `reason` includes `semantic_risk`);
+  - `elapsed_ms`;
+  - `error`: why the gate did not answer, if it did not.
 
 `tier` is absent when the step ended before the firewall classified it, for example when
 its target could not be resolved; nothing was dispatched then.
+
+#### The decision gate
+
+A daemon started with a decision model (`--decider`) asks it about every Yellow step,
+in one forward pass, while the pointer moves to the target: does the step send, submit,
+delete, buy, publish or share something, or do anything else that cannot be undone?
+From the threshold (0.5) on, the step is Red.
+
+- **It can only raise.** Green steps are not asked. Red steps stay Red. A gate that
+  answers "safe" changes nothing.
+- **It never blocks.** The daemon waits for it for at most 2 s. A gate that fails or is
+  late leaves the rules' tier, and says so in `risk.error`. A stop is not kept waiting.
+- **Privacy.** It is sent the step's app, action and target. A model that looks at
+  images is also sent the masked screen around the target. A gate on another machine is
+  used only when the user allows it.
 
 #### Targets and aim
 

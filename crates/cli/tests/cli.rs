@@ -305,6 +305,157 @@ async fn run_sim_grounds_a_described_target_with_a_running_server() {
     );
 }
 
+/// A chat reply whose one token's log-probabilities are `top`.
+fn logprob_reply(top: &[(&str, f64)]) -> String {
+    let top: Vec<Value> = top
+        .iter()
+        .map(|(t, l)| json!({ "token": t, "logprob": l }))
+        .collect();
+    json!({ "choices": [{
+        "message": { "content": top[0]["token"] },
+        "logprobs": { "content": [{ "token": top[0]["token"], "logprob": top[0]["logprob"],
+                                    "top_logprobs": top }] }
+    }] })
+    .to_string()
+}
+
+#[tokio::test]
+async fn decide_ask_prints_every_answers_probability() {
+    use opendive_brain::planner::mock::MockHttp;
+    let mut server = MockHttp::start().await;
+    let url = server.url("/v1");
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_opendive"))
+        .args([
+            "decide",
+            "ask",
+            "Was the note saved?",
+            "--choice",
+            "yes=It was saved",
+            "--choice",
+            "no=It was not",
+            "--kind",
+            "done",
+            "--decider",
+            "logprob",
+            "--decider-url",
+            &url,
+            "--decider-model",
+            "qwen3.5-2b",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let req = server.request().await;
+    assert_eq!(req.body["max_tokens"], 1);
+    let prompt = req.body["messages"][1]["content"].as_str().unwrap();
+    assert!(prompt.ends_with("A. It was saved\nB. It was not\n\nAnswer with the letter only."));
+    req.respond(
+        200,
+        &[],
+        "application/json",
+        &logprob_reply(&[("B", 0.6f64.ln()), ("A", 0.3f64.ln())]),
+    )
+    .await;
+    let out = child.wait_with_output().await.unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["choice"], "no");
+    let p = v["p"].as_f64().unwrap();
+    assert!((p - 0.6 / 0.9).abs() < 1e-9, "{v}");
+    assert!((v["coverage"].as_f64().unwrap() - 0.9).abs() < 1e-9);
+    assert_eq!(v["calibrated"], false);
+}
+
+#[test]
+fn decide_calibrate_fits_recorded_decisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let samples = dir.path().join("decisions.jsonl");
+    let out_file = dir.path().join("cal.json");
+    // Says 0.95 and is right four times in five.
+    let lines: String = (0..50)
+        .map(|i| {
+            format!(
+                "{{\"kind\":\"risk\",\"probs\":[0.95,0.05],\"truth\":{}}}\n",
+                usize::from(i % 5 == 4)
+            )
+        })
+        .collect();
+    std::fs::write(&samples, lines).unwrap();
+    let out = opendive(
+        &[
+            "decide",
+            "calibrate",
+            samples.to_str().unwrap(),
+            "--model",
+            "qwen3.5-2b",
+            "--out",
+            out_file.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let table = text(&out.stderr);
+    assert!(table.contains("risk ") && table.contains("→"), "{table}");
+    let cal: Value = serde_json::from_slice(&std::fs::read(&out_file).unwrap()).unwrap();
+    assert_eq!(cal["model"], "qwen3.5-2b");
+    let t = cal["temperatures"]["risk"].as_f64().unwrap();
+    // Tempered by t, 0.95 becomes 0.8: (0.95/0.05)^(1/t) = 4.
+    let want = 19f64.ln() / 4f64.ln();
+    assert!((t - want).abs() < 1e-3, "{t} vs {want}");
+}
+
+#[tokio::test]
+async fn run_sim_asks_the_decider_about_a_yellow_step() {
+    use opendive_brain::planner::mock::MockHttp;
+    let mut server = MockHttp::start().await;
+    let url = server.url("/v1");
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_opendive"))
+        .args([
+            "run",
+            "--sim",
+            "--decider",
+            "logprob",
+            "--decider-url",
+            &url,
+            "--decider-model",
+            "risk-test",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin
+        .write_all(br#"[{"op": "click", "target": {"label": "Search"}}]"#)
+        .await
+        .unwrap();
+    drop(stdin);
+    let req = server.request().await;
+    let text_sent = req.body["messages"][1]["content"].as_str().unwrap();
+    assert!(text_sent.contains("Action: Click"), "{text_sent}");
+    // A: risky.
+    req.respond(
+        200,
+        &[],
+        "application/json",
+        &logprob_reply(&[("A", 0.8f64.ln()), ("B", 0.15f64.ln())]),
+    )
+    .await;
+    let out = child.wait_with_output().await.unwrap();
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["status"], "denied", "{result}");
+    let step = &result["steps"][0];
+    assert_eq!(step["tier"], "red");
+    assert_eq!(step["risk"]["raised"], true);
+    assert_eq!(step["risk"]["model"], "risk-test");
+    let p = step["risk"]["p"].as_f64().unwrap();
+    assert!((p - 0.8 / 0.95).abs() < 1e-9, "{step}");
+}
+
 #[test]
 fn doctor_reports_the_real_machine() {
     let out = opendive(&["doctor", "--json"], "");

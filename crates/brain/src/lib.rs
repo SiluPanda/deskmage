@@ -22,6 +22,14 @@
 //!   SDK), OpenAI, Gemini, Ollama and any OpenAI-compatible server. Each
 //!   streams its plan into the parser, so actions start before the reply
 //!   ends, and dropping a reply cancels it at the provider.
+//! * [`decider`] is Tier 3's decision gate models: a bounded question
+//!   answered in one forward pass, every answer's probability read off one
+//!   token's log-probabilities (any instruct model behind llama.cpp,
+//!   Ollama, LM Studio or vLLM), or from the System One API (TypeSafe's
+//!   Jev, llama.cpp's native decision models) or OpenAI's Decisions API.
+//! * [`advisor`] wakes a frontier model only when a task is stuck (a
+//!   target failed twice, nothing changed twice, a "done" the check did
+//!   not bear out), within a strict per-task budget.
 //! * [`grounder`] is Tier 2's local grounding models: a described
 //!   target found on the masked screen by a small vision model (Deixis,
 //!   Holo) behind llama.cpp's server, with a catalog of pinned models
@@ -39,6 +47,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod advisor;
+pub mod decider;
 pub mod grounder;
 pub mod instant;
 pub mod live;
@@ -46,3 +56,4 @@ pub mod planner;
 pub mod skills;
 pub mod stream;
 pub mod voice;
+pub(crate) mod wire;

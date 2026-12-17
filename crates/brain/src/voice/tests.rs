@@ -130,6 +130,7 @@ fn result(status: BatchStatus) -> BatchResult {
             detail: None,
             aim: None,
             output: None,
+            risk: None,
         }],
         generation: 3,
         delta: None,
