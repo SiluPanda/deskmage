@@ -15,6 +15,8 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 
+use zeroize::Zeroize;
+
 /// Doubles per record written by `od_displays`.
 pub(crate) const DISPLAY_RECORD: usize = 8;
 
@@ -939,12 +941,15 @@ pub(crate) fn keychain_find(service: &str, account: &str) -> KeychainFind {
     match r {
         1 if !out.is_null() => {
             let n = usize::try_from(len).unwrap_or(0);
-            // SAFETY: the bridge malloc'd `out` with `n` initialized bytes.
-            let bytes = unsafe { std::slice::from_raw_parts(out, n) }.to_vec();
-            // SAFETY: the same `n` bytes, wiped before the buffer is freed
-            // (once, below); `od_free` is opaque, so the writes stay.
-            unsafe { std::ptr::write_bytes(out, 0, n) };
-            // SAFETY: `out` came from the bridge's malloc; freed once.
+            // SAFETY: the bridge malloc'd `out` with `n` initialized bytes,
+            // and nothing else refers to it.
+            let raw = unsafe { std::slice::from_raw_parts_mut(out, n) };
+            let bytes = raw.to_vec();
+            // Volatile writes, which no optimizer (LTO included) may drop,
+            // wipe the secret before the buffer goes back to the allocator.
+            raw.zeroize();
+            // SAFETY: `out` came from the bridge's malloc, `raw` is no
+            // longer used, and it is freed once.
             unsafe { od_free(out.cast()) };
             KeychainFind::Found(bytes)
         }
