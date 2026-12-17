@@ -15,6 +15,32 @@ use opendive_core::geometry::Rect;
 /// Path of the fixture bundle built by `build.rs`.
 pub const APP_PATH: &str = env!("OPENDIVE_FIXTURE_APP");
 
+/// The variable that turns the desktop tests off, set to the reason.
+pub const SKIP_DESKTOP_TESTS: &str = "OPENDIVE_SKIP_DESKTOP_TESTS";
+
+/// Whether a desktop test should end here, untested; if so, it says why.
+///
+/// The desktop tests drive the fixture's window through Accessibility,
+/// posted events and Screen Recording, play through the speaker, and hold
+/// latency budgets set on a real Mac. A hosted CI runner is a shared virtual
+/// Mac with no speaker, and its privacy grants are not this project's to
+/// make. CI sets `OPENDIVE_SKIP_DESKTOP_TESTS` to that reason, and each
+/// desktop test then prints `skipped: <reason>` and ends. Unset or empty (a
+/// Mac of one's own), every desktop test runs.
+pub fn skip_desktop_test() -> bool {
+    match skip_reason(std::env::var(SKIP_DESKTOP_TESTS).ok()) {
+        Some(why) => {
+            eprintln!("skipped: {why}");
+            true
+        }
+        None => false,
+    }
+}
+
+fn skip_reason(var: Option<String>) -> Option<String> {
+    var.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
 /// A running fixture.
 pub struct Fixture {
     child: Child,
@@ -152,5 +178,21 @@ impl Drop for Fixture {
         self.stdin.take();
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::skip_reason;
+
+    #[test]
+    fn only_a_stated_reason_skips_the_desktop_tests() {
+        assert_eq!(skip_reason(None), None);
+        assert_eq!(skip_reason(Some(String::new())), None);
+        assert_eq!(skip_reason(Some("  \n".into())), None);
+        assert_eq!(
+            skip_reason(Some(" a hosted runner has no speaker ".into())).as_deref(),
+            Some("a hosted runner has no speaker")
+        );
     }
 }

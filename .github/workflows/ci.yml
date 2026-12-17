@@ -1,0 +1,183 @@
+# Format, lint and test on macOS, Linux and Windows, then package for each.
+#
+# What each OS runs:
+# - macOS: everything except the desktop tests. Those drive a real window
+#   through Accessibility, posted events and Screen Recording, play through
+#   the speaker, and hold latency budgets set on a real Mac. A hosted runner
+#   is a shared virtual Mac with no speaker, so they print "skipped" here and
+#   run with `cargo test` on a Mac. To try them on the runner anyway, run this
+#   workflow by hand with "desktop" ticked.
+# - Linux and Windows: everything, and no test there needs a desktop. The
+#   Linux backend's tests talk to fake X and D-Bus servers. The Windows
+#   backend's are unit tests; here it also meets a real Windows, through
+#   `opendive doctor` and the daemon on a named pipe.
+# - The CDP tests start a headless Chrome on a throwaway profile wherever one
+#   is installed (every hosted runner has one).
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      desktop:
+        description: "Also run the macOS desktop tests (needs Accessibility, Screen Recording and a speaker)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # Line tables keep backtraces readable at a fraction of the disk.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  RUST_BACKTRACE: 1
+  # The toolchain this workspace was last checked with. Raise it on purpose:
+  # each release brings new lints, and lints are errors here.
+  RUST_TOOLCHAIN: "1.100.1"
+  # aws-lc-sys (under rustls) links its prebuilt assembly on Windows instead
+  # of assembling it with NASM, which the runner does not have.
+  AWS_LC_SYS_PREBUILT_NASM: "1"
+
+jobs:
+  check:
+    name: check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    steps:
+      - name: Keep line endings as committed
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - name: Rust ${{ env.RUST_TOOLCHAIN }}
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+          cargo --version
+
+      - name: Swift (the macOS bridge)
+        if: runner.os == 'macOS'
+        run: |
+          swift --version
+          xcrun --show-sdk-version
+
+      - name: A desktop font (the overlay tests draw text)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-dejavu-core
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Lint the bench as the CLI builds it (no test kit)
+        run: cargo clippy -p opendive-bench --lib --no-default-features --locked -- -D warnings
+
+      - name: Lint the packaging scripts
+        if: runner.os == 'Linux'
+        run: shellcheck --severity=warning scripts/*.sh
+
+      - name: Test
+        shell: bash
+        env:
+          OPENDIVE_SKIP_DESKTOP_TESTS: ${{ (runner.os == 'macOS' && !inputs.desktop) && 'a hosted runner is a shared virtual Mac with no speaker; run the desktop tests on a Mac' || '' }}
+        run: cargo test --workspace --locked --no-fail-fast
+
+      - name: Say what did not run
+        if: runner.os == 'macOS' && !inputs.desktop
+        run: echo "::notice title=macOS desktop tests::Skipped on this hosted runner (no speaker, shared virtual Mac). They run with cargo test on a Mac, or here with the workflow's desktop input."
+
+      - name: The demo, end to end
+        shell: bash
+        run: cargo run --locked -q -p opendive-cli --bin opendive -- demo --no-input
+
+  package:
+    name: package (${{ matrix.os }})
+    needs: check
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            files: |
+              target/package/OpenDive-*.dmg
+          - os: ubuntu-latest
+            files: |
+              target/package/opendive-*-linux-*.tar.gz
+          - os: windows-latest
+            files: |
+              target/package/opendive-*-windows-*.zip
+    steps:
+      - name: Keep line endings as committed
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - name: Rust ${{ env.RUST_TOOLCHAIN }}
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: The desktop-entry validator
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends desktop-file-utils
+
+      # Ad-hoc signed: set DEVELOPER_ID and NOTARY_PROFILE (from secrets) to ship.
+      - name: OpenDive.app and the disk image
+        if: runner.os == 'macOS'
+        run: scripts/package-macos.sh
+
+      - name: The tarball
+        if: runner.os == 'Linux'
+        run: scripts/package-linux.sh
+
+      # cl, unlike gcc and clang, cannot rewrite the paths C code records
+      # (aws-lc names its own source files). With the crates under a folder
+      # outside the user's, those paths name no one, and the script's check
+      # that the binary holds no home-folder path passes.
+      - name: The zip
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CARGO_HOME: ${{ runner.temp }}\cargo-home
+        run: scripts/package-windows.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opendive-${{ runner.os }}
+          path: ${{ matrix.files }}
+          if-no-files-found: error

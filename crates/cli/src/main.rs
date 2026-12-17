@@ -105,9 +105,9 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Serve the protocol on a Unix socket, driving this desktop: the
-    /// overlay and the Esc×2 kill switch come with it (and on macOS the
-    /// menu-bar item and the ⌃⌥Space command bar).
+    /// Serve the protocol on a private socket (a named pipe on Windows),
+    /// driving this desktop: the overlay and the Esc×2 kill switch come with
+    /// it (and on macOS the menu-bar item and the ⌃⌥Space command bar).
     Daemon {
         /// Drive the built-in simulated desktop instead of this one.
         #[arg(long)]

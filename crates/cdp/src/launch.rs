@@ -77,7 +77,16 @@ pub fn find_chrome() -> Option<PathBuf> {
         "/usr/bin/chromium",
         "/usr/bin/chromium-browser",
     ];
-    CANDIDATES.iter().map(PathBuf::from).find(|p| p.is_file())
+    // Windows: installed for the machine (64- or 32-bit), or for the user.
+    let windows = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(|dir| PathBuf::from(dir).join(r"Google\Chrome\Application\chrome.exe"));
+    CANDIDATES
+        .iter()
+        .map(PathBuf::from)
+        .chain(windows)
+        .find(|p| p.is_file())
 }
 
 /// Prefix of every profile directory a launch creates.

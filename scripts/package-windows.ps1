@@ -1,0 +1,206 @@
+<#
+.SYNOPSIS
+    Builds opendive for Windows and packs it into a zip.
+
+.DESCRIPTION
+    Output goes to target\package\opendive-<version>-windows-<arch>.zip. It holds
+    opendive.exe and the licences in one folder: unzip it anywhere, and put the
+    folder on PATH.
+
+    Every build is the same build. Its dependencies are --locked, and its target
+    directory is separate from development builds. The binary carries no debug
+    information, and no build-machine paths (checked).
+
+    Signing is a hook. Set OPENDIVE_SIGN to a command that signs one file, with
+    {file} where its path goes. For example, with a code-signing certificate in
+    the certificate store:
+
+        $env:OPENDIVE_SIGN = 'signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /a "{file}"'
+
+    The command runs in PowerShell, so a cmdlet works too. Afterwards the signature
+    must check out (Get-AuthenticodeSignature says Valid). Without OPENDIVE_SIGN
+    the binary is unsigned, and SmartScreen warns the first time it runs.
+
+.PARAMETER Bin
+    Package this opendive.exe instead of building one. It must be this version's
+    opendive, built for Windows.
+
+.EXAMPLE
+    scripts\package-windows.ps1
+#>
+[CmdletBinding()]
+param(
+    [string]$Bin
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+# A native command's exit code is read below, never thrown (PowerShell 7.3+).
+$PSNativeCommandUseErrorActionPreference = $false
+
+function Die([string]$Message) {
+    [Console]::Error.WriteLine("package-windows: $Message")
+    exit 1
+}
+
+function Step([string]$Message) {
+    Write-Host ''
+    Write-Host "==> $Message"
+}
+
+# PowerShell 5.1 runs only on Windows; 6 and later say where they run.
+if ($PSVersionTable.PSVersion.Major -ge 6 -and -not $IsWindows) {
+    Die 'this builds for Windows; run it on Windows'
+}
+
+$Root = Split-Path -Parent $PSScriptRoot
+Set-Location $Root
+
+$Version = $null
+$inPackage = $false
+foreach ($line in Get-Content (Join-Path $Root 'Cargo.toml')) {
+    if ($line -match '^\[workspace\.package\]') { $inPackage = $true; continue }
+    if ($line -match '^\[') { $inPackage = $false }
+    if ($inPackage -and $line -match '^version\s*=\s*"([^"]+)"') {
+        $Version = $Matches[1]
+        break
+    }
+}
+if (-not $Version) { Die 'no [workspace.package] version in Cargo.toml' }
+
+$Commit = 'unknown'
+if (Get-Command git -ErrorAction SilentlyContinue) {
+    # Windows PowerShell 5.1 turns a native command's redirected stderr into
+    # errors, which 'Stop' makes fatal; git's answer is in its exit code.
+    $ErrorActionPreference = 'Continue'
+    $head = git rev-parse --short=12 HEAD 2>$null
+    if ($LASTEXITCODE -eq 0 -and $head) {
+        $Commit = "$head".Trim()
+        git diff --quiet HEAD 2>$null
+        if ($LASTEXITCODE -ne 0) { $Commit = "$Commit-dirty" }
+    }
+    $ErrorActionPreference = 'Stop'
+}
+
+$Arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'aarch64' } else { 'x86_64' }
+$Out = Join-Path $Root 'target\package'
+New-Item -ItemType Directory -Force -Path $Out | Out-Null
+
+# ------------------------------------------------------------------ build
+if ($Bin) {
+    Step "packaging $Bin (not built here)"
+    if (-not (Test-Path -LiteralPath $Bin -PathType Leaf)) { Die "$Bin is not a file" }
+} else {
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { Die 'cargo not found' }
+    Step "building opendive $Version ($Commit) for $Arch"
+    $env:CARGO_TARGET_DIR = Join-Path $Out 'cargo'
+    # aws-lc-sys (under rustls) links its prebuilt assembly, so NASM is not needed.
+    if (-not $env:AWS_LC_SYS_PREBUILT_NASM) { $env:AWS_LC_SYS_PREBUILT_NASM = '1' }
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+    $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $HOME '.rustup' }
+    # Paths in panic messages are rewritten (the last matching prefix wins). With
+    # no debug information there is no PDB, and so no PDB path in the binary.
+    $env:CARGO_ENCODED_RUSTFLAGS = @(
+        "--remap-path-prefix=$HOME=/home",
+        "--remap-path-prefix=$cargoHome=/cargo",
+        "--remap-path-prefix=$rustupHome=/rustup",
+        "--remap-path-prefix=$Root=/opendive"
+    ) -join [char]0x1f
+    Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+    $env:CARGO_PROFILE_RELEASE_DEBUG = 'false'
+    $env:CARGO_PROFILE_RELEASE_STRIP = 'symbols'
+    cargo build --release --locked -p opendive-cli --bin opendive
+    if ($LASTEXITCODE -ne 0) { Die 'cargo build failed' }
+    $Bin = Join-Path $env:CARGO_TARGET_DIR 'release\opendive.exe'
+    if (-not (Test-Path -LiteralPath $Bin -PathType Leaf)) { Die "cargo did not produce $Bin" }
+
+    # Latin-1 maps each byte to one character, so a path stored as text is found.
+    $bytes = [System.IO.File]::ReadAllBytes($Bin)
+    $text = [System.Text.Encoding]::GetEncoding(28591).GetString($bytes)
+    foreach ($path in @($HOME, $Root)) {
+        $at = $text.IndexOf($path, [StringComparison]::OrdinalIgnoreCase)
+        if ($at -ge 0) {
+            $end = $text.IndexOf([char]0, $at)
+            if ($end -lt 0 -or $end - $at -gt 300) { $end = [math]::Min($text.Length, $at + 300) }
+            $found = $text.Substring($at, $end - $at)
+            [Console]::Error.WriteLine("  $found")
+            # gcc and clang rewrite the paths C code records; cl cannot, and
+            # aws-lc (under rustls) names its own source files.
+            if ($found.StartsWith($cargoHome, [StringComparison]::OrdinalIgnoreCase)) {
+                Die ("the binary names a file under $cargoHome (above), so it would publish that path. " +
+                    'The C compiler recorded it, and cl cannot rewrite such paths. Build with the ' +
+                    "crates in a folder outside your own, e.g. `$env:CARGO_HOME = 'C:\cargo'")
+            }
+            Die "the binary holds a build-machine path, $path (above); it would publish it"
+        }
+    }
+}
+
+Step 'checking that the binary runs'
+$said = & $Bin version
+if ($LASTEXITCODE -ne 0) { Die 'the binary does not run' }
+if (-not ("$said".StartsWith("opendive $Version "))) { Die "the binary is not opendive ${Version}: $said" }
+$doctor = (& $Bin doctor --json) -join "`n"
+if ($LASTEXITCODE -ne 0) { Die 'opendive doctor failed' }
+if (-not $doctor.Contains("`"$Version`"")) { Die "the doctor does not report version $Version" }
+Write-Host $said
+
+# ------------------------------------------------------------------ folder
+$Name = "opendive-$Version-windows-$Arch"
+$Stage = Join-Path $Out $Name
+if (Test-Path -LiteralPath $Stage) { Remove-Item -Recurse -Force -LiteralPath $Stage }
+New-Item -ItemType Directory -Path $Stage | Out-Null
+$Exe = Join-Path $Stage 'opendive.exe'
+Copy-Item -LiteralPath $Bin -Destination $Exe
+foreach ($f in 'LICENSE-MIT', 'LICENSE-APACHE', 'THIRD-PARTY-NOTICES.md') {
+    Copy-Item -LiteralPath (Join-Path $Root $f) -Destination $Stage
+}
+$notices = Join-Path $Stage 'THIRD-PARTY-NOTICES.md'
+if (-not (Select-String -LiteralPath $notices -SimpleMatch -Quiet -Pattern 'based in part on the work of the Independent JPEG Group')) {
+    Die 'the IJG notice is missing'
+}
+
+# ------------------------------------------------------------------ sign
+if ($env:OPENDIVE_SIGN) {
+    Step 'signing'
+    if (-not $env:OPENDIVE_SIGN.Contains('{file}')) { Die 'OPENDIVE_SIGN must say where the file goes: {file}' }
+    $global:LASTEXITCODE = 0
+    Invoke-Expression $env:OPENDIVE_SIGN.Replace('{file}', $Exe)
+    if ($LASTEXITCODE -ne 0) { Die "the signing command failed (exit $LASTEXITCODE)" }
+    $sig = Get-AuthenticodeSignature -LiteralPath $Exe
+    if ($sig.Status -ne 'Valid') { Die "the signature is $($sig.Status): $($sig.StatusMessage)" }
+    $Signed = "by $($sig.SignerCertificate.Subject)"
+    $said = & $Exe version
+    if ($LASTEXITCODE -ne 0) { Die 'the signed binary does not run' }
+} else {
+    Step 'not signing (set OPENDIVE_SIGN to sign: SmartScreen warns about unsigned downloads)'
+    $Signed = 'no'
+}
+
+# ------------------------------------------------------------------ zip
+Step 'making the zip'
+$Zip = Join-Path $Out "$Name.zip"
+if (Test-Path -LiteralPath $Zip) { Remove-Item -Force -LiteralPath $Zip }
+Compress-Archive -Path $Stage -DestinationPath $Zip
+Remove-Item -Recurse -Force -LiteralPath $Stage
+
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$archive = [System.IO.Compression.ZipFile]::OpenRead($Zip)
+try {
+    # Windows PowerShell 5.1 writes `\` in entry names, PowerShell 7 writes `/`.
+    $entries = @($archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
+} finally {
+    $archive.Dispose()
+}
+foreach ($f in 'opendive.exe', 'LICENSE-MIT', 'LICENSE-APACHE', 'THIRD-PARTY-NOTICES.md') {
+    if ($entries -notcontains "$Name/$f") { Die "the zip is missing $f" }
+}
+
+# ------------------------------------------------------------------ report
+$hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Zip).Hash.ToLowerInvariant()
+$size = [math]::Round((Get-Item -LiteralPath $Zip).Length / 1MB, 1)
+Step 'done'
+Write-Host "zip:     $Zip ($size MB)"
+Write-Host "sha256:  $hash"
+Write-Host "signed:  $Signed"
+Write-Host "install: unzip it, and put the $Name folder on your PATH"

@@ -1,6 +1,7 @@
 # opendive
 
-A fast, local, open-source runtime for agents that use your Mac.
+A fast, local, open-source runtime for agents that use your computer: macOS first, with
+Linux and Windows backends.
 
 An agent (a voice assistant, an LLM planner, an MCP client) asks opendive what is on
 screen and gets a compact list of elements, each with a token like `s12:4`. It then
@@ -18,21 +19,21 @@ step, reporting each step as it finishes.
 It is a single Rust workspace plus a thin Swift bridge for the macOS APIs. There is no
 Python and no Electron.
 
-> **Status: Phase 2 of 4, awaiting review.** Phase 1 runs the engine, protocol and
-> safety layer on this Mac and in a real Chrome. `opendive daemon` brings them
-> together with the menu-bar item, the ⌃⌥Space command bar and the Esc×2 kill switch,
-> packaged as `OpenDive.app`. Phase 2 adds full-duplex voice:
+> **v0.1.0.** On macOS (Apple Silicon, macOS 14 or later), every layer is tested on a
+> real Mac:
 >
-> - echo-cancelled audio (VoiceProcessingIO). After a barge-in the model's voice is
->   silent at the speaker within 19.7 ms (p95, measured on this Mac);
-> - live model clients for Gemini Live and OpenAI Realtime, and streaming turn-based
->   planners (OpenAI, Anthropic, Gemini, Ollama, any OpenAI-compatible server);
-> - aim verification: a named target is found on screen, never taken from a model's
->   pixels;
-> - `opendive voice`, which ties them together.
+> - the engine and the safety layer;
+> - the Swift bridge: accessibility, input, capture, OCR and the overlay;
+> - full-duplex voice with echo cancellation;
+> - the browser fast path over DevTools;
+> - the menu-bar app.
 >
-> Notarization waits for Developer ID credentials. See [PLAN.md](PLAN.md) for the
-> roadmap.
+> The Linux and Windows backends implement every platform trait. They are
+> cross-compiled from a Mac and unit-tested, but neither has run on a real desktop yet:
+> [PLATFORMS.md](PLATFORMS.md) lists what is waiting. The
+> [CI workflow](.github/workflows/ci.yml) lints, tests and packages on all three. The
+> macOS app is not notarized until there are Developer ID credentials.
+> [PLAN.md](PLAN.md) has the roadmap.
 
 ## What works today
 
@@ -40,7 +41,7 @@ Python and no Electron.
 |---|---|
 | `opendive-core` | **Phases 0–3.** Everything that decides or acts on the screen: the protocol v1.1 state machine, the micro-batch runner and the safety layer. See [Inside opendive-core](#inside-opendive-core). |
 | `opendive-bench` | **Phases 0–3.** A deterministic simulated desktop and synthetic audio. It runs the 6-clock benchmark, the endpointing sweeps and the Phase 3 scenarios that write [BENCHMARKS.md](BENCHMARKS.md), and, with `--device`, measures the real backends on this Mac. |
-| `opendive-cli` | **Working.** The `opendive` binary: `doctor`, `check`, `firewall`, `run`, `task`, `daemon`, `voice`, `models`, `decide`, `playbook`, and `mcp`, an MCP server in front of the daemon. `daemon`, `run`, `task` and `voice` drive this Mac, Linux or Windows desktop (or, with `--sim`, the simulated desktop). |
+| `opendive-cli` | **Working.** The `opendive` binary: `demo`, `doctor`, `check`, `firewall`, `run`, `task`, `daemon`, `voice`, `models`, `decide`, `playbook`, and `mcp`, an MCP server in front of the daemon. `daemon`, `run`, `task` and `voice` drive this Mac, Linux or Windows desktop (or, with `--sim`, the simulated desktop). |
 | `opendive-brain` | **Phases 2–3.** The Tier 0 grammar turns 33 kinds of command ("scroll down a lot", "new tab", "open github.com", "press command shift t") into actions in microseconds, with no model call. It also tells a partial transcript whether to keep listening. A streaming plan parser runs each action the moment its JSON object closes, and is chunking-invariant (property-tested). Streaming turn-based planners: OpenAI, Anthropic, Gemini, Ollama, and any OpenAI-compatible server. Live model clients: `gemini-4-live` (BidiGenerateContent, with session resumption, GoAway handling and context compression) and `gpt-realtime-2.1`. The voice session joins a live model to the engine: barge-in, tool calls with masked screenshots, and instant commands that run once. A [SKILL.md](https://agentskills.io/specification) loader with progressive disclosure, which never reads outside a skill's directory. Phase 3: local grounding models (Deixis, Holo) that find described targets on the masked screen, behind llama.cpp's server, from a catalog of pinned models that are downloaded only on request. A 1-pass decision gate: bounded questions answered by one forward pass, with exact probabilities from log-probabilities (llama.cpp, Ollama, LM Studio, vLLM), the System One API (TypeSafe's Jev, llama.cpp's decision models) or OpenAI's Decisions API, and per-question temperature calibration (ECE, Brier, log loss). Advisor escalation to a frontier model, only when a task is stuck, within a strict budget. Tasks run down the cascade: a playbook, else the planner, with each "done" checked. A transcript with word timings earns the quick pause. |
 | `opendive-platform-macos` | **Phase 2, tested on real macOS.** The Swift 6.3 bridge. Accessibility snapshots and semantic actions. Input scoped to one app and tagged as synthetic. The event-tap kill switch and mouse yield. ScreenCaptureKit capture that blacks out secure fields before the pixels leave it. Vision OCR. The click-through overlay with its review card. Voice audio through VoiceProcessingIO (echo cancellation, noise suppression), with playback that a barge-in silences. The keychain, read-only, for API keys. |
 | `opendive-cdp` | **Phase 2, tested on Chrome 159.** A live DevTools client and page backend: accessibility snapshots, hit-tested trusted clicks, text input, and keys (Return, Tab, shortcuts) as DevTools key events, never OS input. A browser-wide backend follows the tab the user is looking at; its refs name their tab, and a tab switch voids them. Page events void refs in wire order, before any reply that came after them is handled. It attaches only to a validated loopback endpoint the user turned on, or to a disposable headless Chrome that it launches with a temporary profile. |
@@ -93,13 +94,24 @@ Python and no Electron.
 - API keys from the environment or the keychain, held in memory only.
 - 6-clock telemetry.
 
+## Install
+
+There are no published binaries yet. Build from source, or package for your OS with
+the scripts in [Packaging](#packaging). CI runs the same scripts.
+
+Every OS needs Rust 1.94.1 or later ([rustup](https://rustup.rs)) and a C compiler, for
+the TLS library (aws-lc):
+
+| OS | also needed | package it | install it |
+|---|---|---|---|
+| macOS 14 or later, Apple Silicon | the Swift 6.3 toolchain. The Command Line Tools are enough; Xcode is not needed. | `scripts/package-macos.sh`: `OpenDive.app` and a disk image | open the disk image and drag OpenDive to Applications |
+| Linux, X11 or Wayland | nothing to link: no `-dev` packages, no `cmake` | `scripts/package-linux.sh`: a tarball, and an AppImage if `appimagetool` is installed | `tar -xzf opendive-*-linux-*.tar.gz -C ~/.local --strip-components=1` |
+| Windows 10 1809 or later | the MSVC build tools (Visual Studio Build Tools, C++ workload), and NASM unless `AWS_LC_SYS_PREBUILT_NASM=1` is set (the script sets it) | `scripts\package-windows.ps1`: a zip | unzip it, and put its folder on your `PATH` |
+
+The Linux tarball installs `~/.local/bin/opendive`, its icon, and an app-launcher entry
+that starts the daemon in a terminal (its other action runs the demo).
+
 ## Quick start
-
-You need:
-
-- macOS 14 or later;
-- Rust 1.94.1 or later (the official Anthropic SDK needs it);
-- the Swift 6.3 toolchain. The Command Line Tools are enough; Xcode is not needed.
 
 ```sh
 cargo build --release
@@ -109,7 +121,7 @@ echo '[{"op":"press","target":{"label":"New Note"}}]' \
   | ./target/release/opendive run --sim          # run a batch on the simulated desktop
 ./target/release/opendive firewall '{"op":"key","combo":"Return"}' \
   --app com.apple.Terminal --terminal-line 'rm -rf ~'   # → RED
-./target/release/opendive daemon                 # drive this Mac (⌃⌥Space: command bar)
+./target/release/opendive daemon                 # drive this desktop (macOS: ⌃⌥Space, command bar)
 ./target/release/opendive daemon --sim --socket /path/to/private-dir/d.sock
 ```
 
@@ -126,15 +138,27 @@ number it prints is measured as it runs, and every claim it makes is checked:
 It needs no key, no permission and no network, and never touches your screen,
 keyboard or sound. `opendive demo aim` runs one act.
 
-`opendive daemon` needs Accessibility, Input Monitoring (for the kill switch, which it
-does not run without) and Screen Recording (`--no-capture` runs without it, minus
-frame-diff waits). macOS grants these to the app that starts opendive, such as your
-terminal. `opendive doctor` shows what is missing. To include a Chromium browser's
-pages, turn on its remote debugging and pass `--cdp auto` or `--cdp <user-data-dir>`.
-opendive never turns debugging on itself.
+On macOS, `opendive daemon` needs three permissions:
 
-The daemon speaks newline-delimited JSON over a Unix socket that only your user can
-reach. [PROTOCOL.md](PROTOCOL.md) documents every message.
+- Accessibility;
+- Input Monitoring, for the kill switch. The daemon does not run without it.
+- Screen Recording. `--no-capture` runs without it, minus frame-diff waits.
+
+macOS grants these to the app that starts opendive, such as your terminal. Linux and
+Windows have no such grants:
+
+- On Wayland, the desktop asks once a session, and the kill switch reads the keyboard
+  only with membership of the `input` group.
+- On Windows, apps running as administrator stay out of reach.
+
+`opendive doctor` shows what is missing on each OS, and [PLATFORMS.md](PLATFORMS.md)
+explains each check.
+
+To include a Chromium browser's pages, turn on its remote debugging and pass
+`--cdp auto` or `--cdp <user-data-dir>`. opendive never turns debugging on itself.
+
+The daemon speaks newline-delimited JSON over a Unix socket (on Windows, a named pipe)
+that only your user can reach. [PROTOCOL.md](PROTOCOL.md) documents every message.
 
 ### Talking to it
 
@@ -349,13 +373,53 @@ breaks.
 
 - **Esc×2 is an instant kill switch.** Pressing Esc twice stops the running batch and
   releases every held key and mouse button before the handler returns. The offline
-  benchmark measures p90 32 µs against the 5 ms gate. Input then stays fused until a
+  benchmark measures p90 38 µs against the 5 ms gate. Input then stays fused until a
   human re-arms opendive.
 - **The human always wins the mouse.** Moving the physical mouse while the agent is
   driving makes it let go and pause.
 - **The human always wins the conversation.** Speaking over the agent silences it and
   stops its running actions, so you can steer. A single Esc silences it on the event
   tap's own thread, before anything else hears of the key.
+
+## How it compares
+
+Screenshot-loop and video-stream agents show a model the screen and act where it
+points. opendive starts from what the OS already knows: the accessibility tree and, in a
+browser, DevTools. Pixels come in for three things only, always with secure fields
+blacked out:
+
+- to tell when the screen has settled;
+- to read text that has no accessible name;
+- to find targets that only a picture shows.
+
+[PLAN.md](PLAN.md) compares this design with OpenAI Skydive and the open-source
+alternatives. In numbers ([BENCHMARKS.md](BENCHMARKS.md) has the details):
+
+| | opendive | for reference |
+|---|---|---|
+| instant command, end of speech → first action | 314 ms (simulator, p50) | 878 ms, Freefall's published figure |
+| speech endpoint in a quiet room | 311 ms (simulator, p50) | 542 ms, Freefall's published figure |
+| a semantic click on a real Mac, the whole batch | 13 ms (p90) | |
+| a two-step browser form, one batch | 28 ms (p90) | |
+| a named target the model's point misses by 240–440 pt | 20/20 on target | 0/20 acting on the point |
+| one edit to 12 notes | 1 tool call, 70.5 ms | 36 GUI actions, 614.6 ms |
+
+The reference figures are another project's published numbers, not re-measured here.
+opendive's voice figures come from a simulator with modelled platform latencies and
+synthetic audio, so treat the ratios as indicative.
+
+**Not there yet:**
+
+- Linux and Windows have not run on a real desktop.
+- Voice needs a live model in the cloud (Gemini Live or OpenAI Realtime) and your key.
+  There is no local speech path yet. Planning can be local (Ollama, or any
+  OpenAI-compatible server).
+- The local grounding and decision models run behind a llama.cpp server that you
+  install. Their weights download only when you ask, and the benchmarks use stand-ins
+  for them.
+- No task-success benchmark (such as OSWorld) has been run. The numbers here are
+  latencies, plus counts from scripted scenarios on the simulator.
+- The macOS app is not notarized yet, so Gatekeeper refuses it on other Macs.
 
 ## Benchmarks
 
@@ -387,7 +451,7 @@ network, keys or weights). From the last run:
 | playbook ("find my Trip ideas note") | 2 planner calls, 4595 tokens | no model call, 0 tokens: 6.8× faster end to end with a modeled 600 ms per planner call; equal on the simulator alone |
 | "done" check and advisor (3 tasks) | the advisor on all 9 turns | 3 advisor calls, none in the task that went to plan; the stuck task stopped at its budget (2 of 2) |
 | aim on canvas text, the point 240–440 pt off | 0/20 on target | 20/20 by name, by on-device text, or by a grounding model (a stand-in); about 4 ms more to find the target |
-| one edit to 12 notes | 36 GUI actions, 600 ms | 1 tool call, 64 ms (9×); 83% of it is flushing each file to the SSD |
+| one edit to 12 notes | 36 GUI actions, 614.6 ms | 1 tool call, 70.5 ms (9×); 87% of it is flushing each file to the SSD |
 
 `--device` measures the real backends on a Mac instead. It acts only on
 `OpenDiveFixture` and a disposable headless Chrome, and plays only silence:
@@ -409,7 +473,13 @@ On an M4 with a 60 Hz display:
 
 BENCHMARKS.md has the full tables.
 
-## Building the app
+## Packaging
+
+Each script builds with locked dependencies, in its own target directory. Each refuses to
+package a binary that holds a path from the build machine, and checks that the binary
+runs and reports its version.
+
+### macOS
 
 ```sh
 scripts/package-macos.sh
@@ -429,8 +499,39 @@ This builds `target/package/OpenDive.app` and `OpenDive-<version>.dmg`.
     privacy grants across rebuilds.
 
   The script's header explains each setting.
-- **The build.** It uses locked dependencies and its own target directory, and
-  refuses to package a binary that holds a path from the build machine.
+
+### Linux
+
+```sh
+scripts/package-linux.sh
+```
+
+This builds `target/package/opendive-<version>-linux-<arch>.tar.gz`, laid out like a
+prefix:
+
+- `bin/opendive`;
+- a desktop entry and an icon, under `share/`;
+- the licences, under `share/doc/opendive/`.
+
+With `appimagetool` installed (or named by `APPIMAGETOOL`), it also makes an AppImage
+that is the `opendive` command: `./OpenDive-<version>-x86_64.AppImage demo`. The script
+never downloads anything.
+
+### Windows
+
+```powershell
+scripts\package-windows.ps1
+```
+
+This builds `target\package\opendive-<version>-windows-<arch>.zip`, holding
+`opendive.exe` and the licences.
+
+- **Signing.** Set `OPENDIVE_SIGN` to a command that signs one file, with `{file}` where
+  its path goes, for example a `signtool sign` line. The script checks the signature
+  afterwards. Unsigned, the zip makes SmartScreen warn on first run.
+- **Paths.** C code (aws-lc) records the paths of its own source files, and MSVC, unlike
+  gcc and clang, cannot rewrite them. Keep the crates outside your user folder
+  (`$env:CARGO_HOME = 'C:\cargo'`), or the script stops and says why. CI does the same.
 
 ## Development
 
@@ -438,14 +539,22 @@ This builds `target/package/OpenDive.app` and `OpenDive-<version>.dmg`.
 cargo test --workspace
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --all --check
+scripts/xcheck.sh x86_64-unknown-linux-gnu   # type-check and lint for another OS
+scripts/xcheck.sh x86_64-pc-windows-msvc
 ```
+
+[CI](.github/workflows/ci.yml) runs the first three on macOS, Linux and Windows, then
+packages for each. A hosted Mac runner is a shared virtual Mac with no speaker, so there
+the macOS desktop tests (a real window, real input, the speaker) print `skipped`. Set
+`OPENDIVE_SKIP_DESKTOP_TESTS` to a reason to skip them the same way anywhere.
 
 `crates/bench/tests/workspace_policy.rs` enforces two project rules:
 
 - **No blind sleeps.** No `sleep(` anywhere outside the simulator. A deadline raced
   against an event (`sleep_until` in a `select!`) is allowed.
-- **`unsafe` is confined.** It may appear only in `crates/platform-macos/src/ffi.rs`,
-  and every block there needs a `SAFETY:` comment.
+- **`unsafe` is confined.** It may appear only in the FFI modules: the macOS backend's
+  `ffi.rs` and the Windows backend's `ffi/` modules. Every block there needs a `SAFETY:`
+  comment, and every `unsafe fn` a `# Safety` section.
 
 ## License
 

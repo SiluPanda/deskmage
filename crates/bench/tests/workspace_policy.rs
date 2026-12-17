@@ -34,11 +34,13 @@ fn all_rust_files() -> Vec<PathBuf> {
     out
 }
 
+/// A path relative to the workspace, with `/` between its parts on every
+/// OS, so it compares with the paths written in this file.
 fn rel(p: &Path) -> String {
     p.strip_prefix(workspace())
         .unwrap()
         .to_string_lossy()
-        .into_owned()
+        .replace('\\', "/")
 }
 
 /// Lines with `//` comments removed (good enough here: the patterns below

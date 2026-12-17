@@ -12,7 +12,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use opendive_mcp::client::{Client, ClientOptions};
-use opendive_platform_macos::fixture::Fixture;
+use opendive_platform_macos::fixture::{Fixture, skip_desktop_test};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -134,6 +134,9 @@ impl Session {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_daemon_drives_a_real_app_and_waits_for_a_human_at_red() {
+    if skip_desktop_test() {
+        return;
+    }
     let mut f = Fixture::launch(140.0, 180.0, &["--no-banner"]).unwrap();
     let mut d = daemon(f.pid).await;
     let mut s = Session::open(&d.socket).await;

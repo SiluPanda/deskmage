@@ -84,6 +84,9 @@ mod macos {
     }
 
     pub fn main() {
+        if opendive_platform_macos::fixture::skip_desktop_test() {
+            return;
+        }
         let o = MacOverlay::shared();
         let events = Events(o.events());
         let worker = std::thread::spawn(move || {

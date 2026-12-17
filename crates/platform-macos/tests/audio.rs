@@ -16,6 +16,7 @@ use std::time::Duration;
 use opendive_core::audio::{MODEL_OUTPUT_RATE, measure_flushes, playback};
 use opendive_core::platform::{AudioConfig, AudioSink, MicAccess, PlatformAudio, PlatformError};
 use opendive_platform_macos::audio::MacAudio;
+use opendive_platform_macos::fixture::skip_desktop_test;
 use tokio::time::timeout;
 
 fn summary(ns: &[u64]) -> String {
@@ -34,6 +35,9 @@ fn summary(ns: &[u64]) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_flush_silences_the_speaker_within_30_ms() {
+    if skip_desktop_test() {
+        return;
+    }
     let audio = MacAudio::new();
     let (mut w, r, ctl) = playback(MODEL_OUTPUT_RATE, 4096);
     let stream = audio
@@ -59,6 +63,9 @@ async fn a_flush_silences_the_speaker_within_30_ms() {
 
 #[test]
 fn output_mute_is_read_and_set_idempotently() {
+    if skip_desktop_test() {
+        return;
+    }
     let audio = MacAudio::new();
     match audio.output_muted() {
         Ok(muted) => {

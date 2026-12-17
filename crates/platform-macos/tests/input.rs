@@ -21,7 +21,7 @@ use opendive_core::platform::{
 use opendive_core::snapshot::Role;
 use opendive_core::sovereignty::{AbortCause, RawInputKind};
 use opendive_platform_macos::ax::MacAccessibility;
-use opendive_platform_macos::fixture::Fixture;
+use opendive_platform_macos::fixture::{Fixture, skip_desktop_test};
 use opendive_platform_macos::input::{ESCAPE, MacInput, post_untagged_key};
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -35,6 +35,9 @@ fn key_line(dir: &str, code: u16, synthetic: bool) -> String {
 
 #[test]
 fn posted_events_carry_the_tag_and_untagged_ones_do_not() {
+    if skip_desktop_test() {
+        return;
+    }
     let mut f = Fixture::launch(40.0, 60.0, &["--no-banner"]).unwrap();
     let input = MacInput::scoped_to(f.pid);
     // 'a' is key code 0.
@@ -72,6 +75,9 @@ fn posted_events_carry_the_tag_and_untagged_ones_do_not() {
 /// Unaddressed, AppKit would hit-test the window's top-left corner.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_click_posted_to_one_app_lands_on_the_control_under_the_point() {
+    if skip_desktop_test() {
+        return;
+    }
     let mut f = Fixture::launch(80.0, 120.0, &["--no-banner"]).unwrap();
     let ax = MacAccessibility::scoped_to(f.pid);
     let s = &ax.snapshot(&visible()).await.unwrap()[0];
@@ -113,6 +119,9 @@ async fn a_click_posted_to_one_app_lands_on_the_control_under_the_point() {
 /// AppKit counts the other way, so the app sees the deltas negated.
 #[tokio::test(flavor = "multi_thread")]
 async fn scroll_deltas_follow_the_dom_convention() {
+    if skip_desktop_test() {
+        return;
+    }
     let f = Fixture::launch(120.0, 160.0, &["--no-banner"]).unwrap();
     let input = MacInput::scoped_to(f.pid);
     let inside = Point::new(f.frame.x + f.frame.w / 2.0, f.frame.y + f.frame.h / 2.0);
@@ -132,6 +141,9 @@ async fn scroll_deltas_follow_the_dom_convention() {
 
 #[test]
 fn the_tap_reports_physical_and_synthetic_events_apart() {
+    if skip_desktop_test() {
+        return;
+    }
     let f = Fixture::launch(40.0, 60.0, &["--no-banner"]).unwrap();
     let input = MacInput::scoped_to(f.pid);
     let (tx, rx) = channel();
@@ -161,6 +173,9 @@ fn the_tap_reports_physical_and_synthetic_events_apart() {
 /// The production path: `Engine::guard_physical_input` over the real tap.
 #[tokio::test(flavor = "multi_thread")]
 async fn physical_double_escape_releases_held_keys_and_latches() {
+    if skip_desktop_test() {
+        return;
+    }
     let mut f = Fixture::launch(40.0, 60.0, &["--no-banner"]).unwrap();
     let (engine, _ax) = engine_for(f.pid, Arc::new(MacInput::scoped_to(f.pid)));
     let _guard = engine.guard_physical_input().expect("Input Monitoring");
@@ -227,6 +242,9 @@ async fn physical_double_escape_releases_held_keys_and_latches() {
 /// the tap → every held key released at the OS.
 #[tokio::test(flavor = "multi_thread")]
 async fn kill_switch_latency_on_the_real_tap() {
+    if skip_desktop_test() {
+        return;
+    }
     let mut f = Fixture::launch(40.0, 60.0, &["--no-banner"]).unwrap();
     let mut release_us = Vec::new();
     let mut tap_to_release_us = Vec::new();

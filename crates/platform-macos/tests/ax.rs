@@ -14,12 +14,15 @@ use opendive_core::events::{AxNotification, UiEventKind};
 use opendive_core::platform::{ElementOp, PlatformAccessibility, PlatformError};
 use opendive_core::snapshot::{ElementSource, Role, TokenError};
 use opendive_platform_macos::ax::{self, MacAccessibility};
-use opendive_platform_macos::fixture::Fixture;
+use opendive_platform_macos::fixture::{Fixture, skip_desktop_test};
 
 const WAIT: Duration = Duration::from_secs(5);
 
 #[tokio::test(flavor = "multi_thread")]
 async fn snapshot_sees_every_control_with_its_role_and_label() {
+    if skip_desktop_test() {
+        return;
+    }
     let f = Fixture::launch(0.0, 30.0, &["--no-banner"]).unwrap();
     let ax = MacAccessibility::scoped_to(f.pid);
     let snaps = ax.snapshot(&visible()).await.unwrap();
@@ -65,6 +68,9 @@ async fn snapshot_sees_every_control_with_its_role_and_label() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn secure_field_values_never_cross_into_opendive() {
+    if skip_desktop_test() {
+        return;
+    }
     let mut f = Fixture::launch(0.0, 30.0, &["--no-banner"]).unwrap();
     f.send("set-password hunter2-correct-horse");
     assert!(
@@ -87,6 +93,9 @@ async fn secure_field_values_never_cross_into_opendive() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn press_is_semantic_and_reaches_the_app_without_pointer_events() {
+    if skip_desktop_test() {
+        return;
+    }
     let mut f = Fixture::launch(0.0, 30.0, &["--no-banner"]).unwrap();
     let ax = MacAccessibility::scoped_to(f.pid);
     let s = &ax.snapshot(&visible()).await.unwrap()[0];
@@ -106,6 +115,9 @@ async fn press_is_semantic_and_reaches_the_app_without_pointer_events() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn focus_set_value_and_insert_text_edit_the_real_field() {
+    if skip_desktop_test() {
+        return;
+    }
     let mut f = Fixture::launch(0.0, 30.0, &["--no-banner"]).unwrap();
     let ax = MacAccessibility::scoped_to(f.pid);
     let s = &ax.snapshot(&visible()).await.unwrap()[0];
@@ -140,6 +152,9 @@ async fn focus_set_value_and_insert_text_edit_the_real_field() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_destroyed_element_reads_as_gone() {
+    if skip_desktop_test() {
+        return;
+    }
     let mut f = Fixture::launch(0.0, 30.0, &["--no-banner"]).unwrap();
     let ax = MacAccessibility::scoped_to(f.pid);
     f.send("add-row Temporary");
@@ -155,6 +170,9 @@ async fn a_destroyed_element_reads_as_gone() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn hit_test_finds_the_element_under_a_point() {
+    if skip_desktop_test() {
+        return;
+    }
     // A spot no other test's fixture overlaps.
     let f = Fixture::launch(950.0, 480.0, &["--no-banner"]).unwrap();
     let ax = MacAccessibility::scoped_to(f.pid);
@@ -171,6 +189,9 @@ async fn hit_test_finds_the_element_under_a_point() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn notifications_arrive_and_invalidate_tokens() {
+    if skip_desktop_test() {
+        return;
+    }
     let mut f = Fixture::launch(0.0, 30.0, &["--no-banner"]).unwrap();
     let (engine, ax) = default_engine(f.pid);
     assert_eq!(ax::watched_pids(&ax), vec![f.pid]);
@@ -224,6 +245,9 @@ async fn notifications_arrive_and_invalidate_tokens() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn semantic_click_through_the_engine_meets_the_40_ms_gate() {
+    if skip_desktop_test() {
+        return;
+    }
     let mut f = Fixture::launch(0.0, 30.0, &["--no-banner"]).unwrap();
     let (engine, _ax) = default_engine(f.pid);
     engine.observe().await.unwrap();
@@ -264,6 +288,9 @@ async fn semantic_click_through_the_engine_meets_the_40_ms_gate() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn app_identity_does_not_depend_on_launch_services() {
+    if skip_desktop_test() {
+        return;
+    }
     // A plain process (this test binary) is unknown to LaunchServices: its
     // identity comes from its executable instead.
     let me = std::process::id() as i32;
@@ -292,6 +319,9 @@ async fn app_identity_does_not_depend_on_launch_services() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_field_is_targeted_by_the_caption_it_shares_its_label_with() {
+    if skip_desktop_test() {
+        return;
+    }
     let mut f = Fixture::launch(0.0, 30.0, &["--no-banner"]).unwrap();
     let (engine, _ax) = default_engine(f.pid);
     let snap = engine.observe().await.unwrap();

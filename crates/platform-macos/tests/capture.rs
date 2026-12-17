@@ -17,7 +17,7 @@ use opendive_core::privacy::SecureFieldMask;
 use opendive_core::snapshot::SnapshotRegistry;
 use opendive_platform_macos::ax::secure_field_rects;
 use opendive_platform_macos::capture::{MacCapture, OcrLevel, recognize};
-use opendive_platform_macos::fixture::Fixture;
+use opendive_platform_macos::fixture::{Fixture, skip_desktop_test};
 use std::sync::{Arc, Mutex};
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -36,6 +36,9 @@ fn inner(r: Rect, by: f64) -> Rect {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn secure_field_pixels_are_black_even_with_an_empty_caller_mask() {
+    if skip_desktop_test() {
+        return;
+    }
     let mut f = Fixture::launch(300.0, 80.0, &["--no-banner"]).unwrap();
     f.send("set-password hunter2-correct-horse");
     assert!(
@@ -95,6 +98,9 @@ async fn secure_field_pixels_are_black_even_with_an_empty_caller_mask() {
 /// in the same region. A window that is gone stops the capture.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_window_capture_looks_up_only_its_own_apps_secure_fields() {
+    if skip_desktop_test() {
+        return;
+    }
     let a = Fixture::launch(300.0, 80.0, &["--no-banner"]).unwrap();
     let b = Fixture::launch(340.0, 120.0, &["--no-banner"]).unwrap();
     assert!(
@@ -130,6 +136,9 @@ async fn a_window_capture_looks_up_only_its_own_apps_secure_fields() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn ocr_reads_the_caption_but_never_the_password() {
+    if skip_desktop_test() {
+        return;
+    }
     let mut f = Fixture::launch(300.0, 80.0, &["--no-banner"]).unwrap();
     f.send("set-password Swordfish4242");
     assert!(
@@ -185,6 +194,9 @@ async fn ocr_reads_the_caption_but_never_the_password() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_luma_stream_sees_changes_and_settles() {
+    if skip_desktop_test() {
+        return;
+    }
     let mut f = Fixture::launch(300.0, 80.0, &["--no-banner"]).unwrap();
     let router = router();
     let mut rx = router.bus().subscribe();
@@ -248,6 +260,9 @@ async fn the_luma_stream_sees_changes_and_settles() {
 /// settles while it keeps moving, and a real change elsewhere still shows.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_animated_banner_is_suppressed_and_real_changes_still_show() {
+    if skip_desktop_test() {
+        return;
+    }
     let mut f = Fixture::launch(300.0, 80.0, &[]).unwrap();
     let router = router();
     let mut rx = router.bus().subscribe();
@@ -336,6 +351,9 @@ async fn an_animated_banner_is_suppressed_and_real_changes_still_show() {
 /// window keeps producing quiet frames at the stream's rate.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_still_window_keeps_producing_quiet_frames() {
+    if skip_desktop_test() {
+        return;
+    }
     let f = Fixture::launch(300.0, 80.0, &["--no-banner"]).unwrap();
     let router = router();
     let mut rx = router.bus().subscribe();
