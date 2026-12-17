@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use common::percentile;
 use opendive_core::events::{EventRouter, UiEventKind};
 use opendive_core::frame::FramePipeline;
-use opendive_core::geometry::Rect;
+use opendive_core::geometry::{Point, Rect};
 use opendive_core::platform::PlatformError;
 use opendive_core::platform::{CaptureConfig, PlatformCapture};
 use opendive_core::privacy::SecureFieldMask;
@@ -257,11 +257,26 @@ async fn an_animated_banner_is_suppressed_and_real_changes_still_show() {
         .expect("Screen Recording is granted");
 
     // Until learned, the banner shows as change; then frames go quiet even
-    // though the banner is still animating underneath.
+    // though the banner is still animating underneath. Learned means the
+    // busy region spans the stripe's whole track: quiet frames alone come
+    // halfway through its first pass, and the stripe then jumps back to the
+    // start of its track, to tiles this stream may never have seen move
+    // (whether it has depends on where the stripe was when capture began).
+    let spans_banner = |busy: &[Rect]| {
+        let y = f.banner.center().y;
+        let mut x = f.banner.x + 4.0;
+        while x < f.banner.max_x() - 4.0 {
+            if !busy.iter().any(|r| r.contains(Point::new(x, y))) {
+                return false;
+            }
+            x += 8.0;
+        }
+        true
+    };
     let t0 = Instant::now();
     let (mut frames, mut quiet_run, mut raw_while_quiet) = (0u32, 0u32, 0u32);
     let deadline = Instant::now() + Duration::from_secs(10);
-    while quiet_run < 6 {
+    while quiet_run < 6 || !spans_banner(&router.busy_rects()) {
         let left = deadline.saturating_duration_since(Instant::now());
         let ev = tokio::time::timeout(left, rx.recv())
             .await

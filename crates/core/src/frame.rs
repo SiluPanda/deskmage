@@ -341,6 +341,15 @@ impl FrameDiffer {
 /// so a sweeping animation (marquee, carousel, shimmer) stays suppressed
 /// along its whole track between passes instead of leaking at its leading
 /// edge.
+///
+/// Nothing is declared busy during the first `min_frames` frames, but what
+/// they show still counts: a tile that qualified during the warm-up is busy
+/// once it ends, unless it has been quiet for `hold_frames` since.
+///
+/// Only tiles seen changing can be learned. A track is fully covered once
+/// the animation has crossed all of it during the stream, so a stripe that
+/// jumps back to the start of its track can leak once on its first return
+/// to tiles that were behind it when the stream began.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BusyConfig {
     /// EMA smoothing factor per frame.
@@ -349,7 +358,8 @@ pub struct BusyConfig {
     pub on_rate: f32,
     /// Consecutive unchanged frames after which a busy tile is released.
     pub hold_frames: u32,
-    /// Frames observed before anything may be declared busy.
+    /// Frames observed before anything is declared busy (evidence from
+    /// them still counts).
     pub min_frames: u32,
 }
 
@@ -372,6 +382,10 @@ pub struct BusyRegionTracker {
     rate: Vec<f32>,
     /// Frames since each tile last changed.
     quiet: Vec<u32>,
+    /// Tiles that qualified and have not been quiet for `hold_frames`
+    /// since, warm-up included.
+    hot: TileSet,
+    /// `hot` once the warm-up is over, empty before.
     busy: TileSet,
     mask: TileSet,
     frames: u32,
@@ -383,6 +397,7 @@ impl BusyRegionTracker {
             cfg,
             rate: vec![0.0; (cols * rows) as usize],
             quiet: vec![0; (cols * rows) as usize],
+            hot: TileSet::new(cols, rows),
             busy: TileSet::new(cols, rows),
             mask: TileSet::new(cols, rows),
             frames: 0,
@@ -406,16 +421,19 @@ impl BusyRegionTracker {
             } else {
                 self.quiet[i].saturating_add(1)
             };
-            let was = self.busy.get(i);
-            if !was && self.frames >= self.cfg.min_frames && self.rate[i] > self.cfg.on_rate {
-                self.busy.set(i);
+            let was = self.hot.get(i);
+            if !was && self.rate[i] > self.cfg.on_rate {
+                self.hot.set(i);
                 dirty = true;
             } else if was && self.quiet[i] >= self.cfg.hold_frames {
-                self.busy.clear(i);
+                self.hot.clear(i);
                 dirty = true;
             }
         }
-        if dirty {
+        // The warm-up ends on this frame: expose what it learned.
+        let warm = self.frames >= self.cfg.min_frames;
+        if warm && (dirty || self.frames == self.cfg.min_frames) {
+            self.busy = self.hot.clone();
             self.mask = self.busy.dilated();
         }
     }
@@ -716,42 +734,87 @@ mod tests {
     }
 
     /// The fixture's banner as seen through a window-cropped stream: a
-    /// 59 px stripe sweeping a 256 px banner every 36 frames. Each tile
-    /// changes only while an edge of the stripe passes over it.
-    #[test]
-    fn a_sweeping_stripe_is_suppressed_along_its_whole_track() {
+    /// 59 px stripe sweeping a 256 px banner every 36 frames, then jumping
+    /// back to the left edge. Each tile changes only while an edge of the
+    /// stripe passes over it.
+    fn sweep_frame(t: u32) -> Vec<u8> {
         let (w, h) = (256u32, 96u32);
-        let mut p = FramePipeline::default();
-        let draw = |t: u32| -> Vec<u8> {
-            let mut buf = vec![40u8; (w * h) as usize];
-            let left = (t % 36) as f64 * (256.0 + 59.0) / 36.0 - 59.0;
-            for y in 16..34u32 {
-                for x in 0..w {
-                    let xf = f64::from(x);
-                    if xf >= left && xf < left + 59.0 {
-                        buf[(y * w + x) as usize] = 230;
-                    }
+        let mut buf = vec![40u8; (w * h) as usize];
+        let left = (t % 36) as f64 * (256.0 + 59.0) / 36.0 - 59.0;
+        for y in 16..34u32 {
+            for x in 0..w {
+                let xf = f64::from(x);
+                if xf >= left && xf < left + 59.0 {
+                    buf[(y * w + x) as usize] = 230;
                 }
             }
-            buf
-        };
-        let mut leaked_late = 0;
-        for t in 0..36 * 6 {
-            let s = p.process(&view(&draw(t), w, h, u64::from(t)), false);
-            // After two full passes, no frame reports change.
-            if t >= 72 && s.changed_tiles > 0 {
-                leaked_late += 1;
+        }
+        buf
+    }
+
+    /// Whatever phase the stream starts in, the busy region covers the
+    /// stripe's whole track within two passes, and from then on nothing
+    /// leaks. (Quiet frames alone come sooner, halfway through the first
+    /// pass, while tiles behind the stripe have not been seen moving yet.)
+    #[test]
+    fn a_sweeping_stripe_is_suppressed_along_its_whole_track_from_any_phase() {
+        const PERIOD: u32 = 36;
+        let (w, h) = (256u32, 96u32);
+        for phase in 0..PERIOD {
+            let mut p = FramePipeline::default();
+            let mut covered_at = None;
+            for t in phase..phase + 5 * PERIOD {
+                let s = p.process(&view(&sweep_frame(t), w, h, u64::from(t)), false);
+                let mask = p.busy_mask().unwrap();
+                // The stripe's tile rows (y 16..34) in every column.
+                let covers = (0..mask.cols()).all(|c| mask.get_xy(c, 1) && mask.get_xy(c, 2));
+                match covered_at {
+                    None if covers => covered_at = Some(t - phase),
+                    None => {}
+                    Some(at) => assert_eq!(
+                        s.changed_tiles,
+                        0,
+                        "phase {phase}: leaked {} frames after the track was covered",
+                        t - phase - at
+                    ),
+                }
+            }
+            let at = covered_at.unwrap_or_else(|| panic!("phase {phase}: track never covered"));
+            assert!(at <= 2 * PERIOD, "phase {phase}: covered after {at} frames");
+            // Nothing else is busy: the stripe's rows (tile rows 1-2) plus
+            // the one-tile dilation, y 0..64.
+            let busy = p.busy_rects();
+            assert!(
+                busy.iter().all(|r| r.y >= 0.0 && r.max_y() <= 64.0),
+                "phase {phase}: {busy:?}"
+            );
+        }
+    }
+
+    /// The stream starts while the stripe's trailing edge is leaving the
+    /// first tile column (frames 1-3 of the warm-up). That evidence must
+    /// still count once the warm-up ends; it used to decay below `on_rate`
+    /// before `min_frames`, so the column leaked when the stripe came back.
+    #[test]
+    fn an_animation_seen_during_the_warm_up_is_not_forgotten() {
+        let (w, h) = (256u32, 96u32);
+        let min_frames = BusyConfig::default().min_frames;
+        let mut p = FramePipeline::default();
+        // Frame 6 primes the differ; frames 7.. are observed.
+        for t in 6..=6 + min_frames {
+            let s = p.process(&view(&sweep_frame(t), w, h, u64::from(t)), false);
+            if t < 6 + min_frames {
+                assert_eq!(s.busy_tiles, 0, "nothing is busy during the warm-up");
             }
         }
-        assert_eq!(leaked_late, 0, "the stripe leaked after being learned");
-        // The whole track is busy, nothing else is: the stripe's rows
-        // (16..34, tile rows 1-2) plus the one-tile dilation, y 0..64.
-        let busy = p.busy_rects();
-        assert!(
-            busy.iter().all(|r| r.y >= 0.0 && r.max_y() <= 64.0),
-            "{busy:?}"
-        );
-        assert!(busy.iter().map(|r| r.w).sum::<f64>() >= 240.0, "{busy:?}");
+        let tracker = p.busy.as_ref().unwrap();
+        for col in 0..3 {
+            assert!(
+                tracker.busy().get_xy(col, 1),
+                "column {col} was crossed during the warm-up: {:?}",
+                p.busy_rects()
+            );
+        }
     }
 
     #[test]
