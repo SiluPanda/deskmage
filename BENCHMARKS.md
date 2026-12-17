@@ -55,7 +55,7 @@ They are not end-to-end timings on real apps. For those, see
 Comparisons with other projects' published numbers are indicative only, because they
 come from different harnesses.
 <!-- BEGIN GENERATED: opendive-bench -->
-_Generated 2026-12-17 04:04 UTC by `cargo run --release -p opendive-bench -- --update-benchmarks-md BENCHMARKS.md` on Apple M4 · macOS 26.7.3 · rustc 1.100.1 (20ddd0171 2026-11-25) · release build · 20 runs per variant, 100 per sweep level · seed 1._
+_Generated 2026-12-17 07:46 UTC by `cargo run --release -p opendive-bench -- --update-benchmarks-md BENCHMARKS.md` on Apple M4 · macOS 26.7.3 · rustc 1.100.1 (20ddd0171 2026-11-25) · release build · 20 runs per variant, 100 per sweep level · seed 1._
 
 ### 6-clock turn latency
 
@@ -63,16 +63,19 @@ Milliseconds after the **true end of speech**, `p50 / p90` over successful runs.
 
 | scenario | variant | endpoint | feedback | pointer | action | ui_settled | done | ok |
 |---|---|---:|---:|---:|---:|---:|---:|---|
-| `quiet_screen` | opendive | 311.3 / 317.5 | 311.3 / 317.5 | 314.0 / 320.2 | 314.0 / 320.2 | 494.2 / 500.8 | 494.2 / 500.8 | 20/20 |
-| `busy_banner` | opendive | 313.5 / 316.3 | 313.5 / 316.3 | 316.3 / 319.8 | 316.3 / 319.8 | 497.0 / 499.3 | 497.0 / 499.3 | 20/20 |
-| `busy_banner` | no busy-region suppression | 313.5 / 316.3 | 313.5 / 316.3 | 316.2 / 319.9 | 316.2 / 319.9 | — | 1821.6 / 1825.8 | 20/20 |
-| `fan_endpointing` | opendive | 307.1 / 313.3 | 307.1 / 313.3 | 309.8 / 316.1 | 309.8 / 316.1 | 491.5 / 496.5 | 491.5 / 496.5 | 20/20 |
+| `quiet_screen` | opendive | 311.2 / 317.4 | 311.3 / 317.4 | 313.7 / 320.4 | 313.7 / 320.4 | 495.2 / 500.3 | 495.2 / 500.3 | 20/20 |
+| `busy_banner` | opendive | 313.5 / 316.3 | 313.6 / 316.3 | 316.2 / 318.8 | 316.2 / 318.8 | 496.6 / 499.5 | 496.6 / 499.5 | 20/20 |
+| `busy_banner` | no busy-region suppression | 313.6 / 316.3 | 313.6 / 316.3 | 315.9 / 318.9 | 315.9 / 318.9 | — | 1819.3 / 1823.2 | 20/20 |
+| `fan_endpointing` | opendive | 307.1 / 313.3 | 307.1 / 313.3 | 309.6 / 315.7 | 309.6 / 315.7 | 489.8 / 497.5 | 489.8 / 497.5 | 20/20 |
 | `fan_endpointing` | naive energy VAD (-40 dBFS, 300 ms hangover) | — | — | — | — | — | — | 0/20 (20× no_endpoint) |
-| `cough_endpointing` | opendive | 311.3 / 319.8 | 311.3 / 319.8 | 314.1 / 322.5 | 314.1 / 322.5 | 495.2 / 503.0 | 495.2 / 503.0 | 20/20 |
-| `cough_endpointing` | naive energy VAD (-40 dBFS, 300 ms hangover) | 533.3 / 539.3 | 533.3 / 539.3 | 537.3 / 542.0 | 537.3 / 542.0 | 717.5 / 723.1 | 717.5 / 723.1 | 20/20 |
-| `mid_sentence_pause` | opendive | 238.9 / 257.2 | 238.9 / 257.2 | 242.8 / 259.8 | 242.8 / 259.8 | 439.8 / 457.3 | 439.8 / 457.3 | 20/20 |
+| `cough_endpointing` | opendive | 311.3 / 319.8 | 311.3 / 319.8 | 313.8 / 322.2 | 313.8 / 322.2 | 495.4 / 503.1 | 495.4 / 503.1 | 20/20 |
+| `cough_endpointing` | naive energy VAD (-40 dBFS, 300 ms hangover) | 533.3 / 539.3 | 533.3 / 539.3 | 535.8 / 541.7 | 535.8 / 541.7 | 717.1 / 722.2 | 717.1 / 722.2 | 20/20 |
+| `mid_sentence_pause` | opendive | 238.9 / 257.2 | 238.9 / 257.2 | 242.5 / 260.7 | 242.5 / 260.7 | 440.0 / 457.3 | 440.0 / 457.3 | 20/20 |
+| `mid_sentence_pause` | opendive, transcript with word timings | 238.9 / 257.2 | 238.9 / 257.2 | 241.3 / 259.6 | 241.3 / 259.6 | 439.1 / 457.7 | 439.1 / 457.7 | 20/20 |
 | `mid_sentence_pause` | naive energy VAD (-40 dBFS, 300 ms hangover) | — | — | — | — | — | — | 0/20 (20× premature) |
-| `instant_command` | opendive | 310.3 / 315.3 | 310.3 / 315.4 | 311.6 / 316.7 | 311.6 / 316.7 | 410.5 / 414.9 | 410.5 / 415.0 | 20/20 |
+| `instant_command` | opendive | 310.3 / 315.3 | 310.3 / 315.3 | 311.9 / 316.5 | 311.9 / 316.5 | 410.7 / 415.5 | 410.7 / 415.5 | 20/20 |
+| `quick_command` | opendive, transcript with word timings | 174.7 / 178.2 | 174.7 / 178.2 | 177.2 / 180.6 | 177.2 / 180.6 | 274.9 / 277.7 | 274.9 / 277.7 | 20/20 |
+| `quick_command` | transcript without word timings (the live APIs) | 311.7 / 316.2 | 311.8 / 316.3 | 314.4 / 319.8 | 314.4 / 319.8 | 411.9 / 416.2 | 411.9 / 416.2 | 20/20 |
 
 `—` = no successful run reached that clock (see **ok**); in the `ui_settled` column alone it means the screen never settled before the 1.5 s final-settle timeout, so the turn ended on the timeout.
 
@@ -82,6 +85,7 @@ Milliseconds after the **true end of speech**, `p50 / p90` over successful runs.
 - `cough_endpointing` — same command, then a cough 80 ms after the last word
 - `mid_sentence_pause` — "search for … trip ideas" with a 600 ms thinking pause after "for" (4-step batch: focus, type, Return, wait_for)
 - `instant_command` — "scroll down", a whole Tier 0 command, in a quiet room: the grammar's own actions run as soon as the turn ends, with no model call
+- `quick_command` — "new tab", a Tier 0 command no more words can change, in a quiet room. With word timings, the transcript shows the turn is over, and the quick pause (150 ms) ends it.
 
 ### Endpointing margin under a steady fan
 
@@ -100,14 +104,75 @@ Milliseconds after the **true end of speech**, `p50 / p90` over successful runs.
 
 opendive ended all 100 turns correctly at every level down to 5 dB nominal SNR. At 2 dB it cut the speaker off in 1/100 runs — the voicing detector loses syllables in the noise; a learned VAD is the planned fix (PLAN.md Pillar 4). The naive VAD never ended a single turn at any fan level from -38 dBFS up (its threshold is a fixed -40 dBFS).
 
+### The quick pause, and what it costs
+
+With word timings, a command no more words can change (`quick_command` above) ends on a 150 ms pause instead of 300 ms. The cost: a user who pauses after such a command and then goes on is cut off sooner. Here they say "new tab", pause, then "and reload", in a quiet room, 100 runs per row, with the transcript 150 ms behind the audio. **cut** = the turn ended in the pause.
+
+| pause after "new tab" | cut: transcript without word timings | cut: with word timings |
+|---:|---:|---:|
+| 100 ms | 0/100 | 0/100 |
+| 150 ms | 0/100 | 9/100 |
+| 200 ms | 0/100 | 100/100 |
+| 250 ms | 0/100 | 100/100 |
+| 300 ms | 100/100 | 100/100 |
+| 400 ms | 100/100 | 100/100 |
+
+The shortest pause that cut most turns: 300 ms without word timings, 200 ms with them.
+
+### Phase 3: what each layer saves
+
+The models here are scripted (no network, keys or weights), so these tables measure opendive's own work on the simulator's modeled platform latencies. A real model's time is not measured. Where it decides a comparison, a planner call is modeled at 600 ms, as in the micro-batch table.
+
+**Muscle memory.** "find my Trip ideas note", 20 runs each way: by the planner (2 calls: a search, then "done"), and by the playbook that an earlier planner run kept.
+
+| way | model calls | text tokens (≈ characters / 4) | on the simulator, p50 / p90 | with the model's time (modeled), p50 |
+|---|---:|---:|---:|---:|
+| planner | 2 | 4595 | 203.8 / 204.3 ms | 1404 ms |
+| playbook | 0 | 0 | 206.1 / 208.1 ms | 206 ms |
+
+On the simulator alone the two ways take about as long (0.99×): the playbook replays the same steps, after one look at the screen to check that it starts in the right app. The difference is the model. With each planner call modeled at 600 ms, the playbook did the task 6.8× faster end to end, and with 4595 fewer tokens.
+
+**Escalation.** Three runs of "open my Groceries note", with the "done" check (a one-pass decision gate) and the advisor both on:
+
+| task | what happens | outcome | planner turns | "done" checks | advisor calls |
+|---|---|---|---:|---:|---:|
+| `on_track` | searches; the screen shows the note open | done | 1 | 1 | 0 |
+| `done_too_soon` | says "done" before the search ran; the check refuses it, advice, then done | done | 2 | 2 | 1 |
+| `stuck` | presses a button that is not there, again and again | stuck | 6 | 0 | 2 |
+
+The advisor was called 3 times in 9 planner turns, never in a task that went to plan. Asking the advisor on every turn would have taken 9 calls. Each of the 3 "done" claims was checked in one forward pass of the decision model (at most 771 characters in, one token out), not in another planner turn.
+The `stuck` task stopped as stuck after 6 turns, with 2 advisor calls of the 2 its policy allows.
+
+**Aim.** The planner's point is 240–440 pt off target (a little less where the screen's edge stops it), 20 trials each, on canvas text no element carries and on a named control:
+
+| target, and how it is found | on target | found, pointer sent: p50 / p90 |
+|---|---:|---:|
+| canvas text, by the planner's point alone | 0/20 | 2.5 / 3.5 ms |
+| a named control (New Note): the point snaps to the control with that name | 20/20 | 6.0 / 7.1 ms |
+| canvas text the description quotes, read off the screen on-device, with no model | 20/20 | 7.1 / 7.2 ms |
+| a canvas target described in words, found by a grounding model (a stand-in that answers within ±8 pt) | 20/20 | 7.0 / 7.2 ms |
+
+**found** runs from the batch's start until the pointer is sent to the target, so it is what finding the target cost. The pointer's glide, the click, and the app's answer come after it. On the simulator, OCR reads painted text exactly. Apple Vision's real latency is in the device section's OCR table. The grounding model is a stand-in. Its row measures the path around a model, not a model's accuracy: the masked frame, the point mapped back to the screen, the check, and the click. No model weights are downloaded.
+
+**Shadow tools.** One line added to each of 12 notes, 20 runs each way. Through the app's GUI: select the note, wait for its text, then set the new text, all in one batch (the GUI's best case, with no planner turns between notes). And as one `replace_text` call over the same notes, kept as files in a workspace folder (real file input and output, with an undo record).
+
+| way | actions | p50 / p90 |
+|---|---:|---:|
+| the app's GUI | 36 | 600.0 / 616.8 ms |
+| one tool call | 1 | 63.6 / 69.7 ms |
+| the 12 files written the tool's way, and nothing else | — | 52.5 / 56.5 ms |
+
+The tool call made the same edit 9× faster, in 1 action instead of 36.
+Most of the tool's time is the disk: it writes each note to a temporary file, flushes it to the SSD (`F_FULLFSYNC`), and renames it over the note, so a crash leaves every note whole. Those writes alone took 83% of the tool's p50 (52.5 of 63.6 ms).
+
 ### Kill switch (Esc×2 → modifiers released)
 
 Simulated physical Esc×2 — fed to the same watchdog entry point the CGEventTap callback uses — during a drive-mode drag holding Option and the left button. Wall-clock; the release is synchronous, so every key-up and button-up is posted before the second Esc's handler returns.
 
 | metric | p50 | p90 | max | gate |
 |---|---:|---:|---:|---|
-| second Esc → every held key & button released | 29.2 µs | 33.2 µs | 37.6 µs | < 5 ms ✅ |
-| second Esc → running batch returned `aborted` | 0.08 ms | 0.09 ms | 0.09 ms | — |
+| second Esc → every held key & button released | 27.8 µs | 36.2 µs | 37.1 µs | < 5 ms ✅ |
+| second Esc → running batch returned `aborted` | 0.08 ms | 0.09 ms | 0.11 ms | — |
 
 Runs passing every check (all released, no pointer events after the release, batch aborted with `double_escape`, next agent batch refused until a human re-arms): 20/20.
 
@@ -117,10 +182,10 @@ The PLAN.md 4-step batch (focus_or_click by ref, type, Return, wait_for ax_chang
 
 | metric | p50 | p90 |
 |---|---:|---:|
-| first action dispatched | 2.7 ms | 3.9 ms |
-| batch done (4 steps, then the final UI settle) | 199.6 ms | 201.3 ms |
+| first action dispatched | 2.4 ms | 3.5 ms |
+| batch done (4 steps, then the final UI settle) | 200.2 ms | 200.7 ms |
 
-With a **modeled** 600 ms planner round trip: one round trip for the batch ≈ 800 ms vs one per step ≈ 2600 ms (3.3× faster).
+With a **modeled** 600 ms planner round trip: one round trip for the batch ≈ 800 ms vs one per step ≈ 2600 ms (3.2× faster).
 Successful runs: 20/20.
 
 ### Against published reference numbers
@@ -132,7 +197,7 @@ Freefall's figures are from its own published benchmark as quoted in the competi
 | instant command: end of speech → first action | 878 ms | 314 ms | 2.8× faster |
 | endpoint detection (quiet room) | 542 ms | 311 ms | 1.7× faster |
 | endpoint under steady fan noise | naive endpointing hung until a noise-escape filter was added | 307 ms | — |
-| multi-step search (end of speech → first action) | 2058 ms (`search` p50, LLM-planned) | 243 ms (Tier 0 plan) | not like-for-like |
+| multi-step search (end of speech → first action) | 2058 ms (`search` p50, LLM-planned) | 242 ms (Tier 0 plan) | not like-for-like |
 
 <details><summary>Modeled inputs for this run</summary>
 
@@ -307,10 +372,49 @@ Where each Phase 2 number comes from:
   wait follows the voice session's own rule (`opendive_brain::voice::pause_for`): it
   holds while the words look unfinished or are the start of a command. The
   `instant_command` scenario runs the grammar's own actions for "scroll down".
-- **No shorter wait for a whole command.** One was tried, and it cut
-  `mid_sentence_pause` at "search", which is a whole command. The acoustic detector
-  hears unvoiced consonants as silence, and transcripts lag the speech.
-  `opendive_core::endpoint` explains both.
+- **A shorter wait only when the transcript proves it.** Phase 2 tried a shorter wait
+  for every whole command, and it cut `mid_sentence_pause` at "search", which is a
+  whole command. The acoustic detector hears unvoiced consonants as silence, and
+  transcripts lag the speech. `opendive_core::endpoint` explains both. Phase 3's
+  quick pause is narrower: see [Phase 3](#phase-3).
 - **Not measured: model latency.** End of speech to the model's first audio needs a
   live model. `opendive voice` reports it as `last_reply_ms`, on the device clock,
   when a session ends. The live-API probes are `#[ignore]`d and need keys.
+
+## Phase 3
+
+Where each Phase 3 number comes from. All of them are in the simulated section above,
+under "Phase 3: what each layer saves" and "The quick pause, and what it costs".
+
+- **What runs for real.** Every scenario runs opendive's own code:
+  - the task cascade (`opendive_brain::task`);
+  - the playbook recorder, store and replay;
+  - the decision gate and the advisor's escalation policy;
+  - the engine's target resolution and aim checks;
+  - the shadow tools, on a real temporary folder on this Mac's SSD.
+
+  Every step of a replayed playbook goes through the risk firewall again, as a
+  planner's would.
+- **What is scripted.** The models: the planner, the decision model (its answer
+  probabilities are fixed per episode, with no calibration fitted), the advisor and the
+  grounding model. A scripted planner's tokens are its characters / 4. No network, no
+  keys and no model weights are used.
+- **What is modelled.** The desktop's latencies, as in the rest of the simulated
+  section, and the planner's time where it decides a comparison: 600 ms a call, the same
+  constant as the micro-batch table. That figure alone gives the playbook its
+  end-to-end speedup. On the simulator, the playbook's replay and the planner's batch
+  take about as long.
+- **Not measured.**
+  - A real grounding model's accuracy or speed. The grounders in the catalog
+    (`deixis-0.8b`, `deixis-4b`, `holo-3.1-0.8b`, run by llama.cpp's `llama-server`)
+    need their weights, and the benchmarks never download any.
+  - A real decision model's calibration on real tasks. `opendive decide calibrate`
+    fits it from labelled samples and reports ECE and Brier, before and after.
+  - The quick pause in a live session. Gemini Live and OpenAI Realtime give no word
+    timings, so it never applies to them. The `quick_command` scenario measures it
+    with an oracle transcript, timed from the synthetic speech.
+- **The quick pause.** It ends a turn after 150 ms of silence instead of 300 ms. It
+  applies only to a command that no further word can change: "new tab", but not
+  "search" or "scroll down". It also needs a transcript with word timings that has
+  caught up with the audio. The pause sweep shows the cost: a 200 ms pause after
+  "new tab" ends the turn with word timings, and does not without them.

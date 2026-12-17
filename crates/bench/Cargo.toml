@@ -10,11 +10,21 @@ authors.workspace = true
 [[bin]]
 name = "opendive-bench"
 path = "src/main.rs"
+required-features = ["phase3"]
+
+[features]
+default = ["phase3"]
+# The Phase 3 scenarios, which script their models with opendive-brain's
+# testkit (mock servers and scripted models, for tests). opendive-cli takes
+# this crate without default features, for the simulator alone, so the
+# shipped binary never compiles the testkit.
+phase3 = ["opendive-brain/testkit", "dep:tempfile"]
 
 [dependencies]
 opendive-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["sync", "time", "rt", "rt-multi-thread", "macros", "io-util"] }
 clap = { workspace = true }
 

@@ -1001,6 +1001,27 @@ impl SimDesktop {
         });
     }
 
+    /// Add a note at the end of the list now (with notifications), e.g.
+    /// one synced from another device.
+    pub fn add_note(&self, title: &str, body: &str) {
+        let (title, body) = (title.to_string(), body.to_string());
+        self.mutate(None, move |w| {
+            let uid = w.model.next_uid;
+            w.model.next_uid += 1;
+            w.model.notes.push(Note { uid, title, body });
+        });
+    }
+
+    /// Every note's title and body, in list order.
+    pub fn notes(&self) -> Vec<(String, String)> {
+        self.w()
+            .model
+            .notes
+            .iter()
+            .map(|n| (n.title.clone(), n.body.clone()))
+            .collect()
+    }
+
     /// Element id by label (any app).
     pub fn id_of(&self, label: &str) -> Option<u64> {
         self.w().els.iter().find(|e| e.label == label).map(|e| e.id)

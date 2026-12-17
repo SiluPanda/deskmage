@@ -12,6 +12,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use clap::Parser;
+use opendive_bench::phase3;
 use opendive_bench::report::{self, Environment};
 use opendive_bench::scenarios::{self, BenchConfig};
 use opendive_bench::sim::SimConfig;
@@ -69,8 +70,9 @@ fn main() -> std::io::Result<()> {
     let reports = rt.block_on(scenarios::run_all(&cfg, &sim));
     let sweep = scenarios::endpoint_sweep(&cfg);
     let quick = scenarios::quick_sweep(&cfg);
+    let phase3 = rt.block_on(phase3::run_all(&cfg, &sim));
     eprintln!(
-        "ran {} scenarios, a {}-level noise sweep and a {}-level pause sweep in {:.1} s",
+        "ran {} scenarios, a {}-level noise sweep, a {}-level pause sweep and the Phase 3 scenarios in {:.1} s",
         reports.len(),
         sweep.len(),
         quick.len(),
@@ -97,9 +99,18 @@ fn main() -> std::io::Result<()> {
     for row in &quick {
         w.write(&serde_json::json!({ "variant": "quick_sweep", "row": row }))?;
     }
+    w.write(&serde_json::json!({ "variant": "phase3", "row": &phase3 }))?;
     eprintln!("wrote {}", args.jsonl.display());
 
-    let md = report::markdown(&reports, &sweep, &quick, &cfg, &sim, &Environment::detect());
+    let md = report::markdown(
+        &reports,
+        &sweep,
+        &quick,
+        &phase3.markdown(&cfg),
+        &cfg,
+        &sim,
+        &Environment::detect(),
+    );
     publish(&md, args.update_benchmarks_md.as_ref(), report::splice)
 }
 

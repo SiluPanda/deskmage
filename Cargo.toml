@@ -14,7 +14,9 @@ authors = ["The opendive contributors"]
 # Linux backends join in Phase 4).
 opendive-core = { path = "crates/core", version = "0.1.0" }
 opendive-brain = { path = "crates/brain", version = "0.1.0" }
-opendive-bench = { path = "crates/bench", version = "0.1.0" }
+# Without default features: opendive-cli wants the simulator, not the
+# Phase 3 scenarios and the testkit they need.
+opendive-bench = { path = "crates/bench", version = "0.1.0", default-features = false }
 opendive-platform-macos = { path = "crates/platform-macos", version = "0.1.0" }
 opendive-cdp = { path = "crates/cdp", version = "0.1.0" }
 opendive-mcp = { path = "crates/mcp", version = "0.1.0" }

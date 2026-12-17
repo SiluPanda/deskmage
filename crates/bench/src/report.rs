@@ -108,7 +108,7 @@ fn note_stats(v: &Variant, key: &str) -> Option<LatencyStats> {
     LatencyStats::from_samples(&samples)
 }
 
-fn cell(s: Option<LatencyStats>) -> String {
+pub(crate) fn cell(s: Option<LatencyStats>) -> String {
     match s {
         Some(s) => format!("{:.1} / {:.1}", s.p50, s.p90),
         None => "—".into(),
@@ -285,6 +285,7 @@ pub fn markdown(
     reports: &[ScenarioReport],
     sweep: &[SweepRow],
     quick: &[QuickRow],
+    extra: &str,
     cfg: &BenchConfig,
     sim: &SimConfig,
     env: &Environment,
@@ -342,6 +343,7 @@ pub fn markdown(
 
     sweep_section(&mut s, sweep);
     quick_section(&mut s, quick, cfg);
+    s.push_str(extra);
 
     if let Some(k) = scenario(reports, "kill_switch") {
         let v = &k.variants[0];
