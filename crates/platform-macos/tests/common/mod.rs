@@ -47,6 +47,7 @@ pub fn engine_for(pid: i32, input: Arc<dyn PlatformInput>) -> (Arc<Engine>, Arc<
         overlay: None,
         audio: None,
         capture: None,
+        tools: None,
         gate: Arc::new(DenyAllGate),
         firewall: Firewall::default(),
         config: EngineConfig {

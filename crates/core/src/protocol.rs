@@ -26,12 +26,13 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
-use crate::action::Batch;
+use crate::action::{Action, Batch};
 use crate::runner::{BatchCancel, BatchEvent, BatchResult, Engine};
 use crate::snapshot::Snapshot;
 
 pub const PROTOCOL_MAJOR: u16 = 1;
-pub const PROTOCOL_MINOR: u16 = 0;
+/// 1.1 added the `tool` op (workspace shadow tools) and step `output`.
+pub const PROTOCOL_MINOR: u16 = 1;
 /// Longest accepted line (bytes, including the newline).
 pub const MAX_LINE: usize = 1 << 20;
 
@@ -318,6 +319,19 @@ impl Session {
                 Handled::Request(Request::Observe { id })
             }
             (SessionState::Ready, ClientBody::RunBatch { batch }) => {
+                let minor = self.negotiated.map_or(0, |v| v.minor);
+                if minor < 1
+                    && batch
+                        .actions
+                        .iter()
+                        .any(|a| matches!(a, Action::Tool { .. }))
+                {
+                    return Handled::Reply(ServerEnvelope::error(
+                        Some(id),
+                        ErrorCode::BadRequest,
+                        "the `tool` op needs protocol 1.1; this session runs 1.0",
+                    ));
+                }
                 Handled::Request(Request::RunBatch { id, batch })
             }
             (SessionState::Ready, ClientBody::Abort {}) => Handled::Request(Request::Abort { id }),
@@ -519,7 +533,11 @@ mod tests {
         else {
             panic!("{h:?}")
         };
-        assert_eq!(protocol, ProtocolVersion { major: 1, minor: 0 });
+        assert_eq!(
+            protocol,
+            ProtocolVersion { major: 1, minor: 1 },
+            "the lower minor"
+        );
         assert_eq!(session, 7);
         assert_eq!(s.state(), SessionState::Ready);
         assert_eq!(
@@ -576,6 +594,32 @@ mod tests {
             matches!(h, Handled::Request(Request::RunBatch { id: 3, .. })),
             "{h:?}"
         );
+    }
+
+    #[test]
+    fn the_tool_op_needs_a_1_1_session() {
+        let batch = r#"{"v":1,"id":2,"type":"run_batch","batch":{"actions":[{"op":"tool","tool":{"name":"list_dir"}}]}}"#;
+        let mut old = Session::new(1);
+        old.handle_line(
+            r#"{"v":1,"id":1,"type":"hello","client":"t","protocol":{"major":1,"minor":0}}"#,
+        );
+        assert_eq!(
+            reply_code(&old.handle_line(batch)),
+            Some(ErrorCode::BadRequest)
+        );
+        assert_eq!(
+            old.state(),
+            SessionState::Ready,
+            "the connection stays open"
+        );
+        let mut new = Session::new(2);
+        new.handle_line(
+            r#"{"v":1,"id":1,"type":"hello","client":"t","protocol":{"major":1,"minor":1}}"#,
+        );
+        assert!(matches!(
+            new.handle_line(batch),
+            Handled::Request(Request::RunBatch { id: 2, .. })
+        ));
     }
 
     #[test]

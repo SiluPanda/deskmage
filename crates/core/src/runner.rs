@@ -55,6 +55,7 @@ use crate::platform::{
     PlatformOverlay, PlatformResult, ReviewCard, StreamHandle, terminal_line_candidates,
 };
 use crate::privacy::{MaskedFrame, SecureFieldMask};
+use crate::shadow::ShadowTools;
 use crate::snapshot::{
     AppContext, Element, ElementSource, LabelCandidate, NativeHandle, RawElement, RawSnapshot,
     Role, Snapshot, SnapshotDelta, SnapshotRegistry, TokenError, diff, label_matches,
@@ -125,6 +126,9 @@ pub struct EngineParts {
     /// Screen capture, for on-device text recognition of a named target
     /// that no element carries. `None`: no text recognition.
     pub capture: Option<Arc<dyn PlatformCapture>>,
+    /// The workspace folder's shadow tools. `None`: `tool` steps are
+    /// refused.
+    pub tools: Option<Arc<ShadowTools>>,
     pub gate: Arc<dyn ConfirmationGate>,
     pub firewall: Firewall,
     pub config: EngineConfig,
@@ -160,6 +164,9 @@ pub enum StepError {
     Unsupported(String),
     #[error("target changed while awaiting confirmation")]
     ChangedDuringConfirmation,
+    /// A shadow tool call failed (its message says why).
+    #[error("{0}")]
+    Tool(String),
 }
 
 impl StepError {
@@ -184,6 +191,7 @@ impl StepError {
             StepError::ConditionUnavailable(_) => "condition_unavailable",
             StepError::Unsupported(_) => "unsupported",
             StepError::ChangedDuringConfirmation => "changed_during_confirmation",
+            StepError::Tool(_) => "tool",
         }
     }
 
@@ -243,6 +251,9 @@ pub struct StepReport {
     /// with a point).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aim: Option<AimReport>,
+    /// What a `tool` step returned (secrets redacted).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -345,6 +356,7 @@ pub struct Engine {
     overlay: Option<Arc<dyn PlatformOverlay>>,
     audio: Option<Arc<dyn PlatformAudio>>,
     capture: Option<Arc<dyn PlatformCapture>>,
+    tools: Option<Arc<ShadowTools>>,
     /// The current screen's aim landmarks.
     aim: Mutex<AimCalibration>,
     gate: Arc<dyn ConfirmationGate>,
@@ -517,6 +529,8 @@ struct Run {
     highlight_id: u32,
     /// The current step's aim check, for its report.
     aim: Option<AimReport>,
+    /// The current step's tool output, for its report.
+    output: Option<serde_json::Value>,
 }
 
 impl Run {
@@ -608,6 +622,7 @@ impl Engine {
             overlay: parts.overlay,
             audio: parts.audio,
             capture: parts.capture,
+            tools: parts.tools,
             aim: Mutex::new(AimCalibration::default()),
             gate: parts.gate,
             firewall: parts.firewall,
@@ -623,6 +638,10 @@ impl Engine {
 
     pub fn router(&self) -> &Arc<EventRouter> {
         &self.router
+    }
+    /// The workspace's shadow tools, if a workspace is set up.
+    pub fn tools(&self) -> Option<&Arc<ShadowTools>> {
+        self.tools.as_ref()
     }
     pub fn registry(&self) -> &Arc<Mutex<SnapshotRegistry>> {
         &self.registry
@@ -1211,9 +1230,11 @@ impl Engine {
         verdict: &Verdict,
         target: Option<&Resolved>,
         app: &AppContext,
+        summary: Option<String>,
     ) -> Result<bool, StepEnd> {
         let id = self.confirm_seq.fetch_add(1, Ordering::SeqCst);
-        let summary = describe(action, target.and_then(|t| t.live.as_ref()), app);
+        let summary =
+            summary.unwrap_or_else(|| describe(action, target.and_then(|t| t.live.as_ref()), app));
         let fingerprint =
             Fingerprint::of(action, target.and_then(Resolved::identity).as_ref(), app);
         let req = ConfirmationRequest {
@@ -1823,6 +1844,9 @@ impl Engine {
         };
         let r: Result<Option<String>, StepError> = async {
             match action {
+                Action::Tool { .. } => Err(StepError::Unsupported(
+                    "tool steps run through the workspace's tools".into(),
+                )),
                 Action::Observe {} => {
                     let snap = self.observe().await?;
                     let detail =
@@ -2037,6 +2061,7 @@ impl Engine {
                 elapsed_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
                 detail,
                 aim: run.aim.take(),
+                output: run.output.take(),
             };
             run.emit(BatchEvent::Step(rep.clone()));
             run.steps.push(rep);
@@ -2165,6 +2190,83 @@ impl Engine {
             };
         }
 
+        // Shadow tools: inspect the paths, classify on those facts, confirm
+        // if Red, then run (the tool checks the facts again first).
+        if let Action::Tool { tool } = &action {
+            let Some(tools) = self.tools.clone() else {
+                return stop_with(
+                    run,
+                    err_end(StepError::Unsupported(
+                        "no workspace folder is set up, so there are no tools".into(),
+                    )),
+                    None,
+                    String::new(),
+                );
+            };
+            let facts = match tools.inspect(tool).await {
+                Ok(f) => f,
+                Err(e) => {
+                    return stop_with(
+                        run,
+                        err_end(StepError::Tool(e.to_string())),
+                        None,
+                        String::new(),
+                    );
+                }
+            };
+            let verdict = self.firewall.classify_tool(&facts);
+            let (tier, reason) = (Some(verdict.tier), verdict.summary());
+            if run.mode == ExecMode::DryRun {
+                finish(run, tier, reason, StepOutcome::WouldRun, None);
+                return StepEnd::Continue;
+            }
+            if verdict.requires_confirmation() {
+                let app = AppContext::default();
+                let summary = Some(facts.summary(tool));
+                match self
+                    .confirm(run, index, &action, &verdict, None, &app, summary)
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return stop_with(
+                            run,
+                            StepEnd::Stop(BatchStatus::Denied { step: index }),
+                            tier,
+                            reason,
+                        );
+                    }
+                    Err(end) => return stop_with(run, end, tier, reason),
+                }
+            }
+            if run.cancel.is_cancelled() {
+                let cause = self.abort_cause(run);
+                return stop_with(
+                    run,
+                    StepEnd::Stop(BatchStatus::Aborted { cause }),
+                    tier,
+                    reason,
+                );
+            }
+            let t_dispatch = Instant::now();
+            return match tools.run(tool, &facts).await {
+                Ok(out) => {
+                    if action.is_input() {
+                        run.mark_at(Clock::Action, t_dispatch);
+                    }
+                    run.output = Some(out);
+                    finish(run, tier, reason, StepOutcome::Done, None);
+                    StepEnd::Continue
+                }
+                Err(e) => {
+                    if let crate::shadow::ToolError::Timeout(partial) = &e {
+                        run.output = Some(partial.clone());
+                    }
+                    stop_with(run, err_end(StepError::Tool(e.to_string())), tier, reason)
+                }
+            };
+        }
+
         // Resolve targets against live state.
         let target = match action.target() {
             Some(t) => match self.resolve(run, t).await {
@@ -2239,7 +2341,7 @@ impl Engine {
 
         if verdict.requires_confirmation() {
             match self
-                .confirm(run, index, &action, &verdict, target.as_ref(), &app)
+                .confirm(run, index, &action, &verdict, target.as_ref(), &app, None)
                 .await
             {
                 Ok(true) => {}
@@ -2422,6 +2524,7 @@ impl Engine {
             observation: None,
             highlight_id: 0,
             aim: None,
+            output: None,
         };
         let _guard = ActiveGuard { engine: self };
         self.router
@@ -2571,6 +2674,7 @@ pub fn describe(action: &Action, target: Option<&LiveElement>, app: &AppContext)
         Action::OpenApp { name } => format!("Open {name}"),
         Action::Mute { muted: true } => "Mute the sound".into(),
         Action::Mute { muted: false } => "Unmute the sound".into(),
+        Action::Tool { tool } => format!("Use the {} tool", tool.name()),
         a => a.op_name().to_string(),
     };
     if app_name.is_empty() {
@@ -2782,6 +2886,7 @@ mod page_backend_tests {
             overlay: None,
             audio: None,
             capture: None,
+            tools: None,
             gate: Arc::new(DenyAllGate),
             firewall: Firewall::default(),
             config: EngineConfig::default(),
@@ -2868,6 +2973,7 @@ mod page_backend_tests {
                 overlay: None,
                 audio: None,
                 capture: None,
+                tools: None,
                 gate: Arc::new(DenyAllGate),
                 firewall: Firewall::default(),
                 config: EngineConfig::default(),

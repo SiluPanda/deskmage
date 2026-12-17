@@ -46,7 +46,15 @@ zeroize = "1"
 jpeg-encoder = { version = "0.7.1", default-features = false, features = ["std"] }
 jpeg-decoder = { version = "0.3.2", default-features = false }
 unicode-normalization = "0.1"
+# The shadow tools' workspace: every path is opened beneath one directory
+# handle, component by component, so `..` and symbolic links cannot lead
+# out of it (no check-then-open race).
+cap-std = "3"
+regex = "1"
+# Signals a timed-out shell's whole process group (a safe wrapper).
+rustix = { version = "1", features = ["process"] }
 proptest = "1"
+tempfile = "3"
 clap = { version = "4", features = ["derive"] }
 
 [workspace.lints.rust]

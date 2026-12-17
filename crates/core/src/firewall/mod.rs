@@ -18,6 +18,9 @@
 
 pub mod normalize;
 pub mod shell;
+mod tools;
+
+pub use tools::redact_secrets;
 
 use std::fmt;
 
@@ -561,6 +564,13 @@ impl Firewall {
                 v.add(RiskTier::Green, "read_only", "")
             }
             Action::Highlight { .. } => v.add(RiskTier::Green, "annotation", ""),
+            // Judged on their file system facts by `classify_tool`; here,
+            // without them, fail closed.
+            Action::Tool { .. } => v.add(
+                RiskTier::Red,
+                "tool_without_facts",
+                "a tool call is judged on its paths (classify_tool)",
+            ),
             // Reversible, local, and touches no app or data.
             Action::Mute { .. } => v.add(RiskTier::Green, "sound_output", ""),
             Action::Scroll { .. } => v.add(RiskTier::Green, "scroll", ""),

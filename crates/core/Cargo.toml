@@ -1,6 +1,6 @@
 [package]
 name = "opendive-core"
-description = "opendive core: versioned protocol, snapshot-bound element tokens, code-enforced risk firewall, micro-batch runner, human-sovereignty kill switch, frame/audio signal processing and 6-clock telemetry"
+description = "opendive core: versioned protocol, snapshot-bound element tokens, code-enforced risk firewall, micro-batch runner, human-sovereignty kill switch, workspace-confined shadow tools, frame/audio signal processing and 6-clock telemetry"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -17,14 +17,18 @@ testkit = []
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["sync", "time", "rt", "macros", "io-util"] }
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros", "io-util", "process"] }
 tokio-util = { workspace = true }
 unicode-normalization = { workspace = true }
 zeroize = { workspace = true }
 jpeg-encoder = { workspace = true }
+cap-std = { workspace = true }
+regex = { workspace = true }
+rustix = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+tempfile = { workspace = true }
 jpeg-decoder = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "rt", "rt-multi-thread", "macros", "io-util", "test-util"] }
 

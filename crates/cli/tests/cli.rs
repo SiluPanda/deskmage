@@ -131,6 +131,56 @@ fn run_sim_executes_and_reports_six_clocks() {
 }
 
 #[test]
+fn run_sim_uses_the_workspace_tools_and_red_ones_wait_for_a_human() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("sales.csv"),
+        "region,amount\nwest,900\neast,1200\nwest,80\n",
+    )
+    .unwrap();
+    let ws = dir.path().to_str().unwrap();
+    let plan = r#"[
+      {"op": "tool", "tool": {"name": "csv_query", "path": "sales.csv",
+        "filter": [{"column": "region", "op": "eq", "value": "west"}], "output": "west.json"}},
+      {"op": "tool", "tool": {"name": "json_query", "path": "west.json", "pointer": "/0/amount"}}
+    ]"#;
+    let out = opendive(&["run", "--sim", "--workspace", ws], plan);
+    assert!(
+        out.status.success(),
+        "{}\n{}",
+        text(&out.stdout),
+        text(&out.stderr)
+    );
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(result["steps"][0]["tier"], "yellow");
+    assert_eq!(result["steps"][1]["output"]["value"], 900);
+    let west: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("west.json")).unwrap())
+            .unwrap();
+    assert_eq!(west.as_array().unwrap().len(), 2);
+    assert!(text(&out.stderr).contains("opendive: workspace"));
+    // A Red tool is refused by the sim's gate, which denies them all.
+    let del = r#"[{"op": "tool", "tool": {"name": "delete", "path": "sales.csv"}}]"#;
+    let out = opendive(&["run", "--sim", "--workspace", ws], del);
+    assert!(!out.status.success());
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        (&result["status"], &result["step"]),
+        (&json!("denied"), &json!(0)),
+        "{result}"
+    );
+    assert!(dir.path().join("sales.csv").exists());
+    // Without a workspace there are no tools.
+    let out = opendive(&["run", "--sim"], del);
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        result.to_string().contains("no workspace folder"),
+        "{result}"
+    );
+}
+
+#[test]
 fn doctor_reports_the_real_machine() {
     let out = opendive(&["doctor", "--json"], "");
     assert!(out.status.success(), "{}", text(&out.stderr));

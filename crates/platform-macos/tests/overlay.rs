@@ -302,6 +302,7 @@ mod macos {
             overlay: Some(o.clone()),
             audio: None,
             capture: None,
+            tools: None,
             gate: Arc::new(OverlayGate::new(o.as_ref()).unwrap()),
             firewall: Firewall::default(),
             config: EngineConfig {

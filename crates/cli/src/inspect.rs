@@ -1,10 +1,14 @@
 //! `opendive firewall`: show how the risk firewall classifies one action in
 //! a described situation (the app it lands in, the element it hits, the
-//! line a terminal would run). The rules are the daemon's, unchanged.
+//! line a terminal would run, the workspace a tool works in). The rules
+//! are the daemon's, unchanged.
+
+use std::path::PathBuf;
 
 use opendive_core::action::{Action, ExecMode};
 use opendive_core::firewall::{ActionContext, ElementInfo, Firewall, TerminalLine, Verdict};
 use opendive_core::platform::terminal_line_candidates;
+use opendive_core::shadow::ShadowTools;
 use opendive_core::snapshot::{AppContext, Role};
 
 #[derive(Clone, Debug, Default)]
@@ -23,6 +27,8 @@ pub struct Situation {
     /// Terminals: the current input line (prompt included or not).
     pub terminal_line: Option<String>,
     pub mode: ExecMode,
+    /// A `tool` action's workspace folder (default: the current folder).
+    pub workspace: Option<PathBuf>,
 }
 
 pub fn classify(action_json: &str, s: &Situation) -> Result<Verdict, String> {
@@ -31,6 +37,16 @@ pub fn classify(action_json: &str, s: &Situation) -> Result<Verdict, String> {
     action
         .validate()
         .map_err(|e| format!("invalid action: {e}"))?;
+    if let Action::Tool { tool } = &action {
+        // The same facts the engine judges on: read, never changed.
+        let root = match &s.workspace {
+            Some(w) => w.clone(),
+            None => std::env::current_dir().map_err(|e| format!("the current folder: {e}"))?,
+        };
+        let tools = ShadowTools::open(&root).map_err(|e| format!("workspace: {e}"))?;
+        let facts = tools.inspect_now(tool).map_err(|e| e.to_string())?;
+        return Ok(Firewall::default().classify_tool(&facts));
+    }
     let app = AppContext {
         bundle_id: s.app_bundle.clone(),
         name: s
@@ -160,6 +176,43 @@ mod tests {
         .unwrap();
         assert_eq!(v.tier, RiskTier::Red);
         assert!(render(&v).starts_with("RED\n"), "{}", render(&v));
+    }
+
+    #[test]
+    fn tools_are_judged_on_the_workspace_as_it_is() {
+        let base = tempfile::tempdir().unwrap();
+        let ws = base.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::write(ws.join("data.csv"), "a\n1\n").unwrap();
+        std::fs::write(base.path().join("x"), "outside").unwrap();
+        let at = Situation {
+            workspace: Some(ws.clone()),
+            ..Default::default()
+        };
+        let tool = |t: &str| format!(r#"{{"op":"tool","tool":{t}}}"#);
+        let tier = |t: &str| classify(&tool(t), &at).unwrap().tier;
+        assert_eq!(
+            tier(r#"{"name":"read_file","path":"data.csv"}"#),
+            RiskTier::Green
+        );
+        assert_eq!(
+            tier(r#"{"name":"convert","from":"data.csv","to":"data.json"}"#),
+            RiskTier::Yellow
+        );
+        assert_eq!(
+            tier(r#"{"name":"delete","path":"data.csv"}"#),
+            RiskTier::Red
+        );
+        assert_eq!(tier(r#"{"name":"read_file","path":"../x"}"#), RiskTier::Red);
+        assert_eq!(tier(r#"{"name":"shell","command":"ls"}"#), RiskTier::Red);
+        let e = classify(&tool(r#"{"name":"read_file","path":"nope.txt"}"#), &at).unwrap_err();
+        assert!(e.contains("nope.txt"), "{e}");
+        // Judging changes nothing.
+        let names: Vec<_> = std::fs::read_dir(&ws)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["data.csv"]);
     }
 
     #[test]

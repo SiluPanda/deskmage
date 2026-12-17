@@ -7,6 +7,7 @@ use opendive_core::firewall::Firewall;
 use opendive_core::gate::{ConfirmationGate, DenyAllGate};
 use opendive_core::platform::{PlatformAudio, PlatformCapture, PlatformOverlay};
 use opendive_core::runner::{Engine, EngineConfig, EngineParts};
+use opendive_core::shadow::ShadowTools;
 use opendive_core::snapshot::ElementSource;
 use tokio::sync::broadcast::error::RecvError;
 
@@ -21,8 +22,18 @@ pub struct Rig {
 impl Rig {
     pub fn new(
         sim_cfg: SimConfig,
+        engine_cfg: EngineConfig,
+        gate: Arc<dyn ConfirmationGate>,
+    ) -> Self {
+        Self::with_tools(sim_cfg, engine_cfg, gate, None)
+    }
+
+    /// With a workspace's shadow tools (`tool` steps).
+    pub fn with_tools(
+        sim_cfg: SimConfig,
         mut engine_cfg: EngineConfig,
         gate: Arc<dyn ConfirmationGate>,
+        tools: Option<Arc<ShadowTools>>,
     ) -> Self {
         engine_cfg.screen = sim_cfg.screen;
         let sim = SimDesktop::new(sim_cfg);
@@ -34,6 +45,7 @@ impl Rig {
             overlay: Some(sim.clone() as Arc<dyn PlatformOverlay>),
             audio: Some(sim.clone() as Arc<dyn PlatformAudio>),
             capture: Some(sim.clone() as Arc<dyn PlatformCapture>),
+            tools,
             gate,
             firewall: Firewall::default(),
             config: engine_cfg,
@@ -49,6 +61,16 @@ impl Rig {
     /// Default sim + engine, denying every Red action.
     pub fn basic(sim_cfg: SimConfig) -> Self {
         Self::new(sim_cfg, EngineConfig::default(), Arc::new(DenyAllGate))
+    }
+
+    /// [`Rig::basic`], with a workspace's shadow tools.
+    pub fn basic_with_tools(sim_cfg: SimConfig, tools: Option<Arc<ShadowTools>>) -> Self {
+        Self::with_tools(
+            sim_cfg,
+            EngineConfig::default(),
+            Arc::new(DenyAllGate),
+            tools,
+        )
     }
 
     /// Start the simulated capture stream.

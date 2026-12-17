@@ -83,6 +83,7 @@ fn engine_for(cdp: &Arc<CdpAccessibility>) -> (Arc<Engine>, Arc<RecordingInput>)
         overlay: None,
         audio: None,
         capture: None,
+        tools: None,
         gate: Arc::new(DenyAllGate),
         firewall: Firewall::default(),
         config: EngineConfig {
@@ -522,6 +523,7 @@ async fn the_tab_in_front_is_followed_and_handles_stay_with_their_tab() {
         overlay: None,
         audio: None,
         capture: None,
+        tools: None,
         gate: Arc::new(DenyAllGate),
         firewall: Firewall::default(),
         config: EngineConfig::default(),

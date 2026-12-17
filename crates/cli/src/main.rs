@@ -11,6 +11,7 @@ use clap::{Parser, Subcommand};
 use opendive_bench::rig::Rig;
 use opendive_bench::sim::SimConfig;
 use opendive_cli::{check, daemon, doctor, inspect, parse_mode, voice};
+use opendive_core::shadow::ShadowTools;
 use opendive_core::telemetry::{Clock, TurnClocks};
 
 #[derive(Parser)]
@@ -75,6 +76,10 @@ enum Cmd {
         /// Execution mode: background, drive, guide or dry-run.
         #[arg(long, default_value = "background")]
         mode: String,
+        /// For a `tool` action: the workspace folder its paths are in
+        /// (default: the current folder). Only looked at, never changed.
+        #[arg(long, value_name = "DIR")]
+        workspace: Option<PathBuf>,
         /// Print the verdict as JSON.
         #[arg(long)]
         json: bool,
@@ -88,6 +93,8 @@ enum Cmd {
         sim: bool,
         #[arg(long)]
         socket: Option<PathBuf>,
+        #[command(flatten)]
+        workspace: WorkspaceArg,
         #[command(flatten)]
         native: NativeArgs,
     },
@@ -134,6 +141,8 @@ enum Cmd {
         #[arg(long, value_name = "WAV", requires = "sim")]
         mic: Option<PathBuf>,
         #[command(flatten)]
+        workspace: WorkspaceArg,
+        #[command(flatten)]
         native: NativeArgs,
     },
     /// Run one batch and print its result and six clocks.
@@ -145,8 +154,40 @@ enum Cmd {
         #[arg(long)]
         mode: Option<String>,
         #[command(flatten)]
+        workspace: WorkspaceArg,
+        #[command(flatten)]
         native: NativeArgs,
     },
+}
+
+/// The folder the agent's `tool` steps work in.
+#[derive(clap::Args, Default)]
+struct WorkspaceArg {
+    /// A folder whose files the agent may work on directly with tools:
+    /// reading freely, writing with undo; deleting, leaving the folder and
+    /// shell commands (sandboxed to it) ask you first. Without it, there
+    /// are no tools.
+    #[arg(long, value_name = "DIR")]
+    workspace: Option<PathBuf>,
+}
+
+impl WorkspaceArg {
+    fn open(&self) -> Result<Option<Arc<ShadowTools>>, String> {
+        let Some(dir) = &self.workspace else {
+            return Ok(None);
+        };
+        let tools = ShadowTools::open(dir).map_err(|e| format!("--workspace: {e}"))?;
+        eprintln!(
+            "opendive: workspace {} (shell commands {})",
+            tools.root().display(),
+            if tools.sandbox().is_sandboxed() {
+                "confined to it by the macOS sandbox"
+            } else {
+                "NOT sandboxed on this system: each one asks you"
+            }
+        );
+        Ok(Some(tools))
+    }
 }
 
 /// How to drive this Mac (ignored with --sim).
@@ -186,7 +227,11 @@ fn launched_as_app(args: &[std::ffi::OsString]) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn native_options(a: &NativeArgs, shell: bool) -> opendive_cli::native::NativeOptions {
+fn native_options(
+    a: &NativeArgs,
+    shell: bool,
+    tools: Option<Arc<ShadowTools>>,
+) -> opendive_cli::native::NativeOptions {
     use opendive_cli::native::{BrowserChoice, NativeOptions};
     NativeOptions {
         capture: !a.no_capture,
@@ -197,6 +242,7 @@ fn native_options(a: &NativeArgs, shell: bool) -> opendive_cli::native::NativeOp
         scope_pid: a.scope_pid,
         shell,
         ask: a.app,
+        tools,
     }
 }
 
@@ -247,6 +293,8 @@ fn main() -> ExitCode {
         Cmd::Daemon {
             sim: false,
             socket: None,
+            // Tools are opt-in: the app starts without a workspace.
+            workspace: WorkspaceArg::default(),
             native: NativeArgs {
                 no_capture: false,
                 cdp: None,
@@ -315,6 +363,7 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             input_type,
             terminal_line,
             mode,
+            workspace,
             json,
         } => {
             let s = inspect::Situation {
@@ -328,6 +377,7 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
                 input_type,
                 terminal_line,
                 mode: parse_mode(&mode)?,
+                workspace,
             };
             let v = inspect::classify(&action, &s)?;
             if json {
@@ -342,14 +392,19 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
         Cmd::Daemon {
             sim: false,
             socket,
+            workspace,
             native,
         } => {
             let path = socket.unwrap_or_else(daemon::default_socket_path);
-            native_daemon(path, &native)?;
+            native_daemon(path, &native, workspace.open()?)?;
         }
         Cmd::Daemon {
-            sim: true, socket, ..
+            sim: true,
+            socket,
+            workspace,
+            ..
         } => {
+            let tools = workspace.open()?;
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -358,7 +413,7 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             rt.block_on(async {
                 let path = socket.unwrap_or_else(daemon::default_socket_path);
                 let (listener, owner) = daemon::bind(&path).await.map_err(|e| e.to_string())?;
-                let mut rig = Rig::basic(SimConfig::default());
+                let mut rig = Rig::basic_with_tools(SimConfig::default(), tools);
                 rig.start_frames();
                 eprintln!(
                     "opendive daemon (simulated desktop) listening on {}",
@@ -392,6 +447,7 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             video,
             sim,
             mic,
+            workspace,
             native,
         } => {
             let backend = voice::Backend::parse(&backend)?;
@@ -419,10 +475,11 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             );
             let live = voice::live_backend(backend, key, url.as_deref(), model.as_deref())?;
             let mic = mic.as_deref().map(voice::read_wav).transpose()?;
+            let tools = workspace.open()?;
             let (stats, ended) = if sim {
-                sim_voice(live, cfg, mic.unwrap_or_default())?
+                sim_voice(live, cfg, mic.unwrap_or_default(), tools)?
             } else {
-                native_voice(live, cfg, &native)?
+                native_voice(live, cfg, &native, tools)?
             };
             eprintln!(
                 "{}",
@@ -438,11 +495,12 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             file,
             sim: false,
             mode,
+            workspace,
             native,
         } => {
             let mode = mode.as_deref().map(parse_mode).transpose()?;
             let checked = check::check(&read_input(file)?, mode)?;
-            let (result, clocks) = native_run(checked.batch, &native)?;
+            let (result, clocks) = native_run(checked.batch, &native, workspace.open()?)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
@@ -459,17 +517,19 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             file,
             sim: true,
             mode,
+            workspace,
             ..
         } => {
             let mode = mode.as_deref().map(parse_mode).transpose()?;
             let checked = check::check(&read_input(file)?, mode)?;
+            let tools = workspace.open()?;
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())?;
             let (result, clocks) = rt.block_on(async {
-                let mut rig = Rig::basic(SimConfig::default());
+                let mut rig = Rig::basic_with_tools(SimConfig::default(), tools);
                 rig.start_frames();
                 rig.wait_frames(2).await;
                 let clocks = Arc::new(TurnClocks::new(tokio::time::Instant::now()));
@@ -525,6 +585,7 @@ fn sim_voice(
     live: Arc<dyn opendive_brain::live::LiveBackend>,
     cfg: opendive_brain::voice::VoiceConfig,
     mic: Vec<f32>,
+    tools: Option<Arc<ShadowTools>>,
 ) -> Result<VoiceOutcome, String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -532,7 +593,7 @@ fn sim_voice(
         .build()
         .map_err(|e| e.to_string())?;
     let out = rt.block_on(async move {
-        let mut rig = Rig::basic(SimConfig::default());
+        let mut rig = Rig::basic_with_tools(SimConfig::default(), tools);
         rig.start_frames();
         rig.engine.observe().await.map_err(|e| e.to_string())?;
         let parts = voice_parts(rig.engine.clone(), rig.sim.clone(), live);
@@ -561,12 +622,13 @@ fn native_voice(
     live: Arc<dyn opendive_brain::live::LiveBackend>,
     cfg: opendive_brain::voice::VoiceConfig,
     args: &NativeArgs,
+    tools: Option<Arc<ShadowTools>>,
 ) -> Result<VoiceOutcome, String> {
     use opendive_cli::native::{self, Native};
     use opendive_core::platform::{MicAccess, OverlayCommand, PlatformOverlay};
     use opendive_platform_macos::audio::MacAudio;
     native::run(
-        native_options(args, true),
+        native_options(args, true, tools),
         Box::new(move |n: Native| {
             Box::pin(async move {
                 // Off the main thread, whose loop shows the prompt; macOS
@@ -624,15 +686,20 @@ fn native_voice(
     _: Arc<dyn opendive_brain::live::LiveBackend>,
     _: opendive_brain::voice::VoiceConfig,
     _: &NativeArgs,
+    _: Option<Arc<ShadowTools>>,
 ) -> Result<VoiceOutcome, String> {
     Err(NO_NATIVE_BACKEND.into())
 }
 
 #[cfg(target_os = "macos")]
-fn native_daemon(path: PathBuf, args: &NativeArgs) -> Result<(), String> {
+fn native_daemon(
+    path: PathBuf,
+    args: &NativeArgs,
+    tools: Option<Arc<ShadowTools>>,
+) -> Result<(), String> {
     use opendive_cli::native::{self, Native};
     native::run(
-        native_options(args, true),
+        native_options(args, true, tools),
         Box::new(move |n: Native| {
             Box::pin(async move {
                 let (listener, owner) = daemon::bind(&path).await.map_err(|e| e.to_string())?;
@@ -660,7 +727,7 @@ fn native_daemon(path: PathBuf, args: &NativeArgs) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn native_daemon(_: PathBuf, _: &NativeArgs) -> Result<(), String> {
+fn native_daemon(_: PathBuf, _: &NativeArgs, _: Option<Arc<ShadowTools>>) -> Result<(), String> {
     Err(NO_NATIVE_BACKEND.into())
 }
 
@@ -670,12 +737,16 @@ type RunOutput = (
 );
 
 #[cfg(target_os = "macos")]
-fn native_run(batch: opendive_core::action::Batch, args: &NativeArgs) -> Result<RunOutput, String> {
+fn native_run(
+    batch: opendive_core::action::Batch,
+    args: &NativeArgs,
+    tools: Option<Arc<ShadowTools>>,
+) -> Result<RunOutput, String> {
     use opendive_cli::native::{self, Native};
     use opendive_core::runner::BatchCancel;
     use opendive_core::sovereignty::AbortCause;
     native::run(
-        native_options(args, false),
+        native_options(args, false, tools),
         Box::new(move |n: Native| {
             Box::pin(async move {
                 let clocks = Arc::new(TurnClocks::new(tokio::time::Instant::now()));
@@ -701,7 +772,11 @@ fn native_run(batch: opendive_core::action::Batch, args: &NativeArgs) -> Result<
 }
 
 #[cfg(not(target_os = "macos"))]
-fn native_run(_: opendive_core::action::Batch, _: &NativeArgs) -> Result<RunOutput, String> {
+fn native_run(
+    _: opendive_core::action::Batch,
+    _: &NativeArgs,
+    _: Option<Arc<ShadowTools>>,
+) -> Result<RunOutput, String> {
     Err(NO_NATIVE_BACKEND.into())
 }
 

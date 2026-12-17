@@ -514,6 +514,7 @@ mod tests {
             overlay: None,
             audio: None,
             capture: None,
+            tools: None,
             gate: Arc::new(DenyAllGate),
             firewall: Firewall::default(),
             config: EngineConfig::default(),

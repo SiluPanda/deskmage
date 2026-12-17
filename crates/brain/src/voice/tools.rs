@@ -111,6 +111,55 @@ fn condition_schema() -> Value {
     })
 }
 
+/// Every field any shadow tool call has, each optional except `name`: the
+/// instructions show which tool takes which.
+fn tool_schema() -> Value {
+    let s = json!({ "type": "string" });
+    let b = json!({ "type": "boolean" });
+    let n = json!({ "type": "integer" });
+    json!({
+        "type": "object",
+        "description": "For op `tool`: one call to a workspace tool; paths are relative to the workspace folder.",
+        "properties": {
+            "name": { "type": "string", "enum": opendive_core::shadow::TOOLS },
+            "path": s, "from": s, "to": s,
+            "max_bytes": n,
+            "glob": s, "recursive": b,
+            "pattern": s, "regex": b,
+            "text": s, "overwrite": b,
+            "find": s, "replace": s,
+            "select": { "type": "array", "items": s },
+            "filter": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "column": s,
+                        "op": { "type": "string", "enum": [
+                            "eq", "ne", "lt", "le", "gt", "ge", "contains",
+                            "starts_with", "ends_with", "empty", "not_empty"
+                        ] },
+                        "value": s,
+                    },
+                    "required": ["column", "op"],
+                },
+            },
+            "sort": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": { "column": s, "desc": b },
+                    "required": ["column"],
+                },
+            },
+            "dedupe": b, "limit": n, "output": s,
+            "pointer": s,
+            "command": s, "network": b, "timeout_ms": n,
+        },
+        "required": ["name"],
+    })
+}
+
 /// Every field any action has, each optional except `op`: the
 /// instructions say which op takes which.
 fn action_schema() -> Value {
@@ -139,6 +188,7 @@ fn action_schema() -> Value {
             "name": { "type": "string" },
             "muted": { "type": "boolean" },
             "label": { "type": "string" },
+            "tool": tool_schema(),
         },
         "required": ["op"],
     })

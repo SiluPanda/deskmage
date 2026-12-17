@@ -41,6 +41,9 @@ pub const GUIDE_HIGHLIGHT: &str = "guide_highlight";
 
 const DISCONNECTED: &str = "the opendive daemon closed the connection";
 
+/// The longest tool output quoted in a result's text.
+const MAX_OUTPUT_CHARS: usize = 4000;
+
 pub const INSTRUCTIONS: &str = "opendive operates this computer's apps and Chrome pages, fast and \
 safely. Call observe to see the screen as elements with refs like s12:4, then run_batch with \
 several actions at once, targeting those refs. A ref expires at the next observe: refs are \
@@ -61,7 +64,13 @@ actions and never moves the pointer; drive uses the real pointer and keyboard; d
 classifies. Ops: click, focus_or_click, press, focus, set_value, type, key (combo like \
 \"cmd+shift+t\"), scroll (dy > 0 is down), drag, wait_for / expect (any/all conditions such as \
 {\"title_contains\": \"Inbox\"}, {\"element_exists\": {\"label\": \"Save\"}}, {\"ax_changed\": true}), \
-navigate, open_app, mute (muted: true/false, the sound output), observe, highlight. Example: {\"actions\": [{\"op\": \"set_value\", \
+navigate, open_app, mute (muted: true/false, the sound output), observe, highlight, and tool: \
+one call to a file or data tool in the daemon's workspace folder, if it has one (read_file, \
+list_dir, search, write_file, append_file, make_dir, copy, move, delete, replace_text, \
+rename_batch, csv_query, convert, json_query, shell, undo; e.g. {\"op\": \"tool\", \"tool\": \
+{\"name\": \"csv_query\", \"path\": \"sales.csv\", \"filter\": [{\"column\": \"region\", \"op\": \
+\"eq\", \"value\": \"west\"}]}}; deleting, paths outside the folder and shell commands are Red). \
+Example: {\"actions\": [{\"op\": \"set_value\", \
 \"target\": {\"ref\": \"s3:7\", \"label\": \"Email\"}, \"value\": \"ada@example.com\"}, {\"op\": \
 \"press\", \"target\": {\"label\": \"Next\", \"role\": \"button\"}}, {\"op\": \"expect\", \"any\": \
 [{\"title_contains\": \"Step 2\"}]}]}. The result gives each step's risk tier and outcome. If the \
@@ -103,7 +112,7 @@ fn run_batch_schema() -> Value {
                         "op": {"type": "string", "enum": [
                             "click", "focus_or_click", "press", "focus", "set_value", "type",
                             "key", "scroll", "drag", "wait_for", "expect", "navigate",
-                            "open_app", "mute", "observe", "highlight"
+                            "open_app", "mute", "observe", "highlight", "tool"
                         ]},
                         "target": target,
                         "value": {"type": "string"},
@@ -124,7 +133,13 @@ fn run_batch_schema() -> Value {
                         "url": {"type": "string"},
                         "name": {"type": "string"},
                         "muted": {"type": "boolean"},
-                        "label": {"type": "string"}
+                        "label": {"type": "string"},
+                        "tool": {
+                            "type": "object",
+                            "required": ["name"],
+                            "description": "For op tool: the call, with its `name` and fields; paths are relative to the workspace folder.",
+                            "properties": {"name": {"type": "string", "enum": opendive_core::shadow::TOOLS}}
+                        }
                     }
                 }
             },
@@ -300,7 +315,7 @@ impl DaemonConn {
         let (id, mut rx) = conn.request(json!({
             "type": "hello",
             "client": "opendive-mcp",
-            "protocol": {"major": 1, "minor": 0},
+            "protocol": opendive_core::protocol::ProtocolVersion::CURRENT,
         }))?;
         let welcome = rx.recv().await;
         conn.forget(id);
@@ -411,6 +426,15 @@ pub fn summarize(r: &Value) -> CallResult {
         }
         if let Some(e) = s["error"]["message"].as_str() {
             text.push_str(&format!(" ({e})"));
+        }
+        // What a tool returned (secrets already redacted by the daemon).
+        if let Some(out) = s.get("output") {
+            let shown = serde_json::to_string(out).unwrap_or_default();
+            let cut: String = shown.chars().take(MAX_OUTPUT_CHARS).collect();
+            text.push_str(&format!("\n    → {cut}"));
+            if cut.len() < shown.len() {
+                text.push_str(" … (the whole output is in the structured result)");
+            }
         }
     }
     if let Some(obs) = r.get("observation")
@@ -719,6 +743,30 @@ mod tests {
         assert_eq!(
             stopped.text_content(),
             "batch b2 aborted (double_escape) (snapshot generation 4)"
+        );
+    }
+
+    #[test]
+    fn the_schema_offers_every_op_and_tool_and_results_show_tool_output() {
+        let schema = run_batch_schema();
+        let ops = &schema["properties"]["actions"]["items"]["properties"]["op"]["enum"];
+        assert_eq!(ops, &json!(opendive_core::action::OPS));
+        let tools = &schema["properties"]["actions"]["items"]["properties"]["tool"];
+        assert_eq!(
+            tools["properties"]["name"]["enum"],
+            json!(opendive_core::shadow::TOOLS)
+        );
+        let r = summarize(&json!({
+            "id": "b3", "status": "completed", "generation": 1,
+            "steps": [{"index": 0, "op": "tool", "tier": "green", "outcome": "done",
+                       "elapsed_us": 300, "reason": "read: a.txt",
+                       "output": {"text": "hello", "truncated": false}}]
+        }));
+        assert!(
+            r.text_content()
+                .ends_with(r#"→ {"text":"hello","truncated":false}"#),
+            "{}",
+            r.text_content()
         );
     }
 

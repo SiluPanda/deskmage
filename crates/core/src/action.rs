@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::keys::{KeyCombo, Modifier};
+use crate::shadow::ToolCall;
 use crate::token::ElementToken;
 
 pub const MAX_TEXT_LEN: usize = 10_000;
@@ -245,6 +246,11 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
     },
+    /// A shadow tool in the workspace folder ([`crate::shadow`]): file and
+    /// data operations in one call instead of many clicks.
+    Tool {
+        tool: ToolCall,
+    },
 }
 
 #[derive(Debug, Error, Clone, PartialEq)]
@@ -264,7 +270,7 @@ pub enum ActionError {
 
 /// Every op, in protocol order. A new action must be added here too:
 /// [`Action::op_name`] indexes into it.
-pub const OPS: [&str; 16] = [
+pub const OPS: [&str; 17] = [
     "click",
     "focus_or_click",
     "press",
@@ -281,6 +287,7 @@ pub const OPS: [&str; 16] = [
     "mute",
     "observe",
     "highlight",
+    "tool",
 ];
 
 impl Action {
@@ -302,6 +309,7 @@ impl Action {
             Action::Mute { .. } => 13,
             Action::Observe {} => 14,
             Action::Highlight { .. } => 15,
+            Action::Tool { .. } => 16,
         };
         OPS[i]
     }
@@ -309,14 +317,17 @@ impl Action {
     /// Does this action deliver input to the machine (as opposed to
     /// observing, synchronizing, annotating, or setting the sound output)?
     pub fn is_input(&self) -> bool {
-        !matches!(
-            self,
-            Action::WaitFor { .. }
-                | Action::Expect { .. }
-                | Action::Observe {}
-                | Action::Highlight { .. }
-                | Action::Mute { .. }
-        )
+        match self {
+            Action::Tool { tool } => !tool.read_only(),
+            a => !matches!(
+                a,
+                Action::WaitFor { .. }
+                    | Action::Expect { .. }
+                    | Action::Observe {}
+                    | Action::Highlight { .. }
+                    | Action::Mute { .. }
+            ),
+        }
     }
 
     /// Does it need the physical pointer (only allowed in Drive mode)?
@@ -575,6 +586,10 @@ impl Action {
                     .as_deref()
                     .map_or(Ok(()), |l| text_limit("label", l, MAX_LABEL_LEN))
             }
+            Action::Tool { tool } => tool.validate().map_err(|msg| ActionError::Invalid {
+                op,
+                msg: format!("{}: {msg}", tool.name()),
+            }),
         }
     }
 }
@@ -764,6 +779,7 @@ mod tests {
                 "open_app" => r#","name":"Notes""#,
                 "mute" => r#","muted":true"#,
                 "observe" => "",
+                "tool" => r#","tool":{"name":"list_dir"}"#,
                 other => panic!("add a sample for {other}"),
             };
             format!(r#"{{"op":"{op}"{fields}}}"#)

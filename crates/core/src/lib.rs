@@ -43,6 +43,7 @@ pub mod privacy;
 pub mod protocol;
 pub mod runner;
 pub mod secret;
+pub mod shadow;
 pub mod snapshot;
 pub mod sovereignty;
 pub mod telemetry;

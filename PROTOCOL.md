@@ -1,4 +1,4 @@
-# opendive daemon protocol, v1.0
+# opendive daemon protocol, v1.1
 
 The daemon is controlled over a local socket by an agent: a planner, an MCP bridge, a
 script. The agent observes the screen as a snapshot of elements, then sends micro-batches
@@ -55,8 +55,8 @@ The first message must be `hello`. Anything else gets `hello_required`, and the
 connection stays open so the client can retry.
 
 ```json
-→ {"v":1,"id":2,"type":"hello","client":"my-agent","protocol":{"major":1,"minor":0}}
-← {"v":1,"id":2,"type":"welcome","server":"opendive","version":"0.1.0","protocol":{"major":1,"minor":0},"session":1}
+→ {"v":1,"id":2,"type":"hello","client":"my-agent","protocol":{"major":1,"minor":1}}
+← {"v":1,"id":2,"type":"welcome","server":"opendive","version":"0.1.0","protocol":{"major":1,"minor":1},"session":1}
 ```
 
 - **Majors must match.** Otherwise the reply is `unsupported_version` and the daemon
@@ -197,6 +197,7 @@ until a human re-arms the daemon.
 | `mute` | `muted`: mutes (`true`) or unmutes (`false`) the default sound output; idempotent, Green, never input |
 | `observe` | (none) |
 | `highlight` | `target`, *`label`*: a Guide-mode annotation, never input |
+| `tool` | `tool`: one call to a shadow tool in the daemon's workspace folder (below). Since 1.1 |
 
 **Limits:**
 
@@ -206,6 +207,64 @@ until a human re-arms the daemon.
 - timeouts: at most 60,000 ms.
 
 **Modifiers:** `cmd`, `ctrl`, `alt`/`opt`, `shift`, `fn`.
+
+#### Shadow tools
+
+A daemon started with `--workspace DIR` offers tools that work on that folder's files
+directly: one `tool` step does what would take many clicks. Without a workspace, a `tool`
+step fails as `unsupported`.
+
+```json
+{"op":"tool","tool":{"name":"csv_query","path":"sales.csv","filter":[{"column":"region","op":"eq","value":"west"}],"output":"west.json"}}
+```
+
+| `name` | fields (optional in *italics*) | access |
+|---|---|---|
+| `read_file` | `path`, *`max_bytes`* (default 32 KiB, at most 256 KiB) | read |
+| `list_dir` | *`path`* (default `.`), *`glob`*, *`recursive`* | read |
+| `search` | *`path`*, `pattern`, *`regex`*, *`glob`* | read |
+| `write_file` | `path`, `text`, *`overwrite`* | write |
+| `append_file` | `path`, `text` | write |
+| `make_dir` | `path` | write |
+| `copy` | `from`, `to`, *`overwrite`* | read `from`, write `to` |
+| `move` | `from`, `to`, *`overwrite`* | write both |
+| `delete` | `path`: moved to `.opendive/trash`, never unlinked | delete |
+| `replace_text` | `path` (a file or folder), *`glob`*, `find`, `replace`, *`regex`* (`$1` inserts a group) | write |
+| `rename_batch` | *`path`*, `glob`, `to`: a name template with `{name}`, `{stem}`, `{ext}`, `{n}`, `{n:03}` | write |
+| `csv_query` | `path`, *`select`*, *`filter`* (`column`, `op`, `value`), *`sort`* (`column`, *`desc`*), *`dedupe`*, *`limit`*, *`output`* | read; write `output` |
+| `convert` | `from`, `to`: between `.csv`, `.tsv`, `.json` and `.jsonl`, by extension | read `from`, write `to` |
+| `json_query` | `path`, *`pointer`* (RFC 6901) | read |
+| `shell` | `command`, *`network`*, *`timeout_ms`* (default 30,000) | Red, always |
+| `undo` | (none): puts back the last tool call's changes | write |
+
+The firewall judges a tool call on what the daemon reads from the file system before
+running it, not on what the model wrote:
+
+- **Green:** reading in the workspace.
+- **Yellow:** writing in the workspace. Before a file is overwritten, a copy goes to
+  `.opendive/undo`, and `undo` puts the daemon's last 50 calls back, newest first.
+- **Red** (a human approves on screen): deleting; any path outside the workspace (shown
+  as its real location); credentials (`.ssh`, `.aws`, `.env`, `*.pem`, keychains, …),
+  even to read; a repository's internals (`.git`); and every shell command, with more
+  reasons when it asks for the network, when there is no sandbox, or when the shell
+  analyzer finds something risky in it.
+
+Nothing is lost: a delete moves the file to `.opendive/trash`, and an outside file that is
+overwritten or moved over is copied there first (`previous_kept_in`). Tools that work on a
+whole folder (`search`, `replace_text`, `rename_batch`) leave credentials and a
+repository's internals alone, and say how many they skipped (`protected_skipped`): those
+are reached only by naming them, which is Red. `list_dir` lists a `.git` folder but does
+not walk into it.
+
+Paths are opened beneath the workspace's directory handle one component at a time, so
+`..` and symbolic links cannot lead out of it, even if the folder changes between the
+check and the call; the daemon checks the facts again just before running and fails the
+step as `tool` if they changed. On macOS, a shell command runs under the system sandbox
+(`sandbox-exec`): it can write only inside the workspace, cannot read the rest of the
+home folder, and has no network unless the call asks for it. It gets a clean
+environment, its whole process group is killed at the timeout, and its output is capped.
+Secrets in what a tool returns (API keys, tokens, private keys) are replaced by
+`[redacted: <kind>]`; the file itself is unchanged.
 
 #### Conditions
 
@@ -270,6 +329,8 @@ A **step report** has these fields:
   - `error_pt`: how far the point was from the control the label named;
   - `moved_pt`, `landmarks`: for `calibrated`, how far the point was moved and how many
     landmarks the correction rests on.
+- `output` (`tool` steps, since 1.1): what the tool returned, with secrets redacted. For a
+  `shell` step that timed out, what it printed before it was stopped.
 
 `tier` is absent when the step ended before the firewall classified it, for example when
 its target could not be resolved; nothing was dispatched then.
@@ -329,6 +390,7 @@ On `failed` and `diverged` the daemon observes again before replying:
 | `fused` | input is fused after a human stop |
 | `timeout`, `condition_unavailable` | waiting |
 | `changed_during_confirmation` | the target changed while the human was deciding |
+| `tool` | a shadow tool call failed: a missing file, a destination that exists, facts that changed, a timeout (since 1.1) |
 
 ## Errors
 
@@ -349,7 +411,7 @@ On `failed` and `diverged` the daemon observes again before replying:
 
 ## Versioning
 
-The protocol version is `major.minor`, currently `1.0`. Within a major version the
+The protocol version is `major.minor`, currently `1.1`. Within a major version the
 daemon only *adds*:
 
 - optional fields in its messages;
@@ -358,4 +420,9 @@ daemon only *adds*:
 
 Clients should ignore fields and event kinds they do not recognise. The daemon stays
 strict about what it receives, so a client must not send anything newer than the
-negotiated minor. Breaking changes bump the major, and with it the envelope `v`.
+negotiated minor: a `tool` step in a 1.0 session gets `bad_request`. Breaking changes
+bump the major, and with it the envelope `v`.
+
+| minor | added |
+|---|---|
+| 1.1 | the `tool` op (shadow tools), the step report's `output`, the `tool` error kind |

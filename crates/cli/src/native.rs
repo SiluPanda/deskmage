@@ -30,6 +30,7 @@ use opendive_core::platform::{
     PlatformOverlay, StreamHandle,
 };
 use opendive_core::runner::{Engine, EngineConfig, EngineParts};
+use opendive_core::shadow::ShadowTools;
 use opendive_core::snapshot::{AppContext, ElementSource};
 use opendive_core::sovereignty::{AbortCause, SovereigntySignal};
 use opendive_platform_macos::ax::MacAccessibility;
@@ -65,6 +66,8 @@ pub struct NativeOptions {
     /// Started as OpenDive.app: ask macOS for missing permissions (it shows
     /// its prompts and lists the app in System Settings) before failing.
     pub ask: bool,
+    /// The workspace folder's shadow tools (`tool` steps).
+    pub tools: Option<Arc<ShadowTools>>,
 }
 
 impl Default for NativeOptions {
@@ -75,6 +78,7 @@ impl Default for NativeOptions {
             scope_pid: None,
             shell: true,
             ask: false,
+            tools: None,
         }
     }
 }
@@ -253,6 +257,7 @@ async fn session<T>(
         capture: opts
             .capture
             .then(|| Arc::new(MacCapture::new()) as Arc<dyn PlatformCapture>),
+        tools: opts.tools.clone(),
         gate: Arc::new(gate),
         firewall: Firewall::default(),
         config: EngineConfig {

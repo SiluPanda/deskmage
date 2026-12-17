@@ -60,8 +60,25 @@ fn the_act_schema_declares_every_field_the_instructions_show() {
     for line in EXAMPLES.lines() {
         key_paths(&serde_json::from_str(line).unwrap(), "", &mut shown);
     }
+    // Every tool's example in the instructions, as a `tool` field.
+    let instructions = crate::planner::prompt::system_prompt(None);
+    let tools = instructions.split("# Tools").nth(1).unwrap();
+    let tools = tools.split("\n# ").next().unwrap();
+    for call in tools.split('`').skip(1).step_by(2) {
+        if call.starts_with("{\"name\"") {
+            let v: Value = serde_json::from_str(call).unwrap();
+            key_paths(&json!({ "tool": v }), "", &mut shown);
+        }
+    }
     let missing: Vec<&String> = shown.difference(&declared).collect();
     assert!(missing.is_empty(), "undeclared: {missing:?}");
+    let filter_ops =
+        &item["properties"]["tool"]["properties"]["filter"]["items"]["properties"]["op"]["enum"];
+    for op in filter_ops.as_array().unwrap() {
+        let f: opendive_core::shadow::table::FilterOp = serde_json::from_value(op.clone()).unwrap();
+        assert_eq!(serde_json::to_value(f).unwrap(), *op);
+    }
+    assert_eq!(filter_ops.as_array().unwrap().len(), 11, "every filter op");
     // And everything the schema declares is a real field: an action made
     // of all of them per op parses (checked by op in the planner tests);
     // here, the conditions' and targets' names.
@@ -112,6 +129,7 @@ fn result(status: BatchStatus) -> BatchResult {
             elapsed_us: 1234,
             detail: None,
             aim: None,
+            output: None,
         }],
         generation: 3,
         delta: None,
