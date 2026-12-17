@@ -82,8 +82,9 @@ else
 	[[ -x "$BIN" ]] || die "cargo did not produce $BIN"
 	leaks="$(grep -c -a -F "$HOME" "$BIN" || true)"
 	if [[ "$leaks" != 0 ]]; then
-		grep -a -o -F "$HOME" "$BIN" | head -3 >&2
-		die "the binary holds build-machine paths; it would publish them"
+		# Whole strings, so the file that recorded its path can be named.
+		strings -a "$BIN" | grep -F "$HOME" | head -5 >&2 || true
+		die "the binary holds build-machine paths (above); it would publish them"
 	fi
 fi
 

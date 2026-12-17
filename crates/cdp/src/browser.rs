@@ -99,7 +99,10 @@ impl Browser {
         Ok(all.into_iter().filter(|t| t.kind == "page").collect())
     }
 
-    /// Open a new tab at `url` and attach to it.
+    /// Open a new tab at `url`, in front, and attach to it. The browser
+    /// has switched tabs when this returns; each page hears of it a moment
+    /// later, over its own channel (until then the tab left behind may
+    /// still report focus).
     pub async fn new_page(&self, url: &str) -> Result<Page, ClientError> {
         let v = self
             .conn

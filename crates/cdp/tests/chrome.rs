@@ -118,6 +118,33 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[((sorted.len() - 1) as f64 * p).round() as usize]
 }
 
+/// Wait until `page` reports itself `visible` and `focused`, as the tab in
+/// front does (`[true, true]`) and a tab behind it (`[false, false]`). A
+/// tab switch is done in the browser when its call returns, but each page
+/// hears of it over its own channel, and on a busy machine a DevTools call
+/// can reach the page first. The page's own events say when it has heard.
+async fn until_state(page: &Page, visible: bool, focused: bool) {
+    let js = format!(
+        "new Promise(done => {{ \
+           const on = [[document, 'visibilitychange'], [window, 'focus'], [window, 'blur']]; \
+           const check = () => {{ \
+             if ((document.visibilityState === 'visible') === {visible} \
+                 && document.hasFocus() === {focused}) {{ \
+               for (const [t, e] of on) t.removeEventListener(e, check); \
+               done(true); \
+             }} \
+           }}; \
+           for (const [t, e] of on) t.addEventListener(e, check); \
+           check(); \
+         }})"
+    );
+    let heard = tokio::time::timeout(Duration::from_secs(10), page.evaluate(&js)).await;
+    assert!(
+        matches!(heard, Ok(Ok(Value::Bool(true)))),
+        "the page never reported visible {visible}, focused {focused}: {heard:?}"
+    );
+}
+
 /// Is this a shared CI runner (`CI` set, as GitHub Actions does)? Its
 /// virtual machines stall for hundreds of milliseconds at a time, so a
 /// wall-clock budget is held only on a real machine; everything else a
@@ -505,16 +532,20 @@ async fn the_tab_in_front_is_followed_and_handles_stay_with_their_tab() {
     };
     let a = browser.new_page(&tab("Alpha")).await.unwrap();
     let b = browser.new_page(&tab("Beta")).await.unwrap();
-    let activate = |p: &Page| {
-        let (conn, id) = (browser.connection().clone(), p.target_id().to_string());
+    // `to` in front of `from`, once both tabs have heard.
+    let activate = |to: &Page, from: &Page| {
+        let conn = browser.connection().clone();
+        let (to, from) = (to.clone(), from.clone());
         async move {
             conn.call(
                 "Target.activateTarget",
-                serde_json::json!({ "targetId": id }),
+                serde_json::json!({ "targetId": to.target_id() }),
                 None,
             )
             .await
             .unwrap();
+            until_state(&to, true, true).await;
+            until_state(&from, false, false).await;
         }
     };
     let app = AppContext {
@@ -553,7 +584,7 @@ async fn the_tab_in_front_is_followed_and_handles_stay_with_their_tab() {
             .collect()
     };
 
-    activate(&a).await;
+    activate(&a, &b).await;
     let seen = engine.observe().await.unwrap();
     assert_eq!(buttons(&seen), ["Alpha"]);
     assert_eq!(tabs.active_target().await.as_deref(), Some(a.target_id()));
@@ -566,7 +597,7 @@ async fn the_tab_in_front_is_followed_and_handles_stay_with_their_tab() {
 
     // The user switches tabs. The next look follows, and the switch
     // voids the refs into the old tab at once.
-    activate(&b).await;
+    activate(&b, &a).await;
     let t = Instant::now();
     let in_front = tabs.snapshot(&ObserveScope::default()).await.unwrap();
     let took = t.elapsed();
@@ -581,7 +612,7 @@ async fn the_tab_in_front_is_followed_and_handles_stay_with_their_tab() {
 
     // A handle names its tab: reading and pressing an element of the tab
     // the user left reach that tab, not the one in front.
-    activate(&a).await;
+    activate(&a, &b).await;
     let alpha_part = tabs.snapshot(&ObserveScope::default()).await.unwrap();
     let alpha_handle: NativeHandle = alpha_part[0]
         .elements
@@ -589,7 +620,7 @@ async fn the_tab_in_front_is_followed_and_handles_stay_with_their_tab() {
         .find(|e| e.role == Role::Button && e.label == "Alpha")
         .unwrap()
         .handle;
-    activate(&b).await;
+    activate(&b, &a).await;
     tabs.snapshot(&ObserveScope::default()).await.unwrap();
     let live = tabs.read_live(alpha_handle).await.unwrap();
     assert_eq!(live.label, "Alpha");
@@ -696,6 +727,8 @@ async fn keys_reach_headless_and_background_tabs_without_os_input() {
     let (engine, input) = engine_for(&s.cdp);
     let _watch = s.cdp.attach(engine.router().clone()).await.unwrap();
     s.cdp.navigate(&data_url(KEYS)).await.unwrap();
+    // Keys for wherever focus is go to this page only while it has focus.
+    until_state(&s.page, true, true).await;
     let back = if MAC { "cmd+[" } else { "alt+left" };
     let (select_all, reload) = if MAC {
         ("cmd+a", "cmd+r")
@@ -760,7 +793,7 @@ async fn keys_reach_headless_and_background_tabs_without_os_input() {
     s.cdp.navigate(&data_url(KEYS)).await.unwrap();
     let browser = Browser::connect(s.chrome.endpoint()).await.unwrap();
     let front = browser.new_page("about:blank").await.unwrap();
-    assert_eq!(s.page.evaluate("document.hasFocus()").await.unwrap(), false);
+    until_state(&s.page, false, false).await;
     run(&engine, vec![key("Escape", None)]).await;
     let escape = input.posted().len();
     assert_eq!(escape, 2, "Escape down and up: {:?}", input.posted());
