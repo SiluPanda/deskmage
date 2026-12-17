@@ -58,11 +58,15 @@ pub fn specs() -> Vec<ToolSpec> {
 fn target_schema() -> Value {
     json!({
         "type": "object",
-        "description": "Which element: a `ref` from the latest snapshot, or a `label` (with `role`), or a `point` as a last resort.",
+        "description": "Which element: a `ref` from the latest snapshot, or a `label` (with `role`), or a `vla_hint` for one with no name, or a `point` as a last resort.",
         "properties": {
             "ref": { "type": "string", "description": "s<snapshot>:<index>" },
             "label": { "type": "string" },
             "role": { "type": "string" },
+            "vla_hint": {
+                "type": "string",
+                "description": "What a target with no name looks like (an icon, a spot on a canvas): \"the gear icon at the top right\". Quote any text on it, and add a point.",
+            },
             "point": {
                 "type": "object",
                 "properties": {

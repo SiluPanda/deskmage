@@ -22,6 +22,10 @@
 //!   SDK), OpenAI, Gemini, Ollama and any OpenAI-compatible server. Each
 //!   streams its plan into the parser, so actions start before the reply
 //!   ends, and dropping a reply cancels it at the provider.
+//! * [`grounder`] is Tier 2's local grounding models: a described
+//!   target found on the masked screen by a small vision model (Deixis,
+//!   Holo) behind llama.cpp's server, with a catalog of pinned models
+//!   that are downloaded only on request.
 //! * [`voice`] is the voice session: microphone and speaker, barge-in that
 //!   flushes speech on the capture thread and stops the agent's batch,
 //!   the live model's `act` and `observe` calls run through the engine,
@@ -35,6 +39,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod grounder;
 pub mod instant;
 pub mod live;
 pub mod planner;

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use opendive_core::events::UiEventKind;
 use opendive_core::firewall::Firewall;
 use opendive_core::gate::{ConfirmationGate, DenyAllGate};
+use opendive_core::ground::Grounder;
 use opendive_core::platform::{PlatformAudio, PlatformCapture, PlatformOverlay};
 use opendive_core::runner::{Engine, EngineConfig, EngineParts};
 use opendive_core::shadow::ShadowTools;
@@ -12,6 +13,15 @@ use opendive_core::snapshot::ElementSource;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::sim::{SimConfig, SimDesktop};
+
+/// Optional parts of a rig's engine.
+#[derive(Clone, Default)]
+pub struct RigExtras {
+    /// A workspace's shadow tools (`tool` steps).
+    pub tools: Option<Arc<ShadowTools>>,
+    /// A grounding model for described targets (`vla_hint`).
+    pub grounder: Option<Arc<dyn Grounder>>,
+}
 
 pub struct Rig {
     pub sim: Arc<SimDesktop>,
@@ -25,15 +35,15 @@ impl Rig {
         engine_cfg: EngineConfig,
         gate: Arc<dyn ConfirmationGate>,
     ) -> Self {
-        Self::with_tools(sim_cfg, engine_cfg, gate, None)
+        Self::with(sim_cfg, engine_cfg, gate, RigExtras::default())
     }
 
-    /// With a workspace's shadow tools (`tool` steps).
-    pub fn with_tools(
+    /// With optional parts: tools, a grounding model.
+    pub fn with(
         sim_cfg: SimConfig,
         mut engine_cfg: EngineConfig,
         gate: Arc<dyn ConfirmationGate>,
-        tools: Option<Arc<ShadowTools>>,
+        extras: RigExtras,
     ) -> Self {
         engine_cfg.screen = sim_cfg.screen;
         let sim = SimDesktop::new(sim_cfg);
@@ -45,7 +55,8 @@ impl Rig {
             overlay: Some(sim.clone() as Arc<dyn PlatformOverlay>),
             audio: Some(sim.clone() as Arc<dyn PlatformAudio>),
             capture: Some(sim.clone() as Arc<dyn PlatformCapture>),
-            tools,
+            tools: extras.tools,
+            grounder: extras.grounder,
             gate,
             firewall: Firewall::default(),
             config: engine_cfg,
@@ -63,13 +74,13 @@ impl Rig {
         Self::new(sim_cfg, EngineConfig::default(), Arc::new(DenyAllGate))
     }
 
-    /// [`Rig::basic`], with a workspace's shadow tools.
-    pub fn basic_with_tools(sim_cfg: SimConfig, tools: Option<Arc<ShadowTools>>) -> Self {
-        Self::with_tools(
+    /// [`Rig::basic`], with optional parts.
+    pub fn basic_with(sim_cfg: SimConfig, extras: RigExtras) -> Self {
+        Self::with(
             sim_cfg,
             EngineConfig::default(),
             Arc::new(DenyAllGate),
-            tools,
+            extras,
         )
     }
 

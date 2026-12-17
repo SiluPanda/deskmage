@@ -37,6 +37,8 @@ pub enum AimHow {
     Ocr,
     /// A bare point, corrected with this screen's landmarks.
     Calibrated,
+    /// A described target (`vla_hint`) a grounding model found.
+    Grounded,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -51,6 +53,9 @@ pub struct AimReport {
     /// The landmarks behind a correction.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub landmarks: Option<u32>,
+    /// The grounding model that found a described target.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 fn tenth(v: f64) -> f64 {
@@ -65,6 +70,19 @@ impl AimReport {
             error_pt: Some(tenth(aimed.distance(at))),
             moved_pt: None,
             landmarks: None,
+            model: None,
+        }
+    }
+
+    /// A described target `model` found at `at`; the planner aimed at
+    /// `aimed`, if it gave a point.
+    pub fn grounded(model: &str, aimed: Option<Point>, at: Point) -> Self {
+        AimReport {
+            how: AimHow::Grounded,
+            error_pt: aimed.map(|a| tenth(a.distance(at))),
+            moved_pt: None,
+            landmarks: None,
+            model: Some(model.to_string()),
         }
     }
 
@@ -75,6 +93,7 @@ impl AimReport {
             error_pt: None,
             moved_pt: Some(tenth(from.distance(to))),
             landmarks: Some(u32::try_from(landmarks).unwrap_or(u32::MAX)),
+            model: None,
         }
     }
 }

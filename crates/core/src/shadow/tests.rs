@@ -592,6 +592,7 @@ fn engine(tools: Option<Arc<ShadowTools>>, gate: Arc<ScriptedGate>) -> Arc<Engin
         audio: None,
         capture: None,
         tools,
+        grounder: None,
         gate,
         firewall: Firewall::default(),
         config: EngineConfig::default(),

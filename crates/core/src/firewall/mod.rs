@@ -114,7 +114,17 @@ pub struct ElementInfo {
     /// found the target by it). It is judged like the element's own label:
     /// the element under the text may be an anonymous container.
     pub recognized: Option<String>,
+    /// The description a grounding model found the target by (`vla_hint`).
+    /// It is judged like a label too, so "the Send button" is Red however
+    /// it was found.
+    pub described: Option<String>,
 }
+
+/// The role of a target with no element under it: only text read off the
+/// screen there, or a description, says what it is. No accessibility or
+/// DevTools role maps to it (they are words, without parentheses), so a
+/// page cannot claim it.
+const UNIDENTIFIED: &str = "(no element)";
 
 impl ElementInfo {
     pub fn new(role: Role, label: impl Into<String>) -> Self {
@@ -124,9 +134,21 @@ impl ElementInfo {
             secure: false,
             parent_label: None,
             recognized: None,
+            described: None,
             autocomplete: None,
             input_type: None,
         }
+    }
+
+    /// No element was found at the target: what is known of it is only
+    /// text read off the screen, or a description. Judged as an
+    /// unverified click, and by that text.
+    pub fn unidentified() -> Self {
+        Self::new(Role::Other(UNIDENTIFIED.into()), "")
+    }
+
+    fn is_unidentified(&self) -> bool {
+        matches!(&self.role, Role::Other(r) if r == UNIDENTIFIED)
     }
 
     fn is_secure(&self) -> bool {
@@ -161,6 +183,9 @@ impl ElementInfo {
         }
         if let Some(r) = &self.recognized {
             v.push(r.as_str());
+        }
+        if let Some(d) = &self.described {
+            v.push(d.as_str());
         }
         v
     }
@@ -669,7 +694,7 @@ impl Firewall {
     }
 
     fn activation(&self, target: Option<&ElementInfo>, cats: &AppCategories, v: &mut Verdict) {
-        let Some(t) = target else {
+        let Some(t) = target.filter(|t| !t.is_unidentified()) else {
             // A coordinate click whose element could not be identified.
             if cats.messaging || cats.finance || cats.terminal {
                 v.add(
@@ -679,6 +704,10 @@ impl Firewall {
                 );
             } else {
                 v.add(RiskTier::Yellow, "unverified_click", "no element at point");
+            }
+            // What was read there, or described, still counts.
+            for l in target.map(ElementInfo::labels).unwrap_or_default() {
+                self.red_label(l, cats, v);
             }
             return;
         };

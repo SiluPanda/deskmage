@@ -6,6 +6,8 @@
 //!   with explicit staleness and invalidation;
 //! * [`aim`] — aim verification: named targets snap to real controls, and
 //!   each screen's landmarks correct a model's bare points;
+//! * [`ground`] — visual grounding of described targets by a local vision
+//!   model, which only ever sees masked frames;
 //! * [`action`] — the strict micro-batch schema;
 //! * [`firewall`] — the deterministic Green/Yellow/Red risk firewall;
 //! * [`gate`] — human confirmation bound to exact action fingerprints;
@@ -21,6 +23,8 @@
 //! * [`audio`] — real-time-safe playback and capture rings (instant
 //!   barge-in flush), PCM16 and resampling;
 //! * [`runner`] — the micro-batch runner;
+//! * [`shadow`] — workspace-confined file and data tools, judged by the
+//!   firewall on what the file system says;
 //! * [`protocol`] — the versioned NDJSON client protocol;
 //! * [`telemetry`] — 6-clock JSONL telemetry;
 //! * [`platform`] — the cross-OS traits backends implement.
@@ -36,6 +40,7 @@ pub mod firewall;
 pub mod frame;
 pub mod gate;
 pub mod geometry;
+pub mod ground;
 pub mod input;
 pub mod keys;
 pub mod platform;

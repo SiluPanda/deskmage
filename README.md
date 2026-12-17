@@ -40,8 +40,8 @@ Python and no Electron.
 |---|---|
 | `opendive-core` | **Phase 0 complete.** Everything that decides or acts on the screen: the protocol v1.1 state machine, the micro-batch runner and the safety layer. See [Inside opendive-core](#inside-opendive-core). |
 | `opendive-bench` | **Phase 0 complete.** A deterministic simulated desktop and synthetic audio. It runs the 6-clock benchmark that writes [BENCHMARKS.md](BENCHMARKS.md). |
-| `opendive-cli` | **Working.** The `opendive` binary: `doctor`, `check`, `firewall`, `run`, `daemon`, `voice`, and `mcp`, an MCP server in front of the daemon. `daemon`, `run` and `voice` drive this Mac (or, with `--sim`, the simulated desktop). |
-| `opendive-brain` | **Phase 2.** The Tier 0 grammar turns 33 kinds of command ("scroll down a lot", "new tab", "open github.com", "press command shift t") into actions in microseconds, with no model call. It also tells a partial transcript whether to keep listening. A streaming plan parser runs each action the moment its JSON object closes, and is chunking-invariant (property-tested). Streaming turn-based planners: OpenAI, Anthropic, Gemini, Ollama, and any OpenAI-compatible server. Live model clients: `gemini-4-live` (BidiGenerateContent, with session resumption, GoAway handling and context compression) and `gpt-realtime-2.1`. The voice session joins a live model to the engine: barge-in, tool calls with masked screenshots, and instant commands that run once. A [SKILL.md](https://agentskills.io/specification) loader with progressive disclosure, which never reads outside a skill's directory. |
+| `opendive-cli` | **Working.** The `opendive` binary: `doctor`, `check`, `firewall`, `run`, `daemon`, `voice`, `models`, and `mcp`, an MCP server in front of the daemon. `daemon`, `run` and `voice` drive this Mac (or, with `--sim`, the simulated desktop). |
+| `opendive-brain` | **Phase 2.** The Tier 0 grammar turns 33 kinds of command ("scroll down a lot", "new tab", "open github.com", "press command shift t") into actions in microseconds, with no model call. It also tells a partial transcript whether to keep listening. A streaming plan parser runs each action the moment its JSON object closes, and is chunking-invariant (property-tested). Streaming turn-based planners: OpenAI, Anthropic, Gemini, Ollama, and any OpenAI-compatible server. Live model clients: `gemini-4-live` (BidiGenerateContent, with session resumption, GoAway handling and context compression) and `gpt-realtime-2.1`. The voice session joins a live model to the engine: barge-in, tool calls with masked screenshots, and instant commands that run once. A [SKILL.md](https://agentskills.io/specification) loader with progressive disclosure, which never reads outside a skill's directory. Phase 3: local grounding models (Deixis, Holo) that find described targets on the masked screen, behind llama.cpp's server, from a catalog of pinned models that are downloaded only on request. |
 | `opendive-platform-macos` | **Phase 2, tested on real macOS.** The Swift 6.3 bridge. Accessibility snapshots and semantic actions. Input scoped to one app and tagged as synthetic. The event-tap kill switch and mouse yield. ScreenCaptureKit capture that blacks out secure fields before the pixels leave it. Vision OCR. The click-through overlay with its review card. Voice audio through VoiceProcessingIO (echo cancellation, noise suppression), with playback that a barge-in silences. The keychain, read-only, for API keys. |
 | `opendive-cdp` | **Phase 2, tested on Chrome 159.** A live DevTools client and page backend: accessibility snapshots, hit-tested trusted clicks, text input, and keys (Return, Tab, shortcuts) as DevTools key events, never OS input. A browser-wide backend follows the tab the user is looking at; its refs name their tab, and a tab switch voids them. Page events void refs in wire order, before any reply that came after them is handled. It attaches only to a validated loopback endpoint the user turned on, or to a disposable headless Chrome that it launches with a temporary profile. |
 | `opendive-mcp` | **Phase 1.** An MCP server and client over stdio, speaking the current revision (2026-07-28) and the 2025 revisions, with cancellation and progress. |
@@ -57,7 +57,10 @@ Python and no Electron.
 - Event-driven `wait_for` / `expect`, with no blind sleeps.
 - Aim verification. A named target snaps to the real control, found by accessibility,
   DevTools or on-device text recognition, however far off the model's point is. Bare
-  points are corrected by each screen's landmarks.
+  points are corrected by each screen's landmarks. A described target is found by a
+  grounding model on the masked screen, and its answer is checked the same way.
+- Shadow tools: files and data handled directly in a workspace folder, confined to it
+  (and, for shell commands, by the macOS sandbox), with undo.
 
 **Safety**
 
@@ -127,6 +130,35 @@ where it found each key, by name, never by value.
   JSON line (`user_said`, `agent_said`, `acting`, `acted`, `instant`, …).
 - **Permissions.** Voice needs the Microphone permission, which macOS asks for the
   first time.
+
+### Finding what has no name
+
+A plan can describe a target instead of naming it:
+`{"op": "click", "target": {"vla_hint": "the gear icon at the top right"}}`. Canvases,
+games and unlabeled icons have no accessibility name, so a small vision model running on
+this Mac finds them on the masked screen.
+
+```sh
+brew install llama.cpp                                # provides llama-server
+./target/release/opendive models                      # the catalog
+./target/release/opendive models pull deixis-0.8b     # 740 MB; asks first
+./target/release/opendive daemon --grounder deixis-0.8b
+```
+
+- **Downloaded only when you ask.** `opendive models pull` downloads a model only after
+  you agree. It checks every file against the size and SHA-256 pinned in the catalog,
+  and keeps nothing that does not match. Files go to
+  `~/Library/Application Support/OpenDive/models` (`$OPENDIVE_MODELS` overrides it).
+- **Sessions never download.** A session starts only with a model that is already on
+  disk and checked.
+- **On this machine.** `llama-server` runs for the session on a loopback port and stops
+  with it.
+- **Your own server.** `--grounder-url` points at a vision server you already run. One
+  on another machine is used only with `--grounder-remote`, over https.
+- **Checked like any aim.** The model sees only the masked screen. A control under its
+  point is acted on at its centre. The firewall judges the description as it judges a
+  label. A model that says the target is not there is believed: the step fails rather
+  than guessing.
 
 ### From an MCP client
 

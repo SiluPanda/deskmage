@@ -17,7 +17,7 @@ opendive-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["sync", "rt", "net", "time", "macros", "io-util"] }
+tokio = { workspace = true, features = ["sync", "rt", "net", "time", "macros", "io-util", "fs"] }
 tokio-tungstenite = { workspace = true }
 futures-util = { workspace = true }
 rustls = { workspace = true }
@@ -27,9 +27,17 @@ base64 = { workspace = true }
 anthropic = { workspace = true }
 reqwest = { workspace = true }
 httparse = "1"
+regex = { workspace = true }
+sha2 = { workspace = true }
+# A model server's whole process group is stopped; free disk space is
+# checked before a download.
+rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 proptest = { workspace = true }
+tempfile = { workspace = true }
+jpeg-decoder = { workspace = true }
+regex = { workspace = true }
 tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread", "macros", "time", "test-util"] }
 
 [lints]

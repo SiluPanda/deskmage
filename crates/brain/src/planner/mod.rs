@@ -46,7 +46,7 @@ pub mod ollama;
 pub mod openai;
 pub mod prompt;
 
-mod http;
+pub(crate) mod http;
 mod sse;
 
 pub use http::Timeouts;

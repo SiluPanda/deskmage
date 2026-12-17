@@ -166,7 +166,7 @@ until a human re-arms the daemon.
 ```
 
 - **Locators are tried in order:** `ref`, then `label` (plus `role`) in the current
-  snapshot, then `point`.
+  snapshot, then `vla_hint`, then `point`.
 - **`ax` is accepted as an alias for `ref`.**
 - **With a `ref`, `label` is an assertion.** The element's live label must match it,
   or the step fails with `label_mismatch`.
@@ -175,7 +175,10 @@ until a human re-arms the daemon.
 - **`point`** is one of:
   - `{"norm": {"x", "y"}}`: 0–1000 in each axis, relative to the primary display;
   - `{"global": {"x", "y"}}`: global screen points.
-- **`vla_hint`** is reserved for the local visual grounder (Phase 3).
+- **`vla_hint`** describes the target in words (`"the gear icon at the top right"`), for
+  controls with no name to find them by: canvases, games, unlabeled icons. The daemon's
+  grounding model (`--grounder`) looks for it on the masked screen. It is used when the
+  target has no `ref`, or its `label` matches nothing. See "Described targets" below.
 
 #### Actions
 
@@ -319,14 +322,17 @@ A **step report** has these fields:
 - `error` (`{kind, message}`, when failed)
 - `elapsed_us`
 - `detail`
-- `aim` (only when the target had a `point`): how the model's aim was checked, with
+- `aim` (when the target had a `point` or a `vla_hint`): how the target was found, with
   - `how`:
     - `snapped`: the target's `ref` or `label` decided; the point was not needed;
     - `picked`: several controls have the label, and the point chose one;
     - `ocr`: no element has the label, and on-device text recognition found it on
       the screen (secure fields are blacked out before any pixel is read);
     - `calibrated`: a bare point, corrected with this screen's landmarks;
-  - `error_pt`: how far the point was from the control the label named;
+    - `grounded`: the grounding model found the described target (since 1.1);
+  - `error_pt`: how far the point was from the control the label named (for
+    `grounded`, from where the grounding model found it);
+  - `model`: the grounding model that found it (`grounded`);
   - `moved_pt`, `landmarks`: for `calibrated`, how far the point was moved and how many
     landmarks the correction rests on.
 - `output` (`tool` steps, since 1.1): what the tool returned, with secrets redacted. For a
@@ -351,6 +357,31 @@ model aimed, and the label says where the control really is. For a bare `point`,
 daemon corrects for the model's systematic aim error on this screen (the frontmost app
 and window). It does so only when the landmarks predict one another better than the raw
 aim does, and it starts again from nothing on another screen.
+
+#### Described targets
+
+A target with a `vla_hint` and nothing that names it is found by the daemon's grounding
+model: a small vision model such as Deixis or Holo, run on this machine
+(`opendive daemon --grounder deixis-0.8b`, after `opendive models pull deixis-0.8b`) or
+any OpenAI-compatible vision server (`--grounder-url`). It sees only the masked screen:
+secure fields are black before a model gets a pixel.
+
+- **With a `point` as well**, a model that can say a target is missing (Deixis) looks
+  in the region around it first, then on the whole screen.
+- **Its answer is checked.** A point off the screen, or less sure than the daemon
+  requires, is no answer. A control under the point is acted on at its centre.
+- **The firewall judges the description** as it judges a label: "the red Delete
+  account button" is Red even where the pixels have no element behind them.
+- **Quoted text is evidence.** Text the description quotes (`the "Start game" button`)
+  is looked for with on-device text recognition when the model does not find the target,
+  and when there is no model.
+- **A model that looked and did not find the target is believed over the `point`.**
+  Unless its quoted text is on the screen, the step fails as `not_found`; the daemon never
+  guesses at the point instead.
+- **Without a model** (none set up, or it is not answering), the `point` is used as a
+  bare point. Without a point, quoted text that is not on the screen fails as
+  `not_found`, and a description that quotes nothing fails as `unsupported`, saying why
+  the model could not look.
 
 #### Result
 

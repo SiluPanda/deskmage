@@ -8,6 +8,7 @@ pub mod daemon;
 pub mod doctor;
 pub mod inspect;
 pub mod mcp;
+pub mod models;
 #[cfg(target_os = "macos")]
 pub mod native;
 pub mod voice;

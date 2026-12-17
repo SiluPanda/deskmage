@@ -1,0 +1,294 @@
+//! The model server's life, with this test binary playing the server (it
+//! runs itself again, as `fake_model_server`): ready when its output says
+//! so, its failures explained, and, dropped or timed out, stopped with
+//! everything it started. Each fake process checks in on a socket the
+//! test holds; the socket closing is how the test knows the process is
+//! gone (no waiting by the clock).
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use opendive_brain::grounder::{
+    HttpGrounder, HttpGrounderConfig, ModelServer, PromptStyle, ServerError, ServerSpec,
+};
+use opendive_core::geometry::{NormPoint, Rect};
+use opendive_core::ground::Grounder;
+use opendive_core::privacy::{MaskedFrame, PixelFormat, RawFrame, SecureFieldMask};
+use regex::Regex;
+
+/// Runs only the fake, and lets it print.
+const FAKE_ARGS: [&str; 3] = ["fake_model_server", "--exact", "--nocapture"];
+
+/// Not a test: the fake server, when this binary is run as one.
+#[test]
+fn fake_model_server() {
+    if let Ok(mode) = std::env::var("OPENDIVE_FAKE_MODE") {
+        fake_main(&mode);
+    }
+}
+
+fn fake_main(mode: &str) {
+    let watch = std::env::var("OPENDIVE_FAKE_WATCH").expect("a watch address");
+    let _checked_in = TcpStream::connect(&watch).expect("the test listens");
+    match mode {
+        "fail" => {
+            eprintln!("error: failed to open model file 'missing.gguf'");
+            std::process::exit(3);
+        }
+        "serve" => {
+            // A helper, as a server might start: it must stop with it.
+            let mut helper = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(FAKE_ARGS)
+                .env("OPENDIVE_FAKE_MODE", "linger")
+                .env("OPENDIVE_FAKE_WATCH", &watch)
+                .spawn()
+                .expect("the helper starts");
+            std::thread::spawn(move || helper.wait());
+            let port: u16 = std::env::var("OPENDIVE_FAKE_PORT")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+            let mut names: Vec<String> = std::env::vars().map(|(k, _)| k).collect();
+            names.sort();
+            println!("env: {}", names.join(","));
+            println!("loading the model");
+            eprintln!("main: model loaded");
+            for conn in listener.incoming().flatten() {
+                std::thread::spawn(move || answer(conn));
+            }
+        }
+        // "silent" (never ready) and "linger" (the helper).
+        _ => loop {
+            std::thread::park();
+        },
+    }
+}
+
+/// One request: a point, for any chat completion.
+fn answer(mut conn: TcpStream) {
+    let mut reader = BufReader::new(conn.try_clone().unwrap());
+    let mut len = 0usize;
+    let mut first = String::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        if first.is_empty() {
+            first = line.clone();
+        }
+        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            len = v.trim().parse().unwrap_or(0);
+        }
+        if line == "\r\n" {
+            break;
+        }
+    }
+    let mut body = vec![0u8; len];
+    reader.read_exact(&mut body).unwrap();
+    let reply = if first.starts_with("POST /v1/chat/completions") {
+        r#"{"choices":[{"message":{"role":"assistant","content":"{\"x\": 250, \"y\": 750}"}}]}"#
+    } else {
+        r#"{"error":{"message":"no such route"}}"#
+    };
+    let _ = write!(
+        conn,
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+        reply.len()
+    );
+}
+
+fn spec(mode: &str, watch: &Watch) -> ServerSpec {
+    ServerSpec {
+        program: std::env::current_exe().unwrap(),
+        args: FAKE_ARGS.map(String::from).into(),
+        env: vec![
+            ("OPENDIVE_FAKE_MODE".into(), mode.into()),
+            ("OPENDIVE_FAKE_PORT".into(), "{port}".into()),
+            ("OPENDIVE_FAKE_WATCH".into(), watch.addr.clone()),
+        ],
+        ready: Regex::new("model loaded").unwrap(),
+        start_timeout: Duration::from_secs(30),
+        api_path: "/v1".into(),
+    }
+}
+
+/// Where the fake processes check in.
+struct Watch {
+    addr: String,
+    arrivals: mpsc::Receiver<TcpStream>,
+    conns: Vec<TcpStream>,
+}
+
+impl Watch {
+    fn new() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (tx, arrivals) = mpsc::channel();
+        std::thread::spawn(move || {
+            for c in listener.incoming().flatten() {
+                if tx.send(c).is_err() {
+                    break;
+                }
+            }
+        });
+        Watch {
+            addr,
+            arrivals,
+            conns: Vec::new(),
+        }
+    }
+
+    /// `n` more processes have checked in.
+    fn arrived(&mut self, n: usize) {
+        for _ in 0..n {
+            let c = self
+                .arrivals
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the process checked in");
+            self.conns.push(c);
+        }
+    }
+
+    /// Every process that checked in has exited (its socket closed).
+    fn all_gone(&mut self) -> bool {
+        self.conns.iter_mut().all(|c| {
+            c.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+            let mut b = [0u8; 1];
+            match c.read(&mut b) {
+                Ok(0) => true,
+                Ok(_) => false,
+                Err(e) => e.kind() == std::io::ErrorKind::ConnectionReset,
+            }
+        })
+    }
+}
+
+fn frame() -> MaskedFrame {
+    let raw = RawFrame::new(
+        64,
+        32,
+        64,
+        PixelFormat::Luma8,
+        vec![200; 64 * 32],
+        Rect::new(0.0, 0.0, 640.0, 320.0),
+    )
+    .unwrap();
+    SecureFieldMask::new().apply(raw)
+}
+
+/// `ps` knows nothing of `pid` (it exited and was reaped: no zombie).
+fn reaped(pid: u32) -> bool {
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().is_empty()
+}
+
+#[test]
+fn a_model_server_is_ready_when_it_says_so_and_stops_with_all_it_started() {
+    let mut watch = Watch::new();
+    let server = ModelServer::start(&spec("serve", &watch)).unwrap();
+    watch.arrived(2);
+    let url = server.url().to_string();
+    assert_eq!(url, format!("http://127.0.0.1:{}/v1", server.port()));
+    let output = server.recent_output();
+    assert!(
+        output.iter().any(|l| l.contains("model loaded")),
+        "{output:?}"
+    );
+    // Only what it needs from this process's environment (macOS adds its
+    // text encoding to every process it starts).
+    let env = output.iter().find_map(|l| l.strip_prefix("env: ")).unwrap();
+    for name in env.split(',') {
+        assert!(
+            ["HOME", "LANG", "PATH", "TMPDIR", "__CF_USER_TEXT_ENCODING"].contains(&name)
+                || name.starts_with("OPENDIVE_FAKE_"),
+            "{name} was passed on"
+        );
+    }
+    // A grounder gets its answer through it.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let g = HttpGrounder::new(HttpGrounderConfig::new(&url, "fake", PromptStyle::Holo)).unwrap();
+    let got = rt.block_on(g.ground(&frame(), "the Save button")).unwrap();
+    assert_eq!(got.at, NormPoint::new(250, 750).unwrap());
+    let pid = server.pid();
+    drop(server);
+    assert!(watch.all_gone(), "the server and its helper stopped");
+    assert!(reaped(pid));
+    assert!(TcpStream::connect(url.trim_start_matches("http://").trim_end_matches("/v1")).is_err());
+}
+
+#[test]
+fn a_server_that_fails_to_load_says_why() {
+    let mut watch = Watch::new();
+    match ModelServer::start(&spec("fail", &watch)) {
+        Err(ServerError::Exited { status, output }) => {
+            assert!(status.contains('3'), "{status}");
+            assert!(output.contains("failed to open model file"), "{output}");
+        }
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("it failed"),
+    }
+    watch.arrived(1);
+    assert!(watch.all_gone());
+}
+
+#[test]
+fn a_server_that_never_gets_ready_is_stopped_at_the_deadline() {
+    let mut watch = Watch::new();
+    let mut s = spec("silent", &watch);
+    s.start_timeout = Duration::from_secs(2);
+    let started = Instant::now();
+    match ModelServer::start(&s) {
+        Err(ServerError::Timeout { secs, .. }) => assert_eq!(secs, 2),
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("it never said it was ready"),
+    }
+    assert!(started.elapsed() >= Duration::from_secs(2));
+    watch.arrived(1);
+    assert!(watch.all_gone(), "stopped at the deadline");
+}
+
+#[test]
+fn a_program_that_is_not_there_is_named() {
+    let watch = Watch::new();
+    let mut s = spec("serve", &watch);
+    s.program = "/nonexistent/llama-server".into();
+    let e = ModelServer::start(&s).err().expect("no such program");
+    assert!(
+        matches!(&e, ServerError::Spawn { program, .. } if program == "/nonexistent/llama-server"),
+        "{e}"
+    );
+}
+
+#[test]
+fn llama_servers_arguments_keep_it_on_this_machine() {
+    let s = ServerSpec::llama_server(
+        "/opt/homebrew/bin/llama-server".into(),
+        std::path::Path::new("/m/Deixis-0.8B-Q4_K_M.gguf"),
+        std::path::Path::new("/m/mmproj-Deixis-0.8B-F16.gguf"),
+    );
+    let args = s.args.join(" ");
+    assert!(args.contains("--model /m/Deixis-0.8B-Q4_K_M.gguf"));
+    assert!(args.contains("--mmproj /m/mmproj-Deixis-0.8B-F16.gguf"));
+    assert!(args.contains("--host 127.0.0.1 --port {port}"));
+    assert!(s.ready.is_match("srv    operator(): model loaded"));
+    assert!(
+        s.ready.is_match(
+            "main: server is listening on http://127.0.0.1:8080 - starting the main loop"
+        )
+    );
+    // Before the model is loaded: not ready.
+    assert!(
+        !s.ready
+            .is_match("main: HTTP server is listening, hostname: 127.0.0.1, port: 8080")
+    );
+}

@@ -155,6 +155,7 @@ impl LiveElement {
             autocomplete: self.autocomplete.clone(),
             input_type: self.input_type.clone(),
             recognized: None,
+            described: None,
         }
     }
 }

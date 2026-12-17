@@ -8,9 +8,10 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use opendive_bench::rig::Rig;
+use opendive_bench::rig::{Rig, RigExtras};
 use opendive_bench::sim::SimConfig;
-use opendive_cli::{check, daemon, doctor, inspect, parse_mode, voice};
+use opendive_cli::models::{GrounderChoice, Grounding};
+use opendive_cli::{check, daemon, doctor, inspect, models, parse_mode, voice};
 use opendive_core::shadow::ShadowTools;
 use opendive_core::telemetry::{Clock, TurnClocks};
 
@@ -96,6 +97,8 @@ enum Cmd {
         #[command(flatten)]
         workspace: WorkspaceArg,
         #[command(flatten)]
+        grounder: GrounderArg,
+        #[command(flatten)]
         native: NativeArgs,
     },
     /// Serve MCP on stdin/stdout, so other agents can use opendive. Tool
@@ -143,7 +146,16 @@ enum Cmd {
         #[command(flatten)]
         workspace: WorkspaceArg,
         #[command(flatten)]
+        grounder: GrounderArg,
+        #[command(flatten)]
         native: NativeArgs,
+    },
+    /// The local grounding models that find what a plan describes on the
+    /// screen ("the gear icon"): list them, download one (it asks first),
+    /// verify or remove them.
+    Models {
+        #[command(subcommand)]
+        cmd: Option<ModelsCmd>,
     },
     /// Run one batch and print its result and six clocks.
     Run {
@@ -156,8 +168,79 @@ enum Cmd {
         #[command(flatten)]
         workspace: WorkspaceArg,
         #[command(flatten)]
+        grounder: GrounderArg,
+        #[command(flatten)]
         native: NativeArgs,
     },
+}
+
+#[derive(Subcommand)]
+enum ModelsCmd {
+    /// The models opendive knows, and which are installed (the default).
+    List,
+    /// Download a model, checked against its pinned size and SHA-256
+    /// (it asks first).
+    Pull {
+        model: String,
+        /// Download without asking.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Read installed models again and check them against their hashes.
+    Verify { model: Option<String> },
+    /// Delete a model's files.
+    Remove { model: String },
+    /// Print the folder models are kept in ($OPENDIVE_MODELS overrides it).
+    Dir,
+}
+
+/// The grounding model that finds targets a plan describes (`vla_hint`).
+#[derive(clap::Args, Default, Clone, Debug)]
+struct GrounderArg {
+    /// A model from `opendive models`, run for the session by llama.cpp's
+    /// llama-server on a loopback port. It sees only the masked screen.
+    #[arg(long, value_name = "MODEL", conflicts_with = "grounder_url")]
+    grounder: Option<String>,
+    /// Or a vision server that is already running a grounding model: its
+    /// OpenAI-compatible root, such as http://127.0.0.1:8080/v1.
+    #[arg(long, value_name = "URL")]
+    grounder_url: Option<String>,
+    /// The model's name on that server.
+    #[arg(long, value_name = "NAME", requires = "grounder_url")]
+    grounder_model: Option<String>,
+    /// How that model is prompted: holo or deixis (default: deixis if its
+    /// name says so, else holo).
+    #[arg(long, value_name = "STYLE", requires = "grounder_url")]
+    grounder_prompt: Option<String>,
+    /// Let a grounding server on another machine (https) see the masked
+    /// screen.
+    #[arg(long, requires = "grounder_url")]
+    grounder_remote: bool,
+    /// The llama-server program (default: on PATH, or Homebrew's).
+    #[arg(long, value_name = "PATH", requires = "grounder")]
+    llama_server: Option<PathBuf>,
+}
+
+impl GrounderArg {
+    /// The grounder, started now (a catalog model loads in llama-server).
+    fn open(&self) -> Result<Grounding, String> {
+        models::open_grounder(&GrounderChoice {
+            model: self.grounder.clone(),
+            url: self.grounder_url.clone(),
+            name: self.grounder_model.clone(),
+            prompt: self.grounder_prompt.clone(),
+            allow_remote: self.grounder_remote,
+            llama_server: self.llama_server.clone(),
+        })
+    }
+}
+
+/// The engine's optional parts: tools, a grounding model.
+fn extras(workspace: &WorkspaceArg, grounding: &Grounding) -> Result<RigExtras, String> {
+    Ok(RigExtras {
+        tools: workspace.open()?,
+        grounder: grounding.grounder.clone(),
+    })
 }
 
 /// The folder the agent's `tool` steps work in.
@@ -230,7 +313,7 @@ fn launched_as_app(args: &[std::ffi::OsString]) -> bool {
 fn native_options(
     a: &NativeArgs,
     shell: bool,
-    tools: Option<Arc<ShadowTools>>,
+    parts: RigExtras,
 ) -> opendive_cli::native::NativeOptions {
     use opendive_cli::native::{BrowserChoice, NativeOptions};
     NativeOptions {
@@ -242,7 +325,8 @@ fn native_options(
         scope_pid: a.scope_pid,
         shell,
         ask: a.app,
-        tools,
+        tools: parts.tools,
+        grounder: parts.grounder,
     }
 }
 
@@ -293,8 +377,9 @@ fn main() -> ExitCode {
         Cmd::Daemon {
             sim: false,
             socket: None,
-            // Tools are opt-in: the app starts without a workspace.
+            // Tools and grounding are opt-in: the app starts without them.
             workspace: WorkspaceArg::default(),
+            grounder: GrounderArg::default(),
             native: NativeArgs {
                 no_capture: false,
                 cdp: None,
@@ -393,18 +478,23 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             sim: false,
             socket,
             workspace,
+            grounder,
             native,
         } => {
             let path = socket.unwrap_or_else(daemon::default_socket_path);
-            native_daemon(path, &native, workspace.open()?)?;
+            // Started first, stopped last: the session's grounding model.
+            let grounding = grounder.open()?;
+            native_daemon(path, &native, extras(&workspace, &grounding)?)?;
         }
         Cmd::Daemon {
             sim: true,
             socket,
             workspace,
+            grounder,
             ..
         } => {
-            let tools = workspace.open()?;
+            let grounding = grounder.open()?;
+            let parts = extras(&workspace, &grounding)?;
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -413,7 +503,7 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             rt.block_on(async {
                 let path = socket.unwrap_or_else(daemon::default_socket_path);
                 let (listener, owner) = daemon::bind(&path).await.map_err(|e| e.to_string())?;
-                let mut rig = Rig::basic_with_tools(SimConfig::default(), tools);
+                let mut rig = Rig::basic_with(SimConfig::default(), parts);
                 rig.start_frames();
                 eprintln!(
                     "opendive daemon (simulated desktop) listening on {}",
@@ -424,6 +514,17 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
                 let _ = std::fs::remove_file(&path);
                 served.map_err(|e| e.to_string())
             })?;
+        }
+        Cmd::Models { cmd } => {
+            let store = models::store()?;
+            let out = match cmd.unwrap_or(ModelsCmd::List) {
+                ModelsCmd::List => Ok(models::list(&store)),
+                ModelsCmd::Pull { model, yes } => models::pull(&store, &model, yes),
+                ModelsCmd::Verify { model } => models::verify(&store, model.as_deref()),
+                ModelsCmd::Remove { model } => models::remove(&store, &model),
+                ModelsCmd::Dir => Ok(format!("{}\n", store.dir().display())),
+            }?;
+            print!("{out}");
         }
         Cmd::Mcp { socket } => {
             let rt = tokio::runtime::Builder::new_multi_thread()
@@ -448,6 +549,7 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             sim,
             mic,
             workspace,
+            grounder,
             native,
         } => {
             let backend = voice::Backend::parse(&backend)?;
@@ -475,11 +577,12 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             );
             let live = voice::live_backend(backend, key, url.as_deref(), model.as_deref())?;
             let mic = mic.as_deref().map(voice::read_wav).transpose()?;
-            let tools = workspace.open()?;
+            let grounding = grounder.open()?;
+            let parts = extras(&workspace, &grounding)?;
             let (stats, ended) = if sim {
-                sim_voice(live, cfg, mic.unwrap_or_default(), tools)?
+                sim_voice(live, cfg, mic.unwrap_or_default(), parts)?
             } else {
-                native_voice(live, cfg, &native, tools)?
+                native_voice(live, cfg, &native, parts)?
             };
             eprintln!(
                 "{}",
@@ -496,11 +599,14 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             sim: false,
             mode,
             workspace,
+            grounder,
             native,
         } => {
             let mode = mode.as_deref().map(parse_mode).transpose()?;
             let checked = check::check(&read_input(file)?, mode)?;
-            let (result, clocks) = native_run(checked.batch, &native, workspace.open()?)?;
+            let grounding = grounder.open()?;
+            let (result, clocks) =
+                native_run(checked.batch, &native, extras(&workspace, &grounding)?)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
@@ -518,18 +624,20 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             sim: true,
             mode,
             workspace,
+            grounder,
             ..
         } => {
             let mode = mode.as_deref().map(parse_mode).transpose()?;
             let checked = check::check(&read_input(file)?, mode)?;
-            let tools = workspace.open()?;
+            let grounding = grounder.open()?;
+            let parts = extras(&workspace, &grounding)?;
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())?;
             let (result, clocks) = rt.block_on(async {
-                let mut rig = Rig::basic_with_tools(SimConfig::default(), tools);
+                let mut rig = Rig::basic_with(SimConfig::default(), parts);
                 rig.start_frames();
                 rig.wait_frames(2).await;
                 let clocks = Arc::new(TurnClocks::new(tokio::time::Instant::now()));
@@ -585,7 +693,7 @@ fn sim_voice(
     live: Arc<dyn opendive_brain::live::LiveBackend>,
     cfg: opendive_brain::voice::VoiceConfig,
     mic: Vec<f32>,
-    tools: Option<Arc<ShadowTools>>,
+    parts: RigExtras,
 ) -> Result<VoiceOutcome, String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -593,7 +701,7 @@ fn sim_voice(
         .build()
         .map_err(|e| e.to_string())?;
     let out = rt.block_on(async move {
-        let mut rig = Rig::basic_with_tools(SimConfig::default(), tools);
+        let mut rig = Rig::basic_with(SimConfig::default(), parts);
         rig.start_frames();
         rig.engine.observe().await.map_err(|e| e.to_string())?;
         let parts = voice_parts(rig.engine.clone(), rig.sim.clone(), live);
@@ -622,13 +730,13 @@ fn native_voice(
     live: Arc<dyn opendive_brain::live::LiveBackend>,
     cfg: opendive_brain::voice::VoiceConfig,
     args: &NativeArgs,
-    tools: Option<Arc<ShadowTools>>,
+    parts: RigExtras,
 ) -> Result<VoiceOutcome, String> {
     use opendive_cli::native::{self, Native};
     use opendive_core::platform::{MicAccess, OverlayCommand, PlatformOverlay};
     use opendive_platform_macos::audio::MacAudio;
     native::run(
-        native_options(args, true, tools),
+        native_options(args, true, parts),
         Box::new(move |n: Native| {
             Box::pin(async move {
                 // Off the main thread, whose loop shows the prompt; macOS
@@ -686,20 +794,16 @@ fn native_voice(
     _: Arc<dyn opendive_brain::live::LiveBackend>,
     _: opendive_brain::voice::VoiceConfig,
     _: &NativeArgs,
-    _: Option<Arc<ShadowTools>>,
+    _: RigExtras,
 ) -> Result<VoiceOutcome, String> {
     Err(NO_NATIVE_BACKEND.into())
 }
 
 #[cfg(target_os = "macos")]
-fn native_daemon(
-    path: PathBuf,
-    args: &NativeArgs,
-    tools: Option<Arc<ShadowTools>>,
-) -> Result<(), String> {
+fn native_daemon(path: PathBuf, args: &NativeArgs, parts: RigExtras) -> Result<(), String> {
     use opendive_cli::native::{self, Native};
     native::run(
-        native_options(args, true, tools),
+        native_options(args, true, parts),
         Box::new(move |n: Native| {
             Box::pin(async move {
                 let (listener, owner) = daemon::bind(&path).await.map_err(|e| e.to_string())?;
@@ -727,7 +831,7 @@ fn native_daemon(
 }
 
 #[cfg(not(target_os = "macos"))]
-fn native_daemon(_: PathBuf, _: &NativeArgs, _: Option<Arc<ShadowTools>>) -> Result<(), String> {
+fn native_daemon(_: PathBuf, _: &NativeArgs, _: RigExtras) -> Result<(), String> {
     Err(NO_NATIVE_BACKEND.into())
 }
 
@@ -740,13 +844,13 @@ type RunOutput = (
 fn native_run(
     batch: opendive_core::action::Batch,
     args: &NativeArgs,
-    tools: Option<Arc<ShadowTools>>,
+    parts: RigExtras,
 ) -> Result<RunOutput, String> {
     use opendive_cli::native::{self, Native};
     use opendive_core::runner::BatchCancel;
     use opendive_core::sovereignty::AbortCause;
     native::run(
-        native_options(args, false, tools),
+        native_options(args, false, parts),
         Box::new(move |n: Native| {
             Box::pin(async move {
                 let clocks = Arc::new(TurnClocks::new(tokio::time::Instant::now()));
@@ -775,7 +879,7 @@ fn native_run(
 fn native_run(
     _: opendive_core::action::Batch,
     _: &NativeArgs,
-    _: Option<Arc<ShadowTools>>,
+    _: RigExtras,
 ) -> Result<RunOutput, String> {
     Err(NO_NATIVE_BACKEND.into())
 }

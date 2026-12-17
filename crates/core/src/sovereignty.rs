@@ -515,6 +515,7 @@ mod tests {
             audio: None,
             capture: None,
             tools: None,
+            grounder: None,
             gate: Arc::new(DenyAllGate),
             firewall: Firewall::default(),
             config: EngineConfig::default(),

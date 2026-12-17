@@ -165,6 +165,7 @@ async fn dechunk(stream: &mut TcpStream, mut buf: Vec<u8>) -> Option<Vec<u8>> {
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        302 => "Found",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -203,6 +204,18 @@ impl MockRequest {
         head.push_str("\r\n");
         let _ = self.stream.write_all(head.as_bytes()).await;
         let _ = self.stream.write_all(body.as_bytes()).await;
+        let _ = self.stream.shutdown().await;
+    }
+
+    /// Answer with a binary body.
+    pub async fn respond_bytes(mut self, status: u16, content_type: &str, body: &[u8]) {
+        let head = format!(
+            "HTTP/1.1 {status} {}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            reason(status),
+            body.len()
+        );
+        let _ = self.stream.write_all(head.as_bytes()).await;
+        let _ = self.stream.write_all(body).await;
         let _ = self.stream.shutdown().await;
     }
 

@@ -1,0 +1,187 @@
+//! The grounding models opendive knows. Every file is pinned: the
+//! repository's commit, the file's size and its SHA-256. A download that
+//! does not match is thrown away, so what runs is exactly what is listed
+//! here.
+
+use super::answer::PromptStyle;
+
+/// What runs a model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Runtime {
+    /// llama.cpp's `llama-server` (Homebrew: `brew install llama.cpp`),
+    /// with the model and its vision projector. opendive starts it on a
+    /// loopback port for the session.
+    LlamaServer,
+    /// Dexter's own server (Python: `uv run dexter-server serve`). It
+    /// answers with cursor actions over a websocket, a protocol opendive
+    /// does not speak yet: its weights can be fetched and verified here,
+    /// but it cannot be the grounder.
+    DexterServer,
+}
+
+impl Runtime {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Runtime::LlamaServer => "llama-server (llama.cpp)",
+            Runtime::DexterServer => "dexter-server (Python; not drivable by opendive yet)",
+        }
+    }
+}
+
+/// What a file is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileRole {
+    /// The language model's weights.
+    Model,
+    /// The vision projector (llama.cpp's `--mmproj`).
+    Projector,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CatalogFile {
+    /// The path in the repository.
+    pub path: &'static str,
+    pub size: u64,
+    /// Lowercase hex.
+    pub sha256: &'static str,
+    pub role: FileRole,
+}
+
+impl CatalogFile {
+    /// The file's name on disk (the last part of its path).
+    pub fn name(&self) -> &'static str {
+        self.path.rsplit('/').next().unwrap_or(self.path)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CatalogModel {
+    /// What `opendive models` and `--grounder` call it.
+    pub id: &'static str,
+    /// A Hugging Face repository.
+    pub repo: &'static str,
+    /// The repository's commit the files are taken from.
+    pub revision: &'static str,
+    pub license: &'static str,
+    pub params: &'static str,
+    pub runtime: Runtime,
+    /// How it is asked (models that point on request).
+    pub style: Option<PromptStyle>,
+    pub files: &'static [CatalogFile],
+    pub summary: &'static str,
+}
+
+impl CatalogModel {
+    pub fn total_size(&self) -> u64 {
+        self.files.iter().map(|f| f.size).sum()
+    }
+
+    pub fn file(&self, role: FileRole) -> Option<&CatalogFile> {
+        self.files.iter().find(|f| f.role == role)
+    }
+
+    /// Its page.
+    pub fn page(&self) -> String {
+        format!("https://huggingface.co/{}", self.repo)
+    }
+}
+
+/// The recommended model comes first.
+pub const CATALOG: &[CatalogModel] = &[
+    CatalogModel {
+        id: "deixis-0.8b",
+        repo: "eschatialabs/Deixis-0.8B-GGUF",
+        revision: "135d12134a9e1d3a0f4449a2efdd7b07b7c9fa57",
+        license: "Apache-2.0",
+        params: "0.8B (Q4_K_M)",
+        runtime: Runtime::LlamaServer,
+        style: Some(PromptStyle::Deixis),
+        files: &[
+            CatalogFile {
+                path: "Deixis-0.8B-Q4_K_M.gguf",
+                size: 534_702_848,
+                sha256: "bb1a5330b13f2731e3e4629ba6aa53fabe8d14d3cb6edc0911a19157d74b7254",
+                role: FileRole::Model,
+            },
+            CatalogFile {
+                path: "mmproj-Deixis-0.8B-F16.gguf",
+                size: 204_987_744,
+                sha256: "9c95c816c443a52ad14aa3891b9783e3c96c69c585e1dbb3a8ece5aba03de614",
+                role: FileRole::Projector,
+            },
+        ],
+        summary: "Points at a described control, and says when it is not on the screen \
+                  (fine-tuned from Holo-3.1-0.8B). The default.",
+    },
+    CatalogModel {
+        id: "holo-3.1-0.8b",
+        repo: "mradermacher/Holo-3.1-0.8B-GGUF",
+        revision: "a78bdf3064781ab564fcc7e189bd49765809820b",
+        license: "Apache-2.0",
+        params: "0.8B (Q4_K_M)",
+        runtime: Runtime::LlamaServer,
+        style: Some(PromptStyle::Holo),
+        files: &[
+            CatalogFile {
+                path: "Holo-3.1-0.8B.Q4_K_M.gguf",
+                size: 672_330_784,
+                sha256: "b591d94d48d425170057668d35531db1f5556384f41b172009656b58b110df15",
+                role: FileRole::Model,
+            },
+            CatalogFile {
+                path: "Holo-3.1-0.8B.mmproj-f16.gguf",
+                size: 204_987_776,
+                sha256: "e1df4bc8a7b5f560c22ecdd1d0f3ba78ade62fb37c965b4020b805df1a5231c7",
+                role: FileRole::Projector,
+            },
+        ],
+        summary: "H Company's Holo-3.1: always points (it cannot say a target is missing).",
+    },
+    CatalogModel {
+        id: "deixis-4b",
+        repo: "eschatialabs/Deixis-4B-GGUF",
+        revision: "7ff2c34ef4182b46b0f5a598fd6ae8bdfc090db1",
+        license: "Apache-2.0",
+        params: "4B (Q4_K_M)",
+        runtime: Runtime::LlamaServer,
+        style: Some(PromptStyle::Deixis),
+        files: &[
+            CatalogFile {
+                path: "Deixis-4B-Q4_K_M.gguf",
+                size: 2_741_242_976,
+                sha256: "71e0277105cc83bdd83621f646b9e41cd12e158161f654d975e4f5116f163307",
+                role: FileRole::Model,
+            },
+            CatalogFile {
+                path: "mmproj-Deixis-4B-F16.gguf",
+                size: 672_424_256,
+                sha256: "28e115f46aed05352b62a33c6cf65b5e2b0989bbebbcf9188ede05cba11ab448",
+                role: FileRole::Projector,
+            },
+        ],
+        summary: "The larger Deixis: more accurate, about 3.4 GB and slower.",
+    },
+    CatalogModel {
+        id: "dexter-1-0.8b",
+        repo: "OsaurusAI/Dexter-1-0.8B-MXFP8",
+        revision: "5fc06cd0a8b463a02b5b20e84f9e911200102f69",
+        license: "Apache-2.0",
+        params: "0.8B (MXFP8, MLX)",
+        runtime: Runtime::DexterServer,
+        style: None,
+        files: &[CatalogFile {
+            path: "pretrained_model/model.safetensors",
+            size: 887_645_008,
+            sha256: "665c29a726089d355da38ab0ff108a013a4e16518744c1169cf6b9bd2c248912",
+            role: FileRole::Model,
+        }],
+        summary: "A cursor-action model: answers with pointer moves, not points. Listed for \
+                  its verified weights; opendive cannot use it as the grounder yet.",
+    },
+];
+
+pub fn find(id: &str) -> Option<&'static CatalogModel> {
+    CATALOG
+        .iter()
+        .find(|m| m.id.eq_ignore_ascii_case(id.trim()))
+}

@@ -53,6 +53,8 @@ cap-std = "3"
 regex = "1"
 # Signals a timed-out shell's whole process group (a safe wrapper).
 rustix = { version = "1", features = ["process"] }
+# Verifies downloaded model files against their pinned SHA-256.
+sha2 = "0.11"
 proptest = "1"
 tempfile = "3"
 clap = { version = "4", features = ["derive"] }

@@ -75,6 +75,7 @@ const REFERENCE: &str = r#"
 - `ref` names an element of the latest snapshot (`s<snapshot>:<index>`). Use refs from the latest snapshot only: older ones are refused, never guessed at. With a `ref`, a `label` is checked against the element.
 - `label` (with `role` when it helps) finds an element by its name. A label that matches several elements is refused: use the ref.
 - `point` is a last resort: 0 to 1000 on each axis of the main display.
+- `vla_hint` describes a target that has no name to find it by (an icon, a spot on a canvas or in a game): "the gear icon at the top right". A vision model looks for it on the screen. Quote any text on it (the “Start game” button), and add a `point` where you see it.
 
 # Conditions (for wait_for and expect)
 `{"ax_changed": true}`, `{"frame_diff_pct": 1.5}`, `{"ui_settled": true}`, `{"element_exists": {"label": "Done", "role": "button"}}`, `{"element_gone": {"label": "Loading"}}`, `{"value_equals": {"target": {"ref": "s7:5"}, "value": "Q4"}}`, `{"focused": {"ref": "s7:5"}}`, `{"title_contains": "Inbox"}`, `{"url_contains": "/reports"}`.

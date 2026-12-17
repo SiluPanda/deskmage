@@ -25,6 +25,7 @@ use opendive_cdp::tabs::BrowserTabs;
 use opendive_core::action::{Batch, ExecMode};
 use opendive_core::firewall::Firewall;
 use opendive_core::gate::OverlayGate;
+use opendive_core::ground::Grounder;
 use opendive_core::platform::{
     CaptureConfig, OverlayCommand, PillMode, PlatformAccessibility, PlatformCapture,
     PlatformOverlay, StreamHandle,
@@ -53,7 +54,7 @@ pub enum BrowserChoice {
     Profile(PathBuf),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct NativeOptions {
     /// Frames for frame-diff waits and `ui_settled` (Screen Recording).
     pub capture: bool,
@@ -68,6 +69,22 @@ pub struct NativeOptions {
     pub ask: bool,
     /// The workspace folder's shadow tools (`tool` steps).
     pub tools: Option<Arc<ShadowTools>>,
+    /// The grounding model for described targets (`vla_hint`).
+    pub grounder: Option<Arc<dyn Grounder>>,
+}
+
+impl std::fmt::Debug for NativeOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeOptions")
+            .field("capture", &self.capture)
+            .field("browser", &self.browser)
+            .field("scope_pid", &self.scope_pid)
+            .field("shell", &self.shell)
+            .field("ask", &self.ask)
+            .field("tools", &self.tools)
+            .field("grounder", &self.grounder.as_ref().map(|g| g.model()))
+            .finish()
+    }
 }
 
 impl Default for NativeOptions {
@@ -79,6 +96,7 @@ impl Default for NativeOptions {
             shell: true,
             ask: false,
             tools: None,
+            grounder: None,
         }
     }
 }
@@ -258,6 +276,7 @@ async fn session<T>(
             .capture
             .then(|| Arc::new(MacCapture::new()) as Arc<dyn PlatformCapture>),
         tools: opts.tools.clone(),
+        grounder: opts.grounder.clone(),
         gate: Arc::new(gate),
         firewall: Firewall::default(),
         config: EngineConfig {

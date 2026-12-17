@@ -47,6 +47,7 @@ use crate::gate::{
     TargetIdentity,
 };
 use crate::geometry::{NormPoint, Point, Rect};
+use crate::ground::{self, GroundError, Grounder};
 use crate::input::{InputError, SafeInput};
 use crate::keys::{Key, KeyCombo, Modifier, Modifiers, NamedKey};
 use crate::platform::{
@@ -91,6 +92,17 @@ pub struct EngineConfig {
     /// Frame differencing and busy-region suppression.
     pub frame_diff: FrameDiffConfig,
     pub busy: BusyConfig,
+    /// A grounding model that says when a target is not there is first
+    /// asked about a square this many points wide around the planner's
+    /// point (smaller, so faster and sharper), then about the whole screen.
+    pub ground_region_pt: f64,
+    /// A grounding less sure than this (when the model says how sure) is
+    /// not acted on.
+    pub ground_min_confidence: f32,
+    /// An element at most this big (points) under a grounded point is a
+    /// control, acted on at its centre; a bigger one (a canvas) is acted
+    /// on at the point itself.
+    pub ground_snap_max: (f64, f64),
 }
 
 impl Default for EngineConfig {
@@ -107,6 +119,9 @@ impl Default for EngineConfig {
             sovereignty: SovereigntyConfig::default(),
             frame_diff: FrameDiffConfig::default(),
             busy: BusyConfig::default(),
+            ground_region_pt: 480.0,
+            ground_min_confidence: 0.35,
+            ground_snap_max: (320.0, 160.0),
         }
     }
 }
@@ -129,6 +144,10 @@ pub struct EngineParts {
     /// The workspace folder's shadow tools. `None`: `tool` steps are
     /// refused.
     pub tools: Option<Arc<ShadowTools>>,
+    /// The local grounding model for described targets (`vla_hint`).
+    /// `None`: they are found by their quoted text, or at the planner's
+    /// point.
+    pub grounder: Option<Arc<dyn Grounder>>,
     pub gate: Arc<dyn ConfirmationGate>,
     pub firewall: Firewall,
     pub config: EngineConfig,
@@ -292,6 +311,10 @@ impl BatchResult {
 /// Streamed while a batch runs.
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one event per step, sent and consumed at once: a box would only add an allocation"
+)]
 pub enum BatchEvent {
     Step(StepReport),
     ConfirmPending {
@@ -320,16 +343,20 @@ struct Resolved {
     point: Point,
     /// The text on-device recognition found the target by.
     recognized: Option<String>,
+    /// The description a grounding model found the target by.
+    described: Option<String>,
 }
 
 impl Resolved {
-    /// What the firewall judges. A target found by its text is judged by
-    /// that text too: the element under it may be an anonymous container.
+    /// What the firewall judges. A target found by its text, or by a
+    /// description, is judged by that too: the element under it may be an
+    /// anonymous container, or there may be none.
     fn firewall_info(&self) -> Option<ElementInfo> {
         let mut info = self.live.as_ref().map(LiveElement::firewall_info);
-        if let Some(text) = &self.recognized {
-            info.get_or_insert_with(|| ElementInfo::new(Role::Other("text".into()), ""))
-                .recognized = Some(text.clone());
+        if self.recognized.is_some() || self.described.is_some() {
+            let i = info.get_or_insert_with(ElementInfo::unidentified);
+            i.recognized.clone_from(&self.recognized);
+            i.described.clone_from(&self.described);
         }
         info
     }
@@ -357,6 +384,7 @@ pub struct Engine {
     audio: Option<Arc<dyn PlatformAudio>>,
     capture: Option<Arc<dyn PlatformCapture>>,
     tools: Option<Arc<ShadowTools>>,
+    grounder: Option<Arc<dyn Grounder>>,
     /// The current screen's aim landmarks.
     aim: Mutex<AimCalibration>,
     gate: Arc<dyn ConfirmationGate>,
@@ -623,6 +651,7 @@ impl Engine {
             audio: parts.audio,
             capture: parts.capture,
             tools: parts.tools,
+            grounder: parts.grounder,
             aim: Mutex::new(AimCalibration::default()),
             gate: parts.gate,
             firewall: parts.firewall,
@@ -1013,39 +1042,175 @@ impl Engine {
         // A name (or ref) decides. The model's point only chooses between
         // controls that share the name, and becomes a landmark.
         if t.element.is_some() || t.label.is_some() {
-            let (r, how) = self.resolve_named(t, aimed).await?;
-            if let Some(a) = aimed {
-                run.aim = Some(AimReport::found(how, a, r.point));
-                if let Some(k) = self.screen_key() {
-                    self.calibration().record(&k, a, r.point);
+            match self.resolve_named(t, aimed).await {
+                Ok((r, how)) => {
+                    if let Some(a) = aimed {
+                        run.aim = Some(AimReport::found(how, a, r.point));
+                        if let Some(k) = self.screen_key() {
+                            self.calibration().record(&k, a, r.point);
+                        }
+                    }
+                    return Ok(r);
                 }
+                // A label nothing on the screen carries, not even as text:
+                // the description, if there is one, is looked for by eye.
+                Err(StepError::NotFound(_)) if t.element.is_none() && t.vla_hint.is_some() => {}
+                Err(e) => return Err(e),
             }
-            return Ok(r);
         }
-        if let Some(a) = aimed {
-            // A bare point: this screen's landmarks correct the aim.
-            let fixed = self
-                .screen_key()
-                .and_then(|k| self.calibration().correct(&k, a));
-            let at = match fixed {
-                Some((to, n)) => {
-                    let to = clamp_point(&self.cfg.screen, to);
-                    run.aim = Some(AimReport::calibrated(a, to, n));
-                    to
+        if let Some(hint) = &t.vla_hint {
+            return self.resolve_described(run, hint, aimed).await;
+        }
+        match aimed {
+            Some(a) => Ok(self.resolve_point(run, a).await),
+            None => Err(StepError::Invalid("the target names nothing".into())),
+        }
+    }
+
+    /// A bare point: this screen's landmarks correct the aim.
+    async fn resolve_point(&self, run: &mut Run, a: Point) -> Resolved {
+        let fixed = self
+            .screen_key()
+            .and_then(|k| self.calibration().correct(&k, a));
+        let at = match fixed {
+            Some((to, n)) => {
+                let to = clamp_point(&self.cfg.screen, to);
+                run.aim = Some(AimReport::calibrated(a, to, n));
+                to
+            }
+            None => a,
+        };
+        let (source, live) = self.hit(at).await;
+        Resolved {
+            source,
+            live,
+            point: at,
+            recognized: None,
+            described: None,
+        }
+    }
+
+    /// A described target (`vla_hint`), found by the grounding model; else
+    /// (no model, or it failed) by the text the description quotes; else
+    /// at the planner's point. A model that looked and did not find it is
+    /// believed over the planner's point: the step fails as not found.
+    async fn resolve_described(
+        &self,
+        run: &mut Run,
+        hint: &str,
+        aimed: Option<Point>,
+    ) -> Result<Resolved, StepError> {
+        // The model looked and did not find it; why it could not look.
+        let mut missed = false;
+        let mut down = None;
+        if let Some(g) = self.grounder.clone() {
+            match self.ground_with(&*g, hint, aimed).await {
+                Ok(r) => {
+                    run.aim = Some(AimReport::grounded(g.model(), aimed, r.point));
+                    return Ok(r);
                 }
-                None => a,
+                Err(GroundError::Unavailable(why)) => down = Some(why),
+                Err(GroundError::NotFound | GroundError::BadAnswer(_)) => missed = true,
+            }
+        }
+        // Text the description quotes is evidence on the screen, not a
+        // guess: it counts even after the model missed.
+        let quoted = ground::quoted(hint);
+        if let Some(text) = quoted {
+            let parts = self.raw_snapshot().await?;
+            let aim = aimed.map(|p| (p, self.aim_reach()));
+            if let Some(mut r) = self.find_text(text, aim, &parts).await? {
+                r.described = Some(hint.to_string());
+                if let Some(a) = aimed {
+                    run.aim = Some(AimReport::found(AimHow::Ocr, a, r.point));
+                }
+                return Ok(r);
+            }
+        }
+        match aimed {
+            // A model that looked is believed over the planner's point.
+            _ if missed => Err(StepError::NotFound(hint.to_string())),
+            Some(a) => {
+                let mut r = self.resolve_point(run, a).await;
+                r.described = Some(hint.to_string());
+                Ok(r)
+            }
+            None if quoted.is_some() => Err(StepError::NotFound(hint.to_string())),
+            None => Err(StepError::Unsupported(match down {
+                Some(why) => format!(
+                    "the grounding model is not available ({why}), and the description \
+                     quotes no text to look for: name the target, or give a point"
+                ),
+                None => "no grounding model is set up (see `opendive models`), and the \
+                         description quotes no text to look for: name the target by its ref \
+                         or label, or give a point"
+                    .into(),
+            })),
+        }
+    }
+
+    /// Ask `g` where `hint` is: first in the region around the planner's
+    /// point (only a model that says when a target is not there), then on
+    /// the whole screen. The answer is verified: it must be on the screen,
+    /// as sure as the model must be, and a control-sized element under it
+    /// is acted on at its centre.
+    async fn ground_with(
+        &self,
+        g: &dyn Grounder,
+        hint: &str,
+        aimed: Option<Point>,
+    ) -> Result<Resolved, GroundError> {
+        let screen = self
+            .masked_screenshot(self.cfg.screen)
+            .await
+            .map_err(|e| GroundError::Unavailable(e.to_string()))?;
+        let region = aimed
+            .filter(|_| g.says_not_found())
+            .and_then(|a| ground::region_around(&screen, a, self.cfg.ground_region_pt))
+            .and_then(|r| screen.crop(r));
+        let mut miss = GroundError::NotFound;
+        for frame in region.iter().chain(std::iter::once(&screen)) {
+            let found = match g.ground(frame, hint).await {
+                Ok(f) => f,
+                Err(e @ GroundError::Unavailable(_)) => return Err(e),
+                Err(e) => {
+                    miss = e;
+                    continue;
+                }
             };
+            if found
+                .confidence
+                .is_some_and(|c| c.is_nan() || c < self.cfg.ground_min_confidence)
+            {
+                miss = GroundError::NotFound;
+                continue;
+            }
+            let at = found
+                .at
+                .to_global(&frame.region())
+                .map_err(|e| GroundError::BadAnswer(e.to_string()))?;
+            if !self.cfg.screen.contains(at) {
+                miss =
+                    GroundError::BadAnswer(format!("({:.0}, {:.0}) is off the screen", at.x, at.y));
+                continue;
+            }
             let (source, live) = self.hit(at).await;
+            let (max_w, max_h) = self.cfg.ground_snap_max;
+            let point = match &live {
+                Some(l) if l.frame.contains(at) && l.frame.w <= max_w && l.frame.h <= max_h => {
+                    l.frame.center()
+                }
+                _ => at,
+            };
             return Ok(Resolved {
                 source,
                 live,
-                point: at,
+                point,
                 recognized: None,
+                described: Some(hint.to_string()),
             });
         }
-        Err(StepError::Unsupported(
-            "visual grounding (vla_hint without ref/label/point) is not available yet".into(),
-        ))
+        Err(miss)
     }
 
     /// A target with a ref or a label, and how it was found.
@@ -1069,6 +1234,7 @@ impl Engine {
                 point: live.frame.center(),
                 live: Some(live),
                 recognized: None,
+                described: None,
             };
             return Ok((r, AimHow::Snapped));
         }
@@ -1092,6 +1258,7 @@ impl Engine {
                         point: live.frame.center(),
                         live: Some(live),
                         recognized: None,
+                        described: None,
                     };
                     return Ok((r, how(picked)));
                 }
@@ -1122,6 +1289,7 @@ impl Engine {
                 point: live.frame.center(),
                 live: Some(live),
                 recognized: None,
+                described: None,
             };
             return Ok((r, how(picked)));
         }
@@ -1207,6 +1375,7 @@ impl Engine {
             live,
             point: at,
             recognized: Some(text.text.clone()),
+            described: None,
         }))
     }
 
@@ -1973,6 +2142,7 @@ impl Engine {
                             point: l.frame.center(),
                             live: Some(l),
                             recognized: None,
+                            described: None,
                         }),
                     };
                     let dest = self.key_dest(run, app)?;
@@ -2887,6 +3057,7 @@ mod page_backend_tests {
             audio: None,
             capture: None,
             tools: None,
+            grounder: None,
             gate: Arc::new(DenyAllGate),
             firewall: Firewall::default(),
             config: EngineConfig::default(),
@@ -2974,6 +3145,7 @@ mod page_backend_tests {
                 audio: None,
                 capture: None,
                 tools: None,
+                grounder: None,
                 gate: Arc::new(DenyAllGate),
                 firewall: Firewall::default(),
                 config: EngineConfig::default(),

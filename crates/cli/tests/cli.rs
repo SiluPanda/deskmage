@@ -30,11 +30,17 @@ fn assert_contained(args: &[&str]) {
 }
 
 fn opendive(args: &[&str], stdin: &str) -> Output {
+    opendive_env(args, stdin, &[])
+}
+
+/// With environment variables set for it.
+fn opendive_env(args: &[&str], stdin: &str, env: &[(&str, &Path)]) -> Output {
     if cfg!(target_os = "macos") {
         assert_contained(args);
     }
     let mut child = Command::new(env!("CARGO_BIN_EXE_opendive"))
         .args(args)
+        .envs(env.iter().map(|(k, v)| (*k, *v)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -177,6 +183,125 @@ fn run_sim_uses_the_workspace_tools_and_red_ones_wait_for_a_human() {
     assert!(
         result.to_string().contains("no workspace folder"),
         "{result}"
+    );
+}
+
+#[test]
+fn models_lists_the_catalog_and_downloads_nothing_without_a_yes() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = [("OPENDIVE_MODELS", dir.path())];
+    let run = |args: &[&str]| opendive_env(args, "", &env);
+    let out = run(&["models"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let list = text(&out.stdout);
+    for want in [
+        "deixis-0.8b",
+        "holo-3.1-0.8b",
+        "deixis-4b",
+        "dexter-1-0.8b",
+        "not installed",
+        "Apache-2.0",
+        &dir.path().display().to_string(),
+    ] {
+        assert!(list.contains(want), "{want}: {list}");
+    }
+    // No terminal to ask on, no --yes: nothing is downloaded.
+    let out = run(&["models", "pull", "deixis-0.8b"]);
+    assert!(!out.status.success());
+    let err = text(&out.stderr);
+    assert!(err.contains("--yes") && err.contains("739.7 MB"), "{err}");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    let out = run(&["models", "pull", "gpt-5"]);
+    assert!(text(&out.stderr).contains("opendive knows deixis-0.8b"));
+    let out = run(&["models", "verify"]);
+    assert!(text(&out.stdout).contains("no models are installed"));
+    let out = run(&["models", "verify", "deixis-0.8b"]);
+    assert!(!out.status.success());
+    assert!(text(&out.stderr).contains("Deixis-0.8B-Q4_K_M.gguf is missing"));
+    let out = run(&["models", "remove", "deixis-0.8b"]);
+    assert!(text(&out.stdout).contains("was not installed"));
+    let out = run(&["models", "dir"]);
+    assert_eq!(text(&out.stdout).trim(), dir.path().display().to_string());
+}
+
+#[test]
+fn a_session_never_downloads_its_grounding_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = [("OPENDIVE_MODELS", dir.path())];
+    let out = opendive_env(&["run", "--sim", "--grounder", "deixis-0.8b"], PLAN, &env);
+    assert_eq!(out.status.code(), Some(2));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("deixis-0.8b is not installed") && err.contains("opendive models pull"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    let out = opendive_env(&["run", "--sim", "--grounder", "dexter-1-0.8b"], PLAN, &env);
+    assert!(text(&out.stderr).contains("cannot be the grounder"));
+    // Another machine sees the screen only when allowed.
+    let out = opendive(
+        &[
+            "run",
+            "--sim",
+            "--grounder-url",
+            "https://vision.example.com/v1",
+        ],
+        PLAN,
+    );
+    assert!(text(&out.stderr).contains("another machine"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_sim_grounds_a_described_target_with_a_running_server() {
+    use opendive_brain::planner::mock::MockHttp;
+    let mut server = MockHttp::start().await;
+    let url = server.url("/v1");
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_opendive"))
+        .args([
+            "run",
+            "--sim",
+            "--grounder-url",
+            &url,
+            "--grounder-model",
+            "deixis-test",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut child = child;
+    let mut stdin = child.stdin.take().unwrap();
+    stdin
+        .write_all(br#"[{"op": "click", "target": {"vla_hint": "the New Note button"}}]"#)
+        .await
+        .unwrap();
+    drop(stdin);
+    let req = server.request().await;
+    let prompt = req.body["messages"][0]["content"][1]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        prompt.ends_with("Your target is:\nthe New Note button"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("not_found"), "a Deixis model's prompt");
+    // The sim's New Note button, (165, 134) on its 1470 × 956 screen.
+    let answer = json!({"choices": [{"message": {"content": "{\"x\": 112, \"y\": 140}"}}]});
+    req.respond(200, &[], "application/json", &answer.to_string())
+        .await;
+    let out = child.wait_with_output().await.unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["status"], "completed", "{result}");
+    let aim = &result["steps"][0]["aim"];
+    assert_eq!(aim["how"], "grounded", "{result}");
+    assert_eq!(aim["model"], "deixis-test");
+    assert!(
+        aim.get("error_pt").is_none(),
+        "no planner point to compare with"
     );
 }
 
