@@ -1,23 +1,59 @@
-# opendive
+<div align="center">
+  <img src="scripts/opendive.svg" alt="opendive logo" width="84" height="84" />
+  <h1>opendive</h1>
+  <p><strong>A fast, local, open-source runtime for agents that use your computer — macOS first, with native Linux and Windows backends.</strong></p>
 
-A fast, local, open-source runtime for agents that use your computer: macOS first, with
-Linux and Windows backends.
+  <p>
+    <a href="https://github.com/SiluPanda/opendive/actions/workflows/ci.yml"><img src="https://github.com/SiluPanda/opendive/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0" /></a>
+    <img src="https://img.shields.io/badge/rust-1.94.1%2B-orange.svg" alt="Rust 1.94.1+" />
+    <img src="https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-lightgrey.svg" alt="Platforms: macOS, Linux, Windows" />
+    <a href="PROTOCOL.md"><img src="https://img.shields.io/badge/protocol-v1.1-informational.svg" alt="Protocol v1.1" /></a>
+  </p>
 
-An agent (a voice assistant, an LLM planner, an MCP client) asks opendive what is on
-screen and gets a compact list of elements, each with a token like `s12:4`. It then
-sends a micro-batch of actions:
+  <p>
+    <a href="#quick-start">Quick Start</a> ·
+    <a href="#what-works-today">Architecture</a> ·
+    <a href="BENCHMARKS.md">Benchmarks</a> ·
+    <a href="PLATFORMS.md">Platforms</a> ·
+    <a href="PROTOCOL.md">Protocol</a> ·
+    <a href="CONTRIBUTING.md">Contributing</a> ·
+    <a href="SECURITY.md">Security</a>
+  </p>
+</div>
+
+<p align="center">
+  <img src="docs/assets/demo.gif" alt="opendive demo — instant commands, risk firewall, muscle memory playbooks, shadow tools, aim verification, and 6-clock telemetry" width="900" />
+</p>
+
+<p align="center">
+  <sub>Real terminal recording of <code>opendive demo</code> — zero API key, zero permissions, 100% real Rust engine.</sub>
+</p>
+
+---
+
+An agent (a voice assistant, an LLM planner, an MCP client) asks `opendive` what is on
+screen and gets a compact list of elements, each bound to a snapshot token like `s12:4`.
+It then streams a **micro-batch** of actions:
 
 - focus the search field;
 - type;
 - press Return;
-- wait until the UI reacts.
+- wait until the UI reacts (event-driven — zero blind sleeps).
 
-opendive resolves every target against live state and classifies every step with a
-deterministic risk firewall. It runs the whole batch without a model round trip per
-step, reporting each step as it finishes.
+`opendive` resolves every target against live state and classifies every step through a
+**deterministic Rust risk firewall** before executing the whole batch without a model round
+trip per step, reporting each step as it finishes.
 
-It is a single Rust workspace plus a thin Swift bridge for the macOS APIs. There is no
-Python and no Electron.
+It is a single compiled **Rust** workspace plus a thin native **Swift 6.3** bridge for macOS
+APIs. **No Python, no Electron.**
+
+### Why opendive?
+
+- **5-Tier Cascading Execution:** Instant local command grammar (`<1 ms`) → Compiled Playbooks ("muscle memory", `0` model calls) & workspace-jailed Shadow Tools (`9–11×` faster than GUI clicks) → Semantic OS Accessibility (`10.9 ms p50`) & Chromium DevTools (`22.8 ms p50` 2-step form) → Local System-1 VLA Grounder (`Deixis` / `Holo-3.1`) + On-Device OCR → 1-Pass Calibrated Decision Gate + Streaming Planners / Full-Duplex Voice + Budgeted Advisor Escalation.
+- **Full-Duplex Voice with Hardware AEC:** `VoiceProcessingIO` echo cancellation on macOS with capture-thread barge-in (**19.7 ms p95** flush-to-silence on Apple M4) and live `gemini-4-live` / `gpt-realtime-2.1` clients.
+- **Code-Enforced Safety & Zero-Trust Privacy:** `Green` / `Yellow` / `Red` Risk Firewall (never trusted to LLM prompts), type-system `SecureFieldMask` blacking out password fields before pixels leave capture, volatile `zeroize` API keys from OS keychains, physical-only review-card clicks, and synchronous `Esc×2` kill switch (**0.29 ms p90** modifier release on Apple M4).
+- **Model-Agnostic & MCP-Native:** Bring Anthropic, OpenAI, Gemini, Ollama, `llama.cpp`, or any OpenAI-compatible endpoint; plug `opendive` into Claude Code, Cursor, Codex, or any MCP client via `opendive mcp`, and load `SKILL.md` playbooks.
 
 > **v0.1.0.** On macOS (Apple Silicon, macOS 14 or later), every layer is tested on a
 > real Mac:
@@ -26,7 +62,7 @@ Python and no Electron.
 > - the Swift bridge: accessibility, input, capture, OCR and the overlay;
 > - full-duplex voice with echo cancellation;
 > - the browser fast path over DevTools;
-> - the menu-bar app.
+> - the menu-bar app (`OpenDive.app` / `.dmg`).
 >
 > The Linux and Windows backends implement every platform trait. They are
 > cross-compiled from a Mac and unit-tested, but neither has run on a real desktop yet:
@@ -555,6 +591,12 @@ the macOS desktop tests (a real window, real input, the speaker) print `skipped`
 - **`unsafe` is confined.** It may appear only in the FFI modules: the macOS backend's
   `ffi.rs` and the Windows backend's `ffi/` modules. Every block there needs a `SAFETY:`
   comment, and every `unsafe fn` a `# Safety` section.
+
+## Contributing & Security
+
+- **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, cross-OS checking, and open areas (especially live Linux and Windows hardware validation).
+- **Security:** See [SECURITY.md](SECURITY.md) for private vulnerability reporting covering the Risk Firewall, `SecureFieldMask`, secret handling, and sandboxing.
+- **Changelog & Conduct:** See [CHANGELOG.md](CHANGELOG.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 
 ## License
 

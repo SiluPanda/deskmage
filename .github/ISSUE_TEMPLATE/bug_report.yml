@@ -1,0 +1,41 @@
+name: Bug Report
+description: Report a bug, crash, or platform issue in opendive
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For security vulnerabilities (firewall bypasses, privacy leaks, sandbox escapes), please use [GitHub Security Advisories](https://github.com/SiluPanda/opendive/security/advisories/new) instead of a public issue.
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - macOS (Apple Silicon)
+        - Linux (X11)
+        - Linux (Wayland)
+        - Windows 10 / 11
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `opendive ...`
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `opendive doctor`
+      description: "`opendive doctor` reports permissions, displays, browsers, and key sources only (never key values)."
+      render: text

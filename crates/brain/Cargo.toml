@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
+repository.workspace = true
 
 [features]
 # Local mock servers for the live and planner protocols, for other crates'

@@ -8,6 +8,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.94.1"
 authors = ["The opendive contributors"]
+repository = "https://github.com/SiluPanda/opendive"
 
 [workspace.dependencies]
 # Internal crates are listed once a member depends on them (the Windows

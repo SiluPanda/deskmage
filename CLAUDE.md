@@ -1,24 +1,27 @@
-# CLAUDE.md — Engineering Spec for `opendive`
+# CLAUDE.md — Engineering Guide for `opendive`
 
-Read `PLAN.md` in full before designing or writing code.
+Read `README.md`, `PLAN.md`, `PROTOCOL.md`, and `PLATFORMS.md` before designing or modifying core behavior.
 
-## Resolved Product & Architecture Decisions
-1. **Project Name & License:** **`opendive`** — workspace crates `opendive-*` (`opendive-core`, `opendive-platform-macos`, `opendive-platform-win`, `opendive-platform-linux`, `opendive-cdp`, `opendive-brain`, `opendive-mcp`, `opendive-bench`, `opendive-cli`), binary name `opendive`, macOS app `OpenDive.app` (bundle ID `dev.opendive.app`). Dual-licensed `MIT OR Apache-2.0`.
-2. **Platform Strategy:** **macOS-first (Apple Silicon, macOS 14+ / 26.0)** for Phases 0–3, built behind clean cross-OS Rust traits (`PlatformCapture`, `PlatformAccessibility`, `PlatformInput`, `PlatformAudio`, `PlatformOverlay`) so Windows (`DXGI` + `UIA`) and Linux (`PipeWire` + `AT-SPI2`) plug into `crates/platform-win` and `crates/platform-linux` in Phase 4 without touching core crates.
-3. **Zero Runtime Bloat:** Single compiled **Rust** workspace + thin native **Swift 6.3** macOS bridge (for `ScreenCaptureKit`, `AXUIElement`, `CGEvent`/`CGEventTap`, Apple `Vision` OCR, `AVAudioEngine` `VoiceProcessingIO` AEC, and click-through `NSWindow` 120 fps overlay). **No Python `.venv`, no Electron.**
-4. **Browser Fast-Path:** Native Chromium DevTools Protocol client (`crates/cdp`) targeting an existing opt-in Chromium/Chrome/Arc debugging endpoint for semantic DOM/a11y queries, element refs, and background web actions.
-5. **Local Toolchain Note:** Apple Swift 6.3.3 (`arm64-apple-macosx26.0`), `git`, `uv`, Node 22, and Homebrew are pre-installed. If `cargo`/`rustc` are not on PATH, install stable Rust cleanly via `rustup` (non-interactive) and ensure `~/.cargo/bin` is on PATH.
+## Architecture Overview
+- **Single Rust workspace + thin macOS Swift 6.3 bridge:** 9 crates (`opendive-core`, `opendive-brain`, `opendive-cdp`, `opendive-mcp`, `opendive-bench`, `opendive-cli`, `opendive-platform-macos`, `opendive-platform-linux`, `opendive-platform-win`). Dual-licensed `MIT OR Apache-2.0`. No Python, no Electron.
+- **Cross-OS platform traits (`crates/core/src/platform.rs`):** `PlatformCapture`, `PlatformAccessibility`, `PlatformInput`, `PlatformAudio`, `PlatformOverlay`, and `SecretStore`.
+- **5-Tier Cascade:** Tier 0 instant grammar & shadow tools (`cap-std` + OS sandbox) & compiled playbooks → Tier 1 semantic AX + Chromium CDP → Tier 2 local VLA grounder (`&MaskedFrame` only) & on-device OCR → Tier 3 1-pass calibrated decision gate → Tier 4 full-duplex live voice / streaming planners + budgeted Advisor escalation.
 
-## Non-Negotiable Quality Bar
-- **No hollow stubs claiming completion:** Every crate, trait method, safety check, benchmark, and protocol state transition you mark complete must actually compile, execute real logic, and pass automated tests.
-- **Code-enforced safety only:** The Risk Firewall (`Tier Green / Yellow / Red`), `SecureFieldMask` privacy redaction, and `CGEventTap` physical mouse yield + double-`Esc` instant abort (releasing all held modifier keys) must be enforced in deterministic Rust/Swift code, never left to LLM prompts.
-- **Snapshot-bound element tokens:** Every AX/CDP element reference is tied to a monotonic snapshot generation (`s<gen>:<idx>`) with explicit staleness rejection—never blindly click stale coordinates or shifted elements.
-- **Zero blind sleeps:** Event-driven `wait_for` / `expect` synchronization (AX notifications, CDP events, GPU frame-diff settle).
-- **Measurable speed from Day 1:** Ship and run the 6-clock offline benchmark harness (`crates/bench`) and record reproducible latency tables (`endpoint`, `feedback`, `pointer`, `action`, `ui_settled`, `done`) in `BENCHMARKS.md`.
-- **Clean git hygiene:** Commit logical milestones with passing `cargo test` and `cargo clippy --all-targets`.
+## Non-Negotiable Quality & Safety Rules
+Enforced automatically in `crates/bench/tests/workspace_policy.rs`:
+- **Zero blind sleeps:** Never call `sleep(` outside `crates/bench/src/sim.rs`. Wait on OS accessibility events, DevTools events, or frame-diff settle conditions (`sleep_until` in `tokio::select!` against an event is allowed).
+- **`unsafe` strictly confined to FFI modules:** Every crate uses `#![forbid(unsafe_code)]` except `opendive-platform-macos` (`src/ffi.rs`) and `opendive-platform-win` (`src/ffi/*.rs`). Every `unsafe` block requires a `// SAFETY:` comment, and every `unsafe fn` requires a `# Safety` section.
+- **Code-enforced safety only:** The Risk Firewall (`Green` / `Yellow` / `Red`), `SecureFieldMask` (`RawFrame` → `MaskedFrame`), zeroized `Secret`, physical-only review-card clicks, and synchronous `Esc×2` modifier release are enforced in Rust/Swift code—never left to model prompts.
+- **Snapshot-bound element tokens:** Every AX/CDP element ref is bound to a monotonic snapshot generation (`s<gen>:<idx>`) with explicit staleness rejection.
+- **Honest benchmarks:** Never edit generated tables in `BENCHMARKS.md` by hand; regenerate via `cargo run --release -p opendive-bench -- --update-benchmarks-md BENCHMARKS.md` (and `--device` on macOS).
+- **Safe tests:** Never attach automated CDP tests to a user's signed-in Chrome profile (always spawn a disposable headless profile), never prompt OS keychains, and never auto-download model weights.
 
-## Execution Discipline
-- Work systematically **Phase 0 → Phase 1 → Phase 2 → Phase 3** as laid out in `PLAN.md`.
-- Keep changes scoped to this repository (`/Users/silupanda/.gemini/antigravity/scratch/skydive-oss`).
-- Do **not** touch user personal files outside this workspace, never exfiltrate credentials/keys, and never trigger purchases or external messages.
-- Whenever a genuine architectural ambiguity or OS permission/environment blocker arises, state it clearly and pause for supervisor guidance.
+## Verification Commands
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo clippy -p opendive-bench --lib --no-default-features -- -D warnings
+cargo test --workspace
+scripts/xcheck.sh x86_64-unknown-linux-gnu
+scripts/xcheck.sh x86_64-pc-windows-msvc
+```

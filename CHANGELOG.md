@@ -1,0 +1,33 @@
+# Changelog
+
+All notable changes to `opendive` are documented in this file.
+
+## [0.1.0] — 2026-12-17
+
+Initial open-source release implementing Phases 0–4 of [PLAN.md](PLAN.md):
+
+### Core Engine & Safety (`opendive-core`, `opendive-bench`)
+- Protocol v1.1 state machine ([PROTOCOL.md](PROTOCOL.md)) with snapshot-bound element tokens (`s<gen>:<idx>`) and staleness rejection.
+- Speculative micro-batch runner with event-driven `wait_for` / `expect` synchronization (zero blind sleeps) and busy-region-aware frame diffing.
+- Deterministic Green / Yellow / Red Risk Firewall with Unicode-normalized label matching, terminal shell command analysis, and tool classification.
+- `SecureFieldMask` type-system-enforced pixel redaction (`RawFrame` → `MaskedFrame`), zeroized `Secret` handling, physical mouse yield, and synchronous `Esc×2` kill switch releasing all held modifiers.
+- Aim verification (AX/CDP/OCR snapping + cross-validated per-screen landmark calibration).
+- 16 workspace-confined Shadow Code tools (`cap-std` handles, undo journal, `.opendive/trash`, macOS Seatbelt & Linux `bubblewrap` shell confinement).
+- Compiled Playbooks ("Muscle Memory"): auto-parameterized recording, zero-secret `0600` storage, mandatory Risk Firewall re-classification on replay, and planner self-healing on drift.
+- 6-clock telemetry and reproducible offline + real-device benchmark harness ([BENCHMARKS.md](BENCHMARKS.md)).
+
+### Intelligence & Full-Duplex Voice (`opendive-brain`, `opendive-cdp`, `opendive-mcp`)
+- Tier 0 instant command grammar (33 rules, sub-millisecond matching) and progressive-disclosure `SKILL.md` loader.
+- Live full-duplex voice sessions (`gemini-4-live` and `gpt-realtime-2.1`) with capture-thread `<30 ms` barge-in flush, single-`Esc` `Hush`, and word-timed `Pause::Quick` endpointing.
+- Streaming turn-based planners (Anthropic, OpenAI, Gemini, Ollama, OpenAI-compatible) executing actions line-by-line as JSON objects close.
+- Tier 2 Local System-1 VLA `Grounder` (`Deixis`, `Holo-3.1`) over loopback HTTP / managed `llama-server` with SHA-256 verified opt-in `opendive models`.
+- Tier 3 1-pass calibrated Decision Gate (`logprob`, System One / `Jev`, OpenAI Decisions; ECE/Brier/NLL temperature scaling) and budgeted Advisor Escalation.
+- Unified 5-tier task cascade (`opendive task`).
+- Native Chromium DevTools Protocol backend (`opendive-cdp`) with background-tab key isolation, tab follower, wire-ordered invalidation, and password value stripping.
+- Bidirectional MCP server & client (`opendive-mcp`, revisions `2026-07-28` and `2025-11-25`).
+
+### Platforms, Demo & Packaging (`opendive-platform-*`, `opendive-cli`)
+- **macOS (`opendive-platform-macos`):** Swift 6.3 bridge (`ScreenCaptureKit`, `AXUIElement`, `CGEvent`/`CGEventTap`, Vision OCR, `AVAudioEngine` `VoiceProcessingIO` AEC, 60/120 Hz click-through overlay + review card, read-only Keychain) + `OpenDive.app` / `.dmg` packaging script. Tested on Apple M4.
+- **Linux (`opendive-platform-linux`):** Safe Rust (`#![forbid(unsafe_code)]`) backend (`AT-SPI2`, `XTEST` + `RemoteDesktop` portal, `XInput2` + hotplug `/dev/input`, `X11` DAMAGE + portal capture, PulseAudio/PipeWire AEC, `tiny-skia` overlay, Secret Service) + tarball/AppImage packaging script. Cross-compiled and wire-tested against protocol fakes.
+- **Windows (`opendive-platform-win`):** `windows` crate backend (`IUIAutomation`, tagged `SendInput` + `WH_*_LL`, DXGI Desktop Duplication + masked GDI + WinRT OCR, WASAPI, layered `WDA_EXCLUDEFROMCAPTURE` overlay, `CredReadW`, owner-DACL/SID-verified Named Pipe IPC) + zip packaging script. Cross-compiled and unit-tested.
+- Zero-key, zero-permission interactive `opendive demo` and 3-OS GitHub Actions CI matrix.
