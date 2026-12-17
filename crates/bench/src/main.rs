@@ -68,10 +68,12 @@ fn main() -> std::io::Result<()> {
     let started = std::time::Instant::now();
     let reports = rt.block_on(scenarios::run_all(&cfg, &sim));
     let sweep = scenarios::endpoint_sweep(&cfg);
+    let quick = scenarios::quick_sweep(&cfg);
     eprintln!(
-        "ran {} scenarios + a {}-level noise sweep in {:.1} s",
+        "ran {} scenarios, a {}-level noise sweep and a {}-level pause sweep in {:.1} s",
         reports.len(),
         sweep.len(),
+        quick.len(),
         started.elapsed().as_secs_f64()
     );
 
@@ -92,9 +94,12 @@ fn main() -> std::io::Result<()> {
     for row in &sweep {
         w.write(&serde_json::json!({ "variant": "endpoint_sweep", "row": row }))?;
     }
+    for row in &quick {
+        w.write(&serde_json::json!({ "variant": "quick_sweep", "row": row }))?;
+    }
     eprintln!("wrote {}", args.jsonl.display());
 
-    let md = report::markdown(&reports, &sweep, &cfg, &sim, &Environment::detect());
+    let md = report::markdown(&reports, &sweep, &quick, &cfg, &sim, &Environment::detect());
     publish(&md, args.update_benchmarks_md.as_ref(), report::splice)
 }
 

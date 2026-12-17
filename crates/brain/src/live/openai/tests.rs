@@ -201,14 +201,17 @@ async fn replies_stream_with_transcripts_usage_and_cache_hits() {
         LiveEvent::InputTranscript {
             text: "open".into(),
             interim: true,
+            words: vec![],
         },
         LiveEvent::InputTranscript {
             text: "open my".into(),
             interim: true,
+            words: vec![],
         },
         LiveEvent::InputTranscript {
             text: "open my inbox".into(),
             interim: false,
+            words: vec![],
         },
         LiveEvent::Audio {
             turn: 1,

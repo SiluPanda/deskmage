@@ -22,7 +22,7 @@ use opendive_core::telemetry::{Clock, ClockRecord, TurnClocks};
 use serde::Serialize;
 use tokio::time::Instant;
 
-use crate::audio::{self, Fixture, Noise};
+use crate::audio::{self, Fixture, Noise, Transcript};
 use crate::rig::Rig;
 use crate::sim::{SimConfig, SimLog};
 
@@ -77,7 +77,11 @@ pub struct ScenarioReport {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VadKind {
+    /// Our endpointer, with the transcript the live APIs give (no word
+    /// timings).
     Ours,
+    /// Our endpointer, with a transcript that gives word timings.
+    OursTimed,
     Naive,
 }
 
@@ -138,16 +142,38 @@ fn trip_selected(r: &Rig) -> bool {
     r.sim.selected_title().as_deref() == Some("Trip ideas")
 }
 
-/// What Tier 0 makes of "scroll down", run in the background.
-fn tier0_scroll_down() -> Batch {
-    match Tier0::new(Grammar::new(KeyStyle::Mac)).route("scroll down") {
+/// What Tier 0 makes of `said`, run in the background.
+fn tier0(said: &str) -> Batch {
+    match Tier0::new(Grammar::new(KeyStyle::Mac)).route(said) {
         Route::Run { actions, .. } => Batch {
-            id: Some("scroll".into()),
+            id: Some(said.replace(' ', "_")),
             mode: ExecMode::Background,
             actions,
         },
-        other => panic!("\"scroll down\" is an instant command, not {other:?}"),
+        other => panic!("{said:?} is an instant command, not {other:?}"),
     }
+}
+
+fn tier0_scroll_down() -> Batch {
+    tier0("scroll down")
+}
+
+fn tier0_new_tab() -> Batch {
+    tier0("new tab")
+}
+
+/// ⌘T reached the app.
+fn new_tab_pressed(r: &Rig) -> bool {
+    r.sim.log().iter().any(|l| {
+        matches!(
+            l,
+            SimLog::Key {
+                key: Key::Char('t'),
+                down: true,
+                ..
+            }
+        )
+    })
 }
 
 fn scrolled(r: &Rig) -> bool {
@@ -224,6 +250,17 @@ const SPECS: &[VoiceSpec] = &[
         batch: tier0_scroll_down,
         expect: scrolled,
     },
+    VoiceSpec {
+        name: "quick_command",
+        description: "\"new tab\", a Tier 0 command no more words can change, in a quiet room. With word timings, the transcript shows the turn is over, and the quick pause (150 ms) ends it.",
+        words: &["new", "tab"],
+        noise: Noise::Room { dbfs: -65.0 },
+        pause_after: None,
+        cough: None,
+        busy_banner: false,
+        batch: tier0_new_tab,
+        expect: new_tab_pressed,
+    },
 ];
 
 fn engine_cfg(busy_suppression: bool) -> EngineConfig {
@@ -262,16 +299,20 @@ async fn voice_turn(
         .wrapping_add(u64::from(run) * 7919 + spec.name.len() as u64);
     let fx: Fixture = audio::scene(spec.words, spec.noise, spec.pause_after, spec.cough, seed);
     let ep = match vad {
-        VadKind::Ours => audio::run_vad(
+        VadKind::Ours | VadKind::OursTimed => audio::run_vad(
             &mut Endpointer::new(EndpointerConfig::default()),
             &fx,
-            true,
+            if vad == VadKind::OursTimed {
+                Transcript::Timed
+            } else {
+                Transcript::Words
+            },
             cfg.asr_lag_ms,
         ),
         VadKind::Naive => audio::run_vad(
             &mut NaiveEnergyVad::new(audio::SR, -40.0, 300),
             &fx,
-            false,
+            Transcript::None,
             cfg.asr_lag_ms,
         ),
     };
@@ -334,25 +375,36 @@ async fn voice_scenario(
     cfg: &BenchConfig,
     sim_cfg: &SimConfig,
 ) -> ScenarioReport {
-    let mut variants = Vec::new();
-    let mut ours = Vec::new();
-    for run in 0..cfg.runs {
-        ours.push(voice_turn(spec, cfg, run, VadKind::Ours, true, sim_cfg).await);
+    const NAIVE: (&str, VadKind, bool) = (
+        "naive energy VAD (-40 dBFS, 300 ms hangover)",
+        VadKind::Naive,
+        true,
+    );
+    const TIMED: (&str, VadKind, bool) = (
+        "opendive, transcript with word timings",
+        VadKind::OursTimed,
+        true,
+    );
+    let mut runs: Vec<(&str, VadKind, bool)> = vec![("opendive", VadKind::Ours, true)];
+    match spec.name {
+        "fan_endpointing" | "cough_endpointing" => runs.push(NAIVE),
+        // Word timings must not cut "search" from "for trip ideas".
+        "mid_sentence_pause" => runs.extend([TIMED, NAIVE]),
+        "busy_banner" => runs.push(("no busy-region suppression", VadKind::Ours, false)),
+        "quick_command" => {
+            runs = vec![
+                TIMED,
+                (
+                    "transcript without word timings (the live APIs)",
+                    VadKind::Ours,
+                    true,
+                ),
+            ];
+        }
+        _ => {}
     }
-    variants.push(Variant {
-        name: "opendive".into(),
-        records: ours,
-    });
-    let baseline = match spec.name {
-        "fan_endpointing" | "cough_endpointing" | "mid_sentence_pause" => Some((
-            "naive energy VAD (-40 dBFS, 300 ms hangover)",
-            VadKind::Naive,
-            true,
-        )),
-        "busy_banner" => Some(("no busy-region suppression", VadKind::Ours, false)),
-        _ => None,
-    };
-    if let Some((name, vad, busy)) = baseline {
+    let mut variants = Vec::new();
+    for (name, vad, busy) in runs {
         let mut recs = Vec::new();
         for run in 0..cfg.runs {
             recs.push(voice_turn(spec, cfg, run, vad, busy, sim_cfg).await);
@@ -598,15 +650,66 @@ pub fn endpoint_sweep(cfg: &BenchConfig) -> Vec<SweepRow> {
                 row.ours.add(&audio::run_vad(
                     &mut Endpointer::new(EndpointerConfig::default()),
                     &fx,
-                    true,
+                    Transcript::Words,
                     cfg.asr_lag_ms,
                 ));
                 row.naive.add(&audio::run_vad(
                     &mut NaiveEnergyVad::new(audio::SR, -40.0, 300),
                     &fx,
-                    false,
+                    Transcript::None,
                     cfg.asr_lag_ms,
                 ));
+            }
+            row
+        })
+        .collect()
+}
+
+/// Pauses after "new tab", before the user goes on ("… and reload"), in
+/// the sweep of what the quick pause costs.
+pub const QUICK_PAUSES_MS: [u32; 6] = [100, 150, 200, 250, 300, 400];
+
+/// One pause length of the quick-pause sweep.
+#[derive(Clone, Debug, Serialize)]
+pub struct QuickRow {
+    pub pause_ms: u32,
+    pub runs: u32,
+    /// With the transcript the live APIs give (no word timings).
+    pub words: SweepOutcome,
+    /// With a transcript that gives word timings: the quick pause.
+    pub timed: SweepOutcome,
+}
+
+/// What the quick pause costs. The user says "new tab", pauses, then goes
+/// on ("and reload"), in a quiet room. A turn that ends in the pause cuts
+/// them off.
+pub fn quick_sweep(cfg: &BenchConfig) -> Vec<QuickRow> {
+    let ep = || Endpointer::new(EndpointerConfig::default());
+    QUICK_PAUSES_MS
+        .iter()
+        .map(|&pause_ms| {
+            let mut row = QuickRow {
+                pause_ms,
+                runs: cfg.sweep_runs,
+                words: SweepOutcome::default(),
+                timed: SweepOutcome::default(),
+            };
+            for run in 0..cfg.sweep_runs {
+                let seed = cfg
+                    .seed
+                    .wrapping_mul(5_555_555)
+                    .wrapping_add(u64::from(run));
+                let fx = audio::scene(
+                    &["new", "tab", "and", "reload"],
+                    Noise::Room { dbfs: -65.0 },
+                    Some((1, f64::from(pause_ms))),
+                    None,
+                    seed,
+                );
+                let words = audio::run_vad(&mut ep(), &fx, Transcript::Words, cfg.asr_lag_ms);
+                row.words.add(&words);
+                let timed = audio::run_vad(&mut ep(), &fx, Transcript::Timed, cfg.asr_lag_ms);
+                row.timed.add(&timed);
             }
             row
         })
@@ -643,6 +746,25 @@ pub async fn run_all(cfg: &BenchConfig, sim_cfg: &SimConfig) -> Vec<ScenarioRepo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The quick pause cuts no one off who pauses briefly, and its cost
+    /// shows: a pause between the quick pause and the usual one cuts the
+    /// turn only with word timings.
+    #[test]
+    fn the_quick_pause_cuts_off_only_a_longer_pause() {
+        let cfg = BenchConfig {
+            sweep_runs: 10,
+            ..BenchConfig::default()
+        };
+        let rows = quick_sweep(&cfg);
+        let row = |ms| rows.iter().find(|r| r.pause_ms == ms).unwrap();
+        for r in &rows {
+            assert_eq!(r.words.never + r.timed.never, 0, "{r:?}");
+        }
+        assert_eq!((row(100).words.early, row(100).timed.early), (0, 0));
+        assert_eq!((row(200).words.early, row(200).timed.early), (0, 10));
+        assert_eq!((row(400).words.early, row(400).timed.early), (10, 10));
+    }
 
     /// The kill-switch scenario in real time on a multi-threaded runtime,
     /// exactly as the benchmark runs it: every run must pass every check.

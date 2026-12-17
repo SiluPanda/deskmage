@@ -993,6 +993,33 @@ impl Grammar {
             Partial::NoMatch
         }
     }
+
+    /// `partial` is a whole command that no more words can change ("please"
+    /// and "thanks" aside): "new tab" or "go back", unlike "scroll down"
+    /// ("… a lot"), "search" ("… for") or "open Safari" ("… Technology
+    /// Preview"). Only such a command may end the turn on a short pause
+    /// ([`Pause::Quick`](opendive_core::endpoint::Pause::Quick)).
+    pub fn is_final(&self, partial: &str) -> bool {
+        let all = words(partial);
+        let w = strip_leading(&all);
+        if self.parse_words(partial, w).is_none() {
+            return false;
+        }
+        // One more word, whatever it is. An empty word is the start of
+        // every word, and a prefix match takes it wherever a pattern could
+        // go on.
+        let mut more = w.to_vec();
+        more.push(Word {
+            lower: String::new(),
+            text: String::new(),
+            start: partial.len(),
+            end: partial.len(),
+        });
+        let cx = self.cx(Mode::Prefix);
+        !RULES
+            .iter()
+            .any(|r| matches(r.pat, &more, &mut Caps::default(), &cx))
+    }
 }
 
 /// What to do with one utterance (as JSON: tagged by `route`).
@@ -1369,6 +1396,56 @@ mod tests {
             };
             assert!(ok, "{w:?}");
         }
+    }
+
+    #[test]
+    fn only_a_command_no_more_words_can_change_is_final() {
+        let g = Grammar::new(KeyStyle::Mac);
+        for s in [
+            "new tab",
+            "open a new window",
+            "go back",
+            "close the tab",
+            "select all",
+            "zoom in",
+            "page down",
+            "scroll down 3 times",
+            "scroll way down",
+            "undo it",
+            "open github.com",
+            "new tab please",
+            "could you close this tab",
+            "do it again",
+            "stop everything",
+            "never mind",
+            "reload the page",
+            "go to the top",
+        ] {
+            assert!(g.is_final(s), "{s:?}");
+        }
+        for s in [
+            "scroll down",   // … a lot
+            "scroll down 3", // … times
+            "undo",          // … it
+            "search",        // … for
+            "type hello",    // … world
+            "open safari",   // … technology preview
+            "press return",  // … key
+            "stop",          // … it
+            "reload",        // … the page
+            "new",
+            "go to the",
+            "click new note",
+            "",
+        ] {
+            assert!(!g.is_final(s), "{s:?}");
+        }
+        // With an app catalog, a name no longer one goes on from is final.
+        let g =
+            Grammar::new(KeyStyle::Mac).with_apps(["Safari", "Safari Technology Preview", "Notes"]);
+        assert!(g.is_final("open notes"));
+        assert!(!g.is_final("open safari"));
+        assert!(g.is_final("open safari technology preview"));
     }
 
     #[test]

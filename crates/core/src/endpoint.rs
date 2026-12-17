@@ -23,17 +23,25 @@
 //! unfinished ("…open the settings and", or the start of a command such as
 //! "go to"), the caller sets a semantic *hold* and the longer
 //! `hold_hangover` applies, so mid-sentence thinking pauses do not cut the
-//! user off. The hold lasts until the endpoint it shapes. A whole command
-//! gets no shorter wait than the usual one. This detector hears unvoiced
-//! consonants as silence, so "search" (a whole command) then "for" can
-//! leave a gap longer than a short hangover. And a transcript can lag the
-//! speech, showing a whole command while the user is still talking. The
+//! user off. The hold lasts until the endpoint it shapes.
+//!
+//! Being a whole command does not, alone, earn a shorter wait. This
+//! detector hears unvoiced consonants as silence, so "search" (a whole
+//! command) then "for" can leave a gap longer than a short hangover: the
 //! bench's `mid_sentence_pause` cut 6 of 20 turns at "search" with a
-//! 120 ms wait.
+//! 120 ms wait. And a transcript can lag the speech, showing a whole
+//! command while the user is still talking. The *quick* pause
+//! ([`Pause::Quick`], `quick_hangover`) is safe from both. It is only for
+//! a command no more words can change ("new tab", unlike "search" or
+//! "scroll down"). It needs a recognizer that gives word timings
+//! ([`WordTiming`]), and it applies only while that transcript has
+//! [caught up](Endpointing::caught_up) with the speech: the endpointer
+//! heard no speech after its last word.
 
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct EndpointerConfig {
     pub sample_rate: u32,
     /// Hop in samples (10 ms at 16 kHz).
@@ -47,6 +55,10 @@ pub struct EndpointerConfig {
     pub onset_ms: u32,
     pub hangover_ms: u32,
     pub hold_hangover_ms: u32,
+    /// The wait after a command no more words can change, on a transcript
+    /// that has caught up with the speech ([`Pause::Quick`]). Never longer
+    /// than `hangover_ms`.
+    pub quick_hangover_ms: u32,
     pub resume_ms: u32,
     pub floor_window_ms: u32,
     pub preemphasis: f32,
@@ -67,6 +79,7 @@ impl Default for EndpointerConfig {
             onset_ms: 60,
             hangover_ms: 300,
             hold_hangover_ms: 700,
+            quick_hangover_ms: 150,
             resume_ms: 60,
             floor_window_ms: 1_500,
             preemphasis: 0.97,
@@ -85,6 +98,25 @@ pub enum Pause {
     Normal,
     /// It looks unfinished ("…open the settings and"): `hold_hangover`.
     Hold,
+    /// A command no more words can change ("new tab"), on a transcript with
+    /// word timings that has heard the speech through `heard_to_ms` (the
+    /// end of its last word, on the clock of [`WordTiming`]). The wait is
+    /// `quick_hangover` while that transcript has
+    /// [caught up](Endpointing::caught_up) with the speech, and `hangover`
+    /// otherwise.
+    Quick { heard_to_ms: u64 },
+}
+
+/// A recognized word and when it was said. Times are milliseconds from the
+/// start of the audio stream that the endpointer hears too (its first
+/// sample is at 0 ms). On-device recognizers usually give word timings;
+/// the live speech-to-speech APIs give text alone. Word timings are what
+/// make a quick endpoint safe ([`Pause::Quick`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WordTiming {
+    pub word: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
 }
 
 impl EndpointerConfig {
@@ -303,10 +335,12 @@ impl SpeechDetector for AcousticDetector {
 
 /// Endpointing timing, in milliseconds; converted to hops of the detector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct EndpointTiming {
     pub onset_ms: u32,
     pub hangover_ms: u32,
     pub hold_hangover_ms: u32,
+    pub quick_hangover_ms: u32,
     pub resume_ms: u32,
 }
 
@@ -322,6 +356,7 @@ impl From<&EndpointerConfig> for EndpointTiming {
             onset_ms: c.onset_ms,
             hangover_ms: c.hangover_ms,
             hold_hangover_ms: c.hold_hangover_ms,
+            quick_hangover_ms: c.quick_hangover_ms,
             resume_ms: c.resume_ms,
         }
     }
@@ -339,9 +374,13 @@ pub struct Endpointing<D> {
     detector: D,
     /// Probability at or above which a hop counts as speech.
     threshold: f32,
+    /// While the user is speaking, the probability a hop needs to still
+    /// count as speech ([`with_thresholds`](Self::with_thresholds)).
+    keep: f32,
     onset_frames: u32,
     hangover_frames: u32,
     hold_frames: u32,
+    quick_frames: u32,
     resume_frames: u32,
     pending: Vec<f32>,
     samples_seen: u64,
@@ -371,11 +410,14 @@ impl Endpointer {
 impl<D: SpeechDetector> Endpointing<D> {
     pub fn with_detector(detector: D, timing: EndpointTiming) -> Self {
         let (hop, rate) = (detector.hop().max(1), detector.sample_rate());
+        let quick_ms = timing.quick_hangover_ms.min(timing.hangover_ms);
         Self {
             threshold: 0.5,
+            keep: 0.5,
             onset_frames: hops(timing.onset_ms, hop, rate),
             hangover_frames: hops(timing.hangover_ms, hop, rate),
             hold_frames: hops(timing.hold_hangover_ms, hop, rate),
+            quick_frames: hops(quick_ms, hop, rate),
             resume_frames: hops(timing.resume_ms, hop, rate),
             pending: Vec::with_capacity(hop * 4),
             samples_seen: 0,
@@ -394,6 +436,18 @@ impl<D: SpeechDetector> Endpointing<D> {
     /// (default 0.5).
     pub fn with_threshold(mut self, threshold: f32) -> Self {
         self.threshold = threshold;
+        self.keep = threshold;
+        self
+    }
+
+    /// Two thresholds, as learned detectors want. A hop starts speech at
+    /// `start` or above. While the user speaks, a hop still counts as
+    /// speech down to `keep`, so a probability that wavers inside a word
+    /// does not start the countdown. Once the countdown runs, only `start`
+    /// pauses it. Silero's own setting is 0.5 and 0.35.
+    pub fn with_thresholds(mut self, start: f32, keep: f32) -> Self {
+        self.threshold = start;
+        self.keep = keep.min(start);
         self
     }
 
@@ -414,11 +468,32 @@ impl<D: SpeechDetector> Endpointing<D> {
         self.samples_seen
     }
 
+    /// Whether a transcript that has heard the speech through `heard_to_ms`
+    /// (the end of its last word: see [`WordTiming`]) has caught up with
+    /// it, so that the words it shows are all the user said. It has when
+    /// the endpointer heard no speech after that word. Speech that resumed
+    /// after it would have moved the end of speech at least `resume` past
+    /// it, since a hop counts as speech again only after `resume` of it. A
+    /// time past the audio heard so far means the two clocks disagree, and
+    /// that is not caught up either.
+    pub fn caught_up(&self, heard_to_ms: u64) -> bool {
+        let rate = u64::from(self.detector.sample_rate().max(1));
+        let heard_to = heard_to_ms.saturating_mul(rate) / 1000;
+        let resume = u64::from(self.resume_frames) * self.detector.hop().max(1) as u64;
+        heard_to <= self.samples_seen && self.last_speech_end < heard_to.saturating_add(resume)
+    }
+
     fn frame(&mut self, hop: &[f32], out: &mut Vec<EndpointEvent>) {
         let start = self.samples_seen;
         self.samples_seen += hop.len() as u64;
         let end = self.samples_seen;
-        let voiced = self.detector.detect(hop) >= self.threshold;
+        let p = self.detector.detect(hop);
+        let voiced = p
+            >= if self.in_speech && self.trail == 0 {
+                self.keep
+            } else {
+                self.threshold
+            };
 
         if !self.in_speech {
             if voiced {
@@ -460,6 +535,8 @@ impl<D: SpeechDetector> Endpointing<D> {
         let limit = match self.pause {
             Pause::Normal => self.hangover_frames,
             Pause::Hold => self.hold_frames,
+            Pause::Quick { heard_to_ms } if self.caught_up(heard_to_ms) => self.quick_frames,
+            Pause::Quick { .. } => self.hangover_frames,
         };
         if self.trail >= limit {
             out.push(EndpointEvent::Endpoint {
@@ -916,38 +993,47 @@ mod tests {
         assert!(voicing_strength(&c, 40, 200) < 0.45);
     }
 
-    /// A detector with Silero's shape (512-sample hops at 16 kHz, a speech
-    /// probability per hop) drives the same endpointing: onset, hangover
-    /// and semantic hold are converted to its 32 ms hops.
+    /// A detector with Silero's shape: 512-sample hops at 16 kHz, and a
+    /// speech probability per hop, here from a script.
+    struct Scripted {
+        probs: Vec<f32>,
+        at: usize,
+    }
+
+    impl Scripted {
+        fn new(probs: Vec<f32>) -> Self {
+            Self { probs, at: 0 }
+        }
+    }
+
+    impl SpeechDetector for Scripted {
+        fn hop(&self) -> usize {
+            512
+        }
+        fn sample_rate(&self) -> u32 {
+            16_000
+        }
+        fn detect(&mut self, hop: &[f32]) -> f32 {
+            assert_eq!(hop.len(), 512);
+            let p = self.probs.get(self.at).copied().unwrap_or(0.0);
+            self.at += 1;
+            p
+        }
+        fn name(&self) -> &'static str {
+            "scripted"
+        }
+    }
+
+    /// A detector with Silero's shape drives the same endpointing: onset,
+    /// hangover and semantic hold are converted to its 32 ms hops.
     #[test]
     fn any_speech_detector_drives_the_endpointing() {
-        struct Scripted {
-            probs: Vec<f32>,
-            at: usize,
-        }
-        impl SpeechDetector for Scripted {
-            fn hop(&self) -> usize {
-                512
-            }
-            fn sample_rate(&self) -> u32 {
-                16_000
-            }
-            fn detect(&mut self, hop: &[f32]) -> f32 {
-                assert_eq!(hop.len(), 512);
-                let p = self.probs.get(self.at).copied().unwrap_or(0.0);
-                self.at += 1;
-                p
-            }
-            fn name(&self) -> &'static str {
-                "scripted"
-            }
-        }
         // 3 quiet hops, 10 speech hops (one dip to 0.4 inside), then quiet.
         let mut probs = vec![0.1, 0.2, 0.1];
         probs.extend([0.9, 0.8, 0.95, 0.9, 0.4, 0.9, 0.9, 0.85, 0.9, 0.9]);
         probs.extend(vec![0.05; 40]);
         let timing = EndpointTiming::default(); // 60 / 300 / 700 / 60 ms
-        let mut ep = Endpointing::with_detector(Scripted { probs, at: 0 }, timing);
+        let mut ep = Endpointing::with_detector(Scripted::new(probs), timing);
         assert_eq!(ep.name(), "scripted");
         let ev = run(&mut ep, &vec![0.0; 512 * 53], 1000);
         // Onset needs 60 ms = 2 hops of 32 ms: it starts at hop 3.
@@ -967,8 +1053,224 @@ mod tests {
         probs.extend([0.9; 10]);
         probs.extend(vec![0.0; 40]);
         let mut strict =
-            Endpointing::with_detector(Scripted { probs, at: 0 }, timing).with_threshold(0.95);
+            Endpointing::with_detector(Scripted::new(probs), timing).with_threshold(0.95);
         assert!(run(&mut strict, &vec![0.0; 512 * 53], 512).is_empty());
+    }
+
+    /// A learned detector's probability wavers inside words. With two
+    /// thresholds, a hop between them keeps the user speaking, so a stretch
+    /// of them does not end the turn. Once the countdown runs, only a
+    /// confident hop pauses it.
+    #[test]
+    fn two_thresholds_keep_a_wavering_probability_inside_the_turn() {
+        // Speech, 12 hops at 0.45 (384 ms, more than the 300 ms hangover),
+        // speech again, then quiet.
+        let mut probs = vec![0.1; 3];
+        probs.extend([0.9; 4]);
+        probs.extend([0.45; 12]);
+        probs.extend([0.9; 4]);
+        probs.extend(vec![0.05; 40]);
+        let audio = vec![0.0; 512 * probs.len()];
+        let timing = EndpointTiming::default();
+        // One threshold: the wavering stretch is silence, and it ends the
+        // turn 10 hops (300 ms) after the last confident hop.
+        let ev = run(
+            &mut Endpointing::with_detector(Scripted::new(probs.clone()), timing),
+            &audio,
+            512,
+        );
+        assert_eq!(
+            ev[1],
+            EndpointEvent::Endpoint {
+                decided_at: 17 * 512,
+                speech_end: 7 * 512
+            }
+        );
+        // Two: one turn, ended 10 hops after the speech that followed.
+        let mut two =
+            Endpointing::with_detector(Scripted::new(probs), timing).with_thresholds(0.5, 0.35);
+        let ev = run(&mut two, &audio, 512);
+        assert_eq!(
+            ev,
+            [
+                EndpointEvent::SpeechStart { sample: 3 * 512 },
+                EndpointEvent::Endpoint {
+                    decided_at: 33 * 512,
+                    speech_end: 23 * 512
+                }
+            ]
+        );
+        // The countdown started (0.1): hops at 0.45 do not pause it.
+        let mut probs = vec![0.1; 3];
+        probs.extend([0.9; 4]);
+        probs.push(0.1);
+        probs.extend([0.45; 12]);
+        probs.extend(vec![0.05; 20]);
+        let audio = vec![0.0; 512 * probs.len()];
+        let mut two =
+            Endpointing::with_detector(Scripted::new(probs), timing).with_thresholds(0.5, 0.35);
+        let ev = run(&mut two, &audio, 512);
+        assert_eq!(
+            ev[1],
+            EndpointEvent::Endpoint {
+                decided_at: 17 * 512,
+                speech_end: 7 * 512
+            }
+        );
+    }
+
+    /// Samples at 16 kHz → milliseconds.
+    fn ms_of(samples: usize) -> u64 {
+        samples as u64 / 16
+    }
+
+    /// A command no more words can change, on a transcript with word
+    /// timings: once that transcript has caught up with the speech, the
+    /// quick pause ends the turn. The transcript may come after the speech.
+    #[test]
+    fn a_caught_up_transcript_of_a_final_command_ends_the_turn_quickly() {
+        let mut phase = 0.0;
+        let mut a = silence(300);
+        a.extend(utterance(&mut phase));
+        let end = a.len();
+        a.extend(silence(1_000));
+        let quick = Pause::Quick {
+            heard_to_ms: ms_of(end),
+        };
+        // The transcript arrives 100 ms after the speech: the quick pause
+        // (150 ms) ends the turn.
+        let late = end + 16 * 100;
+        let mut ep = Endpointer::new(EndpointerConfig::default());
+        let mut out = Vec::new();
+        ep.push(&a[..late], &mut out);
+        assert!(ep.caught_up(ms_of(end)));
+        ep.set_pause(quick);
+        ep.push(&a[late..], &mut out);
+        let ms = endpoint_ms(&out, end).expect("endpoint");
+        assert!((140.0..=170.0).contains(&ms), "{ms}");
+        // 220 ms after: the quick pause is over, and the turn ends at once.
+        let later = end + 16 * 220;
+        let mut ep = Endpointer::new(EndpointerConfig::default());
+        let mut out = Vec::new();
+        ep.push(&a[..later], &mut out);
+        assert!(out.len() == 1, "no endpoint yet: {out:?}");
+        ep.set_pause(quick);
+        ep.push(&a[later..], &mut out);
+        let ms = endpoint_ms(&out, end).expect("endpoint");
+        assert!((220.0..=240.0).contains(&ms), "{ms}");
+    }
+
+    /// The transcript shows a command, but the user went on speaking after
+    /// its last word: the usual pause.
+    #[test]
+    fn speech_after_the_transcripts_last_word_keeps_the_usual_pause() {
+        let mut phase = 0.0;
+        let mut a = silence(300);
+        a.extend(utterance(&mut phase));
+        let first_end = a.len();
+        a.extend(silence(100));
+        a.extend(voiced(200, 130.0, -20.0, &mut phase));
+        let end = a.len();
+        a.extend(silence(1_000));
+        // The transcript of the first part arrives during the second.
+        let at = first_end + 16 * 200;
+        let mut ep = Endpointer::new(EndpointerConfig::default());
+        let mut out = Vec::new();
+        ep.push(&a[..at], &mut out);
+        assert!(!ep.caught_up(ms_of(first_end)));
+        ep.set_pause(Pause::Quick {
+            heard_to_ms: ms_of(first_end),
+        });
+        ep.push(&a[at..], &mut out);
+        let ends = out
+            .iter()
+            .filter(|e| matches!(e, EndpointEvent::Endpoint { .. }))
+            .count();
+        assert_eq!(ends, 1, "{out:?}");
+        let ms = endpoint_ms(&out, end).expect("endpoint");
+        assert!((290.0..=320.0).contains(&ms), "{ms}");
+    }
+
+    /// Word times past the audio the endpointer has heard: the clocks
+    /// disagree, so the transcript has not caught up, and the usual pause
+    /// applies.
+    #[test]
+    fn a_transcript_ahead_of_the_audio_has_not_caught_up() {
+        let mut phase = 0.0;
+        let mut a = silence(300);
+        a.extend(utterance(&mut phase));
+        let end = a.len();
+        a.extend(silence(1_000));
+        let at = end + 16 * 100;
+        let ahead = ms_of(at) + 2_000;
+        let mut ep = Endpointer::new(EndpointerConfig::default());
+        let mut out = Vec::new();
+        ep.push(&a[..at], &mut out);
+        assert!(!ep.caught_up(ahead));
+        assert!(ep.caught_up(ms_of(end)));
+        ep.set_pause(Pause::Quick { heard_to_ms: ahead });
+        ep.push(&a[at..], &mut out);
+        let ms = endpoint_ms(&out, end).expect("endpoint");
+        assert!((290.0..=320.0).contains(&ms), "{ms}");
+    }
+
+    /// The voice session applies its pause to every chunk, so a quick
+    /// pause stays set past its turn's endpoint. It does not shorten the
+    /// next turn, whose speech came after that transcript's last word.
+    #[test]
+    fn a_quick_pause_left_from_the_last_turn_does_not_shorten_the_next() {
+        let mut phase = 0.0;
+        let mut a = silence(300);
+        a.extend(utterance(&mut phase));
+        let first_end = a.len();
+        a.extend(silence(500));
+        a.extend(utterance(&mut phase));
+        let end = a.len();
+        a.extend(silence(1_000));
+        let quick = Pause::Quick {
+            heard_to_ms: ms_of(first_end),
+        };
+        let mut ep = Endpointer::new(EndpointerConfig::default());
+        let mut out = Vec::new();
+        for c in a.chunks(160) {
+            ep.set_pause(quick);
+            ep.push(c, &mut out);
+        }
+        let ends: Vec<u64> = out
+            .iter()
+            .filter_map(|e| match e {
+                EndpointEvent::Endpoint { decided_at, .. } => Some(*decided_at),
+                EndpointEvent::SpeechStart { .. } => None,
+            })
+            .collect();
+        assert_eq!(ends.len(), 2, "{out:?}");
+        let first_ms = (ends[0] - first_end as u64) / 16;
+        let second_ms = (ends[1] - end as u64) / 16;
+        assert!((140..=170).contains(&first_ms), "{first_ms}");
+        assert!((290..=320).contains(&second_ms), "{second_ms}");
+    }
+
+    /// The quick pause, like the others, is converted to the detector's
+    /// hops: 150 ms is 5 hops of 32 ms.
+    #[test]
+    fn the_quick_pause_is_converted_to_the_detectors_hops() {
+        let mut probs = vec![0.1; 3];
+        probs.extend([0.9; 4]);
+        probs.extend(vec![0.05; 30]);
+        let audio = vec![0.0; 512 * probs.len()];
+        let mut ep = Endpointing::with_detector(Scripted::new(probs), EndpointTiming::default());
+        let mut out = Vec::new();
+        ep.push(&audio[..8 * 512], &mut out);
+        // Speech ended with hop 6, at 7 × 32 ms = 224 ms.
+        ep.set_pause(Pause::Quick { heard_to_ms: 224 });
+        ep.push(&audio[8 * 512..], &mut out);
+        assert_eq!(
+            out[1],
+            EndpointEvent::Endpoint {
+                decided_at: 12 * 512,
+                speech_end: 7 * 512
+            }
+        );
     }
 
     #[test]

@@ -71,6 +71,20 @@ impl Fixture {
         words.join(" ")
     }
 
+    /// What a recognizer that gives word timings shows at `sample`,
+    /// `lag_ms` behind the audio, and where its last word ends (ms from the
+    /// start of the fixture, the endpointer's clock).
+    pub fn heard_at(&self, sample: usize, lag_ms: f64) -> (String, Option<u64>) {
+        let lag = samples(lag_ms);
+        let heard = self.words.iter().filter(|(end, _)| end + lag <= sample);
+        let to = heard
+            .clone()
+            .next_back()
+            .map(|(end, _)| *end as u64 * 1000 / u64::from(SR));
+        let said = heard.map(|(_, w)| w.as_str()).collect::<Vec<_>>().join(" ");
+        (said, to)
+    }
+
     pub fn transcript(&self) -> String {
         self.words
             .iter()
@@ -330,6 +344,18 @@ pub fn scene(
     }
 }
 
+/// What the endpointer learns from the streaming transcript.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transcript {
+    /// Nothing: the acoustic endpoint alone.
+    None,
+    /// The words, lagging the audio, as the live speech-to-speech APIs give
+    /// them.
+    Words,
+    /// The words and their timings, as on-device recognizers give them.
+    Timed,
+}
+
 /// Result of streaming a fixture through a VAD.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EndpointRun {
@@ -347,21 +373,29 @@ pub struct EndpointRun {
     pub cpu_max_us: f64,
 }
 
-/// Feed a fixture hop by hop, as a microphone would deliver it. With
-/// `semantic`, the oracle partial transcript (lagging the audio by
+/// Feed a fixture hop by hop, as a microphone would deliver it. With a
+/// `transcript`, the oracle partial transcript (lagging the audio by
 /// `asr_lag_ms`) sets the endpointer's pause by the voice session's rule
 /// ([`opendive_brain::voice::pause_for`]): a hold while it looks
-/// unfinished or is the start of a command.
-pub fn run_vad(vad: &mut dyn Vad, fx: &Fixture, semantic: bool, asr_lag_ms: f64) -> EndpointRun {
+/// unfinished or is the start of a command, and, when it is timed, a quick
+/// pause after a command no more words can change.
+pub fn run_vad(
+    vad: &mut dyn Vad,
+    fx: &Fixture,
+    transcript: Transcript,
+    asr_lag_ms: f64,
+) -> EndpointRun {
     let hop = (SR / 100) as usize;
     let mut events = Vec::new();
     let mut cpu = Vec::new();
     let mut decided = None;
-    let tier0 = semantic.then(|| Tier0::new(Grammar::new(KeyStyle::Mac)));
+    let tier0 = (transcript != Transcript::None).then(|| Tier0::new(Grammar::new(KeyStyle::Mac)));
     for (k, chunk) in fx.samples.chunks(hop).enumerate() {
         let pos = k * hop;
         if let Some(t) = &tier0 {
-            vad.set_pause(pause_for(t, &fx.partial_at(pos, asr_lag_ms)));
+            let (said, heard_to_ms) = fx.heard_at(pos, asr_lag_ms);
+            let timed = heard_to_ms.filter(|_| transcript == Transcript::Timed);
+            vad.set_pause(pause_for(t, &said, timed));
         }
         let t = std::time::Instant::now();
         vad.push(chunk, &mut events);
@@ -414,6 +448,37 @@ mod tests {
         assert_eq!(fx.partial_at(fx.samples.len(), 150.0), "click new note");
     }
 
+    /// With word timings, "new tab" (no more words can change it) ends on
+    /// the quick pause; "search" (a whole command that "for trip ideas"
+    /// goes on from) is never cut, timed or not.
+    #[test]
+    fn word_timings_end_a_final_command_sooner_and_cut_nothing_else() {
+        let quiet = Noise::Room { dbfs: -65.0 };
+        let ep = || Endpointer::new(EndpointerConfig::default());
+        let mut gains = Vec::new();
+        for seed in 0..20 {
+            let fx = scene(&["new", "tab"], quiet, None, None, seed);
+            let words = run_vad(&mut ep(), &fx, Transcript::Words, 150.0);
+            let timed = run_vad(&mut ep(), &fx, Transcript::Timed, 150.0);
+            assert!(!words.premature && !timed.premature, "seed {seed}");
+            assert_eq!(timed.transcript_at_endpoint, "new tab");
+            let (w, t) = (words.latency_ms.unwrap(), timed.latency_ms.unwrap());
+            // The transcript lags 150 ms: the quick pause can end the turn
+            // no sooner than that.
+            assert!((150.0..=180.0).contains(&t), "seed {seed}: {t} ms");
+            assert!((290.0..=320.0).contains(&w), "seed {seed}: {w} ms");
+            gains.push(w - t);
+        }
+        assert!(gains.iter().all(|g| *g >= 120.0), "{gains:?}");
+        for seed in 0..20 {
+            let words = ["search", "for", "trip", "ideas"];
+            let fx = scene(&words, quiet, Some((1, 600.0)), None, seed);
+            let timed = run_vad(&mut ep(), &fx, Transcript::Timed, 150.0);
+            assert!(!timed.premature, "seed {seed}: {timed:?}");
+            assert_eq!(timed.transcript_at_endpoint, "search for trip ideas");
+        }
+    }
+
     #[test]
     fn ours_vs_naive_on_every_noise() {
         for seed in 0..5 {
@@ -422,7 +487,7 @@ mod tests {
                 let r = run_vad(
                     &mut Endpointer::new(EndpointerConfig::default()),
                     &fx,
-                    true,
+                    Transcript::Words,
                     150.0,
                 );
                 let ms = r
@@ -436,7 +501,12 @@ mod tests {
                 assert_eq!(r.transcript_at_endpoint, "click new note");
             }
             let fx = scene(WORDS, Noise::Fan { dbfs: -38.0 }, None, None, seed);
-            let naive = run_vad(&mut NaiveEnergyVad::new(SR, -40.0, 300), &fx, false, 150.0);
+            let naive = run_vad(
+                &mut NaiveEnergyVad::new(SR, -40.0, 300),
+                &fx,
+                Transcript::None,
+                150.0,
+            );
             assert!(
                 naive.decided_at.is_none(),
                 "naive VAD should hang under fan noise"
@@ -469,7 +539,7 @@ mod tests {
                 let r = run_vad(
                     &mut Endpointer::new(EndpointerConfig::default()),
                     &fx,
-                    true,
+                    Transcript::Words,
                     150.0,
                 );
                 assert!(!r.premature, "{said:?} seed {seed}");
@@ -507,7 +577,7 @@ mod tests {
                 let r = run_vad(
                     &mut Endpointer::new(EndpointerConfig::default()),
                     &fx,
-                    true,
+                    Transcript::Words,
                     150.0,
                 );
                 let ms = r

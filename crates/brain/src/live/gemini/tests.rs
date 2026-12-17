@@ -225,6 +225,7 @@ async fn speech_streams_both_ways_with_transcripts_and_usage() {
         LiveEvent::InputTranscript {
             text: "open my inbox".into(),
             interim: false,
+            words: vec![],
         },
         LiveEvent::Audio {
             turn: 1,

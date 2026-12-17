@@ -762,8 +762,12 @@ impl Actor {
                     }
                 }
                 Inbound::InputTranscript { text, interim } => {
-                    self.emit(LiveEvent::InputTranscript { text, interim })
-                        .await;
+                    self.emit(LiveEvent::InputTranscript {
+                        text,
+                        interim,
+                        words: Vec::new(),
+                    })
+                    .await;
                 }
                 Inbound::Interrupted => {
                     self.in_turn = false;

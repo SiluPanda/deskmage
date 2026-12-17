@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use opendive_core::telemetry::{Clock, LatencyStats};
 
-use crate::scenarios::{BenchConfig, ScenarioReport, SweepOutcome, SweepRow, Variant};
+use crate::scenarios::{BenchConfig, QuickRow, ScenarioReport, SweepOutcome, SweepRow, Variant};
 use crate::sim::SimConfig;
 
 pub const BEGIN_MARKER: &str = "<!-- BEGIN GENERATED: opendive-bench -->";
@@ -240,10 +240,51 @@ fn sweep_section(s: &mut String, rows: &[SweepRow]) {
     let _ = writeln!(s, "\n{}", notes.join(" "));
 }
 
+/// What the quick pause costs; its conclusions are computed from the rows.
+fn quick_section(s: &mut String, rows: &[QuickRow], cfg: &BenchConfig) {
+    let Some(first) = rows.first() else { return };
+    let _ = writeln!(s, "\n### The quick pause, and what it costs\n");
+    let _ = writeln!(
+        s,
+        "With word timings, a command no more words can change (`quick_command` above) ends on a 150 ms pause instead of 300 ms. \
+         The cost: a user who pauses after such a command and then goes on is cut off sooner. \
+         Here they say \"new tab\", pause, then \"and reload\", in a quiet room, {} runs per row, with the transcript {:.0} ms behind the audio. \
+         **cut** = the turn ended in the pause.\n",
+        first.runs, cfg.asr_lag_ms
+    );
+    let _ = writeln!(
+        s,
+        "| pause after \"new tab\" | cut: transcript without word timings | cut: with word timings |"
+    );
+    let _ = writeln!(s, "|---:|---:|---:|");
+    for r in rows {
+        let _ = writeln!(
+            s,
+            "| {} ms | {}/{} | {}/{} |",
+            r.pause_ms, r.words.early, r.runs, r.timed.early, r.runs
+        );
+    }
+    // The shortest pause that cut most turns, for each.
+    let most = |f: fn(&QuickRow) -> u32| {
+        rows.iter()
+            .find(|r| 2 * f(r) > r.runs)
+            .map_or("no pause tested".to_string(), |r| {
+                format!("{} ms", r.pause_ms)
+            })
+    };
+    let _ = writeln!(
+        s,
+        "\nThe shortest pause that cut most turns: {} without word timings, {} with them.",
+        most(|r| r.words.early),
+        most(|r| r.timed.early)
+    );
+}
+
 /// The generated BENCHMARKS.md section.
 pub fn markdown(
     reports: &[ScenarioReport],
     sweep: &[SweepRow],
+    quick: &[QuickRow],
     cfg: &BenchConfig,
     sim: &SimConfig,
     env: &Environment,
@@ -300,6 +341,7 @@ pub fn markdown(
     }
 
     sweep_section(&mut s, sweep);
+    quick_section(&mut s, quick, cfg);
 
     if let Some(k) = scenario(reports, "kill_switch") {
         let v = &k.variants[0];

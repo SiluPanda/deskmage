@@ -27,6 +27,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 
+use opendive_core::endpoint::WordTiming;
 use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -188,10 +189,14 @@ pub enum LiveEvent {
     },
     /// What the user said. Settled text (`interim: false`) follows the
     /// settled text before it. Interim text is the current guess at the
-    /// words after that, and replaces the previous guess.
+    /// words after that, and replaces the previous guess. `words` are the
+    /// words of `text` with their times, from a recognizer that gives them
+    /// (on the clock of [`WordTiming`]), and empty otherwise: the live
+    /// speech-to-speech APIs give none.
     InputTranscript {
         text: String,
         interim: bool,
+        words: Vec<WordTiming>,
     },
     /// What the model is saying.
     OutputTranscript {

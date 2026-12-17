@@ -8,7 +8,7 @@
 //! plus the next device buffer, however busy the async runtime is.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use opendive_core::audio::{Flush, Playback};
 use opendive_core::endpoint::{EndpointEvent, Pause, Vad};
@@ -60,22 +60,29 @@ impl std::fmt::Debug for Hush {
     }
 }
 
-/// A [`Pause`] the session sets and the capture thread applies.
+/// A [`Pause`] the session sets and the capture thread applies, in one
+/// word: the kind in the low two bits, and a quick pause's `heard_to_ms`
+/// above them.
 #[derive(Clone, Debug, Default)]
-pub(super) struct SharedPause(Arc<AtomicU8>);
+pub(super) struct SharedPause(Arc<AtomicU64>);
 
 impl SharedPause {
     pub fn set(&self, pause: Pause) {
         let code = match pause {
             Pause::Normal => 0,
             Pause::Hold => 1,
+            Pause::Quick { heard_to_ms } => 2 | (heard_to_ms.min(u64::MAX >> 2) << 2),
         };
         self.0.store(code, Ordering::Relaxed);
     }
 
     pub fn get(&self) -> Pause {
-        match self.0.load(Ordering::Relaxed) {
+        let code = self.0.load(Ordering::Relaxed);
+        match code & 3 {
             1 => Pause::Hold,
+            2 => Pause::Quick {
+                heard_to_ms: code >> 2,
+            },
             _ => Pause::Normal,
         }
     }

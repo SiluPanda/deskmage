@@ -582,6 +582,7 @@ impl Actor {
                 events.push(LiveEvent::InputTranscript {
                     text: heard.clone(),
                     interim: true,
+                    words: Vec::new(),
                 });
             }
             "conversation.item.input_audio_transcription.completed" => {
@@ -595,6 +596,7 @@ impl Actor {
                 events.push(LiveEvent::InputTranscript {
                     text: v["transcript"].as_str().unwrap_or_default().to_string(),
                     interim: false,
+                    words: Vec::new(),
                 });
             }
             "error" => {

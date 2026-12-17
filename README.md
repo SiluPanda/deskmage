@@ -80,7 +80,13 @@ Python and no Electron.
 
 - Busy-region-aware frame diffing.
 - A noise-robust speech endpointer behind a pluggable speech-detector trait, so a
-  neural VAD can drop in.
+  neural VAD can drop in. It takes per-hop speech probabilities, with two thresholds
+  as learned detectors want. The streaming transcript shapes the pause. The wait is
+  longer when the words look unfinished. It is shorter (150 ms, not 300 ms) after a
+  command no more words can change ("new tab", unlike "scroll down"), but only when
+  the recognizer gives word timings and its transcript has caught up with the speech.
+  The live speech-to-speech APIs give no word timings, so with them the wait stays
+  300 ms.
 - Real-time audio rings: playback that a barge-in flushes within one device period.
 - API keys from the environment or the keychain, held in memory only.
 - 6-clock telemetry.

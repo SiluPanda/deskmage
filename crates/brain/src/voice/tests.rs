@@ -5,12 +5,13 @@ use opendive_core::runner::{BatchResult, BatchStatus, StepOutcome, StepReport};
 use opendive_core::sovereignty::AbortCause;
 use serde_json::{Value, json};
 
+use super::mic::SharedPause;
 use super::tools::{self, ACT, OBSERVE};
 use super::{Utterance, pause_for, scheduling};
 use crate::instant::{Grammar, KeyStyle, Tier0};
 use crate::live::Scheduling;
 use crate::planner::prompt::EXAMPLES;
-use opendive_core::endpoint::Pause;
+use opendive_core::endpoint::{Pause, WordTiming};
 
 /// Every key path in `v` (`target.point.norm.x`), arrays looked through.
 fn key_paths(v: &Value, prefix: &str, out: &mut BTreeSet<String>) {
@@ -230,10 +231,11 @@ fn an_unfinished_sentence_or_the_start_of_a_command_waits_longer() {
         "type",
         "open",
     ] {
-        assert_eq!(pause_for(&t, said), Pause::Hold, "{said:?}");
+        assert_eq!(pause_for(&t, said, None), Pause::Hold, "{said:?}");
+        assert_eq!(pause_for(&t, said, Some(900)), Pause::Hold, "{said:?}");
     }
-    // A whole command gets the usual pause, never a shorter one: "search"
-    // is a whole command, and how "search for trip ideas" begins.
+    // Untimed, a whole command gets the usual pause, never a shorter one:
+    // "search" is a whole command, and how "search for trip ideas" begins.
     for said in [
         "",
         "search",
@@ -243,12 +245,97 @@ fn an_unfinished_sentence_or_the_start_of_a_command_waits_longer() {
         "what is on my screen",
         "do it again",
     ] {
-        assert_eq!(pause_for(&t, said), Pause::Normal, "{said:?}");
+        assert_eq!(pause_for(&t, said, None), Pause::Normal, "{said:?}");
     }
     t.remember(&[Action::Scroll {
         target: None,
         dx: 0,
         dy: 300,
     }]);
-    assert_eq!(pause_for(&t, "do it again"), Pause::Normal);
+    assert_eq!(pause_for(&t, "do it again", None), Pause::Normal);
+}
+
+#[test]
+fn a_timed_transcript_of_a_command_no_word_can_change_waits_less() {
+    let t = Tier0::new(Grammar::new(KeyStyle::Mac));
+    for said in ["new tab", "go back", "do it again", "close this tab please"] {
+        assert_eq!(
+            pause_for(&t, said, Some(1_240)),
+            Pause::Quick { heard_to_ms: 1_240 },
+            "{said:?}"
+        );
+    }
+    // More words could still change these: the usual pause, timed or not.
+    for said in [
+        "search",
+        "scroll down",
+        "type hello",
+        "undo",
+        "what is on my screen",
+    ] {
+        assert_eq!(pause_for(&t, said, Some(1_240)), Pause::Normal, "{said:?}");
+    }
+}
+
+#[test]
+fn the_transcript_is_timed_only_when_every_word_came_with_a_time() {
+    let word = |w: &str, start_ms, end_ms| WordTiming {
+        word: w.into(),
+        start_ms,
+        end_ms,
+    };
+    let mut u = Utterance::default();
+    assert_eq!(u.heard_to_ms(), None);
+    u.hear("new".into(), true, &[word("new", 300, 520)]);
+    assert_eq!(u.heard_to_ms(), Some(520));
+    // A guess replaces the last one, timings included.
+    u.hear(
+        "new tab".into(),
+        true,
+        &[word("new", 300, 520), word("tab", 560, 840)],
+    );
+    assert_eq!(u.heard_to_ms(), Some(840));
+    u.hear(
+        "new tab".into(),
+        false,
+        &[word("new", 300, 520), word("tab", 560, 850)],
+    );
+    assert_eq!((u.text().as_str(), u.heard_to_ms()), ("new tab", Some(850)));
+    // A guess with no timings: where the transcript ends is unknown, until
+    // a timed guess replaces it.
+    u.hear(" and".into(), true, &[]);
+    assert_eq!(u.heard_to_ms(), None);
+    u.hear(" and".into(), true, &[word("and", 900, 1_010)]);
+    assert_eq!(u.heard_to_ms(), Some(1_010));
+    // Settled words with no timings leave the whole utterance untimed.
+    u.hear(" and".into(), false, &[]);
+    assert_eq!(u.heard_to_ms(), None);
+    u.hear(" reload".into(), true, &[word("reload", 1_100, 1_400)]);
+    assert_eq!(u.heard_to_ms(), None);
+    // Blank text needs no times.
+    let mut u = Utterance::default();
+    u.hear(
+        "go back".into(),
+        false,
+        &[word("go", 0, 150), word("back", 160, 400)],
+    );
+    u.hear(" ".into(), true, &[]);
+    assert_eq!(u.heard_to_ms(), Some(400));
+}
+
+#[test]
+fn the_capture_thread_reads_the_pause_the_session_set() {
+    let shared = SharedPause::default();
+    assert_eq!(shared.get(), Pause::Normal);
+    for p in [
+        Pause::Hold,
+        Pause::Quick { heard_to_ms: 0 },
+        Pause::Quick {
+            heard_to_ms: 86_400_000 * 365,
+        },
+        Pause::Normal,
+    ] {
+        shared.set(p);
+        assert_eq!(shared.get(), p);
+    }
 }

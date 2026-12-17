@@ -18,7 +18,8 @@ use opendive_brain::live::{
     ClientMsg, LiveEvent, LiveSetup, OUTPUT_RATE, Scheduling, ToolCall, ToolResult,
 };
 use opendive_brain::voice::{VoiceConfig, VoiceEvent, VoiceParts, VoiceSession};
-use opendive_core::endpoint::{Endpointer, EndpointerConfig};
+use opendive_core::endpoint::{Endpointer, EndpointerConfig, WordTiming};
+use opendive_core::keys::Key;
 use opendive_core::runner::BatchStatus;
 use opendive_core::sovereignty::AbortCause;
 use serde_json::{Value, json};
@@ -366,6 +367,7 @@ async fn an_instant_command_runs_once_when_the_user_stops_and_the_model_gets_tha
         .send(LiveEvent::InputTranscript {
             text: "scroll down".into(),
             interim: false,
+            words: vec![],
         })
         .await;
     assert_eq!(
@@ -420,6 +422,94 @@ async fn an_instant_command_runs_once_when_the_user_stops_and_the_model_gets_tha
     assert_eq!((st.instant_runs, st.deduplicated), (1, 1));
 }
 
+/// The recognizer's word timings for `timeline` (word ends, in samples
+/// after `lead_ms` of quiet), on the microphone's clock.
+fn timings(timeline: &[(usize, String)], lead_ms: u64) -> Vec<WordTiming> {
+    let mut start_ms = lead_ms;
+    timeline
+        .iter()
+        .map(|(end, word)| {
+            let end_ms = lead_ms + *end as u64 / 16;
+            let w = WordTiming {
+                word: word.clone(),
+                start_ms,
+                end_ms,
+            };
+            start_ms = end_ms;
+            w
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_timed_transcript_of_a_command_no_word_can_change_ends_the_turn_sooner() {
+    let mut l = start(VoiceConfig::default()).await;
+    let lead = l.quiet(300);
+    l.hear(&lead).await;
+    let (words, timeline, _) = speech(&["new", "tab"], -24.0, None, &mut l.rng);
+    l.hear(&words).await;
+    l.model
+        .send(LiveEvent::InputTranscript {
+            text: "new tab".into(),
+            interim: false,
+            words: timings(&timeline, 300),
+        })
+        .await;
+    l.event(|e| matches!(e, VoiceEvent::UserSaid { .. })).await;
+    let tail = l.quiet(800);
+    l.hear(&tail).await;
+    l.event(|e| *e == VoiceEvent::UserDone).await;
+    let e = l.event(|e| matches!(e, VoiceEvent::Instant { .. })).await;
+    assert!(matches!(
+        e,
+        VoiceEvent::Instant {
+            status: BatchStatus::Completed,
+            ..
+        }
+    ));
+    assert!(l.rig.sim.log().iter().any(|e| matches!(
+        e,
+        SimLog::Key {
+            key: Key::Char('t'),
+            down: true,
+            ..
+        }
+    )));
+    // The quick pause (150 ms), not the usual 300 ms.
+    let endpoint = l.voice.stats().last_endpoint_ms.expect("measured");
+    assert!(
+        (140.0..=180.0).contains(&endpoint),
+        "ended after {endpoint} ms"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn speech_the_timed_transcript_has_not_reached_keeps_the_usual_pause() {
+    let mut l = start(VoiceConfig::default()).await;
+    let lead = l.quiet(300);
+    l.hear(&lead).await;
+    let (words, timeline, _) = speech(&["new", "tab", "and", "reload"], -24.0, None, &mut l.rng);
+    l.hear(&words).await;
+    // The recognizer is behind: it has "new tab" so far.
+    l.model
+        .send(LiveEvent::InputTranscript {
+            text: "new tab".into(),
+            interim: true,
+            words: timings(&timeline[..2], 300),
+        })
+        .await;
+    l.event(|e| matches!(e, VoiceEvent::UserSaid { .. })).await;
+    let tail = l.quiet(800);
+    l.hear(&tail).await;
+    l.event(|e| *e == VoiceEvent::UserDone).await;
+    let endpoint = l.voice.stats().last_endpoint_ms.expect("measured");
+    assert!(
+        (290.0..=330.0).contains(&endpoint),
+        "ended after {endpoint} ms"
+    );
+    assert_eq!(l.voice.stats().instant_runs, 0, "a guess runs nothing");
+}
+
 #[tokio::test(start_paused = true)]
 async fn when_the_model_acts_first_the_instant_command_does_not_run_too() {
     let mut l = start(VoiceConfig::default()).await;
@@ -441,6 +531,7 @@ async fn when_the_model_acts_first_the_instant_command_does_not_run_too() {
         .send(LiveEvent::InputTranscript {
             text: "scroll down".into(),
             interim: false,
+            words: vec![],
         })
         .await;
     let tail = l.quiet(800);
@@ -461,6 +552,7 @@ async fn an_unfinished_sentence_holds_the_endpoint_longer() {
         .send(LiveEvent::InputTranscript {
             text: "open the settings and".into(),
             interim: true,
+            words: vec![],
         })
         .await;
     l.event(|e| matches!(e, VoiceEvent::UserSaid { .. })).await;

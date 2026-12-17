@@ -39,7 +39,7 @@ use std::time::Duration;
 
 use opendive_core::action::{Action, Batch, ExecMode};
 use opendive_core::audio::{ItemPush, Playback, PlaybackWriter, playback};
-use opendive_core::endpoint::{Pause, Vad, looks_incomplete};
+use opendive_core::endpoint::{Pause, Vad, WordTiming, looks_incomplete};
 use opendive_core::platform::{AudioConfig, AudioStream, PlatformAudio, PlatformError};
 use opendive_core::runner::{BatchCancel, BatchResult, BatchStatus, Engine};
 use opendive_core::snapshot::Snapshot;
@@ -247,22 +247,32 @@ pub struct VoiceStats {
 }
 
 /// How long a pause ends the user's turn, given what they have said so
-/// far. The session and the benchmarks both use this rule. It waits
-/// longer ([`Pause::Hold`]) when the words look unfinished ("search for",
-/// "open the settings and"), or are the start of an instant command that
-/// is not whole yet ("scroll", "go to", "type"). Otherwise it waits the
-/// usual pause ([`Pause::Normal`]).
+/// far, and where its last word ended (`heard_to_ms`) when the recognizer
+/// gives word timings. The session and the benchmarks both use this rule.
 ///
-/// A whole command gets no shorter wait. The acoustic endpointer hears
-/// unvoiced consonants as silence: "search" (a whole command, which opens
-/// the find bar) then "for" can leave a gap longer than a short wait. And
-/// a transcript can lag the speech, showing a whole command while the
-/// user is still talking. See `opendive_core::endpoint`.
-pub fn pause_for(tier0: &Tier0, said: &str) -> Pause {
+/// It waits longer ([`Pause::Hold`]) when the words look unfinished
+/// ("search for", "open the settings and"), or are the start of an
+/// instant command that is not whole yet ("scroll", "go to", "type"). It
+/// waits less ([`Pause::Quick`]) after a command no more words can change
+/// ("new tab", "go back": [`Grammar::is_final`](crate::instant::Grammar::is_final)),
+/// but only on a timed transcript, and the endpointer keeps to it only
+/// while that transcript has caught up with the speech. Otherwise it waits
+/// the usual pause ([`Pause::Normal`]).
+///
+/// Any other whole command gets no shorter wait. The acoustic endpointer
+/// hears unvoiced consonants as silence: "search" (a whole command, which
+/// opens the find bar) then "for" can leave a gap longer than a short
+/// wait. And a transcript can lag the speech, showing a whole command
+/// while the user is still talking. See `opendive_core::endpoint`.
+pub fn pause_for(tier0: &Tier0, said: &str, heard_to_ms: Option<u64>) -> Pause {
     let starts_a_command =
         !said.trim().is_empty() && tier0.grammar().parse_partial(said) == Partial::Prefix;
     if looks_incomplete(said) || starts_a_command {
         Pause::Hold
+    } else if let Some(heard_to_ms) = heard_to_ms
+        && tier0.grammar().is_final(said)
+    {
+        Pause::Quick { heard_to_ms }
     } else {
         Pause::Normal
     }
@@ -593,6 +603,13 @@ struct Utterance {
     /// What the recognizer is sure of, and its guess at what follows.
     settled: String,
     guess: String,
+    /// Where the settled words and the guess end, by the recognizer's
+    /// word timings.
+    settled_to: Option<u64>,
+    guess_to: Option<u64>,
+    /// Words came without timings: where the transcript ends is unknown.
+    settled_untimed: bool,
+    guess_untimed: bool,
     /// The endpointer decided the user stopped.
     ended: bool,
     /// An instant command or a control word took it.
@@ -609,6 +626,34 @@ impl Utterance {
     fn text(&self) -> String {
         let all = format!("{}{}", self.settled, self.guess);
         all.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// What the recognizer said: settled text follows the settled text
+    /// before it, and a guess replaces the last guess.
+    fn hear(&mut self, text: String, interim: bool, words: &[WordTiming]) {
+        let to = words.iter().map(|w| w.end_ms).max();
+        let untimed = !text.trim().is_empty() && to.is_none();
+        if interim {
+            self.guess = text;
+            self.guess_to = to;
+            self.guess_untimed = untimed;
+        } else {
+            self.settled.push_str(&text);
+            self.settled_to = self.settled_to.max(to);
+            self.settled_untimed |= untimed;
+            self.guess.clear();
+            self.guess_to = None;
+            self.guess_untimed = false;
+        }
+    }
+
+    /// Where the transcript's last word ends, when all its words came with
+    /// times.
+    fn heard_to_ms(&self) -> Option<u64> {
+        if self.settled_untimed || self.guess_untimed {
+            return None;
+        }
+        self.settled_to.max(self.guess_to)
     }
 }
 
@@ -831,12 +876,6 @@ impl Session {
         self.maybe_instant().await;
     }
 
-    /// How long a pause ends the utterance, from what the user has said so
-    /// far ([`pause_for`]).
-    fn pause_for(&self, said: &str) -> Pause {
-        pause_for(&self.tier0, said)
-    }
-
     /// Once the user stopped and the transcript settled, run a whole
     /// instant command (or a control word) at once.
     async fn maybe_instant(&mut self) {
@@ -935,15 +974,15 @@ impl Session {
                     self.emit(VoiceEvent::AgentSaid { turn, text });
                 }
             }
-            LiveEvent::InputTranscript { text, interim } => {
-                if interim {
-                    self.utter.guess = text;
-                } else {
-                    self.utter.settled.push_str(&text);
-                    self.utter.guess.clear();
-                }
+            LiveEvent::InputTranscript {
+                text,
+                interim,
+                words,
+            } => {
+                self.utter.hear(text, interim, &words);
                 let said = self.utter.text();
-                self.pause.set(self.pause_for(&said));
+                self.pause
+                    .set(pause_for(&self.tier0, &said, self.utter.heard_to_ms()));
                 self.emit(VoiceEvent::UserSaid {
                     text: said,
                     settled: self.utter.guess.trim().is_empty(),
