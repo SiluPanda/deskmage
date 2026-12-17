@@ -1573,7 +1573,13 @@ fn sim_session<T: Send + 'static>(
         let mut rig = Rig::basic_with(SimConfig::default(), parts);
         rig.start_frames();
         rig.wait_frames(2).await;
-        work(Arc::new(rig)).await
+        // The rig owns the capture loop, which stops when the rig is
+        // dropped: the session keeps it until the work is done, whatever
+        // the work's future holds on to (`task` keeps only the engine).
+        let rig = Arc::new(rig);
+        let out = work(rig.clone()).await;
+        drop(rig);
+        out
     })
 }
 
@@ -1671,6 +1677,39 @@ mod tests {
 
     fn args(a: &[&str]) -> Vec<OsString> {
         a.iter().map(OsString::from).collect()
+    }
+
+    /// The capture loop runs for the whole session, even when the work
+    /// keeps only the engine, as `task` does: without frames,
+    /// `frame_diff_pct` and `ui_settled` never hold, and every batch's
+    /// final settle runs out its timeout.
+    #[test]
+    fn a_sim_sessions_frames_outlive_work_that_keeps_only_the_engine() {
+        use opendive_core::events::UiEventKind;
+        use tokio::sync::broadcast::error::RecvError;
+        let frames = super::sim_session(super::RigExtras::default(), |rig| {
+            let engine = rig.engine.clone();
+            Box::pin(async move {
+                let mut rx = engine.router().bus().subscribe();
+                let three = async {
+                    let mut n = 0;
+                    while n < 3 {
+                        match rx.recv().await {
+                            Ok(ev) if matches!(ev.kind, UiEventKind::Frame(_)) => n += 1,
+                            Ok(_) | Err(RecvError::Lagged(_)) => {}
+                            Err(RecvError::Closed) => break,
+                        }
+                    }
+                    n
+                };
+                Ok(
+                    tokio::time::timeout(std::time::Duration::from_secs(10), three)
+                        .await
+                        .unwrap_or(0),
+                )
+            })
+        });
+        assert_eq!(frames, Ok(3), "frames after the work started");
     }
 
     #[test]

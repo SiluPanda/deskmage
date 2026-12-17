@@ -142,6 +142,8 @@ pub struct UiEvent {
 pub struct EventBus {
     tx: broadcast::Sender<UiEvent>,
     seq: Arc<AtomicU64>,
+    /// Sequence of the latest AX or CDP event (0 = none yet).
+    last_semantic: Arc<AtomicU64>,
     order: Arc<Mutex<()>>,
 }
 
@@ -151,6 +153,7 @@ impl EventBus {
         Self {
             tx,
             seq: Arc::new(AtomicU64::new(0)),
+            last_semantic: Arc::new(AtomicU64::new(0)),
             order: Arc::new(Mutex::new(())),
         }
     }
@@ -160,6 +163,13 @@ impl EventBus {
     pub fn publish(&self, kind: UiEventKind) -> u64 {
         let _g = self.order.lock().unwrap_or_else(|e| e.into_inner());
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        // The semantic cursor counts an event before anyone can see it: a
+        // waiter woken by the event, reading the cursor, must not find it
+        // short of the event and go back to sleep with nothing left to wake
+        // it.
+        if matches!(kind, UiEventKind::Ax { .. } | UiEventKind::Cdp { .. }) {
+            self.last_semantic.fetch_max(seq, Ordering::SeqCst);
+        }
         let _ = self.tx.send(UiEvent {
             seq,
             at: Instant::now(),
@@ -177,6 +187,14 @@ impl EventBus {
         let _g = self.order.lock().unwrap_or_else(|e| e.into_inner());
         self.seq.load(Ordering::SeqCst)
     }
+
+    /// Sequence number of the latest accessibility or DOM event (0: none
+    /// yet). An event is counted before it is sent, so whoever receives
+    /// one finds it counted. Lock-free: a waker may read it from inside a
+    /// send.
+    pub fn last_semantic_seq(&self) -> u64 {
+        self.last_semantic.load(Ordering::SeqCst)
+    }
 }
 
 /// Not a DevTools event: a page backend that follows the browser's
@@ -191,8 +209,6 @@ pub struct EventRouter {
     bus: EventBus,
     frames: Mutex<FramePipeline>,
     agent_active: AtomicBool,
-    /// Sequence of the latest AX or CDP event (0 = none yet).
-    last_semantic: AtomicU64,
     frames_seen: AtomicU64,
 }
 
@@ -203,7 +219,6 @@ impl EventRouter {
             bus: EventBus::new(4096),
             frames: Mutex::new(pipeline),
             agent_active: AtomicBool::new(false),
-            last_semantic: AtomicU64::new(0),
             frames_seen: AtomicU64::new(0),
         })
     }
@@ -229,7 +244,7 @@ impl EventRouter {
     /// Sequence number of the latest accessibility/DOM notification. Lets
     /// waiters detect changes even if their broadcast receiver lagged.
     pub fn last_semantic_seq(&self) -> u64 {
-        self.last_semantic.load(Ordering::SeqCst)
+        self.bus.last_semantic_seq()
     }
 
     /// Frames processed so far (0 means no capture stream is running).
@@ -250,14 +265,12 @@ impl EventRouter {
                 .unwrap_or_else(|e| e.into_inner())
                 .invalidate(scope, InvalidationCause::Ax(notification.clone()));
         }
-        let seq = self.bus.publish(UiEventKind::Ax {
+        self.bus.publish(UiEventKind::Ax {
             source,
             notification,
             identity,
             pid,
-        });
-        self.last_semantic.fetch_max(seq, Ordering::SeqCst);
-        seq
+        })
     }
 
     /// Chromium DevTools events: structural DOM changes and navigations
@@ -279,11 +292,9 @@ impl EventRouter {
                 .unwrap_or_else(|e| e.into_inner())
                 .invalidate(InvalidationScope::Source(ElementSource::Cdp), cause);
         }
-        let seq = self.bus.publish(UiEventKind::Cdp {
+        self.bus.publish(UiEventKind::Cdp {
             method: method.to_string(),
-        });
-        self.last_semantic.fetch_max(seq, Ordering::SeqCst);
-        seq
+        })
     }
 
     /// Run one luma frame through the pipeline and publish its summary.
@@ -379,6 +390,81 @@ mod tests {
             reg.lock().unwrap().resolve(tok),
             Err(TokenError::Invalidated { .. })
         ));
+    }
+
+    /// Reads the router's semantic cursor the moment an event wakes it. The
+    /// broadcast wakes a parked receiver from inside the send, so this sees
+    /// what a waiter woken on another thread can see before the publisher
+    /// goes on.
+    struct CursorAtWake {
+        router: Arc<EventRouter>,
+        seen: AtomicU64,
+    }
+
+    impl std::task::Wake for CursorAtWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.seen
+                .store(self.router.last_semantic_seq(), Ordering::SeqCst);
+        }
+    }
+
+    /// `publish`'s event, and the cursor a receiver parked on the bus read
+    /// when the event woke it.
+    fn cursor_when_woken(router: &Arc<EventRouter>, publish: impl FnOnce() -> u64) -> (u64, u64) {
+        use std::task::{Context, Poll, Waker};
+        let mut rx = router.bus().subscribe();
+        let probe = Arc::new(CursorAtWake {
+            router: router.clone(),
+            seen: AtomicU64::new(0),
+        });
+        let waker = Waker::from(probe.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut recv = std::pin::pin!(rx.recv());
+        assert!(recv.as_mut().poll(&mut cx).is_pending(), "nothing sent yet");
+        let seq = publish();
+        match recv.as_mut().poll(&mut cx) {
+            Poll::Ready(Ok(e)) => assert_eq!(e.seq, seq),
+            other => panic!("the event did not arrive: {other:?}"),
+        }
+        (seq, probe.seen.load(Ordering::SeqCst))
+    }
+
+    /// A waiter woken by an AX or DOM event finds it counted. One that
+    /// found the cursor short of it would go back to sleep, and with no
+    /// later event to wake it (no capture running, a one-notification
+    /// reaction), sleep out its whole timeout.
+    #[test]
+    fn a_semantic_event_is_counted_before_it_wakes_a_waiter() {
+        let router = EventRouter::new(registry_with_button(), FramePipeline::default());
+        let (seq, seen) = cursor_when_woken(&router, || {
+            router.ax_notification(
+                ElementSource::Ax,
+                AxNotification::ValueChanged,
+                Some(77),
+                None,
+            )
+        });
+        assert_eq!(seen, seq, "an AX notification");
+        let (seq, seen) = cursor_when_woken(&router, || router.cdp_event("DOM.documentUpdated"));
+        assert_eq!(seen, seq, "a DevTools event");
+
+        // A frame is no semantic event: it leaves the cursor where it was.
+        let px = vec![0u8; 64 * 64];
+        router.frame(&LumaView {
+            width: 64,
+            height: 64,
+            stride: 64,
+            data: &px,
+            seq: 1,
+            region: Rect::new(0.0, 0.0, 64.0, 64.0),
+            hints: None,
+        });
+        assert_eq!(router.last_semantic_seq(), seq);
+        assert_eq!(router.bus().last_seq(), seq + 1);
     }
 
     #[tokio::test]

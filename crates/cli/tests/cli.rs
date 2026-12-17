@@ -60,10 +60,20 @@ fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
+/// Everything a run printed, for an assert's message: a failure shows the
+/// report on stdout as well as the progress and errors on stderr.
+fn both(out: &Output) -> String {
+    format!(
+        "--- stdout:\n{}\n--- stderr:\n{}",
+        text(&out.stdout),
+        text(&out.stderr)
+    )
+}
+
 #[test]
 fn check_validates_plans_and_fails_with_a_location() {
     let ok = opendive(&["check"], PLAN);
-    assert!(ok.status.success(), "{}", text(&ok.stderr));
+    assert!(ok.status.success(), "{}", both(&ok));
     assert!(
         text(&ok.stdout).ends_with("ok: 3 action(s), background mode\n"),
         "{}",
@@ -74,7 +84,7 @@ fn check_validates_plans_and_fails_with_a_location() {
         &["check", "-"],
         "{\"op\":\"observe\"}\n{\"op\":\"observe\"} rm -rf ~\n",
     );
-    assert_eq!(bad.status.code(), Some(1));
+    assert_eq!(bad.status.code(), Some(1), "{}", both(&bad));
     assert!(
         text(&bad.stdout).contains("line 2"),
         "{}",
@@ -82,7 +92,7 @@ fn check_validates_plans_and_fails_with_a_location() {
     );
 
     let guide = opendive(&["check", "--mode", "guide"], PLAN);
-    assert_eq!(guide.status.code(), Some(1));
+    assert_eq!(guide.status.code(), Some(1), "{}", both(&guide));
 }
 
 #[test]
@@ -98,7 +108,7 @@ fn firewall_shows_the_tier_and_why() {
         ],
         "",
     );
-    assert!(out.status.success());
+    assert!(out.status.success(), "{}", both(&out));
     assert!(
         text(&out.stdout).starts_with("RED\n"),
         "{}",
@@ -158,7 +168,7 @@ fn the_demo_runs_the_acts_it_is_named() {
         "{stdout}"
     );
     let out = opendive(&["demo", "everything"], "");
-    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    assert_eq!(out.status.code(), Some(2), "{}", both(&out));
     assert!(
         text(&out.stderr).contains("invalid value"),
         "{}",
@@ -169,12 +179,7 @@ fn the_demo_runs_the_acts_it_is_named() {
 #[test]
 fn run_sim_executes_and_reports_six_clocks() {
     let out = opendive(&["run", "--sim"], PLAN);
-    assert!(
-        out.status.success(),
-        "{}\n{}",
-        text(&out.stdout),
-        text(&out.stderr)
-    );
+    assert!(out.status.success(), "{}", both(&out));
     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(result["status"], "completed", "{result}");
     let clocks: Value = serde_json::from_str(text(&out.stderr).lines().last().unwrap()).unwrap();
@@ -209,12 +214,7 @@ fn run_sim_uses_the_workspace_tools_and_red_ones_wait_for_a_human() {
       {"op": "tool", "tool": {"name": "json_query", "path": "west.json", "pointer": "/0/amount"}}
     ]"#;
     let out = opendive(&["run", "--sim", "--workspace", ws], plan);
-    assert!(
-        out.status.success(),
-        "{}\n{}",
-        text(&out.stdout),
-        text(&out.stderr)
-    );
+    assert!(out.status.success(), "{}", both(&out));
     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(result["status"], "completed", "{result}");
     assert_eq!(result["steps"][0]["tier"], "yellow");
@@ -227,7 +227,7 @@ fn run_sim_uses_the_workspace_tools_and_red_ones_wait_for_a_human() {
     // A Red tool is refused by the sim's gate, which denies them all.
     let del = r#"[{"op": "tool", "tool": {"name": "delete", "path": "sales.csv"}}]"#;
     let out = opendive(&["run", "--sim", "--workspace", ws], del);
-    assert!(!out.status.success());
+    assert!(!out.status.success(), "{}", both(&out));
     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(
         (&result["status"], &result["step"]),
@@ -250,7 +250,7 @@ fn models_lists_the_catalog_and_downloads_nothing_without_a_yes() {
     let env = [("OPENDIVE_MODELS", dir.path())];
     let run = |args: &[&str]| opendive_env(args, "", &env);
     let out = run(&["models"]);
-    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(out.status.success(), "{}", both(&out));
     let list = text(&out.stdout);
     for want in [
         "deixis-0.8b",
@@ -265,7 +265,7 @@ fn models_lists_the_catalog_and_downloads_nothing_without_a_yes() {
     }
     // No terminal to ask on, no --yes: nothing is downloaded.
     let out = run(&["models", "pull", "deixis-0.8b"]);
-    assert!(!out.status.success());
+    assert!(!out.status.success(), "{}", both(&out));
     let err = text(&out.stderr);
     assert!(err.contains("--yes") && err.contains("739.7 MB"), "{err}");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
@@ -274,7 +274,7 @@ fn models_lists_the_catalog_and_downloads_nothing_without_a_yes() {
     let out = run(&["models", "verify"]);
     assert!(text(&out.stdout).contains("no models are installed"));
     let out = run(&["models", "verify", "deixis-0.8b"]);
-    assert!(!out.status.success());
+    assert!(!out.status.success(), "{}", both(&out));
     assert!(text(&out.stderr).contains("Deixis-0.8B-Q4_K_M.gguf is missing"));
     let out = run(&["models", "remove", "deixis-0.8b"]);
     assert!(text(&out.stdout).contains("was not installed"));
@@ -287,7 +287,7 @@ fn a_session_never_downloads_its_grounding_model() {
     let dir = tempfile::tempdir().unwrap();
     let env = [("OPENDIVE_MODELS", dir.path())];
     let out = opendive_env(&["run", "--sim", "--grounder", "deixis-0.8b"], PLAN, &env);
-    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(out.status.code(), Some(2), "{}", both(&out));
     let err = text(&out.stderr);
     assert!(
         err.contains("deixis-0.8b is not installed") && err.contains("opendive models pull"),
@@ -351,7 +351,7 @@ async fn run_sim_grounds_a_described_target_with_a_running_server() {
     req.respond(200, &[], "application/json", &answer.to_string())
         .await;
     let out = child.wait_with_output().await.unwrap();
-    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(out.status.success(), "{}", both(&out));
     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(result["status"], "completed", "{result}");
     let aim = &result["steps"][0]["aim"];
@@ -417,7 +417,7 @@ async fn decide_ask_prints_every_answers_probability() {
     )
     .await;
     let out = child.wait_with_output().await.unwrap();
-    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(out.status.success(), "{}", both(&out));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["choice"], "no");
     let p = v["p"].as_f64().unwrap();
@@ -453,7 +453,7 @@ fn decide_calibrate_fits_recorded_decisions() {
         ],
         "",
     );
-    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(out.status.success(), "{}", both(&out));
     let table = text(&out.stderr);
     assert!(table.contains("risk ") && table.contains("→"), "{table}");
     let cal: Value = serde_json::from_slice(&std::fs::read(&out_file).unwrap()).unwrap();
@@ -517,7 +517,7 @@ async fn run_sim_asks_the_decider_about_a_yellow_step() {
 #[test]
 fn doctor_reports_the_real_machine() {
     let out = opendive(&["doctor", "--json"], "");
-    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(out.status.success(), "{}", both(&out));
     let r: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(r["version"], env!("CARGO_PKG_VERSION"));
     assert!(r["machine"].as_str().is_some_and(|m| !m.is_empty()));
@@ -557,7 +557,7 @@ fn doctor_reports_the_real_machine() {
 fn native_backend_is_not_pretended() {
     for args in [&["daemon"][..], &["run"][..]] {
         let out = opendive(args, PLAN);
-        assert_eq!(out.status.code(), Some(2));
+        assert_eq!(out.status.code(), Some(2), "{}", both(&out));
         assert!(
             text(&out.stderr).contains("no native backend"),
             "{}",
@@ -594,7 +594,7 @@ fn without_a_desktop_the_linux_session_says_so() {
         .write_all(PLAN.as_bytes())
         .unwrap();
     let out = child.wait_with_output().unwrap();
-    assert!(!out.status.success());
+    assert!(!out.status.success(), "{}", both(&out));
     let err = text(&out.stderr);
     assert!(err.contains("no graphical session"), "{err}");
     assert!(!err.contains("no native backend"), "{err}");
@@ -739,7 +739,7 @@ fn run_sim_records_a_playbook_that_replays_with_new_values() {
         search,
         &env,
     );
-    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(out.status.success(), "{}", both(&out));
     assert!(
         text(&out.stderr).contains("recorded"),
         "{}",
@@ -769,7 +769,7 @@ fn run_sim_records_a_playbook_that_replays_with_new_values() {
         "",
         &env,
     );
-    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(out.status.success(), "{}", both(&out));
     let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(rep["outcome"], "completed", "{rep}");
     let typed = &rep["batches"][0]["steps"][1];
@@ -782,7 +782,7 @@ fn run_sim_records_a_playbook_that_replays_with_new_values() {
 
     // A parameter that is not there is named, with what was recorded.
     let out = opendive_env(&["playbook", "run", "find-note", "--sim"], "", &env);
-    assert!(!out.status.success());
+    assert!(!out.status.success(), "{}", both(&out));
     assert!(
         text(&out.stderr).contains("search (--param search=…, recorded as \"Q4 revenue deck\")"),
         "{}",
@@ -790,7 +790,7 @@ fn run_sim_records_a_playbook_that_replays_with_new_values() {
     );
 
     let out = opendive_env(&["playbook", "remove", "find-note"], "", &env);
-    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(out.status.success(), "{}", both(&out));
     assert!(!dir.path().join("find-note.json").exists());
 }
 
@@ -871,7 +871,7 @@ async fn task_sim_plans_keeps_a_playbook_and_the_next_task_needs_no_model() {
     assert!(sent.contains("The batch ended"), "{sent}");
     stream_reply(req, "Done: the Groceries note is open").await;
     let out = child.wait_with_output().await.unwrap();
-    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(out.status.success(), "{}", both(&out));
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["outcome"], "done", "{report}");
     assert_eq!(report["usage"]["planner_calls"], 2);
@@ -888,7 +888,7 @@ async fn task_sim_plans_keeps_a_playbook_and_the_next_task_needs_no_model() {
         "",
         &[("OPENDIVE_PLAYBOOKS", dir.path())],
     );
-    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(out.status.success(), "{}", both(&out));
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["outcome"], "done", "{report}");
     assert_eq!(report["playbook"]["name"], "find-my-groceries-note");
@@ -905,7 +905,7 @@ async fn task_sim_plans_keeps_a_playbook_and_the_next_task_needs_no_model() {
         "",
         &[("OPENDIVE_PLAYBOOKS", dir.path())],
     );
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(1), "{}", both(&out));
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["outcome"], "gave_up", "{report}");
 }
