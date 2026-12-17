@@ -98,6 +98,10 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 # with arguments it is the CLI (see launched_as_app in crates/cli/src/main.rs).
 ditto "$BIN" "$APP/Contents/MacOS/OpenDive"
 printf 'APPL????' >"$APP/Contents/PkgInfo"
+# The licences, and the notices dependencies ask a binary to carry.
+cp LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.md "$APP/Contents/Resources/"
+grep -qF "based in part on the work of the Independent JPEG Group" \
+	"$APP/Contents/Resources/THIRD-PARTY-NOTICES.md" || die "the IJG notice is missing"
 cat >"$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

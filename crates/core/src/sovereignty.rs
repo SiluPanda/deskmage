@@ -170,6 +170,9 @@ pub enum AbortCause {
     ClientRequest,
     /// The human took the pointer mid-drag; the agent let go.
     UserTookControl,
+    /// The user spoke over the agent: a voice session stopped its batch
+    /// to listen.
+    BargeIn,
     Shutdown,
 }
 

@@ -11,10 +11,12 @@
 //!
 //! The simulator implements every platform trait, so the real runner,
 //! firewall, confirmation gate, kill switch and settle detector run against
-//! it unchanged. Platform call costs are **modeled latencies** (see
+//! it unchanged. Its sound device runs on a virtual clock that the test
+//! advances one device period at a time ([`SimDesktop::audio_period`]). Platform call costs are **modeled latencies** (see
 //! [`SimConfig`]); they are the only timers in this module and model the
 //! world, not agent synchronization.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
@@ -25,10 +27,10 @@ use opendive_core::frame::LumaView;
 use opendive_core::geometry::{DisplayInfo, Point, Rect};
 use opendive_core::keys::{Key, Modifier, NamedKey};
 use opendive_core::platform::{
-    AudioConfig, AudioSink, AudioStream, CaptureConfig, ElementOp, KeyDest, LiveElement, MicAccess,
-    MouseEvent, MouseEventKind, ObserveScope, OcrText, OverlayCommand, PlatformAccessibility,
-    PlatformAudio, PlatformCapture, PlatformError, PlatformFuture, PlatformInput, PlatformOverlay,
-    PlatformResult, StreamHandle,
+    AudioConfig, AudioSink, AudioStream, AudioStreamInfo, CaptureConfig, ElementOp, KeyDest,
+    LiveElement, MicAccess, MouseEvent, MouseEventKind, ObserveScope, OcrText, OverlayCommand,
+    PlatformAccessibility, PlatformAudio, PlatformCapture, PlatformError, PlatformFuture,
+    PlatformInput, PlatformOverlay, PlatformResult, StreamHandle,
 };
 use opendive_core::privacy::{MaskedFrame, PixelFormat, RawFrame, SecureFieldMask};
 use opendive_core::snapshot::{
@@ -387,12 +389,31 @@ fn diff_views(old: &[El], new: &[El]) -> Notes {
     out
 }
 
+/// Modeled output latency of the simulated sound device: from a sample
+/// leaving the render callback to it leaving the speaker.
+pub const SIM_OUTPUT_LATENCY_NS: u64 = 5_000_000;
+
+/// The simulated sound device: one running stream at a time.
+#[derive(Default)]
+struct SimAudio {
+    /// Which stream runs (a stale handle stops nothing).
+    stream: u64,
+    sink: Option<AudioSink>,
+    reader: Option<PlaybackReader>,
+    capture_rate: u32,
+    /// What left the speaker since the last [`SimDesktop::take_heard`].
+    heard: Vec<f32>,
+}
+
 /// The simulated desktop.
 pub struct SimDesktop {
     cfg: SimConfig,
     world: Mutex<World>,
     router: OnceLock<Arc<EventRouter>>,
     me: Weak<SimDesktop>,
+    audio: Mutex<SimAudio>,
+    /// The sound device's clock (ns): it moves only with the device.
+    audio_clock: AtomicU64,
 }
 
 impl std::fmt::Debug for SimDesktop {
@@ -454,6 +475,8 @@ impl SimDesktop {
             }),
             router: OnceLock::new(),
             me: me.clone(),
+            audio: Mutex::new(SimAudio::default()),
+            audio_clock: AtomicU64::new(0),
         })
     }
 
@@ -985,6 +1008,42 @@ impl SimDesktop {
 
     // ------------------------------------------------------------ rendering
 
+    /// One period of the sound device. The capture callback delivers
+    /// `mic` (at the stream's capture rate) and the clock advances by its
+    /// duration. Then the render callback pulls as long a stretch of the
+    /// playback ring, to leave the speaker after
+    /// [`SIM_OUTPUT_LATENCY_NS`]. So a flush requested during the capture
+    /// is heard one period plus the output latency later, a conservative
+    /// model of a duplex device. `false` if no stream runs.
+    pub fn audio_period(&self, mic: &[f32]) -> bool {
+        let mut a = self.audio.lock().unwrap_or_else(|e| e.into_inner());
+        let rate = u64::from(a.capture_rate.max(1));
+        let Some(sink) = a.sink.as_mut() else {
+            return false;
+        };
+        sink(mic);
+        let now = self
+            .audio_clock
+            .fetch_add(mic.len() as u64 * 1_000_000_000 / rate, Ordering::AcqRel)
+            + mic.len() as u64 * 1_000_000_000 / rate;
+        let mut out = Vec::new();
+        if let Some(r) = a.reader.as_mut() {
+            out.resize(
+                (mic.len() as u64 * u64::from(r.rate()) / rate) as usize,
+                0.0,
+            );
+            r.render(&mut out, now + SIM_OUTPUT_LATENCY_NS);
+        }
+        a.heard.extend(out);
+        true
+    }
+
+    /// What left the speaker since the last call, at the playback ring's
+    /// rate.
+    pub fn take_heard(&self) -> Vec<f32> {
+        std::mem::take(&mut self.audio.lock().unwrap_or_else(|e| e.into_inner()).heard)
+    }
+
     /// Draw `text` at `frame` without giving it an element, like text on
     /// a canvas.
     pub fn paint_text(&self, text: &str, frame: Rect) {
@@ -1355,21 +1414,44 @@ impl PlatformOverlay for SimDesktop {
 /// The simulated desktop has a sound output to mute, but no audio devices
 /// to stream.
 impl PlatformAudio for SimDesktop {
+    /// The test drives the stream with [`SimDesktop::audio_period`].
     fn start_duplex(
         &self,
-        _cfg: AudioConfig,
-        _capture: Option<AudioSink>,
-        _playback: Option<PlaybackReader>,
+        cfg: AudioConfig,
+        capture: Option<AudioSink>,
+        playback: Option<PlaybackReader>,
     ) -> PlatformResult<AudioStream> {
-        Err(PlatformError::unsupported("audio streams in the simulator"))
+        let mut a = self.audio.lock().unwrap_or_else(|e| e.into_inner());
+        a.stream += 1;
+        let stream = a.stream;
+        let output_rate = playback.as_ref().map_or(0, PlaybackReader::rate);
+        a.capture_rate = cfg.sample_rate;
+        a.sink = capture;
+        a.reader = playback;
+        a.heard.clear();
+        let me = self.me.clone();
+        Ok(AudioStream {
+            info: AudioStreamInfo {
+                input_rate: a.sink.as_ref().map_or(0, |_| cfg.sample_rate),
+                input_channels: 1,
+                output_rate,
+                voice_processing: cfg.voice_processing,
+                output_latency_ns: SIM_OUTPUT_LATENCY_NS,
+            },
+            handle: StreamHandle::new(move || {
+                if let Some(me) = me.upgrade() {
+                    let mut a = me.audio.lock().unwrap_or_else(|e| e.into_inner());
+                    if a.stream == stream {
+                        a.sink = None;
+                        a.reader = None;
+                    }
+                }
+            }),
+        })
     }
 
     fn clock_ns(&self) -> u64 {
-        static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
-        EPOCH
-            .get_or_init(std::time::Instant::now)
-            .elapsed()
-            .as_nanos() as u64
+        self.audio_clock.load(Ordering::Acquire)
     }
 
     fn microphone_access(&self) -> MicAccess {

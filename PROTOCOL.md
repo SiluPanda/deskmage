@@ -303,7 +303,7 @@ aim does, and it starts again from nothing on another screen.
 | `failed` | `step`, `error`, `observation` | a step could not be carried out |
 | `diverged` | `step`, `error`, `observation` | the UI is not what the plan assumed; replan from the fresh `observation` |
 | `denied` | `step` | the human declined a Red step |
-| `aborted` | `cause` | stopped: `client_request`, `double_escape`, `panic_hotkey`, `user_took_control`, `shutdown` |
+| `aborted` | `cause` | stopped: `client_request`, `double_escape`, `panic_hotkey`, `user_took_control`, `barge_in` (a voice session stopped it because the user spoke), `shutdown` |
 | `rejected` | `reason` | not started: invalid batch, another batch running, or the kill switch is latched |
 
 Every result also carries:

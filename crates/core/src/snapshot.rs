@@ -422,7 +422,9 @@ impl Snapshot {
                 "{} {} {:?} [{:.0},{:.0} {:.0}x{:.0}]",
                 e.token, e.role, e.label, e.frame.x, e.frame.y, e.frame.w, e.frame.h
             ));
-            if let Some(v) = &e.value {
+            // Never a secure field's value, however the snapshot was made
+            // (it is public and deserializable, not only installed).
+            if let Some(v) = e.value.as_ref().filter(|_| !e.is_secure()) {
                 let v: String = v.chars().take(80).collect();
                 out.push_str(&format!(" ={v:?}"));
             }
@@ -1083,5 +1085,41 @@ mod tests {
             d.changed[0].fields.0,
             ChangedFields::LABEL | ChangedFields::FRAME
         );
+    }
+
+    /// Text for a model: a secure field shows as one, never its value,
+    /// even in a snapshot built by hand rather than installed.
+    #[test]
+    fn compact_text_never_shows_a_secure_value() {
+        let el = |index: u32, role: Role, label: &str, value: &str, secure: bool| Element {
+            token: ElementToken::new(1, index),
+            source: ElementSource::Ax,
+            role,
+            label: label.into(),
+            value: Some(value.into()),
+            frame: Rect::new(0.0, 0.0, 10.0, 10.0),
+            enabled: true,
+            focused: false,
+            secure,
+            parent: None,
+            identity: u64::from(index),
+        };
+        let snap = Snapshot {
+            generation: 1,
+            apps: Vec::new(),
+            elements: vec![
+                el(0, Role::TextField, "Name", "Ada", false),
+                el(1, Role::SecureTextField, "Password", "hunter2", false),
+                el(2, Role::TextField, "PIN", "4242", true),
+            ],
+        };
+        let text = snap.to_compact_text();
+        assert!(text.contains(r#""Name" [0,0 10x10] ="Ada""#), "{text}");
+        assert!(
+            !text.contains("hunter2") && !text.contains("4242"),
+            "{text}"
+        );
+        let marked = text.lines().filter(|l| l.ends_with(" secure")).count();
+        assert_eq!(marked, 2, "{text}");
     }
 }

@@ -362,7 +362,11 @@ pub fn run_vad(
         let pos = k * hop;
         if semantic_hold {
             let partial = fx.partial_at(pos, asr_lag_ms);
-            vad.set_hold(opendive_core::endpoint::looks_incomplete(&partial));
+            vad.set_pause(if opendive_core::endpoint::looks_incomplete(&partial) {
+                opendive_core::endpoint::Pause::Hold
+            } else {
+                opendive_core::endpoint::Pause::Normal
+            });
         }
         let t = std::time::Instant::now();
         vad.push(chunk, &mut events);

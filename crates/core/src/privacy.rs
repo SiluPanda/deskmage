@@ -6,6 +6,9 @@
 //! return pixels return `MaskedFrame`, so forgetting to mask is a compile
 //! error rather than a privacy incident.
 //!
+//! [`MaskedFrame::to_jpeg`] is how pixels reach a model: scaled down and
+//! encoded, from a frame that is already masked.
+//!
 //! Masked regions: every secure text field in the current snapshot (AX
 //! `AXSecureTextField`, CDP `input[type=password]`) plus caller-supplied
 //! rects (e.g. password-manager windows when they cannot be excluded at the
@@ -175,6 +178,74 @@ impl MaskedFrame {
     }
 }
 
+/// Why a frame could not be encoded.
+#[derive(Debug, thiserror::Error)]
+#[error("encoding the screenshot: {0}")]
+pub struct JpegError(String);
+
+impl MaskedFrame {
+    /// The frame as a baseline JPEG for a model, scaled down by area
+    /// averaging so that neither side exceeds `max_side` pixels (never
+    /// scaled up). `quality` is 1–100. Masked regions were blacked out
+    /// before any of this, so scaling and compression only ever see black
+    /// there.
+    pub fn to_jpeg(&self, max_side: u32, quality: u8) -> Result<Vec<u8>, JpegError> {
+        let (w, h) = (self.width(), self.height());
+        let max_side = max_side.clamp(1, u32::from(u16::MAX));
+        let long = w.max(h);
+        let (ow, oh) = if long <= max_side {
+            (w, h)
+        } else {
+            let scale = |v: u32| {
+                ((u64::from(v) * u64::from(max_side)).div_ceil(u64::from(long)) as u32).max(1)
+            };
+            (scale(w), scale(h))
+        };
+        let (channels, color) = match self.format() {
+            PixelFormat::Bgra8 => (3, jpeg_encoder::ColorType::Rgb),
+            PixelFormat::Luma8 => (1, jpeg_encoder::ColorType::Luma),
+        };
+        let bpp = self.format().bytes_per_pixel();
+        let mut out = Vec::with_capacity(ow as usize * oh as usize * channels);
+        let mut sum = [0u64; 3];
+        for oy in 0..oh {
+            // Each output pixel averages the source pixels whose bins it
+            // covers: exact area averaging on whole-pixel bin edges.
+            let y0 = (u64::from(oy) * u64::from(h) / u64::from(oh)) as usize;
+            let y1 = ((u64::from(oy + 1) * u64::from(h) / u64::from(oh)) as usize).max(y0 + 1);
+            for ox in 0..ow {
+                let x0 = (u64::from(ox) * u64::from(w) / u64::from(ow)) as usize;
+                let x1 = ((u64::from(ox + 1) * u64::from(w) / u64::from(ow)) as usize).max(x0 + 1);
+                sum.fill(0);
+                for y in y0..y1 {
+                    let row = &self.frame.data[y * self.frame.stride..];
+                    for x in x0..x1 {
+                        let p = &row[x * bpp..x * bpp + bpp];
+                        match self.format() {
+                            // BGRA in, RGB out.
+                            PixelFormat::Bgra8 => {
+                                sum[0] += u64::from(p[2]);
+                                sum[1] += u64::from(p[1]);
+                                sum[2] += u64::from(p[0]);
+                            }
+                            PixelFormat::Luma8 => sum[0] += u64::from(p[0]),
+                        }
+                    }
+                }
+                let n = ((y1 - y0) * (x1 - x0)) as u64;
+                for s in &sum[..channels] {
+                    out.push(((s + n / 2) / n) as u8);
+                }
+            }
+        }
+        let mut jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpeg, quality.clamp(1, 100))
+            .encode(&out, ow as u16, oh as u16, color)
+            .map_err(|e| JpegError(e.to_string()))?;
+        Ok(jpeg)
+    }
+}
+
 /// Rects (global points) that must never leave the capture layer.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SecureFieldMask {
@@ -300,6 +371,63 @@ mod tests {
             region,
         )
         .unwrap()
+    }
+
+    fn decode(jpeg: &[u8]) -> (jpeg_decoder::ImageInfo, Vec<u8>) {
+        let mut d = jpeg_decoder::Decoder::new(jpeg);
+        let px = d.decode().expect("a valid JPEG");
+        (d.info().unwrap(), px)
+    }
+
+    #[test]
+    fn a_jpeg_is_scaled_down_in_color_order_with_the_mask_still_black() {
+        // A Retina frame of the 100×60 pt region: 2× pixels, BGRA
+        // orange, with a secure field at 40,20 (20×10 pt).
+        let (w, h) = (200u32, 120u32);
+        let mut data = Vec::new();
+        for _ in 0..w * h {
+            data.extend_from_slice(&[10, 100, 230, 255]);
+        }
+        let raw = RawFrame::new(
+            w,
+            h,
+            w as usize * 4,
+            PixelFormat::Bgra8,
+            data,
+            Rect::new(0.0, 0.0, 100.0, 60.0),
+        )
+        .unwrap();
+        let mut m = SecureFieldMask::with_pad(0.0);
+        m.add(Rect::new(40.0, 20.0, 20.0, 10.0));
+        let f = m.apply(raw);
+        let (info, px) = decode(&f.to_jpeg(100, 90).unwrap());
+        assert_eq!((info.width, info.height), (100, 60), "the long side fits");
+        let at = |x: usize, y: usize| &px[(y * 100 + x) * 3..(y * 100 + x) * 3 + 3];
+        let near = |p: &[u8], want: [u8; 3]| p.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 12);
+        assert!(
+            near(at(10, 10), [230, 100, 10]),
+            "RGB order: {:?}",
+            at(10, 10)
+        );
+        // The secure field (scaled to 40..60 × 20..30) is black inside.
+        for (x, y) in [(44, 22), (50, 25), (55, 27)] {
+            assert!(
+                near(at(x, y), [0, 0, 0]),
+                "masked at {x},{y}: {:?}",
+                at(x, y)
+            );
+        }
+        // A small frame is never scaled up; gray stays gray.
+        let small = SecureFieldMask::new().apply(frame(
+            30,
+            20,
+            PixelFormat::Luma8,
+            Rect::new(0.0, 0.0, 30.0, 20.0),
+        ));
+        let (info, px) = decode(&small.to_jpeg(1024, 80).unwrap());
+        assert_eq!((info.width, info.height), (30, 20));
+        assert_eq!(info.pixel_format, jpeg_decoder::PixelFormat::L8);
+        assert!(px.iter().all(|&v| v.abs_diff(200) <= 4));
     }
 
     #[test]

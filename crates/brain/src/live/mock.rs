@@ -228,3 +228,91 @@ impl MockConn {
         }
     }
 }
+
+/// A live backend the test plays itself, without a protocol: each
+/// connection hands the test a [`FakeModel`], which reads what the client
+/// sends and speaks for the model. For testing what sits on top of a
+/// session (the voice session); the provider clients are tested against
+/// [`MockServer`].
+pub struct FakeBackend {
+    models: mpsc::UnboundedSender<(super::LiveSetup, FakeModel)>,
+}
+
+/// The model's side of a [`FakeBackend`] session.
+pub struct FakeModel {
+    /// What the client sent, in order.
+    pub cmds: mpsc::Receiver<super::ClientMsg>,
+    events: mpsc::Sender<super::LiveEvent>,
+}
+
+impl FakeBackend {
+    /// The backend, and where its connections arrive with their setup.
+    pub fn new() -> (
+        FakeBackend,
+        mpsc::UnboundedReceiver<(super::LiveSetup, FakeModel)>,
+    ) {
+        let (models, rx) = mpsc::unbounded_channel();
+        (FakeBackend { models }, rx)
+    }
+}
+
+impl super::LiveBackend for FakeBackend {
+    fn name(&self) -> &'static str {
+        "fake"
+    }
+
+    fn connect<'a>(
+        &'a self,
+        setup: &'a super::LiveSetup,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<super::LiveSession, super::LiveError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            // Room for minutes of microphone audio: a test reads it when
+            // it likes.
+            let (tx, cmds) = mpsc::channel(1 << 14);
+            let (ev, events) = mpsc::channel(1024);
+            self.models
+                .send((setup.clone(), FakeModel { cmds, events: ev }))
+                .map_err(|_| super::LiveError::Connect("nobody plays the model".into()))?;
+            Ok(super::LiveSession {
+                tx: super::LiveSender(tx),
+                events,
+                task: tokio::spawn(async {}),
+            })
+        })
+    }
+}
+
+impl FakeModel {
+    /// Say something to the client (as the model or the service).
+    pub async fn send(&self, e: super::LiveEvent) {
+        self.events.send(e).await.expect("the session is listening");
+    }
+
+    /// The next message the client sends (failing the test after
+    /// [`WAIT`]).
+    pub async fn next(&mut self) -> super::ClientMsg {
+        tokio::time::timeout(WAIT, self.cmds.recv())
+            .await
+            .expect("the client sent nothing")
+            .expect("the session ended")
+    }
+
+    /// The next message `pick` accepts, skipping the others (microphone
+    /// audio, mostly).
+    pub async fn next_where<T>(
+        &mut self,
+        mut pick: impl FnMut(super::ClientMsg) -> Option<T>,
+    ) -> T {
+        loop {
+            if let Some(t) = pick(self.next().await) {
+                return t;
+            }
+        }
+    }
+}

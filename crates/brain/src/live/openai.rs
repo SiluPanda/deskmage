@@ -311,6 +311,9 @@ struct Actor {
     /// The newest screen frame, and whether it went in already.
     frame: Option<Vec<u8>>,
     frame_sent: bool,
+    /// The user's utterance being transcribed: its item and the text so
+    /// far (the service sends pieces; sessions report the whole guess).
+    heard: Option<(String, String)>,
 }
 
 impl Actor {
@@ -328,6 +331,7 @@ impl Actor {
             pending: HashSet::new(),
             frame: None,
             frame_sent: true,
+            heard: None,
         }
     }
 
@@ -567,12 +571,25 @@ impl Actor {
             }
             "input_audio_buffer.speech_stopped" => events.push(LiveEvent::SpeechStopped),
             "conversation.item.input_audio_transcription.delta" => {
+                let item = v["item_id"].as_str().unwrap_or_default();
+                let heard = match &mut self.heard {
+                    Some((id, text)) if id == item => text,
+                    _ => &mut self.heard.insert((item.to_string(), String::new())).1,
+                };
+                heard.push_str(v["delta"].as_str().unwrap_or_default());
                 events.push(LiveEvent::InputTranscript {
-                    text: v["delta"].as_str().unwrap_or_default().to_string(),
+                    text: heard.clone(),
                     interim: true,
                 });
             }
             "conversation.item.input_audio_transcription.completed" => {
+                if self
+                    .heard
+                    .as_ref()
+                    .is_some_and(|(id, _)| v["item_id"] == id.as_str())
+                {
+                    self.heard = None;
+                }
                 events.push(LiveEvent::InputTranscript {
                     text: v["transcript"].as_str().unwrap_or_default().to_string(),
                     interim: false,

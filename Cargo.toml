@@ -43,6 +43,8 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 base64 = "0.23"
 # Wipes API keys from memory when they are dropped.
 zeroize = "1"
+jpeg-encoder = { version = "0.7.1", default-features = false, features = ["std"] }
+jpeg-decoder = { version = "0.3.2", default-features = false }
 unicode-normalization = "0.1"
 proptest = "1"
 clap = { version = "4", features = ["derive"] }

@@ -241,3 +241,8 @@ cargo fmt --all --check
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
 [MIT license](LICENSE-MIT), at your option.
+
+The screenshots sent to live models are encoded with `jpeg-encoder`, which is
+ported in part from the Independent JPEG Group's software: this software is
+based in part on the work of the Independent JPEG Group. See
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

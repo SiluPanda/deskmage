@@ -192,6 +192,17 @@ impl Drop for PlaybackShared {
 #[derive(Debug)]
 pub struct PlaybackWriter {
     shared: Arc<PlaybackShared>,
+    /// Flushes there had been when the current utterance began.
+    item_flushes: u64,
+}
+
+/// What became of samples offered to the current utterance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemPush {
+    /// This many were queued: all of them, unless the stream closed.
+    Queued(usize),
+    /// A flush (barge-in) cut the utterance: nothing more of it plays.
+    Cut,
 }
 
 /// Consumer half: the device's render callback pulls from here. Real-time
@@ -249,6 +260,7 @@ pub fn playback(rate: u32, capacity: usize) -> (PlaybackWriter, PlaybackReader, 
     (
         PlaybackWriter {
             shared: shared.clone(),
+            item_flushes: 0,
         },
         PlaybackReader {
             shared: shared.clone(),
@@ -266,8 +278,9 @@ impl PlaybackWriter {
     /// Mark the start of utterance `id` (e.g. a model response item) at
     /// the current end of the queue, for [`Playback::played_of`].
     pub fn begin_item(&mut self, id: u64) {
-        let start = self.shared.ring.write.load(Ordering::Acquire);
         let mut items = self.shared.items.lock().expect("items lock");
+        let start = self.shared.ring.write.load(Ordering::Acquire);
+        self.item_flushes = self.shared.flushes.load(Ordering::Acquire);
         items.push_back(Item {
             id,
             start,
@@ -281,6 +294,38 @@ impl PlaybackWriter {
     /// Queue what fits; returns how many samples were taken.
     pub fn push(&mut self, samples: &[f32]) -> usize {
         self.shared.ring.push(samples)
+    }
+
+    /// Queue what fits of the current utterance (see
+    /// [`begin_item`](Self::begin_item)), or `None` if a flush has cut it
+    /// since it began. Atomic with respect to [`Playback::flush`]: samples
+    /// are either queued before a flush, which then drops them, or refused
+    /// after it. So once the user barges in, no later sample of the reply
+    /// they interrupted can play, however the threads interleave.
+    pub fn try_push_item(&mut self, samples: &[f32]) -> Option<usize> {
+        let _items = self.shared.items.lock().expect("items lock");
+        (self.shared.flushes.load(Ordering::Acquire) == self.item_flushes)
+            .then(|| self.shared.ring.push(samples))
+    }
+
+    /// [`try_push_item`](Self::try_push_item) for all of `samples`,
+    /// waiting for the device to make room as needed.
+    pub async fn push_item(&mut self, mut samples: &[f32]) -> ItemPush {
+        let total = samples.len();
+        while !samples.is_empty() {
+            let Some(n) = self.try_push_item(samples) else {
+                return ItemPush::Cut;
+            };
+            samples = &samples[n..];
+            if samples.is_empty()
+                || !self
+                    .wait_space(samples.len().min(self.capacity() / 2))
+                    .await
+            {
+                break;
+            }
+        }
+        ItemPush::Queued(total - samples.len())
     }
 
     /// Queue everything, waiting for the device to make room as needed.
@@ -386,24 +431,25 @@ impl Playback {
     /// latency in [`PlaybackStats::last_flush_ns`]).
     pub fn flush(&self, now_ns: u64) -> Flush {
         let s = &self.shared;
+        // Under the items lock, so a writer's push of the current utterance
+        // is wholly before this flush or refused after it.
+        let mut items = s.items.lock().expect("items lock");
         let w = s.ring.write.load(Ordering::Acquire);
         let read = s.ring.read.load(Ordering::Acquire);
         let queued = w.saturating_sub(read);
-        {
-            // Everything not yet rendered is cut (the buffer being rendered
-            // right now still plays: at most one device period).
-            let mut items = s.items.lock().expect("items lock");
-            let starts: Vec<u64> = items.iter().map(|i| i.start).collect();
-            for (k, item) in items.iter_mut().enumerate() {
-                let end = starts.get(k + 1).copied().unwrap_or(w);
-                if end > read && item.cut.is_none() {
-                    item.cut = Some(read.max(item.start));
-                }
+        // Everything not yet rendered is cut (the buffer being rendered
+        // right now still plays: at most one device period).
+        let starts: Vec<u64> = items.iter().map(|i| i.start).collect();
+        for (k, item) in items.iter_mut().enumerate() {
+            let end = starts.get(k + 1).copied().unwrap_or(w);
+            if end > read && item.cut.is_none() {
+                item.cut = Some(read.max(item.start));
             }
         }
         s.skip_to.fetch_max(w, Ordering::AcqRel);
         s.flush_req_ns.store(now_ns, Ordering::Relaxed);
         let seq = s.flushes.fetch_add(1, Ordering::AcqRel) + 1;
+        drop(items);
         Flush {
             seq,
             dropped: queued,
@@ -981,6 +1027,66 @@ mod tests {
         // Every sample was played, skipped by a flush or is still queued
         // (a flush the renderer never got to apply skips nothing).
         assert_eq!(st.played + st.skipped + ctl.queued() as u64, pushed);
+    }
+
+    #[test]
+    fn no_sample_of_a_cut_utterance_plays_however_the_threads_interleave() {
+        for round in 0..300 {
+            let (mut w, mut r, ctl) = playback(24_000, 4096);
+            w.begin_item(1);
+            // The reply streams in on one thread while the user barges in
+            // on another.
+            let writer = std::thread::spawn(move || {
+                let mut queued = 0;
+                while let Some(n) = w.try_push_item(&[1.0; 16]) {
+                    queued += n;
+                    std::hint::spin_loop();
+                }
+                (w, queued)
+            });
+            if round % 2 == 0 {
+                std::thread::yield_now();
+            }
+            let cut = ctl.flush(0);
+            let (mut w, queued) = writer.join().unwrap();
+            assert_eq!(cut.dropped as usize, queued, "the flush dropped all of it");
+            assert_eq!(w.try_push_item(&[1.0; 16]), None, "still cut");
+            // The next render applies the flush: silence, never the cut
+            // reply.
+            let mut out = vec![9.0; 8192];
+            assert_eq!(r.render(&mut out, 0), 0);
+            assert!(out.iter().all(|&v| v == 0.0), "round {round}");
+            assert_eq!(ctl.played_ms(1), Some(0), "none of it was heard");
+            // The next reply plays.
+            w.begin_item(2);
+            assert_eq!(w.try_push_item(&[2.0; 32]), Some(32));
+            assert_eq!(r.render(&mut out, 0), 32);
+            assert!(out[..32].iter().all(|&v| v == 2.0), "round {round}");
+            assert!(out[32..].iter().all(|&v| v == 0.0));
+        }
+    }
+
+    #[tokio::test]
+    async fn pushing_an_utterance_waits_for_space_and_stops_at_a_flush() {
+        let (mut w, r, ctl) = playback(24_000, 1024);
+        let renderer = std::thread::spawn(move || {
+            let mut dev = Device::new(r);
+            let mut total = 0;
+            while total < 3_000 {
+                total += dev.tick();
+                std::thread::yield_now();
+            }
+            dev
+        });
+        w.begin_item(7);
+        assert_eq!(
+            w.push_item(&vec![0.2; 3_000]).await,
+            ItemPush::Queued(3_000)
+        );
+        let dev = renderer.join().unwrap();
+        ctl.flush(0);
+        assert_eq!(w.push_item(&[0.2; 10]).await, ItemPush::Cut);
+        drop(dev);
     }
 
     #[tokio::test]

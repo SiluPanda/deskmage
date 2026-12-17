@@ -186,7 +186,9 @@ pub enum LiveEvent {
         turn: u64,
         pcm: Vec<i16>,
     },
-    /// What the user said; `interim` text may still change.
+    /// What the user said. Settled text (`interim: false`) follows the
+    /// settled text before it. Interim text is the current guess at the
+    /// words after that, and replaces the previous guess.
     InputTranscript {
         text: String,
         interim: bool,

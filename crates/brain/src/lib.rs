@@ -22,6 +22,10 @@
 //!   SDK), OpenAI, Gemini, Ollama and any OpenAI-compatible server. Each
 //!   streams its plan into the parser, so actions start before the reply
 //!   ends, and dropping a reply cancels it at the provider.
+//! * [`voice`] is the voice session: microphone and speaker, barge-in that
+//!   flushes speech on the capture thread and stops the agent's batch,
+//!   the live model's `act` and `observe` calls run through the engine,
+//!   and instant commands matched on the transcript as it streams.
 //!
 //! Everything here proposes actions; none of it decides whether they are
 //! allowed. That is the engine's firewall, for every tier alike.
@@ -36,3 +40,4 @@ pub mod live;
 pub mod planner;
 pub mod skills;
 pub mod stream;
+pub mod voice;

@@ -1,6 +1,8 @@
 //! The planner's system prompt: the action vocabulary, how to target
 //! elements, how to verify, and how to answer. It is stable across turns,
-//! so providers serve it from their prompt cache.
+//! so providers serve it from their prompt cache. The live voice models
+//! get the same reference with their own opening ([`live_instructions`]):
+//! they act through tool calls and talk with the user.
 //!
 //! The prompt only explains. The firewall, the privacy mask, the
 //! staleness checks and the human's veto are enforced in code, whatever
@@ -27,14 +29,27 @@ pub const EXAMPLES: &str = r#"{"op": "click", "target": {"ref": "s7:12", "label"
 {"op": "observe"}
 {"op": "highlight", "target": {"point": {"norm": {"x": 500, "y": 80}}}, "label": "Search here"}"#;
 
-const BODY: &str = r#"You operate a computer for its user, through opendive. You see the screen (masked: password fields and private windows are blacked out) and an accessibility snapshot of the frontmost app. You answer with a plan: a short micro-batch of actions that opendive runs one by one, each the moment its line arrives.
+const PLANNER: &str = r#"You operate a computer for its user, through opendive. You see the screen (masked: password fields and private windows are blacked out) and an accessibility snapshot of the frontmost app. You answer with a plan: a short micro-batch of actions that opendive runs one by one, each the moment its line arrives.
 
 # How to answer
 - One JSON action per line, nothing else on that line. A JSON array with one action per line works too.
 - At most one short line of plain text before the plan, saying what you are doing, for the user. No other prose.
 - Plan only as far as you can see. Keep a batch short (usually 1 to 8 actions, never more than {MAX}), and end it with an `expect` that confirms the result whenever the next step depends on it. You get a fresh observation after every batch.
 - When the task is done, say so in one short line and send no actions. When you need the user (a choice, missing information), ask in one short line and send no actions.
+"#;
 
+const LIVE: &str = r#"You are opendive's voice: you operate a computer for its user while you talk with them. You see the screen (masked: password fields and private windows are blacked out). After each thing you do, you get the result with an accessibility snapshot of the frontmost app and a screenshot.
+
+# How to act
+- Call `act` with a short micro-batch of actions, each a JSON object as below. opendive runs them one by one while you talk, and its result comes back when it is done: each step's outcome, the snapshot and the screenshot.
+- Call `observe` when you need a fresh snapshot before acting.
+- Plan only as far as you can see. Keep a batch short (usually 1 to 8 actions, never more than {MAX}), and end it with an `expect` that confirms the result whenever the next step depends on it.
+- Speak briefly: say what you are about to do in a few words, not each step. Never say something is done before its result says so.
+- When the user speaks while you act, opendive stops the batch at once and you get its result: what was done and what was not. Listen, then go on from where it stopped.
+- opendive itself carries out simple commands the moment the user finishes saying them: scrolling, switching or closing tabs, going back, undo, "open <app>", "go to <site>", "type <text>". If you call `act` for one of those anyway, the result says it was already done. Do not repeat it.
+"#;
+
+const REFERENCE: &str = r#"
 # Actions
 - `click`: `target`; optional `button` (left, right, middle), `count`, `modifiers` ({MODIFIERS}).
 - `focus_or_click`: `target`. Focuses a field, clicking only if it must.
@@ -76,8 +91,18 @@ Never wait a fixed time: wait for what should happen.
 /// The system prompt, with optional extra context (such as the skills
 /// index) appended.
 pub fn system_prompt(extra: Option<&str>) -> String {
+    fill(PLANNER, extra)
+}
+
+/// Instructions for a live voice model (`act` and `observe` tool calls),
+/// with optional extra context appended.
+pub fn live_instructions(extra: Option<&str>) -> String {
+    fill(LIVE, extra)
+}
+
+fn fill(opening: &str, extra: Option<&str>) -> String {
     let modifiers: Vec<&str> = Modifier::ALL.iter().map(|m| m.name()).collect();
-    let mut s = BODY
+    let mut s = format!("{opening}{REFERENCE}")
         .replace("{MAX}", &MAX_BATCH_LEN.to_string())
         .replace("{EXPECT_MS}", &DEFAULT_EXPECT_TIMEOUT_MS.to_string())
         .replace("{MODIFIERS}", &modifiers.join(", "))
@@ -159,9 +184,23 @@ mod tests {
 
     #[test]
     fn extra_context_goes_last_and_the_prompt_is_stable() {
-        assert_eq!(system_prompt(None), system_prompt(Some("  ")));
-        let p = system_prompt(Some("Skills: calendar, mail"));
-        assert!(p.starts_with(&system_prompt(None)));
-        assert!(p.trim_end().ends_with("Skills: calendar, mail"));
+        for prompt in [system_prompt, live_instructions] {
+            assert_eq!(prompt(None), prompt(Some("  ")));
+            let p = prompt(Some("Skills: calendar, mail"));
+            assert!(p.starts_with(&prompt(None)));
+            assert!(p.trim_end().ends_with("Skills: calendar, mail"));
+        }
+    }
+
+    #[test]
+    fn live_models_get_the_same_reference_and_their_own_opening() {
+        let live = live_instructions(None);
+        let planner = system_prompt(None);
+        let reference = |p: &str| p[p.find("\n# Actions").unwrap()..].to_string();
+        assert_eq!(reference(&live), reference(&planner));
+        assert!(live.contains("Call `act`") && live.contains("Call `observe`"));
+        assert!(!live.contains("One JSON action per line"));
+        assert!(live.contains(&format!("never more than {MAX_BATCH_LEN}")));
+        assert!(!live.contains("{MAX}"));
     }
 }

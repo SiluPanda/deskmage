@@ -54,7 +54,7 @@ use crate::platform::{
     PlatformAccessibility, PlatformAudio, PlatformCapture, PlatformError, PlatformInput,
     PlatformOverlay, PlatformResult, ReviewCard, StreamHandle, terminal_line_candidates,
 };
-use crate::privacy::SecureFieldMask;
+use crate::privacy::{MaskedFrame, SecureFieldMask};
 use crate::snapshot::{
     AppContext, Element, ElementSource, LabelCandidate, NativeHandle, RawElement, RawSnapshot,
     Role, Snapshot, SnapshotDelta, SnapshotRegistry, TokenError, diff, label_matches,
@@ -743,6 +743,28 @@ impl Engine {
             .install(parts)
             .map_err(|e| StepError::Platform(PlatformError::Backend(e.to_string())))?;
         Ok(snap)
+    }
+
+    /// A screenshot of `region` for a model, masked with every secure
+    /// field known: those of a fresh look at the screen (which installs
+    /// no generation, so the model's refs stay valid) and those of the
+    /// latest snapshot.
+    pub async fn masked_screenshot(&self, region: Rect) -> Result<MaskedFrame, StepError> {
+        let capture = self
+            .capture
+            .as_ref()
+            .ok_or_else(|| PlatformError::unsupported("screen capture"))?;
+        let parts = self.raw_snapshot().await?;
+        let mut mask = SecureFieldMask::from_raw(&parts);
+        if let Some(s) = self.current_snapshot() {
+            mask = mask.union(&SecureFieldMask::from_snapshot(&s));
+        }
+        Ok(capture.screenshot(region, &mask).await?)
+    }
+
+    /// The latest installed snapshot, if any.
+    pub fn snapshot(&self) -> Option<Arc<Snapshot>> {
+        self.current_snapshot()
     }
 
     fn current_snapshot(&self) -> Option<Arc<Snapshot>> {

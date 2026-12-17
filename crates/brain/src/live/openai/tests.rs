@@ -177,7 +177,9 @@ async fn replies_stream_with_transcripts_usage_and_cache_hits() {
         .await;
     conn.send(json!({ "type": "input_audio_buffer.speech_stopped", "audio_end_ms": 900, "item_id": "u1" }))
         .await;
-    conn.send(json!({ "type": "conversation.item.input_audio_transcription.delta", "item_id": "u1", "delta": "open my" }))
+    conn.send(json!({ "type": "conversation.item.input_audio_transcription.delta", "item_id": "u1", "delta": "open" }))
+        .await;
+    conn.send(json!({ "type": "conversation.item.input_audio_transcription.delta", "item_id": "u1", "delta": " my" }))
         .await;
     conn.send(json!({ "type": "conversation.item.input_audio_transcription.completed", "item_id": "u1", "transcript": "open my inbox" }))
         .await;
@@ -195,6 +197,11 @@ async fn replies_stream_with_transcripts_usage_and_cache_hits() {
     let want = [
         LiveEvent::SpeechStarted,
         LiveEvent::SpeechStopped,
+        // The pieces add up: each report is the whole guess so far.
+        LiveEvent::InputTranscript {
+            text: "open".into(),
+            interim: true,
+        },
         LiveEvent::InputTranscript {
             text: "open my".into(),
             interim: true,
