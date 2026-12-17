@@ -1,21 +1,33 @@
 [package]
 name = "opendive-brain"
-description = "opendive planner side: incremental streaming plan parser that hands each action to the runner the instant its JSON closes (model router, live clients and local deciders land in later phases)"
+description = "opendive planner side: streaming plan parser, Tier 0 command grammar, skills, and live speech-to-speech model clients (gemini-4-live, gpt-realtime-2.1)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 
+[features]
+# Local mock servers for the live and planner protocols, for other crates'
+# tests.
+testkit = []
+
 [dependencies]
 opendive-core = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "rt", "net", "time", "macros", "io-util"] }
+tokio-tungstenite = { workspace = true }
+futures-util = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls-platform-verifier = { workspace = true }
+base64 = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
-tokio = { workspace = true, features = ["sync", "rt", "macros", "time", "test-util"] }
+tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread", "macros", "time", "test-util"] }
 
 [lints]
 workspace = true

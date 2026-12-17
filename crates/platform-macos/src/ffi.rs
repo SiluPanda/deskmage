@@ -133,6 +133,13 @@ unsafe extern "C" {
     fn od_audio_request_mic(timeout_ms: i32) -> i32;
     fn od_audio_output_muted() -> i32;
     fn od_audio_set_output_muted(muted: bool) -> i32;
+    fn od_keychain_find(
+        service: *const c_char,
+        account: *const c_char,
+        out: *mut *mut u8,
+        len: *mut isize,
+        status: *mut i32,
+    ) -> i32;
     fn od_audio_start(
         flags: u32,
         playback_rate: f64,
@@ -894,6 +901,57 @@ pub(crate) fn audio_request_mic(timeout_ms: i32) -> i32 {
 pub(crate) fn audio_output_muted() -> i32 {
     // SAFETY: no arguments; reads a CoreAudio property.
     unsafe { od_audio_output_muted() }
+}
+
+// ---------------------------------------------------------------- keychain
+
+/// A read-only keychain lookup.
+pub(crate) enum KeychainFind {
+    /// The item's bytes (the caller wipes them).
+    Found(Vec<u8>),
+    Missing,
+    /// It exists, but reading it needs the user's approval.
+    NeedsApproval,
+    /// Another failure, with its OSStatus.
+    Failed(i32),
+}
+
+/// The generic password `service` / `account`, never prompting.
+pub(crate) fn keychain_find(service: &str, account: &str) -> KeychainFind {
+    const ERR_SEC_PARAM: i32 = -50;
+    let (Some(service), Some(account)) = (c_string(service), c_string(account)) else {
+        return KeychainFind::Failed(ERR_SEC_PARAM);
+    };
+    let mut out: *mut u8 = std::ptr::null_mut();
+    let mut len: isize = 0;
+    let mut status: i32 = 0;
+    // SAFETY: both strings are NUL-terminated and outlive the call; the
+    // three out-pointers are valid locals the bridge writes once each.
+    let r = unsafe {
+        od_keychain_find(
+            service.as_ptr(),
+            account.as_ptr(),
+            &mut out,
+            &mut len,
+            &mut status,
+        )
+    };
+    match r {
+        1 if !out.is_null() => {
+            let n = usize::try_from(len).unwrap_or(0);
+            // SAFETY: the bridge malloc'd `out` with `n` initialized bytes.
+            let bytes = unsafe { std::slice::from_raw_parts(out, n) }.to_vec();
+            // SAFETY: the same `n` bytes, wiped before the buffer is freed
+            // (once, below); `od_free` is opaque, so the writes stay.
+            unsafe { std::ptr::write_bytes(out, 0, n) };
+            // SAFETY: `out` came from the bridge's malloc; freed once.
+            unsafe { od_free(out.cast()) };
+            KeychainFind::Found(bytes)
+        }
+        0 => KeychainFind::Missing,
+        -1 => KeychainFind::NeedsApproval,
+        _ => KeychainFind::Failed(status),
+    }
 }
 
 /// 1 changed, 0 already so, -1 no mute control, -2 read-only, -3 failed.

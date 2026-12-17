@@ -11,6 +11,8 @@
 //!   AXUIElement: snapshots, live reads, semantic actions, notifications.
 //! * [`input`] — [`opendive_core::platform::PlatformInput`] over CGEvent,
 //!   and the CGEventTap physical-input watchdog tap.
+//! * [`keychain`] — read-only, never-prompting API key lookups
+//!   ([`opendive_core::secret::SecretStore`]).
 //! * [`capture`] — [`opendive_core::platform::PlatformCapture`] over
 //!   ScreenCaptureKit (luma stream, masked screenshots) and Vision OCR.
 //! * [`overlay`] — [`opendive_core::platform::PlatformOverlay`]: pill,
@@ -35,6 +37,8 @@ mod ffi;
 pub mod fixture;
 #[cfg(target_os = "macos")]
 pub mod input;
+#[cfg(target_os = "macos")]
+pub mod keychain;
 #[cfg(target_os = "macos")]
 pub mod overlay;
 #[cfg(target_os = "macos")]

@@ -10,6 +10,8 @@
 //! * [`input`] / [`sovereignty`] — fusible tracked input, Esc×2 kill switch
 //!   and physical-mouse yield;
 //! * [`privacy`] — type-enforced secure-field masking;
+//! * [`secret`] — API keys from the environment or keychain, redacted in
+//!   every debug output and wiped from memory on drop;
 //! * [`frame`] / [`events`] — dirty-tile diffing, busy-region suppression and
 //!   the event bus that drives `wait_for` / `expect`;
 //! * [`endpoint`] — noise-robust voice endpointing behind a pluggable
@@ -37,6 +39,7 @@ pub mod platform;
 pub mod privacy;
 pub mod protocol;
 pub mod runner;
+pub mod secret;
 pub mod snapshot;
 pub mod sovereignty;
 pub mod telemetry;

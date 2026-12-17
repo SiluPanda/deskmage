@@ -13,15 +13,20 @@
 //! * [`skills`] loads `SKILL.md` playbooks with progressive disclosure:
 //!   names and descriptions for the prompt, instructions and files on
 //!   demand, never anything outside a skill's directory.
+//! * [`live`] is Tier 4's voice brain: `gemini-4-live` and
+//!   `gpt-realtime-2.1` sessions behind one [`live::LiveBackend`] trait,
+//!   with tool results carrying masked screenshots, barge-in, and Gemini
+//!   session resumption.
 //!
 //! Everything here proposes actions; none of it decides whether they are
 //! allowed. That is the engine's firewall, for every tier alike.
 //!
-//! Not here yet (later phases, per PLAN.md): the model router, live
-//! streaming clients and local decider runners.
+//! Not here yet (later phases, per PLAN.md): the model router and local
+//! decider runners.
 
 #![forbid(unsafe_code)]
 
 pub mod instant;
+pub mod live;
 pub mod skills;
 pub mod stream;

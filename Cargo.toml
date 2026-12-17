@@ -28,6 +28,15 @@ tokio-util = { version = "0.7", default-features = false }
 # connector: the client dials the validated loopback address itself).
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+# TLS for the model clients: rustls on aws-lc with post-quantum key
+# exchange first (X25519MLKEM768), since the traffic carries the user's
+# voice and screen. Certificates are checked by the OS trust store.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+rustls-platform-verifier = "0.7"
+base64 = "0.23"
+# Wipes API keys from memory when they are dropped.
+zeroize = "1"
 unicode-normalization = "0.1"
 proptest = "1"
 clap = { version = "4", features = ["derive"] }

@@ -102,8 +102,10 @@ fn main() {
         "Foundation",
         "AppKit",
         "Carbon",
+        "LocalAuthentication",
         "QuartzCore",
         "ScreenCaptureKit",
+        "Security",
         "Vision",
     ] {
         println!("cargo:rustc-link-lib=framework={fw}");
