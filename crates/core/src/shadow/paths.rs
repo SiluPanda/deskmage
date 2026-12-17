@@ -85,19 +85,60 @@ pub(crate) fn place(root: &Path, home: Option<&Path>, given: &str) -> Result<Pla
     let lexical = normalize(&joined);
     // The real place: the deepest existing ancestor, with links resolved
     // (so `/tmp/x` and `/private/tmp/x` are one place), then the rest.
-    let real = real_location(&lexical);
+    let real = real_location(&lexical).map_err(|link| {
+        ToolError::Path(format!(
+            "{given:?} goes through a link ({}) to something that does not exist: \
+             a write would create that, not this; name the real path instead",
+            link.display()
+        ))
+    })?;
     let at = match real.strip_prefix(root) {
         Ok(rel) => Place::Workspace(rel.to_path_buf()),
         Err(_) => Place::Outside(real),
     };
     if let Place::Workspace(rel) = &at
-        && rel.components().next() == Some(Component::Normal(OsStr::new(RESERVED)))
+        && is_reserved(rel)
     {
         return Err(ToolError::Path(format!(
             "{given:?} is inside {RESERVED}/, which opendive keeps for itself"
         )));
     }
     Ok(at)
+}
+
+/// Is the workspace path `rel` the reserved folder or inside it (in any
+/// spelling the file system takes for it)?
+pub(crate) fn is_reserved(rel: &Path) -> bool {
+    matches!(rel.components().next(), Some(Component::Normal(first)) if is_named(first, RESERVED))
+}
+
+/// Code points HFS+ ignores when it compares names (the list git uses
+/// since CVE-2014-9390): there, `.g\u{200c}it` is `.git`.
+fn hfs_ignorable(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}'
+    )
+}
+
+/// A file name as a file system that ignores case may match it (APFS and
+/// HFS+ as macOS formats them, NTFS): case folded (upper then lower, so
+/// `ſ` is `s` and the Kelvin sign is `k`), without the code points HFS+
+/// ignores, and without what Windows drops (an alternate data stream's
+/// `:…`, trailing dots and spaces). Matching folded names can only make a
+/// check stricter on a file system that tells the spellings apart.
+pub(crate) fn folded(name: &str) -> String {
+    let name = name.split(':').next().unwrap_or_default();
+    let kept: String = name.chars().filter(|c| !hfs_ignorable(*c)).collect();
+    kept.trim_end_matches(['.', ' '])
+        .to_uppercase()
+        .to_lowercase()
+}
+
+/// Is `name` (one path component) `want` (lower case) as the file system
+/// may see it?
+pub(crate) fn is_named(name: &OsStr, want: &str) -> bool {
+    folded(&name.to_string_lossy()) == want
 }
 
 /// `.` and `..` folded away lexically (`..` at the root stays at the root).
@@ -116,8 +157,10 @@ pub(crate) fn normalize(p: &Path) -> PathBuf {
 }
 
 /// `p` with its deepest existing ancestor replaced by that ancestor's real
-/// (link-resolved) path.
-fn real_location(p: &Path) -> PathBuf {
+/// (link-resolved) path. `Err` with the link, if a part of `p` is a link
+/// that leads nowhere (or in a circle): a write through it would create
+/// the link's target, a place `p` does not show.
+fn real_location(p: &Path) -> Result<PathBuf, PathBuf> {
     let mut existing = p.to_path_buf();
     let mut rest: Vec<std::ffi::OsString> = Vec::new();
     loop {
@@ -126,14 +169,17 @@ fn real_location(p: &Path) -> PathBuf {
             for part in rest.iter().rev() {
                 out.push(part);
             }
-            return out;
+            return Ok(out);
+        }
+        if std::fs::symlink_metadata(&existing).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(existing);
         }
         match (existing.file_name(), existing.parent()) {
             (Some(name), Some(parent)) => {
                 rest.push(name.to_os_string());
                 existing = parent.to_path_buf();
             }
-            _ => return p.to_path_buf(),
+            _ => return Ok(p.to_path_buf()),
         }
     }
 }
@@ -180,22 +226,24 @@ pub fn credentials_kind(path: &Path) -> Option<&'static str> {
         ("keychain-db", "a keychain"),
         ("kdbx", "a password database"),
     ];
+    // Names as the file system may match them: on macOS and Windows
+    // `.SSH` is `.ssh`.
     for c in path.components() {
         if let Component::Normal(name) = c {
-            let name = name.to_string_lossy();
-            if let Some((_, kind)) = FOLDERS.iter().find(|(f, _)| name == *f) {
+            let name = folded(&name.to_string_lossy());
+            if let Some((_, kind)) = FOLDERS.iter().find(|(f, _)| f.eq_ignore_ascii_case(&name)) {
                 return Some(kind);
             }
         }
     }
-    let name = path.file_name()?.to_string_lossy();
+    let name = folded(&path.file_name()?.to_string_lossy());
     if name == ".env" || name.starts_with(".env.") {
         return Some("an environment file");
     }
-    if let Some((_, kind)) = FILES.iter().find(|(f, _)| name == *f) {
+    if let Some((_, kind)) = FILES.iter().find(|(f, _)| f.eq_ignore_ascii_case(&name)) {
         return Some(kind);
     }
-    let ext = Path::new(name.as_ref()).extension()?.to_string_lossy();
+    let ext = Path::new(&name).extension()?.to_string_lossy();
     EXTENSIONS
         .iter()
         .find(|(e, _)| ext.eq_ignore_ascii_case(e))
@@ -203,10 +251,11 @@ pub fn credentials_kind(path: &Path) -> Option<&'static str> {
 }
 
 /// A repository's internals, where a write can make code run later (hooks,
-/// `core.fsmonitor` in the config).
+/// `core.fsmonitor` in the config), in any spelling the file system takes
+/// for `.git`.
 pub(crate) fn is_repository_internals(path: &Path) -> bool {
     path.components()
-        .any(|c| c == Component::Normal(OsStr::new(".git")))
+        .any(|c| matches!(c, Component::Normal(n) if is_named(n, ".git")))
 }
 
 #[cfg(test)]

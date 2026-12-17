@@ -279,6 +279,16 @@ impl Page {
             .map(drop)
     }
 
+    /// End this session without waiting for the browser to confirm: for
+    /// cleanup where nothing can wait (a guard being dropped).
+    pub fn detach_now(&self) {
+        let _ = self.conn.send(
+            "Target.detachFromTarget",
+            json!({ "sessionId": self.session }),
+            None,
+        );
+    }
+
     /// Close the tab.
     pub async fn close(&self) -> Result<(), ClientError> {
         self.conn

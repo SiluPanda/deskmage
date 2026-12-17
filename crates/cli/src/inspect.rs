@@ -7,7 +7,6 @@ use std::path::PathBuf;
 
 use opendive_core::action::{Action, ExecMode};
 use opendive_core::firewall::{ActionContext, ElementInfo, Firewall, TerminalLine, Verdict};
-use opendive_core::platform::terminal_line_candidates;
 use opendive_core::shadow::ShadowTools;
 use opendive_core::snapshot::{AppContext, Role};
 
@@ -76,9 +75,7 @@ pub fn classify(action_json: &str, s: &Situation) -> Result<Verdict, String> {
     let terminal = s
         .terminal_line
         .as_deref()
-        .map_or(TerminalLine::Unknown, |l| {
-            TerminalLine::Known(terminal_line_candidates(l))
-        });
+        .map_or(TerminalLine::Unknown, TerminalLine::read);
     let ctx = ActionContext {
         action: &action,
         mode: s.mode,

@@ -93,37 +93,48 @@ pub fn redact_secrets(text: &str) -> (String, Vec<&'static str>) {
             from = b + "-----BEGIN".len();
             continue;
         }
-        let end = s[b..]
+        // To the end of the footer line's closing dashes, whatever its
+        // label (`-----END PGP PRIVATE KEY BLOCK-----`); without a footer,
+        // the rest is key.
+        let end = s[header_end..]
             .find("-----END")
             .and_then(|e| {
-                s[b + e..]
-                    .find("KEY-----")
-                    .map(|k| b + e + k + "KEY-----".len())
+                let label = header_end + e + "-----END".len();
+                s[label..].find("-----").map(|k| label + k + "-----".len())
             })
             .unwrap_or(s.len());
         s.replace_range(b..end, MARK);
         kinds.push("private key");
         from = b + MARK.len();
     }
-    let is_sep =
-        |c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '=' || c == ':' || c == ',';
     let mut out = String::with_capacity(s.len());
     let mut token = String::new();
     let flush = |token: &mut String, out: &mut String, kinds: &mut Vec<&'static str>| {
         if token.is_empty() {
             return;
         }
-        match super::secret_kind(token) {
+        let mut redact = |part: &str, out: &mut String| match super::token_secret(part) {
             Some(kind) => {
                 out.push_str(&format!("[redacted: {kind}]"));
                 kinds.push(kind);
             }
-            None => out.push_str(token),
+            None => out.push_str(part),
+        };
+        if super::token_secret(token).is_some() || !token.contains('/') {
+            redact(token, out);
+        } else {
+            // A path or URL: only the parts that are secrets go.
+            for (i, part) in token.split('/').enumerate() {
+                if i > 0 {
+                    out.push('/');
+                }
+                redact(part, out);
+            }
         }
         token.clear();
     };
     for c in s.chars() {
-        if is_sep(c) {
+        if super::is_token_sep(c) {
             flush(&mut token, &mut out, &mut kinds);
             out.push(c);
         } else {
@@ -271,5 +282,25 @@ mod tests {
         );
         assert!(clean.starts_with("k=[redacted: Anthropic API key]\n-----BEGIN CERTIFICATE-----"));
         assert_eq!(kinds, ["Anthropic API key"]);
+    }
+
+    #[test]
+    fn secrets_in_urls_and_code_are_redacted_and_a_pgp_block_ends_at_its_footer() {
+        let (clean, kinds) =
+            redact_secrets("GET /v1?key=AIzaSyA1234567890abcdefghijklmnopqrstuv&a=1 (ok)");
+        assert_eq!(clean, "GET /v1?key=[redacted: Google API key]&a=1 (ok)");
+        assert_eq!(kinds, ["Google API key"]);
+        let (clean, _) = redact_secrets(
+            "run `ghp_0123456789abcdefghijklmnopqrstuvwxyzAB`; url https://x.example/sk-ant-api03-abcdefghijklmnopqrstuvwxyz/raw",
+        );
+        assert_eq!(
+            clean,
+            "run `[redacted: GitHub token]`; url https://x.example/[redacted: Anthropic API key]/raw"
+        );
+        let (clean, kinds) = redact_secrets(
+            "before\n-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBF\n=abcd\n-----END PGP PRIVATE KEY BLOCK-----\nafter the block",
+        );
+        assert_eq!(clean, "before\n[redacted: private key]\nafter the block");
+        assert_eq!(kinds, ["private key"]);
     }
 }

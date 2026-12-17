@@ -653,6 +653,15 @@ mod daemon_socket {
                 .unwrap()
                 .map(|l| serde_json::from_str(&l).unwrap())
         }
+        /// The first message answering request `id`, whatever its type.
+        async fn answer(&mut self, id: u64) -> Value {
+            loop {
+                let m = self.next().await.expect("connection closed");
+                if m["id"] == id {
+                    return m;
+                }
+            }
+        }
         async fn reply(&mut self, id: u64, kind: &str) -> Value {
             loop {
                 let m = self.next().await.expect("connection closed");
@@ -687,21 +696,38 @@ mod daemon_socket {
         let (sa, sb) = (a.hello().await, b.hello().await);
         assert_ne!(sa, sb, "each connection is its own session");
 
-        let batch: Value = serde_json::from_str(PLAN).unwrap();
+        // The batch ends by waiting for a note the test adds, so it is
+        // surely running when the other session asks to observe. (The
+        // list shows only notes that match the search it types.)
+        let go_on = "groceries: go on";
+        let mut batch: Vec<Value> = serde_json::from_str(PLAN).unwrap();
+        batch.push(json!({"op": "wait_for", "any": [{"element_exists": {"label": go_on}}], "timeout_ms": 60_000}));
         a.send(
             json!({"v":1,"id":2,"type":"run_batch","batch":{"mode":"background","actions":batch}}),
         )
         .await;
+        let first = a.reply(2, "event").await;
+        assert_eq!(first["index"], 0, "{first}");
+        // An observation now would start a generation under the refs the
+        // batch is acting on: refused, and the session stays open.
         b.send(json!({"v":1,"id":3,"type":"observe"})).await;
-        let snap = b.reply(3, "snapshot").await;
+        let busy = b.answer(3).await;
+        assert_eq!(
+            (busy["type"].as_str(), busy["code"].as_str()),
+            (Some("error"), Some("busy")),
+            "{busy}"
+        );
+        rig.sim.add_note(go_on, "");
+        let res = a.reply(2, "batch_result").await;
+        assert_eq!(res["result"]["status"], "completed", "{res}");
+        b.send(json!({"v":1,"id":4,"type":"observe"})).await;
+        let snap = b.reply(4, "snapshot").await;
         assert!(
             snap["snapshot"]["elements"]
                 .as_array()
                 .is_some_and(|e| e.iter().any(|x| x["label"] == "Search")),
             "{snap}"
         );
-        let res = a.reply(2, "batch_result").await;
-        assert_eq!(res["result"]["status"], "completed", "{res}");
         assert!(
             rig.sim
                 .log()

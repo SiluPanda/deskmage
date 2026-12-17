@@ -78,7 +78,8 @@ pub struct EscDetector {
 impl EscDetector {
     pub fn new(window_ms: u64) -> Self {
         Self {
-            window_ns: window_ms * 1_000_000,
+            // Saturating: a huge window means "any interval", not a wrapped small one.
+            window_ns: window_ms.saturating_mul(1_000_000),
             last_press: None,
         }
     }
@@ -127,7 +128,8 @@ impl MouseYieldDetector {
     pub fn new(threshold_pt: f64, window_ms: u64) -> Self {
         Self {
             threshold: threshold_pt,
-            window_ns: window_ms * 1_000_000,
+            // Saturating: a huge window means "any interval", not a wrapped small one.
+            window_ns: window_ms.saturating_mul(1_000_000),
             samples: VecDeque::new(),
         }
     }
@@ -197,8 +199,10 @@ pub struct KillRecord {
 /// fuse, the release or the cancellation can ask why.
 pub struct KillSwitch {
     input: Arc<SafeInput>,
-    latched: AtomicBool,
     token: Mutex<CancellationToken>,
+    /// Also serializes latching (fusing input) with re-arming: the switch is
+    /// latched exactly while input is fused, one state that no interleaving
+    /// of a stop and a re-arm can split.
     cause: Mutex<Option<AbortCause>>,
     last: Mutex<Option<KillRecord>>,
 }
@@ -215,7 +219,6 @@ impl KillSwitch {
     pub fn new(input: Arc<SafeInput>) -> Arc<Self> {
         Arc::new(Self {
             input,
-            latched: AtomicBool::new(false),
             token: Mutex::new(CancellationToken::new()),
             cause: Mutex::new(None),
             last: Mutex::new(None),
@@ -227,8 +230,9 @@ impl KillSwitch {
         self.token.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Stopped by a human until a human re-arms: input is fused.
     pub fn is_latched(&self) -> bool {
-        self.latched.load(Ordering::SeqCst)
+        self.input.is_fused()
     }
 
     fn trigger(&self, cause: AbortCause, latching: bool) -> KillRecord {
@@ -243,16 +247,16 @@ impl KillSwitch {
             if latching || !self.is_latched() {
                 *why = Some(cause);
             }
+            // Latch by fusing, under the lock a re-arm takes: a re-arm
+            // lands wholly before this or wholly after.
             if latching {
-                self.latched.store(true, Ordering::SeqCst);
+                self.input.fuse();
             }
         }
-        // Release next: physical safety does not wait for the runner.
-        let release = if latching {
-            self.input.emergency_release()
-        } else {
-            self.input.release_held()
-        };
+        // Release next: physical safety does not wait for the runner. A
+        // re-arm during the release finds the switch latched and input
+        // fused, and leaves both clear.
+        let release = self.input.release_held();
         // The whole record before the cancellation: whoever waits on the
         // token reads what was released.
         let record = KillRecord {
@@ -280,10 +284,12 @@ impl KillSwitch {
         self.trigger(cause, false)
     }
 
-    /// Human re-arm after a panic.
+    /// Human re-arm after a panic: input works again and the stop's cause
+    /// is spent.
     pub fn rearm(&self) {
-        self.latched.store(false, Ordering::SeqCst);
+        let mut why = self.cause.lock().unwrap_or_else(|e| e.into_inner());
         self.input.rearm();
+        *why = None;
     }
 
     /// What the latest trigger did: its own cause, and what it released.
@@ -516,6 +522,19 @@ mod tests {
         assert!(d.on_event(&mv(40.0, 0.0, 80)));
     }
 
+    #[test]
+    fn a_huge_window_saturates_instead_of_wrapping() {
+        // 2^64 / 1e6 ms: the product wrapped to a few nanoseconds, so a
+        // second press 100 ms later fell outside a "forever" window.
+        let window_ms = u64::MAX / 1_000_000 + 1;
+        let mut esc = EscDetector::new(window_ms);
+        assert!(!esc.on_event(&key(ESC, 0, false)));
+        assert!(esc.on_event(&key(ESC, 100, false)));
+        let mut d = MouseYieldDetector::new(25.0, window_ms);
+        d.on_event(&mv(0.0, 0.0, 0));
+        assert!(d.on_event(&mv(40.0, 0.0, 10_000)));
+    }
+
     type Rig = (
         Arc<RecordingInput>,
         Arc<SafeInput>,
@@ -661,6 +680,47 @@ mod tests {
         assert_eq!(record.cause, AbortCause::DoubleEscape);
         assert_eq!(record.release.buttons.len(), 1);
         assert!(token.is_cancelled());
+    }
+
+    #[test]
+    fn a_rearm_during_a_stops_release_leaves_one_consistent_state() {
+        // Before, the switch latched and then fused input in two steps: a
+        // re-arm between them left it unlatched with input fused, a wedge
+        // that the UI's "re-arm if latched" never cleared. Now the latch is
+        // the fuse, set and cleared under one lock.
+        let (releasing, began) = std::sync::mpsc::channel();
+        let (open, gate) = std::sync::mpsc::channel();
+        let input = Arc::new(SafeInput::new(Arc::new(GatedRelease {
+            rec: RecordingInput::default(),
+            releasing,
+            gate: Mutex::new(gate),
+        })));
+        let kill = KillSwitch::new(input.clone());
+        input
+            .mouse_down(MouseButton::Left, Point::new(1.0, 1.0), 1, Modifiers::NONE)
+            .unwrap();
+        let k = kill.clone();
+        let firing = std::thread::spawn(move || k.panic(AbortCause::DoubleEscape));
+        began
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the switch began to release the button");
+        assert!(kill.is_latched() && input.is_fused());
+        // The human re-arms while the release is still under way: it does
+        // not wait for the release, and it takes effect.
+        kill.rearm();
+        assert!(!kill.is_latched() && !input.is_fused());
+        assert_eq!(kill.cause(), None, "the stop's cause is spent");
+        open.send(()).unwrap();
+        let record = firing.join().unwrap();
+        assert_eq!(record.release.buttons.len(), 1);
+        // The finished release did not fuse input again behind the re-arm.
+        assert!(!kill.is_latched() && !input.is_fused());
+        assert!(input.key_down(Key::Char('x'), KeyDest::Hid).is_ok());
+        // And whatever fuses input latches the switch: one state.
+        input.emergency_release();
+        assert!(kill.is_latched());
+        kill.rearm();
+        assert!(!input.is_fused());
     }
 
     #[test]

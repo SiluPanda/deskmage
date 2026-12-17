@@ -690,3 +690,100 @@ fn a_secret_that_would_be_written_down_stops_the_recording() {
     r.batch(&b, &res, None, None);
     assert_eq!(r.finish("save").unwrap_err(), RecordError::KeepsSecret);
 }
+
+#[test]
+fn a_secret_in_an_address_becomes_a_parameter() {
+    let key = "AIzaSyA1234567890abcdefghijklmnopqrstuv";
+    let token = "a8f5f167f44f4964e6c998dee827110c";
+    let mut r = Recorder::new("open the map");
+    let (b, res) = ran(vec![(
+        Action::Navigate {
+            url: format!("https://maps.example.com/embed?key={key}&q=rome#access_token={token}"),
+        },
+        None,
+    )]);
+    r.batch(&b, &res, None, None);
+    let p = r.finish("map").unwrap();
+    let json = serde_json::to_string(&p).unwrap();
+    assert!(!json.contains(key) && !json.contains(token), "{json}");
+    assert_eq!(
+        p.steps[0].action,
+        Action::Navigate {
+            url: "https://maps.example.com/embed?key={google_api_key}&q=rome#access_token={access_token}"
+                .into()
+        }
+    );
+    let named: Vec<(&str, bool)> = p
+        .params
+        .iter()
+        .map(|q| (q.name.as_str(), q.secret))
+        .collect();
+    assert_eq!(named, [("google_api_key", true), ("access_token", true)]);
+    assert!(p.params.iter().all(|q| q.example.is_none()));
+    // An ID in an address is not a secret.
+    let mut r = Recorder::new("open the doc");
+    let doc = "https://docs.example.com/document/d/1aBcD3fGhIjKlMnOpQrStUvWxYz0123456789/edit";
+    let (b, res) = ran(vec![(Action::Navigate { url: doc.into() }, None)]);
+    r.batch(&b, &res, None, None);
+    let p = r.finish("doc").unwrap();
+    assert_eq!(p.steps[0].action, Action::Navigate { url: doc.into() });
+    assert!(p.params.is_empty());
+}
+
+#[test]
+fn a_known_secret_or_card_anywhere_else_stops_the_recording() {
+    use crate::shadow::ToolCall;
+    let write = |text: &str| -> Action {
+        let tool: ToolCall = serde_json::from_value(serde_json::json!({
+            "name": "write_file", "path": "notes.txt", "text": text
+        }))
+        .unwrap();
+        Action::Tool { tool }
+    };
+    for (goal, action) in [
+        (
+            "save the key",
+            write("KEY=sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz012345"),
+        ),
+        ("save the card", write("card: 4111 1111 1111 1111")),
+        (
+            "save the key file",
+            write("-----BEGIN OPENSSH PRIVATE KEY-----\nb3Blbn\n"),
+        ),
+        (
+            "use ghp_0123456789abcdefghijklmnopqrstuvwxyzAB to push",
+            write("pushed"),
+        ),
+    ] {
+        let mut r = Recorder::new(goal);
+        let (b, res) = ran(vec![(action, None)]);
+        r.batch(&b, &res, None, None);
+        assert_eq!(
+            r.finish("leak").unwrap_err(),
+            RecordError::KeepsSecret,
+            "{goal}"
+        );
+    }
+}
+
+#[test]
+fn a_short_secret_never_lands_inside_another_parameters_slot() {
+    let mut r = Recorder::new("book flights to rome");
+    let field = acted("text_field", "Field 123");
+    let pin = ActedOn {
+        secret: true,
+        ..acted("secure_text_field", "PIN")
+    };
+    let (b, res) = ran(vec![
+        (click(Target::label("Field 123")), Some(field.clone())),
+        (typing("flights to rome"), Some(field)),
+        (click(Target::label("PIN")), Some(pin.clone())),
+        (typing("123"), Some(pin)),
+    ]);
+    r.batch(&b, &res, None, None);
+    let p = r.finish("flights").unwrap();
+    assert_eq!(p.goal, "book {field_123}");
+    assert_eq!(p.steps[1].action, typing("{field_123}"));
+    assert_eq!(p.steps[3].action, typing("{pin}"));
+    assert!(p.validate().is_ok());
+}

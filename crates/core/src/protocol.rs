@@ -27,7 +27,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use tokio::sync::mpsc;
 
 use crate::action::{Action, Batch};
-use crate::runner::{BatchCancel, BatchEvent, BatchResult, Engine};
+use crate::runner::{BatchCancel, BatchEvent, BatchResult, Engine, StepError};
 use crate::snapshot::Snapshot;
 
 pub const PROTOCOL_MAJOR: u16 = 1;
@@ -427,6 +427,9 @@ where
                                 text,
                             },
                         )
+                    }
+                    Err(e @ StepError::Busy) => {
+                        ServerEnvelope::error(Some(id), ErrorCode::Busy, e.to_string())
                     }
                     Err(e) => {
                         ServerEnvelope::error(Some(id), ErrorCode::ObserveFailed, e.to_string())

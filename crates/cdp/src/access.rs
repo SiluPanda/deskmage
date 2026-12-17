@@ -35,6 +35,7 @@ use std::time::Duration;
 
 use futures_util::future::join_all;
 use opendive_core::events::EventRouter;
+use opendive_core::firewall::{autocomplete_credential, autocomplete_payment};
 use opendive_core::geometry::{Point, Rect};
 use opendive_core::keys::KeyCombo;
 use opendive_core::platform::{
@@ -317,8 +318,14 @@ impl DomFacts {
         f
     }
 
+    /// A field whose value is never read or shown: a password, or one the
+    /// page marks as holding a one-time code or card details.
     fn secure(&self) -> bool {
         self.input_type.as_deref() == Some("password")
+            || self
+                .autocomplete
+                .as_deref()
+                .is_some_and(|a| autocomplete_credential(a) || autocomplete_payment(a))
     }
 }
 
@@ -1247,6 +1254,22 @@ mod tests {
             !area.secure(),
             "only <input type=password> is a password field"
         );
+        // A text input the page marks as a one-time code or a card field is
+        // secure too: its value is dropped and its pixels masked.
+        for (autocomplete, secure) in [
+            ("one-time-code", true),
+            ("billing cc-number", true),
+            ("cc-csc", true),
+            ("section-a new-password", true),
+            ("username", false),
+            ("off", false),
+        ] {
+            let f = DomFacts::parse(&json!({"node": {
+                "nodeName": "INPUT",
+                "attributes": ["type", "text", "autocomplete", autocomplete]
+            }}));
+            assert_eq!(f.secure(), secure, "{autocomplete}");
+        }
     }
 
     #[test]

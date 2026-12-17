@@ -49,6 +49,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
+use tokio_util::sync::CancellationToken;
 
 pub use glob::{glob_match, glob_valid};
 pub use paths::{RESERVED, credentials_kind};
@@ -491,6 +492,10 @@ pub enum ToolError {
     Changed(String),
     #[error("nothing to undo")]
     NothingToUndo,
+    /// Its batch was stopped: a command was killed (with everything it
+    /// started) before it ended, or a copy ended at its next chunk.
+    #[error("stopped before it finished")]
+    Cancelled,
 }
 
 /// The workspace and its tools: one per engine.
@@ -570,11 +575,16 @@ impl ShadowTools {
     }
 
     /// Run `call`, first checking that its facts are still `checked` (what
-    /// the firewall judged and a human may have approved).
+    /// the firewall judged and a human may have approved). Once `stop` is
+    /// cancelled, a command is killed with everything it started and
+    /// reaped, and a copy ends at its next chunk: [`ToolError::Cancelled`]
+    /// (the other tools are bounded, and end as they would have). Nothing
+    /// runs on after this returns.
     pub async fn run(
         self: &Arc<Self>,
         call: &ToolCall,
         checked: &ToolFacts,
+        stop: &CancellationToken,
     ) -> Result<Value, ToolError> {
         if let ToolCall::Shell {
             command,
@@ -591,26 +601,40 @@ impl ShadowTools {
                 command,
                 *network,
                 limit,
+                stop,
             )
             .await;
         }
         let me = self.clone();
         let call = call.clone();
         let checked = checked.clone();
-        tokio::task::spawn_blocking(move || {
+        let token = stop.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            // What runs is what was judged: the same places, each the same
+            // (a new one, as a rename's new name or an undo's, counts).
             let now = me.inspect_now(&call)?;
-            if let Some(f) = now
-                .paths
-                .iter()
-                .zip(&checked.paths)
-                .find(|(a, b)| a.shown != b.shown || a.inside != b.inside)
-            {
-                return Err(ToolError::Changed(f.0.shown.clone()));
+            if now != checked {
+                let changed = now
+                    .paths
+                    .iter()
+                    .zip(&checked.paths)
+                    .find(|(a, b)| a != b)
+                    .map(|(a, _)| a)
+                    .or_else(|| now.paths.get(checked.paths.len()))
+                    .or_else(|| checked.paths.get(now.paths.len()))
+                    .map_or_else(|| call.name().to_string(), |f| f.shown.clone());
+                return Err(ToolError::Changed(changed));
             }
-            me.execute(&call)
+            me.execute(&call, token)
         })
         .await
-        .unwrap_or_else(|e| Err(ToolError::Invalid(format!("the tool task failed: {e}"))))
+        .unwrap_or_else(|e| Err(ToolError::Invalid(format!("the tool task failed: {e}"))));
+        // A call that ended in an error after the stop ended because of it;
+        // one that finished anyway reports what it did.
+        match out {
+            Err(_) if stop.is_cancelled() => Err(ToolError::Cancelled),
+            out => out,
+        }
     }
 }
 

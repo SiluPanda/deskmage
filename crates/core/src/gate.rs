@@ -7,16 +7,19 @@
 //! that produces an approval: a model cannot approve its own Red actions.
 //!
 //! An approval is bound to the exact request: its id and a [`Fingerprint`]
-//! of the canonical action, the live target identity *and geometry*, and the
-//! app/page context. After approval the runner re-reads the target; if
-//! anything changed (the element moved, its label changed, a different page
-//! loaded) the fingerprint no longer matches and the action is not executed.
+//! of the canonical action, the live target identity *and geometry*, the
+//! app/page context, and the [`Scene`] the step lands in (the app in front,
+//! the focused field, the drop target, a terminal's line). After approval
+//! the runner reads all of it again; if anything changed (the element
+//! moved, its label changed, a different page loaded, another app came
+//! forward, the terminal's line changed) the fingerprint no longer matches
+//! and the action is not executed.
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 use crate::action::Action;
-use crate::firewall::Verdict;
+use crate::firewall::{TerminalLine, Verdict};
 use crate::geometry::Rect;
 use crate::snapshot::{AppContext, ElementSource};
 
@@ -54,12 +57,38 @@ impl TargetIdentity {
     }
 }
 
+/// Where a step lands besides its target, as the firewall judged it. Each
+/// part is set only when the step depends on it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Scene {
+    /// The app in front (pid, bundle id, page): keys and text without a
+    /// target, a navigation, and Drive-mode input go there.
+    pub front: Option<(Option<i32>, Option<String>, Option<String>)>,
+    /// Keys and text without a target: the element that has focus.
+    pub focused: Option<TargetIdentity>,
+    /// A drag: the element it drops on.
+    pub drop: Option<TargetIdentity>,
+    /// A terminal: the line a Return runs.
+    pub terminal: Option<TerminalLine>,
+}
+
+impl Scene {
+    pub fn app(app: &AppContext) -> (Option<i32>, Option<String>, Option<String>) {
+        (app.pid, app.bundle_id.clone(), app.url.clone())
+    }
+}
+
 /// Canonical bytes of what the human is asked to approve.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Fingerprint(Vec<u8>);
 
 impl Fingerprint {
-    pub fn of(action: &Action, target: Option<&TargetIdentity>, app: &AppContext) -> Self {
+    pub fn of(
+        action: &Action,
+        target: Option<&TargetIdentity>,
+        app: &AppContext,
+        scene: &Scene,
+    ) -> Self {
         // serde_json's default map is ordered, so this encoding is canonical.
         let v = serde_json::json!({
             "action": action,
@@ -67,6 +96,7 @@ impl Fingerprint {
             "bundle": app.bundle_id,
             "pid": app.pid,
             "url": app.url,
+            "scene": scene,
         });
         Self(serde_json::to_vec(&v).expect("serializing plain data cannot fail"))
     }
@@ -306,7 +336,7 @@ mod tests {
             id,
             batch_id: "b".into(),
             step: 0,
-            fingerprint: Fingerprint::of(&action, Some(&t), &app),
+            fingerprint: Fingerprint::of(&action, Some(&t), &app, &Scene::default()),
             action,
             summary: String::new(),
             verdict: Verdict::default(),

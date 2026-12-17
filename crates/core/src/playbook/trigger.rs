@@ -82,7 +82,7 @@ pub fn match_trigger(trigger: &str, request: &str) -> Option<Args> {
         return None;
     }
     let mut got: Vec<(String, usize, usize)> = Vec::new();
-    if !go(&toks, &words, 0, &mut got) {
+    if !Matcher::new(&toks, &words).go(0, 0, &mut got) {
         return None;
     }
     let mut args = Args::new();
@@ -103,44 +103,99 @@ pub fn match_trigger(trigger: &str, request: &str) -> Option<Args> {
     Some(args)
 }
 
-/// Match `toks` against `words[at..]`, each parameter taking the fewest
-/// words that let the rest match. A parameter used twice must be given
-/// the same words twice.
-fn go(
-    toks: &[Tok],
-    words: &[(&str, String)],
-    at: usize,
-    got: &mut Vec<(String, usize, usize)>,
-) -> bool {
-    let Some(t) = toks.first() else {
-        return at == words.len();
-    };
-    match t {
-        Tok::Word(w) => {
-            words.get(at).is_some_and(|(_, n)| n == w) && go(&toks[1..], words, at + 1, got)
+/// The most steps a match may take: far more than any trigger of up to
+/// [`MAX_WORDS`] tokens needs (each start is tried once per place), so
+/// only a pathological trigger with repeated parameters reaches it, and
+/// then it does not match.
+const MAX_STEPS: usize = 1_000_000;
+
+/// A place in a match: the token, the word, and the words given to the
+/// parameters the rest repeats (on which whether it matches depends).
+type Start = (usize, usize, Vec<(usize, usize)>);
+
+/// Matching `toks` against `words`, remembering what cannot match.
+struct Matcher<'a> {
+    toks: &'a [Tok],
+    words: &'a [(&'a str, String)],
+    /// Starts that cannot match.
+    failed: std::collections::HashSet<Start>,
+    steps: usize,
+}
+
+impl<'a> Matcher<'a> {
+    fn new(toks: &'a [Tok], words: &'a [(&'a str, String)]) -> Self {
+        Matcher {
+            toks,
+            words,
+            failed: std::collections::HashSet::new(),
+            steps: 0,
         }
-        Tok::Slot(name) => {
-            let earlier = got.iter().find(|(n, _, _)| n == name).map(|(_, a, b)| {
-                words[*a..*b]
-                    .iter()
-                    .map(|(_, n)| n.clone())
-                    .collect::<Vec<_>>()
-            });
-            for end in at + 1..=words.len() {
-                if let Some(e) = &earlier {
-                    let now: Vec<String> = words[at..end].iter().map(|(_, n)| n.clone()).collect();
-                    if &now != e {
-                        continue;
-                    }
-                }
-                got.push((name.clone(), at, end));
-                if go(&toks[1..], words, end, got) {
-                    return true;
-                }
-                got.pop();
+    }
+
+    /// Match `toks[ti..]` against `words[at..]`, each parameter taking
+    /// the fewest words that let the rest match. A parameter used twice
+    /// must be given the same words twice. Each start is worked out once,
+    /// so a trigger of many parameters cannot take exponential time.
+    fn go(&mut self, ti: usize, at: usize, got: &mut Vec<(String, usize, usize)>) -> bool {
+        let Some(t) = self.toks.get(ti) else {
+            return at == self.words.len();
+        };
+        self.steps += 1;
+        // Every token takes at least one word.
+        if self.steps > MAX_STEPS || self.toks.len() - ti > self.words.len() - at {
+            return false;
+        }
+        let key: Start = (
+            ti,
+            at,
+            self.toks[ti..]
+                .iter()
+                .filter_map(|t| match t {
+                    Tok::Slot(n) => got
+                        .iter()
+                        .find(|(g, _, _)| g == n)
+                        .map(|(_, a, b)| (*a, *b)),
+                    Tok::Word(_) => None,
+                })
+                .collect::<Vec<_>>(),
+        );
+        if self.failed.contains(&key) {
+            return false;
+        }
+        let matched = match t {
+            Tok::Word(w) => {
+                self.words.get(at).is_some_and(|(_, n)| n == w) && self.go(ti + 1, at + 1, got)
             }
-            false
+            Tok::Slot(name) => {
+                let earlier = got.iter().find(|(n, _, _)| n == name).map(|(_, a, b)| {
+                    self.words[*a..*b]
+                        .iter()
+                        .map(|(_, n)| n.clone())
+                        .collect::<Vec<_>>()
+                });
+                let mut found = false;
+                for end in at + 1..=self.words.len() {
+                    if let Some(e) = &earlier {
+                        let now: Vec<String> =
+                            self.words[at..end].iter().map(|(_, n)| n.clone()).collect();
+                        if &now != e {
+                            continue;
+                        }
+                    }
+                    got.push((name.clone(), at, end));
+                    if self.go(ti + 1, end, got) {
+                        found = true;
+                        break;
+                    }
+                    got.pop();
+                }
+                found
+            }
+        };
+        if !matched {
+            self.failed.insert(key);
         }
+        matched
     }
 }
 
@@ -159,6 +214,30 @@ mod tests {
                 .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
                 .collect(),
         )
+    }
+
+    /// Sixteen parameters, each followed by the same word, against a
+    /// request of that word only: every split was tried again and again
+    /// (more than 10^12 of them). Remembering what cannot match bounds
+    /// the steps by the tokens times the words.
+    #[test]
+    fn a_trigger_of_many_parameters_fails_in_few_steps() {
+        let mut trigger: Vec<String> = (1..=16).map(|i| format!("{{p{i}}} a")).collect();
+        trigger.push("b".into());
+        let trigger = trigger.join(" ");
+        let request = vec!["a"; MAX_WORDS].join(" ");
+        let toks = tokens(&trigger).unwrap();
+        let words: Vec<(&str, String)> = request.split_whitespace().map(|w| (w, norm(w))).collect();
+        let mut m = Matcher::new(&toks, &words);
+        assert!(!m.go(0, 0, &mut Vec::new()));
+        let bound = toks.len() * (words.len() + 1) * (words.len() + 1);
+        assert!(m.steps <= bound, "{} steps (bound {bound})", m.steps);
+        assert_eq!(match_trigger(&trigger, &request), None);
+        // The same trigger still matches what it should.
+        let mut ok: Vec<String> = (1..=16).map(|i| format!("w{i} a")).collect();
+        ok.push("b".into());
+        let got = match_trigger(&trigger, &ok.join(" ")).unwrap();
+        assert_eq!(got.get("p16").map(String::as_str), Some("w16"));
     }
 
     #[test]

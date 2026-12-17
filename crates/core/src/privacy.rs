@@ -55,11 +55,18 @@ impl RawFrame {
         data: Vec<u8>,
         region: Rect,
     ) -> Option<Self> {
-        let row = width as usize * format.bytes_per_pixel();
+        // The bytes the last row ends at: a stride or height whose product
+        // does not fit in memory describes no buffer that could hold it.
+        let row = (width as usize).checked_mul(format.bytes_per_pixel());
+        let end = row.and_then(|row| {
+            stride
+                .checked_mul((height as usize).checked_sub(1)?)?
+                .checked_add(row)
+        });
         let ok = width > 0
             && height > 0
-            && stride >= row
-            && data.len() >= stride * (height as usize - 1) + row;
+            && row.is_some_and(|row| stride >= row)
+            && end.is_some_and(|end| data.len() >= end);
         ok.then_some(Self {
             width,
             height,
@@ -359,6 +366,39 @@ pub fn is_password_manager(bundle_id: &str) -> bool {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn dimensions_whose_byte_count_overflows_are_refused() {
+        let region = Rect::new(0.0, 0.0, 1.0, 1.0);
+        // stride × (height − 1) + row wrapped to a tiny length that an
+        // 8-byte buffer seemed to cover.
+        assert!(
+            RawFrame::new(
+                1,
+                3,
+                usize::MAX / 2 + 1,
+                PixelFormat::Luma8,
+                vec![0; 8],
+                region
+            )
+            .is_none()
+        );
+        assert!(RawFrame::new(2, 2, usize::MAX, PixelFormat::Bgra8, vec![0; 8], region).is_none());
+        assert!(
+            RawFrame::new(
+                u32::MAX,
+                1,
+                usize::MAX,
+                PixelFormat::Bgra8,
+                vec![0; 8],
+                region
+            )
+            .is_none()
+        );
+        // An honest frame still fits.
+        assert!(RawFrame::new(2, 2, 8, PixelFormat::Bgra8, vec![0; 16], region).is_some());
+        assert!(RawFrame::new(2, 2, 8, PixelFormat::Bgra8, vec![0; 15], region).is_none());
+    }
 
     fn frame(w: u32, h: u32, format: PixelFormat, region: Rect) -> RawFrame {
         let bpp = format.bytes_per_pixel();

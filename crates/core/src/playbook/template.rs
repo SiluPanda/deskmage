@@ -135,39 +135,48 @@ pub fn form_encode(s: &str) -> String {
 }
 
 /// `s` with each whole-word occurrence of `value` replaced by `{name}`.
-/// `s` is a template, so `value` is looked for as a template too. A word
-/// ends where a letter or digit is next to something else.
+/// `s` is a template: `value` is looked for in its text only, never in a
+/// slot an earlier value made (`{field_123}` keeps its name when `123` is
+/// a value too). A word ends where a letter or digit is next to something
+/// else; a slot's braces are something else.
 pub(super) fn parameterize(s: &str, value: &str, name: &str, whole_word: bool) -> String {
-    let needle = escape(value);
-    if needle.is_empty() {
+    let Ok(parts) = pieces(s) else {
+        return s.to_string();
+    };
+    if value.is_empty() {
         return s.to_string();
     }
     let slot = format!("{{{name}}}");
+    let bounded = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
     let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    let mut prev: Option<char> = None;
-    while let Some(i) = find_ci(rest, &needle) {
-        let before = rest[..i].chars().next_back().or(prev);
-        let after = rest[i + needle.len()..].chars().next();
-        let bounded = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
-        // An escaped brace is two characters: never split one.
-        let in_escape = rest[..i].ends_with('{') && odd_run(&rest[..i], '{');
-        if (!whole_word || (bounded(before) && bounded(after))) && !in_escape {
-            out.push_str(&rest[..i]);
-            out.push_str(&slot);
-        } else {
-            out.push_str(&rest[..i + needle.len()]);
+    for p in parts {
+        let text = match p {
+            Piece::Slot(n) => {
+                out.push('{');
+                out.push_str(n);
+                out.push('}');
+                continue;
+            }
+            Piece::Text(t) => t,
+        };
+        let mut rest = text.as_str();
+        let mut prev: Option<char> = None;
+        while let Some(i) = find_ci(rest, value) {
+            let end = i + value.len();
+            let before = rest[..i].chars().next_back().or(prev);
+            let after = rest[end..].chars().next();
+            if !whole_word || (bounded(before) && bounded(after)) {
+                out.push_str(&escape(&rest[..i]));
+                out.push_str(&slot);
+            } else {
+                out.push_str(&escape(&rest[..end]));
+            }
+            prev = rest[..end].chars().next_back();
+            rest = &rest[end..];
         }
-        prev = rest[..i + needle.len()].chars().next_back();
-        rest = &rest[i + needle.len()..];
+        out.push_str(&escape(rest));
     }
-    out.push_str(rest);
     out
-}
-
-/// Whether `s` ends with an odd run of `c`.
-fn odd_run(s: &str, c: char) -> bool {
-    s.chars().rev().take_while(|&x| x == c).count() % 2 == 1
 }
 
 /// The byte offset of `needle` in `hay`, ignoring ASCII case and, for
@@ -235,6 +244,28 @@ mod tests {
         assert!(matches!(pieces("{}"), Err(TemplateError::BadName(_))));
         assert_eq!(slots("{a} and {b_2}").unwrap(), ["a", "b_2"]);
         assert_eq!(percent_encode("é &+/"), "%C3%A9%20%26%2B%2F");
+    }
+
+    #[test]
+    fn a_value_is_never_looked_for_inside_a_slot() {
+        assert_eq!(
+            parameterize("Book {field_123} now", "123", "pin", false),
+            "Book {field_123} now"
+        );
+        assert_eq!(
+            parameterize("Book {field_123} for 123", "123", "pin", false),
+            "Book {field_123} for {pin}"
+        );
+        assert_eq!(
+            parameterize("{a}x{b}", "x", "c", true),
+            "{a}{c}{b}",
+            "a slot's braces end a word"
+        );
+        // Escaped braces stay escaped around a new slot.
+        assert_eq!(
+            parameterize("{{123}} {n_123}", "123", "pin", false),
+            "{{{pin}}} {n_123}"
+        );
     }
 
     #[test]

@@ -34,10 +34,16 @@ pub struct LumaView<'a> {
 
 impl LumaView<'_> {
     pub fn is_valid(&self) -> bool {
+        // Checked: an overflowing stride × height must not wrap to a small
+        // length that the slice seems to cover.
+        let end = (self.height as usize)
+            .checked_sub(1)
+            .and_then(|rows| self.stride.checked_mul(rows))
+            .and_then(|start| start.checked_add(self.width as usize));
         self.width > 0
             && self.height > 0
             && self.stride >= self.width as usize
-            && self.data.len() >= self.stride * (self.height as usize - 1) + self.width as usize
+            && end.is_some_and(|end| self.data.len() >= end)
     }
 }
 
@@ -600,6 +606,19 @@ mod tests {
             region: Rect::new(0.0, 0.0, f64::from(w), f64::from(h)),
             hints: None,
         }
+    }
+
+    #[test]
+    fn a_view_whose_byte_count_overflows_is_invalid() {
+        let data = [0u8; 8];
+        let mut v = view(&data, 1, 3, 0);
+        v.stride = usize::MAX / 2 + 1;
+        assert!(!v.is_valid());
+        v.stride = usize::MAX;
+        v.height = 2;
+        assert!(!v.is_valid());
+        assert!(view(&data, 4, 2, 0).is_valid());
+        assert!(!view(&data, 4, 3, 0).is_valid());
     }
 
     #[test]

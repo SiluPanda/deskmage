@@ -44,7 +44,7 @@ use crate::firewall::{
 };
 use crate::frame::{BusyConfig, FrameDiffConfig, FramePipeline, TileSet};
 use crate::gate::{
-    ApprovalProof, ConfirmationGate, ConfirmationRequest, Fingerprint, HumanDecision,
+    ApprovalProof, ConfirmationGate, ConfirmationRequest, Fingerprint, HumanDecision, Scene,
     TargetIdentity,
 };
 use crate::geometry::{NormPoint, Point, Rect};
@@ -54,7 +54,7 @@ use crate::keys::{Key, KeyCombo, Modifier, Modifiers, NamedKey};
 use crate::platform::{
     ElementOp, KeyDest, LiveElement, ObserveScope, OcrText, OverlayCommand, PillMode,
     PlatformAccessibility, PlatformAudio, PlatformCapture, PlatformError, PlatformInput,
-    PlatformOverlay, PlatformResult, ReviewCard, StreamHandle, terminal_line_candidates,
+    PlatformOverlay, PlatformResult, ReviewCard, StreamHandle,
 };
 use crate::privacy::{MaskedFrame, SecureFieldMask};
 use crate::shadow::ShadowTools;
@@ -204,6 +204,18 @@ pub enum StepError {
     /// A shadow tool call failed (its message says why).
     #[error("{0}")]
     Tool(String),
+    /// A batch is running: a snapshot taken now would replace the one its
+    /// refs are bound to.
+    #[error("a batch is running; observe once it has ended")]
+    Busy,
+    /// Drive-mode keys go to the frontmost app, and the target's app is not
+    /// it: they would be typed into `front`, judged as `app`.
+    #[error("{app} is not in front: keys sent now would go to {front}")]
+    NotFrontmost { app: String, front: String },
+    /// Drive-mode pointer input lands on whatever is on top, and another
+    /// app's window covers the target's point.
+    #[error("{0} covers the target: a click there would land in it")]
+    Covered(String),
 }
 
 impl StepError {
@@ -229,6 +241,9 @@ impl StepError {
             StepError::Unsupported(_) => "unsupported",
             StepError::ChangedDuringConfirmation => "changed_during_confirmation",
             StepError::Tool(_) => "tool",
+            StepError::Busy => "busy",
+            StepError::NotFrontmost { .. } => "not_frontmost",
+            StepError::Covered(_) => "covered",
         }
     }
 
@@ -240,6 +255,8 @@ impl StepError {
                 | StepError::Shifted(_)
                 | StepError::LabelMismatch { .. }
                 | StepError::ChangedDuringConfirmation
+                | StepError::NotFrontmost { .. }
+                | StepError::Covered(_)
                 | StepError::Platform(PlatformError::ElementGone)
         )
     }
@@ -304,6 +321,14 @@ pub struct StepReport {
 }
 
 /// Whether `app` is the one named: its name or bundle id, in any case.
+/// The same running app: by process when both are known, else by bundle.
+fn same_app(a: &AppContext, b: &AppContext) -> bool {
+    match (a.pid, b.pid) {
+        (Some(x), Some(y)) => x == y,
+        _ => a.bundle_id.is_some() && a.bundle_id == b.bundle_id,
+    }
+}
+
 fn app_is(app: &AppContext, name: &str) -> bool {
     let name = name.trim();
     app.name.trim().eq_ignore_ascii_case(name)
@@ -496,6 +521,24 @@ impl Resolved {
     }
 }
 
+/// What a confirmed step depends on besides its target, so the scene can
+/// be read again after the human approves.
+#[derive(Clone, Copy, Default)]
+struct SceneSpec<'a> {
+    /// The step lands in the app in front.
+    front: bool,
+    /// Keys or text go to the focused element of this source.
+    focus: Option<ElementSource>,
+    /// A terminal: its line is read from the target, else the focused field.
+    terminal: bool,
+    /// A drag's drop target.
+    drop: Option<&'a Resolved>,
+}
+
+fn live_identity(source: ElementSource, l: &LiveElement) -> TargetIdentity {
+    TargetIdentity::new(source, l.identity, l.role.as_str(), &l.label, &l.frame)
+}
+
 /// The engine: one per daemon.
 pub struct Engine {
     registry: Arc<Mutex<SnapshotRegistry>>,
@@ -522,6 +565,10 @@ pub struct Engine {
     /// Source of generated batch ids (`b1`, `b2`, …), unique per engine.
     batch_seq: AtomicU64,
     busy: tokio::sync::Mutex<()>,
+    /// A batch is running. Read and written only under the registry lock,
+    /// so an outside observation is installed wholly before a batch starts
+    /// or refused.
+    batch_running: AtomicBool,
 }
 
 impl std::fmt::Debug for Engine {
@@ -532,15 +579,23 @@ impl std::fmt::Debug for Engine {
     }
 }
 
-/// Resets per-batch flags however the batch ends.
+/// Marks a batch running, and resets per-batch flags however it ends.
 struct ActiveGuard<'a> {
     engine: &'a Engine,
+}
+
+impl<'a> ActiveGuard<'a> {
+    fn new(engine: &'a Engine) -> Self {
+        engine.set_batch_running(true);
+        Self { engine }
+    }
 }
 
 impl Drop for ActiveGuard<'_> {
     fn drop(&mut self) {
         self.engine.router.set_agent_active(false);
         self.engine.pointer_active.store(false, Ordering::SeqCst);
+        self.engine.set_batch_running(false);
     }
 }
 
@@ -709,6 +764,12 @@ impl Run {
             cl.mark_at(c, at);
         }
     }
+
+    fn clear(&self, c: Clock) {
+        if let Some(cl) = &self.clocks {
+            cl.clear(c);
+        }
+    }
 }
 
 enum StepEnd {
@@ -793,6 +854,7 @@ impl Engine {
             confirm_seq: AtomicU64::new(1),
             batch_seq: AtomicU64::new(1),
             busy: tokio::sync::Mutex::new(()),
+            batch_running: AtomicBool::new(false),
         })
     }
 
@@ -912,16 +974,38 @@ impl Engine {
         Ok(parts)
     }
 
-    /// Observe all sources and install a new generation.
+    /// Observe all sources and install a new generation. Refused with
+    /// [`StepError::Busy`] while a batch runs: the new generation would
+    /// make the refs it is acting on stale mid-batch (a batch observes for
+    /// itself with its `observe` step, and when it fails or diverges).
     pub async fn observe(&self) -> Result<Arc<Snapshot>, StepError> {
+        self.observe_as(false).await
+    }
+
+    /// Observe and install for the running batch.
+    async fn observe_now(&self) -> Result<Arc<Snapshot>, StepError> {
+        self.observe_as(true).await
+    }
+
+    async fn observe_as(&self, batch: bool) -> Result<Arc<Snapshot>, StepError> {
+        if !batch && self.batch_running.load(Ordering::SeqCst) {
+            return Err(StepError::Busy);
+        }
         let parts = self.raw_snapshot().await?;
-        let snap = self
-            .registry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        // Checked again where it counts: a batch that started while the
+        // sources were read must not find its refs replaced.
+        if !batch && self.batch_running.load(Ordering::SeqCst) {
+            return Err(StepError::Busy);
+        }
+        registry
             .install(parts)
-            .map_err(|e| StepError::Platform(PlatformError::Backend(e.to_string())))?;
-        Ok(snap)
+            .map_err(|e| StepError::Platform(PlatformError::Backend(e.to_string())))
+    }
+
+    fn set_batch_running(&self, running: bool) {
+        let _registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        self.batch_running.store(running, Ordering::SeqCst);
     }
 
     /// A screenshot of `region` for a model, masked with every secure
@@ -1166,6 +1250,21 @@ impl Engine {
             }
         }
         (self.primary_source, None)
+    }
+
+    /// [`Self::resolve`], or `None` once the batch is stopped (the wait for
+    /// a grounding model's answer is dropped with it).
+    async fn resolve_until_stopped(
+        &self,
+        run: &mut Run,
+        t: &Target,
+    ) -> Option<Result<Resolved, StepError>> {
+        let stop = run.cancel.clone();
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => None,
+            r = self.resolve(run, t) => Some(r),
+        }
     }
 
     async fn resolve(&self, run: &mut Run, t: &Target) -> Result<Resolved, StepError> {
@@ -1580,12 +1679,53 @@ impl Engine {
 
     async fn terminal_line(&self, field: Option<&LiveElement>) -> TerminalLine {
         match field.and_then(|f| f.value.as_deref()) {
-            Some(buf) => TerminalLine::Known(terminal_line_candidates(buf)),
+            Some(buf) => TerminalLine::read(buf),
             None => TerminalLine::Unknown,
         }
     }
 
     // --------------------------------------------------------------- confirm
+
+    /// Read a step's scene (see [`Scene`]) as it is now. `target_live` is
+    /// the target as just read again, if it has an element.
+    async fn read_scene(
+        &self,
+        spec: &SceneSpec<'_>,
+        target_live: Option<&LiveElement>,
+    ) -> Result<Scene, StepError> {
+        let front = if spec.front {
+            Some(Scene::app(&self.frontmost().await?.0))
+        } else {
+            None
+        };
+        let focused = match spec.focus {
+            Some(src) => self.focused(src).await?.map(|l| (src, l)),
+            None => None,
+        };
+        let drop = match spec.drop.and_then(|d| d.live.as_ref().map(|l| (d, l))) {
+            Some((d, l)) => {
+                let b = self
+                    .backend(d.source)
+                    .ok_or(StepError::NoBackend(d.source))?;
+                Some(live_identity(d.source, &b.read_live(l.handle).await?))
+            }
+            None => None,
+        };
+        let terminal = if spec.terminal {
+            Some(
+                self.terminal_line(target_live.or(focused.as_ref().map(|(_, l)| l)))
+                    .await,
+            )
+        } else {
+            None
+        };
+        Ok(Scene {
+            front,
+            focused: focused.map(|(src, l)| live_identity(src, &l)),
+            drop,
+            terminal,
+        })
+    }
 
     #[allow(clippy::too_many_arguments)]
     async fn confirm(
@@ -1597,12 +1737,18 @@ impl Engine {
         target: Option<&Resolved>,
         app: &AppContext,
         summary: Option<String>,
+        spec: SceneSpec<'_>,
+        scene: Scene,
     ) -> Result<bool, StepEnd> {
         let id = self.confirm_seq.fetch_add(1, Ordering::SeqCst);
         let summary =
             summary.unwrap_or_else(|| describe(action, target.and_then(|t| t.live.as_ref()), app));
-        let fingerprint =
-            Fingerprint::of(action, target.and_then(Resolved::identity).as_ref(), app);
+        let fingerprint = Fingerprint::of(
+            action,
+            target.and_then(Resolved::identity).as_ref(),
+            app,
+            &scene,
+        );
         let req = ConfirmationRequest {
             id,
             batch_id: run.id.clone(),
@@ -1683,30 +1829,46 @@ impl Engine {
         if !approved {
             return Ok(false);
         }
-        // Re-read the target: the approval covers exactly what was shown.
-        if let Some(t) = target
-            && let Some(live) = &t.live
-        {
-            let Some(backend) = self.backend(t.source) else {
-                return Err(StepEnd::Stop(BatchStatus::Failed {
-                    step: index,
-                    error: StepError::NoBackend(t.source),
-                }));
-            };
-            let now = backend.read_live(live.handle).await.ok();
-            let same = now.as_ref().is_some_and(|n| {
-                let ident =
-                    TargetIdentity::new(t.source, n.identity, n.role.as_str(), &n.label, &n.frame);
-                let fp = Fingerprint::of(action, Some(&ident), &n.app);
-                let proof = ApprovalProof::for_request(&req);
-                proof.matches_fingerprint(&fp)
-            });
-            if !same {
-                return Err(StepEnd::Stop(BatchStatus::Diverged {
-                    step: index,
-                    error: StepError::ChangedDuringConfirmation,
-                }));
+        // Read again all the approval covers: exactly what was shown, where
+        // it lands (the app in front, the focused field, the drop target, a
+        // terminal's line). Anything changed, or gone, voids it.
+        let changed = || {
+            Err(StepEnd::Stop(BatchStatus::Diverged {
+                step: index,
+                error: StepError::ChangedDuringConfirmation,
+            }))
+        };
+        let now = match target.and_then(|t| t.live.as_ref().map(|l| (t, l))) {
+            Some((t, live)) => {
+                let Some(backend) = self.backend(t.source) else {
+                    return Err(StepEnd::Stop(BatchStatus::Failed {
+                        step: index,
+                        error: StepError::NoBackend(t.source),
+                    }));
+                };
+                match backend.read_live(live.handle).await {
+                    Ok(n) => Some((t.source, n)),
+                    Err(_) => return changed(),
+                }
             }
+            None => None,
+        };
+        let Ok(scene_now) = self.read_scene(&spec, now.as_ref().map(|(_, n)| n)).await else {
+            return changed();
+        };
+        let fp = match &now {
+            Some((src, n)) => {
+                Fingerprint::of(action, Some(&live_identity(*src, n)), &n.app, &scene_now)
+            }
+            None => Fingerprint::of(
+                action,
+                target.and_then(Resolved::identity).as_ref(),
+                app,
+                &scene_now,
+            ),
+        };
+        if !ApprovalProof::for_request(&req).matches_fingerprint(&fp) {
+            return changed();
         }
         Ok(true)
     }
@@ -2097,6 +2259,56 @@ impl Engine {
         result
     }
 
+    /// Is another app's window on top at `t`'s point (one that opened over
+    /// the target, or came up while a human reviewed the step)? Only an
+    /// element of a known other process counts: no answer, or our own
+    /// overlay, is no evidence.
+    async fn covered(&self, t: &Resolved) -> Option<StepError> {
+        let want = t.live.as_ref()?.app.pid?;
+        let hit = self.primary.hit_test(t.point).await.ok().flatten()?;
+        let got = hit.app.pid?;
+        let ours = i32::try_from(std::process::id()).ok();
+        (got != want && Some(got) != ours).then_some(StepError::Covered(hit.app.name))
+    }
+
+    /// Wait, on accessibility events (never a timer), until `want` is the
+    /// frontmost app, for at most the app activation timeout. `Ok` with it
+    /// once it is in front; `Err` with the app that stayed in front.
+    async fn wait_frontmost(
+        &self,
+        run: &Run,
+        want: &AppContext,
+    ) -> Result<Result<AppContext, AppContext>, StepEnd> {
+        use tokio::sync::broadcast::error::RecvError;
+        let fail = |e: StepError| {
+            StepEnd::Stop(BatchStatus::Failed {
+                step: run.steps.len(),
+                error: e,
+            })
+        };
+        // Subscribe before looking: an activation between the two is seen.
+        let mut rx = self.router.bus().subscribe();
+        let deadline = Instant::now() + self.cfg.app_activation_timeout;
+        loop {
+            let (front, _) = self.frontmost().await.map_err(fail)?;
+            if same_app(want, &front) {
+                return Ok(Ok(front));
+            }
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = run.cancel.cancelled() => return Err(StepEnd::Stop(BatchStatus::Aborted { cause: self.abort_cause(run) })),
+                    ev = rx.recv() => match ev {
+                        Ok(UiEvent { kind: UiEventKind::Ax { .. }, .. }) | Err(RecvError::Lagged(_)) => break,
+                        Ok(_) => {}
+                        Err(RecvError::Closed) => return Ok(Err(front)),
+                    },
+                    _ = tokio::time::sleep_until(deadline) => return Ok(Err(front)),
+                }
+            }
+        }
+    }
+
     /// Dispatch one (already approved) action.
     /// Open (or switch to) an app, then wait — on accessibility events,
     /// never a timer — until it is frontmost, so the next step's lookups see
@@ -2187,6 +2399,20 @@ impl Engine {
             self.wait_resumed(run, index).await?;
         }
         let drive = run.mode == ExecMode::Drive;
+        // Drive-mode pointer input lands on whatever is on top at its
+        // point, read last thing before it is sent.
+        if drive {
+            let landing: Vec<&Resolved> = match action {
+                Action::Click { .. } | Action::Scroll { .. } => target.into_iter().collect(),
+                Action::Drag { .. } => target.into_iter().chain(drop_target).collect(),
+                _ => Vec::new(),
+            };
+            for t in landing {
+                if let Some(e) = self.covered(t).await {
+                    return Err(fail(e));
+                }
+            }
+        }
         if let Action::Drag {
             modifiers,
             duration_ms,
@@ -2214,7 +2440,7 @@ impl Engine {
                     "tool steps run through the workspace's tools".into(),
                 )),
                 Action::Observe {} => {
-                    let snap = self.observe().await?;
+                    let snap = self.observe_now().await?;
                     let detail =
                         format!("gen {} · {} elements", snap.generation, snap.elements.len());
                     run.observation = Some(snap);
@@ -2597,7 +2823,17 @@ impl Engine {
                 let app = AppContext::default();
                 let summary = Some(facts.summary(tool));
                 match self
-                    .confirm(run, index, &action, &verdict, None, &app, summary)
+                    .confirm(
+                        run,
+                        index,
+                        &action,
+                        &verdict,
+                        None,
+                        &app,
+                        summary,
+                        SceneSpec::default(),
+                        Scene::default(),
+                    )
                     .await
                 {
                     Ok(true) => {}
@@ -2622,14 +2858,28 @@ impl Engine {
                 );
             }
             let t_dispatch = Instant::now();
-            return match tools.run(tool, &facts).await {
+            return match tools.run(tool, &facts, &run.cancel).await {
                 Ok(out) => {
+                    // A tool's call is its first input event: the pointer
+                    // clock is not left for a later cursor to set after
+                    // the action clock. (It does not touch the UI, so the
+                    // settle after the last UI input still stands.)
                     if action.is_input() {
+                        run.mark_at(Clock::Pointer, t_dispatch);
                         run.mark_at(Clock::Action, t_dispatch);
                     }
                     run.output = Some(out);
                     finish(run, tier, reason, StepOutcome::Done, None);
                     StepEnd::Continue
+                }
+                Err(crate::shadow::ToolError::Cancelled) => {
+                    let cause = self.abort_cause(run);
+                    stop_with(
+                        run,
+                        StepEnd::Stop(BatchStatus::Aborted { cause }),
+                        tier,
+                        reason,
+                    )
                 }
                 Err(e) => {
                     if let crate::shadow::ToolError::Timeout(partial) = &e {
@@ -2640,32 +2890,70 @@ impl Engine {
             };
         }
 
-        // Resolve targets against live state.
+        // Which app and page are in front, asked before any target is
+        // resolved: a page source notices a tab switch when asked, and the
+        // switch voids the old tab's tokens then. Asked after, a token of a
+        // tab the user has left resolved and was acted on first.
+        let (mut front, front_src) = match self.frontmost().await {
+            Ok(f) => f,
+            Err(e) => return stop_with(run, err_end(e), None, String::new()),
+        };
+
+        // Resolve targets against live state. Resolving can wait on a
+        // grounding model; a stop ends the wait.
         let target = match action.target() {
-            Some(t) => match self.resolve(run, t).await {
-                Ok(r) => Some(r),
-                Err(e) => return stop_with(run, err_end(e), None, String::new()),
+            Some(t) => match self.resolve_until_stopped(run, t).await {
+                Some(Ok(r)) => Some(r),
+                Some(Err(e)) => return stop_with(run, err_end(e), None, String::new()),
+                None => {
+                    let cause = self.abort_cause(run);
+                    let end = StepEnd::Stop(BatchStatus::Aborted { cause });
+                    return stop_with(run, end, None, String::new());
+                }
             },
             None => None,
         };
         let drop_target = match &action {
-            Action::Drag { to, .. } => match self.resolve(run, to).await {
-                Ok(r) => Some(r),
-                Err(e) => return stop_with(run, err_end(e), None, String::new()),
+            Action::Drag { to, .. } => match self.resolve_until_stopped(run, to).await {
+                Some(Ok(r)) => Some(r),
+                Some(Err(e)) => return stop_with(run, err_end(e), None, String::new()),
+                None => {
+                    let cause = self.abort_cause(run);
+                    let end = StepEnd::Stop(BatchStatus::Aborted { cause });
+                    return stop_with(run, end, None, String::new());
+                }
             },
             _ => None,
         };
 
         // Context for the firewall: the app the action lands in, the focused
         // field, and (for terminals) the line a Return would execute.
-        let (front, front_src) = match self.frontmost().await {
-            Ok(f) => f,
-            Err(e) => return stop_with(run, err_end(e), None, String::new()),
-        };
         let app = target
             .as_ref()
             .and_then(|t| t.live.as_ref())
             .map_or_else(|| front.clone(), |l| l.app.clone());
+        // Drive-mode keys are posted to the system, which delivers them to
+        // the frontmost app whatever the target: focusing an element does
+        // not bring its app forward. Judged as the target's app, they must
+        // land there. A click a step ago may still be bringing it forward,
+        // so wait for that (on events) before giving up.
+        if run.mode == ExecMode::Drive
+            && matches!(action, Action::Type { .. } | Action::Key { .. })
+            && target.is_some()
+            && !same_app(&app, &front)
+        {
+            match self.wait_frontmost(run, &app).await {
+                Ok(Ok(now)) => front = now,
+                Ok(Err(other)) => {
+                    let e = StepError::NotFrontmost {
+                        app: app.name.clone(),
+                        front: other.name,
+                    };
+                    return stop_with(run, err_end(e), None, String::new());
+                }
+                Err(end) => return stop_with(run, end, None, String::new()),
+            }
+        }
         let focus_source = target.as_ref().map_or(front_src, |t| t.source);
         let needs_focus = matches!(
             action,
@@ -2783,8 +3071,34 @@ impl Engine {
         let reason = verdict.summary();
 
         if verdict.requires_confirmation() {
+            // The approval also binds where the step lands, as judged.
+            let spec = SceneSpec {
+                front: target.is_none() || run.mode == ExecMode::Drive,
+                focus: (needs_focus && target.is_none()).then_some(focus_source),
+                terminal: is_terminal,
+                drop: drop_target.as_ref(),
+            };
+            let scene = Scene {
+                front: spec.front.then(|| Scene::app(&front)),
+                focused: spec
+                    .focus
+                    .and(focused.as_ref())
+                    .map(|l| live_identity(focus_source, l)),
+                drop: drop_target.as_ref().and_then(Resolved::identity),
+                terminal: is_terminal.then(|| terminal_line.clone()),
+            };
             match self
-                .confirm(run, index, &action, &verdict, target.as_ref(), &app, None)
+                .confirm(
+                    run,
+                    index,
+                    &action,
+                    &verdict,
+                    target.as_ref(),
+                    &app,
+                    None,
+                    spec,
+                    scene,
+                )
                 .await
             {
                 Ok(true) => {}
@@ -2830,6 +3144,9 @@ impl Engine {
                     run.since = seq_before;
                     run.inputs += 1;
                     run.settled_since = None;
+                    // A settle seen before this input is not the one after
+                    // the last action.
+                    run.clear(Clock::UiSettled);
                     run.mark_at(Clock::Pointer, t_dispatch);
                     run.mark_at(Clock::Action, t_dispatch);
                 }
@@ -2975,7 +3292,7 @@ impl Engine {
             acted_on: None,
             dropped_on: None,
         };
-        let _guard = ActiveGuard { engine: self };
+        let _guard = ActiveGuard::new(self);
         self.router
             .set_agent_active(mode != ExecMode::Guide && mode != ExecMode::DryRun);
         self.pointer_active
@@ -3040,11 +3357,12 @@ impl Engine {
         }
 
         let (delta, observation) = match &status {
-            BatchStatus::Failed { .. } | BatchStatus::Diverged { .. } => match self.observe().await
-            {
-                Ok(fresh) => (run.start.as_ref().map(|s| diff(s, &fresh)), Some(fresh)),
-                Err(_) => (None, run.observation.take()),
-            },
+            BatchStatus::Failed { .. } | BatchStatus::Diverged { .. } => {
+                match self.observe_now().await {
+                    Ok(fresh) => (run.start.as_ref().map(|s| diff(s, &fresh)), Some(fresh)),
+                    Err(_) => (None, run.observation.take()),
+                }
+            }
             _ => (None, run.observation.take()),
         };
         if matches!(status, BatchStatus::Aborted { .. }) {
@@ -3402,6 +3720,305 @@ mod page_backend_tests {
             .iter()
             .map(|e| (e.source, e.label.as_str()))
             .collect()
+    }
+
+    /// A page source that notices a tab switch the next time it is asked
+    /// which page is in front, and voids every CDP token then (as the
+    /// browser's tab source does). Its elements read and press fine.
+    struct SwitchingTabs {
+        parts: Vec<RawSnapshot>,
+        router: std::sync::OnceLock<Arc<crate::events::EventRouter>>,
+        switched: AtomicBool,
+        pressed: Mutex<Vec<u64>>,
+    }
+
+    impl PlatformAccessibility for SwitchingTabs {
+        fn name(&self) -> &'static str {
+            "tabs"
+        }
+        fn snapshot<'a>(&'a self, scope: &'a ObserveScope) -> PlatformFuture<'a, Vec<RawSnapshot>> {
+            let mine: Vec<RawSnapshot> = self
+                .parts
+                .iter()
+                .filter(|p| scope.pid.is_none() || p.app.pid == scope.pid)
+                .cloned()
+                .collect();
+            Box::pin(async move { Ok(mine) })
+        }
+        fn read_live(&self, h: NativeHandle) -> PlatformFuture<'_, LiveElement> {
+            let e = &self.parts[0].elements[0];
+            let live = LiveElement {
+                role: e.role.clone(),
+                label: e.label.clone(),
+                value: None,
+                frame: e.frame,
+                enabled: true,
+                focused: false,
+                secure: false,
+                parent_label: None,
+                autocomplete: None,
+                input_type: None,
+                identity: h.0,
+                handle: h,
+                app: self.parts[0].app.clone(),
+            };
+            Box::pin(async move { Ok(live) })
+        }
+        fn perform(&self, h: NativeHandle, _: ElementOp) -> PlatformFuture<'_, ()> {
+            self.pressed.lock().unwrap().push(h.0);
+            Box::pin(async { Ok(()) })
+        }
+        fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn hit_test(&self, _: Point) -> PlatformFuture<'_, Option<LiveElement>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn frontmost(&self) -> PlatformFuture<'_, AppContext> {
+            if self.switched.swap(false, Ordering::SeqCst)
+                && let Some(router) = self.router.get()
+            {
+                router.cdp_event(crate::events::ACTIVE_PAGE_CHANGED);
+            }
+            let app = self.parts[0].app.clone();
+            Box::pin(async move { Ok(app) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tab_switch_voids_its_tokens_before_one_is_acted_on() {
+        let tabs = Arc::new(SwitchingTabs {
+            parts: vec![page(7)],
+            router: std::sync::OnceLock::new(),
+            switched: AtomicBool::new(false),
+            pressed: Mutex::default(),
+        });
+        let e = Engine::new(EngineParts {
+            primary: Fixed::new(vec![browser_ax(7)]),
+            primary_source: ElementSource::Ax,
+            extra: vec![(ElementSource::Cdp, tabs.clone())],
+            input: Arc::new(RecordingInput::default()),
+            overlay: None,
+            audio: None,
+            capture: None,
+            tools: None,
+            grounder: None,
+            decisions: None,
+            gate: Arc::new(DenyAllGate),
+            firewall: Firewall::default(),
+            config: EngineConfig::default(),
+        });
+        let _ = tabs.router.set(e.router().clone());
+        let s = e.observe().await.unwrap();
+        let compose = s
+            .elements
+            .iter()
+            .find(|el| el.source == ElementSource::Cdp)
+            .unwrap()
+            .token;
+        // The user switches tabs; the page source learns of it only when
+        // next asked which page is in front.
+        tabs.switched.store(true, Ordering::SeqCst);
+        let press = Action::Press {
+            target: Target::token(compose),
+        };
+        let res = e
+            .run_batch(
+                Batch {
+                    id: None,
+                    mode: ExecMode::Background,
+                    actions: vec![press],
+                },
+                None,
+                None,
+            )
+            .await;
+        assert!(
+            matches!(
+                &res.status,
+                BatchStatus::Diverged {
+                    error: StepError::Token(TokenError::Invalidated { .. }),
+                    ..
+                }
+            ),
+            "{:?}",
+            res.status
+        );
+        assert!(
+            tabs.pressed.lock().unwrap().is_empty(),
+            "acted on the tab the user left"
+        );
+    }
+
+    /// An app's own tree whose hit test reports, at every point, an element
+    /// of the process `on_top` (another app's window over the target).
+    struct Covering {
+        parts: Vec<RawSnapshot>,
+        on_top: Mutex<i32>,
+    }
+
+    impl PlatformAccessibility for Covering {
+        fn name(&self) -> &'static str {
+            "covering"
+        }
+        fn snapshot<'a>(&'a self, _: &'a ObserveScope) -> PlatformFuture<'a, Vec<RawSnapshot>> {
+            let parts = self.parts.clone();
+            Box::pin(async move { Ok(parts) })
+        }
+        fn read_live(&self, h: NativeHandle) -> PlatformFuture<'_, LiveElement> {
+            let app = self.parts[0].app.clone();
+            let found = self.parts[0]
+                .elements
+                .iter()
+                .find(|e| e.handle == h)
+                .map(|e| LiveElement {
+                    role: e.role.clone(),
+                    label: e.label.clone(),
+                    value: None,
+                    frame: e.frame,
+                    enabled: true,
+                    focused: false,
+                    secure: false,
+                    parent_label: None,
+                    autocomplete: None,
+                    input_type: None,
+                    identity: e.identity,
+                    handle: h,
+                    app,
+                });
+            Box::pin(async move { found.ok_or(PlatformError::ElementGone) })
+        }
+        fn perform(&self, _: NativeHandle, _: ElementOp) -> PlatformFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn hit_test(&self, at: Point) -> PlatformFuture<'_, Option<LiveElement>> {
+            let pid = *self.on_top.lock().unwrap();
+            let hit = LiveElement {
+                role: Role::Window,
+                label: "Popup".into(),
+                value: None,
+                frame: Rect::new(at.x - 50.0, at.y - 50.0, 100.0, 100.0),
+                enabled: true,
+                focused: false,
+                secure: false,
+                parent_label: None,
+                autocomplete: None,
+                input_type: None,
+                identity: 999,
+                handle: NativeHandle(999),
+                app: app(if pid == 7 { "Browser" } else { "Popup" }, pid),
+            };
+            Box::pin(async move { Ok(Some(hit)) })
+        }
+        fn frontmost(&self) -> PlatformFuture<'_, AppContext> {
+            let app = self.parts[0].app.clone();
+            Box::pin(async move { Ok(app) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_drive_click_is_not_sent_to_a_window_covering_the_target() {
+        let primary = Arc::new(Covering {
+            parts: vec![browser_ax(7)],
+            on_top: Mutex::new(9),
+        });
+        let input = Arc::new(RecordingInput::default());
+        let e = Engine::new(EngineParts {
+            primary: primary.clone(),
+            primary_source: ElementSource::Ax,
+            extra: Vec::new(),
+            input: input.clone(),
+            overlay: None,
+            audio: None,
+            capture: None,
+            tools: None,
+            grounder: None,
+            decisions: None,
+            gate: Arc::new(DenyAllGate),
+            firewall: Firewall::default(),
+            config: EngineConfig::default(),
+        });
+        let click = |token| Batch {
+            id: None,
+            mode: ExecMode::Drive,
+            actions: vec![Action::Click {
+                target: Target::token(token),
+                button: crate::action::MouseButton::Left,
+                count: 1,
+                modifiers: Vec::new(),
+            }],
+        };
+        let s = e.observe().await.unwrap();
+        let back = s
+            .elements
+            .iter()
+            .find(|el| el.label == "Back")
+            .unwrap()
+            .token;
+        let res = e.run_batch(click(back), None, None).await;
+        match &res.status {
+            BatchStatus::Diverged {
+                error: StepError::Covered(by),
+                ..
+            } => assert_eq!(by, "Popup"),
+            other => panic!("{other:?}"),
+        }
+        assert!(input.posted().is_empty(), "{:?}", input.posted());
+        // With the target's own app on top, the click goes out.
+        *primary.on_top.lock().unwrap() = 7;
+        let s = e.observe().await.unwrap();
+        let back = s
+            .elements
+            .iter()
+            .find(|el| el.label == "Back")
+            .unwrap()
+            .token;
+        let res = e.run_batch(click(back), None, None).await;
+        assert!(res.is_completed(), "{:?}", res.status);
+        assert!(!input.posted().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_outside_observe_is_refused_while_a_batch_runs() {
+        let e = engine(Fixed::new(vec![browser_ax(7)]), Fixed::new(vec![page(7)]));
+        let first = e.observe().await.unwrap();
+        let (tx, rx) = mpsc::channel::<Action>(4);
+        let (etx, mut events) = mpsc::unbounded_channel();
+        let batch = {
+            let e = e.clone();
+            tokio::spawn(async move {
+                e.run_stream_with(
+                    "b".into(),
+                    ExecMode::Background,
+                    rx,
+                    None,
+                    Some(etx),
+                    BatchCancel::new(),
+                )
+                .await
+            })
+        };
+        // The batch's own observe step installs, mid-batch.
+        tx.send(Action::Observe {}).await.unwrap();
+        let Some(BatchEvent::Step(step)) = events.recv().await else {
+            panic!("no step report")
+        };
+        assert_eq!(step.outcome, StepOutcome::Done, "{step:?}");
+        let mid = e.snapshot().unwrap();
+        assert_eq!(mid.generation, first.generation + 1);
+        // While the batch waits for its next action, another client's
+        // observe would make the batch's refs stale: it is refused, and the
+        // batch's generation stays.
+        assert_eq!(e.observe().await.unwrap_err(), StepError::Busy);
+        assert_eq!(StepError::Busy.kind(), "busy");
+        assert_eq!(e.snapshot().unwrap().generation, mid.generation);
+        drop(tx);
+        assert!(batch.await.unwrap().is_completed());
+        // Once it has ended, observing works again.
+        assert_eq!(e.observe().await.unwrap().generation, mid.generation + 1);
     }
 
     #[tokio::test]

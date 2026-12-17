@@ -11,7 +11,19 @@
 //!
 //! * no network, unless the call asked for it;
 //! * no writes outside the workspace (and `/dev/null` and the like);
-//! * nothing under the home folder can be read, except the workspace.
+//! * nothing under the home folder can be read, except the workspace;
+//! * nothing of opendive's own in the workspace (`.opendive/`: undo
+//!   copies, the trash) can be read or changed, but for the command's own
+//!   temporary folder there;
+//! * no service outside the sandbox that would act for it. On macOS the
+//!   profile is closed by default: of the system's services only the
+//!   directory (user and group names) answers, so not LaunchServices
+//!   (`open`), Apple events (`osascript`), the preferences daemon
+//!   (`defaults write`), the keychain, the pasteboard, the screen, audio
+//!   or Spotlight, which would otherwise act with opendive's own
+//!   permissions. On Linux the session's runtime folder (D-Bus, the
+//!   systemd user manager, keyring and agent sockets) and the system bus
+//!   are hidden.
 //!
 //! Every shell command is Red in the firewall either way, so the user
 //! confirms each one. It gets a clean environment (no API keys from
@@ -29,6 +41,7 @@ use std::time::{Duration, Instant};
 use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio_util::sync::CancellationToken;
 
 use super::{MAX_SHELL_OUTPUT, ToolError};
 use crate::firewall::redact_secrets;
@@ -120,12 +133,21 @@ pub fn landlock_available() -> Option<bool> {
 }
 
 /// Bubblewrap's arguments for a command in `root`. Later mounts cover
-/// earlier ones: the whole system read-only, a private `/tmp` and `/dev`, an
-/// empty home (when one is given and the workspace is inside it, not the
-/// other way round), then the workspace, writable; then the empty home is
-/// made read-only, so a write there fails as it does on macOS instead of
-/// vanishing with the sandbox.
-pub(crate) fn bwrap_args(root: &Path, home: Option<&Path>, network: bool) -> Vec<OsString> {
+/// earlier ones; a mount's source is always the real folder, not what an
+/// earlier mount put there, so a workspace under `/tmp` is found under
+/// the private `/tmp`. In order: the whole system read-only, a private
+/// `/tmp` and `/dev`, an empty home (when one is given and the workspace
+/// is inside it, not the other way round), then the workspace, writable;
+/// opendive's own folder in it emptied but for the command's temporary
+/// folder; each of `private` (the session's runtime folder, the system
+/// bus) emptied; then the empty folders are made read-only, so a write
+/// there fails as it does on macOS instead of vanishing with the sandbox.
+pub(crate) fn bwrap_args(
+    root: &Path,
+    home: Option<&Path>,
+    network: bool,
+    private: &[PathBuf],
+) -> Vec<OsString> {
     let mut a: Vec<OsString> = [
         "--die-with-parent",
         "--new-session",
@@ -143,17 +165,32 @@ pub(crate) fn bwrap_args(root: &Path, home: Option<&Path>, network: bool) -> Vec
     .into_iter()
     .map(OsString::from)
     .collect();
+    let mut sealed: Vec<PathBuf> = Vec::new();
     let hidden = home.filter(|h| !h.starts_with(root));
     if let Some(home) = hidden {
         a.push("--tmpfs".into());
         a.push(home.into());
+        sealed.push(home.to_path_buf());
     }
     a.push("--bind".into());
     a.push(root.into());
     a.push(root.into());
-    if let Some(home) = hidden {
+    let own = root.join(super::paths::RESERVED);
+    let tmp = own.join("tmp");
+    a.push("--tmpfs".into());
+    a.push(own.clone().into());
+    a.push("--bind".into());
+    a.push(tmp.clone().into());
+    a.push(tmp.into());
+    sealed.push(own);
+    for p in private {
+        a.push("--tmpfs".into());
+        a.push(p.into());
+        sealed.push(p.clone());
+    }
+    for p in sealed {
         a.push("--remount-ro".into());
-        a.push(home.into());
+        a.push(p.into());
     }
     if !network {
         a.push("--unshare-net".into());
@@ -161,6 +198,32 @@ pub(crate) fn bwrap_args(root: &Path, home: Option<&Path>, network: bool) -> Vec
     a.push("--chdir".into());
     a.push(root.into());
     a
+}
+
+/// The folders of this system that a sandboxed command must not reach
+/// through the files in them (sockets to services that would act for
+/// it): the session's runtime folder (`/run/user/<uid>`, or
+/// `XDG_RUNTIME_DIR`), and the system bus's (`/run/dbus`). Only those
+/// that exist: bubblewrap cannot make a folder in the read-only system.
+#[cfg(target_os = "linux")]
+pub(crate) fn private_runtime_dirs(root: &Path) -> Vec<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(me) = std::fs::metadata("/proc/self") {
+        dirs.push(PathBuf::from(format!("/run/user/{}", me.uid())));
+    }
+    if let Some(d) = std::env::var_os("XDG_RUNTIME_DIR") {
+        dirs.push(PathBuf::from(d));
+    }
+    dirs.push(PathBuf::from("/run/dbus"));
+    let mut out: Vec<PathBuf> = Vec::new();
+    for d in dirs {
+        // Never one that holds the workspace (it would be hidden).
+        if d.is_absolute() && d.is_dir() && !root.starts_with(&d) && !out.contains(&d) {
+            out.push(d);
+        }
+    }
+    out
 }
 
 /// A path as a seatbelt string literal.
@@ -179,28 +242,82 @@ fn literal(p: &Path) -> Result<String, ToolError> {
     ))
 }
 
-/// The seatbelt profile for a command in `root`. Later rules win.
+/// The system services a command may look up: user and group names
+/// (`id`, `whoami`, `git`). Every other service acts outside the sandbox
+/// for whoever asks, with opendive's own permissions.
+const MACH_SERVICES: &[&str] = &[
+    "com.apple.system.opendirectoryd.libinfo",
+    "com.apple.system.opendirectoryd.membership",
+];
+
+/// With the network: name lookups (mDNSResponder) and certificate checks
+/// (trustd, which reads no keychain).
+const NETWORK_MACH_SERVICES: &[&str] = &["com.apple.dnssd.service", "com.apple.trustd.agent"];
+
+/// The seatbelt profile for a command in `root`. It denies by default and
+/// allows what a shell's tools need; later rules win.
 pub(crate) fn seatbelt_profile(
     root: &Path,
     home: Option<&Path>,
     network: bool,
 ) -> Result<String, ToolError> {
+    let own = root.join(super::paths::RESERVED);
+    let tmp = literal(&own.join("tmp"))?;
+    let own = literal(&own)?;
     let root = literal(root)?;
-    let mut p = String::from("(version 1)\n(allow default)\n");
-    if !network {
-        p.push_str("(deny network*)\n");
-    }
-    p.push_str(&format!(
-        "(deny file-write* (require-not (subpath {root})))\n\
-         (allow file-write* (regex #\"^/dev/(null|zero|tty|stdout|stderr|fd/[0-9]+)$\"))\n"
-    ));
+    let services = |names: &[&str]| {
+        names
+            .iter()
+            .map(|n| format!(" (global-name \"{n}\")"))
+            .collect::<String>()
+    };
+    let mut p = String::from(
+        "(version 1)\n\
+         (deny default)\n\
+         ; The shell and what it starts: they signal and inspect only each other.\n\
+         (allow process-fork)\n\
+         (allow process-exec*)\n\
+         (allow signal (target same-sandbox))\n\
+         (allow process-info* (target same-sandbox))\n\
+         (allow sysctl-read)\n\
+         (allow ipc-posix*)\n",
+    );
+    p.push_str(&format!("(allow mach-lookup{})\n", services(MACH_SERVICES)));
+    p.push_str("; The system can be read.\n(allow file-read* file-map-executable)\n");
     if let Some(home) = home {
+        let home = literal(home)?;
         p.push_str(&format!(
-            "(deny file-read-data (subpath {}))\n",
-            literal(home)?
+            "; The home folder cannot, but for its folders' names and sizes.\n\
+             (deny file-read* file-map-executable (subpath {home}))\n\
+             (allow file-read-metadata (subpath {home}))\n"
         ));
     }
-    p.push_str(&format!("(allow file-read-data (subpath {root}))\n"));
+    p.push_str(&format!(
+        "; The workspace is the command's, sockets included.\n\
+         (allow file-read* file-map-executable file-write* file-ioctl \
+         network-bind network-outbound network-inbound (subpath {root}))\n\
+         ; But opendive's own records in it (undo copies, the trash) are not.\n\
+         (deny file-read* file-map-executable file-write* file-ioctl \
+         network-bind network-outbound network-inbound (subpath {own}))\n\
+         (allow file-read-metadata (subpath {own}))\n\
+         ; Its temporary folder there is.\n\
+         (allow file-read* file-map-executable file-write* file-ioctl \
+         network-bind network-outbound network-inbound (subpath {tmp}))\n\
+         (allow file-read* file-write-data file-ioctl (literal \"/dev/null\") \
+         (literal \"/dev/zero\") (literal \"/dev/stdout\") (literal \"/dev/stderr\") \
+         (subpath \"/dev/fd\"))\n"
+    ));
+    if network {
+        p.push_str(&format!(
+            "; The network: addresses, and names looked up; no other local socket.\n\
+             (allow network-outbound (remote ip))\n\
+             (allow network-inbound network-bind (local ip))\n\
+             (allow system-socket)\n\
+             (allow network-outbound (literal \"/private/var/run/mDNSResponder\"))\n\
+             (allow mach-lookup{})\n",
+            services(NETWORK_MACH_SERVICES)
+        ));
+    }
     Ok(p)
 }
 
@@ -304,7 +421,8 @@ impl Drop for Tree {
     }
 }
 
-/// Run `command` with this OS's shell in `root`.
+/// Run `command` with this OS's shell in `root`, for at most `limit`, or
+/// until `stop` is cancelled.
 pub(crate) async fn run(
     sandbox: &Sandbox,
     root: &Path,
@@ -312,6 +430,7 @@ pub(crate) async fn run(
     command: &str,
     network: bool,
     limit: Duration,
+    stop: &CancellationToken,
 ) -> Result<Value, ToolError> {
     let tmp = root.join(super::paths::RESERVED).join("tmp");
     std::fs::create_dir_all(&tmp)
@@ -326,8 +445,12 @@ pub(crate) async fn run(
             c
         }
         Sandbox::Bubblewrap(exe) => {
+            #[cfg(target_os = "linux")]
+            let private = private_runtime_dirs(root);
+            #[cfg(not(target_os = "linux"))]
+            let private: Vec<PathBuf> = Vec::new();
             let mut c = tokio::process::Command::new(exe);
-            c.args(bwrap_args(root, home, network))
+            c.args(bwrap_args(root, home, network, &private))
                 .args(["/bin/sh", "-c"])
                 .arg(command);
             c
@@ -361,7 +484,22 @@ pub(crate) async fn run(
         tree.child.stderr().take().expect("stderr is piped"),
         MAX_SHELL_OUTPUT,
     ));
-    let waited = tokio::time::timeout(limit, tree.child.wait()).await;
+    let waited = tokio::select! {
+        biased;
+        () = stop.cancelled() => None,
+        w = tokio::time::timeout(limit, tree.child.wait()) => Some(w),
+    };
+    let Some(waited) = waited else {
+        // Stopped: the command and everything it started are killed, and
+        // the command reaped, before the step reports. Its output is not
+        // waited for (a process that left the group could hold it open).
+        let _ = tree.child.start_kill();
+        let _ = tree.child.wait().await;
+        tree.ended = true;
+        out.abort();
+        err.abort();
+        return Err(ToolError::Cancelled);
+    };
     let (status, timed_out) = match waited {
         Ok(s) => (
             s.map_err(|e| ToolError::Shell(format!("waiting for the shell: {e}")))?,
@@ -414,35 +552,82 @@ pub(crate) async fn run(
 mod tests {
     use super::*;
 
+    /// (Unix paths: the sandboxes are Unix's.)
+    #[cfg(unix)]
     #[test]
-    fn the_profile_confines_writes_and_reads_and_quotes_paths() {
+    fn the_profile_is_closed_by_default_and_quotes_paths() {
         let p = seatbelt_profile(
             Path::new("/Users/me/work \"q\""),
             Some(Path::new("/Users/me")),
             false,
         )
         .unwrap();
-        assert!(p.contains("(deny network*)"));
-        assert!(p.contains(r#"(deny file-write* (require-not (subpath "/Users/me/work \"q\"")))"#));
-        assert!(p.contains(r#"(deny file-read-data (subpath "/Users/me"))"#));
-        // The workspace is readable again: it comes after the home rule.
-        let deny = p.find("(deny file-read-data").unwrap();
-        let allow = p.find("(allow file-read-data").unwrap();
-        assert!(allow > deny);
+        // Nothing is allowed that is not named.
+        assert!(p.starts_with("(version 1)\n(deny default)\n"), "{p}");
+        assert!(!p.contains("(allow default)"));
+        let at = |rule: &str| p.find(rule).unwrap_or_else(|| panic!("{rule} in\n{p}"));
+        // The home folder cannot be read; the workspace in it can, and is
+        // the only place written; opendive's own folder in it is neither,
+        // but for its temporary folder. Later rules win.
+        let home = at(r#"(deny file-read* file-map-executable (subpath "/Users/me"))"#);
+        let work = at(r#"network-inbound (subpath "/Users/me/work \"q\""))"#);
+        let own = at(r#"network-inbound (subpath "/Users/me/work \"q\"/.opendive"))"#);
+        let tmp = at(r#"network-inbound (subpath "/Users/me/work \"q\"/.opendive/tmp"))"#);
+        assert!(home < work && work < own && own < tmp, "{p}");
+        assert!(p[own..].starts_with("network-inbound"));
+        assert!(p[..own].ends_with("(deny file-read* file-map-executable file-write* file-ioctl network-bind network-outbound "));
+        // No network; of the system's services, only the directory.
+        assert!(!p.contains("(remote ip)") && !p.contains("system-socket"));
+        let looked_up: Vec<&str> = p
+            .match_indices("(global-name \"")
+            .map(|(i, m)| {
+                let rest = &p[i + m.len()..];
+                &rest[..rest.find('"').unwrap()]
+            })
+            .collect();
+        assert_eq!(looked_up, MACH_SERVICES);
+        let open = seatbelt_profile(Path::new("/w"), None, true).unwrap();
+        assert!(open.contains("(allow network-outbound (remote ip))"));
+        assert!(open.contains("(global-name \"com.apple.dnssd.service\")"));
         assert!(
-            !seatbelt_profile(Path::new("/w"), None, true)
-                .unwrap()
-                .contains("network")
+            !open.contains("(allow network-outbound)\n"),
+            "only addresses"
         );
         assert!(seatbelt_profile(Path::new("/w\nx"), None, false).is_err());
     }
 
+    /// The profile compiles, and confines, under this Mac's own sandbox.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_profile_compiles_here() {
+        for network in [false, true] {
+            let p = seatbelt_profile(
+                Path::new("/private/tmp/w"),
+                Some(Path::new("/Users/x")),
+                network,
+            )
+            .unwrap();
+            let out = std::process::Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", &p, "/usr/bin/true"])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}\n{p}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn bubblewrap_hides_home_then_shows_the_workspace_and_cuts_the_network() {
+        let runtime = PathBuf::from("/run/user/1000");
         let a: Vec<String> = bwrap_args(
             Path::new("/home/me/work"),
             Some(Path::new("/home/me")),
             false,
+            std::slice::from_ref(&runtime),
         )
         .iter()
         .map(|s| s.to_string_lossy().into_owned())
@@ -453,25 +638,59 @@ mod tests {
                 .unwrap_or_else(|| panic!("{w:?} in {a:?}"))
         };
         let system = at(&["--ro-bind", "/", "/"]);
+        let tmp = at(&["--tmpfs", "/tmp"]);
         let home = at(&["--tmpfs", "/home/me"]);
         let work = at(&["--bind", "/home/me/work", "/home/me/work"]);
-        let sealed = at(&["--remount-ro", "/home/me"]);
-        // Later mounts cover earlier ones; the home is sealed last.
-        assert!(system < home && home < work && work < sealed, "{a:?}");
+        let own = at(&["--tmpfs", "/home/me/work/.opendive"]);
+        let scratch = at(&[
+            "--bind",
+            "/home/me/work/.opendive/tmp",
+            "/home/me/work/.opendive/tmp",
+        ]);
+        let run = at(&["--tmpfs", "/run/user/1000"]);
+        let sealed = [
+            at(&["--remount-ro", "/home/me"]),
+            at(&["--remount-ro", "/home/me/work/.opendive"]),
+            at(&["--remount-ro", "/run/user/1000"]),
+        ];
+        // Later mounts cover earlier ones (a bind's source is always the
+        // real folder: the private /tmp does not hide a workspace in
+        // /tmp); the emptied folders are sealed last.
+        assert!(
+            system < tmp && tmp < home && home < work && work < own && own < scratch,
+            "{a:?}"
+        );
+        assert!(scratch < run && sealed.iter().all(|s| *s > run), "{a:?}");
         at(&["--unshare-net"]);
         at(&["--die-with-parent"]);
         at(&["--new-session"]);
         assert_eq!(&a[a.len() - 2..], ["--chdir", "/home/me/work"]);
-        let open = bwrap_args(Path::new("/w"), None, true);
+        let open = bwrap_args(Path::new("/w"), None, true, &[]);
         assert!(!open.iter().any(|s| s == "--unshare-net"));
         assert_eq!(
             open.iter().filter(|s| *s == "--tmpfs").count(),
-            1,
-            "only /tmp"
+            2,
+            "only /tmp and /w/.opendive"
         );
         // A workspace that holds the home folder is not hidden by it.
-        let wide = bwrap_args(Path::new("/home"), Some(Path::new("/home/me")), false);
+        let wide = bwrap_args(Path::new("/home"), Some(Path::new("/home/me")), false, &[]);
         assert!(!wide.iter().any(|s| s == "/home/me"), "{wide:?}");
+    }
+
+    /// The runtime folders hidden are those that exist, and never one
+    /// that holds the workspace.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn runtime_folders_are_hidden_when_they_exist() {
+        let dirs = private_runtime_dirs(Path::new("/srv/work"));
+        assert!(dirs.iter().all(|d| d.is_dir()), "{dirs:?}");
+        if Path::new("/run/dbus").is_dir() {
+            assert!(dirs.contains(&PathBuf::from("/run/dbus")), "{dirs:?}");
+            assert!(
+                !private_runtime_dirs(Path::new("/run/dbus/work"))
+                    .contains(&PathBuf::from("/run/dbus"))
+            );
+        }
     }
 
     #[test]

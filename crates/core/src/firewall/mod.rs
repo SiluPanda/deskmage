@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::action::{Action, ExecMode};
 use crate::keys::{Key, KeyCombo, Modifier, Modifiers, NamedKey};
+use crate::platform::terminal_line_candidates;
 use crate::snapshot::{AppContext, Role};
 use normalize::{contains_phrase, label_forms};
 
@@ -167,17 +168,17 @@ impl ElementInfo {
                 .input_type
                 .as_deref()
                 .is_some_and(|t| t.eq_ignore_ascii_case("password"))
-            || self.autocomplete.as_deref().is_some_and(|a| {
-                let a = a.to_ascii_lowercase();
-                a.contains("password") || a.contains("one-time-code")
-            })
+            || self
+                .autocomplete
+                .as_deref()
+                .is_some_and(autocomplete_credential)
     }
 
-    /// A card field (`autocomplete="cc-…"`).
+    /// A card field (`autocomplete="cc-…"`, `"billing cc-number"`).
     pub fn is_payment_field(&self) -> bool {
         self.autocomplete
             .as_deref()
-            .is_some_and(|a| a.to_ascii_lowercase().starts_with("cc-"))
+            .is_some_and(autocomplete_payment)
     }
 
     /// Labels to match: own label, plus the parent's when the element is a
@@ -201,14 +202,132 @@ impl ElementInfo {
     }
 }
 
+/// The tokens of an HTML `autocomplete` value, lowercased: it is a list
+/// (`"section-a billing cc-number"`, `"username webauthn"`).
+fn autocomplete_tokens(a: &str) -> impl Iterator<Item = String> + '_ {
+    a.split_ascii_whitespace().map(str::to_ascii_lowercase)
+}
+
+/// Does an `autocomplete` value name a password or one-time-code field?
+pub fn autocomplete_credential(a: &str) -> bool {
+    autocomplete_tokens(a).any(|t| t.contains("password") || t.contains("one-time-code"))
+}
+
+/// Does an `autocomplete` value name a payment card field (`cc-…`)?
+pub fn autocomplete_payment(a: &str) -> bool {
+    autocomplete_tokens(a).any(|t| t.starts_with("cc-"))
+}
+
 /// What pressing Return in a terminal would execute.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub enum TerminalLine {
     /// The current input line could not be determined.
     Unknown,
     /// Candidate readings of the current input line (e.g. with and without a
     /// guessed prompt prefix). The firewall takes the worst case.
     Known(Vec<String>),
+    /// The current line continues a command begun on an earlier one (after
+    /// a trailing `\`, `|`, `&&`, an open quote or a here-document): the
+    /// shell runs the lines together, and no reading of this line alone is
+    /// what runs.
+    Continued,
+}
+
+impl TerminalLine {
+    /// Read the line a Return would run from a terminal's text.
+    pub fn read(buffer: &str) -> Self {
+        let lines: Vec<&str> = buffer
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        match lines.split_last() {
+            Some((last, before)) if continues(last, before) => Self::Continued,
+            _ => Self::Known(terminal_line_candidates(buffer)),
+        }
+    }
+}
+
+/// zsh's names for what is open, shown in its continuation prompt
+/// (`dquote> `, `pipe pipe> `, `heredoc> `).
+const ZSH_STATES: &[&str] = &[
+    "for",
+    "while",
+    "repeat",
+    "select",
+    "until",
+    "if",
+    "then",
+    "else",
+    "elif",
+    "math",
+    "cond",
+    "cmdor",
+    "cmdand",
+    "pipe",
+    "errpipe",
+    "foreach",
+    "case",
+    "function",
+    "subsh",
+    "cursh",
+    "array",
+    "quote",
+    "dquote",
+    "bquote",
+    "cmdsubst",
+    "mathsubst",
+    "elif-then",
+    "heredoc",
+    "heredocd",
+    "brace",
+    "braceparam",
+    "always",
+];
+
+/// Does `last` (a terminal's last non-empty line) continue a command begun
+/// on an earlier line?
+fn continues(last: &str, before: &[&str]) -> bool {
+    // The line before ends where a shell must read on, whatever the prompt
+    // in front of it: an unescaped `\`, `|`, `||`, `|&` or `&&`.
+    if let Some(prev) = before.last() {
+        let backslashes = prev.chars().rev().take_while(|c| *c == '\\').count();
+        if backslashes % 2 == 1
+            || prev.ends_with('|')
+            || prev.ends_with("&&")
+            || prev.ends_with("|&")
+        {
+            return true;
+        }
+    }
+    // zsh names what is open in its prompt; PowerShell shows `>> `.
+    if let Some(states) = last
+        .split_once("> ")
+        .map(|(s, _)| s)
+        .or_else(|| last.strip_suffix('>'))
+        && !states.is_empty()
+        && states.split(' ').all(|s| ZSH_STATES.contains(&s))
+    {
+        return true;
+    }
+    if last == ">>" || last.starts_with(">> ") {
+        return true;
+    }
+    // bash and sh show a bare `> ` (which might also be someone's PS1): the
+    // line continues if the one that began the run of `> ` lines is open.
+    let ps2 = |l: &str| l == ">" || l.starts_with("> ");
+    if ps2(last) {
+        return before
+            .iter()
+            .rev()
+            .find(|l| !ps2(l))
+            .is_some_and(|opening| {
+                terminal_line_candidates(opening)
+                    .iter()
+                    .any(|c| shell::incomplete(c))
+            });
+    }
+    false
 }
 
 /// Everything the firewall may look at.
@@ -542,18 +661,113 @@ fn bundle_in(app: &AppContext, list: &[&str]) -> bool {
 }
 
 /// `(host, path)` of an http(s) URL, lower-cased; `None` for other schemes.
+/// The host of a web (`http`/`https`) URL and its path, query and
+/// fragment, as a browser and the server read them: parsed by the WHATWG
+/// URL standard that browsers follow (tabs and newlines anywhere dropped,
+/// `\` read as `/`, the host percent-decoded and IDNA-mapped), the host
+/// without the DNS root's trailing dot, the rest percent-decoded; both in
+/// lowercase.
 fn url_parts(url: &str) -> Option<(String, String)> {
-    let lower = url.trim().to_ascii_lowercase();
-    let rest = lower
-        .strip_prefix("https://")
-        .or_else(|| lower.strip_prefix("http://"))?;
-    let (authority, path) = match rest.find(['/', '?', '#']) {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, ""),
-    };
-    let host = authority.rsplit('@').next().unwrap_or(authority);
-    let host = host.split(':').next().unwrap_or(host);
-    Some((host.to_string(), path.to_string()))
+    let u = url::Url::parse(url).ok()?;
+    if !matches!(u.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = host_of(&u)?;
+    let mut rest = u.path().to_string();
+    for (mark, part) in [('?', u.query()), ('#', u.fragment())] {
+        if let Some(part) = part {
+            rest.push(mark);
+            rest.push_str(part);
+        }
+    }
+    Some((host, percent_decoded(&rest).to_lowercase()))
+}
+
+/// A URL's host as hosts are compared: lowercase, without the DNS root's
+/// trailing dot (`discord.com.` is `discord.com`) or an IPv6 address's
+/// brackets.
+pub fn url_host(url: &str) -> Option<String> {
+    host_of(&url::Url::parse(url).ok()?)
+}
+
+fn host_of(u: &url::Url) -> Option<String> {
+    let h = u.host_str()?;
+    let h = h.trim_start_matches('[').trim_end_matches(']');
+    let h = h.trim_end_matches('.');
+    (!h.is_empty()).then(|| h.to_ascii_lowercase())
+}
+
+/// `host` is `domain` or below it (`domain` as a policy writes it).
+fn host_is(host: &str, domain: &str) -> bool {
+    let d = domain.trim_end_matches('.').to_ascii_lowercase();
+    !d.is_empty() && (host == d || host.ends_with(&format!(".{d}")))
+}
+
+/// `s` with `%XX` escapes decoded (invalid UTF-8 replaced): what a server
+/// reads.
+fn percent_decoded(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        match (
+            b[i],
+            b.get(i + 1).copied().and_then(hex),
+            b.get(i + 2).copied().and_then(hex),
+        ) {
+            (b'%', Some(h), Some(l)) => {
+                out.push(u8::try_from(h * 16 + l).unwrap_or(b'?'));
+                i += 3;
+            }
+            (c, _, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The scheme of what may not parse as a URL, read as a browser would
+/// start to: tabs and newlines dropped, controls and spaces around it
+/// trimmed, lowercase.
+fn loose_scheme(url: &str) -> String {
+    let kept: String = url
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    kept.trim_matches(|c: char| c <= ' ')
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// A `data:` URL's media type: what it would show cannot run script (an
+/// image of pixels, plain text, sound, video). Anything else (HTML, SVG,
+/// XML, an unknown or malformed type) is a document that may.
+fn data_is_inert(url: &url::Url) -> bool {
+    let head = url.path().split(',').next().unwrap_or("");
+    let mime = head
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c: char| c.is_ascii_whitespace())
+        .to_ascii_lowercase();
+    const INERT: &[&str] = &[
+        "",
+        "text/plain",
+        "image/png",
+        "image/jpeg",
+        "image/gif",
+        "image/webp",
+        "image/avif",
+        "image/bmp",
+        "image/x-icon",
+        "image/vnd.microsoft.icon",
+    ];
+    INERT.contains(&mime.as_str()) || mime.starts_with("audio/") || mime.starts_with("video/")
 }
 
 impl AppCategories {
@@ -568,8 +782,7 @@ impl AppCategories {
             file_manager: bundle_in(app, FILE_MANAGER_APPS),
         };
         if let Some((host, path)) = app.url.as_deref().and_then(url_parts) {
-            let host_is = |h: &str| host == h || host.ends_with(&format!(".{h}"));
-            if MESSAGING_HOSTS.iter().any(|h| host_is(h)) {
+            if MESSAGING_HOSTS.iter().any(|h| host_is(&host, h)) {
                 c.messaging = true;
             }
             if FINANCE_HOST_WORDS.iter().any(|w| host.contains(w))
@@ -577,11 +790,7 @@ impl AppCategories {
             {
                 c.finance = true;
             }
-            if policy
-                .extra_red_hosts
-                .iter()
-                .any(|h| host_is(&h.to_ascii_lowercase()))
-            {
+            if policy.extra_red_hosts.iter().any(|h| host_is(&host, h)) {
                 c.security_prompt = true;
             }
         }
@@ -931,33 +1140,40 @@ impl Firewall {
                     format!("U+{:04X} typed into a terminal", u32::from(c)),
                 );
             }
-            let segs: Vec<&str> = text.split(['\n', '\r']).collect();
-            if segs.len() > 1 {
-                for (i, seg) in segs[..segs.len() - 1].iter().enumerate() {
-                    let lines: Vec<String> = if i == 0 {
-                        match ctx.terminal_line {
-                            TerminalLine::Unknown => {
-                                v.add(
-                                    RiskTier::Red,
-                                    "unknown_terminal_line",
-                                    "cannot read the current terminal line",
-                                );
-                                vec![(*seg).to_string()]
-                            }
-                            TerminalLine::Known(c) if c.is_empty() => vec![(*seg).to_string()],
-                            TerminalLine::Known(c) => {
-                                c.iter().map(|p| format!("{p}{seg}")).collect()
-                            }
+            // Return and Ctrl+J both end a line for the shell.
+            let typed = text.replace('\r', "\n");
+            match typed.rfind('\n') {
+                // What the shell runs: the line already there, then all
+                // that is typed up to the last newline, read as one script
+                // the way the shell reads it. A quote, a trailing `\`, `|`
+                // or `&&`, or a here-document carries a command across
+                // lines; text after the last newline is not run yet.
+                Some(end) => {
+                    let lines: Vec<String> = match ctx.terminal_line {
+                        TerminalLine::Unknown => {
+                            v.add(
+                                RiskTier::Red,
+                                "unknown_terminal_line",
+                                "cannot read the current terminal line",
+                            );
+                            vec![String::new()]
                         }
-                    } else {
-                        vec![(*seg).to_string()]
+                        TerminalLine::Continued => {
+                            v.add(
+                                RiskTier::Red,
+                                "terminal_continuation",
+                                "the line continues an earlier one the shell runs with it",
+                            );
+                            vec![String::new()]
+                        }
+                        TerminalLine::Known(c) if c.is_empty() => vec![String::new()],
+                        TerminalLine::Known(c) => c.clone(),
                     };
                     for line in lines {
-                        self.shell_line(&line, v);
+                        self.shell_line(&format!("{line}{}", &typed[..end]), v);
                     }
                 }
-            } else {
-                v.add(RiskTier::Yellow, "terminal_typing", "text without newline");
+                None => v.add(RiskTier::Yellow, "terminal_typing", "text without newline"),
             }
         }
         if cats.messaging
@@ -1014,6 +1230,11 @@ impl Firewall {
                     RiskTier::Red,
                     "unknown_terminal_line",
                     "cannot read the current terminal line",
+                ),
+                TerminalLine::Continued => v.add(
+                    RiskTier::Red,
+                    "terminal_continuation",
+                    "the line continues an earlier one the shell runs with it",
                 ),
                 TerminalLine::Known(c) if c.is_empty() => self.shell_line("", v),
                 TerminalLine::Known(c) => {
@@ -1086,9 +1307,13 @@ impl Firewall {
     }
 
     fn navigate(&self, url: &str, v: &mut Verdict) {
-        let lower = url.trim().to_ascii_lowercase();
-        let scheme = lower.split(':').next().unwrap_or("");
-        match scheme {
+        // The scheme as the browser will read it (`java\tscript:` is
+        // `javascript:`).
+        let parsed = url::Url::parse(url).ok();
+        let scheme = parsed
+            .as_ref()
+            .map_or_else(|| loose_scheme(url), |u| u.scheme().to_string());
+        match scheme.as_str() {
             "http" | "https" => {
                 v.add(
                     RiskTier::Green,
@@ -1100,7 +1325,7 @@ impl Firewall {
                         .policy
                         .extra_red_hosts
                         .iter()
-                        .any(|h| host == h.to_ascii_lowercase())
+                        .any(|h| host_is(&host, h))
                 {
                     v.add(RiskTier::Red, "policy_host", host);
                 }
@@ -1108,11 +1333,13 @@ impl Firewall {
             "javascript" | "vbscript" => {
                 v.add(RiskTier::Red, "script_url", "script URLs execute code")
             }
-            "data" if lower.contains("html") || lower.contains("javascript") => {
-                v.add(RiskTier::Red, "script_url", "data: document")
-            }
+            "data" if !parsed.as_ref().is_some_and(data_is_inert) => v.add(
+                RiskTier::Red,
+                "script_url",
+                "a data: document (HTML, SVG, XML) can run script",
+            ),
             "file" | "data" | "about" | "chrome" | "edge" | "arc" => {
-                v.add(RiskTier::Yellow, "local_url", scheme.to_string())
+                v.add(RiskTier::Yellow, "local_url", scheme.clone())
             }
             _ => v.add(
                 RiskTier::Yellow,
@@ -1179,56 +1406,108 @@ pub fn secret_kind(text: &str) -> Option<&'static str> {
     if text.contains("-----BEGIN") && text.contains("PRIVATE KEY") {
         return Some("private key");
     }
-    const PREFIXES: &[(&str, usize, &str)] = &[
-        ("sk-ant-", 24, "Anthropic API key"),
-        ("sk-proj-", 24, "OpenAI API key"),
-        ("sk-", 32, "API secret key"),
-        ("sk_live_", 20, "Stripe secret key"),
-        ("rk_live_", 20, "Stripe restricted key"),
-        ("ghp_", 36, "GitHub token"),
-        ("gho_", 36, "GitHub token"),
-        ("ghu_", 36, "GitHub token"),
-        ("ghs_", 36, "GitHub token"),
-        ("ghr_", 36, "GitHub token"),
-        ("github_pat_", 40, "GitHub token"),
-        ("glpat-", 20, "GitLab token"),
-        ("xoxb-", 20, "Slack token"),
-        ("xoxp-", 20, "Slack token"),
-        ("xoxa-", 20, "Slack token"),
-        ("xapp-", 20, "Slack token"),
-        ("AKIA", 20, "AWS access key"),
-        ("ASIA", 20, "AWS access key"),
-        ("AIza", 39, "Google API key"),
-        ("ya29.", 30, "Google OAuth token"),
-        ("hf_", 30, "Hugging Face token"),
-        ("npm_", 36, "npm token"),
-        ("pypi-", 40, "PyPI token"),
-        ("shpat_", 32, "Shopify token"),
-        ("dop_v1_", 40, "DigitalOcean token"),
-    ];
-    for tok in text.split(|c: char| {
-        c.is_whitespace() || c == '"' || c == '\'' || c == '=' || c == ':' || c == ','
-    }) {
-        for (p, min, kind) in PREFIXES {
-            if tok.starts_with(p)
-                && tok.len() >= *min
-                && tok[p.len()..]
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
-            {
-                return Some(kind);
-            }
-        }
-        // JWT: three base64url segments, the first decoding to a JSON header.
-        let parts: Vec<&str> = tok.split('.').collect();
-        if parts.len() == 3 && tok.starts_with("eyJ") && parts.iter().all(|p| p.len() >= 10) {
-            return Some("JSON web token");
-        }
-        if tok.len() >= 32 && high_entropy(tok) {
-            return Some("high-entropy token");
+    text.split(is_token_sep)
+        .find_map(|tok| token_secret(tok).or_else(|| path_secret(tok)))
+}
+
+/// What ends a token that may be a secret: anything but the characters
+/// keys and tokens are written in (letters, digits, `- _ . + /`). So a
+/// secret is found wrapped in any punctuation: `KEY=sk-…;`, `?key=AIza…&`,
+/// `` `ghp_…` ``, `(sk-ant-…)`, `{"k":"…"}`.
+pub(crate) fn is_token_sep(c: char) -> bool {
+    !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/'))
+}
+
+/// The secrets in `text` that are known by their form (a key or token
+/// prefix, a JSON web token), each as written there with its kind. A
+/// merely random-looking string is not one: an ID in a URL looks the
+/// same.
+pub fn known_secrets(text: &str) -> Vec<(String, &'static str)> {
+    let mut out = Vec::new();
+    for tok in text.split(is_token_sep).filter(|t| !t.is_empty()) {
+        let at_start =
+            |p: &str| known_token_secret(p).map(|(len, kind)| (p[..len].to_string(), kind));
+        let found = at_start(tok).or_else(|| {
+            tok.contains('/')
+                .then(|| tok.split('/').find_map(at_start))
+                .flatten()
+        });
+        out.extend(found);
+    }
+    out
+}
+
+/// A key or token known by its form at the start of `tok`: its length
+/// there, and its kind.
+fn known_token_secret(tok: &str) -> Option<(usize, &'static str)> {
+    let body = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    for (p, min, kind) in PREFIXES {
+        // The key runs as far as its characters do: what follows (a `/`,
+        // a `+`) does not hide it.
+        let len = p.len()
+            + tok
+                .get(p.len()..)
+                .map_or(0, |r| r.chars().take_while(body).count());
+        if tok.starts_with(p) && len >= *min {
+            return Some((len, kind));
         }
     }
+    // JWT: three base64url segments, the first decoding to a JSON header.
+    let parts: Vec<&str> = tok.split('.').collect();
+    if parts.len() == 3 && tok.starts_with("eyJ") && parts.iter().all(|p| p.len() >= 10) {
+        return Some((tok.len(), "JSON web token"));
+    }
     None
+}
+
+/// The kind of secret the whole token `tok` is, if any.
+pub(crate) fn token_secret(tok: &str) -> Option<&'static str> {
+    if let Some((_, kind)) = known_token_secret(tok) {
+        return Some(kind);
+    }
+    if tok.len() >= 32 && high_entropy(tok) {
+        return Some("high-entropy token");
+    }
+    None
+}
+
+/// Keys and tokens known by their prefix, the shortest a real one is, and
+/// what they are.
+const PREFIXES: &[(&str, usize, &str)] = &[
+    ("sk-ant-", 24, "Anthropic API key"),
+    ("sk-proj-", 24, "OpenAI API key"),
+    ("sk-", 32, "API secret key"),
+    ("sk_live_", 20, "Stripe secret key"),
+    ("rk_live_", 20, "Stripe restricted key"),
+    ("ghp_", 36, "GitHub token"),
+    ("gho_", 36, "GitHub token"),
+    ("ghu_", 36, "GitHub token"),
+    ("ghs_", 36, "GitHub token"),
+    ("ghr_", 36, "GitHub token"),
+    ("github_pat_", 40, "GitHub token"),
+    ("glpat-", 20, "GitLab token"),
+    ("xoxb-", 20, "Slack token"),
+    ("xoxp-", 20, "Slack token"),
+    ("xoxa-", 20, "Slack token"),
+    ("xapp-", 20, "Slack token"),
+    ("AKIA", 20, "AWS access key"),
+    ("ASIA", 20, "AWS access key"),
+    ("AIza", 39, "Google API key"),
+    ("ya29.", 30, "Google OAuth token"),
+    ("hf_", 30, "Hugging Face token"),
+    ("npm_", 36, "npm token"),
+    ("pypi-", 40, "PyPI token"),
+    ("shpat_", 32, "Shopify token"),
+    ("dop_v1_", 40, "DigitalOcean token"),
+];
+
+/// A secret that is one `/`-separated part of `tok` (a URL's path, a
+/// file path), when the whole token is not one.
+fn path_secret(tok: &str) -> Option<&'static str> {
+    if !tok.contains('/') {
+        return None;
+    }
+    tok.split('/').find_map(token_secret)
 }
 
 fn high_entropy(tok: &str) -> bool {
@@ -1261,26 +1540,74 @@ fn high_entropy(tok: &str) -> bool {
     h >= 4.0
 }
 
-/// 13–19 digit Luhn-valid sequences (spaces/dashes allowed between groups).
+/// A 13–19 digit Luhn-valid number: one run of digits, or groups of them
+/// joined by spaces or dashes (up to three: `4111 - 1111`). Every span of
+/// whole groups is checked, so a number written before or after the card
+/// (`Order 1 4111 1111 1111 1111`, `… 1111 2026`) does not hide it. Tabs
+/// and line breaks end a number (columns of figures are not one).
 pub fn contains_card_number(text: &str) -> bool {
-    let mut digits: Vec<u8> = Vec::new();
-    let check = |d: &[u8]| (13..=19).contains(&d.len()) && luhn(d);
-    let mut prev_sep = false;
+    // The groups of one chain: digit runs, each a few separators after
+    // the last.
+    let mut chain: Vec<Vec<u8>> = vec![Vec::new()];
+    let mut seps = 0;
     for c in text.chars() {
-        if let Some(d) = c.to_digit(10) {
-            digits.push(d as u8);
-            prev_sep = false;
-        } else if (c == ' ' || c == '-') && !digits.is_empty() && !prev_sep {
-            prev_sep = true;
+        if let Some(d) = digit_value(c) {
+            if seps > 0 {
+                chain.push(Vec::new());
+                seps = 0;
+            }
+            chain.last_mut().expect("never empty").push(d);
+        } else if is_digit_sep(c) && seps < 3 && !chain.last().expect("never empty").is_empty() {
+            seps += 1;
         } else {
-            if check(&digits) {
+            if chain_has_card(&chain) {
                 return true;
             }
-            digits.clear();
-            prev_sep = false;
+            chain = vec![Vec::new()];
+            seps = 0;
         }
     }
-    check(&digits)
+    chain_has_card(&chain)
+}
+
+/// Whether consecutive whole groups of `chain` make a card number.
+fn chain_has_card(chain: &[Vec<u8>]) -> bool {
+    (0..chain.len()).any(|start| {
+        let mut digits = Vec::new();
+        for group in &chain[start..] {
+            digits.extend_from_slice(group);
+            if digits.len() > 19 {
+                return false;
+            }
+            if digits.len() >= 13 && luhn(&digits) {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+/// A decimal digit in the scripts a form may take one in: ASCII,
+/// full-width, Arabic-Indic (both forms), Devanagari.
+fn digit_value(c: char) -> Option<u8> {
+    let zero = match c {
+        '0'..='9' => '0',
+        '\u{ff10}'..='\u{ff19}' => '\u{ff10}',
+        '\u{0660}'..='\u{0669}' => '\u{0660}',
+        '\u{06f0}'..='\u{06f9}' => '\u{06f0}',
+        '\u{0966}'..='\u{096f}' => '\u{0966}',
+        _ => return None,
+    };
+    u8::try_from(u32::from(c) - u32::from(zero)).ok()
+}
+
+/// What may stand between the groups of a card number: a space (also a
+/// no-break or narrow one) or a dash.
+fn is_digit_sep(c: char) -> bool {
+    matches!(
+        c,
+        ' ' | '\u{a0}' | '\u{2009}' | '\u{202f}' | '-' | '\u{2010}'..='\u{2015}' | '\u{2212}'
+    )
 }
 
 fn luhn(d: &[u8]) -> bool {

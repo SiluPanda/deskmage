@@ -68,6 +68,47 @@ struct Front {
     events: Option<StreamHandle>,
 }
 
+/// A session attached to look at a tab. Dropped, it detaches: a look that
+/// stops part way (a cancelled request, a step's timeout, an error)
+/// leaves no session behind in the browser. [`Probe::keep`] keeps it.
+struct Probe(Option<Page>);
+
+impl Probe {
+    fn page(&self) -> &Page {
+        self.0
+            .as_ref()
+            .expect("a probe holds its session until kept")
+    }
+
+    /// Keep the session (a slot holds it now): no longer detached.
+    fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            p.detach_now();
+        }
+    }
+}
+
+/// A candidate tab's session: one a slot keeps, or one attached to look.
+enum Look {
+    Kept(Page),
+    Probe(Probe),
+}
+
+impl Look {
+    fn page(&self) -> &Page {
+        match self {
+            Look::Kept(p) => p,
+            Look::Probe(p) => p.page(),
+        }
+    }
+}
+
 /// Every tab of one browser, as one backend that follows the tab in front.
 pub struct BrowserTabs {
     browser: Browser,
@@ -189,6 +230,22 @@ impl BrowserTabs {
         }
     }
 
+    /// Attach to `target` to look at it. The attach runs to its end even
+    /// if this call is dropped: a session the browser opens for a look
+    /// that is gone is detached as soon as it is known.
+    async fn probe(&self, target: &str) -> Result<Probe, ClientError> {
+        let browser = self.browser.clone();
+        let target = target.to_string();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let attached = browser.attach(&target).await.map(|p| Probe(Some(p)));
+            // With nobody waiting, the probe is dropped here (or with the
+            // channel), and detaches.
+            let _ = tx.send(attached);
+        });
+        rx.await.map_err(|_| ClientError::Closed)?
+    }
+
     /// The tab in front, attached and with its events flowing.
     async fn front(&self) -> PlatformResult<(u32, Arc<CdpAccessibility>)> {
         let mut front = self.front.lock().await;
@@ -217,19 +274,21 @@ impl BrowserTabs {
             .values()
             .map(|s| (s.target.clone(), s.page.clone()))
             .collect();
-        let sessions: Vec<Option<Page>> = join_all(ids.iter().map(|id| {
+        // A look stopped from here on (this call dropped, or an error)
+        // detaches every session it attached.
+        let mut sessions: Vec<Option<Look>> = join_all(ids.iter().map(|id| {
             let known = known.get(id).map(|p| p.page().clone());
             async move {
                 match known {
-                    Some(p) => Some(p),
-                    None => self.browser.attach(id).await.ok(),
+                    Some(p) => Some(Look::Kept(p)),
+                    None => self.probe(id).await.ok().map(Look::Probe),
                 }
             }
         }))
         .await;
-        let states: Vec<(bool, bool)> = join_all(sessions.iter().map(|p| async move {
-            let Some(p) = p else { return (false, false) };
-            match p.evaluate(STATE_JS).await {
+        let states: Vec<(bool, bool)> = join_all(sessions.iter().map(|s| async move {
+            let Some(s) = s else { return (false, false) };
+            match s.page().evaluate(STATE_JS).await {
                 Ok(Value::Array(v)) => (v[0] == true, v.get(1) == Some(&Value::Bool(true))),
                 _ => (false, false),
             }
@@ -241,15 +300,9 @@ impl BrowserTabs {
             .or_else(|| states.iter().position(|&(visible, _)| visible))
             .or_else(|| sessions.iter().position(Option::is_some))
             .ok_or_else(|| PlatformError::NotFound("no tab could be attached".into()))?;
-        // Probe sessions that were not chosen and are not kept: detach.
-        for (i, p) in sessions.iter().enumerate() {
-            if i != chosen
-                && let Some(p) = p
-                && !known.contains_key(&ids[i])
-            {
-                let _ = p.detach().await;
-            }
-        }
+        // Probe sessions that were not chosen detach as they are dropped.
+        let look = sessions[chosen].take().expect("chosen tabs are attached");
+        drop(sessions);
         let target = ids[chosen].clone();
         let existing = self
             .slots
@@ -261,9 +314,8 @@ impl BrowserTabs {
         let (slot, page) = match existing {
             Some(found) => found,
             None => {
-                let session = sessions[chosen].clone().expect("chosen tabs are attached");
                 let page = Arc::new(
-                    CdpAccessibility::new(session, self.app.clone())
+                    CdpAccessibility::new(look.page().clone(), self.app.clone())
                         .await
                         .map_err(map_err)?,
                 );
@@ -294,8 +346,12 @@ impl BrowserTabs {
                     }
                     evicted
                 };
+                // Its slot keeps the session now.
+                if let Look::Probe(p) = look {
+                    p.keep();
+                }
                 for p in evicted {
-                    let _ = p.page().detach().await;
+                    p.page().detach_now();
                 }
                 (slot, page)
             }
@@ -448,6 +504,145 @@ mod tests {
         ));
         assert!(!is_tab("service_worker", "https://example.com/sw.js"));
         assert!(!is_tab("iframe", "https://example.com/"));
+    }
+
+    use std::collections::HashSet;
+
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::json;
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
+    use tokio_tungstenite::accept_async;
+    use tokio_tungstenite::tungstenite::Message;
+
+    /// A browser on loopback with three tabs, scripted. It lists them and
+    /// confirms detaches at once; it confirms attaches at once too, or,
+    /// with `hold_attach`, when told to `release` them. It never answers
+    /// a script. Every command it gets is passed on to `seen`.
+    struct Peer {
+        endpoint: LocalEndpoint,
+        seen: mpsc::UnboundedReceiver<Value>,
+        release: mpsc::UnboundedSender<()>,
+    }
+
+    async fn peer(hold_attach: bool) -> Peer {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen_tx, seen) = mpsc::unbounded_channel();
+        let (release, mut released) = mpsc::unbounded_channel::<()>();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            // Later connections (`GET /json/list`) are closed at once: the
+            // tabs are listed over the socket instead.
+            tokio::spawn(async move {
+                while let Ok((s, _)) = listener.accept().await {
+                    drop(s);
+                }
+            });
+            let mut ws = accept_async(stream).await.unwrap();
+            let mut held: Vec<Value> = Vec::new();
+            let mut sessions = 0;
+            loop {
+                tokio::select! {
+                    msg = ws.next() => {
+                        let Some(Ok(Message::Text(t))) = msg else { break };
+                        let cmd: Value = serde_json::from_str(t.as_str()).unwrap();
+                        let id = cmd["id"].clone();
+                        let reply = match cmd["method"].as_str().unwrap_or_default() {
+                            "Target.getTargets" => {
+                                let tab = |n: u32| json!({
+                                    "targetId": format!("T{n}"), "type": "page",
+                                    "title": format!("Tab {n}"), "url": format!("https://t{n}.example/")
+                                });
+                                Some(json!({"id": id, "result": {"targetInfos": [tab(1), tab(2), tab(3)]}}))
+                            }
+                            "Target.attachToTarget" => {
+                                sessions += 1;
+                                let r = json!({"id": id, "result": {"sessionId": format!("S{sessions}")}});
+                                if hold_attach {
+                                    held.push(r);
+                                    None
+                                } else {
+                                    Some(r)
+                                }
+                            }
+                            "Runtime.evaluate" => None,
+                            _ => Some(json!({"id": id, "result": {}})),
+                        };
+                        let _ = seen_tx.send(cmd);
+                        if let Some(r) = reply {
+                            ws.send(Message::text(r.to_string())).await.unwrap();
+                        }
+                    }
+                    Some(()) = released.recv() => {
+                        for r in held.drain(..) {
+                            ws.send(Message::text(r.to_string())).await.unwrap();
+                        }
+                    }
+                }
+            }
+        });
+        Peer {
+            endpoint: LocalEndpoint {
+                addr,
+                path: "/devtools/browser/test".into(),
+            },
+            seen,
+            release,
+        }
+    }
+
+    /// Finding the tab in front attaches to each candidate to look at it.
+    /// A look stopped part way (a cancelled request, a timeout) leaves
+    /// none of those sessions attached: not the ones it was looking
+    /// through, nor the ones the browser opened after it had gone.
+    #[tokio::test]
+    async fn a_stopped_look_for_the_tab_in_front_leaves_no_tab_attached() {
+        for hold_attach in [true, false] {
+            let mut p = peer(hold_attach).await;
+            let browser = Browser::connect(&p.endpoint).await.unwrap();
+            let app = AppContext {
+                name: "Browser".into(),
+                ..AppContext::default()
+            };
+            let tabs = BrowserTabs::new(browser, p.endpoint.clone(), app);
+            // Stopped while it waits: for the attaches, or for the looks.
+            let waits_for = if hold_attach {
+                "Target.attachToTarget"
+            } else {
+                "Runtime.evaluate"
+            };
+            {
+                let look = tabs.front();
+                tokio::pin!(look);
+                let mut asked = 0;
+                while asked < 3 {
+                    tokio::select! {
+                        r = &mut look => panic!("the look ended: {:?}", r.err()),
+                        cmd = p.seen.recv() => {
+                            if cmd.unwrap()["method"] == waits_for {
+                                asked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            p.release.send(()).unwrap();
+            let mut detached = HashSet::new();
+            while detached.len() < 3 {
+                let cmd = tokio::time::timeout(Duration::from_secs(10), p.seen.recv())
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("{waits_for}: still attached after a stop: {detached:?} detached")
+                    })
+                    .unwrap();
+                if cmd["method"] == "Target.detachFromTarget" {
+                    detached.insert(cmd["params"]["sessionId"].as_str().unwrap().to_string());
+                }
+            }
+            let all: HashSet<String> = ["S1", "S2", "S3"].map(String::from).into();
+            assert_eq!(detached, all, "{waits_for}");
+        }
     }
 
     #[test]

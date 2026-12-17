@@ -118,14 +118,34 @@ struct Waker {
     thread: OnceLock<Thread>,
 }
 
+/// The waker and its waiter each store, then load what the other stored:
+/// the waker the samples (or room) it made, then `waiting`; the waiter
+/// `waiting`, then the ring. Release and acquire do not order a store before
+/// a later load (on Arm, nor on x86), so each could read the other's old
+/// value: the waiter sleeps on an empty-looking ring while the waker sees
+/// no one waiting. A playback writer then waited for room that no later
+/// render announced. A sequentially consistent fence on both sides forbids
+/// that outcome: at least one of them sees the other's store. The fence is
+/// a barrier instruction, real-time safe.
+fn store_load_fence() {
+    std::sync::atomic::fence(Ordering::SeqCst);
+}
+
 impl Waker {
     fn wake(&self) {
+        store_load_fence();
         if self.waiting.load(Ordering::Acquire)
             && self.waiting.swap(false, Ordering::AcqRel)
             && let Some(t) = self.thread.get()
         {
             t.unpark();
         }
+    }
+
+    /// Announce a wait; the caller then re-checks its condition.
+    fn announce(&self) {
+        self.waiting.store(true, Ordering::Release);
+        store_load_fence();
     }
 }
 
@@ -361,7 +381,7 @@ impl PlaybackWriter {
             let notified = s.space.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            s.space_waker.waiting.store(true, Ordering::Release);
+            s.space_waker.announce();
             if s.ring.free() >= n || s.closed.load(Ordering::Acquire) {
                 continue;
             }
@@ -647,7 +667,7 @@ impl CaptureReader {
             if s.closed.load(Ordering::Acquire) {
                 return s.ring.pop(out);
             }
-            s.waker.waiting.store(true, Ordering::Release);
+            s.waker.announce();
             // Re-check after announcing the wait: a push in between has
             // either been seen here or will unpark us.
             if s.ring.len() > 0 || s.closed.load(Ordering::Acquire) {
@@ -1106,6 +1126,42 @@ mod tests {
         assert_eq!(queued, 10_000);
         renderer.join().unwrap();
         assert_eq!(ctl.rendered(), 10_000);
+    }
+
+    #[tokio::test]
+    async fn a_writer_waiting_for_room_wakes_on_the_render_that_makes_it() {
+        // The handshake, step by step: the writer announces its wait, and
+        // only then does the device make room, once, and never again.
+        let (mut w, mut r, _ctl) = playback(24_000, 256);
+        assert_eq!(w.push(&[0.1; 256]), 256);
+        let shared = w.shared.clone();
+        let waiting = tokio::spawn(async move { w.wait_space(128).await });
+        while !shared.space_waker.waiting.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        let mut out = [0.0f32; 256];
+        assert_eq!(r.render(&mut out, 0), 256);
+        // Every later render finds nothing to play and wakes no one.
+        assert_eq!(r.render(&mut out, 0), 0);
+        let woke = tokio::time::timeout(std::time::Duration::from_secs(30), waiting).await;
+        assert!(woke.expect("the writer woke").unwrap());
+    }
+
+    #[test]
+    fn a_capture_reader_announced_waiting_wakes_on_the_next_push() {
+        let (mut w, mut r) = capture(16_000, 64);
+        let shared = r.shared.clone();
+        let consumer = std::thread::spawn(move || {
+            let mut buf = [0.0f32; 8];
+            r.read_blocking(&mut buf)
+        });
+        // Only once the reader has announced its wait (and is about to
+        // park, or parked) does the one push land.
+        while !shared.waker.waiting.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        w.push(&[0.5; 4], 1);
+        assert_eq!(consumer.join().unwrap(), 4);
     }
 
     #[tokio::test]

@@ -96,6 +96,12 @@ impl SafeInput {
         self.fused.store(false, Ordering::SeqCst);
     }
 
+    /// Refuse all synthetic input from now on, without releasing anything
+    /// (the kill switch fuses under its own lock, then releases).
+    pub fn fuse(&self) {
+        self.fused.store(true, Ordering::SeqCst);
+    }
+
     pub fn set_guard_rects(&self, rects: Vec<Rect>) {
         *self.guards.lock().unwrap_or_else(|e| e.into_inner()) = rects;
     }
@@ -309,7 +315,7 @@ impl SafeInput {
         report
     }
 
-    /// Kill-switch path: blow the fuse, then release everything held.
+    /// Blow the fuse, then release everything held.
     pub fn emergency_release(&self) -> ReleaseReport {
         let started = Instant::now();
         self.fused.store(true, Ordering::SeqCst);

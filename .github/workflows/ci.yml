@@ -83,6 +83,17 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends fonts-dejavu-core
 
+      - name: The shell sandbox (bubblewrap), so its tests run
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          # Ubuntu 24.04 lets only programs with an AppArmor profile make
+          # unprivileged user namespaces, and bubblewrap has none there.
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          bwrap --ro-bind / / --dev /dev --unshare-net /bin/true
+
       - uses: actions/cache@v4
         with:
           path: |
@@ -109,6 +120,8 @@ jobs:
         shell: bash
         env:
           OPENDIVE_SKIP_DESKTOP_TESTS: ${{ (runner.os == 'macOS' && !inputs.desktop) && 'a hosted runner is a shared virtual Mac with no speaker; run the desktop tests on a Mac' || '' }}
+          # bubblewrap is installed above: its tests fail rather than skip.
+          OPENDIVE_REQUIRE_SANDBOX: ${{ runner.os == 'Linux' && '1' || '' }}
         run: cargo test --workspace --locked --no-fail-fast
 
       - name: Say what did not run

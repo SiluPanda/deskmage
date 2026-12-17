@@ -181,9 +181,11 @@ pub(super) fn starts_ok(want: &StartsIn, snap: &Snapshot) -> bool {
             },
         );
     let host_ok = want.host.as_deref().is_none_or(|h| {
+        // Kept as recorded: compared as hosts are.
+        let h = h.trim_end_matches('.').to_ascii_lowercase();
         snap.apps
             .iter()
-            .any(|(_, a)| a.url.as_deref().and_then(host).as_deref() == Some(h))
+            .any(|(_, a)| a.url.as_deref().and_then(host).as_deref() == Some(h.as_str()))
     });
     app_ok && host_ok
 }

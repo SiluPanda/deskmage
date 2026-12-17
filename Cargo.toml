@@ -56,6 +56,9 @@ unicode-normalization = "0.1"
 # out of it (no check-then-open race).
 cap-std = "3"
 regex = "1"
+# URLs read as browsers read them (the WHATWG URL standard, with IDNA host
+# mapping), for the firewall's scheme and host rules.
+url = "2.5"
 # Child processes as a tree: a process group on Unix, a Job Object on
 # Windows, so stopping one stops everything it started (a safe wrapper).
 process-wrap = { version = "11", default-features = false }

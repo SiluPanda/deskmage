@@ -3,13 +3,18 @@
 //! each tool's work.
 
 use std::collections::{HashSet, VecDeque};
+use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
-use super::paths::{Place, RESERVED, credentials_kind, is_repository_internals, place, slashed};
+use super::paths::{
+    Place, RESERVED, credentials_kind, folded, is_named, is_repository_internals, is_reserved,
+    place, slashed,
+};
 use super::table::{Format, Query, Table};
 use super::{
     Access, MAX_FILES, MAX_MATCHES, MAX_RETURNED_ROWS, MAX_SCAN_BYTES, MAX_UNDO, PathFact,
@@ -53,6 +58,17 @@ enum UndoStep {
     Moved { from: PathBuf, to: PathBuf },
 }
 
+impl UndoStep {
+    /// The workspace paths undoing it changes.
+    fn paths(&self) -> Vec<&Path> {
+        match self {
+            UndoStep::Created(p) | UndoStep::CreatedDir(p) => vec![p],
+            UndoStep::Changed { path, .. } => vec![path],
+            UndoStep::Moved { from, to } => vec![from, to],
+        }
+    }
+}
+
 /// Undo records, newest last.
 #[derive(Debug, Default)]
 pub(crate) struct Journal {
@@ -64,6 +80,24 @@ pub(crate) struct Journal {
 struct CallLog {
     id: u64,
     steps: Vec<UndoStep>,
+    /// Cancelled when the call's batch is stopped.
+    stop: CancellationToken,
+}
+
+/// A source that fails once its call is stopped, so a long copy ends at
+/// its next chunk (and the partial file is removed as on any failed write).
+struct Stoppable {
+    inner: Box<dyn Read>,
+    stop: CancellationToken,
+}
+
+impl Read for Stoppable {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.stop.is_cancelled() {
+            return Err(std::io::Error::other("stopped"));
+        }
+        self.inner.read(buf)
+    }
 }
 
 fn io_err(shown: &str, e: std::io::Error) -> ToolError {
@@ -88,9 +122,9 @@ fn protected(rel: &Path) -> bool {
     credentials_kind(rel).is_some() || is_repository_internals(rel)
 }
 
-/// The path's last part is `.git`.
+/// The path's last part is `.git` (as the file system may spell it).
 fn name_is_git(rel: &str) -> bool {
-    rel.rsplit('/').next() == Some(".git")
+    rel.rsplit('/').next().is_some_and(|n| folded(n) == ".git")
 }
 
 fn is_text(head: &[u8]) -> bool {
@@ -459,7 +493,7 @@ impl ShadowTools {
             for (name, is_dir, is_link, len) in entries {
                 let at_ws_root =
                     matches!(at, Place::Workspace(b) if b.as_os_str().is_empty()) && sub.is_empty();
-                if is_link || (at_ws_root && name == RESERVED) {
+                if is_link || (at_ws_root && is_named(OsStr::new(&name), RESERVED)) {
                     continue;
                 }
                 let rel = if sub.is_empty() {
@@ -498,13 +532,22 @@ impl ShadowTools {
 
     // ------------------------------------------------------------ undo
 
-    fn begin(&self) -> CallLog {
+    fn begin(&self, stop: CancellationToken) -> CallLog {
         let mut j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
         j.next += 1;
         CallLog {
             id: j.next,
             steps: Vec::new(),
+            stop,
         }
+    }
+
+    /// `at`, read through `log`'s stop.
+    fn open_stoppable(&self, at: &Place, log: &CallLog) -> Result<Stoppable, ToolError> {
+        Ok(Stoppable {
+            inner: self.open_read(at)?,
+            stop: log.stop.clone(),
+        })
     }
 
     fn commit(&self, log: CallLog, what: String) {
@@ -555,7 +598,7 @@ impl ShadowTools {
                             .create_dir_all(parent)
                             .map_err(|e| io_err(RESERVED, e))?;
                     }
-                    let mut src = self.open_read(at)?;
+                    let mut src = self.open_stoppable(at, log)?;
                     self.write_from(&Place::Workspace(t.clone()), &mut src, WriteHow::CreateNew)?;
                 }
                 Ok(Some(slashed(&t)))
@@ -665,6 +708,122 @@ impl ShadowTools {
         }
     }
 
+    /// What a batch rename in the folder `at` does: (old, new) names, and
+    /// how many protected files the glob matched and were left alone. A
+    /// new name is one name in the same folder, never the reserved one.
+    fn rename_plan(
+        &self,
+        at: &Place,
+        glob: &str,
+        to: &str,
+    ) -> Result<(Vec<(String, String)>, usize), ToolError> {
+        let template = Template::parse(to).map_err(ToolError::Invalid)?;
+        let (items, _) = self.walk(at, false)?;
+        let named = protected(Path::new(&at.shown()));
+        let matching: Vec<&Item> = items
+            .iter()
+            .filter(|i| !i.is_dir && glob_match(glob, &i.rel))
+            .collect();
+        let picked: Vec<&Item> = matching
+            .iter()
+            .copied()
+            .filter(|i| named || !protected(Path::new(&i.rel)))
+            .collect();
+        let protected_skipped = matching.len() - picked.len();
+        let mut plan = Vec::new();
+        let mut targets = HashSet::new();
+        for (k, item) in picked.iter().enumerate() {
+            let new = template.apply(&item.rel, k + 1);
+            // One plain name (on Windows a `\` would lead elsewhere too).
+            let one_name = matches!(
+                Path::new(&new).components().collect::<Vec<_>>()[..],
+                [Component::Normal(n)] if n == OsStr::new(&new)
+            );
+            if !one_name || new.contains('\0') {
+                return Err(ToolError::Invalid(format!(
+                    "{:?} would get the name {new:?}",
+                    item.rel
+                )));
+            }
+            if new == item.rel {
+                continue;
+            }
+            if let Place::Workspace(dest) = Self::below(at, &new)
+                && is_reserved(&dest)
+            {
+                return Err(ToolError::Path(format!(
+                    "{:?} would be renamed into {RESERVED}/, which opendive keeps for itself",
+                    item.rel
+                )));
+            }
+            if !targets.insert(new.clone()) {
+                return Err(ToolError::Invalid(format!(
+                    "two files would both be named {new:?}"
+                )));
+            }
+            plan.push((item.rel.clone(), new));
+        }
+        let sources: HashSet<&String> = plan.iter().map(|(a, _)| a).collect();
+        for (_, new) in &plan {
+            let dest = Self::below(at, new);
+            if self.meta(&dest)?.is_some() && !sources.contains(new) {
+                return Err(ToolError::Exists(dest.shown()));
+            }
+        }
+        Ok((plan, protected_skipped))
+    }
+
+    /// The facts of a place a call writes besides the paths it names.
+    fn written(&self, at: &Place) -> Result<PathFact, ToolError> {
+        let real = match at {
+            Place::Workspace(p) => self.root.join(p),
+            Place::Outside(p) => p.clone(),
+        };
+        Ok(PathFact {
+            access: Access::Write,
+            shown: at.shown(),
+            inside: matches!(at, Place::Workspace(_)),
+            exists: self.meta(at)?.is_some(),
+            credentials: credentials_kind(&real),
+            repository_internals: is_repository_internals(&real),
+        })
+    }
+
+    /// What a call changes besides the paths it names, where that is
+    /// protected (credentials, a repository's internals) and so for the
+    /// firewall to judge: a batch rename's new names, and what an undo
+    /// puts back.
+    fn implied_writes(&self, call: &ToolCall) -> Result<Vec<PathFact>, ToolError> {
+        let places: Vec<Place> = match call {
+            ToolCall::RenameBatch { path, glob, to } => {
+                let at = self.place(path)?;
+                let (plan, _) = self.rename_plan(&at, glob, to)?;
+                plan.iter().map(|(_, new)| Self::below(&at, new)).collect()
+            }
+            ToolCall::Undo {} => {
+                let j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
+                let mut seen = HashSet::new();
+                j.entries
+                    .back()
+                    .map(|(_, _, steps)| steps.iter().flat_map(UndoStep::paths).collect::<Vec<_>>())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|p| seen.insert(p.to_path_buf()))
+                    .map(|p| Place::Workspace(p.to_path_buf()))
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        let mut out = Vec::new();
+        for at in &places {
+            let f = self.written(at)?;
+            if f.credentials.is_some() || f.repository_internals {
+                out.push(f);
+            }
+        }
+        Ok(out)
+    }
+
     // ------------------------------------------------------------ inspect
 
     /// What `call` would touch, read from the file system now (blocking:
@@ -736,6 +895,7 @@ impl ShadowTools {
                 f.shown
             )));
         }
+        paths.extend(self.implied_writes(call)?);
         let shell = match call {
             ToolCall::Shell {
                 command, network, ..
@@ -755,8 +915,12 @@ impl ShadowTools {
 
     // ------------------------------------------------------------ execute
 
-    pub(crate) fn execute(&self, call: &ToolCall) -> Result<Value, ToolError> {
-        let mut log = self.begin();
+    pub(crate) fn execute(
+        &self,
+        call: &ToolCall,
+        stop: CancellationToken,
+    ) -> Result<Value, ToolError> {
+        let mut log = self.begin(stop);
         let what = call.name().to_string();
         let out = self.execute_logged(call, &mut log);
         // Whatever was changed, even by a call that failed halfway, can be
@@ -948,7 +1112,7 @@ impl ShadowTools {
                 } else {
                     None
                 };
-                let mut from = self.open_read(&src)?;
+                let mut from = self.open_stoppable(&src, log)?;
                 let bytes = self.write_from(
                     &dst,
                     &mut from,
@@ -1088,46 +1252,7 @@ impl ShadowTools {
             }
             ToolCall::RenameBatch { path, glob, to } => {
                 let at = self.place(path)?;
-                let template = Template::parse(to).map_err(ToolError::Invalid)?;
-                let (items, _) = self.walk(&at, false)?;
-                let named = protected(Path::new(&at.shown()));
-                let matching: Vec<&Item> = items
-                    .iter()
-                    .filter(|i| !i.is_dir && glob_match(glob, &i.rel))
-                    .collect();
-                let picked: Vec<&Item> = matching
-                    .iter()
-                    .copied()
-                    .filter(|i| named || !protected(Path::new(&i.rel)))
-                    .collect();
-                let protected_skipped = matching.len() - picked.len();
-                let mut plan = Vec::new();
-                let mut targets = HashSet::new();
-                for (k, item) in picked.iter().enumerate() {
-                    let new = template.apply(&item.rel, k + 1);
-                    if new.is_empty() || new == "." || new == ".." || new.contains('\0') {
-                        return Err(ToolError::Invalid(format!(
-                            "{:?} would get the name {new:?}",
-                            item.rel
-                        )));
-                    }
-                    if new == item.rel {
-                        continue;
-                    }
-                    if !targets.insert(new.clone()) {
-                        return Err(ToolError::Invalid(format!(
-                            "two files would both be named {new:?}"
-                        )));
-                    }
-                    plan.push((item.rel.clone(), new));
-                }
-                let sources: HashSet<&String> = plan.iter().map(|(a, _)| a).collect();
-                for (_, new) in &plan {
-                    let dest = Self::below(&at, new);
-                    if self.meta(&dest)?.is_some() && !sources.contains(new) {
-                        return Err(ToolError::Exists(dest.shown()));
-                    }
-                }
+                let (plan, protected_skipped) = self.rename_plan(&at, glob, to)?;
                 // Through temporary names, so a → b, b → c works.
                 let mut staged = Vec::new();
                 for (old, _) in &plan {

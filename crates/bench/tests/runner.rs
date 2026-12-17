@@ -6,10 +6,10 @@
 
 use std::sync::{Arc, Mutex};
 
-use opendive_bench::rig::Rig;
-use opendive_bench::sim::{ID_DELETE, ID_NEW_NOTE, SimConfig, SimLog};
+use opendive_bench::rig::{Rig, RigExtras};
+use opendive_bench::sim::{ID_DELETE, ID_NEW_NOTE, SimConfig, SimLog, TERM_PID};
 use opendive_core::action::{
-    Action, Batch, Condition, ElementQuerySpec, ExecMode, MouseButton, Target,
+    Action, Batch, Condition, ElementQuerySpec, ExecMode, MouseButton, PointSpec, Target,
 };
 use opendive_core::firewall::RiskTier;
 use opendive_core::frame::BusyConfig;
@@ -18,10 +18,11 @@ use opendive_core::gate::{
     ScriptedGate,
 };
 use opendive_core::keys::{Key, KeyCombo, Modifier, NamedKey};
-use opendive_core::platform::{KeyDest, OverlayCommand};
+use opendive_core::platform::{KeyDest, OverlayCommand, PlatformAccessibility, PlatformInput};
 use opendive_core::runner::{
     BatchCancel, BatchEvent, BatchStatus, EngineConfig, StepError, StepOutcome,
 };
+use opendive_core::shadow::ShadowTools;
 use opendive_core::snapshot::Snapshot;
 use opendive_core::snapshot::TokenError;
 use opendive_core::sovereignty::{AbortCause, RawInputEvent, RawInputKind, SovereigntySignal};
@@ -123,6 +124,200 @@ async fn plan_md_example_batch_runs_end_to_end() {
         assert!(rec.get(c).is_some(), "{c:?} not recorded");
     }
     assert!(rec.is_consistent(), "{rec:?}");
+}
+
+/// `ui_settled` is the settle after the last input of the turn, not the
+/// first settle seen: each input reopens it.
+#[tokio::test(start_paused = true)]
+async fn ui_settled_is_measured_after_the_last_input() {
+    let mut r = rig();
+    r.start_frames();
+    r.engine.observe().await.unwrap();
+    r.wait_frames(4).await;
+    let clocks = Arc::new(TurnClocks::new(Instant::now()));
+    let (tx, rx) = mpsc::channel::<Action>(4);
+    let (etx, mut events) = mpsc::unbounded_channel();
+    let engine = r.engine.clone();
+    let c = clocks.clone();
+    let running = tokio::spawn(async move {
+        engine
+            .run_stream_with(
+                "turn".into(),
+                ExecMode::Background,
+                rx,
+                Some(c),
+                Some(etx),
+                BatchCancel::new(),
+            )
+            .await
+    });
+    let settle = Action::WaitFor {
+        any: vec![Condition::UiSettled(true)],
+        all: vec![],
+        timeout_ms: 5_000,
+    };
+    tx.send(press("New Note")).await.unwrap();
+    tx.send(settle).await.unwrap();
+    // Both steps reported: the batch now waits for its next action.
+    let mut reports = 0;
+    while reports < 2 {
+        if let Some(BatchEvent::Step(_)) = events.recv().await {
+            reports += 1;
+        }
+    }
+    let first = clocks
+        .get(Clock::UiSettled)
+        .expect("settled after the first press");
+    tokio::time::advance(std::time::Duration::from_millis(50)).await;
+    let second_input_at = i64::try_from((Instant::now() - clocks.origin()).as_micros()).unwrap();
+    assert!(first < second_input_at);
+    tx.send(
+        serde_json::from_value(json!({"op": "focus_or_click", "target": {"label": "Search"}}))
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    drop(tx);
+    let res = running.await.unwrap();
+    assert!(res.is_completed(), "{:?}", res.status);
+    let last = clocks
+        .get(Clock::UiSettled)
+        .expect("settled after the second input");
+    assert!(
+        last >= second_input_at,
+        "{last} µs is before the last input at {second_input_at} µs"
+    );
+    let rec = clocks.record("two inputs", 0);
+    assert!(rec.is_consistent(), "{rec:?}");
+}
+
+/// A tool's call is the turn's first input event: it marks the pointer
+/// clock with the action clock (before, only the action clock, so a later
+/// cursor set the pointer clock after it).
+#[tokio::test]
+async fn a_tool_call_marks_pointer_and_action_together() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.md"), "x").unwrap();
+    let r = Rig::with(
+        SimConfig::default(),
+        EngineConfig::default(),
+        Arc::new(DenyAllGate),
+        RigExtras {
+            tools: Some(ShadowTools::open(dir.path()).unwrap()),
+            ..RigExtras::default()
+        },
+    );
+    let clocks = Arc::new(TurnClocks::new(Instant::now()));
+    let res = r
+        .engine
+        .run_batch(
+            batch(
+                ExecMode::Background,
+                vec![opendive_bench::tasks::stamp_tool()],
+            ),
+            Some(clocks.clone()),
+            None,
+        )
+        .await;
+    assert!(res.is_completed(), "{:?}", res.status);
+    let rec = clocks.record("tool", 0);
+    assert!(rec.action_us.is_some(), "{rec:?}");
+    assert_eq!(rec.pointer_us, rec.action_us, "{rec:?}");
+    assert!(rec.is_consistent(), "{rec:?}");
+}
+
+/// The centre of the notes app's search field, in global points.
+async fn search_point(r: &Rig) -> (f64, f64) {
+    let snap = r.engine.observe().await.unwrap();
+    let c = snap
+        .elements
+        .iter()
+        .find(|e| e.label == "Search")
+        .expect("the notes search field")
+        .frame
+        .center();
+    (c.x, c.y)
+}
+
+fn at_point((x, y): (f64, f64)) -> Target {
+    Target {
+        point: Some(PointSpec::Global { x, y }),
+        ..Target::default()
+    }
+}
+
+/// Drive-mode keys are posted to the system, which gives them to the
+/// frontmost app: typing "into" a field of an app behind it would land in
+/// the app in front (here the terminal), judged as the field's app.
+#[tokio::test(start_paused = true)]
+async fn drive_keys_for_an_app_behind_another_are_refused() {
+    let r = rig();
+    // A point on the notes window's search field, which shows behind the
+    // terminal (a grounding model's or a screenshot's point).
+    let at = search_point(&r).await;
+    r.sim.set_front(TERM_PID);
+    r.engine.observe().await.unwrap();
+    let before = r.sim.terminal_buffer();
+    let res = r
+        .engine
+        .run_batch(
+            batch(
+                ExecMode::Drive,
+                vec![Action::Type {
+                    target: Some(at_point(at)),
+                    text: "rm -rf ~\n".into(),
+                    clear_first: false,
+                }],
+            ),
+            None,
+            None,
+        )
+        .await;
+    match &res.status {
+        BatchStatus::Diverged { error, .. } => {
+            assert_eq!(error.kind(), "not_frontmost", "{error}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        r.sim.terminal_buffer(),
+        before,
+        "nothing reached the terminal"
+    );
+    assert_eq!(r.sim.query(), "", "nor the field");
+}
+
+/// The same step waits for an app that is coming forward (a click or an
+/// `open_app` still activating it), then types into it.
+#[tokio::test(start_paused = true)]
+async fn drive_keys_wait_for_their_app_to_come_forward() {
+    let r = rig();
+    let at = search_point(&r).await;
+    r.sim.set_front(TERM_PID);
+    r.engine.observe().await.unwrap();
+    let before = r.sim.terminal_buffer();
+    // Notes comes forward a moment later, as an activation does.
+    PlatformAccessibility::open_app(&*r.sim, "Notes")
+        .await
+        .unwrap();
+    let res = r
+        .engine
+        .run_batch(
+            batch(
+                ExecMode::Drive,
+                vec![Action::Type {
+                    target: Some(at_point(at)),
+                    text: "Groceries".into(),
+                    clear_first: false,
+                }],
+            ),
+            None,
+            None,
+        )
+        .await;
+    assert!(res.is_completed(), "{:?}", res.status);
+    assert_eq!(r.sim.query(), "Groceries");
+    assert_eq!(r.sim.terminal_buffer(), before);
 }
 
 /// `mute` is Green, idempotent, never input (it runs while the user holds
@@ -488,6 +683,121 @@ async fn target_that_moves_while_awaiting_approval_is_not_acted_on() {
         res.status
     );
     assert!(r.sim.note_titles().contains(&"Groceries".to_string()));
+}
+
+/// A Return with no target runs the terminal's line: the approval covers
+/// that line, read again after the human approves. A line that changed
+/// while the card was up is not run.
+#[tokio::test(start_paused = true)]
+async fn a_terminal_line_that_changes_during_review_is_not_run() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let r = rig_with_gate(Arc::new(ManualGate(Mutex::new(tx))));
+    let open = vec![
+        Action::OpenApp {
+            name: "Terminal".into(),
+        },
+        Action::FocusOrClick {
+            target: Target::label("shell"),
+        },
+    ];
+    assert!(
+        r.engine
+            .run_batch(batch(ExecMode::Background, open), None, None)
+            .await
+            .is_completed()
+    );
+    let steps = vec![
+        Action::Type {
+            text: "rm -rf ~/Documents".into(),
+            clear_first: false,
+            target: None,
+        },
+        Action::Key {
+            combo: "Return".parse().unwrap(),
+            target: None,
+        },
+    ];
+    let engine = r.engine.clone();
+    let task = tokio::spawn(async move {
+        engine
+            .run_batch(batch(ExecMode::Background, steps), None, None)
+            .await
+    });
+    let (req, answer) = rx.recv().await.expect("confirmation requested");
+    // While the card is up, more lands on the line (another process, or
+    // the user).
+    r.sim
+        .post_text(" ~/Pictures", KeyDest::Pid(TERM_PID))
+        .unwrap();
+    let _ = answer.send(HumanDecision::Approve(ApprovalProof::for_request(&req)));
+    let res = task.await.unwrap();
+    assert!(
+        matches!(
+            &res.status,
+            BatchStatus::Diverged {
+                error: StepError::ChangedDuringConfirmation,
+                ..
+            }
+        ),
+        "{:?}",
+        res.status
+    );
+    assert!(
+        !r.sim
+            .log()
+            .iter()
+            .any(|l| matches!(l, SimLog::CommandExecuted(_))),
+        "{:?}",
+        r.sim.log()
+    );
+}
+
+/// A drag's approval covers where it drops: a drop target that moved while
+/// the card was up voids it.
+#[tokio::test(start_paused = true)]
+async fn a_drop_target_that_moves_during_review_voids_the_approval() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let r = rig_with_gate(Arc::new(ManualGate(Mutex::new(tx))));
+    r.engine.observe().await.unwrap();
+    let drag = batch(
+        ExecMode::Drive,
+        vec![Action::Drag {
+            from: Target::label_role("Groceries", "row"),
+            to: Target::label_role("Delete", "button"),
+            modifiers: vec![],
+            duration_ms: 200,
+        }],
+    );
+    let engine = r.engine.clone();
+    let task = tokio::spawn(async move { engine.run_batch(drag, None, None).await });
+    let (req, answer) = rx.recv().await.expect("confirmation requested");
+    assert!(
+        req.verdict.summary().contains("delete_data"),
+        "{}",
+        req.verdict.summary()
+    );
+    let mark = r.sim.log().len();
+    r.sim.shift_silently(ID_DELETE, 30.0);
+    let _ = answer.send(HumanDecision::Approve(ApprovalProof::for_request(&req)));
+    let res = task.await.unwrap();
+    assert!(
+        matches!(
+            &res.status,
+            BatchStatus::Diverged {
+                error: StepError::ChangedDuringConfirmation,
+                ..
+            }
+        ),
+        "{:?}",
+        res.status
+    );
+    assert!(
+        !r.sim.log()[mark..]
+            .iter()
+            .any(|l| matches!(l, SimLog::Mouse(_))),
+        "the drag ran: {:?}",
+        &r.sim.log()[mark..]
+    );
 }
 
 #[tokio::test(start_paused = true)]

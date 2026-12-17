@@ -12,7 +12,7 @@ use super::{
 };
 use crate::action::{Action, Batch, Condition, ElementQuerySpec, ExecMode, Target};
 use crate::firewall::normalize::normalize_label;
-use crate::firewall::{contains_card_number, secret_kind};
+use crate::firewall::{contains_card_number, known_secrets, secret_kind};
 use crate::runner::{ActedOn, BatchResult, StepOutcome};
 use crate::snapshot::{Element, ElementSource, Role, Snapshot};
 
@@ -357,19 +357,33 @@ impl Recorder {
     /// given, and secrets (which are never kept).
     fn params(&self, flat: &[&Taken], known: &[Param]) -> Result<Vec<Found>, RecordError> {
         let goal = escape(&self.goal);
-        let mut out: Vec<Found> = Vec::new();
+        // Values that may vary, what each is (its field), and whether it is
+        // a secret.
+        let mut values: Vec<(String, String, bool)> = Vec::new();
         for t in flat {
-            let value = match &t.action {
-                Action::Type { text, .. } => text,
-                Action::SetValue { value, .. } => value,
-                _ => continue,
-            };
+            match &t.action {
+                Action::Type { text: value, .. } | Action::SetValue { value, .. } => {
+                    let secret = t.acted_on.as_ref().is_some_and(|a| a.secret)
+                        || secret_kind(value).is_some()
+                        || contains_card_number(value);
+                    values.push((value.clone(), field_name(t.acted_on.as_ref()), secret));
+                }
+                // A secret an address carries (`?key=AIza…`) is one too:
+                // asked for each time, never kept.
+                Action::Navigate { url } => {
+                    for (value, about) in url_secrets(url) {
+                        values.push((value, about, true));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out: Vec<Found> = Vec::new();
+        for (value, about, secret) in &values {
+            let (value, secret) = (value, *secret);
             if value.trim().is_empty() || out.iter().any(|f| f.value == *value) {
                 continue;
             }
-            let secret = t.acted_on.as_ref().is_some_and(|a| a.secret)
-                || secret_kind(value).is_some()
-                || contains_card_number(value);
             let given = self
                 .args
                 .iter()
@@ -379,7 +393,7 @@ impl Recorder {
             if !(secret || in_goal || given.is_some()) {
                 continue;
             }
-            let about = field_name(t.acted_on.as_ref());
+            let about = about.clone();
             let name = match given {
                 Some(n) => n,
                 None => {
@@ -423,8 +437,12 @@ struct Made {
 }
 
 /// The last line of defense: no secret of four characters or more is
-/// anywhere in what is written down (shorter ones would match by chance;
-/// they are slots wherever text can hold one).
+/// anywhere in what is written down, as typed or URL-encoded (shorter
+/// ones would match by chance; they are slots wherever text can hold
+/// one). Nor is anything that looks like a secret and was never a
+/// parameter: a key or token known by its form in any text (a request, a
+/// tool's call), a secret an address carries, a private key or a card
+/// number in a tool's call.
 fn check_kept(p: &Playbook, secrets: &[String]) -> Result<(), RecordError> {
     let mut kept = p.clone();
     kept.stats = Stats::default();
@@ -432,11 +450,112 @@ fn check_kept(p: &Playbook, secrets: &[String]) -> Result<(), RecordError> {
     for s in secrets.iter().filter(|s| s.chars().count() >= 4) {
         let quoted = serde_json::to_string(s).unwrap_or_default();
         let inner = &quoted[1..quoted.len().saturating_sub(1).max(1)];
-        if json.contains(inner) || super::template::find_ci(&json, s).is_some() {
+        let encoded = [percent_encode(s), form_encode(s)];
+        if json.contains(inner)
+            || encoded.iter().any(|e| json.contains(e.as_str()))
+            || super::template::find_ci(&json, s).is_some()
+        {
             return Err(RecordError::KeepsSecret);
         }
     }
+    let value = serde_json::to_value(&kept).unwrap_or_default();
+    if strings_of(&value)
+        .iter()
+        .any(|s| !known_secrets(s).is_empty() || !url_secrets(s).is_empty())
+    {
+        return Err(RecordError::KeepsSecret);
+    }
+    for step in &kept.steps {
+        if let Action::Tool { tool } = &step.action {
+            let call = serde_json::to_value(tool).unwrap_or_default();
+            let private_key = |s: &str| s.contains("-----BEGIN") && s.contains("PRIVATE KEY");
+            if strings_of(&call)
+                .iter()
+                .any(|s| private_key(s) || contains_card_number(s))
+            {
+                return Err(RecordError::KeepsSecret);
+            }
+        }
+    }
     Ok(())
+}
+
+/// Every string in `v`.
+fn strings_of(v: &serde_json::Value) -> Vec<&str> {
+    match v {
+        serde_json::Value::String(s) => vec![s.as_str()],
+        serde_json::Value::Array(a) => a.iter().flat_map(strings_of).collect(),
+        serde_json::Value::Object(o) => o.values().flat_map(strings_of).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The secrets an address carries, and what each is: keys and tokens
+/// known by their form anywhere in it, and the values of query or
+/// fragment parameters named for one (`access_token=`, `api_key=`,
+/// `sig=`) that look like one (12 or more characters, letters and
+/// digits). A slot (`{name}`) is none.
+pub(super) fn url_secrets(url: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = known_secrets(url)
+        .into_iter()
+        .map(|(v, kind)| (v, kind.to_string()))
+        .collect();
+    let Ok(u) = url::Url::parse(url) else {
+        return out;
+    };
+    let named_secret = |name: &str| {
+        const WORDS: &[&str] = &[
+            "key",
+            "apikey",
+            "token",
+            "secret",
+            "password",
+            "passwd",
+            "pwd",
+            "pass",
+            "auth",
+            "authorization",
+            "signature",
+            "sig",
+            "session",
+            "sessionid",
+            "credential",
+            "credentials",
+            "otp",
+        ];
+        let lower = name.to_ascii_lowercase();
+        let compact: String = lower.chars().filter(char::is_ascii_alphanumeric).collect();
+        lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| WORDS.contains(&w))
+            || [
+                "key",
+                "token",
+                "secret",
+                "password",
+                "signature",
+                "sessionid",
+            ]
+            .iter()
+            .any(|w| compact.ends_with(w))
+    };
+    let looks_like_one = |v: &str| {
+        v.chars().count() >= 12
+            && v.chars().any(|c| c.is_ascii_digit())
+            && v.chars().any(|c| c.is_ascii_alphabetic())
+            && !v.contains('{')
+    };
+    let pairs = u.query_pairs().chain(
+        u.fragment()
+            .into_iter()
+            .flat_map(|f| url::form_urlencoded::parse(f.as_bytes())),
+    );
+    for (name, value) in pairs {
+        if named_secret(&name) && looks_like_one(&value) && !out.iter().any(|(v, _)| *v == *value) {
+            out.push((value.into_owned(), name.into_owned()));
+        }
+    }
+    out
 }
 
 fn now_unix() -> u64 {
@@ -463,6 +582,11 @@ fn template_of(raw: &str, kind: Field, by_len: &[&Found]) -> String {
             Field::Text => vec![f.value.clone()],
             Field::Url => {
                 let mut v = vec![percent_encode(&f.value), form_encode(&f.value)];
+                // A secret found in an address is there as written.
+                if f.param.secret {
+                    v.push(f.value.clone());
+                }
+                v.sort();
                 v.dedup();
                 v
             }
@@ -534,17 +658,10 @@ fn unique(base: &str, taken: impl Fn(&str) -> bool) -> String {
         .expect("an unused name")
 }
 
-/// The host of a URL, in lowercase.
+/// The host of a URL as hosts are compared (the firewall's reading: a
+/// browser's parse, lowercase, without the DNS root's trailing dot).
 pub(super) fn host(url: &str) -> Option<String> {
-    let rest = url.split_once("://")?.1;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let hostport = authority.rsplit('@').next()?;
-    let h = if let Some(v6) = hostport.strip_prefix('[') {
-        v6.split(']').next()?
-    } else {
-        hostport.split(':').next()?
-    };
-    (!h.is_empty()).then(|| h.to_ascii_lowercase())
+    crate::firewall::url_host(url)
 }
 
 /// The selector a target is kept as: the name it was found by (and its

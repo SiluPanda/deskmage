@@ -70,7 +70,7 @@ connection stays open so the client can retry.
 | `type` | reply |
 |---|---|
 | `ping` | `pong` |
-| `observe` | `snapshot`, or the error `observe_failed` |
+| `observe` | `snapshot`, or the error `observe_failed`, or `busy` while a batch runs |
 | `run_batch` | zero or more `event`s, then exactly one `batch_result` |
 | `abort` | no reply of its own: the running batch's `batch_result` (status `aborted`) is the acknowledgement. If no batch is running, the reply is `no_batch_running`. |
 
@@ -116,7 +116,10 @@ live state before acting, and rejects it if:
 - **`invalidated_ref`**: a UI change touched that element;
 - **`shifted` or `label_mismatch`**: the element moved or changed.
 
-It never clicks remembered coordinates. Each `observe` starts a new generation.
+It never clicks remembered coordinates. Each `observe` starts a new generation, so
+while a batch runs (this session's or another's) `observe` is refused with `busy`: a
+new generation would make the refs the batch is acting on stale. A batch observes
+for itself with its `observe` action, and when it fails or diverges.
 
 ### `run_batch`
 
@@ -266,10 +269,21 @@ not walk into it.
 Paths are opened beneath the workspace's directory handle one component at a time, so
 `..` and symbolic links cannot lead out of it, even if the folder changes between the
 check and the call; the daemon checks the facts again just before running and fails the
-step as `tool` if they changed. On macOS, a shell command runs under the system sandbox
-(`sandbox-exec`): it can write only inside the workspace, cannot read the rest of the
-home folder, and has no network unless the call asks for it. It gets a clean
-environment, its whole process group is killed at the timeout, and its output is capped.
+step as `tool` if they changed. A shell command runs under the system's sandbox: on macOS
+a seatbelt profile (`sandbox-exec`) that denies whatever it does not name, on Linux
+bubblewrap where it works. It can write only inside the workspace, cannot read the rest
+of the home folder, and has no network unless the call asks for it (and then it reaches
+addresses, not other local services' sockets). Opendive's own records in the workspace
+(`.opendive/`: undo copies, the trash) are out of its reach, so a tool that walks the
+whole workspace reports that folder (`grep -r --exclude-dir=.opendive` skips it); its
+temporary folder (`TMPDIR`) is `.opendive/tmp`. No service outside the sandbox acts for
+it: on macOS only the directory (user and group names) answers it, not LaunchServices
+(`open`), Apple events (`osascript`), the preferences daemon, the keychain, the
+pasteboard, the screen, audio or Spotlight (and `ps` and `pgrep` do not work); on Linux
+the session's runtime folder (D-Bus, the systemd user manager, keyring and agent
+sockets) and the system bus are hidden. Without a sandbox (Windows, a Linux without
+bubblewrap) the result says `"sandboxed": false`. A command gets a clean environment,
+its whole process group is killed at the timeout, and its output is capped.
 Secrets in what a tool returns (API keys, tokens, private keys) are replaced by
 `[redacted: <kind>]`; the file itself is unchanged.
 
@@ -474,7 +488,7 @@ On `failed` and `diverged` the daemon observes again before replying:
 | `unsupported_version` | envelope `v` or protocol major mismatch | closed |
 | `hello_required` | a request before `hello` | stays open |
 | `already_greeted` | a second `hello` | stays open |
-| `busy` | `run_batch` while this session's batch runs | stays open |
+| `busy` | `run_batch` while this session's batch runs, or `observe` while any batch runs | stays open |
 | `no_batch_running` | `abort` with nothing to abort | stays open |
 | `observe_failed` | the backend could not take a snapshot | stays open |
 

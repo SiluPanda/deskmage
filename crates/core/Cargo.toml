@@ -28,6 +28,7 @@ zeroize = { workspace = true }
 jpeg-encoder = { workspace = true }
 cap-std = { workspace = true }
 regex = { workspace = true }
+url = { workspace = true }
 process-wrap = { workspace = true, features = ["tokio1", "process-group", "job-object", "kill-on-drop"] }
 tiny-skia = { version = "0.12", optional = true }
 ab_glyph = { version = "0.2", optional = true }

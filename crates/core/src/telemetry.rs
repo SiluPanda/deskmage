@@ -14,8 +14,10 @@
 //! | `done`       | the turn finished and the result was reported             |
 //!
 //! Marks are first-write-wins and stored as signed microseconds (feedback
-//! can legitimately precede `t_speech_end`, e.g. a listening earcon).
-//! Records are written as JSON Lines.
+//! can legitimately precede `t_speech_end`, e.g. a listening earcon). The
+//! one exception is `ui_settled`: each input to the UI reopens it
+//! ([`TurnClocks::clear`]), so it is the settle after the last action, not
+//! after the first. Records are written as JSON Lines.
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -101,6 +103,12 @@ impl TurnClocks {
         }
         *slot = Some(signed_us(self.origin, at));
         true
+    }
+
+    /// Forget `clock`, so its next mark counts (an input reopens
+    /// `ui_settled`).
+    pub fn clear(&self, clock: Clock) {
+        self.marks.lock().unwrap_or_else(|e| e.into_inner())[clock.idx()] = None;
     }
 
     /// Microseconds from the origin.
@@ -253,6 +261,20 @@ mod tests {
         assert_eq!(r.action_us, Some(42_000));
         assert_eq!(r.done_us, None);
         assert!(r.is_consistent());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cleared_clock_takes_its_next_mark() {
+        let origin = Instant::now();
+        let c = TurnClocks::new(origin);
+        tokio::time::advance(Duration::from_millis(10)).await;
+        assert!(c.mark(Clock::UiSettled));
+        tokio::time::advance(Duration::from_millis(20)).await;
+        assert!(!c.mark(Clock::UiSettled), "first write wins");
+        c.clear(Clock::UiSettled);
+        assert_eq!(c.get(Clock::UiSettled), None);
+        assert!(c.mark(Clock::UiSettled));
+        assert_eq!(c.get(Clock::UiSettled), Some(30_000));
     }
 
     #[test]

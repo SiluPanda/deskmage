@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
 
@@ -94,6 +94,10 @@ struct Inner {
     progress: Mutex<HashMap<String, mpsc::UnboundedSender<ProgressUpdate>>>,
     next_id: AtomicI64,
     stderr: Arc<Mutex<VecDeque<String>>>,
+    /// Why the connection was given up while the server was still talking:
+    /// after a message that could not be read, a reply may be lost and the
+    /// stream is no longer to be trusted.
+    broken: Mutex<Option<String>>,
 }
 
 impl Inner {
@@ -105,6 +109,9 @@ impl Inner {
     }
 
     fn closed_error(&self) -> ClientError {
+        if let Some(why) = &*self.broken.lock().unwrap_or_else(|e| e.into_inner()) {
+            return ClientError::Protocol(why.clone());
+        }
         let tail = self.stderr.lock().unwrap_or_else(|e| e.into_inner());
         if tail.is_empty() {
             ClientError::Closed(String::new())
@@ -236,7 +243,18 @@ async fn read_loop<R: AsyncRead + Unpin>(inner: Arc<Inner>, reader: R) {
     loop {
         let line = match lines::read_line(&mut r, lines::MAX_LINE).await {
             Ok(Some(Line::Text(t))) => t,
-            Ok(Some(Line::TooLong)) => continue,
+            // It could have been the reply to a call that would then wait
+            // forever (tool calls have no time limit): give up on the
+            // connection, and every waiting call learns why.
+            Ok(Some(Line::TooLong)) => {
+                *inner.broken.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!(
+                    "it sent a message over {} MiB",
+                    lines::MAX_LINE >> 20
+                ));
+                // Closing its input asks it to exit.
+                inner.out.lock().unwrap_or_else(|e| e.into_inner()).take();
+                break;
+            }
             Ok(None) | Err(_) => break,
         };
         match jsonrpc::decode(&line) {
@@ -304,6 +322,29 @@ async fn read_loop<R: AsyncRead + Unpin>(inner: Arc<Inner>, reader: R) {
         .clear();
 }
 
+/// The longest stderr line kept, and how many are kept.
+const STDERR_LINE: usize = 4096;
+const STDERR_LINES: usize = 20;
+
+/// Read a server's stderr to its end, keeping its last lines, each bounded:
+/// a server that writes without newlines cannot make this hold more than
+/// [`STDERR_LINES`] × [`STDERR_LINE`] bytes, and bytes that are not UTF-8
+/// do not stop the draining (a full pipe would block the server).
+async fn drain_stderr<R: AsyncRead + Unpin>(stderr: R, tail: Arc<Mutex<VecDeque<String>>>) {
+    let mut r = BufReader::new(stderr);
+    while let Ok(Some(line)) = lines::read_line(&mut r, STDERR_LINE).await {
+        let line = match line {
+            Line::Text(t) => t,
+            Line::TooLong => format!("(a line over {STDERR_LINE} bytes, not kept)"),
+        };
+        let mut t = tail.lock().unwrap_or_else(|e| e.into_inner());
+        if t.len() == STDERR_LINES {
+            t.pop_front();
+        }
+        t.push_back(line);
+    }
+}
+
 pub struct Client {
     inner: Arc<Inner>,
     /// This client, as it introduces itself.
@@ -330,17 +371,7 @@ impl Client {
             return Err(ClientError::Spawn(std::io::Error::other("no stdio pipes")));
         };
         let tail: Arc<Mutex<VecDeque<String>>> = Arc::default();
-        let t = tail.clone();
-        let drained = tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(l)) = lines.next_line().await {
-                let mut t = t.lock().unwrap_or_else(|e| e.into_inner());
-                if t.len() == 20 {
-                    t.pop_front();
-                }
-                t.push_back(l);
-            }
-        });
+        let drained = tokio::spawn(drain_stderr(stderr, tail.clone()));
         match Self::start(stdout, stdin, opts, tail.clone()).await {
             Ok(mut client) => {
                 client.child = Some(child);
@@ -408,6 +439,7 @@ impl Client {
             progress: Mutex::default(),
             next_id: AtomicI64::new(1),
             stderr,
+            broken: Mutex::default(),
         });
         tokio::spawn(read_loop(inner.clone(), reader));
         let mut client = Client {
@@ -528,9 +560,21 @@ impl Client {
             .collect()
     }
 
+    /// The era's `_meta` keys added to the caller's own (a progress token,
+    /// a trace id): the protocol keys are this client's to state, the rest
+    /// are kept.
     fn with_meta(&self, mut params: Map<String, Value>) -> Map<String, Value> {
         if self.era == Era::Modern {
-            params.insert("_meta".into(), Self::modern_meta(&self.info));
+            let Value::Object(ours) = Self::modern_meta(&self.info) else {
+                unreachable!("modern_meta is an object")
+            };
+            match params.get_mut("_meta") {
+                Some(Value::Object(theirs)) => theirs.extend(ours),
+                // `_meta` must be an object: one that is not is replaced.
+                _ => {
+                    params.insert("_meta".into(), Value::Object(ours));
+                }
+            }
         }
         params
     }
@@ -633,6 +677,7 @@ impl Client {
 mod tests {
     use super::*;
     use crate::server::{CallContext, ServerConfig, ToolFuture, ToolHost, serve};
+    use tokio::io::AsyncBufReadExt;
     use tokio::io::DuplexStream;
 
     struct Host {
@@ -834,6 +879,85 @@ mod tests {
             t.elapsed() >= Duration::from_millis(300),
             "waited for the probe"
         );
+    }
+
+    #[tokio::test]
+    async fn a_callers_meta_is_kept_beside_the_protocol_keys() {
+        let (io, mut seen) = scripted(|m, _| match m {
+            "server/discover" => Some(json!({"supportedVersions": [LATEST]})),
+            _ => Some(json!({})),
+        });
+        let (r, w) = tokio::io::split(io);
+        let c = Client::connect(r, w, opts()).await.unwrap();
+        assert_eq!(c.era(), &Era::Modern);
+        let mut params = Map::new();
+        params.insert(
+            "_meta".into(),
+            json!({"trace": "t-1", META_PROTOCOL_VERSION: "1999-01-01"}),
+        );
+        c.request("custom/ping", params).await.unwrap();
+        let sent = loop {
+            let v = seen.recv().await.unwrap();
+            if v["method"] == "custom/ping" {
+                break v;
+            }
+        };
+        let meta = &sent["params"]["_meta"];
+        assert_eq!(meta["trace"], "t-1", "{meta}");
+        assert_eq!(meta[META_PROTOCOL_VERSION], LATEST, "{meta}");
+        assert!(meta.get(META_CLIENT_INFO).is_some(), "{meta}");
+    }
+
+    #[tokio::test]
+    async fn a_reply_too_long_to_read_fails_the_call_instead_of_hanging_it() {
+        let (io, _seen) = scripted(|m, _| match m {
+            "server/discover" => Some(json!({"supportedVersions": [LATEST]})),
+            "tools/call" => Some(json!({"content": "x".repeat(lines::MAX_LINE)})),
+            _ => Some(json!({})),
+        });
+        let (r, w) = tokio::io::split(io);
+        let c = Client::connect(r, w, opts()).await.unwrap();
+        // The server stays connected: before, the unread reply left the
+        // call (which has no time limit) waiting forever.
+        let call = tokio::time::timeout(Duration::from_secs(60), c.call_tool("big", json!({})))
+            .await
+            .expect("the call ended");
+        match call {
+            Err(ClientError::Protocol(why)) => assert!(why.contains("MiB"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        // The connection is given up for good, and says why.
+        assert!(matches!(
+            c.call_tool("echo", json!({})).await,
+            Err(ClientError::Protocol(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn stderr_lines_are_kept_bounded_and_draining_survives_bad_bytes() {
+        let tail: Arc<Mutex<VecDeque<String>>> = Arc::default();
+        let mut input = b"first\n".to_vec();
+        input.extend(std::iter::repeat_n(b'x', 1 << 20));
+        input.extend(b"\nnot utf-8: \xff\xfe\n");
+        for i in 0..30 {
+            input.extend(format!("line {i}\n").as_bytes());
+        }
+        drain_stderr(&input[..], tail.clone()).await;
+        let kept: Vec<String> = tail.lock().unwrap().iter().cloned().collect();
+        assert_eq!(kept.len(), STDERR_LINES);
+        assert!(kept.iter().all(|l| l.len() <= STDERR_LINE));
+        assert_eq!(kept.last().unwrap(), "line 29");
+        // A shorter stream keeps the marker and the bytes that were not
+        // UTF-8, and goes on past them.
+        let tail: Arc<Mutex<VecDeque<String>>> = Arc::default();
+        let mut input = std::iter::repeat_n(b'x', 1 << 20).collect::<Vec<u8>>();
+        input.extend(b"\n\xffbad\nafter\n");
+        drain_stderr(&input[..], tail.clone()).await;
+        let kept: Vec<String> = tail.lock().unwrap().iter().cloned().collect();
+        assert_eq!(kept.len(), 3, "{kept:?}");
+        assert!(kept[0].contains("not kept"), "{kept:?}");
+        assert!(kept[1].ends_with("bad"), "{kept:?}");
+        assert_eq!(kept[2], "after");
     }
 
     #[tokio::test]

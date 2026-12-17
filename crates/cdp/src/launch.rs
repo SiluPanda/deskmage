@@ -239,8 +239,14 @@ fn fresh_profile_dir() -> std::io::Result<PathBuf> {
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    // `create_dir`, not `create_dir_all`: never adopt an existing directory.
-    std::fs::create_dir(&dir)?;
+    // `create`, not `recursive`: never adopt an existing directory. On Unix
+    // the profile is the owner's alone from the moment it exists: the
+    // temporary folder may be shared (Linux `/tmp`), and Chrome keeps
+    // cookies and the DevTools port file in it.
+    let builder = &mut std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
+    builder.create(&dir)?;
     Ok(dir)
 }
 
@@ -283,5 +289,16 @@ mod tests {
         remove_profile(&other);
         assert!(other.exists());
         std::fs::remove_dir(&other).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_profile_is_private_to_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fresh_profile_dir().unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        remove_profile(&dir);
+        // No group or other bits, whatever the umask.
+        assert_eq!(mode & 0o777, 0o700, "{mode:o}");
     }
 }

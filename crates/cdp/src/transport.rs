@@ -259,6 +259,31 @@ impl Connection {
         }
     }
 
+    /// Send one command without waiting for its reply, which is ignored
+    /// when it comes. For cleanup that cannot wait (a guard being
+    /// dropped): the command is queued before this returns, in order with
+    /// every other.
+    pub fn send(
+        &self,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+    ) -> Result<(), ClientError> {
+        if self.is_closed() {
+            return Err(ClientError::Closed);
+        }
+        let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let cmd = Command {
+            id,
+            method: method.to_string(),
+            params,
+            session_id: session.map(str::to_string),
+        };
+        self.out
+            .send(cmd.to_text())
+            .map_err(|_| ClientError::Closed)
+    }
+
     /// Every event from now on: for one session (`Some`) or all (`None`).
     pub fn events(&self, session: Option<&str>) -> EventStream {
         let (tx, rx) = mpsc::unbounded_channel();

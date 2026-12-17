@@ -11,6 +11,7 @@
 //!   planner's point is used.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use opendive_bench::rig::{Rig, RigExtras};
 use opendive_bench::sim::{ID_NEW_NOTE, SimConfig, SimLog};
@@ -20,9 +21,12 @@ use opendive_core::firewall::RiskTier;
 use opendive_core::gate::DenyAllGate;
 use opendive_core::geometry::{Point, Rect};
 use opendive_core::ground::testkit::FnGrounder;
-use opendive_core::ground::{GroundError, Grounded, Grounder};
+use opendive_core::ground::{GroundError, GroundFuture, Grounded, Grounder};
 use opendive_core::platform::{MouseEvent, MouseEventKind};
-use opendive_core::runner::{BatchResult, BatchStatus, EngineConfig, StepError};
+use opendive_core::privacy::MaskedFrame;
+use opendive_core::runner::{BatchCancel, BatchResult, BatchStatus, EngineConfig, StepError};
+use opendive_core::sovereignty::AbortCause;
+use tokio::sync::mpsc;
 
 const SCREEN: Rect = Rect::new(0.0, 0.0, 1470.0, 956.0);
 /// The sim's New Note button.
@@ -386,5 +390,72 @@ async fn a_model_that_is_down_says_so_when_nothing_else_can_find_the_target() {
     let r = rig(None);
     let res = run(&r, vec![click(described("the “Quit” button", None))]).await;
     assert!(matches!(failed_with(&res), StepError::NotFound(_)));
+    assert!(mouse_downs(&r).is_empty());
+}
+
+/// A model that never answers. It says when it is asked, and its call
+/// marks when it is dropped.
+struct Stalled {
+    asked: mpsc::UnboundedSender<()>,
+    dropped: Arc<AtomicBool>,
+}
+
+struct MarkOnDrop(Arc<AtomicBool>);
+
+impl Drop for MarkOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Grounder for Stalled {
+    fn model(&self) -> &str {
+        "stalled"
+    }
+    fn ground<'a>(&'a self, _: &'a MaskedFrame, _: &'a str) -> GroundFuture<'a> {
+        let _ = self.asked.send(());
+        let mark = MarkOnDrop(self.dropped.clone());
+        Box::pin(async move {
+            let _mark = mark;
+            std::future::pending().await
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_ends_the_wait_for_a_grounding_model() {
+    let (asked, mut was_asked) = mpsc::unbounded_channel();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let r = rig(Some(Arc::new(Stalled {
+        asked,
+        dropped: dropped.clone(),
+    })));
+    let engine = r.engine.clone();
+    let abort = BatchCancel::new();
+    let handle = abort.clone();
+    let task = tokio::spawn(async move {
+        let batch = Batch {
+            id: None,
+            mode: ExecMode::Drive,
+            actions: vec![click(described("the blue dot", None))],
+        };
+        engine.run_batch_with(batch, None, None, handle).await
+    });
+    was_asked.recv().await.expect("the model was asked");
+    r.engine.abort_batch(&abort);
+    let res = tokio::time::timeout(std::time::Duration::from_secs(60), task)
+        .await
+        .expect("the stop ended the batch")
+        .unwrap();
+    assert_eq!(
+        res.status,
+        BatchStatus::Aborted {
+            cause: AbortCause::ClientRequest
+        }
+    );
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "the model's call was dropped"
+    );
     assert!(mouse_downs(&r).is_empty());
 }
