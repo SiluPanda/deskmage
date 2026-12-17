@@ -59,15 +59,32 @@ pub struct Event {
 
 type Reply = Result<Value, CdpError>;
 type Inspector = Arc<dyn Fn(&str) + Send + Sync>;
+type Listener = Arc<dyn Fn(&Event) + Send + Sync>;
 
 struct Subscriber {
     session: Option<String>,
-    tx: mpsc::UnboundedSender<Event>,
+    sink: Sink,
+}
+
+enum Sink {
+    /// An [`EventStream`].
+    Stream(mpsc::UnboundedSender<Event>),
+    /// An [`Connection::on_event`] listener.
+    Inline { id: u64, f: Listener },
+}
+
+impl Subscriber {
+    fn wants(&self, ev: &Event) -> bool {
+        self.session
+            .as_ref()
+            .is_none_or(|want| ev.session_id.as_ref() == Some(want))
+    }
 }
 
 #[derive(Default)]
 struct Shared {
     next_id: AtomicU64,
+    next_listener: AtomicU64,
     pending: Mutex<HashMap<u64, oneshot::Sender<Reply>>>,
     subscribers: Mutex<Vec<Subscriber>>,
     closed: AtomicBool,
@@ -101,9 +118,24 @@ impl Shared {
                     params,
                     session_id,
                 };
-                lock(&self.subscribers).retain(|s| match &s.session {
-                    Some(want) if ev.session_id.as_ref() != Some(want) => !s.tx.is_closed(),
-                    _ => s.tx.send(ev.clone()).is_ok(),
+                // Listeners first, here on the reader: what they keep up to
+                // date is current before any later message is handled, and
+                // before a stream sees this event. (Called with the lock
+                // released, so a listener may subscribe or drop its own.)
+                let inline: Vec<Listener> = lock(&self.subscribers)
+                    .iter()
+                    .filter_map(|s| match &s.sink {
+                        Sink::Inline { f, .. } if s.wants(&ev) => Some(f.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                for f in &inline {
+                    f(&ev);
+                }
+                lock(&self.subscribers).retain(|s| match &s.sink {
+                    Sink::Stream(tx) if s.wants(&ev) => tx.send(ev.clone()).is_ok(),
+                    Sink::Stream(tx) => !tx.is_closed(),
+                    Sink::Inline { .. } => true,
                 });
             }
             Err(_) => {
@@ -233,10 +265,35 @@ impl Connection {
         if !self.is_closed() {
             lock(&self.shared.subscribers).push(Subscriber {
                 session: session.map(str::to_string),
-                tx,
+                sink: Sink::Stream(tx),
             });
         }
         EventStream { rx }
+    }
+
+    /// Call `f` with every event from now on, for one session (`Some`) or
+    /// all (`None`), on the connection's reader: in arrival order, and
+    /// before any later reply or event is handled. Whatever `f` keeps up
+    /// to date is therefore current by the time a reply that came after
+    /// the event is seen, which a task reading an [`EventStream`] cannot
+    /// promise. `f` must be quick and must not wait on this connection.
+    /// The calls stop when the returned guard is dropped.
+    pub fn on_event(
+        &self,
+        session: Option<&str>,
+        f: impl Fn(&Event) + Send + Sync + 'static,
+    ) -> EventListener {
+        let id = self.shared.next_listener.fetch_add(1, Ordering::Relaxed);
+        if !self.is_closed() {
+            lock(&self.shared.subscribers).push(Subscriber {
+                session: session.map(str::to_string),
+                sink: Sink::Inline { id, f: Arc::new(f) },
+            });
+        }
+        EventListener {
+            shared: Arc::downgrade(&self.shared),
+            id,
+        }
     }
 
     /// Diagnostics: see every message as it arrives, before it is decoded
@@ -274,6 +331,31 @@ async fn run(
         }
     }
     shared.close();
+}
+
+/// Keeps an [`on_event`](Connection::on_event) listener called; dropping
+/// it stops the calls. It does not keep the connection open.
+#[must_use = "the listener stops when this is dropped"]
+pub struct EventListener {
+    shared: std::sync::Weak<Shared>,
+    id: u64,
+}
+
+impl Drop for EventListener {
+    fn drop(&mut self) {
+        if let Some(shared) = self.shared.upgrade() {
+            lock(&shared.subscribers)
+                .retain(|s| !matches!(s.sink, Sink::Inline { id, .. } if id == self.id));
+        }
+    }
+}
+
+impl std::fmt::Debug for EventListener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EventListener")
+            .field("id", &self.id)
+            .finish()
+    }
 }
 
 /// Events, in arrival order.
@@ -419,6 +501,43 @@ mod tests {
             Err(ClientError::Timeout { .. })
         ));
         assert!(quick.call("Ok.fine", Value::Null, None).await.is_ok());
+    }
+
+    /// A listener runs on the reader: by the time a reply is seen, the
+    /// listener has handled every event the server sent before it, on a
+    /// runtime with threads to spare for a race. Other sessions' events
+    /// pass it by, and dropping the guard stops it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_listener_has_handled_every_event_sent_before_a_reply() {
+        let ep = server(|cmd| match cmd["method"].as_str().unwrap() {
+            "Read.tree" => vec![
+                serde_json::json!({"method": "DOM.documentUpdated", "params": {}, "sessionId": "S1"}),
+                serde_json::json!({"method": "DOM.documentUpdated", "params": {}, "sessionId": "S2"}),
+                serde_json::json!({"id": cmd["id"], "result": {}}),
+            ],
+            _ => vec![serde_json::json!({"id": cmd["id"], "result": {}})],
+        })
+        .await;
+        let conn = Connection::connect(&ep).await.unwrap();
+        let seen = Arc::new(AtomicU64::new(0));
+        let listener = {
+            let seen = seen.clone();
+            conn.on_event(Some("S1"), move |ev| {
+                assert_eq!(ev.method, "DOM.documentUpdated");
+                seen.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        for round in 1..=200 {
+            conn.call("Read.tree", Value::Null, Some("S1"))
+                .await
+                .unwrap();
+            assert_eq!(seen.load(Ordering::SeqCst), round, "reply {round}");
+        }
+        drop(listener);
+        conn.call("Read.tree", Value::Null, Some("S1"))
+            .await
+            .unwrap();
+        assert_eq!(seen.load(Ordering::SeqCst), 200, "stopped with its guard");
     }
 
     #[tokio::test]

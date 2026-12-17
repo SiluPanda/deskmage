@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::endpoint::LocalEndpoint;
-use crate::transport::{ClientError, Connection, EventStream};
+use crate::transport::{ClientError, Connection, Event, EventListener, EventStream};
 
 /// A connection to the browser target.
 #[derive(Clone, Debug)]
@@ -156,6 +156,11 @@ impl Page {
     /// This page's events from now on.
     pub fn events(&self) -> EventStream {
         self.conn.events(Some(&self.session))
+    }
+
+    /// [`Connection::on_event`] for this page's events.
+    pub fn on_event(&self, f: impl Fn(&Event) + Send + Sync + 'static) -> EventListener {
+        self.conn.on_event(Some(&self.session), f)
     }
 
     /// Turn on the domains the backend relies on (one round trip).

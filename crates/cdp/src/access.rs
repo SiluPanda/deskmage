@@ -48,7 +48,7 @@ use serde_json::{Value, json};
 
 use crate::browser::Page;
 use crate::keys::{self, BrowserAction, KeyPlan};
-use crate::transport::ClientError;
+use crate::transport::{ClientError, EventListener, EventStream};
 
 /// Where the page's viewport is on screen.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -431,33 +431,28 @@ impl CdpAccessibility {
     /// invalidate CDP tokens and satisfy change waits). Every node is
     /// requested first, so structural mutation events flow from the moment
     /// this returns.
+    ///
+    /// The router hears each event on the connection's reader, before any
+    /// reply that came after it. An event the page sent before a read is
+    /// therefore applied before that read's reply: it can invalidate the
+    /// snapshot before, never the one made from the read, which already
+    /// shows its change. (Forwarded by a task instead, a navigation's
+    /// `DOM.documentUpdated` could land, under load, after the snapshot
+    /// taken once the navigation had finished.)
     pub async fn attach(&self, router: Arc<EventRouter>) -> PlatformResult<StreamHandle> {
-        let mut events = self.page.events();
+        let listener = route_events(&self.page, router);
+        let events = self.page.events();
         self.request_document().await.map_err(map_err)?;
-        let page = self.page.clone();
-        let task = tokio::spawn(async move {
-            while let Some(ev) = events.next().await {
-                if ev.method.starts_with("DOM.") || ev.method.starts_with("Page.") {
-                    router.cdp_event(&ev.method);
-                }
-                // The old nodes are void: request the new document so that
-                // mutation events keep coming.
-                if ev.method == "DOM.documentUpdated" {
-                    let p = page.clone();
-                    tokio::spawn(async move {
-                        let _ = p
-                            .call("DOM.getDocument", json!({ "depth": -1, "pierce": true }))
-                            .await;
-                    });
-                }
-            }
-        });
-        Ok(StreamHandle::new(move || task.abort()))
+        let task = tokio::spawn(keep_document(self.page.clone(), events));
+        Ok(StreamHandle::new(move || {
+            task.abort();
+            drop(listener);
+        }))
     }
 
     async fn request_document(&self) -> Result<(), ClientError> {
         self.page
-            .call("DOM.getDocument", json!({ "depth": -1, "pierce": true }))
+            .call("DOM.getDocument", whole_document())
             .await
             .map(drop)
     }
@@ -1097,6 +1092,31 @@ impl CdpAccessibility {
     }
 }
 
+/// `DOM.getDocument` for every node, through shadow roots and frames.
+fn whole_document() -> Value {
+    json!({ "depth": -1, "pierce": true })
+}
+
+/// The page's DOM and navigation events, to `router`, on the connection's
+/// reader (see [`CdpAccessibility::attach`]).
+fn route_events(page: &Page, router: Arc<EventRouter>) -> EventListener {
+    page.on_event(move |ev| {
+        if ev.method.starts_with("DOM.") || ev.method.starts_with("Page.") {
+            router.cdp_event(&ev.method);
+        }
+    })
+}
+
+/// Request each new document as it replaces the old: the old nodes are
+/// void, and mutation events only come for nodes the client has.
+async fn keep_document(page: Page, mut events: EventStream) {
+    while let Some(ev) = events.next().await {
+        if ev.method == "DOM.documentUpdated" {
+            let _ = page.call("DOM.getDocument", whole_document()).await;
+        }
+    }
+}
+
 impl PlatformAccessibility for CdpAccessibility {
     fn name(&self) -> &'static str {
         "cdp"
@@ -1148,27 +1168,18 @@ impl PlatformAccessibility for CdpAccessibility {
     fn watch(&self, _pid: i32, router: Arc<EventRouter>) -> PlatformResult<StreamHandle> {
         let rt = tokio::runtime::Handle::try_current()
             .map_err(|_| PlatformError::Backend("CDP watch needs a tokio runtime".into()))?;
+        // As in `attach`, without waiting for the first document.
+        let listener = route_events(&self.page, router);
         let page = self.page.clone();
-        let mut events = page.events();
+        let events = page.events();
         let task = rt.spawn(async move {
-            let _ = page
-                .call("DOM.getDocument", json!({ "depth": -1, "pierce": true }))
-                .await;
-            while let Some(ev) = events.next().await {
-                if ev.method.starts_with("DOM.") || ev.method.starts_with("Page.") {
-                    router.cdp_event(&ev.method);
-                }
-                if ev.method == "DOM.documentUpdated" {
-                    let p = page.clone();
-                    tokio::spawn(async move {
-                        let _ = p
-                            .call("DOM.getDocument", json!({ "depth": -1, "pierce": true }))
-                            .await;
-                    });
-                }
-            }
+            let _ = page.call("DOM.getDocument", whole_document()).await;
+            keep_document(page, events).await;
         });
-        Ok(StreamHandle::new(move || task.abort()))
+        Ok(StreamHandle::new(move || {
+            task.abort();
+            drop(listener);
+        }))
     }
 }
 

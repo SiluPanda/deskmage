@@ -56,8 +56,9 @@ use crate::platform::{
 };
 use crate::privacy::SecureFieldMask;
 use crate::snapshot::{
-    AppContext, Element, ElementSource, LabelCandidate, RawElement, RawSnapshot, Role, Snapshot,
-    SnapshotDelta, SnapshotRegistry, TokenError, diff, label_matches, pick_label_match,
+    AppContext, Element, ElementSource, LabelCandidate, NativeHandle, RawElement, RawSnapshot,
+    Role, Snapshot, SnapshotDelta, SnapshotRegistry, TokenError, diff, label_matches,
+    pick_label_match,
 };
 use crate::sovereignty::{
     AbortCause, HumanSovereignty, KillSwitch, SovereigntyConfig, SovereigntySignal, YieldControl,
@@ -793,15 +794,28 @@ impl Engine {
         label_assert: Option<&str>,
         role_assert: Option<&str>,
     ) -> Result<LiveElement, StepError> {
-        let backend = self
-            .backend(el.source)
-            .ok_or(StepError::NoBackend(el.source))?;
         let handle = self
             .registry
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .resolve(el.token)?
             .handle;
+        self.verify_live(el, handle, label_assert, role_assert)
+            .await
+    }
+
+    /// `el` read live through `handle`: still there, with the role, frame
+    /// and label the snapshot saw (and what the caller asserts).
+    async fn verify_live(
+        &self,
+        el: &Element,
+        handle: NativeHandle,
+        label_assert: Option<&str>,
+        role_assert: Option<&str>,
+    ) -> Result<LiveElement, StepError> {
+        let backend = self
+            .backend(el.source)
+            .ok_or(StepError::NoBackend(el.source))?;
         let live = backend.read_live(handle).await.map_err(|e| match e {
             PlatformError::ElementGone | PlatformError::NotFound(_) => {
                 StepError::Shifted("element no longer exists".into())
@@ -853,24 +867,31 @@ impl Engine {
         Ok(live)
     }
 
-    /// The element of the installed snapshot with this label, and whether
-    /// the model's aim had to pick it from several.
+    /// The element of the installed snapshot with this label, its handle,
+    /// and whether the model's aim had to pick it from several. Both are
+    /// read under the lock that found the element valid: a label names
+    /// what to act on, not a snapshot, so the caller checks this element
+    /// against the live one, and never looks its token up again (the
+    /// snapshot may be replaced or invalidated in between, by events from
+    /// other threads, and that is no reason to fail a label).
     fn find_label(
         &self,
         label: &str,
         role: Option<&Role>,
         aim: Option<(Point, f64)>,
-    ) -> Result<Option<(ElementToken, bool)>, StepError> {
+    ) -> Result<Option<(Element, NativeHandle, bool)>, StepError> {
         let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-        if reg.current().is_none() || reg.needs_refresh() {
+        let Some(snap) = reg.current().filter(|_| !reg.needs_refresh()) else {
             return Ok(None);
-        }
+        };
+        let found = |t: &ElementToken, picked: bool| {
+            reg.resolve(*t).ok().map(|r| (r.element, r.handle, picked))
+        };
         let all = reg.find_by_label(label, role, false);
         if all.len() <= 1 {
-            return Ok(all.first().map(|t| (*t, false)));
+            return Ok(all.first().and_then(|t| found(t, false)));
         }
         let exact = reg.find_by_label(label, role, true);
-        let snap = reg.current().expect("checked above");
         let candidates: Vec<LabelCandidate> = all
             .iter()
             .map(|t| {
@@ -883,14 +904,14 @@ impl Engine {
             })
             .collect();
         if let Some(i) = pick_label_match(&candidates) {
-            return Ok(Some((all[i], false)));
+            return Ok(found(&all[i], false));
         }
         let frames: Vec<Rect> = all
             .iter()
             .map(|t| snap.get(t.index).map_or_else(Rect::default, |e| e.frame))
             .collect();
         match aim.and_then(|(p, reach)| pick_by_aim(&frames, p, reach)) {
-            Some(i) => Ok(Some((all[i], true))),
+            Some(i) => Ok(found(&all[i], true)),
             None => Err(StepError::Ambiguous {
                 label: label.to_string(),
                 count: all.len(),
@@ -1020,15 +1041,10 @@ impl Engine {
                 AimHow::Snapped
             }
         };
-        // 1. The installed snapshot.
-        if let Some((tok, picked)) = self.find_label(label, role.as_ref(), aim)? {
-            let el = self
-                .registry
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .resolve(tok)?
-                .element;
-            match self.read_and_verify(&el, None, None).await {
+        // 1. The installed snapshot, checked against the live element. One
+        //    that moved, changed or went away is looked up afresh below.
+        if let Some((el, handle, picked)) = self.find_label(label, role.as_ref(), aim)? {
+            match self.verify_live(&el, handle, None, None).await {
                 Ok(live) => {
                     let r = Resolved {
                         source: el.source,
@@ -1038,7 +1054,7 @@ impl Engine {
                     };
                     return Ok((r, how(picked)));
                 }
-                Err(StepError::Shifted(_) | StepError::Token(_)) => {}
+                Err(StepError::Shifted(_)) => {}
                 Err(e) => return Err(e),
             }
         }
