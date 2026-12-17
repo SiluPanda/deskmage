@@ -1,0 +1,223 @@
+//! [`PlatformAudio`] over AVAudioEngine and Apple's voice processing
+//! (`swift/Audio.swift`).
+//!
+//! The device's real-time callbacks only move samples. Capture pushes the
+//! microphone's channel 0 (the echo-cancelled one) into a lock-free ring;
+//! a capture thread resamples it to [`AudioConfig::sample_rate`] and feeds
+//! the sink. Playback renders straight from the caller's
+//! [`PlaybackReader`], so a flush (barge-in, Esc) takes effect at the very
+//! next render callback, and the reader learns when each buffer leaves the
+//! speaker (render timestamp plus the device's output latency).
+//!
+//! Nothing here prompts: capture is refused until the microphone is
+//! granted ([`MacAudio::request_microphone`] asks).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use opendive_core::audio::{self, CaptureReader, PlaybackReader, Resampler};
+use opendive_core::platform::{
+    AudioConfig, AudioSink, AudioStream, AudioStreamInfo, MicAccess, PlatformAudio, PlatformError,
+    PlatformResult, StreamHandle,
+};
+
+use crate::ffi;
+
+/// Samples the capture ring holds: about 1.4 s at 48 kHz.
+const CAPTURE_RING: usize = 1 << 16;
+
+/// The macOS audio backend. Stateless: each stream owns its engine.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MacAudio;
+
+impl MacAudio {
+    pub fn new() -> Self {
+        Self
+    }
+
+    /// Ask for the microphone, waiting at most `timeout` for the user.
+    /// macOS prompts only while the permission is undetermined; otherwise
+    /// this returns at once. Never call it on the main thread.
+    pub fn request_microphone(&self, timeout: Duration) -> MicAccess {
+        let ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+        mic_access(ffi::audio_request_mic(ms))
+    }
+}
+
+fn mic_access(code: i32) -> MicAccess {
+    match code {
+        0 => MicAccess::NotDetermined,
+        1 => MicAccess::Restricted,
+        2 => MicAccess::Denied,
+        3 => MicAccess::Granted,
+        _ => MicAccess::Unknown,
+    }
+}
+
+fn bridge_error(code: &str, message: String) -> PlatformError {
+    match code {
+        "permission" => PlatformError::PermissionDenied(message),
+        "unsupported" => PlatformError::Unsupported(message),
+        _ => PlatformError::Backend(message),
+    }
+}
+
+/// Resample capture to the sink's rate, off the real-time thread. Exits
+/// once the ring is closed (the stream stopped) and drained.
+fn spawn_capture_thread(
+    mut reader: CaptureReader,
+    device_rate: Arc<AtomicU32>,
+    out_rate: u32,
+    mut sink: AudioSink,
+) -> PlatformResult<JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("opendive-audio-in".into())
+        .spawn(move || {
+            let mut buf = vec![0f32; 4096];
+            let mut out = Vec::with_capacity(4096);
+            let mut resampler: Option<Resampler> = None;
+            loop {
+                let n = reader.read_blocking(&mut buf);
+                if n == 0 {
+                    return;
+                }
+                let hz = device_rate.load(Ordering::Acquire);
+                if hz == 0 {
+                    continue;
+                }
+                // A device change (headphones) can change the rate.
+                if resampler.as_ref().is_none_or(|r| r.in_rate() != hz) {
+                    resampler = Some(Resampler::new(hz, out_rate));
+                }
+                out.clear();
+                if let Some(r) = resampler.as_mut() {
+                    r.process(&buf[..n], &mut out);
+                }
+                if !out.is_empty() {
+                    sink(&out);
+                }
+            }
+        })
+        .map_err(|e| PlatformError::Backend(format!("could not start the capture thread: {e}")))
+}
+
+impl PlatformAudio for MacAudio {
+    fn start_duplex(
+        &self,
+        cfg: AudioConfig,
+        capture: Option<AudioSink>,
+        playback: Option<PlaybackReader>,
+    ) -> PlatformResult<AudioStream> {
+        if capture.is_none() && playback.is_none() {
+            return Err(PlatformError::Backend(
+                "an audio stream needs capture, playback or both".into(),
+            ));
+        }
+        if cfg.sample_rate == 0 {
+            return Err(PlatformError::Backend("capture rate 0".into()));
+        }
+        let mut flags = 0;
+        let mut consumer = None;
+        let mut input: Option<ffi::AudioInput> = None;
+        if let Some(sink) = capture {
+            flags |= ffi::AUDIO_CAPTURE;
+            if cfg.voice_processing {
+                flags |= ffi::AUDIO_VOICE_PROCESSING;
+            }
+            let (mut writer, reader) = audio::capture(0, CAPTURE_RING);
+            let rate = Arc::new(AtomicU32::new(0));
+            consumer = Some(spawn_capture_thread(
+                reader,
+                rate.clone(),
+                cfg.sample_rate,
+                sink,
+            )?);
+            input = Some(Box::new(move |samples: &[f32], hz: f64, at_ns: u64| {
+                rate.store(hz.round() as u32, Ordering::Release);
+                let span = (samples.len() as f64 * 1e9 / hz.max(1.0)) as u64;
+                writer.push(samples, at_ns + span);
+            }));
+        }
+        let mut play_rate = 0u32;
+        let output = playback.map(|mut reader| {
+            flags |= ffi::AUDIO_PLAY;
+            play_rate = reader.rate();
+            Box::new(move |out: &mut [f32], at_ns: u64| reader.render(out, at_ns))
+                as ffi::AudioOutput
+        });
+        if cfg.duck_others {
+            flags |= ffi::AUDIO_DUCK_OTHERS;
+        }
+        let started = ffi::audio_start(
+            flags,
+            f64::from(play_rate),
+            cfg.io_buffer_frames,
+            ffi::AudioCallbacks { input, output },
+        );
+        let (stream, info) = match started {
+            Ok(s) => s,
+            Err((code, message)) => {
+                // The callbacks are gone, so the capture ring is closed and
+                // its thread is on its way out.
+                if let Some(t) = consumer {
+                    let _ = t.join();
+                }
+                return Err(bridge_error(&code, message));
+            }
+        };
+        let info = AudioStreamInfo {
+            input_rate: info.input_rate.round() as u32,
+            input_channels: info.input_channels,
+            output_rate: info.output_rate.round() as u32,
+            voice_processing: info.voice_processing,
+            output_latency_ns: info.output_latency_ns,
+        };
+        let handle = StreamHandle::new(move || {
+            // Stops the engine and frees the callbacks, which closes the
+            // capture ring: the thread drains it and exits.
+            drop(stream);
+            if let Some(t) = consumer
+                && t.thread().id() != std::thread::current().id()
+            {
+                let _ = t.join();
+            }
+        });
+        Ok(AudioStream { info, handle })
+    }
+
+    fn clock_ns(&self) -> u64 {
+        ffi::audio_now_ns()
+    }
+
+    fn microphone_access(&self) -> MicAccess {
+        mic_access(ffi::audio_mic_status())
+    }
+
+    fn output_muted(&self) -> PlatformResult<bool> {
+        match ffi::audio_output_muted() {
+            1 => Ok(true),
+            0 => Ok(false),
+            _ => Err(PlatformError::unsupported(
+                "the default output has no mute control",
+            )),
+        }
+    }
+
+    fn set_output_muted(&self, muted: bool) -> PlatformResult<bool> {
+        match ffi::audio_set_output_muted(muted) {
+            1 => Ok(true),
+            0 => Ok(false),
+            -1 => Err(PlatformError::unsupported(
+                "the default output has no mute control",
+            )),
+            -2 => Err(PlatformError::unsupported(
+                "the default output's mute cannot be changed",
+            )),
+            _ => Err(PlatformError::Backend(
+                "CoreAudio refused to change the mute".into(),
+            )),
+        }
+    }
+}

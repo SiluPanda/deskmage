@@ -509,6 +509,7 @@ mod tests {
             extra: Vec::new(),
             input: rec.clone(),
             overlay: None,
+            audio: None,
             gate: Arc::new(DenyAllGate),
             firewall: Firewall::default(),
             config: EngineConfig::default(),

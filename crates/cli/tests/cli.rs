@@ -138,7 +138,7 @@ fn doctor_reports_the_real_machine() {
     assert_eq!(r["version"], env!("CARGO_PKG_VERSION"));
     assert!(r["machine"].as_str().is_some_and(|m| !m.is_empty()));
     if cfg!(target_os = "macos") {
-        assert_eq!(r["permissions"].as_array().map(Vec::len), Some(4));
+        assert_eq!(r["permissions"].as_array().map(Vec::len), Some(5));
         assert!(r["displays"].as_array().is_some_and(|d| !d.is_empty()));
     }
     let human = opendive(&["doctor"], "");

@@ -12,6 +12,7 @@ use opendive_cdp::browser::{Browser, Page};
 use opendive_cdp::launch::{HeadlessChrome, LaunchOptions, find_chrome};
 use opendive_cdp::tabs::BrowserTabs;
 use opendive_core::action::{Action, Batch, Condition, ElementQuerySpec, ExecMode, Target};
+use opendive_core::audio::{MODEL_OUTPUT_RATE, measure_flushes, playback};
 use opendive_core::events::{EventRouter, UiEvent, UiEventKind};
 use opendive_core::firewall::Firewall;
 use opendive_core::frame::{FramePipeline, FrameSummary};
@@ -20,12 +21,13 @@ use opendive_core::geometry::{Point, Rect};
 use opendive_core::input::recording::RecordingInput;
 use opendive_core::keys::{Key, Modifier};
 use opendive_core::platform::{
-    CaptureConfig, KeyDest, ObserveScope, OverlayCommand, PillMode, PlatformAccessibility,
-    PlatformCapture, PlatformOverlay,
+    AudioConfig, AudioSink, CaptureConfig, KeyDest, MicAccess, ObserveScope, OverlayCommand,
+    PillMode, PlatformAccessibility, PlatformAudio, PlatformCapture, PlatformOverlay,
 };
 use opendive_core::privacy::SecureFieldMask;
 use opendive_core::runner::{BatchStatus, Engine, EngineConfig, EngineParts};
 use opendive_core::snapshot::{AppContext, ElementSource, SnapshotRegistry};
+use opendive_platform_macos::audio::MacAudio;
 use opendive_platform_macos::ax::MacAccessibility;
 use opendive_platform_macos::capture::{MacCapture, OcrLevel, recognize};
 use opendive_platform_macos::fixture::Fixture;
@@ -100,6 +102,7 @@ fn fixture_engine(pid: i32) -> Res<Arc<Engine>> {
         extra: Vec::new(),
         input: Arc::new(MacInput::scoped_to(pid)),
         overlay: None,
+        audio: None,
         gate: Arc::new(DenyAllGate),
         firewall: Firewall::default(),
         config: EngineConfig {
@@ -537,6 +540,7 @@ fn page_engine(primary: Arc<dyn PlatformAccessibility>, input: Arc<RecordingInpu
         extra: Vec::new(),
         input,
         overlay: None,
+        audio: None,
         gate: Arc::new(DenyAllGate),
         firewall: Firewall::default(),
         config: EngineConfig {
@@ -820,6 +824,73 @@ fn overlay(events: &Receiver<OverlayEvent>) -> Res<Vec<Row>> {
     ])
 }
 
+// ---------------------------------------------------------------- audio
+
+fn flush_row(metric: &str, ns: Vec<u64>) -> Row {
+    Row::from_samples(
+        metric,
+        Unit::Ms,
+        ns.into_iter().map(|n| n as f64 / 1e6).collect(),
+    )
+    .gate(Stat::P95, 30.0)
+}
+
+/// Barge-in on the real sound output, playing only silence. With
+/// `microphone`, again through voice processing (echo cancellation), which
+/// opens the microphone for a few seconds.
+async fn audio(runs: usize, microphone: bool) -> Res<Vec<Row>> {
+    let audio = MacAudio::new();
+    let clock = || audio.clock_ns();
+    let trials = (runs as u64 * 2).max(24);
+    let (mut w, r, ctl) = playback(MODEL_OUTPUT_RATE, 4096);
+    let stream = audio
+        .start_duplex(AudioConfig::default(), None, Some(r))
+        .ctx("opening the sound output")?;
+    let device_ms = stream.info.output_latency_ns as f64 / 1e6;
+    let ns = measure_flushes(&clock, &mut w, &ctl, trials).await?;
+    drop(stream);
+    let mut rows = vec![
+        flush_row("Flush to silence at the speaker", ns),
+        Row::single(
+            "… of which the output device's own latency",
+            Unit::Ms,
+            device_ms,
+        ),
+    ];
+    if !microphone {
+        return Ok(rows);
+    }
+    if audio.microphone_access() != MicAccess::Granted {
+        return Err("--microphone needs the Microphone permission".into());
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<usize>();
+    let sink: AudioSink = Box::new(move |s: &[f32]| {
+        let _ = tx.send(s.len());
+    });
+    let (mut w, r, ctl) = playback(MODEL_OUTPUT_RATE, 4096);
+    let stream = audio
+        .start_duplex(AudioConfig::default(), Some(sink), Some(r))
+        .ctx("starting voice processing")?;
+    if !stream.info.voice_processing {
+        return Err("voice processing did not start".into());
+    }
+    let t0 = audio.clock_ns();
+    let ns = measure_flushes(&clock, &mut w, &ctl, trials).await?;
+    let secs = (audio.clock_ns() - t0) as f64 / 1e9;
+    drop(stream);
+    let captured: usize = rx.try_iter().sum();
+    rows.push(flush_row(
+        "Flush to silence, voice processing on (microphone open)",
+        ns,
+    ));
+    rows.push(Row::single(
+        "Echo-cancelled capture delivered at 16 kHz, samples/s",
+        Unit::Count,
+        captured as f64 / secs,
+    ));
+    Ok(rows)
+}
+
 // ------------------------------------------------------------------ run
 
 fn section(title: &str, how: &str, result: Res<Vec<Row>>) -> Section {
@@ -831,8 +902,9 @@ fn section(title: &str, how: &str, result: Res<Vec<Row>>) -> Section {
 }
 
 /// Run every measurement in turn. Call on a worker thread while the main
-/// thread runs the overlay's AppKit loop.
-pub fn run(runs: usize, overlay_events: &Receiver<OverlayEvent>) -> DeviceReport {
+/// thread runs the overlay's AppKit loop. `microphone` adds the voice
+/// processing measurements, which open the microphone.
+pub fn run(runs: usize, overlay_events: &Receiver<OverlayEvent>, microphone: bool) -> DeviceReport {
     let mut report = DeviceReport::default();
     if let Ok(d) = system::displays()
         && let Some(main) = d.first()
@@ -900,6 +972,18 @@ pub fn run(runs: usize, overlay_events: &Receiver<OverlayEvent>) -> DeviceReport
          line changing 20 times is soon, and rightly, marked busy; the simulated \
          `busy_banner` scenario covers suppression.",
         task(Box::pin(capture(runs))),
+    ));
+    report.sections.push(section(
+        "Barge-in: silencing the model's voice",
+        "The real default output, playing only silence, through the same engine voice mode \
+         uses (a 128-frame IO buffer). The queue is flushed as a barge-in or Esc flushes it, \
+         at phases spread over the render period; each latency runs from the request to \
+         the first sample after it reaching the speaker, as CoreAudio schedules it: the \
+         render's presentation time plus the device's own output latency (on built-in \
+         speakers, mostly their DSP). With --microphone, the same through voice processing \
+         (echo cancellation) with the microphone open. No acoustic loopback: that would \
+         need sound.",
+        task(Box::pin(audio(runs, microphone))),
     ));
     report.sections.push(section(
         "OCR (Apple Vision)",

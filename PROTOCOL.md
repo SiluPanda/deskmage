@@ -194,6 +194,7 @@ until a human re-arms the daemon.
 | `expect` | *`any`*, *`all`*, *`timeout_ms`* (default 250) |
 | `navigate` | `url` |
 | `open_app` | `name`: finishes once the app is frontmost, waiting on accessibility events |
+| `mute` | `muted`: mutes (`true`) or unmutes (`false`) the default sound output; idempotent, Green, never input |
 | `observe` | (none) |
 | `highlight` | `target`, *`label`*: a Guide-mode annotation, never input |
 

@@ -50,8 +50,8 @@ use crate::input::{InputError, SafeInput};
 use crate::keys::{Key, KeyCombo, Modifier, Modifiers, NamedKey};
 use crate::platform::{
     ElementOp, KeyDest, LiveElement, ObserveScope, OverlayCommand, PillMode, PlatformAccessibility,
-    PlatformError, PlatformInput, PlatformOverlay, PlatformResult, ReviewCard, StreamHandle,
-    terminal_line_candidates,
+    PlatformAudio, PlatformError, PlatformInput, PlatformOverlay, PlatformResult, ReviewCard,
+    StreamHandle, terminal_line_candidates,
 };
 use crate::snapshot::{
     AppContext, Element, ElementSource, LabelCandidate, RawElement, RawSnapshot, Role, Snapshot,
@@ -117,6 +117,8 @@ pub struct EngineParts {
     pub extra: Vec<(ElementSource, Arc<dyn PlatformAccessibility>)>,
     pub input: Arc<dyn PlatformInput>,
     pub overlay: Option<Arc<dyn PlatformOverlay>>,
+    /// Sound output control (`mute`); `None` refuses it as unsupported.
+    pub audio: Option<Arc<dyn PlatformAudio>>,
     pub gate: Arc<dyn ConfirmationGate>,
     pub firewall: Firewall,
     pub config: EngineConfig,
@@ -318,6 +320,7 @@ pub struct Engine {
     extra: Vec<(ElementSource, Arc<dyn PlatformAccessibility>)>,
     input: Arc<SafeInput>,
     overlay: Option<Arc<dyn PlatformOverlay>>,
+    audio: Option<Arc<dyn PlatformAudio>>,
     gate: Arc<dyn ConfirmationGate>,
     firewall: Firewall,
     kill: Arc<KillSwitch>,
@@ -575,6 +578,7 @@ impl Engine {
             extra: parts.extra,
             input,
             overlay: parts.overlay,
+            audio: parts.audio,
             gate: parts.gate,
             firewall: parts.firewall,
             kill,
@@ -1568,6 +1572,19 @@ impl Engine {
                     Ok(None)
                 }
                 Action::OpenApp { .. } => unreachable!("handled above"),
+                Action::Mute { muted } => {
+                    let audio = self
+                        .audio
+                        .as_ref()
+                        .ok_or_else(|| StepError::Unsupported("no sound output control".into()))?;
+                    let changed = audio.set_output_muted(*muted)?;
+                    let state = if *muted { "muted" } else { "unmuted" };
+                    Ok(Some(if changed {
+                        state.to_string()
+                    } else {
+                        format!("already {state}")
+                    }))
+                }
                 Action::Press { .. } => {
                     let t = target.expect("press has a target");
                     activatable_check(t)?;
@@ -2262,6 +2279,8 @@ pub fn describe(action: &Action, target: Option<&LiveElement>, app: &AppContext)
         Action::Drag { .. } => format!("Drag {what}"),
         Action::Navigate { url } => format!("Open {}", truncate(url, 80)),
         Action::OpenApp { name } => format!("Open {name}"),
+        Action::Mute { muted: true } => "Mute the sound".into(),
+        Action::Mute { muted: false } => "Unmute the sound".into(),
         a => a.op_name().to_string(),
     };
     if app_name.is_empty() {
@@ -2443,6 +2462,7 @@ mod page_backend_tests {
             extra: vec![(ElementSource::Cdp, extra)],
             input: Arc::new(RecordingInput::default()),
             overlay: None,
+            audio: None,
             gate: Arc::new(DenyAllGate),
             firewall: Firewall::default(),
             config: EngineConfig::default(),

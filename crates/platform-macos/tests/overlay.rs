@@ -300,6 +300,7 @@ mod macos {
             extra: Vec::new(),
             input: Arc::new(MacInput::scoped_to(f.pid)),
             overlay: Some(o.clone()),
+            audio: None,
             gate: Arc::new(OverlayGate::new(o.as_ref()).unwrap()),
             firewall: Firewall::default(),
             config: EngineConfig {

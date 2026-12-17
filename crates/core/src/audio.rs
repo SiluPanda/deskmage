@@ -301,7 +301,8 @@ impl PlaybackWriter {
         total - samples.len()
     }
 
-    /// Wait until `n` samples fit. `false` if the stream closed.
+    /// Wait until `n` samples fit. `false` once the stream is closed (by
+    /// [`close`](Self::close), or because the device side was dropped).
     pub async fn wait_space(&self, n: usize) -> bool {
         let s = &self.shared;
         let n = n.min(s.ring.capacity());
@@ -329,6 +330,15 @@ impl PlaybackWriter {
 
     /// End of stream: wake anyone waiting for space.
     pub fn close(&self) {
+        self.shared.closed.store(true, Ordering::Release);
+        self.shared.space.notify_waiters();
+    }
+}
+
+impl Drop for PlaybackReader {
+    /// The device stopped: nothing will make room any more, so writers
+    /// waiting for it are released.
+    fn drop(&mut self) {
         self.shared.closed.store(true, Ordering::Release);
         self.shared.space.notify_waiters();
     }
@@ -447,6 +457,59 @@ impl Playback {
             last_flush_ns,
         }
     }
+}
+
+/// Measure barge-in on a running device: flush `trials` times while the
+/// queue holds silence (only silence: this never makes a sound), each at a
+/// different phase of the device's render period. Returns each flush's
+/// latency in ns, from the request to the first sample after it reaching
+/// the speaker. `clock` is the platform's audio clock
+/// ([`PlatformAudio::clock_ns`](crate::platform::PlatformAudio::clock_ns)).
+pub async fn measure_flushes(
+    clock: &(dyn Fn() -> u64 + Sync),
+    w: &mut PlaybackWriter,
+    ctl: &Playback,
+    trials: u64,
+) -> Result<Vec<u64>, String> {
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+    // Spread the requests over 11 ms, a whole render period at the usual
+    // 512-frame IO buffer (several at smaller ones).
+    let spread_ns = 11_000_000;
+    let silence = vec![0.0f32; w.capacity() + w.capacity() / 2];
+    let mut out = Vec::new();
+    for i in 0..trials {
+        // Fills the ring and returns as the device drains it: just after
+        // a render callback.
+        let queued = tokio::time::timeout(WAIT, w.push_all(&silence))
+            .await
+            .map_err(|_| "the device stopped rendering")?;
+        if queued < silence.len() {
+            return Err("the device went away".into());
+        }
+        // Busy-wait to shift the request's phase (a measurement offset,
+        // not synchronization).
+        let at = clock() + i * spread_ns / trials.max(1);
+        while clock() < at {
+            std::hint::spin_loop();
+        }
+        if ctl.queued() == 0 {
+            return Err(format!("trial {i}: the queue ran dry"));
+        }
+        ctl.flush(clock());
+        // The next render callback applies it, emptying the ring.
+        let emptied = tokio::time::timeout(WAIT, w.wait_space(w.capacity()))
+            .await
+            .map_err(|_| "the flush was never applied")?;
+        if !emptied {
+            return Err("the device went away".into());
+        }
+        out.push(
+            ctl.stats()
+                .last_flush_ns
+                .ok_or("the latest flush was not applied")?,
+        );
+    }
+    Ok(out)
 }
 
 // --------------------------------------------------------------- capture
@@ -937,6 +1000,21 @@ mod tests {
         assert_eq!(queued, 10_000);
         renderer.join().unwrap();
         assert_eq!(ctl.rendered(), 10_000);
+    }
+
+    #[tokio::test]
+    async fn a_writer_is_released_when_the_device_goes_away() {
+        let (mut w, r, _ctl) = playback(24_000, 256);
+        assert_eq!(w.push(&[0.1; 256]), 256);
+        let waiting = tokio::spawn(async move {
+            let ok = w.wait_space(128).await;
+            (ok, w.push_all(&[0.1; 1000]).await)
+        });
+        tokio::task::yield_now().await;
+        drop(r);
+        let (ok, queued) = waiting.await.unwrap();
+        assert!(!ok);
+        assert_eq!(queued, 0, "nothing more fits and nothing will drain");
     }
 
     #[test]

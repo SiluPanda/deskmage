@@ -131,6 +131,8 @@ cat >"$APP/Contents/Info.plist" <<EOF
 	<true/>
 	<key>NSHumanReadableCopyright</key>
 	<string>Dual-licensed MIT OR Apache-2.0</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>OpenDive listens for your voice commands while voice mode is on.</string>
 	<key>NSSupportsSuddenTermination</key>
 	<false/>
 	<key>OpenDiveCommit</key>
@@ -150,8 +152,11 @@ else
 fi
 step "signing ($KIND)"
 xattr -cr "$APP"
-codesign --force --options runtime "$TIMESTAMP" --sign "$IDENTITY" "$APP"
+codesign --force --options runtime "$TIMESTAMP" --entitlements scripts/OpenDive.entitlements \
+	--sign "$IDENTITY" "$APP"
 codesign --verify --strict --deep --verbose=1 "$APP"
+codesign -d --entitlements - --xml "$APP" 2>/dev/null | grep -q "com.apple.security.device.audio-input" ||
+	die "the app is missing the microphone entitlement"
 
 step "checking that the bundled binary runs"
 doctor="$("$APP/Contents/MacOS/OpenDive" doctor --json)" || die "the bundled binary does not run"

@@ -43,6 +43,10 @@ struct Args {
     /// OpenDiveFixture, a disposable headless Chrome, and the overlay.
     #[arg(long)]
     device: bool,
+    /// With --device, also measure voice processing (echo cancellation),
+    /// which opens the microphone for a few seconds.
+    #[arg(long, requires = "device")]
+    microphone: bool,
 }
 
 fn main() -> std::io::Result<()> {
@@ -117,12 +121,13 @@ fn device_main(args: &Args) -> std::io::Result<()> {
     use opendive_platform_macos::overlay::{self, MacOverlay, OverlayFeatures, run_main_loop};
 
     let runs = args.runs.max(1) as usize;
+    let microphone = args.microphone;
     let started = std::time::Instant::now();
     // Subscribed before the loop starts, so "ready" is not missed.
     let events = MacOverlay::shared().events();
     let worker = std::thread::spawn(move || {
         let report = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            device::macos::run(runs, &events)
+            device::macos::run(runs, &events, microphone)
         }));
         overlay::quit();
         report

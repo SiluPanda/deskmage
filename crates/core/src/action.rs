@@ -232,6 +232,10 @@ pub enum Action {
     OpenApp {
         name: String,
     },
+    /// Mute or unmute the default sound output. Idempotent.
+    Mute {
+        muted: bool,
+    },
     /// Re-observe and return a fresh snapshot. (An empty struct variant,
     /// so unknown fields are rejected like everywhere else.)
     Observe {},
@@ -274,13 +278,14 @@ impl Action {
             Action::Expect { .. } => "expect",
             Action::Navigate { .. } => "navigate",
             Action::OpenApp { .. } => "open_app",
+            Action::Mute { .. } => "mute",
             Action::Observe {} => "observe",
             Action::Highlight { .. } => "highlight",
         }
     }
 
     /// Does this action deliver input to the machine (as opposed to
-    /// observing, synchronizing or annotating)?
+    /// observing, synchronizing, annotating, or setting the sound output)?
     pub fn is_input(&self) -> bool {
         !matches!(
             self,
@@ -288,6 +293,7 @@ impl Action {
                 | Action::Expect { .. }
                 | Action::Observe {}
                 | Action::Highlight { .. }
+                | Action::Mute { .. }
         )
     }
 
@@ -540,7 +546,7 @@ impl Action {
                 }
                 text_limit("name", name, 256)
             }
-            Action::Observe {} => Ok(()),
+            Action::Observe {} | Action::Mute { .. } => Ok(()),
             Action::Highlight { target, label } => {
                 target_ok(target)?;
                 label

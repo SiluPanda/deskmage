@@ -222,6 +222,7 @@ async fn session<T>(
         extra,
         input: Arc::new(input),
         overlay: Some(overlay.clone()),
+        audio: Some(Arc::new(opendive_platform_macos::audio::MacAudio::new())),
         gate: Arc::new(gate),
         firewall: Firewall::default(),
         config: EngineConfig {

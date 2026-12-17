@@ -19,6 +19,9 @@ pub struct Report {
     pub machine: String,
     pub os: String,
     pub permissions: Vec<PermissionStatus>,
+    /// The default sound output is muted (`None`: unknown, or no mute
+    /// control). Read only.
+    pub sound_muted: Option<bool>,
     pub displays: Vec<DisplayInfo>,
     /// Chromium-family browsers found (candidates for the CDP fast path).
     pub browsers: Vec<&'static str>,
@@ -46,10 +49,17 @@ pub fn gather_with(env: Environment) -> Report {
     let mut permissions = Vec::new();
     #[allow(unused_mut)]
     let mut displays = Vec::new();
+    #[cfg(not(target_os = "macos"))]
+    let sound_muted = None;
+    #[cfg(target_os = "macos")]
+    let sound_muted;
     #[cfg(target_os = "macos")]
     {
-        use opendive_platform_macos::system;
+        use opendive_core::platform::{MicAccess, PlatformAudio};
+        use opendive_platform_macos::{audio::MacAudio, system};
         let p = system::Permissions::current();
+        let audio = MacAudio::new();
+        let mic = audio.microphone_access();
         for (name, granted, grant_in) in [
             (
                 "Accessibility",
@@ -71,6 +81,15 @@ pub fn gather_with(env: Environment) -> Report {
                 p.post_events,
                 "Privacy & Security › Accessibility",
             ),
+            (
+                "Microphone",
+                mic == MicAccess::Granted,
+                if mic == MicAccess::NotDetermined {
+                    "asked the first time voice mode starts"
+                } else {
+                    "Privacy & Security › Microphone"
+                },
+            ),
         ] {
             permissions.push(PermissionStatus {
                 name,
@@ -81,6 +100,10 @@ pub fn gather_with(env: Environment) -> Report {
         match system::displays() {
             Ok(d) => displays = d,
             Err(e) => notes.push(format!("could not list displays: {e}")),
+        }
+        sound_muted = audio.output_muted().ok();
+        if sound_muted == Some(true) {
+            notes.push("the sound output is muted: spoken replies will not be heard".into());
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -121,6 +144,7 @@ pub fn gather_with(env: Environment) -> Report {
         machine: env.machine,
         os: env.os,
         permissions,
+        sound_muted,
         displays,
         browsers,
         notes,
@@ -193,7 +217,8 @@ mod tests {
         );
         assert_eq!(r.version, opendive_core::VERSION);
         if cfg!(target_os = "macos") {
-            assert_eq!(r.permissions.len(), 4);
+            assert_eq!(r.permissions.len(), 5);
+            assert_eq!(r.permissions[4].name, "Microphone");
             assert!(!r.displays.is_empty());
         }
         let text = render(&r);

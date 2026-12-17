@@ -5,6 +5,8 @@
 //! `unsafe` is confined to the [`ffi`] module.
 //!
 //! * [`system`] — TCC permission preflight and display enumeration.
+//! * [`audio`] — [`opendive_core::platform::PlatformAudio`] over
+//!   AVAudioEngine with voice processing (echo cancellation), output mute.
 //! * [`ax`] — [`opendive_core::platform::PlatformAccessibility`] over
 //!   AXUIElement: snapshots, live reads, semantic actions, notifications.
 //! * [`input`] — [`opendive_core::platform::PlatformInput`] over CGEvent,
@@ -21,6 +23,8 @@
 
 pub mod keymap;
 
+#[cfg(target_os = "macos")]
+pub mod audio;
 #[cfg(target_os = "macos")]
 pub mod ax;
 #[cfg(target_os = "macos")]

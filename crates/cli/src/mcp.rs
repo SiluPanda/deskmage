@@ -61,7 +61,7 @@ actions and never moves the pointer; drive uses the real pointer and keyboard; d
 classifies. Ops: click, focus_or_click, press, focus, set_value, type, key (combo like \
 \"cmd+shift+t\"), scroll (dy > 0 is down), drag, wait_for / expect (any/all conditions such as \
 {\"title_contains\": \"Inbox\"}, {\"element_exists\": {\"label\": \"Save\"}}, {\"ax_changed\": true}), \
-navigate, open_app, observe, highlight. Example: {\"actions\": [{\"op\": \"set_value\", \
+navigate, open_app, mute (muted: true/false, the sound output), observe, highlight. Example: {\"actions\": [{\"op\": \"set_value\", \
 \"target\": {\"ref\": \"s3:7\", \"label\": \"Email\"}, \"value\": \"ada@example.com\"}, {\"op\": \
 \"press\", \"target\": {\"label\": \"Next\", \"role\": \"button\"}}, {\"op\": \"expect\", \"any\": \
 [{\"title_contains\": \"Step 2\"}]}]}. The result gives each step's risk tier and outcome. If the \
@@ -103,7 +103,7 @@ fn run_batch_schema() -> Value {
                         "op": {"type": "string", "enum": [
                             "click", "focus_or_click", "press", "focus", "set_value", "type",
                             "key", "scroll", "drag", "wait_for", "expect", "navigate",
-                            "open_app", "observe", "highlight"
+                            "open_app", "mute", "observe", "highlight"
                         ]},
                         "target": target,
                         "value": {"type": "string"},
@@ -123,6 +123,7 @@ fn run_batch_schema() -> Value {
                         "timeout_ms": {"type": "integer", "maximum": 60000},
                         "url": {"type": "string"},
                         "name": {"type": "string"},
+                        "muted": {"type": "boolean"},
                         "label": {"type": "string"}
                     }
                 }

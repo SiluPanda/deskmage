@@ -23,6 +23,8 @@ type TapCallback = extern "C" fn(*mut c_void, i32, i32, bool, f64, f64, u64, boo
 type OverlayCallback = extern "C" fn(*mut c_void, i32, u64, *const c_char);
 type FrameCallback =
     extern "C" fn(*mut c_void, *const u8, i32, i32, isize, *const i32, i32, u64, i32);
+type AudioInputCallback = extern "C" fn(*mut c_void, *const f32, i32, f64, u64);
+type AudioOutputCallback = extern "C" fn(*mut c_void, *mut f32, i32, u64) -> i32;
 
 unsafe extern "C" {
     fn od_free(p: *mut c_void);
@@ -125,6 +127,24 @@ unsafe extern "C" {
         fast: bool,
         len: *mut isize,
     ) -> *mut u8;
+
+    fn od_audio_now_ns() -> u64;
+    fn od_audio_mic_status() -> i32;
+    fn od_audio_request_mic(timeout_ms: i32) -> i32;
+    fn od_audio_output_muted() -> i32;
+    fn od_audio_set_output_muted(muted: bool) -> i32;
+    fn od_audio_start(
+        flags: u32,
+        playback_rate: f64,
+        io_frames: u32,
+        on_input: Option<AudioInputCallback>,
+        on_output: Option<AudioOutputCallback>,
+        context: *mut c_void,
+        info: *mut f64,
+        err: *mut *mut u8,
+        err_len: *mut isize,
+    ) -> i64;
+    fn od_audio_stop(id: i64);
 }
 
 // ------------------------------------------------------------------ system
@@ -847,4 +867,184 @@ pub(crate) fn overlay_test_click(which: i32, tagged: bool) -> bool {
 pub(crate) fn overlay_canvas_window() -> u32 {
     // SAFETY: no arguments.
     unsafe { od_overlay_canvas_window() }
+}
+
+// ------------------------------------------------------------------- audio
+
+/// The clock of audio timestamps and of the input tap (ns).
+pub(crate) fn audio_now_ns() -> u64 {
+    // SAFETY: no arguments; reads CLOCK_UPTIME_RAW.
+    unsafe { od_audio_now_ns() }
+}
+
+/// 0 not determined, 1 restricted, 2 denied, 3 granted. Never prompts.
+pub(crate) fn audio_mic_status() -> i32 {
+    // SAFETY: no arguments; reads the TCC status.
+    unsafe { od_audio_mic_status() }
+}
+
+/// Prompts only while the permission is undetermined; blocks this thread
+/// (never the main one) for the answer, at most `timeout_ms`.
+pub(crate) fn audio_request_mic(timeout_ms: i32) -> i32 {
+    // SAFETY: scalar argument.
+    unsafe { od_audio_request_mic(timeout_ms) }
+}
+
+/// 1 muted, 0 not, -1 no output or no mute control.
+pub(crate) fn audio_output_muted() -> i32 {
+    // SAFETY: no arguments; reads a CoreAudio property.
+    unsafe { od_audio_output_muted() }
+}
+
+/// 1 changed, 0 already so, -1 no mute control, -2 read-only, -3 failed.
+pub(crate) fn audio_set_output_muted(muted: bool) -> i32 {
+    // SAFETY: scalar argument; writes a CoreAudio property only if it
+    // differs.
+    unsafe { od_audio_set_output_muted(muted) }
+}
+
+/// Microphone samples (channel 0), their rate, and the time of the first.
+pub(crate) type AudioInput = Box<dyn FnMut(&[f32], f64, u64) + Send>;
+/// Fill the buffer; the time is when its first sample leaves the speaker.
+/// Returns how many samples came from the queue.
+pub(crate) type AudioOutput = Box<dyn FnMut(&mut [f32], u64) -> usize + Send>;
+
+/// The real-time callbacks of one stream. The bridge runs every callback
+/// of a stream under one lock, so they never overlap.
+pub(crate) struct AudioCallbacks {
+    pub input: Option<AudioInput>,
+    pub output: Option<AudioOutput>,
+}
+
+extern "C" fn audio_input_trampoline(
+    ctx: *mut c_void,
+    samples: *const f32,
+    frames: i32,
+    rate: f64,
+    at_ns: u64,
+) {
+    let Ok(n) = usize::try_from(frames) else {
+        return;
+    };
+    if ctx.is_null() || samples.is_null() || n == 0 {
+        return;
+    }
+    // SAFETY: `ctx` is the `AudioCallbacks` leaked by `audio_start`, alive
+    // until `od_audio_stop` has returned; the bridge never runs two
+    // callbacks of a stream at once, so this is the only reference.
+    let cbs = unsafe { &mut *ctx.cast::<AudioCallbacks>() };
+    // SAFETY: the bridge passes `frames` samples, valid until we return.
+    let data = unsafe { std::slice::from_raw_parts(samples, n) };
+    if let Some(f) = cbs.input.as_mut() {
+        let _ = catch_unwind(AssertUnwindSafe(|| f(data, rate, at_ns)));
+    }
+}
+
+extern "C" fn audio_output_trampoline(
+    ctx: *mut c_void,
+    out: *mut f32,
+    frames: i32,
+    at_ns: u64,
+) -> i32 {
+    let Ok(n) = usize::try_from(frames) else {
+        return 0;
+    };
+    if ctx.is_null() || out.is_null() || n == 0 {
+        return 0;
+    }
+    // SAFETY: as in `audio_input_trampoline`.
+    let cbs = unsafe { &mut *ctx.cast::<AudioCallbacks>() };
+    // SAFETY: the bridge passes a buffer of `frames` samples for us to
+    // fill, valid and unaliased until we return.
+    let buf = unsafe { std::slice::from_raw_parts_mut(out, n) };
+    let Some(f) = cbs.output.as_mut() else {
+        return 0;
+    };
+    catch_unwind(AssertUnwindSafe(|| f(buf, at_ns)))
+        .map_or(0, |filled| i32::try_from(filled.min(n)).unwrap_or(0))
+}
+
+/// What a started stream reports.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AudioStreamInfo {
+    pub input_rate: f64,
+    pub input_channels: u32,
+    pub output_rate: f64,
+    pub output_latency_ns: u64,
+    pub voice_processing: bool,
+}
+
+/// A running voice stream; dropping it stops the engine.
+pub(crate) struct AudioStreamFfi {
+    id: i64,
+    ctx: *mut AudioCallbacks,
+}
+
+// SAFETY: the context is only used by the audio threads (through the
+// trampolines, one at a time) and by `drop` after the stream stopped.
+unsafe impl Send for AudioStreamFfi {}
+
+/// Bits of `od_audio_start`'s flags.
+pub(crate) const AUDIO_CAPTURE: u32 = 1;
+pub(crate) const AUDIO_VOICE_PROCESSING: u32 = 2;
+pub(crate) const AUDIO_PLAY: u32 = 4;
+pub(crate) const AUDIO_DUCK_OTHERS: u32 = 8;
+
+pub(crate) fn audio_start(
+    flags: u32,
+    playback_rate: f64,
+    io_frames: u32,
+    callbacks: AudioCallbacks,
+) -> Result<(AudioStreamFfi, AudioStreamInfo), (String, String)> {
+    let on_input = callbacks
+        .input
+        .is_some()
+        .then_some(audio_input_trampoline as AudioInputCallback);
+    let on_output = callbacks
+        .output
+        .is_some()
+        .then_some(audio_output_trampoline as AudioOutputCallback);
+    let ctx = Box::into_raw(Box::new(callbacks));
+    let mut info = [0f64; 5];
+    let mut err: *mut u8 = std::ptr::null_mut();
+    let mut err_len: isize = 0;
+    // SAFETY: `ctx` is a valid leaked Box that outlives the stream; `info`
+    // has room for the 5 doubles written; the error out-pointers are valid
+    // for the call.
+    let id = unsafe {
+        od_audio_start(
+            flags,
+            playback_rate,
+            io_frames,
+            on_input,
+            on_output,
+            ctx.cast(),
+            info.as_mut_ptr(),
+            &mut err,
+            &mut err_len,
+        )
+    };
+    if id == 0 {
+        // SAFETY: no stream was created, so Swift holds no reference to `ctx`.
+        drop(unsafe { Box::from_raw(ctx) });
+        return Err(bridge_err(err, err_len));
+    }
+    let info = AudioStreamInfo {
+        input_rate: info[0],
+        input_channels: info[1] as u32,
+        output_rate: info[2],
+        output_latency_ns: info[3] as u64,
+        voice_processing: info[4] != 0.0,
+    };
+    Ok((AudioStreamFfi { id, ctx }, info))
+}
+
+impl Drop for AudioStreamFfi {
+    fn drop(&mut self) {
+        // SAFETY: `id` came from `od_audio_start`; once stop returns no
+        // callback is running and none will start.
+        unsafe { od_audio_stop(self.id) };
+        // SAFETY: `ctx` was leaked in `audio_start` and is unreferenced now.
+        drop(unsafe { Box::from_raw(self.ctx) });
+    }
 }

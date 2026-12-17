@@ -19,14 +19,16 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
 use opendive_core::action::MouseButton;
+use opendive_core::audio::PlaybackReader;
 use opendive_core::events::{AxNotification, EventRouter};
 use opendive_core::frame::LumaView;
 use opendive_core::geometry::{DisplayInfo, Point, Rect};
 use opendive_core::keys::{Key, Modifier, NamedKey};
 use opendive_core::platform::{
-    CaptureConfig, ElementOp, KeyDest, LiveElement, MouseEvent, MouseEventKind, ObserveScope,
-    OverlayCommand, PlatformAccessibility, PlatformCapture, PlatformError, PlatformFuture,
-    PlatformInput, PlatformOverlay, PlatformResult, StreamHandle,
+    AudioConfig, AudioSink, AudioStream, CaptureConfig, ElementOp, KeyDest, LiveElement, MicAccess,
+    MouseEvent, MouseEventKind, ObserveScope, OverlayCommand, PlatformAccessibility, PlatformAudio,
+    PlatformCapture, PlatformError, PlatformFuture, PlatformInput, PlatformOverlay, PlatformResult,
+    StreamHandle,
 };
 use opendive_core::privacy::{MaskedFrame, PixelFormat, RawFrame, SecureFieldMask};
 use opendive_core::snapshot::{
@@ -181,6 +183,9 @@ struct World {
     /// Notifications queued by a mutation (focus moves, app activation);
     /// drained by the next `relayout` and emitted after the lock drops.
     pending: Notes,
+    /// The simulated sound output: muted, and how often it was changed.
+    muted: bool,
+    mute_changes: u32,
 }
 
 /// Notifications to emit after a model change (outside the lock).
@@ -440,6 +445,8 @@ impl SimDesktop {
                 overlay: Vec::new(),
                 review: None,
                 pending: Vec::new(),
+                muted: false,
+                mute_changes: 0,
             }),
             router: OnceLock::new(),
             me: me.clone(),
@@ -448,6 +455,12 @@ impl SimDesktop {
 
     pub fn config(&self) -> &SimConfig {
         &self.cfg
+    }
+
+    /// The simulated sound output: muted, and how many times it changed.
+    pub fn sound(&self) -> (bool, u32) {
+        let w = self.w();
+        (w.muted, w.mute_changes)
     }
 
     /// Connect the event router (once).
@@ -1323,6 +1336,45 @@ impl PlatformOverlay for SimDesktop {
 
     fn guard_rects(&self) -> Vec<Rect> {
         self.w().review.into_iter().collect()
+    }
+}
+
+/// The simulated desktop has a sound output to mute, but no audio devices
+/// to stream.
+impl PlatformAudio for SimDesktop {
+    fn start_duplex(
+        &self,
+        _cfg: AudioConfig,
+        _capture: Option<AudioSink>,
+        _playback: Option<PlaybackReader>,
+    ) -> PlatformResult<AudioStream> {
+        Err(PlatformError::unsupported("audio streams in the simulator"))
+    }
+
+    fn clock_ns(&self) -> u64 {
+        static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+        EPOCH
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_nanos() as u64
+    }
+
+    fn microphone_access(&self) -> MicAccess {
+        MicAccess::Unknown
+    }
+
+    fn output_muted(&self) -> PlatformResult<bool> {
+        Ok(self.w().muted)
+    }
+
+    fn set_output_muted(&self, muted: bool) -> PlatformResult<bool> {
+        let mut w = self.w();
+        if w.muted == muted {
+            return Ok(false);
+        }
+        w.muted = muted;
+        w.mute_changes += 1;
+        Ok(true)
     }
 }
 

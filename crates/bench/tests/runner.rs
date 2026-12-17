@@ -125,6 +125,47 @@ async fn plan_md_example_batch_runs_end_to_end() {
     assert!(rec.is_consistent(), "{rec:?}");
 }
 
+/// `mute` is Green, idempotent, never input (it runs while the user holds
+/// the pointer), and says what it found.
+#[tokio::test(start_paused = true)]
+async fn mute_is_green_idempotent_and_reported() {
+    let r = rig();
+    let mute = |muted| Action::Mute { muted };
+    let res = r
+        .engine
+        .run_batch(
+            batch(
+                ExecMode::Drive,
+                vec![mute(true), mute(true), mute(false), mute(false)],
+            ),
+            None,
+            None,
+        )
+        .await;
+    assert!(res.is_completed(), "{:?}", res.status);
+    let details: Vec<_> = res.steps.iter().map(|s| s.detail.as_deref()).collect();
+    assert_eq!(
+        details,
+        [
+            Some("muted"),
+            Some("already muted"),
+            Some("unmuted"),
+            Some("already unmuted")
+        ]
+    );
+    assert!(res.steps.iter().all(|s| s.tier == Some(RiskTier::Green)
+        && s.reason == "sound_output"
+        && s.outcome == StepOutcome::Done));
+    // Two real changes; the repeats wrote nothing.
+    assert_eq!(r.sim.sound(), (false, 2));
+    // No input reached the desktop.
+    assert!(r.sim.log().is_empty(), "{:?}", r.sim.log());
+    // The wire form.
+    let a: Action = serde_json::from_str(r#"{"op": "mute", "muted": true}"#).unwrap();
+    assert_eq!(a, mute(true));
+    assert!(serde_json::from_str::<Action>(r#"{"op": "mute"}"#).is_err());
+}
+
 #[tokio::test(start_paused = true)]
 async fn stale_token_is_rejected_without_acting() {
     let r = rig();

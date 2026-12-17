@@ -13,7 +13,8 @@
 //!   one process) and the physical-input watchdog tap.
 //! * [`PlatformCapture`] — low-res luma frame stream for dirty-rect gating,
 //!   masked screenshots, on-device OCR.
-//! * [`PlatformAudio`] — echo-cancelled microphone capture.
+//! * [`PlatformAudio`] — echo-cancelled microphone capture, the model's
+//!   speech played through the same voice-processing unit, output mute.
 //! * [`PlatformOverlay`] — click-through overlay (pill, companion cursor,
 //!   highlights, review card).
 
@@ -26,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::action::MouseButton;
+use crate::audio::PlaybackReader;
 use crate::events::EventRouter;
 use crate::geometry::{DisplayInfo, Point, Rect};
 use crate::keys::{Key, Modifiers};
@@ -319,9 +321,18 @@ pub trait PlatformCapture: Send + Sync {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AudioConfig {
+    /// The rate the capture sink receives (resampled from the device's).
     pub sample_rate: u32,
-    /// Hardware echo cancellation / noise suppression.
+    /// Hardware echo cancellation, noise suppression and gain control.
     pub voice_processing: bool,
+    /// Let voice processing duck other apps' audio as much as the OS likes
+    /// (by default opendive asks for the least ducking).
+    pub duck_others: bool,
+    /// Device IO buffer to ask for, in frames (0: the device's default).
+    /// It bounds how soon a flush is heard: one buffer of waiting plus the
+    /// ~1.4 buffers rendered ahead. 128 frames is 2.7 ms at 48 kHz; the
+    /// usual default, 512, is 10.7 ms. Per process on macOS.
+    pub io_buffer_frames: u32,
 }
 
 impl Default for AudioConfig {
@@ -329,16 +340,85 @@ impl Default for AudioConfig {
         Self {
             sample_rate: 16_000,
             voice_processing: true,
+            duck_others: false,
+            io_buffer_frames: 128,
         }
     }
 }
 
-/// Mono f32 sample sink, called from the audio thread.
+/// Mono f32 sample sink at [`AudioConfig::sample_rate`]. Called on an
+/// ordinary thread of the backend's, never the device's real-time one.
 pub type AudioSink = Box<dyn FnMut(&[f32]) + Send>;
 
-/// Echo-cancelled microphone capture.
+/// The microphone permission, as the OS reports it without asking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MicAccess {
+    Granted,
+    Denied,
+    /// Blocked by a device-management profile.
+    Restricted,
+    /// Never asked: starting capture would prompt, so it is refused.
+    NotDetermined,
+    Unknown,
+}
+
+/// A running voice stream's devices.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AudioStreamInfo {
+    /// The microphone's rate before resampling (0 without capture).
+    pub input_rate: u32,
+    /// Channels the microphone delivers (only the first is used).
+    pub input_channels: u32,
+    /// The output device's rate.
+    pub output_rate: u32,
+    /// Echo cancellation is running.
+    pub voice_processing: bool,
+    /// From a sample leaving the render callback to it leaving the device;
+    /// already included in the presentation times the playback reader is
+    /// given.
+    pub output_latency_ns: u64,
+}
+
+/// A running voice stream; dropping it (or its handle) stops it. Once
+/// stopped, the sink is no longer called.
+#[derive(Debug)]
+pub struct AudioStream {
+    pub info: AudioStreamInfo,
+    pub handle: StreamHandle,
+}
+
+/// Voice I/O. The microphone and the model's speech go through one
+/// voice-processing unit, so its echo canceller hears exactly what the
+/// speakers play and the user can talk over the model.
 pub trait PlatformAudio: Send + Sync {
-    fn start_capture(&self, cfg: AudioConfig, sink: AudioSink) -> PlatformResult<StreamHandle>;
+    /// Start `capture` (microphone into the sink), `playback` (the reader
+    /// rendered to the default output), or both. Never prompts for the
+    /// microphone: without the permission, capture is refused.
+    fn start_duplex(
+        &self,
+        cfg: AudioConfig,
+        capture: Option<AudioSink>,
+        playback: Option<PlaybackReader>,
+    ) -> PlatformResult<AudioStream>;
+
+    /// Microphone capture alone.
+    fn start_capture(&self, cfg: AudioConfig, sink: AudioSink) -> PlatformResult<StreamHandle> {
+        self.start_duplex(cfg, Some(sink), None).map(|s| s.handle)
+    }
+
+    /// The clock of render presentation times (ns). The input tap's event
+    /// times use it too, so an Esc's own timestamp can start a flush.
+    fn clock_ns(&self) -> u64;
+
+    fn microphone_access(&self) -> MicAccess;
+
+    /// Is the default output muted?
+    fn output_muted(&self) -> PlatformResult<bool>;
+
+    /// Mute or unmute the default output. Idempotent: returns whether
+    /// anything changed.
+    fn set_output_muted(&self, muted: bool) -> PlatformResult<bool>;
 }
 
 /// Overlay execution mode shown on the pill.
@@ -505,8 +585,29 @@ impl PlatformCapture for UnsupportedPlatform {
 }
 
 impl PlatformAudio for UnsupportedPlatform {
-    fn start_capture(&self, _cfg: AudioConfig, _sink: AudioSink) -> PlatformResult<StreamHandle> {
-        Err(self.err("audio capture"))
+    fn start_duplex(
+        &self,
+        _cfg: AudioConfig,
+        _capture: Option<AudioSink>,
+        _playback: Option<PlaybackReader>,
+    ) -> PlatformResult<AudioStream> {
+        Err(self.err("audio"))
+    }
+    fn clock_ns(&self) -> u64 {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_nanos() as u64
+    }
+    fn microphone_access(&self) -> MicAccess {
+        MicAccess::Unknown
+    }
+    fn output_muted(&self) -> PlatformResult<bool> {
+        Err(self.err("output mute"))
+    }
+    fn set_output_muted(&self, _muted: bool) -> PlatformResult<bool> {
+        Err(self.err("output mute"))
     }
 }
 
@@ -648,6 +749,15 @@ mod tests {
                 .map(drop),
             "start_capture",
         );
+        let (_, reader, _) = crate::audio::playback(24_000, 1024);
+        check(
+            p.start_duplex(AudioConfig::default(), None, Some(reader))
+                .map(drop),
+            "start_duplex",
+        );
+        check(p.output_muted().map(drop), "output_muted");
+        check(p.set_output_muted(true).map(drop), "set_output_muted");
+        assert_eq!(p.microphone_access(), MicAccess::Unknown);
         check(p.apply(OverlayCommand::ClearHighlights), "apply");
         check(p.on_review(Box::new(|_| {})), "on_review");
         assert!(p.guard_rects().is_empty());

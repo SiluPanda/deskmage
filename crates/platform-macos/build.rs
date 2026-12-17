@@ -93,6 +93,9 @@ fn main() {
     );
     for fw in [
         "ApplicationServices",
+        "AVFoundation",
+        "AudioToolbox",
+        "CoreAudio",
         "CoreGraphics",
         "CoreMedia",
         "CoreVideo",

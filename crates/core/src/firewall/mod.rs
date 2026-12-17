@@ -553,6 +553,8 @@ impl Firewall {
                 v.add(RiskTier::Green, "read_only", "")
             }
             Action::Highlight { .. } => v.add(RiskTier::Green, "annotation", ""),
+            // Reversible, local, and touches no app or data.
+            Action::Mute { .. } => v.add(RiskTier::Green, "sound_output", ""),
             Action::Scroll { .. } => v.add(RiskTier::Green, "scroll", ""),
             Action::Focus { .. } => v.add(RiskTier::Green, "focus", ""),
             Action::Navigate { url } => self.navigate(url, &mut v),

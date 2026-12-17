@@ -576,6 +576,9 @@ fn scroll(c: &Caps, n: i32) -> Option<Instant> {
 
 use P::{Amount, App, Combo, O, Text, Url, W};
 
+/// What "mute" may name: the sound output, not an app's own.
+const SOUND: &[&str] = &["sound", "audio", "volume", "speakers", "computer", "mac"];
+
 /// Earlier rules win: "open new tab" is a tab, not an app called "new tab".
 const RULES: &[Rule] = &[
     Rule {
@@ -625,6 +628,36 @@ const RULES: &[Rule] = &[
         name: "again",
         pat: &[W(&["one"]), W(&["more"]), W(&["time"])],
         build: |_, _| Some(Instant::Again),
+    },
+    Rule {
+        name: "mute",
+        pat: &[W(&["mute"]), O(&["the", "my"]), O(SOUND)],
+        build: |_, _| Some(Instant::Run(vec![Action::Mute { muted: true }])),
+    },
+    Rule {
+        name: "unmute",
+        pat: &[W(&["unmute"]), O(&["the", "my"]), O(SOUND)],
+        build: |_, _| Some(Instant::Run(vec![Action::Mute { muted: false }])),
+    },
+    Rule {
+        name: "mute",
+        pat: &[W(&["turn"]), W(&["off"]), O(&["the", "my"]), W(SOUND)],
+        build: |_, _| Some(Instant::Run(vec![Action::Mute { muted: true }])),
+    },
+    Rule {
+        name: "mute",
+        pat: &[W(&["turn"]), O(&["the", "my"]), W(SOUND), W(&["off"])],
+        build: |_, _| Some(Instant::Run(vec![Action::Mute { muted: true }])),
+    },
+    Rule {
+        name: "unmute",
+        pat: &[W(&["turn"]), W(&["on"]), O(&["the", "my"]), W(SOUND)],
+        build: |_, _| Some(Instant::Run(vec![Action::Mute { muted: false }])),
+    },
+    Rule {
+        name: "unmute",
+        pat: &[W(&["turn"]), O(&["the", "my"]), W(SOUND), W(&["on"])],
+        build: |_, _| Some(Instant::Run(vec![Action::Mute { muted: false }])),
     },
     Rule {
         name: "undo",
@@ -1197,12 +1230,45 @@ mod tests {
             "stop the music",
             "press the send button",
             "type",
-            "mute",
+            "mute the call",
+            "turn off the lights",
+            "turn on wifi",
             "",
             "please",
         ] {
             assert_eq!(rule(s), None, "{s:?}");
         }
+    }
+
+    #[test]
+    fn mute_and_unmute_the_sound_output() {
+        let mute = |m| vec![Action::Mute { muted: m }];
+        for s in [
+            "mute",
+            "Mute.",
+            "mute the sound",
+            "mute audio",
+            "mute my mac",
+            "turn off the sound",
+            "turn the volume off",
+            "mute please",
+        ] {
+            assert_eq!(run(s), mute(true), "{s:?}");
+        }
+        for s in [
+            "unmute",
+            "unmute the sound",
+            "turn on the sound",
+            "turn sound on",
+        ] {
+            assert_eq!(run(s), mute(false), "{s:?}");
+        }
+        let g = Grammar::default();
+        assert_eq!(g.parse_partial("turn"), Partial::Prefix);
+        assert_eq!(g.parse_partial("turn off the"), Partial::Prefix);
+        assert_eq!(g.parse_partial("turn off the lights"), Partial::NoMatch);
+        // Whole only: "mute" may still grow into "mute the sound".
+        assert!(matches!(g.parse_partial("mute"), Partial::Complete(_)));
     }
 
     #[test]
@@ -1244,6 +1310,8 @@ mod tests {
             "again",
             "repeat",
             "one more time",
+            "mute",
+            "unmute",
             "undo",
             "redo",
             "copy",
