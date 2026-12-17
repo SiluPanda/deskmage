@@ -10,8 +10,18 @@ pub mod inspect;
 pub mod mcp;
 #[cfg(target_os = "macos")]
 pub mod native;
+pub mod voice;
 
 use opendive_core::action::ExecMode;
+use opendive_core::secret::SecretStore;
+
+/// The OS keychain, read-only, where opendive has one.
+pub fn keychain() -> Option<&'static dyn SecretStore> {
+    #[cfg(target_os = "macos")]
+    return Some(&opendive_platform_macos::keychain::MacKeychain);
+    #[cfg(not(target_os = "macos"))]
+    None
+}
 
 /// Parse an execution mode name (`background`, `drive`, `guide`, `dry_run`
 /// or `dry-run`).

@@ -199,6 +199,8 @@ impl GeminiConfig {
                 "the idle close must come before the service's 120 s limit".into(),
             ));
         }
+        // TLS, or this machine: checked now, before anything is set up.
+        ws::target(&self.url)?;
         Ok(())
     }
 }

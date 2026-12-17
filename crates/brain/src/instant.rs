@@ -24,6 +24,7 @@
 
 use opendive_core::action::Action;
 use opendive_core::keys::{KEY_CHARS, KeyCombo};
+use serde::Serialize;
 
 /// Which modifier shortcuts use.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -994,8 +995,9 @@ impl Grammar {
     }
 }
 
-/// What to do with one utterance.
-#[derive(Clone, Debug, PartialEq)]
+/// What to do with one utterance (as JSON: tagged by `route`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "route", rename_all = "snake_case")]
 pub enum Route {
     /// Run these actions now (Tier 0), through the engine.
     Run {

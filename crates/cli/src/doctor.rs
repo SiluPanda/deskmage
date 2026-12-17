@@ -2,6 +2,7 @@
 
 use opendive_bench::report::Environment;
 use opendive_core::geometry::DisplayInfo;
+use opendive_core::secret::{KEYCHAIN_SERVICE, KeySource, Provider, SecretStore, find_key};
 use serde::Serialize;
 
 #[derive(Clone, Debug, Serialize)]
@@ -25,7 +26,44 @@ pub struct Report {
     pub displays: Vec<DisplayInfo>,
     /// Chromium-family browsers found (candidates for the CDP fast path).
     pub browsers: Vec<&'static str>,
+    /// Where each model provider's API key is (never the key).
+    pub keys: Vec<KeyStatus>,
     pub notes: Vec<String>,
+}
+
+/// Where a model provider's API key is. Never the key itself.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct KeyStatus {
+    pub provider: Provider,
+    /// `None`: no key.
+    pub found: Option<KeySource>,
+    /// Why a key could not be read, such as a keychain item that needs the
+    /// user's approval.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+/// Where each provider's key is: `env`, then `store`. A key that is read
+/// is wiped at once; only where it came from is kept.
+pub fn key_statuses(
+    env: impl Fn(&str) -> Option<String>,
+    store: Option<&dyn SecretStore>,
+) -> Vec<KeyStatus> {
+    Provider::ALL
+        .iter()
+        .map(|&provider| match find_key(provider, &env, store) {
+            Ok(found) => KeyStatus {
+                provider,
+                found: found.map(|(_, from)| from),
+                problem: None,
+            },
+            Err(e) => KeyStatus {
+                provider,
+                found: None,
+                problem: Some(e.to_string()),
+            },
+        })
+        .collect()
 }
 
 const CHROMIUM_BROWSERS: &[(&str, &str)] = &[
@@ -38,12 +76,15 @@ const CHROMIUM_BROWSERS: &[(&str, &str)] = &[
 ];
 
 pub fn gather() -> Report {
-    gather_with(Environment::detect())
+    gather_with(
+        Environment::detect(),
+        key_statuses(opendive_core::secret::process_env, crate::keychain()),
+    )
 }
 
-/// [`gather`] with the toolchain/OS facts supplied (`Environment::detect`
-/// spawns `sysctl`, `sw_vers` and `rustc`).
-pub fn gather_with(env: Environment) -> Report {
+/// [`gather`] with the toolchain/OS facts and the keys supplied
+/// (`Environment::detect` spawns `sysctl`, `sw_vers` and `rustc`).
+pub fn gather_with(env: Environment, keys: Vec<KeyStatus>) -> Report {
     let mut notes = Vec::new();
     #[allow(unused_mut)]
     let mut permissions = Vec::new();
@@ -137,6 +178,13 @@ pub fn gather_with(env: Environment) -> Report {
             "no Chromium-family browser found: the browser fast path (Phase 1) needs one".into(),
         );
     }
+    let live = [Provider::Gemini, Provider::OpenAi];
+    if !keys
+        .iter()
+        .any(|k| live.contains(&k.provider) && k.found.is_some())
+    {
+        notes.push("no Gemini or OpenAI key: `opendive voice` needs one (see `model keys`)".into());
+    }
     let v = opendive_core::protocol::ProtocolVersion::CURRENT;
     Report {
         version: opendive_core::VERSION,
@@ -147,6 +195,7 @@ pub fn gather_with(env: Environment) -> Report {
         sound_muted,
         displays,
         browsers,
+        keys,
         notes,
     }
 }
@@ -185,6 +234,24 @@ pub fn render(r: &Report) -> String {
             r.browsers.join(", ")
         }
     ));
+    if !r.keys.is_empty() {
+        out.push_str("\nmodel keys (never shown)\n");
+        for k in &r.keys {
+            let id = k.provider.id();
+            let at = match (&k.found, &k.problem) {
+                (Some(KeySource::Env(var)), _) => (*var).to_string(),
+                (Some(KeySource::Keychain), _) => {
+                    format!("keychain ({KEYCHAIN_SERVICE} / {id})")
+                }
+                (None, Some(p)) => format!("unreadable: {p}"),
+                (None, None) => format!(
+                    "none: set {}, or add the keychain item {KEYCHAIN_SERVICE} / {id}",
+                    k.provider.env_vars().join(" or ")
+                ),
+            };
+            out.push_str(&format!("  {id:<10}{at}\n"));
+        }
+    }
     if !r.notes.is_empty() {
         out.push_str("\nnotes\n");
         for n in &r.notes {
@@ -210,7 +277,12 @@ mod tests {
             profile: "debug",
             date: "2026-12-16".into(),
         };
-        let r = gather_with(env);
+        let keys = vec![KeyStatus {
+            provider: Provider::Gemini,
+            found: Some(KeySource::Env("GEMINI_API_KEY")),
+            problem: None,
+        }];
+        let r = gather_with(env, keys);
         assert_eq!(
             (r.machine.as_str(), r.os.as_str()),
             ("Test Mac", "macOS 26.0")
@@ -225,5 +297,60 @@ mod tests {
         assert!(text.starts_with(&format!("opendive {}", r.version)));
         let json = serde_json::to_value(&r).unwrap();
         assert!(json["permissions"].is_array() && json["notes"].is_array());
+        assert!(text.contains("gemini    GEMINI_API_KEY"), "{text}");
+    }
+
+    #[test]
+    fn keys_are_reported_by_where_they_are_never_by_value() {
+        use opendive_core::platform::{PlatformError, PlatformResult};
+        use opendive_core::secret::Secret;
+        struct Store;
+        impl SecretStore for Store {
+            fn find(&self, _: &str, account: &str) -> PlatformResult<Option<Secret>> {
+                match account {
+                    "openai" => Ok(Secret::new("sk-from-keychain-9")),
+                    "anthropic" => Err(PlatformError::PermissionDenied(
+                        "the keychain item needs your approval".into(),
+                    )),
+                    _ => Ok(None),
+                }
+            }
+        }
+        let env = |v: &str| (v == "GOOGLE_API_KEY").then(|| "g-from-env-7".to_string());
+        let keys = key_statuses(env, Some(&Store));
+        let found: Vec<_> = keys.iter().map(|k| k.found.clone()).collect();
+        assert_eq!(
+            found,
+            [
+                Some(KeySource::Env("GOOGLE_API_KEY")),
+                Some(KeySource::Keychain),
+                None
+            ]
+        );
+        assert!(keys[2].problem.as_deref().unwrap().contains("approval"));
+        let env = Environment {
+            machine: "m".into(),
+            os: "o".into(),
+            rustc: "r".into(),
+            profile: "debug",
+            date: "d".into(),
+        };
+        let r = gather_with(env, keys);
+        let shown = format!("{}{}", render(&r), serde_json::to_string(&r).unwrap());
+        for secret in ["g-from-env-7", "sk-from-keychain-9"] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+        assert!(shown.contains("GOOGLE_API_KEY") && shown.contains("needs your approval"));
+        assert!(
+            !r.notes
+                .iter()
+                .any(|n| n.contains("no Gemini or OpenAI key"))
+        );
+
+        let none = key_statuses(|_| None, None);
+        assert!(
+            none.iter()
+                .all(|k| k.found.is_none() && k.problem.is_none())
+        );
     }
 }

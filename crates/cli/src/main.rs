@@ -10,7 +10,7 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand};
 use opendive_bench::rig::Rig;
 use opendive_bench::sim::SimConfig;
-use opendive_cli::{check, daemon, doctor, inspect, parse_mode};
+use opendive_cli::{check, daemon, doctor, inspect, parse_mode, voice};
 use opendive_core::telemetry::{Clock, TurnClocks};
 
 #[derive(Parser)]
@@ -97,6 +97,44 @@ enum Cmd {
         /// The daemon's socket (default: the one `opendive daemon` uses).
         #[arg(long)]
         socket: Option<PathBuf>,
+    },
+    /// Talk with the agent: a live model hears the microphone and answers
+    /// aloud, and acts through the engine. Talking over it cuts it off, Esc
+    /// silences it, and instant commands ("scroll down") run on the spot.
+    /// Lines typed on stdin go to the model as text; the end of input or
+    /// Ctrl-C ends the session. Events print as JSON lines.
+    Voice {
+        /// The live model service: gemini (Gemini Live) or openai (OpenAI
+        /// Realtime). Its key comes from the environment (GEMINI_API_KEY,
+        /// OPENAI_API_KEY) or the keychain (service dev.opendive.app,
+        /// account gemini or openai).
+        #[arg(long, default_value = "gemini")]
+        backend: String,
+        /// The model (default: gemini-4-live, or gpt-realtime-2.1).
+        #[arg(long)]
+        model: Option<String>,
+        /// The service's WebSocket URL: wss://, or ws:// to this machine.
+        #[arg(long)]
+        url: Option<String>,
+        /// A voice the service offers, for the agent.
+        #[arg(long)]
+        voice: Option<String>,
+        /// How the agent acts: drive, background, guide or dry-run.
+        #[arg(long, default_value = "drive")]
+        mode: String,
+        /// Also stream the screen to the model, about a frame a second.
+        #[arg(long, conflicts_with = "no_capture")]
+        video: bool,
+        /// Talk to the built-in simulated desktop and sound device instead
+        /// of this Mac's.
+        #[arg(long)]
+        sim: bool,
+        /// With --sim: what the simulated microphone hears first, a 16 kHz
+        /// mono WAV file (then a quiet room).
+        #[arg(long, value_name = "WAV", requires = "sim")]
+        mic: Option<PathBuf>,
+        #[command(flatten)]
+        native: NativeArgs,
     },
     /// Run one batch and print its result and six clocks.
     Run {
@@ -345,6 +383,57 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             rt.shutdown_timeout(std::time::Duration::from_millis(100));
             served.map_err(|e| e.to_string())?;
         }
+        Cmd::Voice {
+            backend,
+            model,
+            url,
+            voice,
+            mode,
+            video,
+            sim,
+            mic,
+            native,
+        } => {
+            let backend = voice::Backend::parse(&backend)?;
+            let mut cfg = opendive_brain::voice::VoiceConfig {
+                mode: parse_mode(&mode)?,
+                voice,
+                ..Default::default()
+            };
+            if video {
+                cfg.video = Some(Default::default());
+            }
+            // The key first: without one, nothing else is started.
+            let (key, from) = voice::key_for(
+                backend,
+                opendive_core::secret::process_env,
+                opendive_cli::keychain(),
+            )?;
+            eprintln!(
+                "opendive: {} key from {}",
+                backend.name(),
+                match from {
+                    opendive_core::secret::KeySource::Env(var) => var.to_string(),
+                    opendive_core::secret::KeySource::Keychain => "the keychain".to_string(),
+                }
+            );
+            let live = voice::live_backend(backend, key, url.as_deref(), model.as_deref())?;
+            let mic = mic.as_deref().map(voice::read_wav).transpose()?;
+            let (stats, ended) = if sim {
+                sim_voice(live, cfg, mic.unwrap_or_default())?
+            } else {
+                native_voice(live, cfg, &native)?
+            };
+            eprintln!(
+                "{}",
+                serde_json::json!({ "stats": stats, "ended": match &ended {
+                    voice::Ended::ByUser(why) | voice::Ended::ByModel(why) => why,
+                } })
+            );
+            if let voice::Ended::ByModel(why) = ended {
+                return Err(why);
+            }
+        }
         Cmd::Run {
             file,
             sim: false,
@@ -406,6 +495,137 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+type VoiceOutcome = (opendive_brain::voice::VoiceStats, voice::Ended);
+
+fn voice_parts(
+    engine: Arc<opendive_core::runner::Engine>,
+    audio: Arc<dyn opendive_core::platform::PlatformAudio>,
+    live: Arc<dyn opendive_brain::live::LiveBackend>,
+) -> opendive_brain::voice::VoiceParts {
+    use opendive_brain::instant::{Grammar, KeyStyle, Tier0};
+    use opendive_core::endpoint::{Endpointer, EndpointerConfig};
+    opendive_brain::voice::VoiceParts {
+        engine,
+        audio,
+        live,
+        tier0: Tier0::new(Grammar::new(if cfg!(target_os = "macos") {
+            KeyStyle::Mac
+        } else {
+            KeyStyle::Pc
+        })),
+        vad: Box::new(Endpointer::new(EndpointerConfig::default())),
+    }
+}
+
+/// A voice session with the simulated desktop: its sound device runs in
+/// real time, and its microphone hears `mic` first.
+fn sim_voice(
+    live: Arc<dyn opendive_brain::live::LiveBackend>,
+    cfg: opendive_brain::voice::VoiceConfig,
+    mic: Vec<f32>,
+) -> Result<VoiceOutcome, String> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let out = rt.block_on(async move {
+        let mut rig = Rig::basic(SimConfig::default());
+        rig.start_frames();
+        rig.engine.observe().await.map_err(|e| e.to_string())?;
+        let parts = voice_parts(rig.engine.clone(), rig.sim.clone(), live);
+        let session = opendive_brain::voice::VoiceSession::start(parts, cfg)
+            .await
+            .map_err(|e| e.to_string())?;
+        let device = tokio::spawn(voice::run_sim_device(rig.sim.clone(), mic));
+        let out = voice::converse(
+            session,
+            voice::stdin_lines(),
+            interrupted(),
+            std::io::stdout(),
+            |_| {},
+        )
+        .await;
+        device.abort();
+        Ok::<_, String>(out)
+    });
+    // Nothing waits on stdin's reader: it ends with the process.
+    rt.shutdown_timeout(std::time::Duration::from_millis(100));
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn native_voice(
+    live: Arc<dyn opendive_brain::live::LiveBackend>,
+    cfg: opendive_brain::voice::VoiceConfig,
+    args: &NativeArgs,
+) -> Result<VoiceOutcome, String> {
+    use opendive_cli::native::{self, Native};
+    use opendive_core::platform::{MicAccess, OverlayCommand, PlatformOverlay};
+    use opendive_platform_macos::audio::MacAudio;
+    native::run(
+        native_options(args, true),
+        Box::new(move |n: Native| {
+            Box::pin(async move {
+                // Off the main thread, whose loop shows the prompt; macOS
+                // prompts only if it never asked.
+                let access = tokio::task::spawn_blocking(|| {
+                    MacAudio::new().request_microphone(std::time::Duration::from_secs(60))
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+                if !matches!(access, MicAccess::Granted) {
+                    return Err(format!(
+                        "the microphone is not available ({access:?}): allow the app that runs \
+                         opendive (e.g. your terminal) in System Settings › Privacy & Security › \
+                         Microphone"
+                    ));
+                }
+                let parts = voice_parts(n.engine.clone(), Arc::new(MacAudio::new()), live);
+                let session = opendive_brain::voice::VoiceSession::start(parts, cfg)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                // A single Esc silences the agent on the event tap's
+                // thread, before anything else hears of it.
+                let hush = session.hush_handle();
+                n.hush.set(move || hush.hush());
+                let quit = n.quit.clone();
+                let stop = async move {
+                    tokio::select! {
+                        () = interrupted() => {}
+                        () = quit.cancelled() => {}
+                    }
+                };
+                let overlay = n.overlay.clone();
+                let mut pill = voice::Pill::default();
+                let out = voice::converse(
+                    session,
+                    voice::stdin_lines(),
+                    stop,
+                    std::io::stdout(),
+                    move |e| {
+                        if let Some((mode, text)) = pill.on(e) {
+                            let _ = overlay.apply(OverlayCommand::Pill { mode, text });
+                        }
+                    },
+                )
+                .await;
+                n.hush.clear();
+                Ok(out)
+            })
+        }),
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+fn native_voice(
+    _: Arc<dyn opendive_brain::live::LiveBackend>,
+    _: opendive_brain::voice::VoiceConfig,
+    _: &NativeArgs,
+) -> Result<VoiceOutcome, String> {
+    Err(NO_NATIVE_BACKEND.into())
 }
 
 #[cfg(target_os = "macos")]

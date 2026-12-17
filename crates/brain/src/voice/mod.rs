@@ -44,6 +44,7 @@ use opendive_core::platform::{AudioConfig, AudioStream, PlatformAudio, PlatformE
 use opendive_core::runner::{BatchCancel, BatchResult, BatchStatus, Engine};
 use opendive_core::snapshot::Snapshot;
 use opendive_core::sovereignty::AbortCause;
+use serde::Serialize;
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -151,7 +152,7 @@ pub enum VoiceError {
 }
 
 /// What cutting the agent off did.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct BargeIn {
     /// The agent's speech that never played.
     pub dropped_ms: u64,
@@ -162,8 +163,10 @@ pub struct BargeIn {
     pub stopped: Vec<String>,
 }
 
-/// What a session reports, for an overlay or a log.
-#[derive(Clone, Debug, PartialEq)]
+/// What a session reports, for an overlay or a log (as JSON: tagged by
+/// `event`, in snake case).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
 pub enum VoiceEvent {
     /// Connected and listening.
     Ready,
@@ -218,7 +221,7 @@ pub enum VoiceEvent {
 }
 
 /// Counters and the latest measurements.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct VoiceStats {
     pub utterances: u64,
     pub barge_ins: u64,
@@ -232,8 +235,8 @@ pub struct VoiceStats {
     /// audio leaving the speaker.
     pub last_reply_ms: Option<f64>,
     /// The latest endpoint: from the end of the user's speech to the
-    /// endpointer's decision (its hangover, longer while the transcript
-    /// looks unfinished).
+    /// endpointer's decision (its hangover: shorter after a whole instant
+    /// command, longer while the transcript looks unfinished).
     pub last_endpoint_ms: Option<f64>,
     pub instant_runs: u64,
     pub model_calls: u64,

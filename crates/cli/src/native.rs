@@ -87,6 +87,32 @@ pub struct Native {
     pub quit: CancellationToken,
     /// The browser attached over DevTools, if any.
     pub browser: Option<AppContext>,
+    /// What a single Esc silences: work that speaks puts its hush here.
+    pub hush: HushSlot,
+}
+
+type HushFn = Box<dyn Fn() + Send>;
+
+/// What a single Esc silences. It is called on the event tap's thread the
+/// moment the Esc is seen, before any task hears of it, so it must be
+/// quick and must not block (a voice session's flush is an atomic store).
+#[derive(Clone, Default)]
+pub struct HushSlot(Arc<Mutex<Option<HushFn>>>);
+
+impl HushSlot {
+    pub fn set(&self, hush: impl Fn() + Send + 'static) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hush));
+    }
+
+    pub fn clear(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub fn hush(&self) {
+        if let Some(f) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            f();
+        }
+    }
 }
 
 pub type WorkFuture<T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send>>;
@@ -248,8 +274,13 @@ async fn session<T>(
         None
     };
     let (signal_tx, signals) = mpsc::unbounded_channel();
+    let hush = HushSlot::default();
+    let on_tap = hush.clone();
     let _tap = engine
         .guard_physical_input_with(move |s| {
+            if matches!(s, SovereigntySignal::Hush) {
+                on_tap.hush();
+            }
             let _ = signal_tx.send(s.clone());
         })
         .map_err(|e| format!("the kill switch could not be armed: {e}"))?;
@@ -264,8 +295,10 @@ async fn session<T>(
         overlay,
         quit,
         browser: tabs.as_ref().map(|t| t.app().clone()),
+        hush: hush.clone(),
     })
     .await;
+    hush.clear();
     shell.abort();
     // Nothing the work started outlives it.
     engine.kill_switch().cancel_current(AbortCause::Shutdown);
@@ -412,8 +445,8 @@ impl Shell {
 
     pub fn on_signal(&mut self, s: &SovereigntySignal) {
         if matches!(s, SovereigntySignal::Hush) {
-            // One Esc only silences speech (done on the tap thread); it
-            // neither pauses nor stops the agent.
+            // One Esc only silences speech (done on the tap thread, through
+            // the work's `HushSlot`); it neither pauses nor stops the agent.
             return;
         }
         self.overlay.set_paused(true);

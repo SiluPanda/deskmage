@@ -18,10 +18,10 @@ const PLAN: &str = r#"[
   {"op": "wait_for", "any": [{"ax_changed": true}, {"frame_diff_pct": 1.5}], "timeout_ms": 1500}
 ]"#;
 
-/// Tests never drive the real desktop: `daemon` and `run` must be
-/// simulated (`--sim`) or confined to a test app (`--scope-pid`).
+/// Tests never drive the real desktop: `daemon`, `run` and `voice` must
+/// be simulated (`--sim`) or confined to a test app (`--scope-pid`).
 fn assert_contained(args: &[&str]) {
-    if matches!(args.first(), Some(&"daemon" | &"run")) {
+    if matches!(args.first(), Some(&"daemon" | &"run" | &"voice")) {
         assert!(
             args.iter().any(|a| *a == "--sim" || *a == "--scope-pid"),
             "a test must not start opendive on the real desktop: {args:?}"
@@ -143,6 +143,21 @@ fn doctor_reports_the_real_machine() {
     }
     let human = opendive(&["doctor"], "");
     assert!(text(&human.stdout).contains("permissions") || !cfg!(target_os = "macos"));
+
+    // A key is named by where it is, and never shown.
+    let keyed = Command::new(env!("CARGO_BIN_EXE_opendive"))
+        .args(["doctor", "--json"])
+        .env("GEMINI_API_KEY", "doctor-test-key-5150")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let shown = format!("{}{}", text(&keyed.stdout), text(&keyed.stderr));
+    assert!(!shown.contains("doctor-test-key-5150"), "{shown}");
+    let r: Value = serde_json::from_slice(&keyed.stdout).unwrap();
+    assert_eq!(
+        r["keys"][0],
+        json!({ "provider": "gemini", "found": { "from": "env", "name": "GEMINI_API_KEY" } })
+    );
 }
 
 /// Where there is no native backend, none is pretended. (On macOS the

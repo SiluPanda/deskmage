@@ -28,6 +28,7 @@ opendive-platform-macos = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync", "time", "rt", "rt-multi-thread", "macros", "io-util", "net", "process", "test-util"] }
+opendive-brain = { workspace = true, features = ["testkit"] }
 
 [lints]
 workspace = true

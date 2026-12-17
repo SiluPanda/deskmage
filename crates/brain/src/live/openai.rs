@@ -124,6 +124,8 @@ impl OpenAiRealtime {
                 "noise reduction is near_field or far_field, not {n}"
             )));
         }
+        // TLS, or this machine: checked now, before anything is set up.
+        ws::target(&cfg.url)?;
         Ok(OpenAiRealtime { cfg: Arc::new(cfg) })
     }
 }
