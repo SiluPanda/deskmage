@@ -138,20 +138,13 @@ impl ModelStore {
         self
     }
 
-    /// `$OPENDIVE_MODELS`, else `~/Library/Application Support/OpenDive/models`
-    /// on macOS and `$XDG_DATA_HOME/opendive/models` elsewhere.
+    /// `$OPENDIVE_MODELS`, else the `models` data folder (see
+    /// [`opendive_core::dirs`]).
     pub fn default_dir() -> Option<PathBuf> {
         if let Some(d) = std::env::var_os("OPENDIVE_MODELS").filter(|d| !d.is_empty()) {
             return Some(PathBuf::from(d));
         }
-        let home = PathBuf::from(std::env::var_os("HOME").filter(|h| !h.is_empty())?);
-        if cfg!(target_os = "macos") {
-            return Some(home.join("Library/Application Support/OpenDive/models"));
-        }
-        let data = std::env::var_os("XDG_DATA_HOME")
-            .filter(|d| !d.is_empty())
-            .map_or_else(|| home.join(".local/share"), PathBuf::from);
-        Some(data.join("opendive/models"))
+        opendive_core::dirs::data_dir("models")
     }
 
     pub fn dir(&self) -> &Path {
@@ -283,9 +276,7 @@ impl ModelStore {
         while !at.exists() {
             at = at.parent().unwrap_or(Path::new("/"));
         }
-        let s = rustix::fs::statvfs(at)
-            .map_err(|e| StoreError::Io(format!("{}: {e}", at.display())))?;
-        Ok(s.f_bavail.saturating_mul(s.f_frsize))
+        fs4::available_space(at).map_err(|e| StoreError::Io(format!("{}: {e}", at.display())))
     }
 
     /// Download the files that are not here (or not right), each checked

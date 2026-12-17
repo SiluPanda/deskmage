@@ -441,9 +441,10 @@ fn timings(timeline: &[(usize, String)], lead_ms: u64) -> Vec<WordTiming> {
         .collect()
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_timed_transcript_of_a_command_no_word_can_change_ends_the_turn_sooner() {
-    let mut l = start(VoiceConfig::default()).await;
+/// "new tab", timed, then quiet: the command runs, and the pause it
+/// ended on.
+async fn timed_new_tab(cfg: VoiceConfig) -> f64 {
+    let mut l = start(cfg).await;
     let lead = l.quiet(300);
     l.hear(&lead).await;
     let (words, timeline, _) = speech(&["new", "tab"], -24.0, None, &mut l.rng);
@@ -475,10 +476,28 @@ async fn a_timed_transcript_of_a_command_no_word_can_change_ends_the_turn_sooner
             ..
         }
     )));
+    l.voice.stats().last_endpoint_ms.expect("measured")
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_timed_transcript_of_a_command_no_word_can_change_ends_the_turn_sooner() {
     // The quick pause (150 ms), not the usual 300 ms.
-    let endpoint = l.voice.stats().last_endpoint_ms.expect("measured");
+    let endpoint = timed_new_tab(VoiceConfig::default()).await;
     assert!(
         (140.0..=180.0).contains(&endpoint),
+        "ended after {endpoint} ms"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn with_the_quick_pause_off_a_timed_command_waits_the_usual_pause() {
+    let endpoint = timed_new_tab(VoiceConfig {
+        quick_pause: false,
+        ..VoiceConfig::default()
+    })
+    .await;
+    assert!(
+        (290.0..=330.0).contains(&endpoint),
         "ended after {endpoint} ms"
     );
 }

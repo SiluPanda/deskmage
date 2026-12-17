@@ -24,7 +24,7 @@ zeroize = { workspace = true }
 jpeg-encoder = { workspace = true }
 cap-std = { workspace = true }
 regex = { workspace = true }
-rustix = { workspace = true }
+process-wrap = { workspace = true, features = ["tokio1", "process-group", "job-object", "kill-on-drop"] }
 
 [dev-dependencies]
 proptest = { workspace = true }

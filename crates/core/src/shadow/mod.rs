@@ -52,7 +52,7 @@ use thiserror::Error;
 
 pub use glob::{glob_match, glob_valid};
 pub use paths::{RESERVED, credentials_kind};
-pub use shell::Sandbox;
+pub use shell::{Sandbox, landlock_available, lsm_has_landlock};
 use table::{RowFilter, SortKey};
 
 /// The longest path a call may name.
@@ -515,7 +515,7 @@ impl ShadowTools {
     /// Tools for the workspace folder `root` (it must exist). Shell
     /// commands get the best sandbox this system has, and `~` is `$HOME`.
     pub fn open(root: &Path) -> Result<Arc<Self>, ToolError> {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = crate::dirs::home();
         Self::open_with(root, Sandbox::detect(), home.as_deref())
     }
 
@@ -632,6 +632,43 @@ pub fn redact_value(v: &mut Value) -> Vec<&'static str> {
     kinds.sort_unstable();
     kinds.dedup();
     kinds
+}
+
+/// Test help: a symbolic link at `at` to `target`. False where this system
+/// will not let the user make one (Windows refuses without Developer Mode
+/// or administrator rights): the test then has nothing to check, and says
+/// so.
+#[cfg(test)]
+pub(crate) fn test_symlink(target: impl AsRef<Path>, at: impl AsRef<Path>) -> bool {
+    let (target, at) = (target.as_ref(), at.as_ref());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, at).unwrap();
+        true
+    }
+    #[cfg(windows)]
+    {
+        // A relative target is relative to the link's folder, and Windows
+        // resolves it only with its own separators.
+        let target = PathBuf::from(target.to_string_lossy().replace('/', "\\"));
+        let leads_to = at
+            .parent()
+            .map_or_else(|| target.clone(), |p| p.join(&target));
+        let made = if leads_to.is_dir() {
+            std::os::windows::fs::symlink_dir(&target, at)
+        } else {
+            std::os::windows::fs::symlink_file(&target, at)
+        };
+        match made {
+            Ok(()) => true,
+            // ERROR_PRIVILEGE_NOT_HELD
+            Err(e) if e.raw_os_error() == Some(1314) => {
+                eprintln!("skipped: this account may not make symbolic links ({e})");
+                false
+            }
+            Err(e) => panic!("symbolic link {}: {e}", at.display()),
+        }
+    }
 }
 
 #[cfg(test)]

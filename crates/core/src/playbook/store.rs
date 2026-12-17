@@ -50,20 +50,13 @@ impl PlaybookStore {
         PlaybookStore { dir: dir.into() }
     }
 
-    /// `$OPENDIVE_PLAYBOOKS`, else `~/Library/Application Support/OpenDive/playbooks`
-    /// on macOS and `$XDG_DATA_HOME/opendive/playbooks` elsewhere.
+    /// `$OPENDIVE_PLAYBOOKS`, else the `playbooks` data folder (see
+    /// [`crate::dirs`]).
     pub fn default_dir() -> Option<PathBuf> {
         if let Some(d) = std::env::var_os("OPENDIVE_PLAYBOOKS").filter(|d| !d.is_empty()) {
             return Some(PathBuf::from(d));
         }
-        let home = PathBuf::from(std::env::var_os("HOME").filter(|h| !h.is_empty())?);
-        if cfg!(target_os = "macos") {
-            return Some(home.join("Library/Application Support/OpenDive/playbooks"));
-        }
-        let data = std::env::var_os("XDG_DATA_HOME")
-            .filter(|d| !d.is_empty())
-            .map_or_else(|| home.join(".local/share"), PathBuf::from);
-        Some(data.join("opendive/playbooks"))
+        crate::dirs::data_dir("playbooks")
     }
 
     pub fn dir(&self) -> &Path {

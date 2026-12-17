@@ -53,8 +53,11 @@ unicode-normalization = "0.1"
 # out of it (no check-then-open race).
 cap-std = "3"
 regex = "1"
-# Signals a timed-out shell's whole process group (a safe wrapper).
-rustix = { version = "1", features = ["process"] }
+# Child processes as a tree: a process group on Unix, a Job Object on
+# Windows, so stopping one stops everything it started (a safe wrapper).
+process-wrap = { version = "11", default-features = false }
+# Free space on a disk, on every OS (no libc; a safe wrapper).
+fs4 = { version = "1", default-features = false }
 # Verifies downloaded model files against their pinned SHA-256.
 sha2 = "0.11"
 proptest = "1"

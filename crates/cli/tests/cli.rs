@@ -4,13 +4,8 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-use opendive_bench::rig::Rig;
-use opendive_bench::sim::SimConfig;
-use opendive_cli::daemon;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::AsyncWriteExt;
 
 const PLAN: &str = r#"[
   {"op": "focus_or_click", "target": {"label": "Search"}},
@@ -518,88 +513,107 @@ fn tests_cannot_start_opendive_on_the_real_desktop() {
     assert_contained(&["doctor"]);
 }
 
-struct Conn {
-    lines: Lines<BufReader<OwnedReadHalf>>,
-    w: OwnedWriteHalf,
-}
+/// The daemon's socket protocol (a Unix socket: Windows gets a named pipe
+/// with its backend).
+#[cfg(unix)]
+mod daemon_socket {
+    use std::path::Path;
 
-impl Conn {
-    async fn open(path: &Path) -> Self {
-        let (r, w) = UnixStream::connect(path).await.unwrap().into_split();
-        Self {
-            lines: BufReader::new(r).lines(),
-            w,
-        }
+    use opendive_bench::rig::Rig;
+    use opendive_bench::sim::SimConfig;
+    use opendive_cli::daemon;
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt as _, BufReader, Lines};
+    use tokio::net::UnixStream;
+    use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+
+    use super::PLAN;
+
+    struct Conn {
+        lines: Lines<BufReader<OwnedReadHalf>>,
+        w: OwnedWriteHalf,
     }
-    async fn send(&mut self, v: Value) {
-        self.w.write_all(format!("{v}\n").as_bytes()).await.unwrap();
-    }
-    async fn next(&mut self) -> Option<Value> {
-        self.lines
-            .next_line()
-            .await
-            .unwrap()
-            .map(|l| serde_json::from_str(&l).unwrap())
-    }
-    async fn reply(&mut self, id: u64, kind: &str) -> Value {
-        loop {
-            let m = self.next().await.expect("connection closed");
-            if m["id"] == id && m["type"] == kind {
-                return m;
+
+    impl Conn {
+        async fn open(path: &Path) -> Self {
+            let (r, w) = UnixStream::connect(path).await.unwrap().into_split();
+            Self {
+                lines: BufReader::new(r).lines(),
+                w,
             }
         }
+        async fn send(&mut self, v: Value) {
+            self.w.write_all(format!("{v}\n").as_bytes()).await.unwrap();
+        }
+        async fn next(&mut self) -> Option<Value> {
+            self.lines
+                .next_line()
+                .await
+                .unwrap()
+                .map(|l| serde_json::from_str(&l).unwrap())
+        }
+        async fn reply(&mut self, id: u64, kind: &str) -> Value {
+            loop {
+                let m = self.next().await.expect("connection closed");
+                if m["id"] == id && m["type"] == kind {
+                    return m;
+                }
+            }
+        }
+        async fn hello(&mut self) -> u64 {
+            self.send(json!({"v":1,"id":1,"type":"hello","client":"cli-test","protocol":{"major":1,"minor":0}})).await;
+            self.reply(1, "welcome").await["session"].as_u64().unwrap()
+        }
     }
-    async fn hello(&mut self) -> u64 {
-        self.send(json!({"v":1,"id":1,"type":"hello","client":"cli-test","protocol":{"major":1,"minor":0}})).await;
-        self.reply(1, "welcome").await["session"].as_u64().unwrap()
-    }
-}
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn daemon_serves_concurrent_sessions_and_shuts_down_cleanly() {
-    let dir = std::env::temp_dir().join(format!("odd-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let path = dir.join("d.sock");
-    let (listener, owner) = daemon::bind(&path).await.unwrap();
-    let mut rig = Rig::basic(SimConfig::default());
-    rig.start_frames();
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(daemon::serve(listener, owner, rig.engine.clone(), async {
-        let _ = stopped.await;
-    }));
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_serves_concurrent_sessions_and_shuts_down_cleanly() {
+        let dir = std::env::temp_dir().join(format!("odd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("d.sock");
+        let (listener, owner) = daemon::bind(&path).await.unwrap();
+        let mut rig = Rig::basic(SimConfig::default());
+        rig.start_frames();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(daemon::serve(listener, owner, rig.engine.clone(), async {
+            let _ = stopped.await;
+        }));
 
-    let mut a = Conn::open(&path).await;
-    a.send(json!({"v":1,"id":9,"type":"observe"})).await;
-    assert_eq!(a.reply(9, "error").await["code"], "hello_required");
-    let mut b = Conn::open(&path).await;
-    let (sa, sb) = (a.hello().await, b.hello().await);
-    assert_ne!(sa, sb, "each connection is its own session");
+        let mut a = Conn::open(&path).await;
+        a.send(json!({"v":1,"id":9,"type":"observe"})).await;
+        assert_eq!(a.reply(9, "error").await["code"], "hello_required");
+        let mut b = Conn::open(&path).await;
+        let (sa, sb) = (a.hello().await, b.hello().await);
+        assert_ne!(sa, sb, "each connection is its own session");
 
-    let batch: Value = serde_json::from_str(PLAN).unwrap();
-    a.send(json!({"v":1,"id":2,"type":"run_batch","batch":{"mode":"background","actions":batch}}))
+        let batch: Value = serde_json::from_str(PLAN).unwrap();
+        a.send(
+            json!({"v":1,"id":2,"type":"run_batch","batch":{"mode":"background","actions":batch}}),
+        )
         .await;
-    b.send(json!({"v":1,"id":3,"type":"observe"})).await;
-    let snap = b.reply(3, "snapshot").await;
-    assert!(
-        snap["snapshot"]["elements"]
-            .as_array()
-            .is_some_and(|e| e.iter().any(|x| x["label"] == "Search")),
-        "{snap}"
-    );
-    let res = a.reply(2, "batch_result").await;
-    assert_eq!(res["result"]["status"], "completed", "{res}");
-    assert!(
-        rig.sim
-            .log()
-            .iter()
-            .any(|l| format!("{l:?}").contains("groceries"))
-    );
+        b.send(json!({"v":1,"id":3,"type":"observe"})).await;
+        let snap = b.reply(3, "snapshot").await;
+        assert!(
+            snap["snapshot"]["elements"]
+                .as_array()
+                .is_some_and(|e| e.iter().any(|x| x["label"] == "Search")),
+            "{snap}"
+        );
+        let res = a.reply(2, "batch_result").await;
+        assert_eq!(res["result"]["status"], "completed", "{res}");
+        assert!(
+            rig.sim
+                .log()
+                .iter()
+                .any(|l| format!("{l:?}").contains("groceries"))
+        );
 
-    stop.send(()).unwrap();
-    server.await.unwrap().unwrap();
-    assert_eq!(a.next().await, None, "sessions are closed on shutdown");
-    assert_eq!(b.next().await, None);
-    std::fs::remove_dir_all(&dir).unwrap();
+        stop.send(()).unwrap();
+        server.await.unwrap().unwrap();
+        assert_eq!(a.next().await, None, "sessions are closed on shutdown");
+        assert_eq!(b.next().await, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 #[test]

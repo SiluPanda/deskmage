@@ -11,11 +11,11 @@ use clap::{Parser, Subcommand};
 use opendive_bench::rig::{Rig, RigExtras};
 use opendive_bench::sim::SimConfig;
 use opendive_brain::task::TaskStop;
+#[cfg(unix)]
+use opendive_cli::daemon;
 use opendive_cli::decider::DeciderChoice;
 use opendive_cli::models::{GrounderChoice, Grounding};
-use opendive_cli::{
-    check, daemon, decider, doctor, inspect, models, parse_mode, playbook, task, voice,
-};
+use opendive_cli::{check, decider, doctor, inspect, models, parse_mode, playbook, task, voice};
 use opendive_core::decide::DecisionGate;
 use opendive_core::shadow::ShadowTools;
 use opendive_core::telemetry::{Clock, TurnClocks};
@@ -142,6 +142,11 @@ enum Cmd {
         /// Also stream the screen to the model, about a frame a second.
         #[arg(long, conflicts_with = "no_capture")]
         video: bool,
+        /// Always wait the usual pause before a command runs, even after one
+        /// no more words can change ("new tab"): for people who pause
+        /// longer than 200 ms between a short command's words.
+        #[arg(long)]
+        no_quick_pause: bool,
         /// Talk to the built-in simulated desktop and sound device instead
         /// of this Mac's.
         #[arg(long)]
@@ -555,14 +560,14 @@ impl WorkspaceArg {
             return Ok(None);
         };
         let tools = ShadowTools::open(dir).map_err(|e| format!("--workspace: {e}"))?;
+        let shell = if tools.sandbox().is_sandboxed() {
+            format!("confined to it by {}", tools.sandbox().describe())
+        } else {
+            "NOT sandboxed on this system: each one asks you".to_string()
+        };
         eprintln!(
-            "opendive: workspace {} (shell commands {})",
-            tools.root().display(),
-            if tools.sandbox().is_sandboxed() {
-                "confined to it by the macOS sandbox"
-            } else {
-                "NOT sandboxed on this system: each one asks you"
-            }
+            "opendive: workspace {} (shell commands {shell})",
+            tools.root().display()
         );
         Ok(Some(tools))
     }
@@ -629,6 +634,60 @@ fn native_options(
 #[cfg(not(target_os = "macos"))]
 const NO_NATIVE_BACKEND: &str =
     "this OS has no native backend yet (Windows and Linux arrive in Phase 4); pass --sim";
+
+/// The daemon's socket, and the MCP bridge to it, are Unix sockets so far.
+#[cfg(not(unix))]
+const NO_LOCAL_SOCKET: &str = "the daemon's private local socket is not built for this OS yet \
+     (on Windows it arrives as a named pipe with the Windows backend)";
+
+/// `opendive daemon --sim`: the protocol on the simulated desktop.
+#[cfg(unix)]
+fn sim_daemon(socket: Option<PathBuf>, parts: RigExtras) -> Result<(), String> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    rt.block_on(async {
+        let path = socket.unwrap_or_else(daemon::default_socket_path);
+        let (listener, owner) = daemon::bind(&path).await.map_err(|e| e.to_string())?;
+        let mut rig = Rig::basic_with(SimConfig::default(), parts);
+        rig.start_frames();
+        eprintln!(
+            "opendive daemon (simulated desktop) listening on {}",
+            path.display()
+        );
+        let served = daemon::serve(listener, owner, rig.engine.clone(), interrupted()).await;
+        let _ = std::fs::remove_file(&path);
+        served.map_err(|e| e.to_string())
+    })
+}
+
+#[cfg(not(unix))]
+fn sim_daemon(_: Option<PathBuf>, _: RigExtras) -> Result<(), String> {
+    Err(NO_LOCAL_SOCKET.into())
+}
+
+/// `opendive mcp`: MCP on stdio, bridged to the running daemon.
+#[cfg(unix)]
+fn mcp_bridge(socket: Option<PathBuf>) -> Result<(), String> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let served = rt.block_on(opendive_cli::mcp::serve_stdio(
+        socket.unwrap_or_else(daemon::default_socket_path),
+    ));
+    // Stdin's reader thread cannot be interrupted: do not wait on it.
+    rt.shutdown_timeout(std::time::Duration::from_millis(100));
+    served.map_err(|e| e.to_string())
+}
+
+#[cfg(not(unix))]
+fn mcp_bridge(_: Option<PathBuf>) -> Result<(), String> {
+    Err(NO_LOCAL_SOCKET.into())
+}
 
 fn read_input(file: Option<PathBuf>) -> Result<String, String> {
     match file {
@@ -780,10 +839,9 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             decider,
             native,
         } => {
-            let path = socket.unwrap_or_else(daemon::default_socket_path);
             // Started first, stopped last: the session's grounding model.
             let grounding = grounder.open()?;
-            native_daemon(path, &native, extras(&workspace, &grounding, &decider)?)?;
+            native_daemon(socket, &native, extras(&workspace, &grounding, &decider)?)?;
         }
         Cmd::Daemon {
             sim: true,
@@ -794,26 +852,7 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             ..
         } => {
             let grounding = grounder.open()?;
-            let parts = extras(&workspace, &grounding, &decider)?;
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .map_err(|e| e.to_string())?;
-            rt.block_on(async {
-                let path = socket.unwrap_or_else(daemon::default_socket_path);
-                let (listener, owner) = daemon::bind(&path).await.map_err(|e| e.to_string())?;
-                let mut rig = Rig::basic_with(SimConfig::default(), parts);
-                rig.start_frames();
-                eprintln!(
-                    "opendive daemon (simulated desktop) listening on {}",
-                    path.display()
-                );
-                let served =
-                    daemon::serve(listener, owner, rig.engine.clone(), interrupted()).await;
-                let _ = std::fs::remove_file(&path);
-                served.map_err(|e| e.to_string())
-            })?;
+            sim_daemon(socket, extras(&workspace, &grounding, &decider)?)?;
         }
         Cmd::Models { cmd } => {
             let store = models::store()?;
@@ -861,19 +900,7 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
                 }
             }
         },
-        Cmd::Mcp { socket } => {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .map_err(|e| e.to_string())?;
-            let served = rt.block_on(opendive_cli::mcp::serve_stdio(
-                socket.unwrap_or_else(daemon::default_socket_path),
-            ));
-            // Stdin's reader thread cannot be interrupted: do not wait on it.
-            rt.shutdown_timeout(std::time::Duration::from_millis(100));
-            served.map_err(|e| e.to_string())?;
-        }
+        Cmd::Mcp { socket } => mcp_bridge(socket)?,
         Cmd::Voice {
             backend,
             model,
@@ -881,6 +908,7 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             voice,
             mode,
             video,
+            no_quick_pause,
             sim,
             mic,
             workspace,
@@ -892,6 +920,7 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             let mut cfg = opendive_brain::voice::VoiceConfig {
                 mode: parse_mode(&mode)?,
                 voice,
+                quick_pause: !no_quick_pause,
                 ..Default::default()
             };
             if video {
@@ -1207,8 +1236,13 @@ fn native_voice(
 }
 
 #[cfg(target_os = "macos")]
-fn native_daemon(path: PathBuf, args: &NativeArgs, parts: RigExtras) -> Result<(), String> {
+fn native_daemon(
+    socket: Option<PathBuf>,
+    args: &NativeArgs,
+    parts: RigExtras,
+) -> Result<(), String> {
     use opendive_cli::native::{self, Native};
+    let path = socket.unwrap_or_else(daemon::default_socket_path);
     native::run(
         native_options(args, true, parts),
         Box::new(move |n: Native| {
@@ -1238,7 +1272,7 @@ fn native_daemon(path: PathBuf, args: &NativeArgs, parts: RigExtras) -> Result<(
 }
 
 #[cfg(not(target_os = "macos"))]
-fn native_daemon(_: PathBuf, _: &NativeArgs, _: RigExtras) -> Result<(), String> {
+fn native_daemon(_: Option<PathBuf>, _: &NativeArgs, _: RigExtras) -> Result<(), String> {
     Err(NO_NATIVE_BACKEND.into())
 }
 

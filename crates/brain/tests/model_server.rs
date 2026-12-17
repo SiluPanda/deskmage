@@ -11,7 +11,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use opendive_brain::grounder::{
-    HttpGrounder, HttpGrounderConfig, ModelServer, PromptStyle, ServerError, ServerSpec,
+    HttpGrounder, HttpGrounderConfig, ModelServer, PASSED_ENV, PromptStyle, ServerError, ServerSpec,
 };
 use opendive_core::geometry::{NormPoint, Rect};
 use opendive_core::ground::Grounder;
@@ -181,6 +181,7 @@ fn frame() -> MaskedFrame {
 }
 
 /// `ps` knows nothing of `pid` (it exited and was reaped: no zombie).
+#[cfg(unix)]
 fn reaped(pid: u32) -> bool {
     let out = std::process::Command::new("/bin/ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
@@ -206,7 +207,8 @@ fn a_model_server_is_ready_when_it_says_so_and_stops_with_all_it_started() {
     let env = output.iter().find_map(|l| l.strip_prefix("env: ")).unwrap();
     for name in env.split(',') {
         assert!(
-            ["HOME", "LANG", "PATH", "TMPDIR", "__CF_USER_TEXT_ENCODING"].contains(&name)
+            PASSED_ENV.contains(&name)
+                || ["PATH", "__CF_USER_TEXT_ENCODING"].contains(&name)
                 || name.starts_with("OPENDIVE_FAKE_"),
             "{name} was passed on"
         );
@@ -222,7 +224,10 @@ fn a_model_server_is_ready_when_it_says_so_and_stops_with_all_it_started() {
     let pid = server.pid();
     drop(server);
     assert!(watch.all_gone(), "the server and its helper stopped");
+    #[cfg(unix)]
     assert!(reaped(pid));
+    #[cfg(not(unix))]
+    let _ = pid;
     assert!(TcpStream::connect(url.trim_start_matches("http://").trim_end_matches("/v1")).is_err());
 }
 

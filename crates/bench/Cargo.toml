@@ -21,21 +21,21 @@ default = ["phase3"]
 phase3 = ["opendive-brain/testkit", "dep:tempfile"]
 
 [dependencies]
-opendive-core = { workspace = true }
+# Core's testkit: the simulator's scripted confirmation gate and recording
+# helpers (opendive-cli's --sim uses them too).
+opendive-core = { workspace = true, features = ["testkit"] }
+opendive-brain = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["sync", "time", "rt", "rt-multi-thread", "macros", "io-util"] }
 clap = { workspace = true }
 
-# The real-device benchmark (`--device`): the macOS backends, the DevTools
-# client, Tier 0, and core's recording input (to prove a page action used
-# no OS input).
+# The real-device benchmark (`--device`): the macOS backends and the
+# DevTools client.
 [target.'cfg(target_os = "macos")'.dependencies]
 opendive-platform-macos = { workspace = true }
 opendive-cdp = { workspace = true }
-opendive-brain = { workspace = true }
-opendive-core = { workspace = true, features = ["testkit"] }
 
 [dev-dependencies]
 opendive-core = { workspace = true, features = ["testkit"] }

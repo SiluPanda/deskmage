@@ -28,4 +28,4 @@ mod tests;
 
 pub use answer::{Answer, PromptStyle, parse_answer};
 pub use http::{HttpGrounder, HttpGrounderConfig};
-pub use server::{ModelServer, ServerError, ServerSpec, find_program};
+pub use server::{ModelServer, PASSED_ENV, ServerError, ServerSpec, find_program};

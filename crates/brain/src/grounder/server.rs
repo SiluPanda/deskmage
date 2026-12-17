@@ -2,19 +2,24 @@
 //! it is needed: on a free loopback port, ready when its output says so,
 //! and stopped, with everything it started, when dropped.
 //!
-//! Nothing here waits by the clock: output lines and the exit arrive as
-//! events, and the only timeout is the bound on how long loading may take.
+//! Nothing here waits by the clock: output lines and the end of output
+//! arrive as events, and the only timeout is the bound on how long loading
+//! may take.
+//!
+//! The server runs as a process tree: its own process group on Unix, a Job
+//! Object on Windows (which also stops it if opendive itself dies). Only
+//! this handle reaps it, and only after stopping it, so what it stops can
+//! never be another process that has taken its number since.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use process_wrap::std::{ChildWrapper, CommandWrap};
 use regex::Regex;
 
 /// How to start a model server.
@@ -89,17 +94,16 @@ enum Event {
     Line(String),
     /// One of its output streams ended.
     Closed,
-    Exited(String),
 }
 
 /// A running model server. Dropping it stops the server and anything the
-/// server started (its process group).
+/// server started (its process group, or its Job Object).
 pub struct ModelServer {
     pid: u32,
     port: u16,
     url: String,
     output: Arc<Mutex<VecDeque<String>>>,
-    waiter: Option<JoinHandle<()>>,
+    child: Box<dyn ChildWrapper>,
 }
 
 impl ModelServer {
@@ -115,12 +119,23 @@ impl ModelServer {
             .envs(spec.env.iter().map(|(k, v)| (k.clone(), fill(v))))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            // Its own group: the terminal's Ctrl-C does not reach it (it is
-            // stopped in order, by this handle), and stopping the group
-            // stops whatever it started.
-            .process_group(0);
-        let mut child = cmd.spawn().map_err(|e| ServerError::Spawn {
+            .stderr(Stdio::piped());
+        // Its own group (or job): the terminal's Ctrl-C does not reach it
+        // (it is stopped in order, by this handle), and stopping the group
+        // stops whatever it started.
+        let mut wrap = CommandWrap::from(cmd);
+        #[cfg(unix)]
+        wrap.wrap(process_wrap::std::ProcessGroup::leader());
+        #[cfg(windows)]
+        {
+            // CREATE_NEW_PROCESS_GROUP (no console Ctrl-C) | CREATE_NO_WINDOW.
+            const FLAGS: u32 = 0x0000_0200 | 0x0800_0000;
+            wrap.wrap(process_wrap::std::CreationFlags(FLAGS))
+                // The job is closed, killing all of it, even if we crash.
+                .wrap(process_wrap::std::KillOnDrop)
+                .wrap(process_wrap::std::JobObject);
+        }
+        let mut child = wrap.spawn().map_err(|e| ServerError::Spawn {
             program: spec.program.display().to_string(),
             error: e.to_string(),
         })?;
@@ -129,11 +144,11 @@ impl ModelServer {
         let (tx, rx) = mpsc::channel();
         let streams: [Option<Box<dyn Read + Send>>; 2] = [
             child
-                .stdout
+                .stdout()
                 .take()
                 .map(|s| Box::new(s) as Box<dyn Read + Send>),
             child
-                .stderr
+                .stderr()
                 .take()
                 .map(|s| Box::new(s) as Box<dyn Read + Send>),
         ];
@@ -151,38 +166,31 @@ impl ModelServer {
                 let _ = tx.send(Event::Closed);
             });
         }
-        let waiter = std::thread::spawn(move || {
-            let status = match child.wait() {
-                Ok(s) => s.to_string(),
-                Err(e) => e.to_string(),
-            };
-            let _ = tx.send(Event::Exited(status));
-        });
-        let server = ModelServer {
+        drop(tx);
+        let mut server = ModelServer {
             pid,
             port,
             url: format!("http://127.0.0.1:{port}{}", spec.api_path),
             output,
-            waiter: Some(waiter),
+            child,
         };
         let deadline = Instant::now() + spec.start_timeout;
+        let mut closed = 0;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match rx.recv_timeout(left) {
                 Ok(Event::Line(l)) if spec.ready.is_match(&l) => return Ok(server),
-                Ok(Event::Line(_) | Event::Closed) => {}
-                Ok(Event::Exited(status)) => {
-                    // What it printed last, then everything it left behind.
-                    server.kill();
-                    let mut closed = 0;
-                    let until = Instant::now() + Duration::from_secs(2);
-                    while closed < 2 {
-                        match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
-                            Ok(Event::Closed) => closed += 1,
-                            Ok(_) => {}
-                            Err(_) => break,
-                        }
+                Ok(Event::Line(_)) => {}
+                Ok(Event::Closed) => {
+                    closed += 1;
+                    if closed < 2 {
+                        continue;
                     }
+                    // All its output has ended, so it can never say it is
+                    // ready: it has exited, or is exiting (a process that
+                    // has begun to exit keeps its exit status, stopped or
+                    // not). Stopped, and its status read.
+                    let status = server.stop();
                     return Err(ServerError::Exited {
                         status,
                         output: server.recent_output().join("\n"),
@@ -219,23 +227,20 @@ impl ModelServer {
             .unwrap_or_default()
     }
 
-    fn kill(&self) {
-        if let Some(pgid) = i32::try_from(self.pid)
-            .ok()
-            .and_then(rustix::process::Pid::from_raw)
-        {
-            let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+    /// Stop it and everything it started, then reap it (no zombie is left
+    /// behind), and say how it ended.
+    fn stop(&mut self) -> String {
+        let _ = self.child.start_kill();
+        match self.child.wait() {
+            Ok(s) => s.to_string(),
+            Err(e) => e.to_string(),
         }
     }
 }
 
 impl Drop for ModelServer {
     fn drop(&mut self) {
-        self.kill();
-        // Reaped: no zombie is left behind.
-        if let Some(w) = self.waiter.take() {
-            let _ = w.join();
-        }
+        self.stop();
     }
 }
 
@@ -260,23 +265,44 @@ fn free_port() -> Result<u16, ServerError> {
 
 /// The environment a server gets from ours.
 fn passed_env() -> Vec<(String, String)> {
-    let mut env: Vec<(String, String)> = ["HOME", "TMPDIR", "LANG"]
-        .into_iter()
+    let mut env: Vec<(String, String)> = PASSED_ENV
+        .iter()
         .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
         .collect();
     env.push((
         "PATH".into(),
-        std::env::var("PATH")
-            .unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin".into()),
+        std::env::var("PATH").unwrap_or_else(|_| DEFAULT_PATH.into()),
     ));
     env
 }
 
-/// `name` on PATH (or the usual Homebrew places), if it is there.
+/// What a server is given from our environment, besides PATH: its home
+/// and temporary folders and the language (and on Windows `SystemRoot`,
+/// without which its network stack does not start).
+pub const PASSED_ENV: &[&str] = if cfg!(windows) {
+    &["SystemRoot", "USERPROFILE", "TEMP", "TMP", "LANG"]
+} else {
+    &["HOME", "TMPDIR", "LANG"]
+};
+
+const DEFAULT_PATH: &str = if cfg!(windows) {
+    r"C:\Windows\System32;C:\Windows"
+} else {
+    "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
+};
+
+/// `name` (`name.exe` on Windows) on PATH, or in the usual Homebrew
+/// places, if it is there.
 pub fn find_program(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
+    let extra: &[&str] = if cfg!(windows) {
+        &[]
+    } else {
+        &["/opt/homebrew/bin", "/usr/local/bin"]
+    };
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     std::env::split_paths(&path)
-        .chain(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from))
-        .map(|d| d.join(name))
+        .chain(extra.iter().map(PathBuf::from))
+        .map(|d| d.join(&file))
         .find(|p| p.is_file())
 }

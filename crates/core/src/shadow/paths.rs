@@ -239,7 +239,9 @@ mod tests {
         let (_t, r) = root();
         let outside = tempfile::tempdir().unwrap();
         let real_outside = std::fs::canonicalize(outside.path()).unwrap();
-        std::os::unix::fs::symlink(&real_outside, r.join("elsewhere")).unwrap();
+        if !crate::shadow::test_symlink(&real_outside, r.join("elsewhere")) {
+            return;
+        }
         let p = place(&r, None, "elsewhere/notes.txt").unwrap();
         assert_eq!(p, Place::Outside(real_outside.join("notes.txt")));
     }

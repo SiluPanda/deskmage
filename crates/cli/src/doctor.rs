@@ -87,9 +87,9 @@ pub fn gather() -> Report {
 pub fn gather_with(env: Environment, keys: Vec<KeyStatus>) -> Report {
     let mut notes = Vec::new();
     #[allow(unused_mut)]
-    let mut permissions = Vec::new();
+    let mut permissions: Vec<PermissionStatus> = Vec::new();
     #[allow(unused_mut)]
-    let mut displays = Vec::new();
+    let mut displays: Vec<DisplayInfo> = Vec::new();
     #[cfg(not(target_os = "macos"))]
     let sound_muted = None;
     #[cfg(target_os = "macos")]

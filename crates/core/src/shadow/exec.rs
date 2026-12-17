@@ -291,16 +291,23 @@ impl ShadowTools {
 
     /// Write what `src` gives to `at`, streaming (a file of any size), and
     /// the bytes written. A replace is atomic: a temporary file beside it,
-    /// then a rename over it. A new file is removed again if writing fails.
+    /// then a rename over it. The temporary file takes the replaced file's
+    /// permissions before any byte is written, so a private file stays
+    /// private and a script stays runnable (the Unix mode; on Windows, the
+    /// read-only flag). A new file is removed again if writing fails.
     fn write_from(&self, at: &Place, src: &mut dyn Read, how: WriteHow) -> Result<u64, ToolError> {
         let err = |e| io_err(&at.shown(), e);
         match (at, how) {
             (Place::Workspace(p), WriteHow::Replace) => {
                 let tmp = Self::temp_name(p);
+                let keep = self.dir.metadata(p).ok().map(|m| m.permissions());
                 let mut o = cap_std::fs::OpenOptions::new();
                 o.write(true).create_new(true);
                 let mut f = self.dir.open_with(&tmp, &o).map_err(err)?;
-                let written = std::io::copy(src, &mut f).and_then(|n| f.sync_all().map(|()| n));
+                let written = keep
+                    .map_or(Ok(()), |perm| f.set_permissions(perm))
+                    .and_then(|()| std::io::copy(src, &mut f))
+                    .and_then(|n| f.sync_all().map(|()| n));
                 drop(f);
                 written
                     .and_then(|n| self.dir.rename(&tmp, &self.dir, p).map(|()| n))
@@ -327,11 +334,13 @@ impl ShadowTools {
             }
             (Place::Outside(p), WriteHow::Replace) => {
                 let tmp = Self::temp_name(p);
+                let keep = std::fs::metadata(p).ok().map(|m| m.permissions());
                 std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
                     .open(&tmp)
                     .and_then(|mut f| {
+                        keep.map_or(Ok(()), |perm| f.set_permissions(perm))?;
                         std::io::copy(src, &mut f).and_then(|n| f.sync_all().map(|()| n))
                     })
                     .and_then(|n| std::fs::rename(&tmp, p).map(|()| n))

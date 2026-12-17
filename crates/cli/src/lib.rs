@@ -4,10 +4,14 @@
 #![forbid(unsafe_code)]
 
 pub mod check;
+// The daemon and the MCP bridge talk over a Unix socket; Windows gets a
+// named pipe with the Windows backend.
+#[cfg(unix)]
 pub mod daemon;
 pub mod decider;
 pub mod doctor;
 pub mod inspect;
+#[cfg(unix)]
 pub mod mcp;
 pub mod models;
 #[cfg(target_os = "macos")]

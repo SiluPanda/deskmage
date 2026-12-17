@@ -78,11 +78,21 @@ fn no_blind_sleeps() {
     assert!(found.is_empty(), "blind sleeps:\n{}", found.join("\n"));
 }
 
-/// `unsafe` appears only in the macOS bridge's FFI module; every other
-/// crate root forbids it.
+/// The modules that bind the operating systems' C and COM interfaces: the
+/// only places `unsafe` may appear. Each allows it explicitly; its crate's
+/// root denies it everywhere else, and every other crate forbids it.
+const FFI_MODULES: &[&str] = &["crates/platform-macos/src/ffi.rs"];
+
+/// `unsafe` appears only in the FFI modules, and every use there says why it
+/// is sound: a `// SAFETY:` comment over each `unsafe` block and `unsafe
+/// impl`, a `# Safety` section on each `unsafe fn`. (This reads the source,
+/// so it holds for code built only on other OSes too.)
 #[test]
-fn unsafe_code_lives_only_in_the_ffi_module() {
-    const FFI: &str = "crates/platform-macos/src/ffi.rs";
+fn unsafe_code_lives_only_in_ffi_modules_and_each_use_says_why() {
+    let ffi_crates: Vec<&str> = FFI_MODULES
+        .iter()
+        .map(|m| m.split("/src/").next().unwrap())
+        .collect();
     let mut problems = Vec::new();
     for krate in std::fs::read_dir(workspace().join("crates")).unwrap() {
         let dir = krate.unwrap().path();
@@ -91,7 +101,7 @@ fn unsafe_code_lives_only_in_the_ffi_module() {
             let Ok(src) = std::fs::read_to_string(&p) else {
                 continue;
             };
-            let want = if dir.ends_with("platform-macos") {
+            let want = if ffi_crates.iter().any(|c| rel(&dir) == *c) {
                 "#![deny(unsafe_code)]"
             } else {
                 "#![forbid(unsafe_code)]"
@@ -103,7 +113,7 @@ fn unsafe_code_lives_only_in_the_ffi_module() {
     }
     let keyword = concat!("unsafe", " ");
     for f in all_rust_files() {
-        if is_this_file(&f) || rel(&f) == FFI {
+        if is_this_file(&f) || FFI_MODULES.contains(&rel(&f).as_str()) {
             continue;
         }
         let src = std::fs::read_to_string(&f).unwrap();
@@ -117,18 +127,54 @@ fn unsafe_code_lives_only_in_the_ffi_module() {
             }
         }
     }
-    let ffi = std::fs::read_to_string(workspace().join(FFI)).unwrap();
-    assert!(
-        ffi.contains("#![allow(unsafe_code)]"),
-        "the FFI module is the one place unsafe is allowed"
-    );
-    for (n, line) in code_lines(&ffi) {
-        if line.contains(concat!("unsafe", " {")) {
-            let prev = ffi.lines().take(n - 1).collect::<Vec<_>>();
-            if !prev.iter().rev().take(4).any(|l| l.contains("SAFETY:")) {
-                problems.push(format!("{FFI}:{n}: unsafe block without a SAFETY comment"));
-            }
-        }
+    for module in FFI_MODULES {
+        let src = std::fs::read_to_string(workspace().join(module)).unwrap();
+        problems.extend(unjustified_unsafe(module, &src));
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// The `unsafe` uses in an FFI module's source that do not say why they
+/// are sound (and the module itself, if it does not allow unsafe code).
+fn unjustified_unsafe(module: &str, src: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    if !src.contains("#![allow(unsafe_code)]") {
+        problems.push(format!(
+            "{module}: an FFI module allows unsafe code explicitly"
+        ));
+    }
+    let lines: Vec<&str> = src.lines().collect();
+    let above = |n: usize, k: usize| lines[n.saturating_sub(k)..n].join("\n");
+    for (n, line) in code_lines(src) {
+        let i = n - 1;
+        let here = lines[i];
+        if line.contains(concat!("unsafe", " {")) || line.contains(concat!("unsafe", " impl")) {
+            if !(here.contains("SAFETY:") || above(i, 4).contains("SAFETY:")) {
+                problems.push(format!("{module}:{n}: `unsafe` without a SAFETY comment"));
+            }
+        } else if line.contains(concat!("unsafe", " fn"))
+            && !line.contains(concat!("unsafe", " extern"))
+            && !above(i, 12).contains("# Safety")
+        {
+            problems.push(format!(
+                "{module}:{n}: `unsafe fn` without a # Safety section"
+            ));
+        }
+    }
+    problems
+}
+
+#[test]
+fn the_safety_check_catches_an_unexplained_unsafe() {
+    let good = "#![allow(unsafe_code)]\n\
+                // SAFETY: the pointer is live for the call.\n\
+                let x = unsafe { f(p) };\n\
+                /// Reads it.\n///\n/// # Safety\n/// `p` is valid.\n\
+                pub unsafe fn g(p: *const u8) {}\n\
+                // SAFETY: only one thread uses it.\n\
+                unsafe impl Send for T {}\n";
+    assert_eq!(unjustified_unsafe("m.rs", good), Vec::<String>::new());
+    let bad = "let x = unsafe { f(p) };\nunsafe impl Send for T {}\npub unsafe fn g() {}\n";
+    let found = unjustified_unsafe("m.rs", bad);
+    assert_eq!(found.len(), 4, "{found:#?}");
 }

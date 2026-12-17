@@ -1,5 +1,7 @@
 //! End-to-end: an MCP client drives the `opendive mcp` binary, which
 //! forwards to a daemon (simulated desktop) over its socket.
+// The daemon and its MCP bridge use a Unix socket.
+#![cfg(unix)]
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

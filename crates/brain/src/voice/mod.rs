@@ -115,6 +115,10 @@ pub struct VoiceConfig {
     pub voice: Option<String>,
     /// The playback ring, in samples at [`OUTPUT_RATE`].
     pub playback_capacity: usize,
+    /// A shorter pause after a command no more words can change ("new
+    /// tab"), when the recognizer gives word timings ([`Pause::Quick`]).
+    /// Off for people who pause longer between short commands' words.
+    pub quick_pause: bool,
 }
 
 impl Default for VoiceConfig {
@@ -128,6 +132,7 @@ impl Default for VoiceConfig {
             instructions: None,
             voice: None,
             playback_capacity: OUTPUT_RATE as usize * 2,
+            quick_pause: true,
         }
     }
 }
@@ -981,8 +986,9 @@ impl Session {
             } => {
                 self.utter.hear(text, interim, &words);
                 let said = self.utter.text();
-                self.pause
-                    .set(pause_for(&self.tier0, &said, self.utter.heard_to_ms()));
+                // Without the quick pause, the timings earn it nothing.
+                let heard_to_ms = self.utter.heard_to_ms().filter(|_| self.cfg.quick_pause);
+                self.pause.set(pause_for(&self.tier0, &said, heard_to_ms));
                 self.emit(VoiceEvent::UserSaid {
                     text: said,
                     settled: self.utter.guess.trim().is_empty(),

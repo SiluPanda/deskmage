@@ -1400,6 +1400,8 @@ mod tests {
         let secret = outside.write("secret.txt", "private");
         #[cfg(unix)]
         std::os::unix::fs::symlink(&secret, t.0.join("pdf/assets/link.txt")).unwrap();
+        #[cfg(not(unix))]
+        drop(secret);
         let set = SkillSet::load(&[&t.0]);
         for bad in [
             "../zip/SKILL.md",

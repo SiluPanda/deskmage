@@ -257,10 +257,11 @@ async fn nothing_leaves_the_workspace_unseen_and_links_cannot_smuggle_a_path_out
     assert_eq!(Firewall::default().classify_tool(&f).tier, RiskTier::Red);
     assert!(f.summary(&c).ends_with("(outside the workspace)"));
     // A link inside the workspace that points out is placed outside too…
-    std::os::unix::fs::symlink(&w.home, w.root.join("up")).unwrap();
-    let c = call(json!({"name": "read_file", "path": "up/secret.txt"}));
-    let f = w.tools.inspect(&c).await.unwrap();
-    assert!(!f.paths[0].inside, "{f:?}");
+    if test_symlink(&w.home, w.root.join("up")) {
+        let c = call(json!({"name": "read_file", "path": "up/secret.txt"}));
+        let f = w.tools.inspect(&c).await.unwrap();
+        assert!(!f.paths[0].inside, "{f:?}");
+    }
     // …and a workspace path that turns into such a link after it was
     // checked is refused by the directory handle itself.
     w.write("docs/a.txt", "inside");
@@ -268,13 +269,14 @@ async fn nothing_leaves_the_workspace_unseen_and_links_cannot_smuggle_a_path_out
     let checked = w.tools.inspect(&c).await.unwrap();
     assert!(checked.paths[0].inside);
     std::fs::remove_dir_all(w.root.join("docs")).unwrap();
-    std::os::unix::fs::symlink(&w.home, w.root.join("docs")).unwrap();
-    std::fs::write(w.home.join("a.txt"), "outside").unwrap();
-    let e = w.tools.run(&c, &checked).await.unwrap_err();
-    assert!(
-        matches!(e, ToolError::Changed(_)),
-        "the facts changed: it now leads outside ({e})"
-    );
+    if test_symlink(&w.home, w.root.join("docs")) {
+        std::fs::write(w.home.join("a.txt"), "outside").unwrap();
+        let e = w.tools.run(&c, &checked).await.unwrap_err();
+        assert!(
+            matches!(e, ToolError::Changed(_)),
+            "the facts changed: it now leads outside ({e})"
+        );
+    }
     // The reserved folder is not the tools' to touch.
     let e = w
         .run(json!({"name": "write_file", "path": ".opendive/undo/1/x", "text": "x"}))
@@ -294,7 +296,9 @@ async fn nothing_leaves_the_workspace_unseen_and_links_cannot_smuggle_a_path_out
 #[test]
 fn the_directory_handle_refuses_a_link_out_even_if_placement_were_fooled() {
     let w = ws();
-    std::os::unix::fs::symlink(w.home.join("secret.txt"), w.root.join("s.txt")).unwrap();
+    if !test_symlink(w.home.join("secret.txt"), w.root.join("s.txt")) {
+        return;
+    }
     // Treat the link as a workspace path, as a racing swap could make
     // placement do: the handle itself will not follow it out.
     let at = paths::Place::Workspace("s.txt".into());
@@ -480,7 +484,9 @@ async fn what_a_tool_returns_has_its_secrets_redacted() {
     assert_eq!(Firewall::default().classify_tool(&f).tier, RiskTier::Red);
 }
 
-#[cfg(target_os = "macos")]
+/// The sandbox's promises, on macOS (seatbelt) and on Linux where
+/// bubblewrap is installed and can make its namespaces.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod sandboxed_shell {
     use super::*;
 
@@ -488,10 +494,25 @@ mod sandboxed_shell {
         json!({"name": "shell", "command": command, "timeout_ms": 20_000})
     }
 
+    /// A workspace under this system's sandbox; `None` (and a note) on a
+    /// Linux without a working bubblewrap.
+    fn sandboxed() -> Option<Ws> {
+        let w = ws();
+        if w.tools.sandbox().is_sandboxed() {
+            return Some(w);
+        }
+        #[cfg(target_os = "macos")]
+        panic!("seatbelt is on macOS");
+        #[cfg(not(target_os = "macos"))]
+        {
+            eprintln!("skipped: no working bubblewrap on this system");
+            None
+        }
+    }
+
     #[tokio::test]
     async fn a_command_runs_in_the_workspace_and_cannot_write_or_read_outside_it() {
-        let w = ws();
-        assert!(w.tools.sandbox().is_sandboxed(), "seatbelt is on macOS");
+        let Some(w) = sandboxed() else { return };
         let ok = w
             .run(shell(
                 "printf 'a,b\\n1,2\\n' > made.csv && wc -l < made.csv && pwd",
@@ -510,11 +531,10 @@ mod sandboxed_shell {
             .await
             .unwrap();
         assert_ne!(out["exit_code"], 0);
+        let err = out["stderr"].as_str().unwrap();
         assert!(
-            out["stderr"]
-                .as_str()
-                .unwrap()
-                .contains("Operation not permitted"),
+            // Seatbelt; bubblewrap's read-only mounts.
+            err.contains("Operation not permitted") || err.contains("Read-only file system"),
             "{out}"
         );
         assert!(!w.home.join("escaped.txt").exists());
@@ -545,7 +565,7 @@ mod sandboxed_shell {
 
     #[tokio::test]
     async fn the_network_is_closed_unless_asked_for() {
-        let w = ws();
+        let Some(w) = sandboxed() else { return };
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let curl = format!("/usr/bin/curl -s -m 3 -o /dev/null http://127.0.0.1:{port}/; echo $?");
@@ -565,7 +585,7 @@ mod sandboxed_shell {
 
     #[tokio::test]
     async fn a_command_that_runs_too_long_is_stopped_with_its_children() {
-        let w = ws();
+        let Some(w) = sandboxed() else { return };
         let started = std::time::Instant::now();
         let e = w
             .run(json!({"name": "shell", "command": "echo started; sleep 30 & wait", "timeout_ms": 400}))
@@ -767,9 +787,12 @@ fn placement_and_the_handle_agree_and_never_reach_outside() {
     std::fs::write(w.root.join("x.txt"), "root").unwrap();
     std::fs::write(w.root.join("a/b/x.txt"), "ab").unwrap();
     std::fs::write(w.home.join("x.txt"), "home").unwrap();
-    std::os::unix::fs::symlink("../..", w.root.join("a/b/up2")).unwrap();
-    std::os::unix::fs::symlink("b", w.root.join("a/inner")).unwrap();
-    std::os::unix::fs::symlink(&w.home, w.root.join("a/out")).unwrap();
+    if !(test_symlink("../..", w.root.join("a/b/up2"))
+        && test_symlink("b", w.root.join("a/inner"))
+        && test_symlink(&w.home, w.root.join("a/out")))
+    {
+        return;
+    }
     let parts = ["a", "b", "..", ".", "up2", "inner", "out"];
     let (mut inside, mut outside) = (0, 0);
     for i in parts {
@@ -943,4 +966,26 @@ async fn undo_copies_go_once_they_cannot_be_used() {
     w.run(json!({"name": "undo"})).await.unwrap();
     assert_eq!(w.read("n.txt"), MAX_UNDO.to_string());
     assert_eq!(std::fs::read_dir(&undo).unwrap().count(), MAX_UNDO - 1);
+}
+
+/// A file replaced whole keeps its permissions: a private file stays
+/// private, a script stays runnable.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_replaced_file_keeps_its_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = ws();
+    for (name, mode) in [("private.txt", 0o600), ("run.sh", 0o755)] {
+        w.write(name, "old");
+        std::fs::set_permissions(w.root.join(name), std::fs::Permissions::from_mode(mode)).unwrap();
+        w.run(json!({"name": "write_file", "path": name, "text": "new", "overwrite": true}))
+            .await
+            .unwrap();
+        assert_eq!(w.read(name), "new");
+        let now = std::fs::metadata(w.root.join(name))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(now & 0o777, mode, "{name}");
+    }
 }

@@ -546,6 +546,7 @@ fn the_store_keeps_playbooks_privately_and_finds_them_by_request() {
         .finish("search-notes")
         .unwrap();
     let path = store.save(&p).unwrap();
+    assert!(path.starts_with(store.dir()), "{path:?}");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

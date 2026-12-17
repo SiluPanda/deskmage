@@ -29,9 +29,10 @@ reqwest = { workspace = true }
 httparse = "1"
 regex = { workspace = true }
 sha2 = { workspace = true }
-# A model server's whole process group is stopped; free disk space is
-# checked before a download.
-rustix = { workspace = true, features = ["fs"] }
+# A model server's whole process tree is stopped (process group, Job
+# Object); free disk space is checked before a download.
+process-wrap = { workspace = true, features = ["std", "process-group", "job-object", "kill-on-drop", "creation-flags"] }
+fs4 = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
