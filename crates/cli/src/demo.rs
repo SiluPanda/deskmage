@@ -1423,6 +1423,9 @@ impl TerminalGate {
         }
     }
 
+    /// Each answer so far: the step's tier, and whether the engine heard a
+    /// yes. An answer is recorded before the engine can act on it, so once
+    /// a batch has moved past a step, the step's answer is here.
     fn asked(&self) -> Vec<(RiskTier, bool)> {
         self.asked.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -1454,15 +1457,19 @@ impl ConfirmationGate for TerminalGate {
             } else {
                 HumanDecision::Deny
             };
-            // After the engine's wait ran out, the step was denied anyway.
-            let heard = tx.send(decision).is_ok();
+            // Hand the answer over with the record held, and record it
+            // before letting go: whoever acts on the answer and then reads
+            // `asked()` finds it there. (`send` never blocks. It fails once
+            // the engine's wait has run out, and the step was denied anyway.)
+            let heard = {
+                let mut asked = asked.lock().unwrap_or_else(|e| e.into_inner());
+                let heard = tx.send(decision).is_ok();
+                asked.push((req.verdict.tier, approve && heard));
+                heard
+            };
             if approve && !heard {
                 println!("    (Too late: the request had timed out, so it was denied.)");
             }
-            asked
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((req.verdict.tier, approve && heard));
         });
         rx
     }
@@ -1547,5 +1554,60 @@ mod tests {
             let asked = gate.asked();
             assert_eq!(asked, vec![(RiskTier::Red, sent)]);
         }
+    }
+
+    /// The engine hears the person's answer only after the gate has
+    /// recorded it. (It used to hear it first: under load, the firewall act
+    /// then read the record before the answer was in it, and failed a check
+    /// that had held.) Here another thread holds the record: the person has
+    /// answered, but the batch cannot go on until the record is let go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_engine_hears_an_answer_only_once_it_is_recorded() {
+        /// Says no at once, and tells the test it was asked.
+        struct SaysNo(std::sync::mpsc::Sender<()>);
+        impl Human for SaysNo {
+            fn ask(&self, _: &str) -> Option<String> {
+                let _ = self.0.send(());
+                Some("n".into())
+            }
+        }
+        let (asked_tx, asked_rx) = std::sync::mpsc::channel();
+        let gate = Arc::new(TerminalGate::new(
+            Arc::new(SaysNo(asked_tx)),
+            Style::plain(),
+        ));
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let record = gate.asked.clone();
+        let holder = std::thread::spawn(move || {
+            let _held = record.lock().unwrap();
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        held_rx.recv().unwrap();
+
+        let r = desktop(gate.clone(), RigExtras::default()).await;
+        let mut batch = tokio::spawn(async move {
+            let (res, _) = run_batch(&r, ExecMode::Background, share_and_send()).await;
+            (res, pressed(&r, "Send"))
+        });
+        // The person has said no...
+        tokio::task::spawn_blocking(move || asked_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        // ...and while the record is held, the engine has not heard it.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut batch)
+                .await
+                .is_err(),
+            "the batch went on before the answer was recorded"
+        );
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        let (res, sent) = batch.await.unwrap();
+        assert_eq!(denied_at(&res), Some(2), "{:?}", res.status);
+        assert!(!sent);
+        assert_eq!(gate.asked(), vec![(RiskTier::Red, false)]);
     }
 }

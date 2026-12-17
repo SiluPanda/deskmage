@@ -119,6 +119,36 @@ jobs:
         shell: bash
         run: cargo run --locked -q -p opendive-cli --bin opendive -- demo --no-input
 
+  # The oldest Rust the workspace says it builds with (rust-version in
+  # Cargo.toml), so that claim cannot drift.
+  msrv:
+    name: msrv (the declared rust-version)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust at the declared rust-version
+        run: |
+          msrv="$(awk -F'"' '/^\[workspace\.package\]/ { p = 1; next } /^\[/ { p = 0 }
+            p && /^rust-version *=/ { print $2; exit }' Cargo.toml)"
+          test -n "$msrv"
+          rustup toolchain install "$msrv" --profile minimal
+          rustup default "$msrv"
+          rustc --version
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-msrv-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-msrv-
+
+      - name: Check
+        run: cargo check --workspace --locked
+
   package:
     name: package (${{ matrix.os }})
     needs: check
