@@ -11,7 +11,7 @@ use clap::{Parser, Subcommand};
 use opendive_bench::rig::{Rig, RigExtras};
 use opendive_bench::sim::SimConfig;
 use opendive_brain::task::TaskStop;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use opendive_cli::daemon;
 use opendive_cli::decider::DeciderChoice;
 use opendive_cli::models::{GrounderChoice, Grounding};
@@ -610,7 +610,7 @@ fn launched_as_app(args: &[std::ffi::OsString]) -> bool {
             .all(|a| a.to_string_lossy().starts_with("-psn_"))
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn native_options(
     a: &NativeArgs,
     shell: bool,
@@ -632,17 +632,15 @@ fn native_options(
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-const NO_NATIVE_BACKEND: &str =
-    "this OS has no native backend yet (Windows arrives in Phase 4); pass --sim";
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+const NO_NATIVE_BACKEND: &str = "this OS has no native backend; pass --sim";
 
-/// The daemon's socket, and the MCP bridge to it, are Unix sockets so far.
-#[cfg(not(unix))]
-const NO_LOCAL_SOCKET: &str = "the daemon's private local socket is not built for this OS yet \
-     (on Windows it arrives as a named pipe with the Windows backend)";
+/// The daemon's private socket: a Unix socket, or a named pipe on Windows.
+#[cfg(not(any(unix, windows)))]
+const NO_LOCAL_SOCKET: &str = "the daemon's private local socket is not built for this OS";
 
 /// `opendive daemon --sim`: the protocol on the simulated desktop.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn sim_daemon(socket: Option<PathBuf>, parts: RigExtras) -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -659,18 +657,18 @@ fn sim_daemon(socket: Option<PathBuf>, parts: RigExtras) -> Result<(), String> {
             path.display()
         );
         let served = daemon::serve(listener, owner, rig.engine.clone(), interrupted()).await;
-        let _ = std::fs::remove_file(&path);
+        daemon::release(&path);
         served.map_err(|e| e.to_string())
     })
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn sim_daemon(_: Option<PathBuf>, _: RigExtras) -> Result<(), String> {
     Err(NO_LOCAL_SOCKET.into())
 }
 
 /// `opendive mcp`: MCP on stdio, bridged to the running daemon.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn mcp_bridge(socket: Option<PathBuf>) -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -685,7 +683,7 @@ fn mcp_bridge(socket: Option<PathBuf>) -> Result<(), String> {
     served.map_err(|e| e.to_string())
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn mcp_bridge(_: Option<PathBuf>) -> Result<(), String> {
     Err(NO_LOCAL_SOCKET.into())
 }
@@ -1206,7 +1204,25 @@ async fn native_audio() -> Result<Arc<dyn opendive_core::platform::PlatformAudio
     Ok(Arc::new(audio))
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+/// The microphone and speaker: WASAPI, once Windows' privacy settings
+/// let desktop apps record.
+#[cfg(windows)]
+async fn native_audio() -> Result<Arc<dyn opendive_core::platform::PlatformAudio>, String> {
+    use opendive_core::platform::{MicAccess, PlatformAudio};
+    use opendive_platform_win::WasapiAudio;
+    let access = tokio::task::spawn_blocking(|| WasapiAudio.microphone_access())
+        .await
+        .map_err(|e| e.to_string())?;
+    if matches!(access, MicAccess::Denied | MicAccess::Restricted) {
+        return Err(format!(
+            "the microphone is not available ({access:?}): turn on Settings › Privacy & \
+             security › Microphone › Let desktop apps access your microphone"
+        ));
+    }
+    Ok(Arc::new(WasapiAudio))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn native_voice(
     live: Arc<dyn opendive_brain::live::LiveBackend>,
     cfg: opendive_brain::voice::VoiceConfig,
@@ -1259,7 +1275,7 @@ fn native_voice(
     )
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn native_voice(
     _: Arc<dyn opendive_brain::live::LiveBackend>,
     _: opendive_brain::voice::VoiceConfig,
@@ -1269,7 +1285,7 @@ fn native_voice(
     Err(NO_NATIVE_BACKEND.into())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn native_daemon(
     socket: Option<PathBuf>,
     args: &NativeArgs,
@@ -1298,14 +1314,14 @@ fn native_daemon(
                     }
                 };
                 let served = daemon::serve(listener, owner, n.engine.clone(), shutdown).await;
-                let _ = std::fs::remove_file(&path);
+                daemon::release(&path);
                 served.map_err(|e| e.to_string())
             })
         }),
     )
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn native_daemon(_: Option<PathBuf>, _: &NativeArgs, _: RigExtras) -> Result<(), String> {
     Err(NO_NATIVE_BACKEND.into())
 }
@@ -1517,7 +1533,7 @@ fn sim_session<T: Send + 'static>(
 
 /// Work with this desktop. Ctrl-C or SIGTERM stops it the safe way: held
 /// input is released.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn native_session<T: Send + 'static>(
     args: &NativeArgs,
     parts: RigExtras,
@@ -1544,7 +1560,7 @@ fn native_session<T: Send + 'static>(
     )
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn native_session<T: Send + 'static>(
     _: &NativeArgs,
     _: RigExtras,
@@ -1558,7 +1574,7 @@ type RunOutput = (
     opendive_core::telemetry::ClockRecord,
 );
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn native_run(
     batch: opendive_core::action::Batch,
     args: &NativeArgs,
@@ -1593,7 +1609,7 @@ fn native_run(
     )
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn native_run(
     _: opendive_core::action::Batch,
     _: &NativeArgs,

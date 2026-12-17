@@ -139,9 +139,9 @@ pub fn gather_with(env: Environment, keys: Vec<KeyStatus>) -> Report {
     let mut permissions: Vec<PermissionStatus> = Vec::new();
     #[allow(unused_mut)]
     let mut displays: Vec<DisplayInfo> = Vec::new();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     let sound_muted = None;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     let sound_muted;
     #[cfg(target_os = "macos")]
     {
@@ -217,8 +217,34 @@ pub fn gather_with(env: Environment, keys: Vec<KeyStatus>) -> Report {
             );
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    notes.push("this platform's backend lands in Phase 4; only --sim works here".into());
+    #[cfg(windows)]
+    {
+        use opendive_core::platform::PlatformAudio;
+        use opendive_platform_win::{WasapiAudio, displays as win_displays, doctor::judge, gather};
+        for c in judge(&gather()) {
+            permissions.push(PermissionStatus {
+                name: c.name,
+                granted: c.ok,
+                grant_in: c.fix,
+                found: Some(c.found),
+            });
+        }
+        match win_displays() {
+            Ok(d) => displays = d,
+            Err(e) => notes.push(format!("could not list displays: {e}")),
+        }
+        sound_muted = WasapiAudio.output_muted().ok();
+        if sound_muted == Some(true) {
+            notes.push("the sound output is muted: spoken replies will not be heard".into());
+        }
+        notes.push(
+            "the Windows backend is cross-compiled and unit-tested, and awaits validation on a \
+             real Windows machine"
+                .into(),
+        );
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    notes.push("this platform has no native backend; only --sim works here".into());
 
     #[cfg(target_os = "macos")]
     if permissions.iter().any(|p| !p.granted) {

@@ -1,0 +1,282 @@
+//! Process-wide setup and lookups: DPI awareness, which process owns a
+//! window, a process's name, and the doctor's facts.
+
+#![allow(unsafe_code)]
+
+use std::sync::OnceLock;
+
+use opendive_core::snapshot::AppContext;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM};
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
+};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetEvent,
+};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindowVisible,
+};
+use windows::core::{HSTRING, PCWSTR, PWSTR};
+
+/// Make this process per-monitor DPI aware (v2), once: every coordinate
+/// Windows gives it is then in physical pixels. A process whose manifest
+/// already chose keeps that choice.
+pub fn dpi_aware() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        // SAFETY: a plain call with a predefined context; failure (already
+        // set) is harmless and ignored.
+        let _ =
+            unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    });
+}
+
+/// The process that owns a window (its top-level window's).
+pub fn window_pid(hwnd: HWND) -> Option<i32> {
+    if hwnd.is_invalid() {
+        return None;
+    }
+    let mut pid = 0u32;
+    // SAFETY: plain queries on a window handle (a stale handle just
+    // fails); `pid` is a valid out pointer.
+    unsafe {
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let top = if root.is_invalid() { hwnd } else { root };
+        GetWindowThreadProcessId(top, Some(&mut pid));
+    }
+    (pid != 0).then_some(pid as i32)
+}
+
+/// The process that owns the foreground window.
+pub fn foreground_pid() -> Option<i32> {
+    // SAFETY: a plain query.
+    window_pid(unsafe { GetForegroundWindow() })
+}
+
+/// The foreground window's title.
+pub fn foreground_title() -> Option<String> {
+    // SAFETY: plain queries; the buffer is as long as the length asked.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        let n = GetWindowTextLengthW(hwnd);
+        if n <= 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; n as usize + 1];
+        let got = GetWindowTextW(hwnd, &mut buf);
+        Some(String::from_utf16_lossy(&buf[..got.max(0) as usize]))
+    }
+}
+
+/// Does `pid` show a top-level window?
+pub fn has_visible_window(pid: i32) -> bool {
+    struct Search {
+        pid: u32,
+        found: bool,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> windows_core::BOOL {
+        // SAFETY: `lparam` is the address of the `Search` that
+        // `has_visible_window` keeps alive for the enumeration.
+        let search = unsafe { &mut *(lparam.0 as *mut Search) };
+        let mut pid = 0u32;
+        // SAFETY: plain queries on a window being enumerated.
+        let visible = unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            IsWindowVisible(hwnd).as_bool()
+        };
+        if visible && pid == search.pid {
+            search.found = true;
+            return false.into();
+        }
+        true.into()
+    }
+    let mut search = Search {
+        pid: pid as u32,
+        found: false,
+    };
+    // SAFETY: `search` outlives the synchronous enumeration that receives
+    // its address.
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&mut search as *mut Search as isize)) };
+    search.found
+}
+
+/// A process's executable file name ("notepad.exe").
+pub fn process_exe(pid: i32) -> Option<String> {
+    // SAFETY: the handle is opened for a limited query and closed on every
+    // path; the buffer's length is passed in and updated with the length
+    // written.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32).ok()?;
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok =
+            QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
+        let _ = CloseHandle(h);
+        ok.ok()?;
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        path.rsplit(['\\', '/']).next().map(str::to_string)
+    }
+}
+
+/// An app's context: its executable's name is its identity (what the
+/// firewall's app lists name), and the name without `.exe` its name.
+pub fn app_context(pid: i32, window_title: Option<String>) -> AppContext {
+    let exe = process_exe(pid);
+    let name = exe
+        .as_deref()
+        .map(|e| {
+            e.strip_suffix(".exe")
+                .or(e.strip_suffix(".EXE"))
+                .unwrap_or(e)
+                .to_string()
+        })
+        .unwrap_or_else(|| format!("pid {pid}"));
+    AppContext {
+        bundle_id: exe.map(|e| e.to_lowercase()),
+        name,
+        pid: Some(pid),
+        window_title,
+        url: None,
+    }
+}
+
+/// Is this process elevated (run as administrator)?
+pub fn elevated() -> bool {
+    // SAFETY: the token is opened for query and closed; the out buffer is
+    // a TOKEN_ELEVATION of the size passed.
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut e = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut e as *mut _ as *mut core::ffi::c_void),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        );
+        let _ = CloseHandle(token);
+        ok.is_ok() && e.TokenIsElevated != 0
+    }
+}
+
+/// A string value from the registry.
+pub fn reg_string(root: HKEY, key: &str, value: &str) -> Option<String> {
+    let (key, value) = (HSTRING::from(key), HSTRING::from(value));
+    let mut buf = vec![0u16; 512];
+    let mut len = (buf.len() * 2) as u32;
+    // SAFETY: the strings outlive the call; the buffer's byte length is
+    // passed in and updated with what was written.
+    let r = unsafe {
+        RegGetValueW(
+            root,
+            PCWSTR(key.as_ptr()),
+            PCWSTR(value.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+            Some(&mut len),
+        )
+    };
+    if r.is_err() {
+        return None;
+    }
+    let units = (len as usize / 2).min(buf.len());
+    Some(
+        String::from_utf16_lossy(&buf[..units])
+            .trim_end_matches('\0')
+            .to_string(),
+    )
+}
+
+/// A 32-bit value from the registry.
+pub fn reg_dword(root: HKEY, key: &str, value: &str) -> Option<u32> {
+    let (key, value) = (HSTRING::from(key), HSTRING::from(value));
+    let mut v = 0u32;
+    let mut len = 4u32;
+    // SAFETY: as in `reg_string`, with a 4-byte buffer.
+    let r = unsafe {
+        RegGetValueW(
+            root,
+            PCWSTR(key.as_ptr()),
+            PCWSTR(value.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut v as *mut u32 as *mut core::ffi::c_void),
+            Some(&mut len),
+        )
+    };
+    r.is_ok().then_some(v)
+}
+
+/// Windows' version from the registry: major, minor, build.
+pub fn version() -> Option<(u32, u32, u32)> {
+    const KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    let major = reg_dword(HKEY_LOCAL_MACHINE, KEY, "CurrentMajorVersionNumber")?;
+    let minor = reg_dword(HKEY_LOCAL_MACHINE, KEY, "CurrentMinorVersionNumber").unwrap_or(0);
+    let build = reg_string(HKEY_LOCAL_MACHINE, KEY, "CurrentBuildNumber")?
+        .trim()
+        .parse()
+        .ok()?;
+    Some((major, minor, build))
+}
+
+/// The microphone privacy switches (Settings › Privacy & security ›
+/// Microphone).
+pub fn microphone_access() -> opendive_core::platform::MicAccess {
+    const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
+    let device = reg_string(
+        HKEY_LOCAL_MACHINE,
+        &KEY.replacen("Software", "SOFTWARE", 1),
+        "Value",
+    );
+    let user = reg_string(HKEY_CURRENT_USER, KEY, "Value");
+    let desktop = reg_string(HKEY_CURRENT_USER, &format!(r"{KEY}\NonPackaged"), "Value");
+    crate::doctor::mic_access(device.as_deref(), user.as_deref(), desktop.as_deref())
+}
+
+/// A Win32 event, closed when dropped.
+pub struct Event(HANDLE);
+
+// SAFETY: an event handle names a kernel object; any thread may wait on,
+// set or close it.
+unsafe impl Send for Event {}
+// SAFETY: as above: setting and waiting are thread-safe kernel calls.
+unsafe impl Sync for Event {}
+
+impl Event {
+    /// An unnamed event: `manual` stays set once set (a stop every waiter
+    /// sees); otherwise each wait takes the signal (a device's, a wake's).
+    pub fn new(manual: bool) -> opendive_core::platform::PlatformResult<Event> {
+        // SAFETY: default security, no name.
+        unsafe { CreateEventW(None, manual, false, None) }
+            .map(Event)
+            .map_err(super::com::err("an event"))
+    }
+
+    pub fn set(&self) {
+        // SAFETY: the handle is open until drop.
+        let _ = unsafe { SetEvent(self.0) };
+    }
+
+    /// The handle, to wait on; open while `self` lives.
+    pub fn handle(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        // SAFETY: closes the handle this owns, once.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}

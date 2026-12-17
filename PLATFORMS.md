@@ -9,7 +9,7 @@ logic) is the same everywhere. Each OS plugs in behind six traits:
 |---|---|---|
 | macOS 14+ (Apple Silicon) | `opendive-platform-macos`, a Swift bridge | Tested on a real Mac (Phases 1–3). |
 | Linux (X11, Wayland) | `opendive-platform-linux`, safe Rust | Cross-compiled and unit-tested against protocol fakes. **Awaiting validation on a live Linux desktop.** |
-| Windows 10/11 | `opendive-platform-win` | Not yet: every capability reports `Unsupported`, and `daemon`, `run`, `task` and `voice` need `--sim`. |
+| Windows 10 1809+ / 11 | `opendive-platform-win`, the `windows` crate | Cross-compiled, linted and unit-tested. **Awaiting validation on a real Windows machine.** |
 
 `--sim` (the simulated desktop) works on every OS.
 
@@ -115,3 +115,115 @@ None of the following has run on a real Linux desktop yet:
     DevTools only.
   - The overlay's own pixels are in frames and screenshots. (On macOS, capture excludes
     the overlay.)
+
+## Windows
+
+### What it uses
+
+Windows' own APIs, through Microsoft's `windows` crate, with nothing else linked.
+Every `unsafe` call is in `crates/platform-win/src/ffi/`, each with a `// SAFETY:`
+comment; the workspace's policy test enforces both. The logic beside the calls (key
+maps, roles, coordinates, the kill switch's key watch) is plain Rust in the crate's
+other modules, and runs on every OS.
+
+| capability | how |
+|---|---|
+| accessibility | UI Automation on a worker thread of its own: cached tree walks; the Invoke, Toggle, SelectionItem, ExpandCollapse, Value, Scroll and LegacyIAccessible patterns; focus, window, structure and property events |
+| synthetic input | `SendInput`, every event tagged as opendive's (`dwExtraInfo`) |
+| the user's own input (mouse yield, Esc×2) | low-level keyboard and mouse hooks: an untagged event is the user's, and Esc Esc releases every modifier opendive holds |
+| capture | Desktop Duplication: the GPU halves each frame down a mip chain, and Windows' dirty and move rectangles say where it changed; screenshots through GDI |
+| text recognition | Windows OCR (`Windows.Media.Ocr`), in the user's languages |
+| voice audio | WASAPI, shared mode and event-driven, as a communications stream: Windows' own echo cancellation runs where the device or the system has it, and opendive reports whether it does (Windows 11 22H2 and later say) |
+| overlay | a layered, click-through, topmost window; the review card's clicks come through a second, invisible window, and count only from hardware |
+| API keys | Credential Manager (`CredReadW`), read only, wiped after use |
+| daemon and MCP bridge | a named pipe that only the user may open; each end checks that the other runs as the user |
+| shell sandbox | none yet (below) |
+
+Password fields never leave capture, and their text is never read:
+
+- UI Automation is never asked for a password field's value: values are fetched only
+  for elements that are not password fields.
+- Each screenshot is blacked out over the password fields and credential managers'
+  windows found just before the pixels are taken, and again just after. A window that
+  cannot be read is blacked out whole.
+
+The frames for change detection are scaled-down brightness only. They never leave the
+process.
+
+Coordinates are the desktop's physical pixels: opendive is per-monitor DPI aware. The
+overlay lays itself out at the primary monitor's scale, so its text is as large as the
+apps'.
+
+There is no menu bar. After Esc Esc, or after the user takes the mouse, the pill says
+so, and the user's own click on it resumes. Windows says where each click came from, and
+a synthetic click never resumes or decides a review card. The card also counts a click
+only once it has been on screen for 350 ms.
+
+`opendive doctor` reports, without changing anything:
+
+- the Windows version, and whether opendive runs as administrator;
+- whether UI Automation answers;
+- the displays Desktop Duplication sees;
+- the OCR languages;
+- the microphone privacy switches;
+- the default communications microphone and speaker;
+- a font for the overlay.
+
+It never opens the microphone or starts capture. It looks API keys up in Credential
+Manager only to say where each one is, and wipes what it read at once.
+
+### How it is tested
+
+`cargo test -p opendive-platform-win` runs on every OS. It tests the logic beside the
+API calls:
+
+- the virtual-key maps, scan codes and extended keys, and text as key events;
+- the synthetic tag, and the kill switch's Esc×2 and modifier release;
+- UI Automation's control types as roles, password fields as secure, its errors, and
+  the scroll arithmetic;
+- coordinates: `SendInput`'s absolute units, DPI scale, dirty rectangles scaled onto
+  frames, the luma reduction, and rotated displays;
+- the overlay's points and the commands mapped into them;
+- Credential Manager's blobs, the doctor's verdicts, WASAPI's numbers, and which apps
+  and URLs may be opened.
+
+`scripts/xcheck.sh x86_64-pc-windows-msvc` checks and lints the whole workspace, tests
+included, for Windows.
+
+Unlike Linux, nothing fakes the system: COM, DXGI, WASAPI and WinRT cannot be served from
+another OS. The calls are checked against Microsoft's API metadata, which the `windows`
+crate is generated from, and no further.
+
+On Windows itself, `cargo test` also runs the daemon's named pipe and the MCP bridge end
+to end over it. CI's `windows-latest` job runs them.
+
+### Awaiting a real Windows machine
+
+None of the following has run on Windows yet:
+
+- UI Automation against Win32, WPF, WinUI, Chromium and Firefox apps, including how fast
+  their trees and events come;
+- `SendInput`, and the low-level hooks;
+- Desktop Duplication on real GPUs: mip generation, rotated displays, several adapters;
+- the screenshots, and the password fields blacked out in them;
+- Windows OCR;
+- WASAPI streams, the communications category's echo cancellation, and whether Windows
+  reports it;
+- the overlay's layering and capture exclusion, and its hardware-click check;
+- the named pipe refusing another user.
+
+### Known limits
+
+- **Administrator apps**: Windows does not let a normal process read or drive an app
+  that runs as administrator. opendive says so rather than retry.
+- **Keys go to the foreground window**: `SendInput` cannot type into a background app.
+  opendive refuses rather than type into the wrong one. A session confined to one app
+  (`--scope-pid`) types only while that app is in front, and never moves the pointer.
+- **The overlay** covers the desktop as it was when opendive started: after a display is
+  added or moved, restart opendive. It is kept out of all screen capture, so screen
+  sharing does not show it either.
+- **No shell sandbox**: every shell command is Red, so the user confirms each, but it
+  runs unsandboxed. AppContainer is future work.
+- **OCR confidence**: Windows OCR gives none, so every line it reads counts as certain.
+- **Echo cancellation** depends on the device, or on Windows 11's voice clarity. Where
+  Windows reports none, use a headset.

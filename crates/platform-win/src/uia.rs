@@ -1,0 +1,525 @@
+//! UI Automation, as numbers: control types, properties, patterns and
+//! events (`UIAutomationClient.h`) mapped to opendive's roles and
+//! notifications, and the arithmetic the backend does with them.
+//!
+//! A password field's text is never asked for. A snapshot caches
+//! [`WALKED`], which has no value in it; values come from a second query
+//! whose condition ([`value_query`]) leaves password fields out, so their
+//! text is never requested from the app.
+
+use opendive_core::events::AxNotification;
+use opendive_core::platform::PlatformError;
+use opendive_core::snapshot::Role;
+
+/// Control type ids (`UIA_*ControlTypeId`).
+pub mod control {
+    pub const BUTTON: i32 = 50000;
+    pub const CALENDAR: i32 = 50001;
+    pub const CHECK_BOX: i32 = 50002;
+    pub const COMBO_BOX: i32 = 50003;
+    pub const EDIT: i32 = 50004;
+    pub const HYPERLINK: i32 = 50005;
+    pub const IMAGE: i32 = 50006;
+    pub const LIST_ITEM: i32 = 50007;
+    pub const LIST: i32 = 50008;
+    pub const MENU: i32 = 50009;
+    pub const MENU_BAR: i32 = 50010;
+    pub const MENU_ITEM: i32 = 50011;
+    pub const PROGRESS_BAR: i32 = 50012;
+    pub const RADIO_BUTTON: i32 = 50013;
+    pub const SCROLL_BAR: i32 = 50014;
+    pub const SLIDER: i32 = 50015;
+    pub const SPINNER: i32 = 50016;
+    pub const STATUS_BAR: i32 = 50017;
+    pub const TAB: i32 = 50018;
+    pub const TAB_ITEM: i32 = 50019;
+    pub const TEXT: i32 = 50020;
+    pub const TOOL_BAR: i32 = 50021;
+    pub const TOOL_TIP: i32 = 50022;
+    pub const TREE: i32 = 50023;
+    pub const TREE_ITEM: i32 = 50024;
+    pub const CUSTOM: i32 = 50025;
+    pub const GROUP: i32 = 50026;
+    pub const THUMB: i32 = 50027;
+    pub const DATA_GRID: i32 = 50028;
+    pub const DATA_ITEM: i32 = 50029;
+    pub const DOCUMENT: i32 = 50030;
+    pub const SPLIT_BUTTON: i32 = 50031;
+    pub const WINDOW: i32 = 50032;
+    pub const PANE: i32 = 50033;
+    pub const HEADER: i32 = 50034;
+    pub const HEADER_ITEM: i32 = 50035;
+    pub const TABLE: i32 = 50036;
+    pub const TITLE_BAR: i32 = 50037;
+    pub const SEPARATOR: i32 = 50038;
+    pub const SEMANTIC_ZOOM: i32 = 50039;
+    pub const APP_BAR: i32 = 50040;
+}
+
+/// Property ids (`UIA_*PropertyId`) the backend reads.
+pub mod property {
+    pub const RUNTIME_ID: i32 = 30000;
+    pub const BOUNDING_RECTANGLE: i32 = 30001;
+    pub const PROCESS_ID: i32 = 30002;
+    pub const CONTROL_TYPE: i32 = 30003;
+    pub const NAME: i32 = 30005;
+    pub const HAS_KEYBOARD_FOCUS: i32 = 30008;
+    pub const IS_ENABLED: i32 = 30010;
+    pub const CLASS_NAME: i32 = 30012;
+    pub const IS_PASSWORD: i32 = 30019;
+    pub const IS_VALUE_PATTERN_AVAILABLE: i32 = 30043;
+    pub const NATIVE_WINDOW_HANDLE: i32 = 30020;
+    pub const IS_OFFSCREEN: i32 = 30022;
+    pub const FRAMEWORK_ID: i32 = 30024;
+    pub const VALUE_VALUE: i32 = 30045;
+    pub const VALUE_IS_READ_ONLY: i32 = 30046;
+    pub const EXPAND_COLLAPSE_STATE: i32 = 30070;
+    pub const SELECTION_ITEM_IS_SELECTED: i32 = 30079;
+    pub const TOGGLE_STATE: i32 = 30086;
+    pub const HEADING_LEVEL: i32 = 30173;
+    pub const IS_DIALOG: i32 = 30174;
+}
+
+/// Pattern ids (`UIA_*PatternId`).
+pub mod pattern {
+    pub const INVOKE: i32 = 10000;
+    pub const VALUE: i32 = 10002;
+    pub const SCROLL: i32 = 10004;
+    pub const EXPAND_COLLAPSE: i32 = 10005;
+    pub const WINDOW: i32 = 10009;
+    pub const SELECTION_ITEM: i32 = 10010;
+    pub const TOGGLE: i32 = 10015;
+    pub const LEGACY_IACCESSIBLE: i32 = 10018;
+}
+
+/// Event ids (`UIA_*EventId`) the backend listens for.
+pub mod event {
+    pub const MENU_OPENED: i32 = 20003;
+    pub const ASYNC_CONTENT_LOADED: i32 = 20006;
+    pub const MENU_CLOSED: i32 = 20007;
+    pub const LAYOUT_INVALIDATED: i32 = 20008;
+    pub const INVOKED: i32 = 20009;
+    pub const ELEMENT_SELECTED: i32 = 20012;
+    pub const SELECTION_INVALIDATED: i32 = 20013;
+    pub const TEXT_SELECTION_CHANGED: i32 = 20014;
+    pub const TEXT_CHANGED: i32 = 20015;
+    pub const WINDOW_OPENED: i32 = 20016;
+    pub const WINDOW_CLOSED: i32 = 20017;
+    pub const LIVE_REGION_CHANGED: i32 = 20024;
+
+    /// The events registered on each watched app's windows.
+    pub const WATCHED: [i32; 11] = [
+        MENU_OPENED,
+        ASYNC_CONTENT_LOADED,
+        MENU_CLOSED,
+        LAYOUT_INVALIDATED,
+        INVOKED,
+        ELEMENT_SELECTED,
+        SELECTION_INVALIDATED,
+        TEXT_SELECTION_CHANGED,
+        TEXT_CHANGED,
+        WINDOW_OPENED,
+        WINDOW_CLOSED,
+    ];
+}
+
+/// `HeadingLevel_None`: not a heading.
+pub const HEADING_LEVEL_NONE: i32 = 80050;
+
+/// `ScrollPattern`'s "cannot scroll this way".
+pub const NO_SCROLL: f64 = -1.0;
+
+/// The properties a snapshot caches for every element, in one round trip.
+/// No value among them: see the module's header.
+pub const WALKED: [i32; 16] = [
+    property::RUNTIME_ID,
+    property::BOUNDING_RECTANGLE,
+    property::PROCESS_ID,
+    property::CONTROL_TYPE,
+    property::NAME,
+    property::HAS_KEYBOARD_FOCUS,
+    property::IS_ENABLED,
+    property::IS_PASSWORD,
+    property::IS_OFFSCREEN,
+    property::FRAMEWORK_ID,
+    property::CLASS_NAME,
+    property::NATIVE_WINDOW_HANDLE,
+    property::IS_VALUE_PATTERN_AVAILABLE,
+    property::VALUE_IS_READ_ONLY,
+    property::HEADING_LEVEL,
+    property::IS_DIALOG,
+];
+
+/// The values query's condition: elements with a value pattern that are
+/// not password fields, and not documents (whose value is the whole
+/// document). As (property, value) pairs, all of which must hold.
+pub fn value_query() -> [(i32, Matches); 3] {
+    [
+        (property::IS_VALUE_PATTERN_AVAILABLE, Matches::Is(true)),
+        (property::IS_PASSWORD, Matches::Is(false)),
+        (property::CONTROL_TYPE, Matches::Not(control::DOCUMENT)),
+    ]
+}
+
+/// One clause of a property condition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Matches {
+    Is(bool),
+    Not(i32),
+}
+
+/// The most of a value a snapshot keeps, in characters.
+pub const MAX_VALUE_CHARS: usize = 4096;
+
+/// A value as a snapshot keeps it: at most [`MAX_VALUE_CHARS`].
+pub fn clip_value(v: &str) -> String {
+    match v.char_indices().nth(MAX_VALUE_CHARS) {
+        Some((i, _)) => format!("{}…", &v[..i]),
+        None => v.to_string(),
+    }
+}
+
+/// UI Automation's errors as opendive's (`UIAutomationCoreApi.h`, and the
+/// COM errors of an app that went away).
+pub fn platform_error(hresult: i32, what: &str, message: &str) -> PlatformError {
+    match hresult as u32 {
+        // UIA_E_ELEMENTNOTAVAILABLE; RPC_E_DISCONNECTED; CO_E_OBJNOTCONNECTED;
+        // RPC_S_SERVER_UNAVAILABLE (the app quit).
+        0x8004_0201 | 0x8001_0108 | 0x8004_01FD | 0x8007_06BA => PlatformError::ElementGone,
+        // UIA_E_TIMEOUT.
+        0x8013_1505 => PlatformError::Timeout(format!("{what}: the app did not answer")),
+        // UIA_E_NOTSUPPORTED; UIA_E_INVALIDOPERATION; UIA_E_ELEMENTNOTENABLED.
+        0x8004_0204 | 0x8013_1509 | 0x8004_0200 => {
+            PlatformError::Unsupported(format!("{what}: {message}"))
+        }
+        // E_ACCESSDENIED: an app running as administrator.
+        0x8007_0005 => PlatformError::PermissionDenied(format!(
+            "{what}: the app runs as administrator and opendive does not"
+        )),
+        _ => PlatformError::Backend(format!("{what}: {message}")),
+    }
+}
+
+/// What the backend knows of an element when it names its role.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Facts<'a> {
+    pub control_type: i32,
+    pub is_password: bool,
+    pub is_dialog: bool,
+    pub heading_level: i32,
+    /// `FrameworkId`: "Win32", "WPF", "XAML", "Chrome", "Gecko"…
+    pub framework: &'a str,
+    /// `ClassName`: a Win32 dialog's is "#32770".
+    pub class: &'a str,
+    /// The element has an editable value (a value pattern, not read-only).
+    pub editable: bool,
+}
+
+/// opendive's role for an element.
+pub fn role_of(f: &Facts<'_>) -> Role {
+    use control::*;
+    if f.is_password {
+        return Role::SecureTextField;
+    }
+    if f.heading_level != 0 && f.heading_level != HEADING_LEVEL_NONE {
+        return Role::Heading;
+    }
+    match f.control_type {
+        BUTTON => Role::Button,
+        SPLIT_BUTTON => Role::MenuButton,
+        CHECK_BOX => Role::CheckBox,
+        RADIO_BUTTON => Role::RadioButton,
+        EDIT | SPINNER => Role::TextField,
+        // An editable combo box takes text; the rest are pop-up buttons.
+        COMBO_BOX if f.editable => Role::ComboBox,
+        COMBO_BOX => Role::PopUpButton,
+        HYPERLINK => Role::Link,
+        IMAGE => Role::Image,
+        LIST | TREE => Role::List,
+        LIST_ITEM | TREE_ITEM | DATA_ITEM => Role::Row,
+        HEADER_ITEM => Role::Cell,
+        DATA_GRID | TABLE => Role::Table,
+        MENU_ITEM => Role::MenuItem,
+        TAB => Role::TabGroup,
+        TAB_ITEM => Role::Tab,
+        TEXT => Role::StaticText,
+        TOOL_BAR | APP_BAR => Role::Toolbar,
+        SLIDER => Role::Slider,
+        GROUP | PANE | CUSTOM | SEMANTIC_ZOOM => Role::Group,
+        WINDOW if f.is_dialog || f.class == "#32770" => Role::Dialog,
+        WINDOW => Role::Window,
+        // A browser's page; any other document is text to edit or read.
+        DOCUMENT if matches!(f.framework, "Chrome" | "Gecko" | "MSHTML") => Role::WebArea,
+        DOCUMENT if f.editable => Role::TextArea,
+        DOCUMENT => Role::Other("document".into()),
+        MENU => Role::Other("menu".into()),
+        MENU_BAR => Role::Other("menu_bar".into()),
+        SCROLL_BAR => Role::Other("scroll_bar".into()),
+        PROGRESS_BAR => Role::Other("progress_bar".into()),
+        STATUS_BAR => Role::Other("status_bar".into()),
+        TOOL_TIP => Role::Other("tooltip".into()),
+        SEPARATOR => Role::Other("separator".into()),
+        TITLE_BAR => Role::Other("title_bar".into()),
+        HEADER => Role::Other("header".into()),
+        CALENDAR => Role::Other("calendar".into()),
+        THUMB => Role::Other("thumb".into()),
+        other => Role::Other(format!("uia_control_{other}")),
+    }
+}
+
+/// An element's identity: its runtime id hashed (FNV-1a). Stable for the
+/// element's life, and what its handle is, so a snapshot's handles stay
+/// valid in the next one.
+pub fn identity(runtime_id: &[i32]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for v in runtime_id {
+        for b in v.to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
+/// The scroll percentage after scrolling `delta` pixels in a view
+/// `viewport` pixels long that shows `view_size` percent of its content
+/// and is at `percent`. `None`: it cannot scroll that way.
+pub fn scrolled_percent(percent: f64, view_size: f64, viewport: f64, delta: f64) -> Option<f64> {
+    if percent == NO_SCROLL || view_size >= 100.0 || view_size <= 0.0 || viewport <= 0.0 {
+        return None;
+    }
+    // The content is viewport / (view_size / 100) long; its scrollable
+    // part is the content less one viewport, which 100 percent spans.
+    let content = viewport * 100.0 / view_size;
+    let scrollable = content - viewport;
+    Some((percent + delta * 100.0 / scrollable).clamp(0.0, 100.0))
+}
+
+/// The notification for a structure change (`StructureChangeType`).
+pub fn structure_notification(change: i32) -> AxNotification {
+    match change {
+        // ChildAdded, ChildrenBulkAdded.
+        0 | 3 => AxNotification::Created,
+        // ChildRemoved, ChildrenBulkRemoved.
+        1 | 4 => AxNotification::ElementDestroyed,
+        // ChildrenInvalidated, ChildrenReordered.
+        _ => AxNotification::LayoutChanged,
+    }
+}
+
+/// The notification for an automation event.
+pub fn event_notification(id: i32) -> AxNotification {
+    use event::*;
+    match id {
+        MENU_OPENED => AxNotification::MenuOpened,
+        MENU_CLOSED => AxNotification::MenuClosed,
+        WINDOW_OPENED => AxNotification::WindowCreated,
+        WINDOW_CLOSED => AxNotification::ElementDestroyed,
+        TEXT_CHANGED | LIVE_REGION_CHANGED => AxNotification::ValueChanged,
+        TEXT_SELECTION_CHANGED => AxNotification::SelectedTextChanged,
+        ELEMENT_SELECTED | SELECTION_INVALIDATED => AxNotification::SelectedChildrenChanged,
+        LAYOUT_INVALIDATED | ASYNC_CONTENT_LOADED => AxNotification::LayoutChanged,
+        INVOKED => AxNotification::Other("invoked".into()),
+        other => AxNotification::Other(format!("uia_event_{other}")),
+    }
+}
+
+/// The properties whose changes are watched, and their notifications.
+pub const WATCHED_PROPERTIES: [i32; 6] = [
+    property::NAME,
+    property::VALUE_VALUE,
+    property::TOGGLE_STATE,
+    property::IS_ENABLED,
+    property::EXPAND_COLLAPSE_STATE,
+    property::BOUNDING_RECTANGLE,
+];
+
+pub fn property_notification(id: i32) -> AxNotification {
+    match id {
+        property::NAME => AxNotification::TitleChanged,
+        property::VALUE_VALUE
+        | property::TOGGLE_STATE
+        | property::IS_ENABLED
+        | property::EXPAND_COLLAPSE_STATE
+        | property::SELECTION_ITEM_IS_SELECTED => AxNotification::ValueChanged,
+        property::BOUNDING_RECTANGLE => AxNotification::Moved,
+        other => AxNotification::Other(format!("uia_property_{other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn role(control_type: i32) -> Role {
+        role_of(&Facts {
+            control_type,
+            ..Facts::default()
+        })
+    }
+
+    #[test]
+    fn control_types_become_roles() {
+        assert_eq!(role(control::BUTTON), Role::Button);
+        assert_eq!(role(control::EDIT), Role::TextField);
+        assert_eq!(role(control::HYPERLINK), Role::Link);
+        assert_eq!(role(control::TAB_ITEM), Role::Tab);
+        assert_eq!(role(control::TAB), Role::TabGroup);
+        assert_eq!(role(control::LIST_ITEM), Role::Row);
+        assert_eq!(role(control::DATA_GRID), Role::Table);
+        assert_eq!(role(control::TEXT), Role::StaticText);
+        assert_eq!(role(control::PANE), Role::Group);
+        assert_eq!(role(control::WINDOW), Role::Window);
+        assert_eq!(role(control::MENU_BAR), Role::Other("menu_bar".into()));
+        assert_eq!(role(59999), Role::Other("uia_control_59999".into()));
+    }
+
+    #[test]
+    fn a_password_field_is_secure_whatever_its_control_type() {
+        for control_type in [control::EDIT, control::CUSTOM, control::DOCUMENT] {
+            let f = Facts {
+                control_type,
+                is_password: true,
+                ..Facts::default()
+            };
+            assert_eq!(role_of(&f), Role::SecureTextField);
+        }
+    }
+
+    #[test]
+    fn dialogs_headings_combo_boxes_and_documents_are_told_apart() {
+        let dialog = Facts {
+            control_type: control::WINDOW,
+            is_dialog: true,
+            ..Facts::default()
+        };
+        assert_eq!(role_of(&dialog), Role::Dialog);
+        let heading = Facts {
+            control_type: control::TEXT,
+            heading_level: 80051,
+            ..Facts::default()
+        };
+        assert_eq!(role_of(&heading), Role::Heading);
+        let plain = Facts {
+            heading_level: HEADING_LEVEL_NONE,
+            ..heading.clone()
+        };
+        assert_eq!(role_of(&plain), Role::StaticText);
+        let editable = Facts {
+            control_type: control::COMBO_BOX,
+            editable: true,
+            ..Facts::default()
+        };
+        assert_eq!(role_of(&editable), Role::ComboBox);
+        assert_eq!(role(control::COMBO_BOX), Role::PopUpButton);
+        let page = Facts {
+            control_type: control::DOCUMENT,
+            framework: "Chrome",
+            ..Facts::default()
+        };
+        assert_eq!(role_of(&page), Role::WebArea);
+        let notes = Facts {
+            control_type: control::DOCUMENT,
+            framework: "Win32",
+            editable: true,
+            ..Facts::default()
+        };
+        assert_eq!(role_of(&notes), Role::TextArea);
+    }
+
+    #[test]
+    fn a_win32_dialog_is_known_by_its_class() {
+        let f = Facts {
+            control_type: control::WINDOW,
+            class: "#32770",
+            ..Facts::default()
+        };
+        assert_eq!(role_of(&f), Role::Dialog);
+    }
+
+    #[test]
+    fn values_are_never_walked_and_never_asked_of_password_fields() {
+        assert!(!WALKED.contains(&property::VALUE_VALUE));
+        assert!(WALKED.contains(&property::IS_PASSWORD));
+        let q = value_query();
+        assert!(q.contains(&(property::IS_PASSWORD, Matches::Is(false))));
+        assert!(q.contains(&(property::IS_VALUE_PATTERN_AVAILABLE, Matches::Is(true))));
+        let long = "x".repeat(MAX_VALUE_CHARS + 10);
+        assert_eq!(clip_value(&long).chars().count(), MAX_VALUE_CHARS + 1);
+        assert_eq!(clip_value("héllo"), "héllo");
+    }
+
+    #[test]
+    fn uia_errors_become_platform_errors() {
+        let e = |h: u32| platform_error(h as i32, "press", "msg");
+        assert_eq!(e(0x8004_0201), PlatformError::ElementGone);
+        assert_eq!(e(0x8001_0108), PlatformError::ElementGone);
+        assert!(matches!(e(0x8013_1505), PlatformError::Timeout(_)));
+        assert!(matches!(e(0x8004_0204), PlatformError::Unsupported(_)));
+        assert!(matches!(e(0x8007_0005), PlatformError::PermissionDenied(_)));
+        assert!(matches!(e(0x8000_4005), PlatformError::Backend(_)));
+    }
+
+    #[test]
+    fn identities_are_stable_and_distinct() {
+        let a = [42, 0x1234, 7];
+        assert_eq!(identity(&a), identity(&[42, 0x1234, 7]));
+        assert_ne!(identity(&a), identity(&[42, 0x1234, 8]));
+        assert_ne!(identity(&[1, 2]), identity(&[2, 1]));
+        assert_ne!(identity(&[]), identity(&[0]));
+    }
+
+    #[test]
+    fn scrolling_by_pixels_moves_the_percentage_by_the_content_it_spans() {
+        // A 400 px view showing a quarter of 1600 px of content: 1200 px
+        // scroll across 100 percent, so 120 px is 10 percent.
+        assert_eq!(scrolled_percent(0.0, 25.0, 400.0, 120.0), Some(10.0));
+        assert_eq!(scrolled_percent(50.0, 25.0, 400.0, -120.0), Some(40.0));
+        // Clamped at the ends.
+        assert_eq!(scrolled_percent(95.0, 25.0, 400.0, 600.0), Some(100.0));
+        assert_eq!(scrolled_percent(5.0, 25.0, 400.0, -600.0), Some(0.0));
+        // Not scrollable: everything shows, or the pattern says so.
+        assert_eq!(scrolled_percent(0.0, 100.0, 400.0, 10.0), None);
+        assert_eq!(scrolled_percent(NO_SCROLL, 25.0, 400.0, 10.0), None);
+        assert_eq!(scrolled_percent(0.0, 25.0, 0.0, 10.0), None);
+    }
+
+    #[test]
+    fn events_and_property_changes_become_notifications() {
+        assert_eq!(structure_notification(0), AxNotification::Created);
+        assert_eq!(structure_notification(4), AxNotification::ElementDestroyed);
+        assert_eq!(structure_notification(2), AxNotification::LayoutChanged);
+        assert_eq!(
+            event_notification(event::WINDOW_OPENED),
+            AxNotification::WindowCreated
+        );
+        assert_eq!(
+            event_notification(event::MENU_CLOSED),
+            AxNotification::MenuClosed
+        );
+        assert_eq!(
+            event_notification(event::TEXT_CHANGED),
+            AxNotification::ValueChanged
+        );
+        for e in event::WATCHED {
+            assert!(
+                !matches!(event_notification(e), AxNotification::Other(ref s) if s.starts_with("uia_event")),
+                "{e} is watched but unnamed"
+            );
+        }
+        assert_eq!(
+            property_notification(property::NAME),
+            AxNotification::TitleChanged
+        );
+        assert_eq!(
+            property_notification(property::TOGGLE_STATE),
+            AxNotification::ValueChanged
+        );
+        for p in WATCHED_PROPERTIES {
+            assert!(
+                !matches!(property_notification(p), AxNotification::Other(_)),
+                "{p}"
+            );
+        }
+    }
+}

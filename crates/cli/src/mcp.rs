@@ -19,6 +19,7 @@
 //! Cancelling a call aborts its batch on the daemon.
 
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,7 +30,8 @@ use opendive_mcp::lines::{self, Line};
 use opendive_mcp::server::{CallContext, ServerConfig, ToolFuture, ToolHost};
 use opendive_mcp::types::{CallResult, Implementation, Tool, ToolAnnotations};
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 
@@ -201,6 +203,7 @@ pub fn tools() -> Vec<Tool> {
 }
 
 /// Refuse a socket that is not this user's own, as the daemon does.
+#[cfg(unix)]
 fn check_socket(path: &Path, owner: u32) -> Result<(), String> {
     let not_running = |e: std::io::Error| {
         format!(
@@ -235,6 +238,60 @@ fn check_socket(path: &Path, owner: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// The daemon's two halves, once it is known to run as this user.
+type Halves = (
+    Box<dyn AsyncRead + Send + Unpin>,
+    Box<dyn AsyncWrite + Send + Unpin>,
+);
+
+fn unreachable_daemon(path: &Path, e: impl std::fmt::Display) -> String {
+    format!(
+        "cannot reach the opendive daemon at {} ({e}); start it with `opendive daemon`",
+        path.display()
+    )
+}
+
+/// Connect to the daemon's socket: a private one, served by this user.
+#[cfg(unix)]
+async fn connect(path: &Path) -> Result<Halves, String> {
+    let owner = daemon::own_uid().map_err(|e| e.to_string())?;
+    check_socket(path, owner)?;
+    let stream = UnixStream::connect(path)
+        .await
+        .map_err(|e| unreachable_daemon(path, e))?;
+    let peer = stream.peer_cred().map_err(|e| e.to_string())?.uid();
+    if peer != owner {
+        return Err(format!(
+            "{} is served by uid {peer}, not {owner}: refusing it",
+            path.display()
+        ));
+    }
+    let (r, w) = stream.into_split();
+    Ok((Box::new(r), Box::new(w)))
+}
+
+/// Connect to the daemon's pipe, and only if this user's process serves
+/// it (anyone may make a pipe of any name).
+#[cfg(windows)]
+async fn connect(path: &Path) -> Result<Halves, String> {
+    use opendive_platform_win::pipe;
+    let name = path
+        .to_str()
+        .ok_or_else(|| format!("{}: not a pipe name", path.display()))?;
+    let owner = pipe::user_sid().map_err(|e| e.to_string())?;
+    let client = pipe::open(name)
+        .await
+        .map_err(|e| unreachable_daemon(path, e))?;
+    let peer = pipe::server_sid(&client).map_err(|e| e.to_string())?;
+    if !daemon::peer_allowed(&peer, &owner) {
+        return Err(format!(
+            "{name} is served by {peer}, not {owner}: refusing it"
+        ));
+    }
+    let (r, w) = tokio::io::split(client);
+    Ok((Box::new(r), Box::new(w)))
+}
+
 /// How long a cancelled batch has to report its result before its
 /// session is closed instead.
 const ABORT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
@@ -254,22 +311,7 @@ struct DaemonConn {
 
 impl DaemonConn {
     async fn open(path: &Path) -> Result<Arc<Self>, String> {
-        let owner = daemon::own_uid().map_err(|e| e.to_string())?;
-        check_socket(path, owner)?;
-        let stream = UnixStream::connect(path).await.map_err(|e| {
-            format!(
-                "cannot reach the opendive daemon at {} ({e}); start it with `opendive daemon`",
-                path.display()
-            )
-        })?;
-        let peer = stream.peer_cred().map_err(|e| e.to_string())?.uid();
-        if peer != owner {
-            return Err(format!(
-                "{} is served by uid {peer}, not {owner}: refusing it",
-                path.display()
-            ));
-        }
-        let (r, mut w) = stream.into_split();
+        let (r, mut w) = connect(path).await?;
         let (out, mut out_rx) = mpsc::unbounded_channel::<String>();
         let closer = tokio_util::sync::CancellationToken::new();
         let closed = closer.clone();
@@ -660,11 +702,14 @@ pub async fn serve_stdio(socket: PathBuf) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use tokio::io::AsyncBufReadExt;
+    #[cfg(unix)]
     use tokio::sync::oneshot;
 
     /// A daemon that starts batches but ignores `abort`. It says when
     /// the session's socket closes.
+    #[cfg(unix)]
     async fn stubborn_daemon(path: &Path) -> (oneshot::Receiver<()>, oneshot::Receiver<()>) {
         let (listener, _) = daemon::bind(path).await.unwrap();
         let (started_tx, started) = oneshot::channel();
@@ -696,6 +741,7 @@ mod tests {
         (started, closed)
     }
 
+    #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn a_batch_that_ignores_its_abort_loses_its_session() {
         let dir = std::env::temp_dir().join(format!("odm-stub-{}", std::process::id()));
@@ -771,6 +817,7 @@ mod tests {
     }
 
     // `own_uid` asks a socket pair, which needs the runtime.
+    #[cfg(unix)]
     #[tokio::test]
     async fn sockets_that_are_not_ours_are_refused() {
         let owner = daemon::own_uid().unwrap();

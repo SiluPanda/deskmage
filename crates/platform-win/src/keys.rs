@@ -1,0 +1,406 @@
+//! Keys on Windows: virtual-key codes (what `SendInput` presses and the
+//! low-level keyboard hook reports) and UTF-16 units (what text is typed
+//! as, layout-independently).
+//!
+//! The modifier opendive calls Command is the Windows key here; Fn never
+//! reaches the OS. Letters and digits have the same virtual-key codes in
+//! every layout (their ASCII capitals); anything else is looked up in the
+//! foreground window's layout, or typed as a Unicode character.
+
+use opendive_core::keys::{Key, Modifier, NamedKey};
+use opendive_core::platform::{KeyDest, PlatformError, PlatformResult};
+
+/// Virtual-key codes (`winuser.h`) this backend names.
+pub mod vk {
+    pub const BACK: u16 = 0x08;
+    pub const TAB: u16 = 0x09;
+    pub const RETURN: u16 = 0x0D;
+    pub const SHIFT: u16 = 0x10;
+    pub const CONTROL: u16 = 0x11;
+    pub const MENU: u16 = 0x12;
+    pub const ESCAPE: u16 = 0x1B;
+    pub const SPACE: u16 = 0x20;
+    pub const PRIOR: u16 = 0x21;
+    pub const NEXT: u16 = 0x22;
+    pub const END: u16 = 0x23;
+    pub const HOME: u16 = 0x24;
+    pub const LEFT: u16 = 0x25;
+    pub const UP: u16 = 0x26;
+    pub const RIGHT: u16 = 0x27;
+    pub const DOWN: u16 = 0x28;
+    pub const INSERT: u16 = 0x2D;
+    pub const DELETE: u16 = 0x2E;
+    pub const LWIN: u16 = 0x5B;
+    pub const RWIN: u16 = 0x5C;
+    pub const APPS: u16 = 0x5D;
+    pub const DIVIDE: u16 = 0x6F;
+    pub const F1: u16 = 0x70;
+    pub const F24: u16 = 0x87;
+    pub const NUMLOCK: u16 = 0x90;
+    pub const LSHIFT: u16 = 0xA0;
+    pub const RSHIFT: u16 = 0xA1;
+    pub const LCONTROL: u16 = 0xA2;
+    pub const RCONTROL: u16 = 0xA3;
+    pub const LMENU: u16 = 0xA4;
+    pub const RMENU: u16 = 0xA5;
+}
+
+/// The virtual key of a named key or modifier (`None`: a character, which
+/// is looked up in the layout, or Fn and F25+, which Windows lacks).
+pub fn key_vk(key: Key) -> Option<u16> {
+    Some(match key {
+        // A code the hook reported without a name of its own.
+        Key::Char(c @ '\u{E000}'..='\u{E0FF}') => (c as u32 - 0xE000) as u16,
+        Key::Char(c) => return ascii_vk(c),
+        Key::Named(n) => match n {
+            NamedKey::Return => vk::RETURN,
+            NamedKey::Tab => vk::TAB,
+            NamedKey::Space => vk::SPACE,
+            NamedKey::Escape => vk::ESCAPE,
+            // The Mac "delete" is backspace; forward delete is Delete.
+            NamedKey::Delete => vk::BACK,
+            NamedKey::ForwardDelete => vk::DELETE,
+            NamedKey::Up => vk::UP,
+            NamedKey::Down => vk::DOWN,
+            NamedKey::Left => vk::LEFT,
+            NamedKey::Right => vk::RIGHT,
+            NamedKey::Home => vk::HOME,
+            NamedKey::End => vk::END,
+            NamedKey::PageUp => vk::PRIOR,
+            NamedKey::PageDown => vk::NEXT,
+            NamedKey::F(n @ 1..=24) => vk::F1 + u16::from(n - 1),
+            NamedKey::F(_) => return None,
+        },
+        Key::Modifier(m) => match m {
+            Modifier::Command => vk::LWIN,
+            Modifier::Control => vk::LCONTROL,
+            Modifier::Alt => vk::LMENU,
+            Modifier::Shift => vk::LSHIFT,
+            Modifier::Function => return None,
+        },
+    })
+}
+
+/// Letters and digits: their virtual key in every layout.
+pub fn ascii_vk(c: char) -> Option<u16> {
+    match c {
+        'a'..='z' => Some(c.to_ascii_uppercase() as u16),
+        'A'..='Z' | '0'..='9' => Some(c as u16),
+        _ => None,
+    }
+}
+
+/// Keys whose scan codes carry the E0 prefix: `SendInput` must say so, or
+/// the arrows arrive as the number pad's.
+pub fn is_extended(vk: u16) -> bool {
+    matches!(
+        vk,
+        vk::PRIOR
+            ..=vk::DOWN
+                | vk::INSERT
+                | vk::DELETE
+                | vk::LWIN
+                | vk::RWIN
+                | vk::APPS
+                | vk::DIVIDE
+                | vk::NUMLOCK
+                | vk::RCONTROL
+                | vk::RMENU
+    )
+}
+
+/// What one piece of typed text is sent as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextUnit {
+    /// A key the text means (Return for a line break, Tab, Backspace):
+    /// apps act on these, not on the characters.
+    Key(u16),
+    /// A UTF-16 code unit (`KEYEVENTF_UNICODE`): any character in any
+    /// layout. Outside the Basic Multilingual Plane, a surrogate pair.
+    Unicode(u16),
+}
+
+/// The units that type `text`. A CR LF pair is one Return.
+pub fn text_units(text: &str) -> Vec<TextUnit> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(TextUnit::Key(vk::RETURN));
+            }
+            '\n' => out.push(TextUnit::Key(vk::RETURN)),
+            '\t' => out.push(TextUnit::Key(vk::TAB)),
+            '\u{8}' => out.push(TextUnit::Key(vk::BACK)),
+            c => {
+                let mut buf = [0u16; 2];
+                out.extend(
+                    c.encode_utf16(&mut buf)
+                        .iter()
+                        .map(|u| TextUnit::Unicode(*u)),
+                );
+            }
+        }
+    }
+    out
+}
+
+/// The key a virtual-key code is, for the kill switch (letters and digits
+/// as themselves; only Esc and the modifiers matter, and any other key
+/// just breaks an Esc pair). Unknown codes are distinct private-use chars.
+pub fn vk_key(code: u16) -> Key {
+    match code {
+        vk::ESCAPE => Key::Named(NamedKey::Escape),
+        vk::RETURN => Key::Named(NamedKey::Return),
+        vk::TAB => Key::Named(NamedKey::Tab),
+        vk::SPACE => Key::Named(NamedKey::Space),
+        vk::BACK => Key::Named(NamedKey::Delete),
+        vk::DELETE => Key::Named(NamedKey::ForwardDelete),
+        vk::UP => Key::Named(NamedKey::Up),
+        vk::DOWN => Key::Named(NamedKey::Down),
+        vk::LEFT => Key::Named(NamedKey::Left),
+        vk::RIGHT => Key::Named(NamedKey::Right),
+        vk::HOME => Key::Named(NamedKey::Home),
+        vk::END => Key::Named(NamedKey::End),
+        vk::PRIOR => Key::Named(NamedKey::PageUp),
+        vk::NEXT => Key::Named(NamedKey::PageDown),
+        vk::F1..=vk::F24 => Key::Named(NamedKey::F((code - vk::F1 + 1) as u8)),
+        vk::SHIFT | vk::LSHIFT | vk::RSHIFT => Key::Modifier(Modifier::Shift),
+        vk::CONTROL | vk::LCONTROL | vk::RCONTROL => Key::Modifier(Modifier::Control),
+        vk::MENU | vk::LMENU | vk::RMENU => Key::Modifier(Modifier::Alt),
+        vk::LWIN | vk::RWIN => Key::Modifier(Modifier::Command),
+        0x41..=0x5A => Key::Char((code as u8).to_ascii_lowercase() as char),
+        0x30..=0x39 => Key::Char(code as u8 as char),
+        _ => Key::Char(char::from_u32(0xE000 + u32::from(code)).unwrap_or('\u{E000}')),
+    }
+}
+
+/// Keys for `dest` may go out now. `SendInput` types into the foreground
+/// window, so a process gets keys only while it owns that window; `Hid`
+/// goes to whatever is focused unless the backend is scoped to one
+/// process. Nothing is typed into another app.
+pub fn keys_allowed(
+    dest: KeyDest,
+    scope: Option<i32>,
+    foreground: impl FnOnce() -> Option<i32>,
+) -> PlatformResult<()> {
+    let want = match (dest, scope) {
+        (KeyDest::Pid(p), _) => p,
+        (KeyDest::Hid, Some(s)) => s,
+        (KeyDest::Hid, None) => return Ok(()),
+    };
+    match foreground() {
+        Some(p) if p == want => Ok(()),
+        _ => Err(PlatformError::Unsupported(format!(
+            "Windows sends keys to the foreground window, and process {want} does not own it; \
+             opendive types only into the app it means to"
+        ))),
+    }
+}
+
+/// A key event: a press goes only where [`keys_allowed`] says, but a
+/// release always goes out. A key opendive holds is held for whatever app
+/// is in front now, so the kill switch's releases are never refused.
+pub fn key_event_allowed(
+    down: bool,
+    dest: KeyDest,
+    scope: Option<i32>,
+    foreground: impl FnOnce() -> Option<i32>,
+) -> PlatformResult<()> {
+    if down {
+        keys_allowed(dest, scope, foreground)
+    } else {
+        Ok(())
+    }
+}
+
+/// Clicks move the user's pointer: refused in a backend scoped to one app.
+pub fn pointer_allowed(scope: Option<i32>) -> PlatformResult<()> {
+    match scope {
+        Some(pid) => Err(PlatformError::Unsupported(format!(
+            "Windows cannot click inside one app (pid {pid}) without moving your pointer"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// How far one wheel notch scrolls, in pixels, for converting opendive's
+/// pixel scrolls (as on macOS). A notch is 120 units; most apps scroll
+/// three lines for it.
+pub const PIXELS_PER_NOTCH: i32 = 50;
+pub const WHEEL_DELTA: i32 = 120;
+
+/// Wheel units for a scroll of `pixels` (same sign; never zero for a
+/// nonzero scroll). Apps that scroll smoothly honour partial notches.
+pub fn wheel_units(pixels: i32) -> i32 {
+    if pixels == 0 {
+        return 0;
+    }
+    // Rounded half away from zero.
+    let units = (i64::from(pixels) * i64::from(WHEEL_DELTA)
+        + i64::from(pixels.signum()) * i64::from(PIXELS_PER_NOTCH / 2))
+        / i64::from(PIXELS_PER_NOTCH);
+    let units = units.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    if units == 0 { pixels.signum() } else { units }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_keys_and_modifiers_have_their_virtual_keys() {
+        assert_eq!(key_vk(Key::Named(NamedKey::Escape)), Some(0x1B));
+        // The Mac "delete" is backspace; forward delete is Delete.
+        assert_eq!(key_vk(Key::Named(NamedKey::Delete)), Some(vk::BACK));
+        assert_eq!(
+            key_vk(Key::Named(NamedKey::ForwardDelete)),
+            Some(vk::DELETE)
+        );
+        assert_eq!(key_vk(Key::Named(NamedKey::F(1))), Some(0x70));
+        assert_eq!(key_vk(Key::Named(NamedKey::F(24))), Some(0x87));
+        assert_eq!(key_vk(Key::Named(NamedKey::F(25))), None);
+        assert_eq!(key_vk(Key::Modifier(Modifier::Command)), Some(vk::LWIN));
+        assert_eq!(key_vk(Key::Modifier(Modifier::Control)), Some(vk::LCONTROL));
+        assert_eq!(key_vk(Key::Modifier(Modifier::Function)), None);
+        // Letters and digits are layout-independent; other characters are
+        // looked up in the layout.
+        assert_eq!(key_vk(Key::Char('t')), Some(0x54));
+        assert_eq!(key_vk(Key::Char('T')), Some(0x54));
+        assert_eq!(key_vk(Key::Char('7')), Some(0x37));
+        assert_eq!(key_vk(Key::Char('/')), None);
+        assert_eq!(key_vk(Key::Char('é')), None);
+    }
+
+    #[test]
+    fn navigation_keys_are_extended_and_letters_are_not() {
+        for k in [
+            vk::LEFT,
+            vk::UP,
+            vk::HOME,
+            vk::END,
+            vk::PRIOR,
+            vk::NEXT,
+            vk::DELETE,
+        ] {
+            assert!(is_extended(k), "{k:#x}");
+        }
+        assert!(is_extended(vk::RCONTROL) && is_extended(vk::RMENU) && is_extended(vk::LWIN));
+        for k in [
+            0x41,
+            vk::RETURN,
+            vk::ESCAPE,
+            vk::LSHIFT,
+            vk::LCONTROL,
+            vk::BACK,
+        ] {
+            assert!(!is_extended(k), "{k:#x}");
+        }
+    }
+
+    #[test]
+    fn text_is_unicode_units_except_the_keys_it_means() {
+        use TextUnit::*;
+        assert_eq!(text_units("hé"), [Unicode(0x68), Unicode(0xE9)]);
+        assert_eq!(
+            text_units("a\r\nb\nc\td"),
+            [
+                Unicode(0x61),
+                Key(vk::RETURN),
+                Unicode(0x62),
+                Key(vk::RETURN),
+                Unicode(0x63),
+                Key(vk::TAB),
+                Unicode(0x64)
+            ]
+        );
+        // Outside the BMP: a surrogate pair, high then low.
+        assert_eq!(text_units("😀"), [Unicode(0xD83D), Unicode(0xDE00)]);
+        assert_eq!(text_units("日"), [Unicode(0x65E5)]);
+        assert!(text_units("").is_empty());
+    }
+
+    #[test]
+    fn hook_codes_are_keys_and_round_trip() {
+        assert_eq!(vk_key(vk::ESCAPE), Key::Named(NamedKey::Escape));
+        for code in [vk::LSHIFT, vk::RSHIFT, vk::SHIFT] {
+            assert_eq!(vk_key(code), Key::Modifier(Modifier::Shift));
+        }
+        assert_eq!(vk_key(vk::RWIN), Key::Modifier(Modifier::Command));
+        assert_eq!(vk_key(vk::RMENU), Key::Modifier(Modifier::Alt));
+        assert_eq!(vk_key(0x41), Key::Char('a'));
+        assert_eq!(vk_key(0x39), Key::Char('9'));
+        assert_eq!(vk_key(vk::F1 + 11), Key::Named(NamedKey::F(12)));
+        // Unknown codes stay distinct from each other and from Esc, and
+        // are pressed as themselves.
+        assert_ne!(vk_key(0xBA), vk_key(0xBB));
+        assert_ne!(vk_key(0xBA), Key::Named(NamedKey::Escape));
+        assert_eq!(key_vk(vk_key(0xBA)), Some(0xBA));
+        for key in [
+            Key::Named(NamedKey::Return),
+            Key::Named(NamedKey::PageDown),
+            Key::Named(NamedKey::F(7)),
+            Key::Modifier(Modifier::Control),
+            Key::Char('q'),
+        ] {
+            assert_eq!(vk_key(key_vk(key).unwrap()), key, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn keys_go_only_to_the_process_that_owns_the_foreground_window() {
+        assert!(keys_allowed(KeyDest::Hid, None, || None).is_ok());
+        assert!(keys_allowed(KeyDest::Pid(7), None, || Some(7)).is_ok());
+        assert!(keys_allowed(KeyDest::Hid, Some(7), || Some(7)).is_ok());
+        for (dest, scope, fg) in [
+            (KeyDest::Pid(7), None, Some(8)),
+            (KeyDest::Pid(7), None, None),
+            (KeyDest::Hid, Some(7), Some(8)),
+            (KeyDest::Pid(7), Some(8), Some(8)),
+        ] {
+            assert!(
+                matches!(
+                    keys_allowed(dest, scope, || fg),
+                    Err(PlatformError::Unsupported(_))
+                ),
+                "{dest:?} {scope:?} {fg:?}"
+            );
+        }
+        assert!(pointer_allowed(None).is_ok());
+        assert!(pointer_allowed(Some(3)).is_err());
+    }
+
+    #[test]
+    fn a_release_goes_out_whatever_app_is_in_front() {
+        // Another app came to the front while opendive held a modifier:
+        // the press would be refused, the release never is.
+        assert!(key_event_allowed(true, KeyDest::Pid(7), None, || Some(8)).is_err());
+        assert!(key_event_allowed(false, KeyDest::Pid(7), None, || Some(8)).is_ok());
+        assert!(key_event_allowed(false, KeyDest::Hid, Some(7), || None).is_ok());
+        let mut asked = false;
+        assert!(
+            key_event_allowed(false, KeyDest::Pid(7), Some(7), || {
+                asked = true;
+                None
+            })
+            .is_ok()
+        );
+        assert!(!asked, "a release does not wait on the foreground window");
+        assert!(key_event_allowed(true, KeyDest::Pid(7), None, || Some(7)).is_ok());
+    }
+
+    #[test]
+    fn scrolls_become_wheel_units_never_zero() {
+        assert_eq!(wheel_units(0), 0);
+        assert_eq!(wheel_units(50), 120);
+        assert_eq!(wheel_units(-50), -120);
+        assert_eq!(wheel_units(100), 240);
+        assert_eq!(wheel_units(1), 2);
+        assert_eq!(wheel_units(-1), -2);
+        assert_eq!(wheel_units(25), 60);
+        assert!(wheel_units(i32::MAX) > 0 && wheel_units(i32::MIN) < 0);
+    }
+}

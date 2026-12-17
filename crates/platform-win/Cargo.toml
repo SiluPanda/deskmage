@@ -1,6 +1,6 @@
 [package]
 name = "opendive-platform-win"
-description = "opendive Windows backend (Phase 4: DXGI Desktop Duplication, UI Automation, SendInput + low-level hooks, WASAPI AEC, layered overlay). Until then every capability reports Unsupported."
+description = "opendive Windows backend: UI Automation, SendInput with low-level hooks, DXGI Desktop Duplication with password masking, Windows OCR, WASAPI audio, a layered overlay, Credential Manager"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,7 +8,59 @@ rust-version.workspace = true
 authors.workspace = true
 
 [dependencies]
-opendive-core = { workspace = true }
+opendive-core = { workspace = true, features = ["overlay"] }
+zeroize = { workspace = true }
+
+# The Windows API code is built only for Windows; the logic it rests on
+# (keys, hooks, UI Automation numbers, screen arithmetic) is tested on
+# every OS.
+[target.'cfg(windows)'.dependencies]
+tokio = { workspace = true, features = ["sync", "net"] }
+windows = { version = "0.101", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Security_Cryptography",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Credentials",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_System_WinRT",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Devices_FunctionDiscovery",
+] }
+windows-core = "0.101"
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

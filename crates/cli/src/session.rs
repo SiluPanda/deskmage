@@ -63,8 +63,9 @@ pub async fn attach_browser(
             .map_err(|e| format!("--cdp {}: {e}", dir.display()))?,
         BrowserChoice::Auto => {
             let home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
                 .map(PathBuf::from)
-                .ok_or("HOME is not set")?;
+                .ok_or("neither HOME nor USERPROFILE is set")?;
             let mut found = None;
             for dir in profiles(&home) {
                 if let Ok(ep) = discovery::discover(&dir, TIMEOUT).await {

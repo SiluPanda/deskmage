@@ -1,56 +1,62 @@
 //! # opendive-platform-win
 //!
-//! The Windows backend. **Not implemented yet: it lands in Phase 4** (PLAN.md),
-//! behind the same core traits as macOS:
+//! The Windows backend, behind the same core traits as macOS and Linux:
 //!
-//! * `PlatformCapture` — DXGI Desktop Duplication with dirty rects;
-//! * `PlatformAccessibility` — UI Automation (incremental, background
-//!   `Invoke` / `Value` patterns);
-//! * `PlatformInput` — `SendInput` plus `WH_KEYBOARD_LL` / `WH_MOUSE_LL`
-//!   hooks for physical-input yield and the Esc×2 kill switch;
-//! * `PlatformAudio` — WASAPI with the voice-capture DSP echo canceller;
-//! * `PlatformOverlay` — a layered `WS_EX_TRANSPARENT` click-through window.
+//! | trait | Windows |
+//! |---|---|
+//! | `PlatformAccessibility` | UI Automation: a snapshot is one cached round trip; Invoke, Toggle, Value, Scroll and the rest act in the background |
+//! | `PlatformInput` | `SendInput`, every event tagged ([`hook::SYNTHETIC_TAG`]) |
+//! | physical input (yield, Esc×2) | low-level keyboard and mouse hooks |
+//! | `PlatformCapture` | Desktop Duplication frames, reduced on the GPU, with dirty rectangles as hints; screenshots with password fields and password managers blacked out; Windows OCR |
+//! | `PlatformAudio` | WASAPI communications streams: the device's echo cancellation, where it has one |
+//! | `PlatformOverlay` | a layered click-through window, kept out of screen capture |
+//! | `SecretStore` | Credential Manager, read only ([`cred`]) |
+//! | the daemon's socket | a named pipe only the user may open |
 //!
-//! Until then [`backend()`] reports every capability as
-//! [`PlatformError::Unsupported`](opendive_core::platform::PlatformError),
-//! naming the platform. Nothing is faked, so a build on this platform fails
-//! loudly at the first use rather than appearing to act.
+//! opendive runs per-monitor DPI aware, so every coordinate is in physical
+//! pixels of the virtual desktop ([`screen`]).
+//!
+//! `unsafe` code lives only in the `ffi` modules, each use with the reason
+//! it is sound; this root denies it everywhere else.
+//!
+//! The logic the Windows code rests on ([`keys`], [`hook`], [`uia`],
+//! [`screen`], [`wave`], [`cred`], [`apps`], [`doctor`]) is tested on every
+//! OS. The Windows API code is cross-compiled and linted, and awaits a
+//! Windows machine for end-to-end validation.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
-use opendive_core::platform::UnsupportedPlatform;
+pub mod apps;
+pub mod clock;
+pub mod cred;
+pub mod doctor;
+pub mod hook;
+pub mod keys;
+pub mod screen;
+pub mod stop;
+pub mod uia;
+pub mod wave;
+
+#[cfg(windows)]
+mod ffi;
+#[cfg(windows)]
+pub use ffi::a11y::WinAccessibility;
+#[cfg(windows)]
+pub use ffi::audio::WasapiAudio;
+#[cfg(windows)]
+pub use ffi::capture::{WinCapture, displays};
+#[cfg(windows)]
+pub use ffi::cred::CredentialManager;
+/// What `opendive doctor` checks, read from this machine.
+#[cfg(windows)]
+pub use ffi::gather;
+#[cfg(windows)]
+pub use ffi::input::WinInput;
+#[cfg(windows)]
+pub use ffi::overlay::WinOverlay;
+/// The daemon's named pipe, private to the user.
+#[cfg(windows)]
+pub use ffi::pipe;
 
 /// Platform name used in error messages.
 pub const PLATFORM: &str = "Windows";
-
-/// The Windows backend (every capability unsupported until Phase 4).
-pub fn backend() -> UnsupportedPlatform {
-    UnsupportedPlatform { platform: PLATFORM }
-}
-
-#[cfg(test)]
-mod tests {
-    use opendive_core::platform::{KeyDest, OverlayCommand};
-    use opendive_core::platform::{
-        PlatformAccessibility, PlatformCapture, PlatformError, PlatformInput, PlatformOverlay,
-    };
-
-    use super::*;
-
-    #[test]
-    fn every_capability_is_reported_unsupported_not_faked() {
-        let b = backend();
-        assert_eq!(PlatformAccessibility::name(&b), PLATFORM);
-        for r in [
-            b.post_text("x", KeyDest::Hid),
-            b.displays().map(drop),
-            b.cursor_position().map(drop),
-            b.apply(OverlayCommand::ClearHighlights),
-        ] {
-            match r {
-                Err(PlatformError::Unsupported(m)) => assert!(m.contains(PLATFORM), "{m}"),
-                other => panic!("{other:?}"),
-            }
-        }
-    }
-}

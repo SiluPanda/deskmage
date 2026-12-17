@@ -1,7 +1,6 @@
 //! End-to-end: an MCP client drives the `opendive mcp` binary, which
-//! forwards to a daemon (simulated desktop) over its socket.
-// The daemon and its MCP bridge use a Unix socket.
-#![cfg(unix)]
+//! forwards to a daemon (simulated desktop) over its socket: a Unix
+//! socket, or a named pipe on Windows.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -23,11 +22,25 @@ struct Daemon {
     _rig: Rig,
 }
 
+/// A fresh place for a test daemon's socket.
+#[cfg(unix)]
+fn socket_path(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("odm-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir.join("d.sock")
+}
+
+#[cfg(windows)]
+fn socket_path(tag: &str) -> PathBuf {
+    PathBuf::from(format!(
+        r"\\.\pipe\opendive-test-{tag}-{}",
+        std::process::id()
+    ))
+}
+
 impl Daemon {
     async fn start(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("odm-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("d.sock");
+        let path = socket_path(tag);
         let (listener, owner) = daemon::bind(&path).await.unwrap();
         let mut rig = Rig::basic(SimConfig::default());
         rig.start_frames();
@@ -50,8 +63,10 @@ impl Daemon {
 }
 
 impl Drop for Daemon {
-    /// Also on a failed test: no socket directory is left behind.
+    /// Also on a failed test: no socket directory is left behind. (A pipe
+    /// goes with its last handle.)
     fn drop(&mut self) {
+        #[cfg(unix)]
         if let Some(dir) = self.path.parent() {
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -235,8 +250,7 @@ async fn an_agent_observes_acts_and_is_stopped_at_red() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_a_daemon_the_tools_say_how_to_start_one() {
-    let dir = std::env::temp_dir().join(format!("odm-none-{}", std::process::id()));
-    let c = Client::spawn(mcp(&dir.join("d.sock")), ClientOptions::default())
+    let c = Client::spawn(mcp(&socket_path("none")), ClientOptions::default())
         .await
         .unwrap();
     assert_eq!(c.list_tools().await.unwrap().len(), 3);

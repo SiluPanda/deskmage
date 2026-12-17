@@ -19,6 +19,7 @@ opendive-brain = { path = "crates/brain", version = "0.1.0" }
 opendive-bench = { path = "crates/bench", version = "0.1.0", default-features = false }
 opendive-platform-macos = { path = "crates/platform-macos", version = "0.1.0" }
 opendive-platform-linux = { path = "crates/platform-linux", version = "0.1.0" }
+opendive-platform-win = { path = "crates/platform-win", version = "0.1.0" }
 opendive-cdp = { path = "crates/cdp", version = "0.1.0" }
 opendive-mcp = { path = "crates/mcp", version = "0.1.0" }
 

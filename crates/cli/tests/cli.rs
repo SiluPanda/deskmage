@@ -17,7 +17,7 @@ const PLAN: &str = r#"[
 /// be simulated (`--sim`) or confined to a test app (`--scope-pid`).
 /// Whether this OS has a native backend, so that `daemon`, `run`, `voice`
 /// and `task` would drive its real desktop.
-const NATIVE: bool = cfg!(any(target_os = "macos", target_os = "linux"));
+const NATIVE: bool = cfg!(any(target_os = "macos", target_os = "linux", windows));
 
 fn assert_contained(args: &[&str]) {
     let drives = matches!(args.first(), Some(&"daemon" | &"run" | &"voice" | &"task"))
@@ -468,6 +468,12 @@ fn doctor_reports_the_real_machine() {
         assert_eq!(r["permissions"].as_array().map(Vec::len), Some(5));
         assert!(r["displays"].as_array().is_some_and(|d| !d.is_empty()));
     }
+    // Windows: every check of the backend's judge, each saying what it found.
+    if cfg!(windows) {
+        let checks = r["permissions"].as_array().unwrap();
+        assert_eq!(checks.len(), 9, "{checks:?}");
+        assert!(checks.iter().all(|c| c["found"].is_string()), "{checks:?}");
+    }
     let human = opendive(&["doctor"], "");
     assert!(text(&human.stdout).contains("permissions") || !cfg!(target_os = "macos"));
 
@@ -489,7 +495,7 @@ fn doctor_reports_the_real_machine() {
 
 /// Where there is no native backend, none is pretended. (On macOS the
 /// real daemon is tested in `tests/native.rs`, confined to a test app.)
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 #[test]
 fn native_backend_is_not_pretended() {
     for args in [&["daemon"][..], &["run"][..]] {
@@ -551,8 +557,8 @@ fn tests_cannot_start_opendive_on_the_real_desktop() {
     assert_contained(&["doctor"]);
 }
 
-/// The daemon's socket protocol (a Unix socket: Windows gets a named pipe
-/// with its backend).
+/// The daemon's socket protocol over a Unix socket. (On Windows the pipe
+/// is tested in `daemon_windows.rs`.)
 #[cfg(unix)]
 mod daemon_socket {
     use std::path::Path;

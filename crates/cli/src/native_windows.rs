@@ -1,0 +1,339 @@
+//! The engine on this Windows desktop.
+//!
+//! Real accessibility (UI Automation), input (`SendInput`), overlay, sound
+//! (WASAPI) and (unless turned off) screen capture (Desktop Duplication),
+//! with the kill switch armed before any work starts: low-level keyboard
+//! and mouse hooks hear the user's own keys and mouse, and tell them from
+//! opendive's own tagged input.
+//!
+//! There is no menu bar: after Esc Esc or a yield to the user's mouse,
+//! the pill says so, and a click on it (the user's own, never synthetic
+//! input's) resumes. A browser joins only if the user opts in (`--cdp`).
+//!
+//! The Windows backend is cross-compiled and unit-tested on every OS, and
+//! awaits validation on a real Windows machine.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use opendive_core::decide::DecisionGate;
+use opendive_core::firewall::Firewall;
+use opendive_core::gate::{ConfirmationGate, DenyAllGate, OverlayGate};
+use opendive_core::ground::Grounder;
+use opendive_core::platform::{
+    CaptureConfig, OverlayCommand, PillMode, PlatformAccessibility, PlatformCapture, PlatformInput,
+    PlatformOverlay, StreamHandle,
+};
+use opendive_core::runner::{Engine, EngineConfig, EngineParts};
+use opendive_core::shadow::ShadowTools;
+use opendive_core::snapshot::{AppContext, ElementSource};
+use opendive_core::sovereignty::{AbortCause, SovereigntySignal};
+use opendive_platform_win::{WasapiAudio, WinAccessibility, WinCapture, WinInput, WinOverlay};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+pub use crate::session::{BrowserChoice, HushSlot, WorkFuture};
+
+#[derive(Clone)]
+pub struct NativeOptions {
+    /// Frames for frame-diff waits and `ui_settled`, and screenshots.
+    pub capture: bool,
+    pub browser: Option<BrowserChoice>,
+    /// Observe and act only in this process (tests; "work in this app").
+    pub scope_pid: Option<i32>,
+    /// The pill's resume control (macOS: the menu bar and command bar).
+    pub shell: bool,
+    /// Started as an app (macOS only): no effect here.
+    pub ask: bool,
+    /// The workspace folder's shadow tools (`tool` steps).
+    pub tools: Option<Arc<ShadowTools>>,
+    /// The grounding model for described targets (`vla_hint`).
+    pub grounder: Option<Arc<dyn Grounder>>,
+    /// The decision gate: a semantic risk check on Yellow steps.
+    pub decisions: Option<DecisionGate>,
+}
+
+impl std::fmt::Debug for NativeOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeOptions")
+            .field("capture", &self.capture)
+            .field("browser", &self.browser)
+            .field("scope_pid", &self.scope_pid)
+            .field("shell", &self.shell)
+            .field("tools", &self.tools)
+            .field("grounder", &self.grounder.as_ref().map(|g| g.model()))
+            .field("decisions", &self.decisions.as_ref().map(|d| d.model()))
+            .finish()
+    }
+}
+
+impl Default for NativeOptions {
+    fn default() -> Self {
+        Self {
+            capture: true,
+            browser: None,
+            scope_pid: None,
+            shell: true,
+            ask: false,
+            tools: None,
+            grounder: None,
+            decisions: None,
+        }
+    }
+}
+
+/// What the work is given.
+pub struct Native {
+    pub engine: Arc<Engine>,
+    pub overlay: Arc<dyn PlatformOverlay>,
+    /// Never cancelled on Windows (no Quit menu); kept for the same work
+    /// as on macOS.
+    pub quit: CancellationToken,
+    /// The browser attached over DevTools, if any.
+    pub browser: Option<AppContext>,
+    /// What a single Esc silences: work that speaks puts its hush here.
+    pub hush: HushSlot,
+}
+
+pub type Work<T> = Box<dyn FnOnce(Native) -> WorkFuture<T> + Send>;
+
+/// The usual Chromium user-data directories, for `--cdp auto`: under
+/// `%LOCALAPPDATA%` (else `<home>\AppData\Local`).
+pub fn known_browser_profiles(home: &Path) -> Vec<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join("AppData").join("Local"));
+    [
+        r"Google\Chrome\User Data",
+        r"Google\Chrome Beta\User Data",
+        r"Google\Chrome SxS\User Data",
+        r"Chromium\User Data",
+        r"Microsoft\Edge\User Data",
+        r"BraveSoftware\Brave-Browser\User Data",
+        r"Vivaldi\User Data",
+    ]
+    .iter()
+    .map(|d| local.join(d))
+    .collect()
+}
+
+/// Run `work` against the engine on this desktop.
+pub fn run<T: Send + 'static>(opts: NativeOptions, work: Work<T>) -> Result<T, String> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    rt.block_on(session(opts, work))
+}
+
+fn pill(overlay: &dyn PlatformOverlay, mode: PillMode, text: &str) {
+    let _ = overlay.apply(OverlayCommand::Pill {
+        mode,
+        text: text.into(),
+    });
+}
+
+async fn session<T>(opts: NativeOptions, work: Work<T>) -> Result<T, String> {
+    let ax = Arc::new(
+        match opts.scope_pid {
+            Some(pid) => WinAccessibility::scoped_to(pid),
+            None => WinAccessibility::new(),
+        }
+        .map_err(|e| format!("UI Automation: {e}"))?,
+    );
+    let input: Arc<dyn PlatformInput> = Arc::new(match opts.scope_pid {
+        Some(pid) => WinInput::scoped_to(pid),
+        None => WinInput::new(),
+    });
+    let capture = Arc::new(WinCapture::new(ax.clone()));
+    let screens = capture.displays().map_err(|e| format!("displays: {e}"))?;
+    let screen = screens.first().map(|d| d.frame).ok_or("no display")?;
+    let tabs = match &opts.browser {
+        Some(choice) => Some(
+            crate::session::attach_browser(choice, known_browser_profiles, async |pid| {
+                let ax = WinAccessibility::scoped_to(pid).map_err(|e| e.to_string())?;
+                ax.frontmost().await.map_err(|e| e.to_string())
+            })
+            .await?,
+        ),
+        None => None,
+    };
+    let extra: Vec<(ElementSource, Arc<dyn PlatformAccessibility>)> = tabs
+        .iter()
+        .map(|t| {
+            (
+                ElementSource::Cdp,
+                t.clone() as Arc<dyn PlatformAccessibility>,
+            )
+        })
+        .collect();
+    // Without an overlay no review card can be shown, so nothing that
+    // needs the user's confirmation can run: those steps are refused.
+    let overlay = match WinOverlay::new() {
+        Ok(o) => Some(Arc::new(o)),
+        Err(e) => {
+            eprintln!(
+                "opendive: no overlay ({e}): steps that need your confirmation will be refused"
+            );
+            None
+        }
+    };
+    let gate: Arc<dyn ConfirmationGate> = match &overlay {
+        Some(o) => Arc::new(OverlayGate::new(o.as_ref()).map_err(|e| e.to_string())?),
+        None => Arc::new(DenyAllGate),
+    };
+    let engine = Engine::new(EngineParts {
+        primary: ax.clone(),
+        primary_source: ElementSource::Ax,
+        extra,
+        input: input.clone(),
+        overlay: overlay.clone().map(|o| o as Arc<dyn PlatformOverlay>),
+        audio: Some(Arc::new(WasapiAudio)),
+        capture: opts
+            .capture
+            .then(|| capture.clone() as Arc<dyn PlatformCapture>),
+        tools: opts.tools.clone(),
+        grounder: opts.grounder.clone(),
+        decisions: opts.decisions.clone(),
+        gate,
+        firewall: Firewall::default(),
+        config: EngineConfig {
+            screen,
+            ..Default::default()
+        },
+    });
+    ax.attach(engine.router().clone())
+        .map_err(|e| format!("UI Automation events: {e}"))?;
+    if let Some(t) = &tabs {
+        t.attach(engine.router().clone());
+    }
+    let _frames: Option<StreamHandle> = if opts.capture {
+        Some(
+            capture
+                .start_frames(CaptureConfig::default(), engine.router().clone())
+                .map_err(|e| format!("screen capture: {e}"))?,
+        )
+    } else {
+        None
+    };
+    let (signal_tx, mut signals) = mpsc::unbounded_channel();
+    let hush = HushSlot::default();
+    let on_watch = hush.clone();
+    let _watch = engine
+        .guard_physical_input_with(move |s| {
+            if matches!(s, SovereigntySignal::Hush) {
+                on_watch.hush();
+            }
+            let _ = signal_tx.send(s.clone());
+        })
+        .map_err(|e| format!("the kill switch could not be armed: {e}"))?;
+    if let (Some(o), true) = (&overlay, opts.shell) {
+        // Weak: the overlay keeps its handlers, and the engine its overlay.
+        let (e, ov) = (Arc::downgrade(&engine), Arc::downgrade(o));
+        o.on_resume(move || {
+            let (Some(e), Some(ov)) = (e.upgrade(), ov.upgrade()) else {
+                return;
+            };
+            if e.kill_switch().is_latched() {
+                e.kill_switch().rearm();
+            }
+            e.yield_control().resume();
+            pill(ov.as_ref(), PillMode::Idle, "");
+        });
+    }
+    let shown = overlay.clone();
+    let resumes = opts.shell;
+    let watcher = tokio::spawn(async move {
+        while let Some(s) = signals.recv().await {
+            let Some(o) = &shown else { continue };
+            let how = if resumes {
+                " Click here to resume."
+            } else {
+                ""
+            };
+            match s {
+                // One Esc only silences speech.
+                SovereigntySignal::Hush => {}
+                SovereigntySignal::Abort(_) => pill(
+                    o.as_ref(),
+                    PillMode::Stopped,
+                    &format!("Stopped by Esc Esc.{how}"),
+                ),
+                SovereigntySignal::Yield => pill(
+                    o.as_ref(),
+                    PillMode::Paused,
+                    &format!("You took the mouse, so I let go.{how}"),
+                ),
+            }
+        }
+    });
+    let overlay_dyn: Arc<dyn PlatformOverlay> = match &overlay {
+        Some(o) => o.clone(),
+        None => Arc::new(NoOverlay),
+    };
+    let out = work(Native {
+        engine: engine.clone(),
+        overlay: overlay_dyn,
+        quit: CancellationToken::new(),
+        browser: tabs.as_ref().map(|t| t.app().clone()),
+        hush: hush.clone(),
+    })
+    .await;
+    hush.clear();
+    watcher.abort();
+    // Nothing the work started outlives it.
+    engine.kill_switch().cancel_current(AbortCause::Shutdown);
+    out
+}
+
+/// No overlay: what would be shown goes nowhere, and no card can be.
+struct NoOverlay;
+
+impl PlatformOverlay for NoOverlay {
+    fn apply(&self, cmd: OverlayCommand) -> opendive_core::platform::PlatformResult<()> {
+        match cmd {
+            OverlayCommand::Review { card: Some(_) } => {
+                Err(opendive_core::platform::PlatformError::Unsupported(
+                    "no overlay to show the review card".into(),
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn guard_rects(&self) -> Vec<opendive_core::geometry::Rect> {
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browsers_are_looked_for_in_local_app_data() {
+        let p = known_browser_profiles(Path::new(r"C:\Users\u"));
+        assert!(p.iter().all(|p| p.is_absolute()));
+        assert!(p.iter().any(|p| p.ends_with(r"Google\Chrome\User Data")));
+        assert!(p.iter().any(|p| p.ends_with(r"Microsoft\Edge\User Data")));
+    }
+
+    #[test]
+    fn without_an_overlay_no_card_can_be_shown() {
+        use opendive_core::platform::ReviewCard;
+        let card = ReviewCard {
+            request_id: 1,
+            title: "t".into(),
+            detail: "d".into(),
+            target: None,
+        };
+        assert!(
+            NoOverlay
+                .apply(OverlayCommand::Review { card: Some(card) })
+                .is_err()
+        );
+        assert!(NoOverlay.apply(OverlayCommand::ClearHighlights).is_ok());
+    }
+}

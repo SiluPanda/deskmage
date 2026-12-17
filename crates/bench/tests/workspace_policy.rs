@@ -81,7 +81,19 @@ fn no_blind_sleeps() {
 /// The modules that bind the operating systems' C and COM interfaces: the
 /// only places `unsafe` may appear. Each allows it explicitly; its crate's
 /// root denies it everywhere else, and every other crate forbids it.
-const FFI_MODULES: &[&str] = &["crates/platform-macos/src/ffi.rs"];
+const FFI_MODULES: &[&str] = &[
+    "crates/platform-macos/src/ffi.rs",
+    "crates/platform-win/src/ffi/a11y.rs",
+    "crates/platform-win/src/ffi/audio.rs",
+    "crates/platform-win/src/ffi/capture.rs",
+    "crates/platform-win/src/ffi/com.rs",
+    "crates/platform-win/src/ffi/cred.rs",
+    "crates/platform-win/src/ffi/input.rs",
+    "crates/platform-win/src/ffi/overlay.rs",
+    "crates/platform-win/src/ffi/pipe.rs",
+    "crates/platform-win/src/ffi/shell.rs",
+    "crates/platform-win/src/ffi/system.rs",
+];
 
 /// `unsafe` appears only in the FFI modules, and every use there says why it
 /// is sound: a `// SAFETY:` comment over each `unsafe` block and `unsafe

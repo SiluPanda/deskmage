@@ -103,6 +103,11 @@ pub fn peer_allowed(peer_uid: u32, owner: u32) -> bool {
     peer_uid == owner
 }
 
+/// Remove the socket file once the daemon is done with it.
+pub fn release(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
 /// Accept sessions until `shutdown` resolves, then stop the running batch
 /// and close every session.
 pub async fn serve(

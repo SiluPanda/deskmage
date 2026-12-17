@@ -1,0 +1,1333 @@
+//! [`PlatformAccessibility`] over UI Automation.
+//!
+//! * The automation object and every element live on one thread of their
+//!   own (`opendive-uia`, in the multithreaded apartment). Calls reach it
+//!   as jobs and answer through a channel, so a slow app delays opendive's
+//!   accessibility only, and never longer than the transaction timeout.
+//! * A snapshot is two cross-process calls per window: the control view's
+//!   subtree with [`uia::WALKED`] cached, then the values of the elements
+//!   that have one and are not password fields ([`uia::value_query`]). A
+//!   password field's text is never asked for.
+//! * A handle is the element's runtime id hashed: stable for the element's
+//!   life, so it is its identity too. Elements are kept by handle for two
+//!   snapshots after they were last seen.
+//! * Events: focus everywhere, new top-level windows, and the followed
+//!   apps' windows (structure, property and automation events), delivered
+//!   to the router. A property change's new value is never read.
+
+#![allow(unsafe_code)]
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
+
+use opendive_core::events::{AxNotification, EventRouter};
+use opendive_core::geometry::{Point, Rect};
+use opendive_core::platform::{
+    ElementOp, LiveElement, ObserveScope, PlatformAccessibility, PlatformError, PlatformFuture,
+    PlatformResult, StreamHandle,
+};
+use opendive_core::privacy::is_password_manager;
+use opendive_core::snapshot::{
+    AppContext, ElementSource, NativeHandle, RawElement, RawSnapshot, Role,
+};
+use tokio::sync::oneshot;
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, SAFEARRAY};
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Accessibility::{
+    AutomationElementMode_Full, CUIAutomation, ExpandCollapseState_Collapsed, IUIAutomation,
+    IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationCondition, IUIAutomationElement,
+    IUIAutomationEventHandler, IUIAutomationEventHandler_Impl, IUIAutomationExpandCollapsePattern,
+    IUIAutomationFocusChangedEventHandler, IUIAutomationFocusChangedEventHandler_Impl,
+    IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
+    IUIAutomationPropertyChangedEventHandler, IUIAutomationPropertyChangedEventHandler_Impl,
+    IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern,
+    IUIAutomationStructureChangedEventHandler, IUIAutomationStructureChangedEventHandler_Impl,
+    IUIAutomationTogglePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
+    StructureChangeType, TreeScope, TreeScope_Children, TreeScope_Descendants, TreeScope_Element,
+    TreeScope_Subtree, UIA_EVENT_ID, UIA_PATTERN_ID, UIA_PROPERTY_ID,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GA_ROOT, GetAncestor, GetForegroundWindow, IsIconic, SW_RESTORE, SetForegroundWindow,
+    ShowWindow,
+};
+use windows::core::{BSTR, Interface};
+use windows_core::{ComObject, Ref};
+
+use super::com::{Com, i32_array, text, variant_i32s};
+use super::system;
+use crate::uia::{self, Facts, Matches, control, event, pattern, property};
+
+/// How deep a snapshot walks, and how many elements it keeps, by default.
+const MAX_DEPTH: u32 = 64;
+const MAX_ELEMENTS: usize = 5000;
+/// Elements kept by handle before old generations are let go.
+const MAX_HANDLES: usize = 20_000;
+/// Apps whose windows send events at once (most recently focused).
+const MAX_WATCHED: usize = 8;
+/// How long an app may take to answer (connection and each call), ms.
+const TIMEOUT_MS: u32 = 5000;
+
+type Job = Box<dyn FnOnce(&mut Uia) + Send>;
+
+fn err(what: &'static str) -> impl Fn(windows_core::Error) -> PlatformError {
+    move |e| uia::platform_error(e.code().0, what, &e.message())
+}
+
+fn gone() -> PlatformError {
+    PlatformError::Backend("the UI Automation thread ended".into())
+}
+
+fn rect_of(r: RECT) -> Rect {
+    Rect::new(
+        f64::from(r.left),
+        f64::from(r.top),
+        f64::from(r.right - r.left),
+        f64::from(r.bottom - r.top),
+    )
+}
+
+/// What one element's cache says.
+struct Node {
+    identity: u64,
+    control_type: i32,
+    role: Role,
+    name: String,
+    frame: Rect,
+    enabled: bool,
+    focused: bool,
+    secure: bool,
+    offscreen: bool,
+    pid: i32,
+}
+
+/// The identity, process and window of an element whose cache has them.
+fn ids(el: &IUIAutomationElement) -> (Option<u64>, Option<i32>, isize) {
+    // SAFETY: getters of properties cached on a live element; the VARIANT
+    // owns its array and frees it on drop. GetRuntimeId's array, used when
+    // the id was not cached, is the caller's to destroy, and is.
+    unsafe {
+        let mut rid = el
+            .GetCachedPropertyValue(UIA_PROPERTY_ID(property::RUNTIME_ID))
+            .map(|v| variant_i32s(&v))
+            .unwrap_or_default();
+        if rid.is_empty()
+            && let Ok(sa) = el.GetRuntimeId()
+        {
+            rid = i32_array(sa);
+            super::com::destroy_array(sa);
+        }
+        let pid = el.CachedProcessId().ok().filter(|p| *p != 0);
+        let hwnd = el.CachedNativeWindowHandle().map_or(0, |h| h.0 as isize);
+        ((!rid.is_empty()).then(|| uia::identity(&rid)), pid, hwnd)
+    }
+}
+
+fn read_cached(el: &IUIAutomationElement) -> Node {
+    let (identity, pid, _) = ids(el);
+    // SAFETY: as in `ids`: cached getters, whose BSTRs and VARIANTs own
+    // their memory.
+    unsafe {
+        let flag = |r: windows_core::Result<windows_core::BOOL>| r.is_ok_and(|b| b.as_bool());
+        let prop = |p: i32| el.GetCachedPropertyValue(UIA_PROPERTY_ID(p)).ok();
+        let prop_bool = |p: i32| prop(p).and_then(|v| bool::try_from(&v).ok());
+        let control_type = el.CachedControlType().map_or(0, |c| c.0);
+        let secure = flag(el.CachedIsPassword());
+        let framework = el.CachedFrameworkId().map(|b| text(&b)).unwrap_or_default();
+        let class = el.CachedClassName().map(|b| text(&b)).unwrap_or_default();
+        let editable = prop_bool(property::IS_VALUE_PATTERN_AVAILABLE).unwrap_or(false)
+            && !prop_bool(property::VALUE_IS_READ_ONLY).unwrap_or(true);
+        let role = uia::role_of(&Facts {
+            control_type,
+            is_password: secure,
+            is_dialog: prop_bool(property::IS_DIALOG).unwrap_or(false),
+            heading_level: prop(property::HEADING_LEVEL)
+                .and_then(|v| i32::try_from(&v).ok())
+                .unwrap_or(0),
+            framework: &framework,
+            class: &class,
+            editable,
+        });
+        Node {
+            identity: identity.unwrap_or(0),
+            control_type,
+            role,
+            name: el.CachedName().map(|b| text(&b)).unwrap_or_default(),
+            frame: el
+                .CachedBoundingRectangle()
+                .map(rect_of)
+                .unwrap_or_default(),
+            enabled: el.CachedIsEnabled().map_or(true, |b| b.as_bool()),
+            focused: flag(el.CachedHasKeyboardFocus()),
+            secure,
+            offscreen: flag(el.CachedIsOffscreen()),
+            pid: pid.unwrap_or(0),
+        }
+    }
+}
+
+fn cached_children(el: &IUIAutomationElement) -> Vec<IUIAutomationElement> {
+    // SAFETY: reads the children cached with `el`; no cross-process call.
+    unsafe {
+        let Ok(arr) = el.GetCachedChildren() else {
+            return Vec::new();
+        };
+        let n = arr.Length().unwrap_or(0);
+        (0..n).filter_map(|i| arr.GetElement(i).ok()).collect()
+    }
+}
+
+fn pattern_of<T: Interface>(el: &IUIAutomationElement, id: i32) -> Option<T> {
+    // SAFETY: asks a live element for a pattern interface; an element
+    // without the pattern answers with an error or null, both None.
+    unsafe { el.GetCurrentPatternAs::<T>(UIA_PATTERN_ID(id)).ok() }
+}
+
+/// A cache request for `props` over `scope`. Properties this Windows does
+/// not know (newer ones, on older versions) are left out.
+fn cache_request(
+    auto: &IUIAutomation,
+    props: &[i32],
+    scope: TreeScope,
+    filter: Option<&IUIAutomationCondition>,
+) -> PlatformResult<IUIAutomationCacheRequest> {
+    let e = err("a UI Automation cache request");
+    // SAFETY: calls on a live automation object and the request it made.
+    unsafe {
+        let c = auto.CreateCacheRequest().map_err(&e)?;
+        for p in props {
+            let _ = c.AddProperty(UIA_PROPERTY_ID(*p));
+        }
+        c.SetTreeScope(scope).map_err(&e)?;
+        if let Some(f) = filter {
+            c.SetTreeFilter(f).map_err(&e)?;
+        }
+        c.SetAutomationElementMode(AutomationElementMode_Full)
+            .map_err(&e)?;
+        Ok(c)
+    }
+}
+
+/// The handler object of one subscription: every event interface on one
+/// COM object, which UI Automation calls on threads of its own.
+#[windows_core::implement(
+    IUIAutomationEventHandler,
+    IUIAutomationFocusChangedEventHandler,
+    IUIAutomationPropertyChangedEventHandler,
+    IUIAutomationStructureChangedEventHandler
+)]
+struct Events {
+    sub: u64,
+    router: Arc<EventRouter>,
+    jobs: mpsc::Sender<Job>,
+    /// Only this process's events reach the router.
+    pinned: Option<i32>,
+    /// Focus moving to another app makes it the one watched.
+    follows: bool,
+    focus_pid: AtomicI32,
+}
+
+impl Events {
+    fn notify(&self, n: AxNotification, identity: Option<u64>, pid: Option<i32>) {
+        if let Some(p) = self.pinned
+            && pid != Some(p)
+        {
+            return;
+        }
+        self.router
+            .ax_notification(ElementSource::Ax, n, identity, pid);
+    }
+}
+
+impl IUIAutomationFocusChangedEventHandler_Impl for Events_Impl {
+    fn HandleFocusChangedEvent(
+        &self,
+        sender: Ref<IUIAutomationElement>,
+    ) -> windows_core::Result<()> {
+        if let Some(el) = sender.as_ref() {
+            let (identity, pid, _) = ids(el);
+            if let Some(pid) = pid
+                && self.follows
+                && self.focus_pid.swap(pid, Ordering::SeqCst) != pid
+            {
+                let sub = self.sub;
+                let _ = self
+                    .jobs
+                    .send(Box::new(move |u: &mut Uia| u.follow(sub, pid)));
+            }
+            self.notify(AxNotification::FocusedElementChanged, identity, pid);
+        }
+        Ok(())
+    }
+}
+
+impl IUIAutomationEventHandler_Impl for Events_Impl {
+    fn HandleAutomationEvent(
+        &self,
+        sender: Ref<IUIAutomationElement>,
+        eventid: UIA_EVENT_ID,
+    ) -> windows_core::Result<()> {
+        if let Some(el) = sender.as_ref() {
+            let (identity, pid, hwnd) = ids(el);
+            if eventid.0 == event::WINDOW_OPENED
+                && hwnd != 0
+                && let Some(pid) = pid
+            {
+                let sub = self.sub;
+                let _ = self
+                    .jobs
+                    .send(Box::new(move |u: &mut Uia| u.window_opened(sub, pid, hwnd)));
+            }
+            self.notify(uia::event_notification(eventid.0), identity, pid);
+        }
+        Ok(())
+    }
+}
+
+impl IUIAutomationPropertyChangedEventHandler_Impl for Events_Impl {
+    fn HandlePropertyChangedEvent(
+        &self,
+        sender: Ref<IUIAutomationElement>,
+        propertyid: UIA_PROPERTY_ID,
+        // Never read: it may be a password field's text.
+        _newvalue: &VARIANT,
+    ) -> windows_core::Result<()> {
+        if let Some(el) = sender.as_ref() {
+            let (identity, pid, _) = ids(el);
+            self.notify(uia::property_notification(propertyid.0), identity, pid);
+        }
+        Ok(())
+    }
+}
+
+impl IUIAutomationStructureChangedEventHandler_Impl for Events_Impl {
+    fn HandleStructureChangedEvent(
+        &self,
+        sender: Ref<IUIAutomationElement>,
+        changetype: StructureChangeType,
+        runtimeid: *const SAFEARRAY,
+    ) -> windows_core::Result<()> {
+        let (mut identity, pid, _) = sender.as_ref().map_or((None, None, 0), ids);
+        // A removed child is named by its runtime id: its subtree goes.
+        if changetype.0 == 1 {
+            // SAFETY: UI Automation passes the removed child's runtime id
+            // (or null), live for the duration of the call.
+            let removed = unsafe { i32_array(runtimeid) };
+            if !removed.is_empty() {
+                identity = Some(uia::identity(&removed));
+            }
+        }
+        self.notify(uia::structure_notification(changetype.0), identity, pid);
+        Ok(())
+    }
+}
+
+/// One subscription's handlers and what they are registered on.
+struct Subscription {
+    id: u64,
+    events: IUIAutomationEventHandler,
+    focus: IUIAutomationFocusChangedEventHandler,
+    property: IUIAutomationPropertyChangedEventHandler,
+    structure: IUIAutomationStructureChangedEventHandler,
+    root: IUIAutomationElement,
+    pinned: Option<i32>,
+    /// Watched apps, most recently focused last, with their windows.
+    apps: Vec<(i32, Vec<IUIAutomationElement>)>,
+}
+
+/// The automation object and what it keeps, owned by the UIA thread.
+struct Uia {
+    auto: IUIAutomation,
+    walker: IUIAutomationTreeWalker,
+    /// The control view's subtree, [`uia::WALKED`] cached.
+    walk: IUIAutomationCacheRequest,
+    /// One element, [`uia::WALKED`] cached.
+    one: IUIAutomationCacheRequest,
+    /// One element's runtime id and value (the values query).
+    values: IUIAutomationCacheRequest,
+    value_cond: IUIAutomationCondition,
+    /// Identity, process and window: what events carry.
+    ids: IUIAutomationCacheRequest,
+    name: IUIAutomationCacheRequest,
+    handles: HashMap<u64, (IUIAutomationElement, u64)>,
+    generation: u64,
+    jobs: mpsc::Sender<Job>,
+    subs: Vec<Subscription>,
+    next_sub: u64,
+    quit: bool,
+}
+
+impl Uia {
+    fn new(jobs: mpsc::Sender<Job>) -> PlatformResult<Uia> {
+        let e = err("UI Automation");
+        // SAFETY: COM is initialised (multithreaded) on this thread, which
+        // owns every object made here.
+        let (auto, view, walker) = unsafe {
+            let auto: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(&e)?;
+            if let Ok(a2) = auto.cast::<IUIAutomation2>() {
+                let _ = a2.SetConnectionTimeout(TIMEOUT_MS);
+                let _ = a2.SetTransactionTimeout(TIMEOUT_MS);
+            }
+            let view = auto.ControlViewCondition().map_err(&e)?;
+            let walker = auto.ControlViewWalker().map_err(&e)?;
+            (auto, view, walker)
+        };
+        let walk = cache_request(&auto, &uia::WALKED, TreeScope_Subtree, Some(&view))?;
+        let one = cache_request(&auto, &uia::WALKED, TreeScope_Element, None)?;
+        let values = cache_request(
+            &auto,
+            &[property::RUNTIME_ID, property::VALUE_VALUE],
+            TreeScope_Element,
+            None,
+        )?;
+        let ids = cache_request(
+            &auto,
+            &[
+                property::RUNTIME_ID,
+                property::PROCESS_ID,
+                property::NATIVE_WINDOW_HANDLE,
+            ],
+            TreeScope_Element,
+            None,
+        )?;
+        let name = cache_request(&auto, &[property::NAME], TreeScope_Element, None)?;
+        let value_cond = value_condition(&auto)?;
+        Ok(Uia {
+            auto,
+            walker,
+            walk,
+            one,
+            values,
+            value_cond,
+            ids,
+            name,
+            handles: HashMap::new(),
+            generation: 0,
+            jobs,
+            subs: Vec::new(),
+            next_sub: 0,
+            quit: false,
+        })
+    }
+
+    fn keep(&mut self, identity: u64, el: &IUIAutomationElement) {
+        if identity != 0 {
+            self.handles.insert(identity, (el.clone(), self.generation));
+        }
+    }
+
+    fn element(&self, h: NativeHandle) -> PlatformResult<IUIAutomationElement> {
+        self.handles
+            .get(&h.0)
+            .map(|(e, _)| e.clone())
+            .ok_or(PlatformError::ElementGone)
+    }
+
+    fn next_generation(&mut self) {
+        self.generation += 1;
+        if self.handles.len() > MAX_HANDLES {
+            let keep = self.generation.saturating_sub(2);
+            self.handles.retain(|_, (_, g)| *g >= keep);
+        }
+    }
+
+    /// The top-level windows of `pid`, `cache` applied to each; the
+    /// foreground window first.
+    fn windows_of(
+        &self,
+        pid: i32,
+        cache: &IUIAutomationCacheRequest,
+    ) -> PlatformResult<Vec<IUIAutomationElement>> {
+        let e = err("the app's windows");
+        // SAFETY: calls on live UI Automation objects of this thread.
+        unsafe {
+            let root = self.auto.GetRootElement().map_err(&e)?;
+            let cond = self
+                .auto
+                .CreatePropertyCondition(UIA_PROPERTY_ID(property::PROCESS_ID), &VARIANT::from(pid))
+                .map_err(&e)?;
+            let arr = root
+                .FindAllBuildCache(TreeScope_Children, &cond, cache)
+                .map_err(&e)?;
+            let n = arr.Length().map_err(&e)?;
+            let mut windows: Vec<IUIAutomationElement> =
+                (0..n).filter_map(|i| arr.GetElement(i).ok()).collect();
+            let fg = GetForegroundWindow().0 as isize;
+            windows.sort_by_key(|w| ids(w).2 != fg);
+            Ok(windows)
+        }
+    }
+
+    /// The values of `window`'s elements that have one and are not
+    /// password fields, by identity.
+    fn values_of(&self, window: &IUIAutomationElement) -> HashMap<u64, String> {
+        let mut out = HashMap::new();
+        // SAFETY: as above; the values come from the elements' caches.
+        unsafe {
+            let Ok(arr) =
+                window.FindAllBuildCache(TreeScope_Descendants, &self.value_cond, &self.values)
+            else {
+                return out;
+            };
+            for i in 0..arr.Length().unwrap_or(0) {
+                let Ok(el) = arr.GetElement(i) else { continue };
+                let (Some(id), _, _) = ids(&el) else { continue };
+                let value = el
+                    .GetCachedPropertyValue(UIA_PROPERTY_ID(property::VALUE_VALUE))
+                    .ok()
+                    .and_then(|v| BSTR::try_from(&v).ok())
+                    .map(|b| text(&b))
+                    .filter(|v| !v.is_empty());
+                if let Some(v) = value {
+                    out.insert(id, uia::clip_value(&v));
+                }
+            }
+        }
+        out
+    }
+
+    fn snapshot(
+        &mut self,
+        scope: &ObserveScope,
+        pinned: Option<i32>,
+    ) -> PlatformResult<Vec<RawSnapshot>> {
+        let pid = match (pinned, scope.pid) {
+            (Some(p), Some(q)) if p != q => {
+                return Err(PlatformError::PermissionDenied(format!(
+                    "opendive is scoped to process {p}, not {q}"
+                )));
+            }
+            (Some(p), _) | (None, Some(p)) => p,
+            (None, None) => system::foreground_pid()
+                .ok_or_else(|| PlatformError::NotFound("no window is active".into()))?,
+        };
+        let windows = self.windows_of(pid, &self.walk.clone())?;
+        if windows.is_empty() {
+            return Err(PlatformError::NotFound(format!(
+                "process {pid} has no window on the desktop"
+            )));
+        }
+        let mut values = HashMap::new();
+        for w in &windows {
+            values.extend(self.values_of(w));
+        }
+        let max_depth = scope.max_depth.unwrap_or(MAX_DEPTH);
+        let mut elements: Vec<RawElement> = Vec::new();
+        let mut stack: Vec<(IUIAutomationElement, Option<u32>, u32)> =
+            windows.iter().rev().map(|w| (w.clone(), None, 0)).collect();
+        while let Some((el, parent, depth)) = stack.pop() {
+            if elements.len() >= MAX_ELEMENTS {
+                break;
+            }
+            let n = read_cached(&el);
+            if scope.visible_only && parent.is_some() && n.offscreen {
+                continue;
+            }
+            let idx = elements.len() as u32;
+            self.keep(n.identity, &el);
+            elements.push(RawElement {
+                handle: NativeHandle(n.identity),
+                identity: n.identity,
+                value: if n.secure {
+                    None
+                } else {
+                    values.get(&n.identity).cloned()
+                },
+                role: n.role,
+                label: n.name,
+                frame: n.frame,
+                enabled: n.enabled,
+                focused: n.focused,
+                secure: n.secure,
+                parent,
+            });
+            if depth < max_depth {
+                for kid in cached_children(&el).into_iter().rev() {
+                    stack.push((kid, Some(idx), depth + 1));
+                }
+            }
+        }
+        self.next_generation();
+        let title = elements
+            .first()
+            .map(|e| e.label.clone())
+            .filter(|t| !t.is_empty());
+        Ok(vec![RawSnapshot {
+            source: ElementSource::Ax,
+            app: system::app_context(pid, title),
+            elements,
+        }])
+    }
+
+    /// A live element from one whose cache was just built.
+    fn live_from(&mut self, fresh: &IUIAutomationElement) -> LiveElement {
+        let n = read_cached(fresh);
+        // Never a password field's, nor a document's (the whole document).
+        let value = if n.secure || n.control_type == control::DOCUMENT {
+            None
+        } else {
+            pattern_of::<IUIAutomationValuePattern>(fresh, pattern::VALUE)
+                // SAFETY: a getter on a live pattern; the BSTR owns its text.
+                .and_then(|p| unsafe { p.CurrentValue() }.ok())
+                .map(|b| uia::clip_value(&text(&b)))
+                .filter(|v| !v.is_empty())
+        };
+        // SAFETY: a walker call on a live element, its result's cache read.
+        let parent_label = unsafe {
+            self.walker
+                .GetParentElementBuildCache(fresh, &self.name)
+                .ok()
+                .and_then(|p| p.CachedName().ok())
+        }
+        .map(|b| text(&b))
+        .filter(|s| !s.is_empty());
+        self.keep(n.identity, fresh);
+        LiveElement {
+            role: n.role,
+            label: n.name,
+            value,
+            frame: n.frame,
+            enabled: n.enabled,
+            focused: n.focused,
+            secure: n.secure,
+            parent_label,
+            autocomplete: None,
+            input_type: None,
+            identity: n.identity,
+            handle: NativeHandle(n.identity),
+            app: system::app_context(n.pid, None),
+        }
+    }
+
+    fn live(&mut self, el: &IUIAutomationElement) -> PlatformResult<LiveElement> {
+        // SAFETY: rebuilds the cache of a live element (a stale one fails).
+        let fresh = unsafe { el.BuildUpdatedCache(&self.one) }.map_err(err("read the element"))?;
+        Ok(self.live_from(&fresh))
+    }
+
+    fn press(&self, el: &IUIAutomationElement) -> PlatformResult<()> {
+        let e = err("press");
+        // SAFETY: pattern calls on a live element's patterns.
+        unsafe {
+            if let Some(p) = pattern_of::<IUIAutomationInvokePattern>(el, pattern::INVOKE) {
+                return p.Invoke().map_err(e);
+            }
+            if let Some(p) = pattern_of::<IUIAutomationTogglePattern>(el, pattern::TOGGLE) {
+                return p.Toggle().map_err(e);
+            }
+            if let Some(p) =
+                pattern_of::<IUIAutomationSelectionItemPattern>(el, pattern::SELECTION_ITEM)
+            {
+                return p.Select().map_err(e);
+            }
+            if let Some(p) =
+                pattern_of::<IUIAutomationExpandCollapsePattern>(el, pattern::EXPAND_COLLAPSE)
+            {
+                let collapsed = p
+                    .CurrentExpandCollapseState()
+                    .map_or(true, |s| s == ExpandCollapseState_Collapsed);
+                return if collapsed { p.Expand() } else { p.Collapse() }.map_err(e);
+            }
+            if let Some(p) =
+                pattern_of::<IUIAutomationLegacyIAccessiblePattern>(el, pattern::LEGACY_IACCESSIBLE)
+            {
+                return p.DoDefaultAction().map_err(e);
+            }
+        }
+        Err(PlatformError::unsupported(
+            "press: the element offers no action, so it is clicked instead",
+        ))
+    }
+
+    fn scroll(&self, el: &IUIAutomationElement, dx: i32, dy: i32) -> PlatformResult<()> {
+        let mut at = Some(el.clone());
+        for _ in 0..8 {
+            let Some(e) = at else { break };
+            if let Some(p) = pattern_of::<IUIAutomationScrollPattern>(&e, pattern::SCROLL) {
+                // SAFETY: getters and a setter on a live scroll pattern and
+                // its element.
+                unsafe {
+                    let r = e
+                        .CurrentBoundingRectangle()
+                        .map(rect_of)
+                        .unwrap_or_default();
+                    let h = (dx != 0)
+                        .then(|| {
+                            uia::scrolled_percent(
+                                p.CurrentHorizontalScrollPercent().unwrap_or(uia::NO_SCROLL),
+                                p.CurrentHorizontalViewSize().unwrap_or(100.0),
+                                r.w,
+                                f64::from(dx),
+                            )
+                        })
+                        .flatten();
+                    let v = (dy != 0)
+                        .then(|| {
+                            uia::scrolled_percent(
+                                p.CurrentVerticalScrollPercent().unwrap_or(uia::NO_SCROLL),
+                                p.CurrentVerticalViewSize().unwrap_or(100.0),
+                                r.h,
+                                f64::from(dy),
+                            )
+                        })
+                        .flatten();
+                    if h.is_some() || v.is_some() {
+                        return p
+                            .SetScrollPercent(
+                                h.unwrap_or(uia::NO_SCROLL),
+                                v.unwrap_or(uia::NO_SCROLL),
+                            )
+                            .map_err(err("scroll"));
+                    }
+                }
+            }
+            // SAFETY: a walker call on a live element.
+            at = unsafe { self.walker.GetParentElement(&e) }.ok();
+        }
+        Err(PlatformError::unsupported(
+            "scroll: nothing around the element scrolls that way, so the wheel is used",
+        ))
+    }
+
+    fn raise(&self, el: &IUIAutomationElement) -> PlatformResult<()> {
+        let mut at = Some(el.clone());
+        let mut hwnd = HWND::default();
+        for _ in 0..64 {
+            let Some(e) = at else { break };
+            // SAFETY: getters and a walker call on live elements.
+            unsafe {
+                if let Ok(h) = e.CurrentNativeWindowHandle()
+                    && !h.is_invalid()
+                {
+                    hwnd = h;
+                    break;
+                }
+                at = self.walker.GetParentElement(&e).ok();
+            }
+        }
+        if hwnd.is_invalid() {
+            return Err(PlatformError::unsupported(
+                "raise: the element has no window",
+            ));
+        }
+        // SAFETY: window calls on a handle UI Automation gave (a stale one
+        // fails harmlessly).
+        unsafe {
+            let root = GetAncestor(hwnd, GA_ROOT);
+            let top = if root.is_invalid() { hwnd } else { root };
+            if IsIconic(top).as_bool() {
+                let _ = ShowWindow(top, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(top);
+            if GetForegroundWindow() == top {
+                return Ok(());
+            }
+            // UI Automation's focus can bring a window forward where
+            // SetForegroundWindow is refused.
+            if let Ok(w) = self.auto.ElementFromHandle(top) {
+                let _ = w.SetFocus();
+            }
+            if GetForegroundWindow() == top {
+                Ok(())
+            } else {
+                Err(PlatformError::unsupported(
+                    "raise: Windows kept the window in the background",
+                ))
+            }
+        }
+    }
+
+    fn perform(&mut self, el: &IUIAutomationElement, op: ElementOp) -> PlatformResult<()> {
+        match op {
+            ElementOp::Press => self.press(el),
+            // SAFETY: a call on a live element.
+            ElementOp::Focus => unsafe { el.SetFocus() }.map_err(err("focus")),
+            ElementOp::SetValue(v) => {
+                let p = pattern_of::<IUIAutomationValuePattern>(el, pattern::VALUE).ok_or_else(
+                    || PlatformError::unsupported("set value: the element has no value to set"),
+                )?;
+                // SAFETY: a call on a live pattern; the BSTR outlives it.
+                unsafe { p.SetValue(&BSTR::from(v.as_str())) }.map_err(err("set value"))
+            }
+            ElementOp::InsertText(_) => Err(PlatformError::unsupported(
+                "insert text: UI Automation cannot type at the caret, so it is typed instead",
+            )),
+            ElementOp::ScrollBy { dx, dy } => self.scroll(el, dx, dy),
+            ElementOp::Raise => self.raise(el),
+        }
+    }
+
+    fn focused(&mut self, scope: Option<i32>) -> Option<LiveElement> {
+        // SAFETY: a call on the live automation object.
+        let el = unsafe { self.auto.GetFocusedElementBuildCache(&self.one) }.ok()?;
+        let live = self.live_from(&el);
+        in_scope(live, scope)
+    }
+
+    fn hit_test(&mut self, at: Point, scope: Option<i32>) -> Option<LiveElement> {
+        let pt = POINT {
+            x: at.x.round() as i32,
+            y: at.y.round() as i32,
+        };
+        // SAFETY: as above.
+        let el = unsafe { self.auto.ElementFromPointBuildCache(pt, &self.one) }.ok()?;
+        let live = self.live_from(&el);
+        in_scope(live, scope)
+    }
+
+    /// Password fields showing within `region`, and the windows of
+    /// credential stores there (all of them). A window whose tree cannot
+    /// be read is masked whole.
+    fn secure_rects(&self, region: Rect, exclude: &[String]) -> PlatformResult<Vec<Rect>> {
+        let e = err("password fields");
+        let mut out = Vec::new();
+        // SAFETY: calls on live UI Automation objects of this thread.
+        unsafe {
+            let root = self.auto.GetRootElement().map_err(&e)?;
+            let all = self.auto.CreateTrueCondition().map_err(&e)?;
+            let tops = root
+                .FindAllBuildCache(TreeScope_Children, &all, &self.one)
+                .map_err(&e)?;
+            let secure = self
+                .auto
+                .CreatePropertyCondition(
+                    UIA_PROPERTY_ID(property::IS_PASSWORD),
+                    &VARIANT::from(true),
+                )
+                .map_err(&e)?;
+            for i in 0..tops.Length().map_err(&e)? {
+                let Ok(w) = tops.GetElement(i) else { continue };
+                let n = read_cached(&w);
+                if n.offscreen || !n.frame.intersects(&region) {
+                    continue;
+                }
+                let exe = system::process_exe(n.pid).unwrap_or_default();
+                let stem = exe
+                    .strip_suffix(".exe")
+                    .or(exe.strip_suffix(".EXE"))
+                    .unwrap_or(&exe);
+                if is_password_manager(&exe)
+                    || is_password_manager(stem)
+                    || exclude
+                        .iter()
+                        .any(|x| x.eq_ignore_ascii_case(stem) || x.eq_ignore_ascii_case(&exe))
+                {
+                    out.push(n.frame);
+                    continue;
+                }
+                match w.FindAllBuildCache(TreeScope_Descendants, &secure, &self.one) {
+                    Ok(found) => {
+                        for j in 0..found.Length().unwrap_or(0) {
+                            if let Ok(f) = found.GetElement(j) {
+                                let f = read_cached(&f);
+                                if !f.offscreen && f.frame.intersects(&region) {
+                                    out.push(f.frame);
+                                }
+                            }
+                        }
+                    }
+                    // Unreadable: masked whole, never shown unchecked.
+                    Err(_) => out.push(n.frame),
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn subscribe(
+        &mut self,
+        router: Arc<EventRouter>,
+        pinned: Option<i32>,
+        follows: bool,
+    ) -> PlatformResult<u64> {
+        self.next_sub += 1;
+        let id = self.next_sub;
+        let obj = ComObject::new(Events {
+            sub: id,
+            router,
+            jobs: self.jobs.clone(),
+            pinned,
+            follows,
+            focus_pid: AtomicI32::new(0),
+        });
+        let events: IUIAutomationEventHandler = obj.to_interface();
+        let focus: IUIAutomationFocusChangedEventHandler = obj.to_interface();
+        let property: IUIAutomationPropertyChangedEventHandler = obj.to_interface();
+        let structure: IUIAutomationStructureChangedEventHandler = obj.to_interface();
+        let e = err("UI Automation events");
+        // SAFETY: registrations on the live automation object; the handler
+        // objects are kept until they are removed.
+        let root = unsafe {
+            let root = self.auto.GetRootElement().map_err(&e)?;
+            self.auto
+                .AddFocusChangedEventHandler(&self.ids, &focus)
+                .map_err(&e)?;
+            self.auto
+                .AddAutomationEventHandler(
+                    UIA_EVENT_ID(event::WINDOW_OPENED),
+                    &root,
+                    TreeScope_Children,
+                    &self.ids,
+                    &events,
+                )
+                .map_err(&e)?;
+            root
+        };
+        self.subs.push(Subscription {
+            id,
+            events,
+            focus,
+            property,
+            structure,
+            root,
+            pinned,
+            apps: Vec::new(),
+        });
+        if let Some(pid) = pinned.or_else(system::foreground_pid) {
+            self.follow(id, pid);
+        }
+        Ok(id)
+    }
+
+    /// Register a subscription's handlers on one window.
+    fn register(&self, s: &Subscription, window: &IUIAutomationElement) {
+        // SAFETY: registrations on the live automation object.
+        unsafe {
+            for ev in event::WATCHED {
+                let _ = self.auto.AddAutomationEventHandler(
+                    UIA_EVENT_ID(ev),
+                    window,
+                    TreeScope_Subtree,
+                    &self.ids,
+                    &s.events,
+                );
+            }
+            let props: Vec<UIA_PROPERTY_ID> = uia::WATCHED_PROPERTIES
+                .iter()
+                .map(|p| UIA_PROPERTY_ID(*p))
+                .collect();
+            let _ = self.auto.AddPropertyChangedEventHandlerNativeArray(
+                window,
+                TreeScope_Subtree,
+                &self.ids,
+                &s.property,
+                &props,
+            );
+            let _ = self.auto.AddStructureChangedEventHandler(
+                window,
+                TreeScope_Subtree,
+                &self.ids,
+                &s.structure,
+            );
+        }
+    }
+
+    fn unregister(&self, s: &Subscription, window: &IUIAutomationElement) {
+        // SAFETY: removals of registrations made by `register`.
+        unsafe {
+            for ev in event::WATCHED {
+                let _ = self
+                    .auto
+                    .RemoveAutomationEventHandler(UIA_EVENT_ID(ev), window, &s.events);
+            }
+            let _ = self
+                .auto
+                .RemovePropertyChangedEventHandler(window, &s.property);
+            let _ = self
+                .auto
+                .RemoveStructureChangedEventHandler(window, &s.structure);
+        }
+    }
+
+    /// Watch `pid`'s windows for subscription `sub` (it now has focus).
+    fn follow(&mut self, sub: u64, pid: i32) {
+        let Some(i) = self.subs.iter().position(|s| s.id == sub) else {
+            return;
+        };
+        let mut s = self.subs.swap_remove(i);
+        if s.pinned.is_none_or(|p| p == pid) {
+            if let Some(at) = s.apps.iter().position(|(p, _)| *p == pid) {
+                let app = s.apps.remove(at);
+                s.apps.push(app);
+            } else {
+                let windows = self.windows_of(pid, &self.ids.clone()).unwrap_or_default();
+                for w in &windows {
+                    self.register(&s, w);
+                }
+                s.apps.push((pid, windows));
+                while s.apps.len() > MAX_WATCHED {
+                    let (_, old) = s.apps.remove(0);
+                    for w in &old {
+                        self.unregister(&s, w);
+                    }
+                }
+            }
+        }
+        self.subs.push(s);
+    }
+
+    /// A new top-level window: watched with its app's.
+    fn window_opened(&mut self, sub: u64, pid: i32, hwnd: isize) {
+        let Some(i) = self.subs.iter().position(|s| s.id == sub) else {
+            return;
+        };
+        if !self.subs[i].apps.iter().any(|(p, _)| *p == pid) {
+            return;
+        }
+        // SAFETY: a lookup by window handle; a window already gone fails.
+        let Ok(w) = (unsafe {
+            self.auto
+                .ElementFromHandleBuildCache(HWND(hwnd as *mut core::ffi::c_void), &self.ids)
+        }) else {
+            return;
+        };
+        let s = self.subs.swap_remove(i);
+        self.register(&s, &w);
+        let mut s = s;
+        if let Some((_, windows)) = s.apps.iter_mut().find(|(p, _)| *p == pid) {
+            windows.push(w);
+        }
+        self.subs.push(s);
+    }
+
+    fn unsubscribe(&mut self, sub: u64) {
+        let Some(i) = self.subs.iter().position(|s| s.id == sub) else {
+            return;
+        };
+        let s = self.subs.swap_remove(i);
+        for (_, windows) in &s.apps {
+            for w in windows {
+                self.unregister(&s, w);
+            }
+        }
+        // SAFETY: removals of the registrations `subscribe` made.
+        unsafe {
+            let _ = self.auto.RemoveAutomationEventHandler(
+                UIA_EVENT_ID(event::WINDOW_OPENED),
+                &s.root,
+                &s.events,
+            );
+            let _ = self.auto.RemoveFocusChangedEventHandler(&s.focus);
+        }
+    }
+
+    fn shutdown(&mut self) {
+        // SAFETY: removes every handler this object registered.
+        let _ = unsafe { self.auto.RemoveAllEventHandlers() };
+        self.subs.clear();
+        self.handles.clear();
+    }
+}
+
+/// The values query's condition ([`uia::value_query`]).
+fn value_condition(auto: &IUIAutomation) -> PlatformResult<IUIAutomationCondition> {
+    let e = err("UI Automation conditions");
+    let mut cond: Option<IUIAutomationCondition> = None;
+    for (prop, m) in uia::value_query() {
+        // SAFETY: condition objects made by the live automation object.
+        let c = unsafe {
+            match m {
+                Matches::Is(b) => auto
+                    .CreatePropertyCondition(UIA_PROPERTY_ID(prop), &VARIANT::from(b))
+                    .map_err(&e)?,
+                Matches::Not(v) => {
+                    let is = auto
+                        .CreatePropertyCondition(UIA_PROPERTY_ID(prop), &VARIANT::from(v))
+                        .map_err(&e)?;
+                    auto.CreateNotCondition(&is).map_err(&e)?
+                }
+            }
+        };
+        cond = Some(match cond {
+            None => c,
+            // SAFETY: as above.
+            Some(prev) => unsafe { auto.CreateAndCondition(&prev, &c) }.map_err(&e)?,
+        });
+    }
+    cond.ok_or_else(|| PlatformError::Backend("an empty values query".into()))
+}
+
+fn in_scope(live: LiveElement, scope: Option<i32>) -> Option<LiveElement> {
+    match scope {
+        Some(pid) if live.app.pid != Some(pid) => None,
+        _ => Some(live),
+    }
+}
+
+/// The UIA thread, and the way jobs reach it.
+struct Worker {
+    jobs: mpsc::Sender<Job>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Worker {
+    fn start() -> PlatformResult<Worker> {
+        let (tx, rx) = mpsc::channel::<Job>();
+        let (ready_tx, ready_rx) = mpsc::channel::<PlatformResult<()>>();
+        let jobs = tx.clone();
+        let thread = std::thread::Builder::new()
+            .name("opendive-uia".into())
+            .spawn(move || {
+                let _com = Com::init();
+                let mut uia = match Uia::new(jobs) {
+                    Ok(u) => {
+                        let _ = ready_tx.send(Ok(()));
+                        u
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
+                while let Ok(job) = rx.recv() {
+                    job(&mut uia);
+                    if uia.quit {
+                        break;
+                    }
+                }
+                uia.shutdown();
+            })
+            .map_err(|e| PlatformError::Backend(format!("the UI Automation thread: {e}")))?;
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Worker {
+                jobs: tx,
+                thread: Mutex::new(Some(thread)),
+            }),
+            Ok(Err(e)) => {
+                let _ = thread.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err(gone())
+            }
+        }
+    }
+
+    fn call<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Uia) -> PlatformResult<T> + Send + 'static,
+    ) -> PlatformFuture<'static, T> {
+        let (tx, rx) = oneshot::channel();
+        let sent = self
+            .jobs
+            .send(Box::new(move |u: &mut Uia| {
+                let _ = tx.send(f(u));
+            }))
+            .is_ok();
+        Box::pin(async move {
+            if !sent {
+                return Err(gone());
+            }
+            rx.await.map_err(|_| gone())?
+        })
+    }
+
+    /// For callers that cannot await (never the UIA thread itself).
+    fn blocking<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Uia) -> PlatformResult<T> + Send + 'static,
+    ) -> PlatformResult<T> {
+        let (tx, rx) = mpsc::channel();
+        self.jobs
+            .send(Box::new(move |u: &mut Uia| {
+                let _ = tx.send(f(u));
+            }))
+            .map_err(|_| gone())?;
+        rx.recv().map_err(|_| gone())?
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.jobs.send(Box::new(|u: &mut Uia| u.quit = true));
+        let thread = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(t) = thread
+            && t.thread().id() != std::thread::current().id()
+        {
+            let _ = t.join();
+        }
+    }
+}
+
+/// UI Automation for the whole desktop, or for one process.
+pub struct WinAccessibility {
+    worker: Worker,
+    scope: Option<i32>,
+    attached: Mutex<Option<u64>>,
+}
+
+impl std::fmt::Debug for WinAccessibility {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WinAccessibility")
+            .field("scope", &self.scope)
+            .finish()
+    }
+}
+
+impl WinAccessibility {
+    pub fn new() -> PlatformResult<Self> {
+        system::dpi_aware();
+        Ok(WinAccessibility {
+            worker: Worker::start()?,
+            scope: None,
+            attached: Mutex::new(None),
+        })
+    }
+
+    /// Only ever observes and acts in `pid`.
+    pub fn scoped_to(pid: i32) -> PlatformResult<Self> {
+        let mut a = Self::new()?;
+        a.scope = Some(pid);
+        Ok(a)
+    }
+
+    pub fn scope(&self) -> Option<i32> {
+        self.scope
+    }
+
+    /// Follow focus, and deliver the changes of the apps followed (or of
+    /// the scoped one) to `router`.
+    pub fn attach(&self, router: Arc<EventRouter>) -> PlatformResult<()> {
+        let scope = self.scope;
+        let id = self
+            .worker
+            .blocking(move |u| u.subscribe(router, scope, scope.is_none()))?;
+        let old = self
+            .attached
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(id);
+        if let Some(old) = old {
+            let _ = self
+                .worker
+                .jobs
+                .send(Box::new(move |u: &mut Uia| u.unsubscribe(old)));
+        }
+        Ok(())
+    }
+
+    /// Password fields and credential-store windows showing within
+    /// `region` (global pixels), for the capture mask. `exclude`: more
+    /// apps (executable names) whose windows are masked whole.
+    pub fn secure_rects(&self, region: Rect, exclude: Vec<String>) -> PlatformResult<Vec<Rect>> {
+        self.worker
+            .blocking(move |u| u.secure_rects(region, &exclude))
+    }
+
+    /// The probe `opendive doctor` makes: the desktop's name.
+    pub fn probe() -> Result<String, String> {
+        let a = Self::new().map_err(|e| e.to_string())?;
+        a.worker
+            .blocking(|u| {
+                // SAFETY: calls on the live automation object.
+                let root = unsafe { u.auto.GetRootElementBuildCache(&u.name) }
+                    .map_err(err("the desktop"))?;
+                // SAFETY: a cached getter.
+                Ok(unsafe { root.CachedName() }
+                    .map(|b| text(&b))
+                    .unwrap_or_default())
+            })
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl PlatformAccessibility for WinAccessibility {
+    fn name(&self) -> &'static str {
+        "windows-uia"
+    }
+
+    fn snapshot<'a>(&'a self, scope: &'a ObserveScope) -> PlatformFuture<'a, Vec<RawSnapshot>> {
+        let (scope, pinned) = (scope.clone(), self.scope);
+        self.worker.call(move |u| u.snapshot(&scope, pinned))
+    }
+
+    fn read_live(&self, handle: NativeHandle) -> PlatformFuture<'_, LiveElement> {
+        let scope = self.scope;
+        self.worker.call(move |u| {
+            let el = u.element(handle)?;
+            let live = u.live(&el)?;
+            in_scope(live, scope).ok_or_else(|| {
+                PlatformError::PermissionDenied("that element is outside the scoped app".into())
+            })
+        })
+    }
+
+    fn perform(&self, handle: NativeHandle, op: ElementOp) -> PlatformFuture<'_, ()> {
+        let scope = self.scope;
+        self.worker.call(move |u| {
+            let el = u.element(handle)?;
+            if let Some(pid) = scope {
+                let live = u.live(&el)?;
+                if live.app.pid != Some(pid) {
+                    return Err(PlatformError::PermissionDenied(format!(
+                        "that element is outside the app opendive is scoped to (pid {pid})"
+                    )));
+                }
+            }
+            u.perform(&el, op)
+        })
+    }
+
+    fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {
+        let scope = self.scope;
+        self.worker.call(move |u| Ok(u.focused(scope)))
+    }
+
+    fn hit_test(&self, at: Point) -> PlatformFuture<'_, Option<LiveElement>> {
+        let scope = self.scope;
+        self.worker.call(move |u| Ok(u.hit_test(at, scope)))
+    }
+
+    fn frontmost(&self) -> PlatformFuture<'_, AppContext> {
+        Box::pin(async {
+            let pid = system::foreground_pid()
+                .ok_or_else(|| PlatformError::NotFound("no window is active".into()))?;
+            Ok(system::app_context(pid, system::foreground_title()))
+        })
+    }
+
+    fn open_app<'a>(&'a self, name: &'a str) -> PlatformFuture<'a, AppContext> {
+        if let Some(pid) = self.scope {
+            return Box::pin(async move {
+                Err(PlatformError::PermissionDenied(format!(
+                    "opendive is scoped to process {pid} and opens no other app"
+                )))
+            });
+        }
+        let name = name.to_string();
+        Box::pin(async move { super::shell::open_app(name).await })
+    }
+
+    fn navigate<'a>(&'a self, url: &'a str) -> PlatformFuture<'a, ()> {
+        if let Some(pid) = self.scope {
+            return Box::pin(async move {
+                Err(PlatformError::PermissionDenied(format!(
+                    "opendive is scoped to process {pid} and opens no page"
+                )))
+            });
+        }
+        let url = url.to_string();
+        Box::pin(async move { super::shell::open_url(url).await })
+    }
+
+    fn watch(&self, pid: i32, router: Arc<EventRouter>) -> PlatformResult<StreamHandle> {
+        if let Some(scope) = self.scope
+            && scope != pid
+        {
+            return Err(PlatformError::PermissionDenied(format!(
+                "opendive is scoped to process {scope}, not {pid}"
+            )));
+        }
+        let id = self
+            .worker
+            .blocking(move |u| u.subscribe(router, Some(pid), false))?;
+        let jobs = self.worker.jobs.clone();
+        Ok(StreamHandle::new(move || {
+            let _ = jobs.send(Box::new(move |u: &mut Uia| u.unsubscribe(id)));
+        }))
+    }
+}

@@ -1306,6 +1306,7 @@ dependencies = [
  "opendive-mcp",
  "opendive-platform-linux",
  "opendive-platform-macos",
+ "opendive-platform-win",
  "serde",
  "serde_json",
  "tempfile",
@@ -1377,6 +1378,11 @@ name = "opendive-platform-win"
 version = "0.1.0"
 dependencies = [
  "opendive-core",
+ "tempfile",
+ "tokio",
+ "windows",
+ "windows-core",
+ "zeroize",
 ]
 
 [[package]]
