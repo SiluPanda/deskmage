@@ -5,7 +5,7 @@ use std::sync::Arc;
 use opendive_core::events::UiEventKind;
 use opendive_core::firewall::Firewall;
 use opendive_core::gate::{ConfirmationGate, DenyAllGate};
-use opendive_core::platform::{PlatformAudio, PlatformOverlay};
+use opendive_core::platform::{PlatformAudio, PlatformCapture, PlatformOverlay};
 use opendive_core::runner::{Engine, EngineConfig, EngineParts};
 use opendive_core::snapshot::ElementSource;
 use tokio::sync::broadcast::error::RecvError;
@@ -33,6 +33,7 @@ impl Rig {
             input: sim.clone(),
             overlay: Some(sim.clone() as Arc<dyn PlatformOverlay>),
             audio: Some(sim.clone() as Arc<dyn PlatformAudio>),
+            capture: Some(sim.clone() as Arc<dyn PlatformCapture>),
             gate,
             firewall: Firewall::default(),
             config: engine_cfg,

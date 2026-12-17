@@ -26,9 +26,9 @@ use opendive_core::geometry::{DisplayInfo, Point, Rect};
 use opendive_core::keys::{Key, Modifier, NamedKey};
 use opendive_core::platform::{
     AudioConfig, AudioSink, AudioStream, CaptureConfig, ElementOp, KeyDest, LiveElement, MicAccess,
-    MouseEvent, MouseEventKind, ObserveScope, OverlayCommand, PlatformAccessibility, PlatformAudio,
-    PlatformCapture, PlatformError, PlatformFuture, PlatformInput, PlatformOverlay, PlatformResult,
-    StreamHandle,
+    MouseEvent, MouseEventKind, ObserveScope, OcrText, OverlayCommand, PlatformAccessibility,
+    PlatformAudio, PlatformCapture, PlatformError, PlatformFuture, PlatformInput, PlatformOverlay,
+    PlatformResult, StreamHandle,
 };
 use opendive_core::privacy::{MaskedFrame, PixelFormat, RawFrame, SecureFieldMask};
 use opendive_core::snapshot::{
@@ -186,6 +186,9 @@ struct World {
     /// The simulated sound output: muted, and how often it was changed.
     muted: bool,
     mute_changes: u32,
+    /// Text drawn on the screen that no element carries (a canvas, a
+    /// game): only text recognition can find it.
+    painted: Vec<(String, Rect)>,
 }
 
 /// Notifications to emit after a model change (outside the lock).
@@ -447,6 +450,7 @@ impl SimDesktop {
                 pending: Vec::new(),
                 muted: false,
                 mute_changes: 0,
+                painted: Vec::new(),
             }),
             router: OnceLock::new(),
             me: me.clone(),
@@ -981,6 +985,12 @@ impl SimDesktop {
 
     // ------------------------------------------------------------ rendering
 
+    /// Draw `text` at `frame` without giving it an element, like text on
+    /// a canvas.
+    pub fn paint_text(&self, text: &str, frame: Rect) {
+        self.w().painted.push((text.to_string(), frame));
+    }
+
     pub fn frame_size(&self) -> (u32, u32) {
         let w = self.cfg.frame_width.max(16);
         let h = ((f64::from(w) * self.cfg.screen.h / self.cfg.screen.w).round() as u32).max(16);
@@ -1038,6 +1048,9 @@ impl SimDesktop {
                     }
                 }
             }
+        }
+        for (_, r) in &w.painted {
+            fill(*r, &|_, _| 220);
         }
         for (r, _) in &w.anims {
             fill(*r, &|x, y| {
@@ -1425,6 +1438,44 @@ impl PlatformCapture for SimDesktop {
                     .ok_or_else(|| PlatformError::NotFound("region is off-screen".into()))?;
             full.crop(px)
                 .ok_or_else(|| PlatformError::NotFound("empty region".into()))
+        })
+    }
+
+    /// Perfect recognition of the text drawn in `frame`: the front app's
+    /// labels and painted text, except what lies under a blacked-out rect.
+    fn recognize_text<'a>(&'a self, frame: &'a MaskedFrame) -> PlatformFuture<'a, Vec<OcrText>> {
+        Box::pin(async move {
+            let region = frame.region();
+            let sx = region.w / f64::from(frame.width().max(1));
+            let sy = region.h / f64::from(frame.height().max(1));
+            let masked: Vec<Rect> = frame
+                .masked_rects()
+                .iter()
+                .map(|r| {
+                    Rect::new(
+                        region.x + f64::from(r.x) * sx,
+                        region.y + f64::from(r.y) * sy,
+                        f64::from(r.w) * sx,
+                        f64::from(r.h) * sy,
+                    )
+                })
+                .collect();
+            let w = self.w();
+            let front = w.model.front;
+            let drawn = w
+                .els
+                .iter()
+                .filter(|e| e.pid == front && e.role != Role::Window && !e.label.is_empty())
+                .map(|e| (e.label.clone(), e.frame))
+                .chain(w.painted.iter().cloned());
+            Ok(drawn
+                .filter(|(_, r)| region.intersects(r) && !masked.iter().any(|m| m.intersects(r)))
+                .map(|(text, frame)| OcrText {
+                    text,
+                    confidence: 0.98,
+                    frame,
+                })
+                .collect())
         })
     }
 }

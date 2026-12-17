@@ -260,9 +260,36 @@ A **step report** has these fields:
 - `error` (`{kind, message}`, when failed)
 - `elapsed_us`
 - `detail`
+- `aim` (only when the target had a `point`): how the model's aim was checked, with
+  - `how`:
+    - `snapped`: the target's `ref` or `label` decided; the point was not needed;
+    - `picked`: several controls have the label, and the point chose one;
+    - `ocr`: no element has the label, and on-device text recognition found it on
+      the screen (secure fields are blacked out before any pixel is read);
+    - `calibrated`: a bare point, corrected with this screen's landmarks;
+  - `error_pt`: how far the point was from the control the label named;
+  - `moved_pt`, `landmarks`: for `calibrated`, how far the point was moved and how many
+    landmarks the correction rests on.
 
 `tier` is absent when the step ended before the firewall classified it, for example when
 its target could not be resolved; nothing was dispatched then.
+
+#### Targets and aim
+
+A target is found by its `ref`, else its `label` (and `role`), else its `point`. Live
+models name controls far more reliably than they point at them, so the label decides,
+and the point only chooses between controls that share the label. It chooses only when
+it is inside one of them, or clearly nearer to one than to the others; otherwise the step
+fails as ambiguous rather than guessing. A label that no element carries is looked for in
+the screen's text. A target that also has a `role` is never found this way, because a
+role cannot be checked on pixels. The firewall judges the text that was found, not just
+the element under it.
+
+Every target that has both a label and a point is a landmark: the point says where the
+model aimed, and the label says where the control really is. For a bare `point`, the
+daemon corrects for the model's systematic aim error on this screen (the frontmost app
+and window). It does so only when the landmarks predict one another better than the raw
+aim does, and it starts again from nothing on another screen.
 
 #### Result
 

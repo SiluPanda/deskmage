@@ -223,6 +223,10 @@ async fn session<T>(
         input: Arc::new(input),
         overlay: Some(overlay.clone()),
         audio: Some(Arc::new(opendive_platform_macos::audio::MacAudio::new())),
+        // Text recognition needs Screen Recording, like the frame stream.
+        capture: opts
+            .capture
+            .then(|| Arc::new(MacCapture::new()) as Arc<dyn PlatformCapture>),
         gate: Arc::new(gate),
         firewall: Firewall::default(),
         config: EngineConfig {

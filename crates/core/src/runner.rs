@@ -35,6 +35,7 @@ use crate::action::{
     Action, Batch, Condition, ElementQuerySpec, ExecMode, MAX_BATCH_LEN, PointSpec, Target,
     check_action_mode,
 };
+use crate::aim::{AimCalibration, AimHow, AimReport, ScreenKey, pick_by_aim};
 use crate::events::{EventRouter, UiEvent, UiEventKind};
 use crate::firewall::normalize::normalize_label;
 use crate::firewall::{
@@ -49,10 +50,11 @@ use crate::geometry::{NormPoint, Point, Rect};
 use crate::input::{InputError, SafeInput};
 use crate::keys::{Key, KeyCombo, Modifier, Modifiers, NamedKey};
 use crate::platform::{
-    ElementOp, KeyDest, LiveElement, ObserveScope, OverlayCommand, PillMode, PlatformAccessibility,
-    PlatformAudio, PlatformError, PlatformInput, PlatformOverlay, PlatformResult, ReviewCard,
-    StreamHandle, terminal_line_candidates,
+    ElementOp, KeyDest, LiveElement, ObserveScope, OcrText, OverlayCommand, PillMode,
+    PlatformAccessibility, PlatformAudio, PlatformCapture, PlatformError, PlatformInput,
+    PlatformOverlay, PlatformResult, ReviewCard, StreamHandle, terminal_line_candidates,
 };
+use crate::privacy::SecureFieldMask;
 use crate::snapshot::{
     AppContext, Element, ElementSource, LabelCandidate, RawElement, RawSnapshot, Role, Snapshot,
     SnapshotDelta, SnapshotRegistry, TokenError, diff, label_matches, pick_label_match,
@@ -119,6 +121,9 @@ pub struct EngineParts {
     pub overlay: Option<Arc<dyn PlatformOverlay>>,
     /// Sound output control (`mute`); `None` refuses it as unsupported.
     pub audio: Option<Arc<dyn PlatformAudio>>,
+    /// Screen capture, for on-device text recognition of a named target
+    /// that no element carries. `None`: no text recognition.
+    pub capture: Option<Arc<dyn PlatformCapture>>,
     pub gate: Arc<dyn ConfirmationGate>,
     pub firewall: Firewall,
     pub config: EngineConfig,
@@ -233,6 +238,10 @@ pub struct StepReport {
     pub elapsed_us: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// How the model's aim was checked or corrected (only for targets
+    /// with a point).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aim: Option<AimReport>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -297,9 +306,22 @@ struct Resolved {
     source: ElementSource,
     live: Option<LiveElement>,
     point: Point,
+    /// The text on-device recognition found the target by.
+    recognized: Option<String>,
 }
 
 impl Resolved {
+    /// What the firewall judges. A target found by its text is judged by
+    /// that text too: the element under it may be an anonymous container.
+    fn firewall_info(&self) -> Option<ElementInfo> {
+        let mut info = self.live.as_ref().map(LiveElement::firewall_info);
+        if let Some(text) = &self.recognized {
+            info.get_or_insert_with(|| ElementInfo::new(Role::Other("text".into()), ""))
+                .recognized = Some(text.clone());
+        }
+        info
+    }
+
     fn backend_handle(&self) -> Option<crate::snapshot::NativeHandle> {
         self.live.as_ref().map(|l| l.handle)
     }
@@ -321,6 +343,9 @@ pub struct Engine {
     input: Arc<SafeInput>,
     overlay: Option<Arc<dyn PlatformOverlay>>,
     audio: Option<Arc<dyn PlatformAudio>>,
+    capture: Option<Arc<dyn PlatformCapture>>,
+    /// The current screen's aim landmarks.
+    aim: Mutex<AimCalibration>,
     gate: Arc<dyn ConfirmationGate>,
     firewall: Firewall,
     kill: Arc<KillSwitch>,
@@ -489,6 +514,8 @@ struct Run {
     start: Option<Arc<Snapshot>>,
     observation: Option<Arc<Snapshot>>,
     highlight_id: u32,
+    /// The current step's aim check, for its report.
+    aim: Option<AimReport>,
 }
 
 impl Run {
@@ -579,6 +606,8 @@ impl Engine {
             input,
             overlay: parts.overlay,
             audio: parts.audio,
+            capture: parts.capture,
+            aim: Mutex::new(AimCalibration::default()),
             gate: parts.gate,
             firewall: parts.firewall,
             kill,
@@ -824,18 +853,21 @@ impl Engine {
         Ok(live)
     }
 
+    /// The element of the installed snapshot with this label, and whether
+    /// the model's aim had to pick it from several.
     fn find_label(
         &self,
         label: &str,
         role: Option<&Role>,
-    ) -> Result<Option<ElementToken>, StepError> {
+        aim: Option<(Point, f64)>,
+    ) -> Result<Option<(ElementToken, bool)>, StepError> {
         let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
         if reg.current().is_none() || reg.needs_refresh() {
             return Ok(None);
         }
         let all = reg.find_by_label(label, role, false);
         if all.len() <= 1 {
-            return Ok(all.first().copied());
+            return Ok(all.first().map(|t| (*t, false)));
         }
         let exact = reg.find_by_label(label, role, true);
         let snap = reg.current().expect("checked above");
@@ -850,8 +882,15 @@ impl Engine {
                 }
             })
             .collect();
-        match pick_label_match(&candidates) {
-            Some(i) => Ok(Some(all[i])),
+        if let Some(i) = pick_label_match(&candidates) {
+            return Ok(Some((all[i], false)));
+        }
+        let frames: Vec<Rect> = all
+            .iter()
+            .map(|t| snap.get(t.index).map_or_else(Rect::default, |e| e.frame))
+            .collect();
+        match aim.and_then(|(p, reach)| pick_by_aim(&frames, p, reach)) {
+            Some(i) => Ok(Some((all[i], true))),
             None => Err(StepError::Ambiguous {
                 label: label.to_string(),
                 count: all.len(),
@@ -859,7 +898,100 @@ impl Engine {
         }
     }
 
+    /// Where the model aimed, in global points.
+    fn aimed_point(&self, p: PointSpec) -> Result<Point, StepError> {
+        match p {
+            PointSpec::Global { x, y } => Ok(Point::new(x, y)),
+            PointSpec::Norm { x, y } => NormPoint::new(u32::from(x), u32::from(y))
+                .and_then(|n| n.to_global(&self.cfg.screen))
+                .map_err(|e| StepError::Invalid(e.to_string())),
+        }
+    }
+
+    /// How far from a control a model's aim may land and still pick it
+    /// from others with the same name: a quarter of the screen's diagonal.
+    fn aim_reach(&self) -> f64 {
+        self.cfg.screen.w.hypot(self.cfg.screen.h) / 4.0
+    }
+
+    /// The screen aim landmarks belong to: the observed app and window.
+    fn screen_key(&self) -> Option<ScreenKey> {
+        let snap = self.current_snapshot()?;
+        let app = snap
+            .app_for(self.primary_source)
+            .or_else(|| snap.apps.first().map(|(_, a)| a))?;
+        Some(ScreenKey {
+            pid: app.pid,
+            app: app.name.clone(),
+            window: app.window_title.clone(),
+        })
+    }
+
+    fn calibration(&self) -> std::sync::MutexGuard<'_, AimCalibration> {
+        self.aim.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The element under `at`, if a source reports one.
+    async fn hit(&self, at: Point) -> (ElementSource, Option<LiveElement>) {
+        for (src, b) in self
+            .extra
+            .iter()
+            .map(|(s, b)| (*s, b))
+            .chain(std::iter::once((self.primary_source, &self.primary)))
+        {
+            if let Ok(Some(l)) = b.hit_test(at).await {
+                return (src, Some(l));
+            }
+        }
+        (self.primary_source, None)
+    }
+
     async fn resolve(&self, run: &mut Run, t: &Target) -> Result<Resolved, StepError> {
+        let aimed = t.point.map(|p| self.aimed_point(p)).transpose()?;
+        // A name (or ref) decides. The model's point only chooses between
+        // controls that share the name, and becomes a landmark.
+        if t.element.is_some() || t.label.is_some() {
+            let (r, how) = self.resolve_named(t, aimed).await?;
+            if let Some(a) = aimed {
+                run.aim = Some(AimReport::found(how, a, r.point));
+                if let Some(k) = self.screen_key() {
+                    self.calibration().record(&k, a, r.point);
+                }
+            }
+            return Ok(r);
+        }
+        if let Some(a) = aimed {
+            // A bare point: this screen's landmarks correct the aim.
+            let fixed = self
+                .screen_key()
+                .and_then(|k| self.calibration().correct(&k, a));
+            let at = match fixed {
+                Some((to, n)) => {
+                    let to = clamp_point(&self.cfg.screen, to);
+                    run.aim = Some(AimReport::calibrated(a, to, n));
+                    to
+                }
+                None => a,
+            };
+            let (source, live) = self.hit(at).await;
+            return Ok(Resolved {
+                source,
+                live,
+                point: at,
+                recognized: None,
+            });
+        }
+        Err(StepError::Unsupported(
+            "visual grounding (vla_hint without ref/label/point) is not available yet".into(),
+        ))
+    }
+
+    /// A target with a ref or a label, and how it was found.
+    async fn resolve_named(
+        &self,
+        t: &Target,
+        aimed: Option<Point>,
+    ) -> Result<(Resolved, AimHow), StepError> {
         if let Some(tok) = t.element {
             let el = self
                 .registry
@@ -870,43 +1002,54 @@ impl Engine {
             let live = self
                 .read_and_verify(&el, t.label.as_deref(), t.role.as_deref())
                 .await?;
-            return Ok(Resolved {
+            let r = Resolved {
                 source: el.source,
                 point: live.frame.center(),
                 live: Some(live),
-            });
+                recognized: None,
+            };
+            return Ok((r, AimHow::Snapped));
         }
-        if let Some(label) = &t.label {
-            let role = t.role.as_deref().map(Role::from_name);
-            // 1. The installed snapshot.
-            if let Some(tok) = self.find_label(label, role.as_ref())? {
-                let el = self
-                    .registry
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .resolve(tok)?
-                    .element;
-                match self.read_and_verify(&el, None, None).await {
-                    Ok(live) => {
-                        return Ok(Resolved {
-                            source: el.source,
-                            point: live.frame.center(),
-                            live: Some(live),
-                        });
-                    }
-                    Err(StepError::Shifted(_) | StepError::Token(_)) => {}
-                    Err(e) => return Err(e),
-                }
+        let label = t.label.as_deref().unwrap_or_default();
+        let role = t.role.as_deref().map(Role::from_name);
+        let aim = aimed.map(|p| (p, self.aim_reach()));
+        let how = |picked: bool| {
+            if picked {
+                AimHow::Picked
+            } else {
+                AimHow::Snapped
             }
-            // 2. A fresh look that does not install a new generation, so the
-            //    planner's other tokens stay valid.
-            let parts = self.raw_snapshot().await?;
-            let (source, raw) = pick_raw(&parts, label, role.as_ref())?
-                .ok_or_else(|| StepError::NotFound(label.clone()))?;
+        };
+        // 1. The installed snapshot.
+        if let Some((tok, picked)) = self.find_label(label, role.as_ref(), aim)? {
+            let el = self
+                .registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .resolve(tok)?
+                .element;
+            match self.read_and_verify(&el, None, None).await {
+                Ok(live) => {
+                    let r = Resolved {
+                        source: el.source,
+                        point: live.frame.center(),
+                        live: Some(live),
+                        recognized: None,
+                    };
+                    return Ok((r, how(picked)));
+                }
+                Err(StepError::Shifted(_) | StepError::Token(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        // 2. A fresh look that does not install a new generation, so the
+        //    planner's other tokens stay valid.
+        let parts = self.raw_snapshot().await?;
+        if let Some((source, raw, picked)) = pick_raw(&parts, label, role.as_ref(), aim)? {
             let backend = self.backend(source).ok_or(StepError::NoBackend(source))?;
             let live = backend.read_live(raw.handle).await.map_err(|e| match e {
                 PlatformError::ElementGone | PlatformError::NotFound(_) => {
-                    StepError::NotFound(label.clone())
+                    StepError::NotFound(label.to_string())
                 }
                 e => StepError::Platform(e),
             })?;
@@ -917,43 +1060,97 @@ impl Engine {
                     raw.label
                 )));
             }
-            let _ = run;
-            return Ok(Resolved {
+            let r = Resolved {
                 source,
                 point: live.frame.center(),
                 live: Some(live),
-            });
-        }
-        if let Some(p) = t.point {
-            let at = match p {
-                PointSpec::Global { x, y } => Point::new(x, y),
-                PointSpec::Norm { x, y } => NormPoint::new(u32::from(x), u32::from(y))
-                    .and_then(|n| n.to_global(&self.cfg.screen))
-                    .map_err(|e| StepError::Invalid(e.to_string()))?,
+                recognized: None,
             };
-            let mut live = None;
-            let mut source = self.primary_source;
-            for (src, b) in self
-                .extra
-                .iter()
-                .map(|(s, b)| (*s, b))
-                .chain(std::iter::once((self.primary_source, &self.primary)))
-            {
-                if let Ok(Some(l)) = b.hit_test(at).await {
-                    live = Some(l);
-                    source = src;
-                    break;
+            return Ok((r, how(picked)));
+        }
+        // 3. Text on the screen that no element carries (canvases, games,
+        //    apps whose accessibility is broken): on-device recognition.
+        //    A role cannot be checked on pixels, so a target with one is
+        //    never found this way.
+        if role.is_none()
+            && let Some(r) = self.find_text(label, aim, &parts).await?
+        {
+            return Ok((r, AimHow::Ocr));
+        }
+        Err(StepError::NotFound(label.to_string()))
+    }
+
+    /// `label` read off the screen by on-device text recognition. Secure
+    /// fields (from the installed snapshot and from the fresh look `parts`)
+    /// are blacked out before any pixel is read. Several matches: the
+    /// model's aim picks one, or the target is ambiguous.
+    async fn find_text(
+        &self,
+        label: &str,
+        aim: Option<(Point, f64)>,
+        parts: &[RawSnapshot],
+    ) -> Result<Option<Resolved>, StepError> {
+        /// Recognitions less sure than this are ignored.
+        const MIN_CONFIDENCE: f32 = 0.5;
+        let Some(capture) = &self.capture else {
+            return Ok(None);
+        };
+        let want = normalize_label(label);
+        if want.is_empty() {
+            return Ok(None);
+        }
+        let mut mask = SecureFieldMask::from_raw(parts);
+        if let Some(s) = self.current_snapshot() {
+            mask = mask.union(&SecureFieldMask::from_snapshot(&s));
+        }
+        // No capture (permission, display asleep) means nothing was read.
+        let Ok(frame) = capture.screenshot(self.cfg.screen, &mask).await else {
+            return Ok(None);
+        };
+        let Ok(texts) = capture.recognize_text(&frame).await else {
+            return Ok(None);
+        };
+        drop(frame);
+        let read: Vec<(&OcrText, String)> = texts
+            .iter()
+            .filter(|t| t.confidence >= MIN_CONFIDENCE && t.frame.is_finite())
+            .map(|t| (t, normalize_label(&t.text)))
+            .filter(|(_, have)| label_matches(have, &want, false))
+            .collect();
+        let exact: Vec<&OcrText> = read
+            .iter()
+            .filter(|(_, have)| *have == want)
+            .map(|(t, _)| *t)
+            .collect();
+        let found: Vec<&OcrText> = if exact.is_empty() {
+            read.iter().map(|(t, _)| *t).collect()
+        } else {
+            exact
+        };
+        let text = match found.len() {
+            0 => return Ok(None),
+            1 => found[0],
+            n => {
+                let frames: Vec<Rect> = found.iter().map(|t| t.frame).collect();
+                match aim.and_then(|(p, reach)| pick_by_aim(&frames, p, reach)) {
+                    Some(i) => found[i],
+                    None => {
+                        return Err(StepError::Ambiguous {
+                            label: label.to_string(),
+                            count: n,
+                        });
+                    }
                 }
             }
-            return Ok(Resolved {
-                source,
-                live,
-                point: at,
-            });
-        }
-        Err(StepError::Unsupported(
-            "visual grounding (vla_hint without ref/label/point) is not available yet".into(),
-        ))
+        };
+        let at = text.frame.center();
+        let (source, live) = self.hit(at).await;
+        Ok(Some(Resolved {
+            source,
+            live,
+            point: at,
+            recognized: Some(text.text.clone()),
+        }))
     }
 
     // --------------------------------------------------------------- classify
@@ -1713,6 +1910,7 @@ impl Engine {
                             source: focus_source,
                             point: l.frame.center(),
                             live: Some(l),
+                            recognized: None,
                         }),
                     };
                     let dest = self.key_dest(run, app)?;
@@ -1800,6 +1998,7 @@ impl Engine {
                 outcome,
                 elapsed_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
                 detail,
+                aim: run.aim.take(),
             };
             run.emit(BatchEvent::Step(rep.clone()));
             run.steps.push(rep);
@@ -1833,6 +2032,7 @@ impl Engine {
             }
         };
 
+        run.aim = None;
         if run.cancel.is_cancelled() {
             let cause = self.abort_cause(run);
             return stop_with(
@@ -1979,14 +2179,8 @@ impl Engine {
         } else {
             TerminalLine::Unknown
         };
-        let t_info: Option<ElementInfo> = target
-            .as_ref()
-            .and_then(|t| t.live.as_ref())
-            .map(LiveElement::firewall_info);
-        let d_info: Option<ElementInfo> = drop_target
-            .as_ref()
-            .and_then(|t| t.live.as_ref())
-            .map(LiveElement::firewall_info);
+        let t_info: Option<ElementInfo> = target.as_ref().and_then(Resolved::firewall_info);
+        let d_info: Option<ElementInfo> = drop_target.as_ref().and_then(Resolved::firewall_info);
         let f_info: Option<ElementInfo> = focused.as_ref().map(LiveElement::firewall_info);
         let verdict = self.firewall.classify(&ActionContext {
             action: &action,
@@ -2189,6 +2383,7 @@ impl Engine {
             start: self.current_snapshot(),
             observation: None,
             highlight_id: 0,
+            aim: None,
         };
         let _guard = ActiveGuard { engine: self };
         self.router
@@ -2357,11 +2552,22 @@ fn truncate(s: &str, n: usize) -> String {
 
 /// Pick the element a label refers to in a fresh (uninstalled) observation,
 /// with the same rules as the installed snapshot ([`pick_label_match`]).
+/// `p`, moved inside `r` if it is outside.
+fn clamp_point(r: &Rect, p: Point) -> Point {
+    Point::new(
+        p.x.clamp(r.x, (r.max_x() - 1.0).max(r.x)),
+        p.y.clamp(r.y, (r.max_y() - 1.0).max(r.y)),
+    )
+}
+
+/// The element of a fresh look with this label, and whether the model's
+/// aim had to pick it from several.
 fn pick_raw<'a>(
     parts: &'a [RawSnapshot],
     label: &str,
     role: Option<&Role>,
-) -> Result<Option<(ElementSource, &'a RawElement)>, StepError> {
+    aim: Option<(Point, f64)>,
+) -> Result<Option<(ElementSource, &'a RawElement, bool)>, StepError> {
     let want = normalize_label(label);
     if want.is_empty() {
         return Ok(None);
@@ -2379,7 +2585,7 @@ fn pick_raw<'a>(
         }
     }
     if loose.len() <= 1 {
-        return Ok(loose.first().map(|x| (x.0, x.1)));
+        return Ok(loose.first().map(|x| (x.0, x.1, false)));
     }
     let candidates: Vec<LabelCandidate> = loose
         .iter()
@@ -2389,8 +2595,12 @@ fn pick_raw<'a>(
             enabled: e.enabled,
         })
         .collect();
-    match pick_label_match(&candidates) {
-        Some(i) => Ok(Some((loose[i].0, loose[i].1))),
+    if let Some(i) = pick_label_match(&candidates) {
+        return Ok(Some((loose[i].0, loose[i].1, false)));
+    }
+    let frames: Vec<Rect> = loose.iter().map(|(_, e, _)| e.frame).collect();
+    match aim.and_then(|(p, reach)| pick_by_aim(&frames, p, reach)) {
+        Some(i) => Ok(Some((loose[i].0, loose[i].1, true))),
         None => Err(StepError::Ambiguous {
             label: label.to_string(),
             count: loose.len(),
@@ -2533,6 +2743,7 @@ mod page_backend_tests {
             input: Arc::new(RecordingInput::default()),
             overlay: None,
             audio: None,
+            capture: None,
             gate: Arc::new(DenyAllGate),
             firewall: Firewall::default(),
             config: EngineConfig::default(),
@@ -2618,6 +2829,7 @@ mod page_backend_tests {
                 input: input.clone(),
                 overlay: None,
                 audio: None,
+                capture: None,
                 gate: Arc::new(DenyAllGate),
                 firewall: Firewall::default(),
                 config: EngineConfig::default(),

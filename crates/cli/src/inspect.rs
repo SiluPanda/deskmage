@@ -54,6 +54,7 @@ pub fn classify(action_json: &str, s: &Situation) -> Result<Verdict, String> {
         parent_label: None,
         autocomplete: s.autocomplete.clone(),
         input_type: s.input_type.clone(),
+        recognized: None,
     });
     let terminal = s
         .terminal_line

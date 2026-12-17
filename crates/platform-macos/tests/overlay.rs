@@ -301,6 +301,7 @@ mod macos {
             input: Arc::new(MacInput::scoped_to(f.pid)),
             overlay: Some(o.clone()),
             audio: None,
+            capture: None,
             gate: Arc::new(OverlayGate::new(o.as_ref()).unwrap()),
             firewall: Firewall::default(),
             config: EngineConfig {

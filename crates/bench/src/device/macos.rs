@@ -103,6 +103,7 @@ fn fixture_engine(pid: i32) -> Res<Arc<Engine>> {
         input: Arc::new(MacInput::scoped_to(pid)),
         overlay: None,
         audio: None,
+        capture: None,
         gate: Arc::new(DenyAllGate),
         firewall: Firewall::default(),
         config: EngineConfig {
@@ -541,6 +542,7 @@ fn page_engine(primary: Arc<dyn PlatformAccessibility>, input: Arc<RecordingInpu
         input,
         overlay: None,
         audio: None,
+        capture: None,
         gate: Arc::new(DenyAllGate),
         firewall: Firewall::default(),
         config: EngineConfig {

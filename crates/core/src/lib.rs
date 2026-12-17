@@ -4,6 +4,8 @@
 //!
 //! * [`token`] / [`snapshot`] — snapshot-bound element tokens (`s<gen>:<idx>`)
 //!   with explicit staleness and invalidation;
+//! * [`aim`] — aim verification: named targets snap to real controls, and
+//!   each screen's landmarks correct a model's bare points;
 //! * [`action`] — the strict micro-batch schema;
 //! * [`firewall`] — the deterministic Green/Yellow/Red risk firewall;
 //! * [`gate`] — human confirmation bound to exact action fingerprints;
@@ -26,6 +28,7 @@
 #![forbid(unsafe_code)]
 
 pub mod action;
+pub mod aim;
 pub mod audio;
 pub mod endpoint;
 pub mod events;

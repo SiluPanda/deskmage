@@ -107,6 +107,10 @@ pub struct ElementInfo {
     /// HTML `autocomplete` / `type` hints from CDP (`cc-number`, `password`…).
     pub autocomplete: Option<String>,
     pub input_type: Option<String>,
+    /// Text read off the screen at the target (on-device text recognition
+    /// found the target by it). It is judged like the element's own label:
+    /// the element under the text may be an anonymous container.
+    pub recognized: Option<String>,
 }
 
 impl ElementInfo {
@@ -116,6 +120,7 @@ impl ElementInfo {
             label: label.into(),
             secure: false,
             parent_label: None,
+            recognized: None,
             autocomplete: None,
             input_type: None,
         }
@@ -150,6 +155,9 @@ impl ElementInfo {
         ) && let Some(p) = &self.parent_label
         {
             v.push(p.as_str());
+        }
+        if let Some(r) = &self.recognized {
+            v.push(r.as_str());
         }
         v
     }

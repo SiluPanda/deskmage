@@ -510,6 +510,7 @@ mod tests {
             input: rec.clone(),
             overlay: None,
             audio: None,
+            capture: None,
             gate: Arc::new(DenyAllGate),
             firewall: Firewall::default(),
             config: EngineConfig::default(),

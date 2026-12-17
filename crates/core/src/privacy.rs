@@ -13,7 +13,7 @@
 
 use crate::firewall::CREDENTIAL_STORE_APPS;
 use crate::geometry::{IRect, Rect, rect_to_image_pixels};
-use crate::snapshot::Snapshot;
+use crate::snapshot::{RawSnapshot, Role, Snapshot};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PixelFormat {
@@ -212,6 +212,29 @@ impl SecureFieldMask {
             m.add(e.frame);
         }
         m
+    }
+
+    /// Every secure element of a fresh, not yet installed observation.
+    pub fn from_raw(parts: &[RawSnapshot]) -> Self {
+        let mut m = Self::new();
+        for p in parts {
+            for e in p
+                .elements
+                .iter()
+                .filter(|e| e.secure || e.role == Role::SecureTextField)
+            {
+                m.add(e.frame);
+            }
+        }
+        m
+    }
+
+    /// Both masks' rects.
+    pub fn union(mut self, other: &SecureFieldMask) -> Self {
+        for r in &other.rects {
+            self.add(*r);
+        }
+        self
     }
 
     pub fn rects(&self) -> &[Rect] {
