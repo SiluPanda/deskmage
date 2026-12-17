@@ -143,54 +143,50 @@ pub fn voicing_strength(x: &[f32], min_lag: usize, max_lag: usize) -> f32 {
     best as f32
 }
 
-/// The endpointer.
+/// Per-hop speech evidence: the pluggable half of voice activity detection.
+///
+/// A detector turns each hop of audio into a speech probability; the
+/// [`Endpointing`] state machine around it decides onsets and endpoints
+/// (onset run, hangover, semantic hold, resume) the same way for every
+/// detector. [`AcousticDetector`] is ours (adaptive noise floor plus
+/// voicing); a neural VAD such as Silero (512-sample hops at 16 kHz) drops
+/// in by implementing this trait, alone or next to the acoustic one.
+pub trait SpeechDetector: Send {
+    /// Samples per decision.
+    fn hop(&self) -> usize;
+    fn sample_rate(&self) -> u32;
+    /// Probability in `[0, 1]` that this hop (exactly [`hop`](Self::hop)
+    /// samples) is speech.
+    fn detect(&mut self, hop: &[f32]) -> f32;
+    /// Diagnostics for the last hop, if the detector computes them.
+    fn last_frame(&self) -> Option<FrameInfo> {
+        None
+    }
+    fn name(&self) -> &'static str;
+}
+
+/// Energy above an adaptive noise floor, and voicing: see the module docs.
 #[derive(Clone, Debug)]
-pub struct Endpointer {
+pub struct AcousticDetector {
     cfg: EndpointerConfig,
-    onset_frames: u32,
-    hangover_frames: u32,
-    hold_frames: u32,
-    resume_frames: u32,
-    pending: Vec<f32>,
     /// Pre-emphasized analysis window.
     window: Vec<f32>,
     prev_sample: f32,
     energies: Vec<f32>,
     energy_pos: usize,
     energy_len: usize,
-    samples_seen: u64,
-    in_speech: bool,
-    voiced_run: u32,
-    onset_start: u64,
-    trail: u32,
-    resume_run: u32,
-    last_speech_end: u64,
-    hold: bool,
     last: Option<FrameInfo>,
 }
 
-impl Endpointer {
+impl AcousticDetector {
     pub fn new(cfg: EndpointerConfig) -> Self {
         let floor_frames = cfg.frames(cfg.floor_window_ms) as usize;
         Self {
-            onset_frames: cfg.frames(cfg.onset_ms),
-            hangover_frames: cfg.frames(cfg.hangover_ms),
-            hold_frames: cfg.frames(cfg.hold_hangover_ms),
-            resume_frames: cfg.frames(cfg.resume_ms),
-            pending: Vec::with_capacity(cfg.hop * 4),
             window: vec![0.0; cfg.window.max(cfg.hop)],
             prev_sample: 0.0,
             energies: vec![0.0; floor_frames.max(1)],
             energy_pos: 0,
             energy_len: 0,
-            samples_seen: 0,
-            in_speech: false,
-            voiced_run: 0,
-            onset_start: 0,
-            trail: 0,
-            resume_run: 0,
-            last_speech_end: 0,
-            hold: false,
             last: None,
             cfg,
         }
@@ -200,14 +196,6 @@ impl Endpointer {
         &self.cfg
     }
 
-    pub fn last_frame(&self) -> Option<FrameInfo> {
-        self.last
-    }
-
-    pub fn in_speech(&self) -> bool {
-        self.in_speech
-    }
-
     fn floor_db(&self) -> f32 {
         self.energies[..self.energy_len]
             .iter()
@@ -215,21 +203,19 @@ impl Endpointer {
             .fold(f32::INFINITY, f32::min)
     }
 
-    fn frame(&mut self, hop: &[f32], out: &mut Vec<EndpointEvent>) {
-        let start = self.samples_seen;
-        self.samples_seen += hop.len() as u64;
-        let end = self.samples_seen;
-
+    /// Classify one hop.
+    pub fn classify(&mut self, hop: &[f32]) -> FrameInfo {
         // Energy of the raw hop.
         let ms = hop
             .iter()
             .map(|&v| f64::from(v) * f64::from(v))
             .sum::<f64>()
-            / hop.len() as f64;
+            / hop.len().max(1) as f64;
         let energy_db = db(ms);
         // Slide the pre-emphasized window (window.len() >= hop by construction).
         let w = self.window.len();
-        let h = hop.len();
+        let h = hop.len().min(w);
+        let hop = &hop[hop.len() - h..];
         self.window.copy_within(h.., 0);
         for (i, &s) in hop.iter().enumerate() {
             self.window[w - h + i] = s - self.cfg.preemphasis * self.prev_sample;
@@ -255,14 +241,163 @@ impl Endpointer {
         } else {
             FrameClass::Energetic
         };
-        self.last = Some(FrameInfo {
+        let info = FrameInfo {
             energy_db,
             floor_db,
             voicing,
             class,
-        });
+        };
+        self.last = Some(info);
+        info
+    }
+}
 
-        let voiced = class == FrameClass::Voiced;
+impl SpeechDetector for AcousticDetector {
+    fn hop(&self) -> usize {
+        self.cfg.hop
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.cfg.sample_rate
+    }
+
+    fn detect(&mut self, hop: &[f32]) -> f32 {
+        // Energetic but aperiodic (coughs, clatter, fan bursts) is not speech.
+        if self.classify(hop).class == FrameClass::Voiced {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    fn last_frame(&self) -> Option<FrameInfo> {
+        self.last
+    }
+
+    fn name(&self) -> &'static str {
+        "opendive"
+    }
+}
+
+/// Endpointing timing, in milliseconds; converted to hops of the detector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndpointTiming {
+    pub onset_ms: u32,
+    pub hangover_ms: u32,
+    pub hold_hangover_ms: u32,
+    pub resume_ms: u32,
+}
+
+impl Default for EndpointTiming {
+    fn default() -> Self {
+        EndpointTiming::from(&EndpointerConfig::default())
+    }
+}
+
+impl From<&EndpointerConfig> for EndpointTiming {
+    fn from(c: &EndpointerConfig) -> Self {
+        Self {
+            onset_ms: c.onset_ms,
+            hangover_ms: c.hangover_ms,
+            hold_hangover_ms: c.hold_hangover_ms,
+            resume_ms: c.resume_ms,
+        }
+    }
+}
+
+/// Hops covering `ms` (at least one), for hops of `hop` samples.
+fn hops(ms: u32, hop: usize, sample_rate: u32) -> u32 {
+    let hop_us = (hop as u64 * 1_000_000 / u64::from(sample_rate.max(1))).max(1);
+    (u64::from(ms) * 1000).div_ceil(hop_us).max(1) as u32
+}
+
+/// The endpointing state machine around any [`SpeechDetector`].
+#[derive(Clone, Debug)]
+pub struct Endpointing<D> {
+    detector: D,
+    /// Probability at or above which a hop counts as speech.
+    threshold: f32,
+    onset_frames: u32,
+    hangover_frames: u32,
+    hold_frames: u32,
+    resume_frames: u32,
+    pending: Vec<f32>,
+    samples_seen: u64,
+    in_speech: bool,
+    voiced_run: u32,
+    onset_start: u64,
+    trail: u32,
+    resume_run: u32,
+    last_speech_end: u64,
+    hold: bool,
+}
+
+/// Our endpointer: [`Endpointing`] around the [`AcousticDetector`].
+pub type Endpointer = Endpointing<AcousticDetector>;
+
+impl Endpointer {
+    pub fn new(cfg: EndpointerConfig) -> Self {
+        let timing = EndpointTiming::from(&cfg);
+        Endpointing::with_detector(AcousticDetector::new(cfg), timing)
+    }
+
+    pub fn config(&self) -> &EndpointerConfig {
+        self.detector.config()
+    }
+}
+
+impl<D: SpeechDetector> Endpointing<D> {
+    pub fn with_detector(detector: D, timing: EndpointTiming) -> Self {
+        let (hop, rate) = (detector.hop().max(1), detector.sample_rate());
+        Self {
+            threshold: 0.5,
+            onset_frames: hops(timing.onset_ms, hop, rate),
+            hangover_frames: hops(timing.hangover_ms, hop, rate),
+            hold_frames: hops(timing.hold_hangover_ms, hop, rate),
+            resume_frames: hops(timing.resume_ms, hop, rate),
+            pending: Vec::with_capacity(hop * 4),
+            samples_seen: 0,
+            in_speech: false,
+            voiced_run: 0,
+            onset_start: 0,
+            trail: 0,
+            resume_run: 0,
+            last_speech_end: 0,
+            hold: false,
+            detector,
+        }
+    }
+
+    /// Speech probability at or above which a hop counts as speech
+    /// (default 0.5).
+    pub fn with_threshold(mut self, threshold: f32) -> Self {
+        self.threshold = threshold;
+        self
+    }
+
+    pub fn detector(&self) -> &D {
+        &self.detector
+    }
+
+    pub fn last_frame(&self) -> Option<FrameInfo> {
+        self.detector.last_frame()
+    }
+
+    pub fn in_speech(&self) -> bool {
+        self.in_speech
+    }
+
+    /// Samples consumed so far (the clock of every event).
+    pub fn samples_seen(&self) -> u64 {
+        self.samples_seen
+    }
+
+    fn frame(&mut self, hop: &[f32], out: &mut Vec<EndpointEvent>) {
+        let start = self.samples_seen;
+        self.samples_seen += hop.len() as u64;
+        let end = self.samples_seen;
+        let voiced = self.detector.detect(hop) >= self.threshold;
+
         if !self.in_speech {
             if voiced {
                 if self.voiced_run == 0 {
@@ -318,9 +453,9 @@ impl Endpointer {
     }
 }
 
-impl Vad for Endpointer {
+impl<D: SpeechDetector> Vad for Endpointing<D> {
     fn push(&mut self, samples: &[f32], out: &mut Vec<EndpointEvent>) {
-        let hop = self.cfg.hop;
+        let hop = self.detector.hop().max(1);
         let mut rest = samples;
         if !self.pending.is_empty() {
             let need = hop - self.pending.len();
@@ -346,7 +481,7 @@ impl Vad for Endpointer {
     }
 
     fn name(&self) -> &'static str {
-        "opendive"
+        self.detector.name()
     }
 }
 
@@ -758,6 +893,61 @@ mod tests {
         assert!(voicing_strength(&noise, 40, 200) < 0.45);
         let c = pre(&cough(30, -20.0, &mut rng));
         assert!(voicing_strength(&c, 40, 200) < 0.45);
+    }
+
+    /// A detector with Silero's shape (512-sample hops at 16 kHz, a speech
+    /// probability per hop) drives the same endpointing: onset, hangover
+    /// and semantic hold are converted to its 32 ms hops.
+    #[test]
+    fn any_speech_detector_drives_the_endpointing() {
+        struct Scripted {
+            probs: Vec<f32>,
+            at: usize,
+        }
+        impl SpeechDetector for Scripted {
+            fn hop(&self) -> usize {
+                512
+            }
+            fn sample_rate(&self) -> u32 {
+                16_000
+            }
+            fn detect(&mut self, hop: &[f32]) -> f32 {
+                assert_eq!(hop.len(), 512);
+                let p = self.probs.get(self.at).copied().unwrap_or(0.0);
+                self.at += 1;
+                p
+            }
+            fn name(&self) -> &'static str {
+                "scripted"
+            }
+        }
+        // 3 quiet hops, 10 speech hops (one dip to 0.4 inside), then quiet.
+        let mut probs = vec![0.1, 0.2, 0.1];
+        probs.extend([0.9, 0.8, 0.95, 0.9, 0.4, 0.9, 0.9, 0.85, 0.9, 0.9]);
+        probs.extend(vec![0.05; 40]);
+        let timing = EndpointTiming::default(); // 60 / 300 / 700 / 60 ms
+        let mut ep = Endpointing::with_detector(Scripted { probs, at: 0 }, timing);
+        assert_eq!(ep.name(), "scripted");
+        let ev = run(&mut ep, &vec![0.0; 512 * 53], 1000);
+        // Onset needs 60 ms = 2 hops of 32 ms: it starts at hop 3.
+        assert_eq!(ev[0], EndpointEvent::SpeechStart { sample: 3 * 512 });
+        // Speech ends after hop 12; 300 ms = 10 hops of hangover.
+        assert_eq!(
+            ev[1],
+            EndpointEvent::Endpoint {
+                decided_at: 23 * 512,
+                speech_end: 13 * 512
+            }
+        );
+        assert_eq!(ev.len(), 2);
+        // The threshold is the endpointer's: above every probability the
+        // detector gives, nothing counts as speech.
+        let mut probs = vec![0.0; 3];
+        probs.extend([0.9; 10]);
+        probs.extend(vec![0.0; 40]);
+        let mut strict =
+            Endpointing::with_detector(Scripted { probs, at: 0 }, timing).with_threshold(0.95);
+        assert!(run(&mut strict, &vec![0.0; 512 * 53], 512).is_empty());
     }
 
     #[test]

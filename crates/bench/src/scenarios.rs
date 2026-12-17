@@ -16,7 +16,7 @@ use opendive_core::frame::BusyConfig;
 use opendive_core::gate::DenyAllGate;
 use opendive_core::keys::{Key, KeyCombo, Modifier, NamedKey};
 use opendive_core::runner::{BatchStatus, EngineConfig};
-use opendive_core::sovereignty::{AbortCause, RawInputEvent, RawInputKind};
+use opendive_core::sovereignty::{AbortCause, RawInputEvent, RawInputKind, SovereigntySignal};
 use opendive_core::telemetry::{Clock, ClockRecord, TurnClocks};
 use serde::Serialize;
 use tokio::time::Instant;
@@ -380,7 +380,11 @@ async fn kill_switch_run(run: u32, sim_cfg: &SimConfig) -> ClockRecord {
     rig.wait_frames(6 + u64::from(run % 5)).await;
     let held_before = rig.sim.os_held_keys().len() + rig.sim.os_held_buttons().len();
     let mut wd = rig.engine.watchdog();
-    assert!(wd.on_event(&esc(1_000_000_000)).is_none());
+    // The first Esc only hushes speech; the second aborts.
+    assert!(matches!(
+        wd.on_event(&esc(1_000_000_000)),
+        Some(SovereigntySignal::Hush)
+    ));
     let t0 = std::time::Instant::now();
     let signal = wd.on_event(&esc(1_150_000_000));
     let release = t0.elapsed();

@@ -406,6 +406,11 @@ impl Shell {
     }
 
     pub fn on_signal(&mut self, s: &SovereigntySignal) {
+        if matches!(s, SovereigntySignal::Hush) {
+            // One Esc only silences speech (done on the tap thread); it
+            // neither pauses nor stops the agent.
+            return;
+        }
         self.overlay.set_paused(true);
         match s {
             SovereigntySignal::Abort(_) => pill(
@@ -418,6 +423,7 @@ impl Shell {
                 PillMode::Paused,
                 "You took the mouse, so I let go. Choose Resume to continue.",
             ),
+            SovereigntySignal::Hush => {}
         }
     }
 }

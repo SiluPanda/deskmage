@@ -12,7 +12,10 @@
 //! * [`privacy`] — type-enforced secure-field masking;
 //! * [`frame`] / [`events`] — dirty-tile diffing, busy-region suppression and
 //!   the event bus that drives `wait_for` / `expect`;
-//! * [`endpoint`] — noise-robust voice endpointing;
+//! * [`endpoint`] — noise-robust voice endpointing behind a pluggable
+//!   speech detector;
+//! * [`audio`] — real-time-safe playback and capture rings (instant
+//!   barge-in flush), PCM16 and resampling;
 //! * [`runner`] — the micro-batch runner;
 //! * [`protocol`] — the versioned NDJSON client protocol;
 //! * [`telemetry`] — 6-clock JSONL telemetry;
@@ -21,6 +24,7 @@
 #![forbid(unsafe_code)]
 
 pub mod action;
+pub mod audio;
 pub mod endpoint;
 pub mod events;
 pub mod firewall;

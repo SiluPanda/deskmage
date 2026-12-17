@@ -309,6 +309,9 @@ impl YieldControl {
 pub enum SovereigntySignal {
     Abort(KillRecord),
     Yield,
+    /// A single physical Esc: stop speaking now (barge-in). The second Esc
+    /// of a pair is an [`Abort`](Self::Abort) instead, which hushes too.
+    Hush,
 }
 
 /// The watchdog: owns the detectors; the platform tap calls
@@ -345,6 +348,17 @@ impl HumanSovereignty {
                 self.kill.panic(AbortCause::DoubleEscape),
             ));
         }
+        if !ev.synthetic
+            && matches!(
+                ev.kind,
+                RawInputKind::KeyDown {
+                    key: Key::Named(NamedKey::Escape),
+                    autorepeat: false,
+                }
+            )
+        {
+            return Some(SovereigntySignal::Hush);
+        }
         if !self.pointer_active.load(Ordering::SeqCst) || ev.synthetic {
             // Keep the detector warm but never yield when we are not driving
             // the pointer (background mode needs no handover).
@@ -379,6 +393,31 @@ mod tests {
         }
     }
     const ESC: Key = Key::Named(NamedKey::Escape);
+
+    #[test]
+    fn a_single_physical_esc_hushes_and_the_second_aborts() {
+        let (_rec, _input, kill, yield_ctl, pointer) = rig();
+        let mut hs = HumanSovereignty::new(SovereigntyConfig::default(), kill, yield_ctl, pointer);
+        assert!(matches!(
+            hs.on_event(&key(ESC, 0, false)),
+            Some(SovereigntySignal::Hush)
+        ));
+        assert!(matches!(
+            hs.on_event(&key(ESC, 100, false)),
+            Some(SovereigntySignal::Abort(_))
+        ));
+        // The agent's own Escs and autorepeat never hush.
+        assert!(hs.on_event(&key(ESC, 5_000, true)).is_none());
+        let held = RawInputEvent {
+            kind: RawInputKind::KeyDown {
+                key: ESC,
+                autorepeat: true,
+            },
+            at_ns: 6_000_000_000,
+            synthetic: false,
+        };
+        assert!(hs.on_event(&held).is_none());
+    }
 
     #[test]
     fn double_escape_rules() {
@@ -544,7 +583,12 @@ mod tests {
             .unwrap();
         let token = kill.token();
         let mut hs = HumanSovereignty::new(SovereigntyConfig::default(), kill.clone(), y, p);
-        assert!(hs.on_event(&key(ESC, 0, false)).is_none());
+        // The first Esc only hushes speech; nothing is released yet.
+        assert!(matches!(
+            hs.on_event(&key(ESC, 0, false)),
+            Some(SovereigntySignal::Hush)
+        ));
+        assert!(!kill.is_latched());
         let t0 = Instant::now();
         let Some(SovereigntySignal::Abort(rec_)) = hs.on_event(&key(ESC, 120, false)) else {
             panic!("no abort")
@@ -632,7 +676,8 @@ mod tests {
             prop_assert!(!kill.is_latched());
             prop_assert!(!y.is_yielded());
             let t0 = t + 10_000;
-            prop_assert!(hs.on_event(&key(ESC, t0, false)).is_none());
+            prop_assert!(matches!(hs.on_event(&key(ESC, t0, false)), Some(SovereigntySignal::Hush)));
+            prop_assert!(!kill.is_latched());
             prop_assert!(matches!(hs.on_event(&key(ESC, t0 + 200, false)), Some(SovereigntySignal::Abort(_))));
         }
     }

@@ -24,7 +24,7 @@ use opendive_core::runner::{
 };
 use opendive_core::snapshot::Snapshot;
 use opendive_core::snapshot::TokenError;
-use opendive_core::sovereignty::{AbortCause, RawInputEvent, RawInputKind};
+use opendive_core::sovereignty::{AbortCause, RawInputEvent, RawInputKind, SovereigntySignal};
 use opendive_core::telemetry::{Clock, TurnClocks};
 use opendive_core::token::ElementToken;
 use proptest::prelude::*;
@@ -519,7 +519,11 @@ async fn double_escape_mid_drag_releases_everything_and_latches() {
     assert!(r.sim.os_held_keys().contains(&Key::Modifier(Modifier::Alt)));
 
     let mut watchdog = r.engine.watchdog();
-    assert!(watchdog.on_event(&esc(1_000_000_000)).is_none());
+    // The first Esc only hushes speech; the second aborts.
+    assert!(matches!(
+        watchdog.on_event(&esc(1_000_000_000)),
+        Some(SovereigntySignal::Hush)
+    ));
     assert!(watchdog.on_event(&esc(1_200_000_000)).is_some());
     // Released synchronously inside the event handler, before any await.
     assert!(
