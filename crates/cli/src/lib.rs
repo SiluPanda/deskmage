@@ -13,6 +13,7 @@ pub mod models;
 #[cfg(target_os = "macos")]
 pub mod native;
 pub mod playbook;
+pub mod task;
 pub mod voice;
 
 use opendive_core::action::ExecMode;

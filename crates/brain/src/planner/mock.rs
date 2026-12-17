@@ -271,3 +271,107 @@ impl MockStream {
         tokio::time::timeout(within, wait).await.is_ok()
     }
 }
+
+/// A planner that answers from a function, streaming the reply line by
+/// line as a provider would: for tests and simulations. It keeps every
+/// request it is sent.
+pub struct ScriptedPlanner {
+    model: String,
+    answer: Box<Answer>,
+    requests: std::sync::Mutex<Vec<super::PlanRequest>>,
+}
+
+type Answer = dyn Fn(&super::PlanRequest) -> Result<String, super::PlannerError> + Send + Sync;
+
+impl ScriptedPlanner {
+    pub fn new(
+        model: &str,
+        answer: impl Fn(&super::PlanRequest) -> Result<String, super::PlannerError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        ScriptedPlanner {
+            model: model.into(),
+            answer: Box::new(answer),
+            requests: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// One reply per request, in order; past the last, an error.
+    pub fn replies<S: Into<String>>(model: &str, replies: impl IntoIterator<Item = S>) -> Self {
+        let replies: Vec<String> = replies.into_iter().map(Into::into).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        Self::new(model, move |_| {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            replies.get(i).cloned().ok_or_else(|| {
+                super::PlannerError::Protocol(format!("no reply scripted for request {}", i + 1))
+            })
+        })
+    }
+
+    /// The requests so far, oldest first.
+    pub fn requests(&self) -> Vec<super::PlanRequest> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+impl super::Planner for ScriptedPlanner {
+    fn name(&self) -> &'static str {
+        "scripted"
+    }
+
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    fn plan<'a>(&'a self, req: &'a super::PlanRequest) -> super::PlanFuture<'a> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(req.clone());
+        let answer = (self.answer)(req);
+        let model = self.model.clone();
+        // About four characters a token, as the accounting needs a count.
+        let chars: usize = req.system.len()
+            + req
+                .turns
+                .iter()
+                .map(|t| match t {
+                    super::Turn::User(parts) => super::joined_text(parts).len(),
+                    super::Turn::Assistant(r) => r.text.len(),
+                })
+                .sum::<usize>();
+        let input = (chars / 4) as u64;
+        Box::pin(async move {
+            let text = answer?;
+            Ok(super::spawn_reply(
+                std::time::Instant::now(),
+                super::http::Redact::new(None),
+                move |mut sink| async move {
+                    for line in text.split_inclusive('\n') {
+                        if !sink.push(line).await {
+                            return Ok(sink.outcome(
+                                super::StopReason::Abandoned,
+                                super::Usage::default(),
+                                model,
+                                None,
+                            ));
+                        }
+                    }
+                    let output = (text.len() / 4) as u64;
+                    let usage = super::Usage {
+                        input_tokens: input,
+                        output_tokens: output,
+                        cached_tokens: 0,
+                        total_tokens: input + output,
+                    };
+                    Ok(sink.outcome(super::StopReason::Done, usage, model, None))
+                },
+            ))
+        })
+    }
+}

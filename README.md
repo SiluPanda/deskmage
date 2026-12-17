@@ -40,7 +40,7 @@ Python and no Electron.
 |---|---|
 | `opendive-core` | **Phase 0 complete.** Everything that decides or acts on the screen: the protocol v1.1 state machine, the micro-batch runner and the safety layer. See [Inside opendive-core](#inside-opendive-core). |
 | `opendive-bench` | **Phase 0 complete.** A deterministic simulated desktop and synthetic audio. It runs the 6-clock benchmark that writes [BENCHMARKS.md](BENCHMARKS.md). |
-| `opendive-cli` | **Working.** The `opendive` binary: `doctor`, `check`, `firewall`, `run`, `daemon`, `voice`, `models`, `decide`, `playbook`, and `mcp`, an MCP server in front of the daemon. `daemon`, `run` and `voice` drive this Mac (or, with `--sim`, the simulated desktop). |
+| `opendive-cli` | **Working.** The `opendive` binary: `doctor`, `check`, `firewall`, `run`, `task`, `daemon`, `voice`, `models`, `decide`, `playbook`, and `mcp`, an MCP server in front of the daemon. `daemon`, `run`, `task` and `voice` drive this Mac (or, with `--sim`, the simulated desktop). |
 | `opendive-brain` | **Phase 2.** The Tier 0 grammar turns 33 kinds of command ("scroll down a lot", "new tab", "open github.com", "press command shift t") into actions in microseconds, with no model call. It also tells a partial transcript whether to keep listening. A streaming plan parser runs each action the moment its JSON object closes, and is chunking-invariant (property-tested). Streaming turn-based planners: OpenAI, Anthropic, Gemini, Ollama, and any OpenAI-compatible server. Live model clients: `gemini-4-live` (BidiGenerateContent, with session resumption, GoAway handling and context compression) and `gpt-realtime-2.1`. The voice session joins a live model to the engine: barge-in, tool calls with masked screenshots, and instant commands that run once. A [SKILL.md](https://agentskills.io/specification) loader with progressive disclosure, which never reads outside a skill's directory. Phase 3: local grounding models (Deixis, Holo) that find described targets on the masked screen, behind llama.cpp's server, from a catalog of pinned models that are downloaded only on request. A 1-pass decision gate: bounded questions answered by one forward pass, with exact probabilities from log-probabilities (llama.cpp, Ollama, LM Studio, vLLM), the System One API (TypeSafe's Jev, llama.cpp's decision models) or OpenAI's Decisions API, and per-question temperature calibration (ECE, Brier, log loss). Advisor escalation to a frontier model, only when a task is stuck, within a strict budget. |
 | `opendive-platform-macos` | **Phase 2, tested on real macOS.** The Swift 6.3 bridge. Accessibility snapshots and semantic actions. Input scoped to one app and tagged as synthetic. The event-tap kill switch and mouse yield. ScreenCaptureKit capture that blacks out secure fields before the pixels leave it. Vision OCR. The click-through overlay with its review card. Voice audio through VoiceProcessingIO (echo cancellation, noise suppression), with playback that a barge-in silences. The keychain, read-only, for API keys. |
 | `opendive-cdp` | **Phase 2, tested on Chrome 159.** A live DevTools client and page backend: accessibility snapshots, hit-tested trusted clicks, text input, and keys (Return, Tab, shortcuts) as DevTools key events, never OS input. A browser-wide backend follows the tab the user is looking at; its refs name their tab, and a tab switch voids them. Page events void refs in wire order, before any reply that came after them is handled. It attaches only to a validated loopback endpoint the user turned on, or to a disposable headless Chrome that it launches with a temporary profile. |
@@ -62,6 +62,9 @@ Python and no Electron.
 - Playbooks ("muscle memory"): a task recorded from the batches that ran, replayed
   with new values and no model, through the firewall, and handed back when the screen
   drifts.
+- Tasks: a request in words goes down the cascade (a playbook, else a planner's turns),
+  its "done" checked in one pass, an advisor woken only when it is stuck, and a drifted
+  playbook healed by what the planner did.
 - Shadow tools: files and data handled directly in a workspace folder, confined to it
   (and, for shell commands, by the macOS sandbox), with undo.
 
@@ -163,6 +166,42 @@ brew install llama.cpp                                # provides llama-server
   point is acted on at its centre. The firewall judges the description as it judges a
   label. A model that says the target is not there is believed: the step fails rather
   than guessing.
+
+### A task, down the cascade
+
+`opendive task` carries out a request in words, and goes only as far down the cascade as
+it must.
+
+```sh
+# Claude plans (its key from the keychain or $ANTHROPIC_API_KEY, or `ant auth login`).
+# A local model checks each "done". Another model gives advice, only when it is stuck.
+./target/release/opendive task "find my Q4 revenue deck note" --record \
+    --planner anthropic \
+    --decider logprob --decider-url http://127.0.0.1:8080/v1 --decider-model MODEL \
+    --advisor openai --advisor-model MODEL
+# The playbook it kept does the next one with no model.
+./target/release/opendive task "find my Trip ideas note"
+```
+
+1. **A playbook first.** One whose trigger matches, and that starts where the screen is,
+   replays with no model.
+2. **The planner, where it must.** It reads the masked screen and its accessibility
+   outline, and streams a micro-batch: each action runs as its line arrives. Each turn,
+   the batch's result and the fresh screen go back. Where a playbook drifted, the planner
+   goes on from there, and what it does heals the playbook (its next version). With
+   `--record`, a clean run is kept as a new playbook.
+3. **"Done" is checked.** With `--decider`, one pass over the screen confirms it. A
+   "done" the screen does not show goes back to the planner.
+4. **Advice only when stuck.** With `--advisor`, a frontier model is asked when one
+   target fails twice, two batches change nothing, or a "done" is not borne out: at most
+   twice a task, within 40,000 tokens. Then the task stops and says why.
+5. **The user's word is final.** A step the user declines ends the task: the planner is
+   not asked to find another way. Esc×2 and Ctrl-C stop it at once, the planner's
+   request included.
+
+Planners: `anthropic`, `openai`, `gemini`, `ollama`, or `compat` (any OpenAI-compatible
+server). The command bar (⌃⌥Space) replays playbooks too: a request no instant command
+covers runs the playbook that matches it, with no model.
 
 ### Muscle memory
 

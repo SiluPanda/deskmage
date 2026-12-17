@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
+use super::replay::{Replay, ReplayOutcome};
 use super::template::Args;
 use super::trigger::match_trigger;
 use super::{Playbook, StartsIn, Stats, is_slug};
@@ -170,6 +171,31 @@ impl PlaybookStore {
     pub fn update_stats(&self, name: &str, f: impl FnOnce(&mut Stats)) -> Result<(), StoreError> {
         let mut p = self.load(name)?;
         f(&mut p.stats);
+        self.save(&p).map(|_| ())
+    }
+
+    /// Count a replay in its playbook's numbers (if that version is still
+    /// the one stored).
+    pub fn count(&self, rep: &Replay) -> Result<(), StoreError> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let ms = rep.elapsed.as_secs_f64() * 1000.0;
+        let mut p = self.load(&rep.playbook)?;
+        if p.version != rep.version {
+            return Ok(());
+        }
+        let s = &mut p.stats;
+        s.runs += 1;
+        s.last_run_unix = Some(now);
+        match &rep.outcome {
+            ReplayOutcome::Completed => {
+                s.completed += 1;
+                s.last_replay_ms = Some(ms);
+            }
+            ReplayOutcome::Drifted(_) => s.drifted += 1,
+            _ => {}
+        }
         self.save(&p).map(|_| ())
     }
 

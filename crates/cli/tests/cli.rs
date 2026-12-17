@@ -21,7 +21,7 @@ const PLAN: &str = r#"[
 /// Tests never drive the real desktop: `daemon`, `run` and `voice` must
 /// be simulated (`--sim`) or confined to a test app (`--scope-pid`).
 fn assert_contained(args: &[&str]) {
-    let drives = matches!(args.first(), Some(&"daemon" | &"run" | &"voice"))
+    let drives = matches!(args.first(), Some(&"daemon" | &"run" | &"voice" | &"task"))
         || args.starts_with(&["playbook", "run"]);
     if drives {
         assert!(
@@ -509,6 +509,10 @@ fn tests_cannot_start_opendive_on_the_real_desktop() {
     let refused = std::panic::catch_unwind(|| assert_contained(&["daemon"]));
     assert!(refused.is_err());
     assert!(std::panic::catch_unwind(|| assert_contained(&["run", "--no-capture"])).is_err());
+    assert!(std::panic::catch_unwind(|| assert_contained(&["task", "open my notes"])).is_err());
+    assert!(
+        std::panic::catch_unwind(|| assert_contained(&["playbook", "run", "find-note"])).is_err()
+    );
     assert_contained(&["daemon", "--sim", "--socket", "/x"]);
     assert_contained(&["run", "--scope-pid", "42"]);
     assert_contained(&["doctor"]);
@@ -673,4 +677,120 @@ fn run_sim_records_a_playbook_that_replays_with_new_values() {
     let out = opendive_env(&["playbook", "remove", "find-note"], "", &env);
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert!(!dir.path().join("find-note.json").exists());
+}
+
+/// A compatible server's streamed reply.
+async fn stream_reply(req: opendive_brain::planner::mock::MockRequest, reply: &str) {
+    let mut s = req.stream(200, "text/event-stream").await;
+    let chunk = |v: Value| format!("data: {v}\n\n");
+    s.send(&chunk(json!({"model": "plan-test", "choices": [
+        {"index": 0, "delta": {"content": reply}, "finish_reason": null}
+    ]})))
+    .await;
+    s.send(&chunk(
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+    ))
+    .await;
+    s.send(&chunk(json!({"choices": [], "usage": {
+        "prompt_tokens": 1200, "completion_tokens": 80, "total_tokens": 1280
+    }})))
+    .await;
+    s.send("data: [DONE]\n\n").await;
+    s.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_sim_plans_keeps_a_playbook_and_the_next_task_needs_no_model() {
+    use opendive_brain::planner::mock::MockHttp;
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = MockHttp::start().await;
+    let url = server.url("/v1");
+    let args = [
+        "task",
+        "--sim",
+        "--record",
+        "--no-screenshots",
+        "--planner",
+        "compat",
+        "--planner-url",
+        &url,
+        "--planner-model",
+        "plan-test",
+        "find my Groceries note",
+    ];
+    assert_contained(&args);
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_opendive"))
+        .args(args)
+        .env("OPENDIVE_PLAYBOOKS", dir.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let req = server.request().await;
+    assert_eq!(req.path, "/v1/chat/completions");
+    let sent = req.body["messages"].to_string();
+    assert!(sent.contains("Task: find my Groceries note"), "{sent}");
+    assert!(
+        sent.contains("search_field"),
+        "the screen goes along: {sent}"
+    );
+    stream_reply(
+        req,
+        concat!(
+            "Searching.\n",
+            r#"{"op": "focus_or_click", "target": {"label": "Search", "role": "search_field"}}"#,
+            "\n",
+            r#"{"op": "type", "text": "Groceries", "clear_first": true}"#,
+            "\n",
+            r#"{"op": "key", "combo": "Return"}"#,
+            "\n",
+            r#"{"op": "wait_for", "any": [{"ax_changed": true}, {"frame_diff_pct": 1.5}], "timeout_ms": 1500}"#,
+            "\n",
+        ),
+    )
+    .await;
+    let req = server.request().await;
+    let sent = req.body["messages"].to_string();
+    assert!(sent.contains("The batch ended"), "{sent}");
+    stream_reply(req, "Done: the Groceries note is open").await;
+    let out = child.wait_with_output().await.unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["outcome"], "done", "{report}");
+    assert_eq!(report["usage"]["planner_calls"], 2);
+    assert_eq!(report["usage"]["input_tokens"], 2400);
+    assert_eq!(report["saved"]["saved"], "recorded", "{report}");
+    assert_eq!(report["saved"]["name"], "find-my-groceries-note");
+    let err = text(&out.stderr);
+    assert!(err.contains("opendive: planner, turn 1"), "{err}");
+    assert!(err.contains("opendive: “Searching.”"), "{err}");
+
+    // Next time, the playbook does it with no planner at all.
+    let out = opendive_env(
+        &["task", "--sim", "find my Trip ideas note"],
+        "",
+        &[("OPENDIVE_PLAYBOOKS", dir.path())],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["outcome"], "done", "{report}");
+    assert_eq!(report["playbook"]["name"], "find-my-groceries-note");
+    assert_eq!(report["usage"]["planner_calls"], 0);
+    assert!(
+        text(&out.stderr).contains("replaying playbook find-my-groceries-note"),
+        "{}",
+        text(&out.stderr)
+    );
+
+    // What it does not know, without a planner, it says so.
+    let out = opendive_env(
+        &["task", "--sim", "archive everything"],
+        "",
+        &[("OPENDIVE_PLAYBOOKS", dir.path())],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["outcome"], "gave_up", "{report}");
 }

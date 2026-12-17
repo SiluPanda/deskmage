@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use opendive_brain::instant::{Grammar, KeyStyle, Route, Tier0};
+use opendive_brain::task::{Task, TaskConfig, TaskOutcome};
 use opendive_cdp::browser::Browser;
 use opendive_cdp::discovery;
 use opendive_cdp::tabs::BrowserTabs;
@@ -31,6 +32,7 @@ use opendive_core::platform::{
     CaptureConfig, OverlayCommand, PillMode, PlatformAccessibility, PlatformCapture,
     PlatformOverlay, StreamHandle,
 };
+use opendive_core::playbook::PlaybookStore;
 use opendive_core::runner::{Engine, EngineConfig, EngineParts};
 use opendive_core::shadow::ShadowTools;
 use opendive_core::snapshot::{AppContext, ElementSource};
@@ -316,7 +318,8 @@ async fn session<T>(
         .map_err(|e| format!("the kill switch could not be armed: {e}"))?;
     let quit = CancellationToken::new();
     let shell = tokio::spawn(shell(
-        Shell::new(engine.clone(), overlay.clone(), quit.clone()),
+        Shell::new(engine.clone(), overlay.clone(), quit.clone())
+            .with_playbooks(PlaybookStore::default_dir().map(PlaybookStore::new)),
         events,
         signals,
     ));
@@ -426,6 +429,8 @@ pub struct Shell {
     /// A command runs once the bar is gone and the user's app has the
     /// keys again: `Command` arrives just before `CommandBarHidden`.
     submitted: Option<String>,
+    /// Where a command no instant one covers finds a playbook.
+    playbooks: Option<Arc<PlaybookStore>>,
 }
 
 impl Shell {
@@ -436,7 +441,15 @@ impl Shell {
             tier0: Arc::new(Mutex::new(Tier0::new(Grammar::new(KeyStyle::Mac)))),
             quit,
             submitted: None,
+            playbooks: None,
         }
+    }
+
+    /// Commands no instant one covers replay a playbook from `store` that
+    /// matches them (with no model: the bar has no planner).
+    pub fn with_playbooks(mut self, store: Option<PlaybookStore>) -> Self {
+        self.playbooks = store.map(Arc::new);
+        self
     }
 
     /// Handle one overlay event. A command that starts running is
@@ -465,6 +478,7 @@ impl Shell {
                     self.engine.clone(),
                     self.overlay.clone(),
                     self.tier0.clone(),
+                    self.playbooks.clone(),
                     text,
                 )));
             }
@@ -509,6 +523,7 @@ async fn run_command(
     engine: Arc<Engine>,
     overlay: Arc<MacOverlay>,
     tier0: Arc<Mutex<Tier0>>,
+    playbooks: Option<Arc<PlaybookStore>>,
     text: String,
 ) {
     let route = tier0.lock().unwrap_or_else(|e| e.into_inner()).route(&text);
@@ -549,13 +564,69 @@ async fn run_command(
             pill(&overlay, PillMode::Paused, "Paused");
         }
         Route::Resume => resume(&engine, &overlay),
-        Route::Planner => pill(
-            &overlay,
+        Route::Planner => {
+            let replayed = match playbooks {
+                Some(store) => replay_playbook(&engine, &store, &text).await,
+                None => BarReplay::NoPlaybook,
+            };
+            match replayed {
+                BarReplay::Show(mode, line) => pill(&overlay, mode, line),
+                // A stop shows its own pill.
+                BarReplay::Stopped => {}
+                BarReplay::NoPlaybook => pill(
+                    &overlay,
+                    PillMode::Idle,
+                    format!(
+                        "No instant command or playbook does “{text}” yet: teach it once with \
+                         `opendive task --planner … --record`. Try “scroll down”, “new tab” or \
+                         “open github.com”."
+                    ),
+                ),
+            }
+        }
+    }
+}
+
+/// How a command bar request went with the playbooks.
+#[derive(Debug, PartialEq)]
+enum BarReplay {
+    NoPlaybook,
+    Show(PillMode, String),
+    Stopped,
+}
+
+/// Replay the playbook `text` asks for, if one does: what to show then.
+async fn replay_playbook(engine: &Engine, store: &PlaybookStore, text: &str) -> BarReplay {
+    let cfg = TaskConfig {
+        screenshots: None,
+        ..TaskConfig::default()
+    };
+    let secrets = crate::task::secrets_from(std::env::vars());
+    let report = Task {
+        store: Some(store),
+        ..Task::new(engine, &cfg, &secrets)
+    }
+    .run(text)
+    .await;
+    let Some(run) = &report.playbook else {
+        return BarReplay::NoPlaybook;
+    };
+    let name = &run.name;
+    match &report.outcome {
+        TaskOutcome::Done { .. } => {
+            BarReplay::Show(PillMode::Idle, format!("“{text}”: done by playbook {name}"))
+        }
+        TaskOutcome::Stopped { .. } => BarReplay::Stopped,
+        TaskOutcome::Denied { .. } => BarReplay::Show(
             PillMode::Idle,
-            format!(
-                "“{text}” needs the planner (Phase 2). Try “scroll down”, “new tab” or “open github.com”."
-            ),
+            format!("“{text}”: stopped where you declined a step"),
         ),
+        TaskOutcome::GaveUp { reason }
+        | TaskOutcome::Stuck { reason }
+        | TaskOutcome::Failed { error: reason } => {
+            BarReplay::Show(PillMode::Stopped, format!("“{text}”: {reason}"))
+        }
+        other => BarReplay::Show(PillMode::Stopped, format!("“{text}”: {other:?}")),
     }
 }
 
@@ -636,7 +707,7 @@ mod tests {
             .unwrap();
         assert!(!rig.sim.sheet_open());
 
-        // Anything bigger is for the planner: nothing is done.
+        // Anything bigger, with no playbook for it: nothing is done.
         sh.on_event(OverlayEvent::Command("share the note with Ada".into()));
         sh.on_event(OverlayEvent::CommandBarHidden)
             .unwrap()
@@ -690,5 +761,91 @@ mod tests {
             dirs.iter()
                 .all(|d| d.starts_with("/Users/x/Library/Application Support"))
         );
+    }
+
+    /// A command no instant one covers replays the playbook it matches,
+    /// with no model.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_command_bar_replays_a_playbook_for_what_it_does_not_know() {
+        use opendive_bench::rig::Rig;
+        use opendive_bench::sim::SimConfig;
+        use opendive_core::action::Target;
+        use opendive_core::playbook::Recorder;
+
+        let mut rig = Rig::basic(SimConfig::default());
+        rig.start_frames();
+        rig.wait_frames(2).await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = PlaybookStore::new(dir.path());
+        let mut rec = Recorder::new("open my trip ideas");
+        let b = Batch {
+            id: None,
+            mode: ExecMode::Background,
+            actions: vec![opendive_core::action::Action::Press {
+                target: Target::label_role("Trip ideas", "row"),
+            }],
+        };
+        let before = rig.engine.observe().await.unwrap();
+        let res = rig.engine.run_batch(b.clone(), None, None).await;
+        assert!(res.is_completed(), "{:?}", res.status);
+        let after = rig.engine.observe().await.unwrap();
+        rec.batch(&b, &res, Some(before), Some(after));
+        store.save(&rec.finish("trip").unwrap()).unwrap();
+
+        // Another note is selected; the bar asks for the trip ideas.
+        let groceries = Batch {
+            id: None,
+            mode: ExecMode::Background,
+            actions: vec![opendive_core::action::Action::Press {
+                target: Target::label_role("Groceries", "row"),
+            }],
+        };
+        assert!(
+            rig.engine
+                .run_batch(groceries, None, None)
+                .await
+                .is_completed()
+        );
+        assert_eq!(rig.sim.selected_title().as_deref(), Some("Groceries"));
+        assert_eq!(
+            replay_playbook(&rig.engine, &store, "open my trip ideas").await,
+            BarReplay::Show(
+                PillMode::Idle,
+                "“open my trip ideas”: done by playbook trip".into()
+            )
+        );
+        assert_eq!(rig.sim.selected_title().as_deref(), Some("Trip ideas"));
+        assert_eq!(
+            replay_playbook(&rig.engine, &store, "share the note with Ada").await,
+            BarReplay::NoPlaybook
+        );
+
+        // Through the bar itself.
+        let quit = CancellationToken::new();
+        let mut sh = Shell::new(rig.engine.clone(), MacOverlay::shared(), quit)
+            .with_playbooks(Some(PlaybookStore::new(dir.path())));
+        assert!(
+            rig.engine
+                .run_batch(
+                    Batch {
+                        id: None,
+                        mode: ExecMode::Background,
+                        actions: vec![opendive_core::action::Action::Press {
+                            target: Target::label_role("Groceries", "row"),
+                        }],
+                    },
+                    None,
+                    None
+                )
+                .await
+                .is_completed()
+        );
+        sh.on_event(OverlayEvent::Command("Open my trip ideas".into()));
+        sh.on_event(OverlayEvent::CommandBarHidden)
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(rig.sim.selected_title().as_deref(), Some("Trip ideas"));
+        assert_eq!(store.load("trip").unwrap().stats.completed, 2);
     }
 }

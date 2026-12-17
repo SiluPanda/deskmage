@@ -4,9 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use opendive_core::action::Batch;
-use opendive_core::playbook::{
-    Args, Playbook, PlaybookStore, Recorder, Replay, ReplayOutcome, replay,
-};
+use opendive_core::playbook::{Args, Playbook, PlaybookStore, Recorder, Replay, replay};
 use opendive_core::runner::{BatchCancel, BatchResult, Engine};
 
 /// Secrets come from the environment, never the command line (where
@@ -95,23 +93,7 @@ pub async fn run(
     let rep = replay(engine, book, args, None, cancel)
         .await
         .map_err(|e| format!("{}: {e}", book.name))?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let ms = rep.elapsed.as_secs_f64() * 1000.0;
-    let counted = store.update_stats(&book.name, |s| {
-        s.runs += 1;
-        s.last_run_unix = Some(now);
-        match &rep.outcome {
-            ReplayOutcome::Completed => {
-                s.completed += 1;
-                s.last_replay_ms = Some(ms);
-            }
-            ReplayOutcome::Drifted(_) => s.drifted += 1,
-            _ => {}
-        }
-    });
-    if let Err(e) = counted {
+    if let Err(e) = store.count(&rep) {
         eprintln!("opendive: could not count the run: {e}");
     }
     Ok(rep)

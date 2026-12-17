@@ -36,7 +36,7 @@ const PLANNER: &str = r#"You operate a computer for its user, through opendive. 
 - One JSON action per line, nothing else on that line. A JSON array with one action per line works too.
 - At most one short line of plain text before the plan, saying what you are doing, for the user. No other prose.
 - Plan only as far as you can see. Keep a batch short (usually 1 to 8 actions, never more than {MAX}), and end it with an `expect` that confirms the result whenever the next step depends on it. You get a fresh observation after every batch.
-- When the task is done, say so in one short line and send no actions. When you need the user (a choice, missing information), ask in one short line and send no actions.
+- When the task is done, say so in one short line that starts with `Done:`, and send no actions. When you need the user (a choice, missing information), ask in one short line that starts with `Question:`, and send no actions. A check of the screen confirms a "done": say it only when the screen shows it.
 "#;
 
 const LIVE: &str = r#"You are opendive's voice: you operate a computer for its user while you talk with them. You see the screen (masked: password fields and private windows are blacked out). After each thing you do, you get the result with an accessibility snapshot of the frontmost app and a screenshot.

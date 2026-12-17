@@ -1,0 +1,1450 @@
+//! A task: a request in words, carried out on the computer.
+//!
+//! The request goes down the cascade only as far as it must:
+//!
+//! 1. **Muscle memory.** A playbook whose trigger matches the request,
+//!    and that starts where the screen is, replays with no model
+//!    ([`opendive_core::playbook`]). Its own checks verify each batch.
+//! 2. **The planner.** A turn-based model reads the masked screen and
+//!    streams a micro-batch; each action runs the moment its line closes
+//!    ([`stream_plan`]). The batch's result and the fresh screen go back,
+//!    turn after turn, until the planner says the task is done. When a
+//!    playbook drifted, the planner takes over where it stopped, and what
+//!    it does heals the playbook. A clean run can be kept as a new one.
+//! 3. **The check, and advice.** A "done" is checked by the decision gate
+//!    in one pass against the screen. A planner that is stuck (one target
+//!    failing again, batches that change nothing, a "done" the screen does
+//!    not show) gets advice from a frontier model, within a strict budget
+//!    per task ([`crate::advisor`]).
+//!
+//! This module only decides what to try next. Whether a step may run is
+//! the engine's call: every step, replayed or planned, passes the
+//! firewall. A step the user declines ends the task, in code: the planner
+//! is not given the chance to try another way.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use opendive_core::action::{Action, Batch, ExecMode, MAX_BATCH_LEN, Target};
+use opendive_core::decide::{Choice, DecisionGate, Question, QuestionKind};
+use opendive_core::playbook::{
+    Args, Drift, Playbook, PlaybookStore, Recorder, Replay, ReplayOutcome, replay, slug_of,
+};
+use opendive_core::runner::{
+    BatchCancel, BatchEvent, BatchResult, BatchStatus, Engine, StepOutcome,
+};
+use opendive_core::snapshot::{Snapshot, diff};
+use opendive_core::sovereignty::AbortCause;
+use serde::Serialize;
+use tokio::sync::{mpsc, watch};
+
+use crate::advisor::{
+    AdviceRequest, Advisor, Escalate, Escalation, EscalationPolicy, Signal, Stuck,
+};
+use crate::live::Attachment;
+use crate::planner::{
+    Part, PlanRequest, PlanTurn, Planner, Reply, StopReason, Turn, TurnError, Usage, prompt,
+    stream_plan,
+};
+use crate::stream::PumpError;
+use crate::voice::JpegOptions;
+use crate::voice::tools::batch_response;
+
+#[cfg(test)]
+mod tests;
+
+/// The answer a "done" check is asked about.
+const DONE: &str = "done";
+
+/// How a task runs.
+#[derive(Clone, Debug)]
+pub struct TaskConfig {
+    /// How the planner's batches run.
+    pub mode: ExecMode,
+    /// Planner turns before the task is given up.
+    pub max_turns: u32,
+    /// The longest planner reply, in tokens.
+    pub max_tokens: u32,
+    /// Masked screenshots sent with each turn (`None`: the outline only).
+    pub screenshots: Option<JpegOptions>,
+    /// A "done" stands when the gate gives it at least this probability.
+    pub done_threshold: f64,
+    pub escalation: EscalationPolicy,
+    /// Keep a clean planner run as a playbook of this name (empty: named
+    /// after the request). A drifted playbook is healed either way.
+    pub record: Option<String>,
+    /// Appended to the planner's instructions (a skills index).
+    pub instructions: Option<String>,
+}
+
+impl Default for TaskConfig {
+    fn default() -> Self {
+        TaskConfig {
+            mode: ExecMode::Background,
+            max_turns: 12,
+            max_tokens: 4096,
+            screenshots: Some(JpegOptions::default()),
+            done_threshold: 0.5,
+            escalation: EscalationPolicy::default(),
+            record: None,
+            instructions: None,
+        }
+    }
+}
+
+/// Stops a task: its running batch at once, and the planner's request.
+#[derive(Clone, Debug)]
+pub struct TaskStop {
+    batch: BatchCancel,
+    tx: Arc<watch::Sender<Option<AbortCause>>>,
+}
+
+impl Default for TaskStop {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TaskStop {
+    pub fn new() -> Self {
+        TaskStop {
+            batch: BatchCancel::new(),
+            tx: Arc::new(watch::channel(None).0),
+        }
+    }
+
+    /// Stop the task. The first cause wins.
+    pub fn stop(&self, cause: AbortCause) {
+        self.batch.cancel(cause);
+        self.tx.send_if_modified(|c| {
+            let first = c.is_none();
+            if first {
+                *c = Some(cause);
+            }
+            first
+        });
+    }
+
+    pub fn cause(&self) -> Option<AbortCause> {
+        self.batch.cause()
+    }
+
+    /// The handle the task's batches run with (a stop reaches them all).
+    pub fn batch_cancel(&self) -> BatchCancel {
+        self.batch.clone()
+    }
+
+    async fn stopped(rx: &mut watch::Receiver<Option<AbortCause>>) {
+        let _ = rx.wait_for(Option::is_some).await;
+    }
+}
+
+/// What the user sees of a task as it goes.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "progress", rename_all = "snake_case")]
+pub enum Progress {
+    /// A playbook is replaying.
+    Playbook { name: String },
+    /// The planner is asked (turn 1, 2, …).
+    Planning { turn: u32 },
+    /// A line the planner wrote for the user.
+    Note { text: String },
+    /// The decision gate is checking a "done".
+    Checking,
+    /// The advisor is asked.
+    Advising { why: String },
+    /// A playbook was written.
+    Saved { name: String, version: u32 },
+}
+
+/// How a task ended.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum TaskOutcome {
+    Done {
+        summary: String,
+    },
+    /// The planner says it is done; the check does not see it, and the
+    /// advice budget is spent. The user should look.
+    Unconfirmed {
+        summary: String,
+        p_done: f64,
+    },
+    /// The planner needs the user: a choice, or something only they know.
+    NeedsUser {
+        question: String,
+    },
+    /// The user declined a step: the task ends there. `turn` 0 is the
+    /// playbook's replay (its step); others are the planner's turns (the
+    /// step in that turn's batch).
+    Denied {
+        turn: u32,
+        step: usize,
+    },
+    Stopped {
+        cause: AbortCause,
+    },
+    /// Stuck, with the advice budget spent.
+    Stuck {
+        reason: String,
+    },
+    GaveUp {
+        reason: String,
+    },
+    /// The planner declined the task.
+    Refused {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        category: Option<String>,
+    },
+    Failed {
+        error: String,
+    },
+}
+
+/// The playbook tried first.
+#[derive(Clone, Debug, Serialize)]
+pub struct PlaybookRun {
+    pub name: String,
+    pub version: u32,
+    pub trigger: String,
+    /// Why it was not replayed (or not to the end).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay: Option<Replay>,
+}
+
+/// One planner turn.
+#[derive(Clone, Debug, Serialize)]
+pub struct TurnReport {
+    pub turn: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// What the planner wrote besides actions.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    /// Actions it handed to the engine.
+    pub actions: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch: Option<BatchResult>,
+    /// Why the plan stopped short, when it did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_text_ms: Option<f64>,
+    pub elapsed_ms: f64,
+}
+
+/// The decision gate's view of a "done".
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct DoneCheck {
+    /// The probability that the screen shows the goal reached (absent
+    /// when the gate did not answer: a "done" is then taken as said).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p_done: Option<f64>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    pub calibrated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub elapsed_ms: f64,
+}
+
+/// Advice the task got.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AdviceReport {
+    pub why: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub tokens: u64,
+    pub elapsed_ms: f64,
+}
+
+/// A playbook written from the task.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "saved", rename_all = "snake_case")]
+pub enum Saved {
+    Recorded { name: String, version: u32 },
+    Healed { name: String, version: u32 },
+    Skipped { reason: String },
+}
+
+/// What models the task used.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct TaskUsage {
+    pub planner_calls: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub gate_calls: u32,
+    pub advisor_calls: u32,
+    pub advisor_tokens: u64,
+}
+
+impl TaskUsage {
+    fn planner(&mut self, u: &Usage) {
+        self.planner_calls += 1;
+        self.input_tokens += u.input_tokens;
+        self.output_tokens += u.output_tokens;
+        self.cached_tokens += u.cached_tokens;
+    }
+
+    /// Tokens of every kind, the advisor's included.
+    pub fn tokens(&self) -> u64 {
+        self.input_tokens + self.output_tokens + self.advisor_tokens
+    }
+}
+
+/// How a task went.
+#[derive(Clone, Debug, Serialize)]
+pub struct TaskReport {
+    pub request: String,
+    #[serde(flatten)]
+    pub outcome: TaskOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playbook: Option<PlaybookRun>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub turns: Vec<TurnReport>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<DoneCheck>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub advice: Vec<AdviceReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved: Option<Saved>,
+    pub usage: TaskUsage,
+    #[serde(rename = "elapsed_ms", serialize_with = "ms")]
+    pub elapsed: Duration,
+}
+
+fn ms<S: serde::Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_f64(millis(*d))
+}
+
+fn millis(d: Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
+impl TaskReport {
+    pub fn is_done(&self) -> bool {
+        matches!(self.outcome, TaskOutcome::Done { .. })
+    }
+}
+
+/// A drifted playbook the planner is finishing.
+struct Heal {
+    base: Playbook,
+    drift: Drift,
+}
+
+/// One task, and what it may use. Only the engine is required: without a
+/// planner, only playbooks run; without a store, none do.
+pub struct Task<'a> {
+    pub engine: &'a Engine,
+    pub planner: Option<&'a dyn Planner>,
+    pub gate: Option<&'a DecisionGate>,
+    pub advisor: Option<&'a Advisor>,
+    pub store: Option<&'a PlaybookStore>,
+    pub config: &'a TaskConfig,
+    /// Values for playbooks' secret parameters (never shown to a model).
+    pub secrets: &'a Args,
+    pub progress: Option<mpsc::UnboundedSender<Progress>>,
+    /// The batches' events (for an overlay or a client).
+    pub events: Option<mpsc::UnboundedSender<BatchEvent>>,
+    pub stop: TaskStop,
+}
+
+impl<'a> Task<'a> {
+    /// A task with only the engine and the config.
+    pub fn new(engine: &'a Engine, config: &'a TaskConfig, secrets: &'a Args) -> Self {
+        Task {
+            engine,
+            planner: None,
+            gate: None,
+            advisor: None,
+            store: None,
+            config,
+            secrets,
+            progress: None,
+            events: None,
+            stop: TaskStop::new(),
+        }
+    }
+
+    fn tell(&self, p: Progress) {
+        if let Some(tx) = &self.progress {
+            let _ = tx.send(p);
+        }
+    }
+
+    /// Carry out `request`.
+    pub async fn run(&self, request: &str) -> TaskReport {
+        let started = Instant::now();
+        let request = request.trim();
+        let mut report = TaskReport {
+            request: request.to_string(),
+            outcome: TaskOutcome::GaveUp {
+                reason: String::new(),
+            },
+            playbook: None,
+            turns: Vec::new(),
+            checks: Vec::new(),
+            advice: Vec::new(),
+            saved: None,
+            usage: TaskUsage::default(),
+            elapsed: Duration::ZERO,
+        };
+        let outcome = self.cascade(request, &mut report).await;
+        report.outcome = outcome;
+        report.elapsed = started.elapsed();
+        report
+    }
+
+    async fn cascade(&self, request: &str, report: &mut TaskReport) -> TaskOutcome {
+        if let Some(cause) = self.stopped() {
+            return TaskOutcome::Stopped { cause };
+        }
+        let mut screen = self.engine.observe().await.ok();
+        let mut heal = None;
+        let mut args = Args::new();
+        if let Some(store) = self.store
+            && let Some(found) = store.find(request, screen.as_deref())
+        {
+            let mut run = PlaybookRun {
+                name: found.playbook.name.clone(),
+                version: found.playbook.version,
+                trigger: found.trigger.clone(),
+                skipped: None,
+                replay: None,
+            };
+            args = found.args.clone();
+            let mut missing = Vec::new();
+            for m in &found.missing {
+                match self.secrets.get(m).filter(|v| !v.is_empty()) {
+                    Some(v) => {
+                        args.insert(m.clone(), v.clone());
+                    }
+                    None => missing.push(m.clone()),
+                }
+            }
+            if missing.is_empty() {
+                self.tell(Progress::Playbook {
+                    name: run.name.clone(),
+                });
+                match replay(
+                    self.engine,
+                    &found.playbook,
+                    &args,
+                    self.events.clone(),
+                    self.stop.batch_cancel(),
+                )
+                .await
+                {
+                    Err(e) => run.skipped = Some(e.to_string()),
+                    Ok(rep) => {
+                        let _ = store.count(&rep);
+                        let end = match &rep.outcome {
+                            ReplayOutcome::Completed => Some(TaskOutcome::Done {
+                                summary: format!("replayed {}", run.name),
+                            }),
+                            ReplayOutcome::Denied { step } => Some(TaskOutcome::Denied {
+                                turn: 0,
+                                step: *step,
+                            }),
+                            ReplayOutcome::Aborted { cause } => {
+                                Some(TaskOutcome::Stopped { cause: *cause })
+                            }
+                            ReplayOutcome::Rejected { reason } => {
+                                run.skipped = Some(reason.clone());
+                                None
+                            }
+                            ReplayOutcome::Drifted(d) => {
+                                if let Some(s) = &d.observation {
+                                    screen = Some(s.clone());
+                                }
+                                heal = Some(Heal {
+                                    base: found.playbook.clone(),
+                                    drift: d.clone(),
+                                });
+                                None
+                            }
+                        };
+                        run.replay = Some(strip_replay(rep));
+                        if let Some(end) = end {
+                            report.playbook = Some(run);
+                            return end;
+                        }
+                    }
+                }
+            } else {
+                run.skipped = Some(format!("it needs {}", missing.join(", ")));
+                args.clear();
+            }
+            report.playbook = Some(run);
+        }
+        let Some(planner) = self.planner else {
+            let skipped = report
+                .playbook
+                .as_ref()
+                .and_then(|r| Some((&r.name, r.skipped.as_ref()?)));
+            return TaskOutcome::GaveUp {
+                reason: match (&heal, skipped) {
+                    (Some(h), _) => format!(
+                        "playbook {} stopped at step {} ({}): {}, and no planner is set to \
+                         take over",
+                        h.base.name,
+                        h.drift.step + 1,
+                        h.drift.what,
+                        h.drift.error
+                    ),
+                    (None, Some((name, why))) => {
+                        format!("playbook {name} was not replayed ({why}), and no planner is set")
+                    }
+                    (None, None) => "no playbook matches, and no planner is set".into(),
+                },
+            };
+        };
+        self.plan(planner, request, screen, heal, args, report)
+            .await
+    }
+
+    fn stopped(&self) -> Option<AbortCause> {
+        self.stop.cause().or_else(|| {
+            self.engine
+                .kill_switch()
+                .is_latched()
+                .then_some(AbortCause::DoubleEscape)
+        })
+    }
+
+    /// The planner's turns.
+    async fn plan(
+        &self,
+        planner: &dyn Planner,
+        request: &str,
+        mut screen: Option<Arc<Snapshot>>,
+        heal: Option<Heal>,
+        args: Args,
+        report: &mut TaskReport,
+    ) -> TaskOutcome {
+        let cfg = self.config;
+        let system = prompt::system_prompt(cfg.instructions.as_deref());
+        let mut turns: Vec<Turn> = Vec::new();
+        let mut esc = Escalation::new(cfg.escalation);
+        let mut recorder = Recorder::new(request).with_args(args.clone());
+        let started = Instant::now();
+        // Every batch completed: only such a run is kept as a playbook.
+        let mut clean = true;
+        // What was tried, for the advisor (never typed text).
+        let mut attempts: Vec<String> = Vec::new();
+        let mut pending = format!("Task: {request}\n");
+        if let Some(h) = &heal {
+            pending.push('\n');
+            pending.push_str(&heal_brief(h, &args));
+        }
+        for turn in 1..=cfg.max_turns {
+            if let Some(cause) = self.stopped() {
+                return TaskOutcome::Stopped { cause };
+            }
+            let (now, jpeg) = self.look(screen.take()).await;
+            let mut parts = vec![Part::Text(format!(
+                "{}\n{}",
+                pending.trim_end(),
+                screen_text(now.as_deref())
+            ))];
+            pending.clear();
+            if let Some(j) = jpeg {
+                parts.push(Part::Image(Attachment::jpeg(format!("screen-{turn}"), j)));
+            }
+            turns.push(Turn::User(parts));
+            let req = PlanRequest {
+                system: system.clone(),
+                turns: turns.clone(),
+                max_tokens: cfg.max_tokens,
+            };
+            self.tell(Progress::Planning { turn });
+            let turn_started = Instant::now();
+            let ran = self.planner_turn(planner, &req, turn).await;
+            let mut tr = TurnReport {
+                turn,
+                model: None,
+                notes: ran.notes.clone(),
+                actions: ran.actions.len(),
+                batch: None,
+                error: None,
+                first_text_ms: None,
+                elapsed_ms: 0.0,
+            };
+            // What the planner said, for the conversation and the report.
+            let mut said = None;
+            match ran.plan {
+                Some(Ok(PlanTurn { outcome, .. })) => {
+                    report.usage.planner(&outcome.usage);
+                    tr.model = Some(outcome.model.clone());
+                    tr.first_text_ms = outcome.first_text.map(millis);
+                    said = Some(outcome.reply.text.clone());
+                    turns.push(Turn::Assistant(outcome.reply));
+                }
+                Some(Err(TurnError::Refused { outcome, .. })) => {
+                    report.usage.planner(&outcome.usage);
+                    tr.elapsed_ms = millis(turn_started.elapsed());
+                    tr.batch = ran.result.map(strip_batch);
+                    report.turns.push(tr);
+                    let category = match outcome.stop {
+                        StopReason::Refused { category } => category,
+                        _ => None,
+                    };
+                    return TaskOutcome::Refused { category };
+                }
+                Some(Err(TurnError::Planner(e))) => {
+                    tr.elapsed_ms = millis(turn_started.elapsed());
+                    tr.error = Some(e.to_string());
+                    tr.batch = ran.result.map(strip_batch);
+                    report.turns.push(tr);
+                    return TaskOutcome::Failed {
+                        error: e.to_string(),
+                    };
+                }
+                Some(Err(TurnError::Plan(e))) => {
+                    // The reply was cut short: by a plan line that did not
+                    // parse, or by the batch stopping. The conversation
+                    // keeps what was taken from it.
+                    if let PumpError::Plan(p) = &e {
+                        tr.error = Some(format!("the plan could not be read: {p:?}"));
+                        pending.push_str(&format!(
+                            "Your reply could not be read after {} actions ({p:?}). Answer \
+                             with one JSON action per line.\n",
+                            ran.actions.len()
+                        ));
+                        clean = false;
+                        attempts.push("a plan that could not be read".into());
+                        if let Escalate::BudgetSpent(stuck) = esc.observe(Signal::Failed {
+                            target: "the plan",
+                            error: "could not be read",
+                        }) {
+                            report.turns.push(tr);
+                            return TaskOutcome::Stuck {
+                                reason: stuck.to_string(),
+                            };
+                        }
+                    }
+                    turns.push(Turn::Assistant(taken_reply(&ran.notes, &ran.actions)));
+                }
+                None => turns.push(Turn::Assistant(taken_reply(&ran.notes, &ran.actions))),
+            }
+            if let Some(cause) = self.stopped() {
+                tr.elapsed_ms = millis(turn_started.elapsed());
+                tr.batch = ran.result.map(strip_batch);
+                report.turns.push(tr);
+                return TaskOutcome::Stopped { cause };
+            }
+
+            // No actions: the planner answered in words.
+            let Some(result) = ran.result else {
+                tr.elapsed_ms = millis(turn_started.elapsed());
+                report.turns.push(tr);
+                // A reply that broke off (an unreadable plan: the planner
+                // has been told) is neither a "done" nor a question.
+                let Some(said) = said else {
+                    screen = now;
+                    continue;
+                };
+                // Nor is one that said nothing.
+                if said.trim().is_empty() {
+                    pending.push_str(
+                        "Your reply had no actions and no answer. Send the next actions, or \
+                         one line that starts with `Done:` or `Question:`.\n",
+                    );
+                    attempts.push(format!("turn {turn}: a reply with no actions"));
+                    if let Escalate::BudgetSpent(stuck) = esc.observe(Signal::Failed {
+                        target: "the plan",
+                        error: "no actions and no answer",
+                    }) {
+                        return TaskOutcome::Stuck {
+                            reason: stuck.to_string(),
+                        };
+                    }
+                    screen = now;
+                    continue;
+                }
+                match classify(&said) {
+                    Said::Question(q) => return TaskOutcome::NeedsUser { question: q },
+                    Said::Done(summary) => {
+                        match self
+                            .judge_done(
+                                request,
+                                &summary,
+                                now.as_deref(),
+                                &attempts,
+                                &mut esc,
+                                report,
+                            )
+                            .await
+                        {
+                            Judged::Done => {
+                                report.saved = self.save(
+                                    recorder,
+                                    heal.as_ref(),
+                                    clean,
+                                    request,
+                                    started.elapsed(),
+                                );
+                                return TaskOutcome::Done { summary };
+                            }
+                            Judged::Again(text) => pending.push_str(&text),
+                            Judged::End(o) => return o,
+                        }
+                        screen = now;
+                        continue;
+                    }
+                }
+            };
+
+            // A batch ran.
+            let batch = Batch {
+                id: Some(format!("task-{turn}")),
+                mode: cfg.mode,
+                actions: ran.actions.clone(),
+            };
+            let after = match result.observation.clone() {
+                Some(s) => Some(s),
+                None => self.engine.observe().await.ok(),
+            };
+            for (i, a) in ran.actions.iter().enumerate() {
+                let r = result.steps.iter().find(|s| s.index == i);
+                attempts.push(attempt_line(turn, a, r.map(|s| outcome_text(&s.outcome))));
+            }
+            if attempts.len() > 12 {
+                attempts.drain(..attempts.len() - 12);
+            }
+            let signal_target;
+            let signal_error;
+            let signal = match &result.status {
+                BatchStatus::Denied { step } => {
+                    let step = *step;
+                    tr.elapsed_ms = millis(turn_started.elapsed());
+                    tr.batch = Some(strip_batch(result));
+                    report.turns.push(tr);
+                    return TaskOutcome::Denied { turn, step };
+                }
+                BatchStatus::Aborted { cause } => {
+                    let cause = *cause;
+                    tr.elapsed_ms = millis(turn_started.elapsed());
+                    tr.batch = Some(strip_batch(result));
+                    report.turns.push(tr);
+                    return TaskOutcome::Stopped { cause };
+                }
+                BatchStatus::Completed => {
+                    recorder.batch(&batch, &result, now.clone(), after.clone());
+                    let unchanged = changes_screen(&ran.actions)
+                        && matches!((&now, &after), (Some(b), Some(a)) if diff(b, a).is_empty());
+                    if unchanged {
+                        Signal::NoChange
+                    } else {
+                        Signal::Progress
+                    }
+                }
+                BatchStatus::Failed { step, error } | BatchStatus::Diverged { step, error } => {
+                    clean = false;
+                    signal_target = ran
+                        .actions
+                        .get(*step)
+                        .map_or_else(|| "a step".to_string(), target_name);
+                    signal_error = error.to_string();
+                    Signal::Failed {
+                        target: &signal_target,
+                        error: &signal_error,
+                    }
+                }
+                BatchStatus::Rejected { reason } => {
+                    if let Some(cause) = self.stopped() {
+                        tr.elapsed_ms = millis(turn_started.elapsed());
+                        tr.batch = Some(strip_batch(result));
+                        report.turns.push(tr);
+                        return TaskOutcome::Stopped { cause };
+                    }
+                    clean = false;
+                    signal_error = reason.clone();
+                    Signal::Failed {
+                        target: "the plan",
+                        error: &signal_error,
+                    }
+                }
+            };
+            let completed = result.is_completed();
+            let escalate = esc.observe(signal);
+            pending.push_str(&format!(
+                "The batch ended: {}\n",
+                serde_json::to_string(&batch_response(&result, None, None)).unwrap_or_default()
+            ));
+            tr.elapsed_ms = millis(turn_started.elapsed());
+            tr.batch = Some(strip_batch(result));
+            report.turns.push(tr);
+            match escalate {
+                Escalate::No => {}
+                Escalate::Ask(stuck) => {
+                    let text = self
+                        .advise(
+                            request,
+                            &stuck,
+                            &attempts,
+                            after.as_deref(),
+                            &mut esc,
+                            report,
+                        )
+                        .await;
+                    pending.push_str(&text);
+                }
+                Escalate::BudgetSpent(stuck) => {
+                    return TaskOutcome::Stuck {
+                        reason: stuck.to_string(),
+                    };
+                }
+            }
+            // A plan that ends with "Done:" claims the task with its batch.
+            if completed && let Some(summary) = said.as_deref().and_then(claims_done) {
+                match self
+                    .judge_done(
+                        request,
+                        &summary,
+                        after.as_deref(),
+                        &attempts,
+                        &mut esc,
+                        report,
+                    )
+                    .await
+                {
+                    Judged::Done => {
+                        report.saved =
+                            self.save(recorder, heal.as_ref(), clean, request, started.elapsed());
+                        return TaskOutcome::Done { summary };
+                    }
+                    Judged::Again(text) => pending.push_str(&text),
+                    Judged::End(o) => return o,
+                }
+            }
+            screen = after;
+        }
+        TaskOutcome::GaveUp {
+            reason: format!("not done after {} planner turns", cfg.max_turns),
+        }
+    }
+
+    /// The screen now: a snapshot (`fresh`, if one was just taken) and a
+    /// masked screenshot.
+    async fn look(&self, fresh: Option<Arc<Snapshot>>) -> (Option<Arc<Snapshot>>, Option<Vec<u8>>) {
+        let screen = match fresh {
+            Some(s) => Some(s),
+            None => self.engine.observe().await.ok(),
+        };
+        let jpeg = match self.config.screenshots {
+            Some(o) => match self
+                .engine
+                .masked_screenshot(self.engine.config().screen)
+                .await
+            {
+                Ok(frame) => {
+                    tokio::task::spawn_blocking(move || frame.to_jpeg(o.max_side, o.quality))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                }
+                Err(_) => None,
+            },
+            None => None,
+        };
+        (screen, jpeg)
+    }
+
+    /// One planner turn: the plan streams into a batch, each action
+    /// running as it arrives. A batch that stops early stops the planner
+    /// too, and so does the task's stop.
+    async fn planner_turn(&self, planner: &dyn Planner, req: &PlanRequest, turn: u32) -> Ran {
+        let (tx, mut rx) = mpsc::channel::<Action>(MAX_BATCH_LEN);
+        let mut notes = Vec::new();
+        let progress = self.progress.clone();
+        let mode = self.config.mode;
+        let run = async {
+            // A batch starts with the first action: a reply in words runs
+            // none.
+            let first = rx.recv().await?;
+            let (run_tx, run_rx) = mpsc::channel::<Action>(MAX_BATCH_LEN);
+            let batch = self.engine.run_stream_with(
+                format!("task-{turn}"),
+                mode,
+                run_rx,
+                None,
+                self.events.clone(),
+                self.stop.batch_cancel(),
+            );
+            let feed = async move {
+                let mut taken = Vec::new();
+                let mut next = Some(first);
+                while let Some(a) = next {
+                    if run_tx.send(a.clone()).await.is_err() {
+                        break;
+                    }
+                    taken.push(a);
+                    next = tokio::select! {
+                        biased;
+                        () = run_tx.closed() => None,
+                        a = rx.recv() => a,
+                    };
+                }
+                taken
+            };
+            let (result, taken) = tokio::join!(batch, feed);
+            Some((taken, result))
+        };
+        let mut plan = Box::pin(stream_plan(planner, req, tx, |n: String| {
+            if let Some(p) = &progress {
+                let _ = p.send(Progress::Note { text: n.clone() });
+            }
+            notes.push(n);
+        }));
+        let mut run = Box::pin(run);
+        let mut stop = self.stop.tx.subscribe();
+        let kill = self.engine.kill_switch().token();
+        let mut plan_out: Option<Result<PlanTurn, TurnError>> = None;
+        let mut run_out: Option<Option<(Vec<Action>, BatchResult)>> = None;
+        loop {
+            tokio::select! {
+                p = &mut plan, if plan_out.is_none() => {
+                    if matches!(p, Err(TurnError::Refused { .. })) {
+                        // Not a complete plan: what it started stops.
+                        self.stop.batch_cancel().cancel(AbortCause::ClientRequest);
+                    }
+                    plan_out = Some(p);
+                }
+                r = &mut run, if run_out.is_none() => {
+                    let early = r.as_ref().is_some_and(|(_, b)| !b.is_completed());
+                    run_out = Some(r);
+                    if early && plan_out.is_none() {
+                        break;
+                    }
+                }
+                () = TaskStop::stopped(&mut stop), if plan_out.is_none() => break,
+                () = kill.cancelled(), if plan_out.is_none() => {
+                    // Esc×2, the menu's Stop or a client's abort: the
+                    // task ends with the batch.
+                    let cause = self
+                        .engine
+                        .kill_switch()
+                        .last_record()
+                        .map_or(AbortCause::DoubleEscape, |r| r.cause);
+                    self.stop.stop(cause);
+                    break;
+                }
+            }
+            if plan_out.is_some() && run_out.is_some() {
+                break;
+            }
+        }
+        // The plan cut off here is dropped: its request is cancelled, and
+        // the batch's channel closes behind what it was given.
+        drop(plan);
+        let run_out = match run_out {
+            Some(r) => r,
+            None => run.await,
+        };
+        let (actions, result) = match run_out {
+            Some((taken, result)) => (taken, Some(result)),
+            None => (Vec::new(), None),
+        };
+        Ran {
+            plan: plan_out,
+            actions,
+            result,
+            notes,
+        }
+    }
+
+    /// Ask the gate whether the screen shows the task done.
+    async fn judge_done(
+        &self,
+        request: &str,
+        summary: &str,
+        screen: Option<&Snapshot>,
+        attempts: &[String],
+        esc: &mut Escalation,
+        report: &mut TaskReport,
+    ) -> Judged {
+        let (Some(gate), Some(screen)) = (self.gate, screen) else {
+            return Judged::Done;
+        };
+        self.tell(Progress::Checking);
+        let q = done_question(request, summary, screen);
+        let started = Instant::now();
+        let frame = if gate.sees() {
+            self.engine
+                .masked_screenshot(self.engine.config().screen)
+                .await
+                .ok()
+        } else {
+            None
+        };
+        report.usage.gate_calls += 1;
+        let check = match gate.ask(&q, frame.as_ref()).await {
+            Ok(d) => DoneCheck {
+                p_done: d.p(&q, DONE),
+                model: d.model,
+                calibrated: d.calibrated,
+                error: None,
+                elapsed_ms: millis(started.elapsed()),
+            },
+            // The gate is a second opinion: without it, the planner's word
+            // stands.
+            Err(e) => DoneCheck {
+                p_done: None,
+                model: gate.model().to_string(),
+                calibrated: false,
+                error: Some(e.to_string()),
+                elapsed_ms: millis(started.elapsed()),
+            },
+        };
+        let p = check.p_done;
+        report.checks.push(check);
+        let Some(p) = p.filter(|p| p.is_finite()) else {
+            return Judged::Done;
+        };
+        if p >= self.config.done_threshold {
+            return Judged::Done;
+        }
+        let mut text = format!(
+            "A check of the screen does not show the task done (it gives it {:.0}%). Look \
+             again: finish what is missing, or say what stops you.\n",
+            p * 100.0
+        );
+        match esc.observe(Signal::DoneNotCorroborated) {
+            Escalate::No => {}
+            Escalate::Ask(stuck) => {
+                text.push_str(
+                    &self
+                        .advise(request, &stuck, attempts, Some(screen), esc, report)
+                        .await,
+                );
+            }
+            Escalate::BudgetSpent(_) => {
+                return Judged::End(TaskOutcome::Unconfirmed {
+                    summary: summary.to_string(),
+                    p_done: p,
+                });
+            }
+        }
+        Judged::Again(text)
+    }
+
+    /// Ask the advisor, if there is one. The text to give the planner.
+    async fn advise(
+        &self,
+        request: &str,
+        stuck: &Stuck,
+        attempts: &[String],
+        screen: Option<&Snapshot>,
+        esc: &mut Escalation,
+        report: &mut TaskReport,
+    ) -> String {
+        let Some(advisor) = self.advisor else {
+            return String::new();
+        };
+        self.tell(Progress::Advising {
+            why: stuck.to_string(),
+        });
+        let outline = screen.map(Snapshot::to_compact_text).unwrap_or_default();
+        let started = Instant::now();
+        let asked = advisor
+            .advise(&AdviceRequest {
+                goal: request,
+                stuck,
+                attempts,
+                screen: &outline,
+            })
+            .await;
+        report.usage.advisor_calls += 1;
+        match asked {
+            Ok(a) => {
+                esc.spent(&a.usage);
+                let tokens = tokens_of(&a.usage);
+                report.usage.advisor_tokens += tokens;
+                let text = format!(
+                    "Advice from a second model, because {stuck}: {}\n",
+                    a.text.trim()
+                );
+                report.advice.push(AdviceReport {
+                    why: stuck.to_string(),
+                    model: a.model,
+                    text: a.text,
+                    error: None,
+                    tokens,
+                    elapsed_ms: millis(a.elapsed),
+                });
+                text
+            }
+            Err(e) => {
+                report.advice.push(AdviceReport {
+                    why: stuck.to_string(),
+                    model: advisor.model().to_string(),
+                    text: String::new(),
+                    error: Some(e.to_string()),
+                    tokens: 0,
+                    elapsed_ms: millis(started.elapsed()),
+                });
+                String::new()
+            }
+        }
+    }
+
+    /// Keep the run: heal the playbook it finished, or record a new one.
+    fn save(
+        &self,
+        mut recorder: Recorder,
+        heal: Option<&Heal>,
+        clean: bool,
+        request: &str,
+        took: Duration,
+    ) -> Option<Saved> {
+        let store = self.store?;
+        if heal.is_none() && self.config.record.is_none() {
+            return None;
+        }
+        if !clean {
+            return Some(Saved::Skipped {
+                reason: "a batch failed on the way: only clean runs are kept".into(),
+            });
+        }
+        let saved = match heal {
+            Some(h) => {
+                // Its numbers as stored now (the replay was just counted).
+                let base = store
+                    .load(&h.base.name)
+                    .ok()
+                    .filter(|p| p.version == h.base.version)
+                    .unwrap_or_else(|| h.base.clone());
+                recorder
+                    .heal(&base, h.drift.kept(), h.drift.check)
+                    .map_err(|e| e.to_string())
+                    .and_then(|p| {
+                        store
+                            .save(&p)
+                            .map(|_| Saved::Healed {
+                                name: p.name.clone(),
+                                version: p.version,
+                            })
+                            .map_err(|e| e.to_string())
+                    })
+            }
+            None => {
+                let name = match self.config.record.as_deref().map(str::trim) {
+                    Some(n) if !n.is_empty() => n.to_string(),
+                    _ => slug_of(request),
+                };
+                if recorder.steps() == 0 {
+                    Err("nothing was done on the screen".to_string())
+                } else if store.path(&name).is_ok_and(|p| p.exists()) {
+                    Err(format!("a playbook named {name} exists"))
+                } else {
+                    recorder.took(u64::try_from(took.as_millis()).unwrap_or(u64::MAX));
+                    recorder
+                        .finish(&name)
+                        .map_err(|e| e.to_string())
+                        .and_then(|p| {
+                            store
+                                .save(&p)
+                                .map(|_| Saved::Recorded {
+                                    name: p.name.clone(),
+                                    version: p.version,
+                                })
+                                .map_err(|e| e.to_string())
+                        })
+                }
+            }
+        };
+        Some(match saved {
+            Ok(s) => {
+                if let Saved::Recorded { name, version } | Saved::Healed { name, version } = &s {
+                    self.tell(Progress::Saved {
+                        name: name.clone(),
+                        version: *version,
+                    });
+                }
+                s
+            }
+            Err(reason) => Saved::Skipped { reason },
+        })
+    }
+}
+
+/// What one planner turn did.
+struct Ran {
+    /// How the plan ended (`None`: cut off, by the batch or a stop).
+    plan: Option<Result<PlanTurn, TurnError>>,
+    /// The actions the engine was given.
+    actions: Vec<Action>,
+    result: Option<BatchResult>,
+    notes: Vec<String>,
+}
+
+enum Judged {
+    Done,
+    /// Not done: tell the planner this.
+    Again(String),
+    End(TaskOutcome),
+}
+
+/// What a reply in words says.
+#[derive(Debug, PartialEq)]
+enum Said {
+    Done(String),
+    Question(String),
+}
+
+/// The reply's last line of prose.
+fn last_prose(text: &str) -> &str {
+    text.lines()
+        .map(str::trim)
+        .rfind(|l| {
+            !l.is_empty()
+                && !l.starts_with('{')
+                && !l.starts_with('[')
+                && !l.starts_with(']')
+                && !l.starts_with("```")
+        })
+        .unwrap_or("")
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| s[prefix.len()..].trim())
+}
+
+/// A reply with no actions: a question for the user, or "done".
+fn classify(text: &str) -> Said {
+    let line = last_prose(text);
+    if let Some(q) = strip_prefix_ci(line, "question:") {
+        return Said::Question(q.to_string());
+    }
+    if let Some(d) = strip_prefix_ci(line, "done:") {
+        return Said::Done(d.to_string());
+    }
+    if line.ends_with('?') {
+        Said::Question(line.to_string())
+    } else {
+        Said::Done(line.to_string())
+    }
+}
+
+/// A plan whose last line says it is done.
+fn claims_done(text: &str) -> Option<String> {
+    strip_prefix_ci(last_prose(text), "done:").map(str::to_string)
+}
+
+/// The decision gate's question: does the screen show the goal reached?
+fn done_question(goal: &str, claim: &str, screen: &Snapshot) -> Question {
+    let mut context = format!("Goal: {}\n", goal.trim());
+    if !claim.trim().is_empty() {
+        context.push_str(&format!(
+            "The agent says: {}\n",
+            truncate(claim.trim(), 200)
+        ));
+    }
+    context.push_str("The screen:\n");
+    context.push_str(&truncate(&screen.to_compact_text(), 3000));
+    Question {
+        kind: QuestionKind::Done,
+        context: context.trim_end().to_string(),
+        instructions: "Does the screen show that the goal has been reached?".into(),
+        choices: vec![
+            Choice::new(DONE, "Yes: what the screen shows means the goal is reached"),
+            Choice::new(
+                "not_done",
+                "No: the goal is not reached, or the screen does not show it",
+            ),
+        ],
+    }
+}
+
+/// The screen, as the planner reads it.
+fn screen_text(screen: Option<&Snapshot>) -> String {
+    match screen {
+        Some(s) => format!(
+            "The screen (snapshot s{}):\n{}",
+            s.generation,
+            s.to_compact_text()
+        ),
+        None => "The screen could not be read.".into(),
+    }
+}
+
+/// What the planner is told about a drifted playbook. Parameters it knows
+/// are named; secret ones are not.
+fn heal_brief(h: &Heal, args: &Args) -> String {
+    let d = &h.drift;
+    let keep = d.kept().min(h.base.steps.len());
+    let mut s = format!(
+        "A recorded playbook for this task (“{}”) ran first.",
+        h.base.name
+    );
+    if keep > 0 {
+        s.push_str(&format!(" It did its first {keep} steps:\n"));
+        for (i, step) in h.base.steps[..keep].iter().enumerate() {
+            s.push_str(&format!("{}. {}\n", i + 1, step.summary()));
+        }
+    } else {
+        s.push('\n');
+    }
+    let public: Vec<String> = h
+        .base
+        .params
+        .iter()
+        .filter(|p| !p.secret)
+        .filter_map(|p| args.get(&p.name).map(|v| format!("{{{}}} = “{v}”", p.name)))
+        .collect();
+    if !public.is_empty() {
+        s.push_str(&format!("with {}.\n", public.join(", ")));
+    }
+    if d.check {
+        s.push_str(&format!(
+            "After step {} ({}), what it waits for did not come: {}.\n",
+            d.step + 1,
+            d.what,
+            d.error
+        ));
+    } else {
+        s.push_str(&format!(
+            "It stopped at step {} ({}): {}.\n",
+            d.step + 1,
+            d.what,
+            d.error
+        ));
+    }
+    s.push_str("Go on from the screen below. What you do will update the playbook.\n");
+    s
+}
+
+/// The actions a cut-off reply had handed over, as the conversation keeps
+/// them.
+fn taken_reply(notes: &[String], actions: &[Action]) -> Reply {
+    let mut text = String::new();
+    for n in notes {
+        text.push_str(n);
+        text.push('\n');
+    }
+    for a in actions {
+        text.push_str(&serde_json::to_string(a).unwrap_or_default());
+        text.push('\n');
+    }
+    Reply { text, native: None }
+}
+
+/// An action's target, by the name the planner gave it.
+fn target_name(a: &Action) -> String {
+    let t: Option<&Target> = match a {
+        Action::Click { target, .. }
+        | Action::FocusOrClick { target }
+        | Action::Press { target }
+        | Action::Focus { target }
+        | Action::SetValue { target, .. }
+        | Action::Highlight { target, .. } => Some(target),
+        Action::Type { target, .. }
+        | Action::Key { target, .. }
+        | Action::Scroll { target, .. } => target.as_ref(),
+        Action::Drag { from, .. } => Some(from),
+        _ => None,
+    };
+    match t {
+        Some(t) => t
+            .label
+            .clone()
+            .or_else(|| t.vla_hint.clone())
+            .or_else(|| t.element.as_ref().map(ToString::to_string))
+            .unwrap_or_else(|| a.op_name().to_string()),
+        None => a.op_name().to_string(),
+    }
+}
+
+/// How a step ended, in words.
+fn outcome_text(o: &StepOutcome) -> String {
+    match o {
+        StepOutcome::Done => "done".into(),
+        StepOutcome::WouldRun => "would run".into(),
+        StepOutcome::Failed { error } => format!("failed: {error}"),
+        StepOutcome::Denied => "declined by the user".into(),
+        StepOutcome::Aborted => "stopped".into(),
+    }
+}
+
+/// One step, as the advisor reads it: never the text typed.
+fn attempt_line(turn: u32, a: &Action, outcome: Option<String>) -> String {
+    let what = match a {
+        Action::Type { text, .. } => format!("type {} characters", text.chars().count()),
+        Action::SetValue { value, target } => format!(
+            "set “{}” to {} characters",
+            target_name(&Action::Focus {
+                target: target.clone()
+            }),
+            value.chars().count()
+        ),
+        Action::Key { combo, .. } => format!("key {combo}"),
+        Action::Navigate { url } => format!("navigate to {}", truncate(url, 80)),
+        Action::OpenApp { name } => format!("open {name}"),
+        Action::Tool { tool } => format!("tool {}", tool.name()),
+        _ => format!("{} “{}”", a.op_name(), target_name(a)),
+    };
+    format!(
+        "turn {turn}: {what}: {}",
+        outcome.as_deref().unwrap_or("not reached")
+    )
+}
+
+/// Whether a batch was meant to change the screen.
+fn changes_screen(actions: &[Action]) -> bool {
+    actions.iter().any(|a| {
+        matches!(
+            a,
+            Action::Click { .. }
+                | Action::FocusOrClick { .. }
+                | Action::Press { .. }
+                | Action::SetValue { .. }
+                | Action::Type { .. }
+                | Action::Key { .. }
+                | Action::Scroll { .. }
+                | Action::Drag { .. }
+                | Action::Navigate { .. }
+                | Action::OpenApp { .. }
+        )
+    })
+}
+
+fn tokens_of(u: &Usage) -> u64 {
+    if u.total_tokens > 0 {
+        u.total_tokens
+    } else {
+        u.input_tokens + u.output_tokens
+    }
+}
+
+/// A batch for the report: its observation is the next turn's screen.
+fn strip_batch(mut b: BatchResult) -> BatchResult {
+    b.observation = None;
+    b
+}
+
+fn strip_replay(mut r: Replay) -> Replay {
+    r.batches = r.batches.into_iter().map(strip_batch).collect();
+    if let ReplayOutcome::Drifted(d) = &mut r.outcome {
+        d.observation = None;
+    }
+    r
+}
+
+fn truncate(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        format!("{}…", s.chars().take(n).collect::<String>())
+    }
+}

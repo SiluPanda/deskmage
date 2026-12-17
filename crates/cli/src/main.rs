@@ -10,9 +10,12 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand};
 use opendive_bench::rig::{Rig, RigExtras};
 use opendive_bench::sim::SimConfig;
+use opendive_brain::task::TaskStop;
 use opendive_cli::decider::DeciderChoice;
 use opendive_cli::models::{GrounderChoice, Grounding};
-use opendive_cli::{check, daemon, decider, doctor, inspect, models, parse_mode, playbook, voice};
+use opendive_cli::{
+    check, daemon, decider, doctor, inspect, models, parse_mode, playbook, task, voice,
+};
 use opendive_core::decide::DecisionGate;
 use opendive_core::shadow::ShadowTools;
 use opendive_core::telemetry::{Clock, TurnClocks};
@@ -175,6 +178,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<PlaybookCmd>,
     },
+    /// Carry out a request in words: a playbook that matches replays with
+    /// no model; otherwise the planner works turn by turn, its "done"
+    /// checked by the --decider, and an --advisor asked when it is stuck.
+    /// Every step passes the firewall.
+    Task(TaskArgs),
     /// Run one batch and print its result and six clocks.
     Run {
         file: Option<PathBuf>,
@@ -200,6 +208,125 @@ enum Cmd {
         #[command(flatten)]
         native: NativeArgs,
     },
+}
+
+#[derive(clap::Args)]
+struct TaskArgs {
+    /// What to do, in words ("find my Q4 revenue deck note").
+    request: String,
+    /// Run against the built-in simulated desktop.
+    #[arg(long)]
+    sim: bool,
+    /// How the planner's batches run: background (the default) or drive.
+    #[arg(long)]
+    mode: Option<String>,
+    /// Keep a clean planner run as a playbook, named NAME or after the
+    /// request. (A playbook that drifted is healed either way.)
+    #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "")]
+    record: Option<String>,
+    /// Do not look for a playbook first.
+    #[arg(long)]
+    no_playbooks: bool,
+    /// Planner turns before the task is given up.
+    #[arg(long, default_value_t = 12)]
+    max_turns: u32,
+    /// Send the planner the accessibility outline only, no screenshots.
+    #[arg(long)]
+    no_screenshots: bool,
+    #[command(flatten)]
+    planner: PlannerArg,
+    #[command(flatten)]
+    workspace: WorkspaceArg,
+    #[command(flatten)]
+    grounder: GrounderArg,
+    #[command(flatten)]
+    decider: DeciderArg,
+    #[command(flatten)]
+    native: NativeArgs,
+}
+
+type DynPlanner = Arc<dyn opendive_brain::planner::Planner>;
+
+/// The turn-based planner, and the advisor it gets when stuck.
+#[derive(clap::Args, Default, Clone, Debug)]
+struct PlannerArg {
+    /// The planner's API: anthropic (Claude), openai (the Responses API),
+    /// gemini, ollama (a local server) or compat (any OpenAI-compatible
+    /// Chat Completions server; its key, if it needs one, in
+    /// $OPENDIVE_PLANNER_API_KEY). Cloud keys come from the environment or
+    /// the keychain, as `opendive doctor` lists them.
+    #[arg(long, value_name = "API")]
+    planner: Option<String>,
+    /// The model (default for anthropic: claude-opus-5-5).
+    #[arg(long, value_name = "NAME", requires = "planner")]
+    planner_model: Option<String>,
+    /// The API root (needed for compat; for the others, a gateway).
+    #[arg(long, value_name = "URL", requires = "planner")]
+    planner_url: Option<String>,
+    /// A frontier model asked for advice only when the planner is stuck
+    /// (one target failing twice, nothing changing twice, a "done" the
+    /// check does not bear out), at most twice a task. The same APIs; a
+    /// compat server's key in $OPENDIVE_ADVISOR_API_KEY.
+    #[arg(long, value_name = "API")]
+    advisor: Option<String>,
+    #[arg(long, value_name = "NAME", requires = "advisor")]
+    advisor_model: Option<String>,
+    #[arg(long, value_name = "URL", requires = "advisor")]
+    advisor_url: Option<String>,
+}
+
+impl PlannerArg {
+    fn open(
+        api: Option<&String>,
+        model: Option<&String>,
+        url: Option<&String>,
+        flag: &str,
+        key_env: &str,
+    ) -> Result<Option<DynPlanner>, String> {
+        let Some(api) = api else {
+            return Ok(None);
+        };
+        let compat_key = std::env::var(key_env)
+            .ok()
+            .and_then(opendive_core::secret::Secret::new);
+        task::open_planner(
+            &task::PlannerChoice {
+                api: api.clone(),
+                model: model.cloned(),
+                url: url.cloned(),
+            },
+            flag,
+            |p| {
+                decider::cloud_key(
+                    p,
+                    opendive_core::secret::process_env,
+                    opendive_cli::keychain(),
+                )
+            },
+            compat_key,
+        )
+        .map(Some)
+    }
+
+    fn planner(&self) -> Result<Option<DynPlanner>, String> {
+        Self::open(
+            self.planner.as_ref(),
+            self.planner_model.as_ref(),
+            self.planner_url.as_ref(),
+            "planner",
+            task::COMPAT_KEY_ENV[0],
+        )
+    }
+
+    fn advisor(&self) -> Result<Option<DynPlanner>, String> {
+        Self::open(
+            self.advisor.as_ref(),
+            self.advisor_model.as_ref(),
+            self.advisor_url.as_ref(),
+            "advisor",
+            task::COMPAT_KEY_ENV[1],
+        )
+    }
 }
 
 #[derive(Subcommand)]
@@ -700,6 +827,7 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             print!("{out}");
         }
         Cmd::Playbook { cmd } => return playbook_cmd(cmd.unwrap_or(PlaybookCmd::List)),
+        Cmd::Task(t) => return task_cmd(t),
         Cmd::Decide { cmd } => match cmd {
             DecideCmd::Ask {
                 question,
@@ -820,7 +948,7 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             let (result, saved) = native_session(
                 &native,
                 extras(&workspace, &grounding, &decider)?,
-                move |engine, cancel| {
+                move |engine, stop| {
                     Box::pin(async move {
                         Ok(playbook::run_and_record(
                             &engine,
@@ -828,7 +956,7 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
                             &goal,
                             &name,
                             &store,
-                            cancel,
+                            stop.batch_cancel(),
                         )
                         .await)
                     })
@@ -1195,10 +1323,10 @@ fn playbook_cmd(cmd: PlaybookCmd) -> Result<ExitCode, String> {
                     })
                 })?
             } else {
-                native_session(&native, parts, move |engine, cancel| {
-                    Box::pin(
-                        async move { playbook::run(&engine, &store, &book, &args, cancel).await },
-                    )
+                native_session(&native, parts, move |engine, stop| {
+                    Box::pin(async move {
+                        playbook::run(&engine, &store, &book, &args, stop.batch_cancel()).await
+                    })
                 })?
             };
             println!(
@@ -1211,6 +1339,91 @@ fn playbook_cmd(cmd: PlaybookCmd) -> Result<ExitCode, String> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
+    use opendive_brain::advisor::Advisor;
+    use opendive_brain::task::{Task, TaskConfig, TaskOutcome};
+    use opendive_brain::voice::JpegOptions;
+
+    let mode = t
+        .mode
+        .as_deref()
+        .map(parse_mode)
+        .transpose()?
+        .unwrap_or_default();
+    let planner = t.planner.planner()?;
+    let advisor = t.planner.advisor()?;
+    let grounding = t.grounder.open()?;
+    // One gate: the engine's risk checks and the task's "done" check.
+    let gate = t.decider.open()?;
+    let parts = RigExtras {
+        tools: t.workspace.open()?,
+        grounder: grounding.grounder.clone(),
+        decisions: gate.clone(),
+    };
+    let store = if t.no_playbooks {
+        None
+    } else {
+        Some(playbook::store()?)
+    };
+    if planner.is_none() && store.is_none() {
+        return Err(
+            "with --no-playbooks, pass --planner: there is nothing else to do it with".into(),
+        );
+    }
+    let secrets = task::secrets_from(std::env::vars());
+    let cfg = TaskConfig {
+        mode,
+        max_turns: t.max_turns,
+        screenshots: (!t.no_screenshots).then(JpegOptions::default),
+        record: t.record,
+        ..TaskConfig::default()
+    };
+    let request = t.request;
+    let work =
+        move |engine: Arc<opendive_core::runner::Engine>, stop: TaskStop| -> SessionFuture<_> {
+            Box::pin(async move {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let printer = tokio::spawn(async move {
+                    while let Some(p) = rx.recv().await {
+                        eprintln!("opendive: {}", task::progress_line(&p));
+                    }
+                });
+                let advisor = advisor.map(|p| Advisor::new(p, &cfg.escalation));
+                let report = Task {
+                    engine: &engine,
+                    planner: planner.as_deref(),
+                    gate: gate.as_ref(),
+                    advisor: advisor.as_ref(),
+                    store: store.as_ref(),
+                    config: &cfg,
+                    secrets: &secrets,
+                    progress: Some(tx),
+                    events: None,
+                    stop,
+                }
+                .run(&request)
+                .await;
+                let _ = printer.await;
+                Ok(report)
+            })
+        };
+    let report = if t.sim {
+        sim_session(parts, move |rig| work(rig.engine.clone(), TaskStop::new()))?
+    } else {
+        native_session(&t.native, parts, work)?
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+    );
+    match &report.outcome {
+        TaskOutcome::NeedsUser { question } => eprintln!("opendive: {question}"),
+        TaskOutcome::Done { summary } if !summary.is_empty() => eprintln!("opendive: {summary}"),
+        _ => {}
+    }
+    Ok(ExitCode::from(task::exit_code(&report)))
 }
 
 type SessionFuture<T> =
@@ -1240,27 +1453,21 @@ fn sim_session<T: Send + 'static>(
 fn native_session<T: Send + 'static>(
     args: &NativeArgs,
     parts: RigExtras,
-    work: impl FnOnce(
-        Arc<opendive_core::runner::Engine>,
-        opendive_core::runner::BatchCancel,
-    ) -> SessionFuture<T>
-    + Send
-    + 'static,
+    work: impl FnOnce(Arc<opendive_core::runner::Engine>, TaskStop) -> SessionFuture<T> + Send + 'static,
 ) -> Result<T, String> {
     use opendive_cli::native::{self, Native};
-    use opendive_core::runner::BatchCancel;
     use opendive_core::sovereignty::AbortCause;
     native::run(
         native_options(args, false, parts),
         Box::new(move |n: Native| {
             Box::pin(async move {
-                let cancel = BatchCancel::new();
-                let run = work(n.engine.clone(), cancel.clone());
+                let stop = TaskStop::new();
+                let run = work(n.engine.clone(), stop.clone());
                 tokio::pin!(run);
                 tokio::select! {
                     r = &mut run => r,
                     () = interrupted() => {
-                        cancel.cancel(AbortCause::ClientRequest);
+                        stop.stop(AbortCause::ClientRequest);
                         run.await
                     }
                 }
@@ -1273,12 +1480,7 @@ fn native_session<T: Send + 'static>(
 fn native_session<T: Send + 'static>(
     _: &NativeArgs,
     _: RigExtras,
-    _: impl FnOnce(
-        Arc<opendive_core::runner::Engine>,
-        opendive_core::runner::BatchCancel,
-    ) -> SessionFuture<T>
-    + Send
-    + 'static,
+    _: impl FnOnce(Arc<opendive_core::runner::Engine>, TaskStop) -> SessionFuture<T> + Send + 'static,
 ) -> Result<T, String> {
     Err(NO_NATIVE_BACKEND.into())
 }

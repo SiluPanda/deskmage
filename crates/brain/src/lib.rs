@@ -34,6 +34,11 @@
 //!   target found on the masked screen by a small vision model (Deixis,
 //!   Holo) behind llama.cpp's server, with a catalog of pinned models
 //!   that are downloaded only on request.
+//! * [`task`] carries out a request in words down the cascade: a
+//!   playbook that matches replays with no model; otherwise (or where it
+//!   drifted) a planner streams micro-batches turn by turn, its "done" is
+//!   checked by the decision gate, the advisor is asked when it is stuck,
+//!   and a clean run heals or becomes a playbook.
 //! * [`voice`] is the voice session: microphone and speaker, barge-in that
 //!   flushes speech on the capture thread and stops the agent's batch,
 //!   the live model's `act` and `observe` calls run through the engine,
@@ -55,5 +60,6 @@ pub mod live;
 pub mod planner;
 pub mod skills;
 pub mod stream;
+pub mod task;
 pub mod voice;
 pub(crate) mod wire;

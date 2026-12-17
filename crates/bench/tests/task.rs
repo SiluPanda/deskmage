@@ -1,0 +1,533 @@
+//! Tasks on the simulated desktop: a playbook first, the planner where it
+//! drifted or where none matches, the decision gate on "done", advice
+//! when the planner is stuck, and what is kept. Planners and the advisor
+//! are scripted: no network, no keys. Time is tokio's paused clock.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use opendive_bench::rig::Rig;
+use opendive_bench::sim::{SimConfig, SimLog};
+use opendive_brain::advisor::{Advisor, EscalationPolicy};
+use opendive_brain::planner::mock::ScriptedPlanner;
+use opendive_brain::planner::{Part, PlanRequest, Turn};
+use opendive_brain::task::{Progress, Saved, Task, TaskConfig, TaskOutcome, TaskStop};
+use opendive_core::action::{Action, Batch, ExecMode, Target};
+use opendive_core::decide::DecisionGate;
+use opendive_core::decide::calibrate::Calibration;
+use opendive_core::decide::testkit::FnDecider;
+use opendive_core::gate::{ConfirmationGate, DenyAllGate};
+use opendive_core::playbook::{Args, PlaybookStore, Recorder, ReplayOutcome, replay};
+use opendive_core::runner::{BatchCancel, EngineConfig};
+use opendive_core::sovereignty::AbortCause;
+
+fn rig(gate: Arc<dyn ConfirmationGate>) -> Rig {
+    let mut r = Rig::new(SimConfig::default(), EngineConfig::default(), gate);
+    r.start_frames();
+    r
+}
+
+async fn ready() -> Rig {
+    let r = rig(Arc::new(DenyAllGate));
+    r.wait_frames(2).await;
+    r
+}
+
+fn config() -> TaskConfig {
+    TaskConfig {
+        screenshots: None,
+        ..TaskConfig::default()
+    }
+}
+
+/// The search, by label, as a planner might send it.
+const SEARCH: &str = r#"{"op": "focus_or_click", "target": {"label": "Search", "role": "search_field"}}
+{"op": "type", "text": "QUERY", "clear_first": true}
+{"op": "key", "combo": "Return"}
+{"op": "wait_for", "any": [{"ax_changed": true}, {"frame_diff_pct": 1.5}], "timeout_ms": 1500}
+"#;
+
+fn search(query: &str) -> String {
+    SEARCH.replace("QUERY", query)
+}
+
+/// The text of a request's last user turn.
+fn last_user_text(req: &PlanRequest) -> String {
+    match req.turns.last() {
+        Some(Turn::User(parts)) => parts
+            .iter()
+            .filter_map(|p| match p {
+                Part::Text(t) => Some(t.as_str()),
+                Part::Image(_) => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => panic!("the last turn is the user's: {other:?}"),
+    }
+}
+
+fn store() -> (tempfile::TempDir, PlaybookStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = PlaybookStore::new(dir.path().join("playbooks"));
+    (dir, store)
+}
+
+/// A planner that must not be asked.
+fn no_planner() -> ScriptedPlanner {
+    ScriptedPlanner::replies("unused", Vec::<String>::new())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_planner_run_becomes_a_playbook_the_next_request_replays_with_no_model() {
+    let (_dir, store) = store();
+    let cfg = TaskConfig {
+        record: Some(String::new()),
+        ..config()
+    };
+    let r = ready().await;
+    let planner = ScriptedPlanner::replies(
+        "planner",
+        [
+            format!("Searching.\n{}", search("Groceries")),
+            "Done: the Groceries note is open".into(),
+        ],
+    );
+    let secrets = Args::new();
+    let task = Task {
+        planner: Some(&planner),
+        store: Some(&store),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    let report = task.run("find my Groceries note").await;
+    assert_eq!(
+        report.outcome,
+        TaskOutcome::Done {
+            summary: "the Groceries note is open".into()
+        },
+        "{report:#?}"
+    );
+    assert_eq!(r.sim.selected_title().as_deref(), Some("Groceries"));
+    assert_eq!(report.turns.len(), 2);
+    assert_eq!(report.usage.planner_calls, 2);
+    assert!(report.usage.input_tokens > 0);
+    assert_eq!(
+        report.saved,
+        Some(Saved::Recorded {
+            name: "find-my-groceries-note".into(),
+            version: 1
+        })
+    );
+    // The planner saw the result of its batch and the screen after it.
+    let second = last_user_text(&planner.requests()[1]);
+    assert!(second.contains("The batch ended: {"), "{second}");
+    assert!(second.contains("The screen (snapshot s"), "{second}");
+    let p = store.load("find-my-groceries-note").unwrap();
+    assert_eq!(p.triggers, ["find my {search} note"]);
+
+    // Next time: the playbook, and no model at all.
+    let r = ready().await;
+    let planner = no_planner();
+    let task = Task {
+        planner: Some(&planner),
+        store: Some(&store),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    let report = task.run("Find my Trip ideas note").await;
+    assert!(report.is_done(), "{report:#?}");
+    assert_eq!(r.sim.selected_title().as_deref(), Some("Trip ideas"));
+    assert!(planner.requests().is_empty());
+    assert_eq!(report.usage.tokens(), 0);
+    let run = report.playbook.as_ref().unwrap();
+    assert_eq!(run.name, "find-my-groceries-note");
+    assert_eq!(
+        run.replay.as_ref().unwrap().outcome,
+        ReplayOutcome::Completed
+    );
+    assert_eq!(store.load(&run.name).unwrap().stats.completed, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_planner_finishes_where_a_playbook_drifted_and_heals_it() {
+    let (_dir, store) = store();
+    // Recorded when the note was "Trip ideas".
+    let r = ready().await;
+    let mut rec = Recorder::new("open my trip ideas");
+    let b = Batch {
+        id: None,
+        mode: ExecMode::Background,
+        actions: vec![Action::Press {
+            target: Target::label_role("Trip ideas", "row"),
+        }],
+    };
+    let before = r.engine.observe().await.unwrap();
+    let res = r.engine.run_batch(b.clone(), None, None).await;
+    let after = r.engine.observe().await.unwrap();
+    rec.batch(&b, &res, Some(before), Some(after));
+    store.save(&rec.finish("trip").unwrap()).unwrap();
+
+    // It has been renamed since.
+    let r = ready().await;
+    r.sim.rename_note("Trip ideas", "Travel plans");
+    let planner = ScriptedPlanner::replies(
+        "planner",
+        [
+            "{\"op\": \"press\", \"target\": {\"label\": \"Travel plans\", \"role\": \"row\"}}\nDone: opened Travel plans",
+        ],
+    );
+    let cfg = TaskConfig::default();
+    let secrets = Args::new();
+    let (tx, mut progress) = tokio::sync::mpsc::unbounded_channel();
+    let task = Task {
+        planner: Some(&planner),
+        store: Some(&store),
+        progress: Some(tx),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    let report = task.run("open my trip ideas").await;
+    assert!(report.is_done(), "{report:#?}");
+    assert_eq!(r.sim.selected_title().as_deref(), Some("Travel plans"));
+    let run = report.playbook.as_ref().unwrap();
+    assert!(matches!(
+        run.replay.as_ref().unwrap().outcome,
+        ReplayOutcome::Drifted(_)
+    ));
+    // The planner was told where the playbook stopped, with the screen
+    // as it is now, and a masked screenshot of it.
+    let reqs = planner.requests();
+    assert_eq!(reqs.len(), 1);
+    let first = last_user_text(&reqs[0]);
+    assert!(
+        first.contains("It stopped at step 1 (press “Trip ideas” (row))"),
+        "{first}"
+    );
+    assert!(first.contains("Travel plans"), "{first}");
+    let Some(Turn::User(parts)) = reqs[0].turns.last() else {
+        unreachable!()
+    };
+    assert!(
+        parts
+            .iter()
+            .any(|p| matches!(p, Part::Image(a) if a.mime == "image/jpeg"))
+    );
+
+    // What the planner did heals the playbook.
+    assert_eq!(
+        report.saved,
+        Some(Saved::Healed {
+            name: "trip".into(),
+            version: 2
+        })
+    );
+    let healed = store.load("trip").unwrap();
+    assert_eq!(healed.steps.len(), 1);
+    assert_eq!(healed.steps[0].summary(), "press “Travel plans” (row)");
+    assert_eq!(healed.stats.drifted, 1);
+    assert_eq!(healed.stats.healed, 1);
+    let mut seen = Vec::new();
+    while let Ok(p) = progress.try_recv() {
+        seen.push(p);
+    }
+    assert_eq!(
+        seen[0],
+        Progress::Playbook {
+            name: "trip".into()
+        }
+    );
+    assert!(seen.contains(&Progress::Saved {
+        name: "trip".into(),
+        version: 2
+    }));
+
+    // The healed playbook replays on the renamed note.
+    let r = ready().await;
+    r.sim.rename_note("Trip ideas", "Travel plans");
+    let rep = replay(&r.engine, &healed, &Args::new(), None, BatchCancel::new())
+        .await
+        .unwrap();
+    assert_eq!(rep.outcome, ReplayOutcome::Completed, "{rep:#?}");
+}
+
+/// A gate that answers "not done", then "done".
+fn judge(first_p: f64, then_p: f64) -> (Arc<FnDecider>, DecisionGate) {
+    let n = AtomicUsize::new(0);
+    let d = Arc::new(FnDecider::new("judge", false, move |q| {
+        let p = if n.fetch_add(1, Ordering::SeqCst) == 0 {
+            first_p
+        } else {
+            then_p
+        };
+        let i = q.index_of("done").expect("a done question");
+        Ok((0..q.choices.len())
+            .map(|j| if j == i { p } else { 1.0 - p })
+            .collect())
+    }));
+    let gate = DecisionGate::new(d.clone(), Calibration::default());
+    (d, gate)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_done_the_screen_does_not_show_gets_advice_and_another_turn() {
+    let r = ready().await;
+    // Typed, but the search never ran: the screen does not show the note.
+    let half = SEARCH
+        .replace("QUERY", "Groceries")
+        .lines()
+        .take(2)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let planner = ScriptedPlanner::replies(
+        "planner",
+        [
+            format!("{half}\nDone: Groceries is open"),
+            "{\"op\": \"key\", \"combo\": \"Return\"}\nDone: Groceries is open".into(),
+        ],
+    );
+    let (decider, gate) = judge(0.1, 0.9);
+    let advisor_model = Arc::new(ScriptedPlanner::replies(
+        "advisor-model",
+        ["Press Return in the search field: the search has not run."],
+    ));
+    let advisor = Advisor::new(advisor_model.clone(), &EscalationPolicy::default());
+    let cfg = config();
+    let secrets = Args::new();
+    let task = Task {
+        planner: Some(&planner),
+        gate: Some(&gate),
+        advisor: Some(&advisor),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    let report = task.run("open my Groceries note").await;
+    assert!(report.is_done(), "{report:#?}");
+    assert_eq!(r.sim.selected_title().as_deref(), Some("Groceries"));
+    // Checked twice: refused, then confirmed.
+    assert_eq!(report.checks.len(), 2);
+    assert!((report.checks[0].p_done.unwrap() - 0.1).abs() < 1e-9);
+    assert!(report.checks[1].p_done.unwrap() > 0.5);
+    assert_eq!(decider.asked().len(), 2);
+    let q = &decider.asked()[0].question;
+    assert!(
+        q.context.contains("Goal: open my Groceries note"),
+        "{}",
+        q.context
+    );
+    // The advisor was asked once, and the planner heard it.
+    assert_eq!(report.advice.len(), 1);
+    assert_eq!(advisor_model.requests().len(), 1);
+    let second = last_user_text(&planner.requests()[1]);
+    assert!(
+        second.contains("does not show the task done (it gives it 10%)"),
+        "{second}"
+    );
+    assert!(
+        second.contains("Advice from a second model, because it said the goal was reached"),
+        "{second}"
+    );
+    assert!(
+        second.contains("Press Return in the search field"),
+        "{second}"
+    );
+    assert_eq!(report.usage.advisor_calls, 1);
+    assert_eq!(report.usage.gate_calls, 2);
+    assert!(report.usage.advisor_tokens > 0);
+    // The advisor was told what was tried, never what was typed.
+    let asked = last_user_text(&advisor_model.requests()[0]);
+    let tried = asked
+        .split("What it tried, oldest first:\n")
+        .nth(1)
+        .and_then(|t| t.split("\n\n").next())
+        .unwrap_or_else(|| panic!("{asked}"));
+    assert!(tried.contains("turn 1: type 9 characters: done"), "{tried}");
+    assert!(!tried.contains("Groceries"), "{tried}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_same_failure_wakes_the_advisor_once_then_the_task_stops() {
+    let r = ready().await;
+    let missing = "{\"op\": \"press\", \"target\": {\"label\": \"Archive\", \"role\": \"button\"}}";
+    let planner = ScriptedPlanner::replies("planner", [missing; 6]);
+    let advisor_model = Arc::new(ScriptedPlanner::replies(
+        "advisor-model",
+        ["There is no Archive button: use the File menu."],
+    ));
+    let policy = EscalationPolicy {
+        max_calls: 1,
+        ..EscalationPolicy::default()
+    };
+    let advisor = Advisor::new(advisor_model.clone(), &policy);
+    let cfg = TaskConfig {
+        escalation: policy,
+        ..config()
+    };
+    let secrets = Args::new();
+    let task = Task {
+        planner: Some(&planner),
+        advisor: Some(&advisor),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    let report = task.run("archive the note").await;
+    // Failures 1 and 2: advice. 3 and 4: the budget is spent.
+    match &report.outcome {
+        TaskOutcome::Stuck { reason } => {
+            assert_eq!(reason, "acting on Archive failed 2 times in a row");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(planner.requests().len(), 4);
+    assert_eq!(advisor_model.requests().len(), 1);
+    let asked = last_user_text(&advisor_model.requests()[0]);
+    assert!(asked.contains("turn 2: press “Archive”: failed"), "{asked}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_declined_step_ends_the_task_without_another_plan() {
+    let r = ready().await;
+    let planner = ScriptedPlanner::replies(
+        "planner",
+        [
+            concat!(
+                r#"{"op": "press", "target": {"label": "Share", "role": "button"}}"#,
+                "\n",
+                r#"{"op": "wait_for", "any": [{"element_exists": {"label": "Send", "role": "button"}}], "timeout_ms": 1500}"#,
+                "\n",
+                r#"{"op": "press", "target": {"label": "Send", "role": "button"}}"#,
+            ),
+            "{\"op\": \"key\", \"combo\": \"cmd+return\"}",
+        ],
+    );
+    let cfg = config();
+    let secrets = Args::new();
+    let task = Task {
+        planner: Some(&planner),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    let report = task.run("send the groceries note").await;
+    assert_eq!(
+        report.outcome,
+        TaskOutcome::Denied { turn: 1, step: 2 },
+        "{}",
+        serde_json::to_string_pretty(&report).unwrap()
+    );
+    // The planner is not asked to find another way.
+    assert_eq!(planner.requests().len(), 1);
+    assert!(
+        !r.sim
+            .log()
+            .iter()
+            .any(|l| matches!(l, SimLog::MessageSent(_)))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_question_goes_to_the_user_and_a_stop_ends_the_task() {
+    let r = ready().await;
+    let planner = ScriptedPlanner::replies(
+        "planner",
+        ["Question: which of your three Q4 notes do you mean?"],
+    );
+    let cfg = config();
+    let secrets = Args::new();
+    let task = Task {
+        planner: Some(&planner),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    assert_eq!(
+        task.run("open the Q4 note").await.outcome,
+        TaskOutcome::NeedsUser {
+            question: "which of your three Q4 notes do you mean?".into()
+        }
+    );
+
+    // Stopped before it starts: nothing is asked or done.
+    let planner = no_planner();
+    let stop = TaskStop::new();
+    stop.stop(AbortCause::ClientRequest);
+    let task = Task {
+        planner: Some(&planner),
+        stop,
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    assert_eq!(
+        task.run("open the Q4 note").await.outcome,
+        TaskOutcome::Stopped {
+            cause: AbortCause::ClientRequest
+        }
+    );
+    assert!(planner.requests().is_empty());
+
+    // With no planner and no playbook, there is nothing to do it with.
+    let task = Task::new(&r.engine, &cfg, &secrets);
+    assert!(matches!(
+        task.run("open the Q4 note").await.outcome,
+        TaskOutcome::GaveUp { .. }
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_that_breaks_off_or_says_nothing_is_never_a_done() {
+    let r = ready().await;
+    let planner = ScriptedPlanner::replies(
+        "planner",
+        [
+            // Not an action: nothing runs, and the planner hears why.
+            "{\"op\": \"fly\", \"to\": \"the moon\"}",
+            // Nothing at all.
+            "",
+            "Done: nothing was needed",
+        ],
+    );
+    let cfg = config();
+    let secrets = Args::new();
+    let task = Task {
+        planner: Some(&planner),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    let report = task.run("tidy the notes").await;
+    assert_eq!(
+        report.outcome,
+        TaskOutcome::Done {
+            summary: "nothing was needed".into()
+        },
+        "{report:#?}"
+    );
+    let reqs = planner.requests();
+    assert_eq!(reqs.len(), 3);
+    let second = last_user_text(&reqs[1]);
+    assert!(
+        second.contains("Your reply could not be read after 0 actions"),
+        "{second}"
+    );
+    let third = last_user_text(&reqs[2]);
+    assert!(
+        third.contains("Your reply had no actions and no answer"),
+        "{third}"
+    );
+    assert!(report.turns[0].error.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn esc_esc_while_the_planner_writes_ends_the_task() {
+    let r = ready().await;
+    // The engine's kill switch trips before the plan is read.
+    r.engine.kill_switch().panic(AbortCause::DoubleEscape);
+    let planner = ScriptedPlanner::replies(
+        "planner",
+        ["{\"op\": \"press\", \"target\": {\"label\": \"Share\", \"role\": \"button\"}}"],
+    );
+    let cfg = config();
+    let secrets = Args::new();
+    let task = Task {
+        planner: Some(&planner),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    assert_eq!(
+        task.run("share the note").await.outcome,
+        TaskOutcome::Stopped {
+            cause: AbortCause::DoubleEscape
+        }
+    );
+    assert!(
+        planner.requests().is_empty(),
+        "a latched engine is not planned for"
+    );
+    assert!(!r.sim.sheet_open());
+}
