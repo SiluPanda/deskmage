@@ -12,6 +12,7 @@ pub mod daemon;
 #[path = "daemon_windows.rs"]
 pub mod daemon;
 pub mod decider;
+pub mod demo;
 pub mod doctor;
 pub mod inspect;
 #[cfg(any(unix, windows))]

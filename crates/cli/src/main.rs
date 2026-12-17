@@ -15,7 +15,9 @@ use opendive_brain::task::TaskStop;
 use opendive_cli::daemon;
 use opendive_cli::decider::DeciderChoice;
 use opendive_cli::models::{GrounderChoice, Grounding};
-use opendive_cli::{check, decider, doctor, inspect, models, parse_mode, playbook, task, voice};
+use opendive_cli::{
+    check, decider, demo, doctor, inspect, models, parse_mode, playbook, task, voice,
+};
 use opendive_core::decide::DecisionGate;
 use opendive_core::shadow::ShadowTools;
 use opendive_core::telemetry::{Clock, TurnClocks};
@@ -35,6 +37,19 @@ struct Cli {
 enum Cmd {
     /// Print version and protocol information.
     Version,
+    /// See what opendive does, on a simulated desktop: instant commands,
+    /// the risk firewall, a playbook replayed with no model, a tool call
+    /// against 36 clicks, aim checks and the six clocks. No API key, no
+    /// permission; nothing touches your real screen, keyboard or sound.
+    Demo {
+        /// Only these acts, in this order (all six when none is named).
+        #[arg(value_enum)]
+        acts: Vec<demo::Act>,
+        /// Ask nothing: run straight through, and refuse every Red step
+        /// (what happens anyway when not run in a terminal).
+        #[arg(long)]
+        no_input: bool,
+    },
     /// Check permissions, displays and browsers.
     Doctor {
         /// Print the report as JSON.
@@ -762,6 +777,37 @@ fn main() -> ExitCode {
 
 fn run(cmd: Cmd) -> Result<ExitCode, String> {
     match cmd {
+        Cmd::Demo { acts, no_input } => {
+            use std::io::IsTerminal;
+            let asks =
+                !no_input && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+            let human: Arc<dyn demo::Human> = if asks {
+                Arc::new(demo::Keyboard)
+            } else {
+                Arc::new(demo::NoOne)
+            };
+            let style = demo::Style::detect();
+            let scratch = tempfile::Builder::new()
+                .prefix("opendive-demo-")
+                .tempdir()
+                .map_err(|e| format!("a temporary folder for the demo: {e}"))?;
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            let shown = rt.block_on(demo::run(&acts, human, style, scratch.path()));
+            // Every task, and the files it held open, ends with the runtime.
+            drop(rt);
+            let removed = scratch.close().map_err(|e| e.to_string());
+            let held = demo::all_held(&shown) && removed.is_ok();
+            demo::finish(&shown, removed, style);
+            return Ok(if held {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            });
+        }
         Cmd::Version => {
             let v = opendive_core::protocol::ProtocolVersion::CURRENT;
             println!(

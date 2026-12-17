@@ -25,7 +25,7 @@ use std::time::Duration;
 use opendive_brain::advisor::{Advisor, EscalationPolicy};
 use opendive_brain::planner::mock::ScriptedPlanner;
 use opendive_brain::task::{Saved, Task, TaskConfig, TaskOutcome, TaskReport};
-use opendive_core::action::{Action, Batch, ExecMode, MouseButton, PointSpec, Target};
+use opendive_core::action::{Action, Batch, ExecMode, Target};
 use opendive_core::decide::DecisionGate;
 use opendive_core::decide::calibrate::Calibration;
 use opendive_core::decide::testkit::FnDecider;
@@ -33,20 +33,22 @@ use opendive_core::gate::DenyAllGate;
 use opendive_core::geometry::{NormPoint, Point, Rect};
 use opendive_core::ground::testkit::FnGrounder;
 use opendive_core::ground::{GroundError, Grounded, Grounder};
-use opendive_core::platform::{MouseEvent, MouseEventKind};
 use opendive_core::playbook::{Args, PlaybookStore};
 use opendive_core::runner::EngineConfig;
 use opendive_core::shadow::ShadowTools;
 use opendive_core::telemetry::{Clock, LatencyStats, TurnClocks};
 use serde::Serialize;
-use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use crate::report::cell;
 use crate::rig::{Rig, RigExtras};
 use crate::rng::SplitMix64;
 use crate::scenarios::BenchConfig;
-use crate::sim::{SimConfig, SimLog};
+use crate::sim::SimConfig;
+use crate::tasks::{
+    CANVAS, MORE_NOTES, NEW_NOTE, STAMP, click, last_down, misaim, norm, search, stamp_tool,
+    through_the_app,
+};
 
 /// Everything the Phase 3 scenarios measured.
 #[derive(Clone, Debug, Serialize)]
@@ -80,10 +82,6 @@ async fn ready(sim: &SimConfig, extras: RigExtras) -> Rig {
 
 fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
-}
-
-fn action(v: Value) -> Action {
-    serde_json::from_value(v).expect("a valid action")
 }
 
 /// Runs a batch; whether it completed, how long it took, and its clocks
@@ -303,17 +301,6 @@ fn section(s: &mut String, p: &Phase3, cfg: &BenchConfig) {
 }
 
 // ------------------------------------------------------------ muscle memory
-
-/// The search, by label, as a planner sends it.
-const SEARCH: &str = r#"{"op": "focus_or_click", "target": {"label": "Search", "role": "search_field"}}
-{"op": "type", "text": "QUERY", "clear_first": true}
-{"op": "key", "combo": "Return"}
-{"op": "wait_for", "any": [{"ax_changed": true}, {"frame_diff_pct": 1.5}], "timeout_ms": 1500}
-"#;
-
-fn search(query: &str) -> String {
-    SEARCH.replace("QUERY", query)
-}
 
 /// A planner that finds the note in two turns: the search, then "done".
 fn finds(query: &str) -> ScriptedPlanner {
@@ -546,16 +533,6 @@ pub async fn escalation(sim: &SimConfig) -> Vec<Episode> {
 
 // --------------------------------------------------------------------- aim
 
-/// Canvas text no element carries, as a game or a drawing app shows it.
-const CANVAS: [(&str, Rect); 4] = [
-    ("Start game", Rect::new(400.0, 400.0, 120.0, 40.0)),
-    ("Level 2", Rect::new(980.0, 260.0, 100.0, 36.0)),
-    ("Undo move", Rect::new(1080.0, 700.0, 130.0, 36.0)),
-    ("Hint", Rect::new(700.0, 820.0, 80.0, 32.0)),
-];
-/// The sim's New Note button.
-const NEW_NOTE: Rect = Rect::new(120.0, 120.0, 90.0, 28.0);
-
 /// One way of aiming, over its trials.
 #[derive(Clone, Debug, Serialize)]
 pub struct AimRow {
@@ -586,46 +563,6 @@ impl AimRow {
         self.hits += u32::from(hit);
         self.found_ms.extend(found_ms);
     }
-}
-
-fn norm(p: Point, screen: Rect) -> PointSpec {
-    let n = |v: f64, extent: f64| (v / extent * 1001.0 - 0.5).round().clamp(0.0, 1000.0) as u16;
-    PointSpec::Norm {
-        x: n(p.x - screen.x, screen.w),
-        y: n(p.y - screen.y, screen.h),
-    }
-}
-
-/// The planner's point for `at`: 240–440 pt off in any direction, kept on
-/// the screen (so a little less near its edges).
-fn misaim(at: Point, rng: &mut SplitMix64, screen: Rect) -> Point {
-    let d = rng.range_f64(240.0, 440.0);
-    let a = rng.range_f64(0.0, std::f64::consts::TAU);
-    Point::new(
-        (at.x + d * a.cos()).clamp(screen.x + 1.0, screen.max_x() - 1.0),
-        (at.y + d * a.sin()).clamp(screen.y + 1.0, screen.max_y() - 1.0),
-    )
-}
-
-fn click(target: Target) -> Action {
-    Action::Click {
-        target,
-        button: MouseButton::Left,
-        count: 1,
-        modifiers: Vec::new(),
-    }
-}
-
-/// Where the last click went down.
-fn last_down(r: &Rig) -> Option<Point> {
-    r.sim.log().into_iter().rev().find_map(|l| match l {
-        SimLog::Mouse(MouseEvent {
-            kind: MouseEventKind::Down(_),
-            at,
-            ..
-        }) => Some(at),
-        _ => None,
-    })
 }
 
 /// One click on a fresh desktop with `text` painted at `rect`: whether it
@@ -744,22 +681,6 @@ pub async fn aim(cfg: &BenchConfig, sim: &SimConfig) -> Vec<AimRow> {
 
 // ------------------------------------------------------------ shadow tools
 
-/// Nine more notes, so the list holds twelve.
-const MORE_NOTES: [(&str, &str); 9] = [
-    ("Book club", "next: The Dispossessed"),
-    ("Gift ideas", "a scarf for Sam"),
-    ("Recipes", "lentil soup, 40 min"),
-    ("Car service", "due in March"),
-    ("Garden", "plant the tulips"),
-    ("Movies", "watch Perfect Days"),
-    ("Podcast", "episode 12 notes"),
-    ("Running", "5k on Sunday"),
-    ("Plants", "water the fern"),
-];
-
-/// The line the edit adds to every note.
-const STAMP: &str = "Reviewed in December";
-
 /// One edit to every note: through the app, and as one tool call on the
 /// notes' files.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -778,27 +699,6 @@ pub struct ShadowRun {
     pub flush_ms: Vec<f64>,
     /// Runs whose notes did not all end with the new line.
     pub failed: u32,
-}
-
-/// What a GUI agent sends to add the line to each note.
-fn through_the_app(notes: &[(String, String)]) -> Vec<Action> {
-    let body = json!({"label": "Note body", "role": "text_area"});
-    notes
-        .iter()
-        .flat_map(|(title, text)| {
-            [
-                action(json!({"op": "press", "target": {"label": title, "role": "row"}})),
-                action(json!({
-                    "op": "wait_for",
-                    "all": [{"value_equals": {"target": body, "value": text}}],
-                    "timeout_ms": 1000
-                })),
-                action(
-                    json!({"op": "set_value", "target": body, "value": format!("{text}\n{STAMP}")}),
-                ),
-            ]
-        })
-        .collect()
 }
 
 pub async fn shadow(cfg: &BenchConfig, sim: &SimConfig) -> ShadowRun {
@@ -841,15 +741,7 @@ pub async fn shadow(cfg: &BenchConfig, sim: &SimConfig) -> ShadowRun {
             },
         )
         .await;
-        let step = action(json!({"op": "tool", "tool": {
-            "name": "replace_text",
-            "path": ".",
-            "glob": "*.md",
-            "find": "\\z",
-            "replace": format!("\n{STAMP}"),
-            "regex": true
-        }}));
-        let (done, took, _) = timed(&r, ExecMode::Background, vec![step]).await;
+        let (done, took, _) = timed(&r, ExecMode::Background, vec![stamp_tool()]).await;
         out.tool_ms.push(took);
         let edited = notes.iter().all(|(title, was)| {
             std::fs::read_to_string(dir.path().join(format!("{title}.md")))

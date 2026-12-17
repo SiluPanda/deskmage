@@ -103,6 +103,7 @@ You need:
 
 ```sh
 cargo build --release
+./target/release/opendive demo                   # a tour on a simulated desktop: no key, no permission
 ./target/release/opendive doctor                 # permissions, displays, browsers
 echo '[{"op":"press","target":{"label":"New Note"}}]' \
   | ./target/release/opendive run --sim          # run a batch on the simulated desktop
@@ -111,6 +112,19 @@ echo '[{"op":"press","target":{"label":"New Note"}}]' \
 ./target/release/opendive daemon                 # drive this Mac (⌃⌥Space: command bar)
 ./target/release/opendive daemon --sim --socket /path/to/private-dir/d.sock
 ```
+
+`opendive demo` shows six things opendive does, each on a simulated desktop. Every
+number it prints is measured as it runs, and every claim it makes is checked:
+
+- instant commands, with no model;
+- a Red step waiting for you, and a Yellow one undone;
+- a playbook replayed with no model;
+- one tool call against 36 GUI actions;
+- a point hundreds of points off, landing on its target;
+- one spoken command's six clocks.
+
+It needs no key, no permission and no network, and never touches your screen,
+keyboard or sound. `opendive demo aim` runs one act.
 
 `opendive daemon` needs Accessibility, Input Monitoring (for the kill switch, which it
 does not run without) and Screen Recording (`--no-capture` runs without it, minus

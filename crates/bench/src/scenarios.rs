@@ -370,6 +370,36 @@ async fn voice_turn(
         .note("steps", result.steps.len())
 }
 
+/// One spoken command from the report, end to end.
+#[derive(Clone, Debug)]
+pub struct SpokenTurn {
+    /// What was said.
+    pub words: &'static [&'static str],
+    pub description: &'static str,
+    /// The six clocks, from the end of the speech. Its `status` note is
+    /// `ok` when the command did what it asked.
+    pub clocks: ClockRecord,
+}
+
+/// One turn of the voice scenario `name`, as the report runs it with
+/// opendive's endpointer: the synthetic speech, the end of the turn, and
+/// the command's batch on a fresh simulated desktop. `None` if no scenario
+/// has that name.
+pub async fn spoken_turn(name: &str, cfg: &BenchConfig, sim: &SimConfig) -> Option<SpokenTurn> {
+    let spec = SPECS.iter().find(|s| s.name == name)?;
+    // The quick pause needs word timings; it is only measured with them.
+    let vad = if name == "quick_command" {
+        VadKind::OursTimed
+    } else {
+        VadKind::Ours
+    };
+    Some(SpokenTurn {
+        words: spec.words,
+        description: spec.description,
+        clocks: voice_turn(spec, cfg, 0, vad, true, sim).await,
+    })
+}
+
 async fn voice_scenario(
     spec: &VoiceSpec,
     cfg: &BenchConfig,

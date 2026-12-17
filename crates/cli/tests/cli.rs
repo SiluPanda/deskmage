@@ -109,6 +109,63 @@ fn firewall_shows_the_tier_and_why() {
     assert_eq!(v["tier"], "green");
 }
 
+/// The demo as a newcomer runs it, with no key and no permission: every
+/// act shows, every check holds, and nothing is left behind.
+#[test]
+fn the_demo_shows_every_act_and_checks_itself() {
+    let out = opendive(&["demo", "--no-input"], "");
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{stdout}\n{}", text(&out.stderr));
+    // Six acts, and the closing line.
+    assert_eq!(stdout.matches("every check held").count(), 7, "{stdout}");
+    for shown in [
+        "1/6 · Instant commands",
+        "not an instant command: a planner takes it whole",
+        "2/6 · The risk firewall",
+        "No one is at the keyboard to allow it.",
+        "Denied, so nothing was sent",
+        "The shell ran nothing.",
+        "back as they were, byte for byte",
+        "3/6 · Muscle memory",
+        "0 model calls · 0 tokens",
+        "4/6 · Shadow tools",
+        "in 1 action instead of 36",
+        "5/6 · Aim checks",
+        "snapped to the control",
+        "read off the screen on this device: on target",
+        "6/6 · Six clocks",
+        "ui_settled",
+        "6 acts shown, and every check held.",
+        "The demo's temporary files are gone.",
+    ] {
+        assert!(stdout.contains(shown), "{shown:?} is missing:\n{stdout}");
+    }
+    // Not a terminal: no colors, and nothing asked.
+    assert!(!stdout.contains('\x1b'), "{stdout}");
+    assert!(!stdout.contains("Allow it?"), "{stdout}");
+}
+
+#[test]
+fn the_demo_runs_the_acts_it_is_named() {
+    // Outside a terminal it asks nothing, even without --no-input.
+    let out = opendive(&["demo", "aim"], "y\n");
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{stdout}\n{}", text(&out.stderr));
+    assert!(stdout.contains("1/1 · Aim checks"), "{stdout}");
+    assert!(!stdout.contains("Instant commands"), "{stdout}");
+    assert!(
+        stdout.contains("1 act shown, and every check held."),
+        "{stdout}"
+    );
+    let out = opendive(&["demo", "everything"], "");
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("invalid value"),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
 #[test]
 fn run_sim_executes_and_reports_six_clocks() {
     let out = opendive(&["run", "--sim"], PLAN);

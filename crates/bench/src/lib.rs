@@ -2,8 +2,9 @@
 //!
 //! The offline 6-clock latency benchmark: a deterministic simulated desktop
 //! ([`sim`]), synthetic noisy audio fixtures ([`audio`]), the scenarios
-//! ([`scenarios`], and `phase3` for what each Phase 3 layer saves) and
-//! the report generator ([`report`]).
+//! ([`scenarios`], and `phase3` for what each Phase 3 layer saves), the
+//! tasks they share with `opendive demo` ([`tasks`]) and the report
+//! generator ([`report`]).
 //!
 //! Everything that is opendive's own code (endpointer, runner, firewall,
 //! frame pipeline, settle detection, kill switch) runs for real; the desktop,
@@ -22,3 +23,4 @@ pub mod rig;
 pub mod rng;
 pub mod scenarios;
 pub mod sim;
+pub mod tasks;
