@@ -13,6 +13,11 @@
 //!     element is refused, not clicked through.
 //!   - `SetValue` and `InsertText` go through `Input.insertText`, which
 //!     fires real `beforeinput` / `input` events.
+//!   - Keys (Return, Tab, shortcuts) are trusted `Input.dispatchKeyEvent`s
+//!     (see [`keys`](crate::keys)), so a headless tab or one behind others
+//!     takes them. Reload, back and forward run only if the page leaves
+//!     the key alone. Keys for "wherever focus is" go to the page only
+//!     while it has focus. The browser's own shortcuts are refused.
 //! * **Secure fields.** Chrome reports a password field's value as bullets.
 //!   The typed text never crosses the wire (verified by the
 //!   `password_never_crosses_the_wire` test). The backend marks such
@@ -31,6 +36,7 @@ use std::time::Duration;
 use futures_util::future::join_all;
 use opendive_core::events::EventRouter;
 use opendive_core::geometry::{Point, Rect};
+use opendive_core::keys::KeyCombo;
 use opendive_core::platform::{
     ElementOp, LiveElement, ObserveScope, PlatformAccessibility, PlatformError, PlatformFuture,
     PlatformResult, StreamHandle,
@@ -41,6 +47,7 @@ use opendive_core::snapshot::{
 use serde_json::{Value, json};
 
 use crate::browser::Page;
+use crate::keys::{self, BrowserAction, KeyPlan};
 use crate::transport::ClientError;
 
 /// Where the page's viewport is on screen.
@@ -90,13 +97,28 @@ const OBJECT_GROUP: &str = "opendive";
 const CONTEXT_JS: &str = "[document.title, location.href, screenX, screenY, \
      outerWidth, outerHeight, innerWidth, innerHeight]";
 
-/// The deepest focused element (through open shadow roots), or null.
-const FOCUSED_JS: &str = "(() => { let a = document.activeElement; \
+/// The deepest focused element (through open shadow roots), or null. Only
+/// while the page has keyboard focus: with the address bar focused, keys
+/// go there, not to the page's last active element.
+const FOCUSED_JS: &str = "(() => { if (!document.hasFocus()) return null; \
+     let a = document.activeElement; \
      while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement; \
      return a && a !== document.body && a !== document.documentElement ? a : null; })()";
 
 /// Bring the node into view and check that a click at its centre would
 /// reach it (or its label). Returns `{ok, x, y, reason}` in viewport CSS px.
+/// Arms a one-shot look at the next keydown, which says whether the page
+/// consumed it (a capture listener keeps the event, whose
+/// `defaultPrevented` is final once dispatch is over).
+const KEY_PROBE_ARM_JS: &str = "(() => { const k = Symbol.for('opendive.keydown'); \
+    const o = window[k] ??= { f: e => { o.ev = e; } }; o.ev = null; \
+    addEventListener('keydown', o.f, true); })()";
+
+/// Disarms it: `true` consumed, `false` not, `null` never seen.
+const KEY_PROBE_READ_JS: &str = "(() => { const o = window[Symbol.for('opendive.keydown')]; \
+    if (!o) return null; removeEventListener('keydown', o.f, true); \
+    const e = o.ev; o.ev = null; return e ? e.defaultPrevented : null; })()";
+
 const PRESS_JS: &str = r#"function () {
   const el = this.nodeType === 1 ? this : this.parentElement;
   if (!el || !el.isConnected) return { ok: false, reason: 'detached' };
@@ -855,6 +877,112 @@ impl CdpAccessibility {
         }
     }
 
+    /// The page's layout may have changed under the cached viewport.
+    fn forget_viewport(&self) {
+        *self.viewport.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    async fn send_key(&self, near: Option<u64>, combo: KeyCombo) -> PlatformResult<()> {
+        let (events, unhandled) = match keys::plan(&combo, cfg!(target_os = "macos")) {
+            KeyPlan::Page { events, unhandled } => (events, unhandled),
+            KeyPlan::BrowserOnly => {
+                return Err(PlatformError::unsupported(format!(
+                    "{combo} is the browser's own shortcut, which pages never receive"
+                )));
+            }
+            KeyPlan::Unmappable => {
+                return Err(PlatformError::unsupported(format!(
+                    "{combo} has no key a page can receive"
+                )));
+            }
+        };
+        match near {
+            Some(b) => {
+                self.page
+                    .call("DOM.focus", json!({ "backendNodeId": b }))
+                    .await
+                    .map_err(map_err)?;
+            }
+            // Wherever focus is: in this page only if the page has it (not
+            // the address bar, another tab or another app).
+            None => {
+                let focused = self
+                    .page
+                    .evaluate("document.hasFocus()")
+                    .await
+                    .map_err(map_err)?;
+                if focused != json!(true) {
+                    return Err(PlatformError::unsupported(
+                        "the page does not have keyboard focus",
+                    ));
+                }
+            }
+        }
+        if unhandled.is_some() {
+            self.page
+                .evaluate(KEY_PROBE_ARM_JS)
+                .await
+                .map_err(map_err)?;
+        }
+        // Pipelined: every event is on the wire before the first reply is
+        // awaited, so a step cancelled midway cannot leave a modifier
+        // held down in the page.
+        let sent = join_all(
+            events
+                .into_iter()
+                .map(|e| self.page.call("Input.dispatchKeyEvent", e)),
+        )
+        .await;
+        sent.into_iter()
+            .try_for_each(|r| r.map(drop))
+            .map_err(map_err)?;
+        let Some(action) = unhandled else {
+            return Ok(());
+        };
+        // Each reply came after the page's handlers ran. Consumed, or
+        // unseen (it went into a frame, or the page went away): done.
+        let probe = self
+            .page
+            .evaluate(KEY_PROBE_READ_JS)
+            .await
+            .map_err(map_err)?;
+        if probe != json!(false) {
+            return Ok(());
+        }
+        match action {
+            BrowserAction::Reload => self
+                .page
+                .call("Page.reload", json!({}))
+                .await
+                .map(drop)
+                .map_err(map_err)?,
+            BrowserAction::Back => self.go_history(-1).await?,
+            BrowserAction::Forward => self.go_history(1).await?,
+        }
+        self.forget_viewport();
+        Ok(())
+    }
+
+    /// One step through the tab's history; at either end, nothing (as in
+    /// the browser).
+    async fn go_history(&self, delta: i64) -> PlatformResult<()> {
+        let h = self
+            .page
+            .call("Page.getNavigationHistory", json!({}))
+            .await
+            .map_err(map_err)?;
+        let at = h["currentIndex"].as_i64().unwrap_or(-1) + delta;
+        let entry = usize::try_from(at).ok().and_then(|i| h["entries"].get(i));
+        let Some(id) = entry.and_then(|e| e["id"].as_i64()) else {
+            return Ok(());
+        };
+        self.page
+            .call("Page.navigateToHistoryEntry", json!({ "entryId": id }))
+            .await
+            .map(drop)
+            .map_err(map_err)
+    }
+
     async fn op(&self, backend: u64, op: ElementOp) -> PlatformResult<()> {
         match op {
             ElementOp::Press => self.press(backend).await,
@@ -990,6 +1118,10 @@ impl PlatformAccessibility for CdpAccessibility {
         Box::pin(self.focused_element())
     }
 
+    fn press_key(&self, near: Option<NativeHandle>, combo: KeyCombo) -> PlatformFuture<'_, ()> {
+        Box::pin(self.send_key(near.map(|h| h.0), combo))
+    }
+
     fn hit_test(&self, at: Point) -> PlatformFuture<'_, Option<LiveElement>> {
         Box::pin(self.element_at(at))
     }
@@ -1008,7 +1140,7 @@ impl PlatformAccessibility for CdpAccessibility {
                 .await
                 .map_err(map_err)?;
             // A new document: positions and the viewport are recomputed.
-            *self.viewport.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.forget_viewport();
             Ok(())
         })
     }

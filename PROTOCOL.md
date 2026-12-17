@@ -187,7 +187,7 @@ until a human re-arms the daemon.
 | `focus` | `target` |
 | `set_value` | `target`, `value` |
 | `type` | `text`, *`clear_first`*, *`target`* (default: the focused element) |
-| `key` | `combo` (`"Return"`, `"cmd+shift+t"`, …), *`target`* |
+| `key` | `combo` (`"Return"`, `"cmd+shift+t"`, …), *`target`*. Outside `drive`, a key for a browser tab over DevTools goes to that tab as a trusted key event, never OS input, even when the tab is headless or behind other tabs. So do the newlines in `type`. The browser's own shortcuts (new tab, close tab, address bar) use OS input |
 | `scroll` | *`target`*, *`dx`*, *`dy`*: points, as in the DOM: `dy > 0` scrolls down (towards the end), `dx > 0` scrolls right |
 | `drag` | `from`, `to`, *`modifiers`*, *`duration_ms`* (default 300) |
 | `wait_for` | *`any`*, *`all`*, `timeout_ms` |

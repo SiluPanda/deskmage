@@ -26,6 +26,7 @@ use std::time::Duration;
 use futures_util::future::join_all;
 use opendive_core::events::{ACTIVE_PAGE_CHANGED, EventRouter};
 use opendive_core::geometry::Point;
+use opendive_core::keys::KeyCombo;
 use opendive_core::platform::{
     ElementOp, LiveElement, ObserveScope, PlatformAccessibility, PlatformError, PlatformFuture,
     PlatformResult, StreamHandle,
@@ -387,6 +388,21 @@ impl PlatformAccessibility for BrowserTabs {
         Box::pin(async move {
             let (slot, page) = self.front().await?;
             page.focused().await?.map(|e| tag_live(slot, e)).transpose()
+        })
+    }
+
+    fn press_key(&self, near: Option<NativeHandle>, combo: KeyCombo) -> PlatformFuture<'_, ()> {
+        Box::pin(async move {
+            match near {
+                Some(h) => {
+                    let (_, page, raw) = self.tab_of(h)?;
+                    page.press_key(Some(raw), combo).await
+                }
+                None => {
+                    let (_, page) = self.front().await?;
+                    page.press_key(None, combo).await
+                }
+            }
         })
     }
 

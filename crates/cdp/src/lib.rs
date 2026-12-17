@@ -20,6 +20,9 @@
 //! * [`tabs`]: a whole browser as one backend that follows the tab the
 //!   user is looking at. Its handles name their tab, and a tab switch voids
 //!   CDP refs.
+//! * [`keys`]: key combos as a tab takes them: DevTools key events (with
+//!   macOS editing commands), direct reload/back/forward, and the
+//!   browser's own shortcuts refused.
 //! * [`launch`]: a disposable headless Chrome on a throwaway profile, for
 //!   tests and benchmarks.
 //! * [`wire`]: CDP command encoding and strict decoding.
@@ -30,6 +33,7 @@ pub mod access;
 pub mod browser;
 pub mod discovery;
 pub mod endpoint;
+pub mod keys;
 pub mod launch;
 pub mod tabs;
 pub mod transport;

@@ -30,7 +30,7 @@ use crate::action::MouseButton;
 use crate::audio::PlaybackReader;
 use crate::events::EventRouter;
 use crate::geometry::{DisplayInfo, Point, Rect};
-use crate::keys::{Key, Modifiers};
+use crate::keys::{Key, KeyCombo, Modifiers};
 use crate::privacy::{MaskedFrame, SecureFieldMask};
 use crate::snapshot::{AppContext, NativeHandle, RawSnapshot, Role};
 use crate::sovereignty::RawInputEvent;
@@ -225,6 +225,19 @@ pub trait PlatformAccessibility: Send + Sync {
         Box::pin(async move {
             Err(PlatformError::unsupported(format!(
                 "navigate({url}) on {}",
+                self.name()
+            )))
+        })
+    }
+
+    /// Press a key combo without OS input, where the backend has its own
+    /// way in (a browser tab over DevTools): at `near`, focused first, or
+    /// else wherever focus is. `Unsupported` means the caller uses OS
+    /// input instead.
+    fn press_key(&self, _near: Option<NativeHandle>, combo: KeyCombo) -> PlatformFuture<'_, ()> {
+        Box::pin(async move {
+            Err(PlatformError::unsupported(format!(
+                "press_key({combo}) on {}",
                 self.name()
             )))
         })
@@ -711,6 +724,10 @@ mod tests {
         check(ready(p.frontmost()).map(drop), "frontmost");
         check(ready(p.open_app("Notes")).map(drop), "open_app");
         check(ready(p.navigate("https://example.com")), "navigate");
+        check(
+            ready(p.press_key(None, "Return".parse().unwrap())),
+            "press_key",
+        );
         check(p.watch(1, router()).map(drop), "watch");
         check(
             p.post_key(

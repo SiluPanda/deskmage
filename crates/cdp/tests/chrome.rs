@@ -577,6 +577,22 @@ async fn the_tab_in_front_is_followed_and_handles_stay_with_their_tab() {
     assert_eq!(a.evaluate("window.clicks || 0").await.unwrap(), 1);
     assert_eq!(b.evaluate("window.clicks || 0").await.unwrap(), 0);
 
+    // Keys too: at a handle, its tab; wherever focus is, the tab in front.
+    // A key into the tab behind leaves the one in front its focus.
+    let listen = "window.keys = []; addEventListener('keydown', e => keys.push(e.key))";
+    a.evaluate(listen).await.unwrap();
+    b.evaluate(listen).await.unwrap();
+    tabs.press_key(Some(alpha_handle), "Escape".parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(b.evaluate("document.hasFocus()").await.unwrap(), true);
+    tabs.press_key(None, "x".parse().unwrap()).await.unwrap();
+    assert_eq!(
+        a.evaluate("keys").await.unwrap(),
+        serde_json::json!(["Escape"])
+    );
+    assert_eq!(b.evaluate("keys").await.unwrap(), serde_json::json!(["x"]));
+
     // Not its pid: not its business.
     let other = ObserveScope {
         pid: Some(1),
@@ -587,4 +603,167 @@ async fn the_tab_in_front_is_followed_and_handles_stay_with_their_tab() {
         Err(PlatformError::NotFound(_))
     ));
     drop(chrome);
+}
+
+/// Keys a page takes, and a web editor that keeps Back's key for itself.
+const KEYS: &str = r#"<title>Keys</title>
+<form onsubmit="event.preventDefault(); log.push('submit:' + q.value); document.title = 'Searched ' + q.value;">
+  <label for="q">Search</label> <input id="q">
+</form>
+<label for="notes">Notes</label> <textarea id="notes"></textarea>
+<script>
+  window.log = [];
+  addEventListener('keydown', e => log.push(e.key + ':' + e.isTrusted), true);
+  notes.addEventListener('keydown', e => {
+    if ((e.code === 'BracketLeft' && e.metaKey) || (e.code === 'ArrowLeft' && e.altKey)) {
+      e.preventDefault();
+      log.push('outdent');
+    }
+  });
+</script>"#;
+
+/// Marks a reload in its title.
+const START: &str = "<title>Start</title><script>\
+    if (performance.getEntriesByType('navigation')[0].type === 'reload') \
+    document.title = 'Start reloaded';</script>";
+
+const MAC: bool = cfg!(target_os = "macos");
+
+fn key(combo: &str, target: Option<&str>) -> Action {
+    Action::Key {
+        combo: combo.parse().unwrap(),
+        target: target.map(Target::label),
+    }
+}
+
+fn type_into(label: &str, text: &str) -> Action {
+    Action::Type {
+        text: text.into(),
+        clear_first: false,
+        target: Some(Target::label(label)),
+    }
+}
+
+fn title_has(s: &str) -> Action {
+    Action::Expect {
+        any: Vec::new(),
+        all: vec![Condition::TitleContains(s.into())],
+        timeout_ms: 3_000,
+    }
+}
+
+async fn run(engine: &Engine, actions: Vec<Action>) {
+    engine.observe().await.unwrap();
+    let r = engine
+        .run_batch(
+            Batch {
+                id: None,
+                mode: ExecMode::Background,
+                actions,
+            },
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(r.status, BatchStatus::Completed, "{:#?}", r.steps);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keys_reach_headless_and_background_tabs_without_os_input() {
+    let Some(s) = session(START).await else {
+        return;
+    };
+    let (engine, input) = engine_for(&s.cdp);
+    let _watch = s.cdp.attach(engine.router().clone()).await.unwrap();
+    s.cdp.navigate(&data_url(KEYS)).await.unwrap();
+    let back = if MAC { "cmd+[" } else { "alt+left" };
+    let (select_all, reload) = if MAC {
+        ("cmd+a", "cmd+r")
+    } else {
+        ("ctrl+a", "ctrl+r")
+    };
+
+    // A newline in the text submits a form, and is one in a textarea; the
+    // editor keeps Back's key, so the tab stays.
+    let t = Instant::now();
+    run(
+        &engine,
+        vec![
+            type_into("Search", "opendive\n"),
+            title_has("Searched opendive"),
+            type_into("Notes", "one\ntwo"),
+            key(back, Some("Notes")),
+        ],
+    )
+    .await;
+    let ms = t.elapsed().as_secs_f64() * 1e3;
+    let state = s
+        .page
+        .evaluate("[notes.value, document.title, log]")
+        .await
+        .unwrap();
+    assert_eq!(state[0], "one\ntwo");
+    assert_eq!(state[1], "Searched opendive");
+    for want in ["Enter:true", "submit:opendive", "outdent"] {
+        assert!(
+            state[2].as_array().unwrap().iter().any(|v| v == want),
+            "{want} missing from {}",
+            state[2]
+        );
+    }
+
+    // Select all and delete, the second wherever focus is.
+    run(
+        &engine,
+        vec![key(select_all, Some("Notes")), key("Delete", None)],
+    )
+    .await;
+    assert_eq!(s.page.evaluate("notes.value").await.unwrap(), "");
+
+    // Left to the browser, Back goes back, and Reload reloads.
+    s.page
+        .evaluate("document.activeElement.blur()")
+        .await
+        .unwrap();
+    run(&engine, vec![key(back, None), title_has("Start")]).await;
+    run(
+        &engine,
+        vec![key(reload, None), title_has("Start reloaded")],
+    )
+    .await;
+    assert!(input.posted().is_empty(), "{:?}", input.posted());
+    println!("type, submit, newline and keep-Back through DevTools: {ms:.1} ms");
+
+    // Another tab in front: keys aimed at this one still reach it, and only
+    // keys for wherever focus is fall back to OS input (recorded, never
+    // posted here).
+    s.cdp.navigate(&data_url(KEYS)).await.unwrap();
+    let browser = Browser::connect(s.chrome.endpoint()).await.unwrap();
+    let front = browser.new_page("about:blank").await.unwrap();
+    assert_eq!(s.page.evaluate("document.hasFocus()").await.unwrap(), false);
+    run(&engine, vec![key("Escape", None)]).await;
+    let escape = input.posted().len();
+    assert_eq!(escape, 2, "Escape down and up: {:?}", input.posted());
+    run(
+        &engine,
+        vec![
+            type_into("Search", "behind\n"),
+            title_has("Searched behind"),
+        ],
+    )
+    .await;
+    assert_eq!(input.posted().len(), escape, "{:?}", input.posted());
+    assert_eq!(
+        s.page.evaluate("document.visibilityState").await.unwrap(),
+        "hidden"
+    );
+
+    // The browser's own shortcuts never reach a page: OS input it is.
+    run(
+        &engine,
+        vec![key(if MAC { "cmd+t" } else { "ctrl+t" }, None)],
+    )
+    .await;
+    assert_eq!(input.posted().len(), escape + 4, "{:?}", input.posted());
+    drop(front);
 }

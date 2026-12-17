@@ -1322,6 +1322,51 @@ impl Engine {
         Ok(b.perform(handle, op).await?)
     }
 
+    /// Press `combo` through the backend that owns `near` (or, without an
+    /// element, the one with focus) when it takes keys without OS input:
+    /// a browser tab over DevTools, which may be headless or behind other
+    /// tabs. `false`: it does not, and the caller posts OS input. Drive
+    /// mode always uses OS input, which the user watches happen.
+    async fn backend_key(
+        &self,
+        run: &Run,
+        source: ElementSource,
+        near: Option<&Resolved>,
+        combo: &KeyCombo,
+    ) -> Result<bool, StepError> {
+        if run.mode == ExecMode::Drive {
+            return Ok(false);
+        }
+        let source = near.map_or(source, |r| r.source);
+        let Some(b) = self.backend(source) else {
+            return Ok(false);
+        };
+        match b
+            .press_key(near.and_then(Resolved::backend_handle), *combo)
+            .await
+        {
+            Ok(()) => Ok(true),
+            Err(PlatformError::Unsupported(_)) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// A key at `near` (or wherever focus is): through the backend if it
+    /// can, else OS input.
+    async fn key(
+        &self,
+        run: &Run,
+        source: ElementSource,
+        near: Option<&Resolved>,
+        combo: &KeyCombo,
+        dest: impl FnOnce() -> Result<KeyDest, StepError>,
+    ) -> Result<(), StepError> {
+        if !self.backend_key(run, source, near, combo).await? {
+            self.input.tap(combo, dest()?)?;
+        }
+        Ok(())
+    }
+
     async fn type_segments(
         &self,
         run: &Run,
@@ -1330,11 +1375,12 @@ impl Engine {
         dest: KeyDest,
     ) -> Result<(), StepError> {
         let segments: Vec<&str> = text.split('\n').collect();
+        // Newlines go the way the text went: through the field's backend
+        // while it takes the text, OS input once anything fell back.
+        let mut semantic = run.mode != ExecMode::Drive && field.is_some_and(|f| f.live.is_some());
         for (i, seg) in segments.iter().enumerate() {
             let seg = seg.strip_suffix('\r').unwrap_or(seg);
             if !seg.is_empty() {
-                let semantic =
-                    run.mode != ExecMode::Drive && field.is_some_and(|f| f.live.is_some());
                 let done = if semantic {
                     match self
                         .perform(
@@ -1351,11 +1397,20 @@ impl Engine {
                     false
                 };
                 if !done {
+                    semantic = false;
                     self.input.type_text(seg, dest)?;
                 }
             }
             if i + 1 < segments.len() {
-                self.input.tap(&KeyCombo::named(NamedKey::Return), dest)?;
+                let ret = KeyCombo::named(NamedKey::Return);
+                let sent = match field {
+                    Some(f) if semantic => self.backend_key(run, f.source, Some(f), &ret).await?,
+                    _ => false,
+                };
+                if !sent {
+                    semantic = false;
+                    self.input.tap(&ret, dest)?;
+                }
             }
         }
         Ok(())
@@ -1675,9 +1730,11 @@ impl Engine {
                             _ => false,
                         };
                         if !cleared {
-                            self.input
-                                .tap(&"cmd+a".parse().expect("valid combo"), dest)?;
-                            self.input.tap(&KeyCombo::named(NamedKey::Delete), dest)?;
+                            let select_all = "cmd+a".parse().expect("valid combo");
+                            for combo in [select_all, KeyCombo::named(NamedKey::Delete)] {
+                                self.key(run, focus_source, field.as_ref(), &combo, || Ok(dest))
+                                    .await?;
+                            }
                         }
                     }
                     self.type_segments(run, text, field.as_ref(), dest).await?;
@@ -1687,8 +1744,8 @@ impl Engine {
                     if let Some(t) = target {
                         self.perform(t, ElementOp::Focus).await?;
                     }
-                    let dest = self.key_dest(run, app)?;
-                    self.input.tap(combo, dest)?;
+                    self.key(run, focus_source, target, combo, || self.key_dest(run, app))
+                        .await?;
                     Ok(None)
                 }
                 Action::Scroll { dx, dy, .. } => {
@@ -2350,11 +2407,13 @@ mod page_backend_tests {
     use crate::snapshot::NativeHandle;
 
     /// A backend that serves fixed parts, answering `NotFound` for apps it
-    /// does not have (as a page backend does).
+    /// does not have (as a page backend does). With `keys`, it takes key
+    /// presses itself and records them.
     struct Fixed {
         parts: Vec<RawSnapshot>,
         asked: Mutex<Vec<Option<i32>>>,
         fail: bool,
+        keys: Option<Mutex<Vec<String>>>,
     }
 
     impl Fixed {
@@ -2363,6 +2422,7 @@ mod page_backend_tests {
                 parts,
                 asked: Mutex::default(),
                 fail: false,
+                keys: None,
             })
         }
     }
@@ -2403,6 +2463,16 @@ mod page_backend_tests {
         fn frontmost(&self) -> PlatformFuture<'_, AppContext> {
             let app = self.parts[0].app.clone();
             Box::pin(async move { Ok(app) })
+        }
+        fn press_key(&self, _: Option<NativeHandle>, combo: KeyCombo) -> PlatformFuture<'_, ()> {
+            let r = match &self.keys {
+                Some(k) => {
+                    k.lock().unwrap().push(combo.to_string());
+                    Ok(())
+                }
+                None => Err(PlatformError::unsupported("no keys here")),
+            };
+            Box::pin(async move { r })
         }
     }
 
@@ -2516,11 +2586,73 @@ mod page_backend_tests {
             parts: vec![page(7)],
             asked: Mutex::default(),
             fail: true,
+            keys: None,
         });
         let e = engine(Fixed::new(vec![browser_ax(7)]), extra);
         let s = e.observe().await.unwrap();
         assert_eq!(s.elements.len(), 6);
         assert!(s.elements.iter().all(|e| e.source == ElementSource::Ax));
+    }
+
+    /// With the browser in front, a key goes to its page backend when that
+    /// takes keys, outside Drive mode; otherwise it is OS input.
+    #[tokio::test]
+    async fn keys_go_through_a_page_backend_that_takes_them_outside_drive() {
+        use crate::input::recording::Posted;
+        for (mode, takes, via_page, dest) in [
+            (ExecMode::Background, true, true, None),
+            (ExecMode::Drive, true, false, Some(KeyDest::Hid)),
+            (ExecMode::Background, false, false, Some(KeyDest::Pid(7))),
+        ] {
+            let tab = Arc::new(Fixed {
+                parts: vec![page(7)],
+                asked: Mutex::default(),
+                fail: false,
+                keys: takes.then(Mutex::default),
+            });
+            let input = Arc::new(RecordingInput::default());
+            let e = Engine::new(EngineParts {
+                primary: Fixed::new(vec![browser_ax(7)]),
+                primary_source: ElementSource::Ax,
+                extra: vec![(ElementSource::Cdp, tab.clone())],
+                input: input.clone(),
+                overlay: None,
+                audio: None,
+                gate: Arc::new(DenyAllGate),
+                firewall: Firewall::default(),
+                config: EngineConfig::default(),
+            });
+            let batch = Batch {
+                id: None,
+                mode,
+                actions: vec![Action::Key {
+                    combo: "cmd+Return".parse().unwrap(),
+                    target: None,
+                }],
+            };
+            let r = e.run_batch(batch, None, None).await;
+            assert_eq!(r.status, BatchStatus::Completed, "{mode:?}: {:#?}", r.steps);
+            let pressed: Vec<String> = tab
+                .keys
+                .as_ref()
+                .map(|k| k.lock().unwrap().clone())
+                .unwrap_or_default();
+            let posted = input.posted();
+            assert_eq!(!pressed.is_empty(), via_page, "{mode:?}: {pressed:?}");
+            if via_page {
+                assert_eq!(pressed, ["cmd+Return"]);
+                assert!(posted.is_empty(), "{posted:?}");
+            }
+            if let Some(dest) = dest {
+                assert_eq!(posted.len(), 4, "{mode:?}: {posted:?}");
+                assert!(
+                    posted
+                        .iter()
+                        .all(|p| matches!(p, Posted::Key { dest: d, .. } if *d == dest)),
+                    "{mode:?}: {posted:?}"
+                );
+            }
+        }
     }
 
     #[test]
