@@ -158,7 +158,9 @@ impl ElementInfo {
         matches!(&self.role, Role::Other(r) if r == UNIDENTIFIED)
     }
 
-    fn is_secure(&self) -> bool {
+    /// A password or one-time-code field: what is typed into it is a
+    /// credential.
+    pub fn is_secure(&self) -> bool {
         self.secure
             || self.role == Role::SecureTextField
             || self
@@ -171,7 +173,8 @@ impl ElementInfo {
             })
     }
 
-    fn is_payment_field(&self) -> bool {
+    /// A card field (`autocomplete="cc-…"`).
+    pub fn is_payment_field(&self) -> bool {
         self.autocomplete
             .as_deref()
             .is_some_and(|a| a.to_ascii_lowercase().starts_with("cc-"))

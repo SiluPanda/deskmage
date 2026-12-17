@@ -21,7 +21,9 @@ const PLAN: &str = r#"[
 /// Tests never drive the real desktop: `daemon`, `run` and `voice` must
 /// be simulated (`--sim`) or confined to a test app (`--scope-pid`).
 fn assert_contained(args: &[&str]) {
-    if matches!(args.first(), Some(&"daemon" | &"run" | &"voice")) {
+    let drives = matches!(args.first(), Some(&"daemon" | &"run" | &"voice"))
+        || args.starts_with(&["playbook", "run"]);
+    if drives {
         assert!(
             args.iter().any(|a| *a == "--sim" || *a == "--scope-pid"),
             "a test must not start opendive on the real desktop: {args:?}"
@@ -594,4 +596,81 @@ async fn daemon_serves_concurrent_sessions_and_shuts_down_cleanly() {
     assert_eq!(a.next().await, None, "sessions are closed on shutdown");
     assert_eq!(b.next().await, None);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn run_sim_records_a_playbook_that_replays_with_new_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = [("OPENDIVE_PLAYBOOKS", dir.path())];
+    let search = r#"[
+      {"op": "focus_or_click", "target": {"label": "Search", "role": "search_field"}},
+      {"op": "type", "text": "Q4 revenue deck", "clear_first": true},
+      {"op": "key", "combo": "Return"},
+      {"op": "wait_for", "any": [{"ax_changed": true}, {"frame_diff_pct": 1.5}], "timeout_ms": 1500}
+    ]"#;
+    let out = opendive_env(
+        &[
+            "run",
+            "--sim",
+            "--record",
+            "find-note",
+            "--goal",
+            "find my Q4 revenue deck note",
+        ],
+        search,
+        &env,
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("recorded"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(dir.path().join("find-note.json").exists());
+
+    let out = opendive_env(&["playbook"], "", &env);
+    let listed = text(&out.stdout);
+    assert!(listed.contains("find-note  v1  4 steps"), "{listed}");
+    assert!(listed.contains("“find my {search} note”"), "{listed}");
+
+    let out = opendive_env(&["playbook", "match", "Find my Trip ideas note"], "", &env);
+    let m: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(m["playbook"], "find-note");
+    assert_eq!(m["args"]["search"], "Trip ideas");
+
+    let out = opendive_env(
+        &[
+            "playbook",
+            "run",
+            "find-note",
+            "--param",
+            "search=Trip ideas",
+            "--sim",
+        ],
+        "",
+        &env,
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rep["outcome"], "completed", "{rep}");
+    let typed = &rep["batches"][0]["steps"][1];
+    assert_eq!(typed["op"], "type");
+    assert_eq!(typed["acted_on"]["label"], "Search", "{typed}");
+    let shown = opendive_env(&["playbook", "show", "find-note"], "", &env);
+    let p: Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert_eq!(p["stats"]["runs"], 1);
+    assert_eq!(p["stats"]["completed"], 1);
+
+    // A parameter that is not there is named, with what was recorded.
+    let out = opendive_env(&["playbook", "run", "find-note", "--sim"], "", &env);
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("search (--param search=…, recorded as \"Q4 revenue deck\")"),
+        "{}",
+        text(&out.stderr)
+    );
+
+    let out = opendive_env(&["playbook", "remove", "find-note"], "", &env);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(!dir.path().join("find-note.json").exists());
 }

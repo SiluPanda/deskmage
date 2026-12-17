@@ -179,6 +179,10 @@ until a human re-arms the daemon.
   controls with no name to find them by: canvases, games, unlabeled icons. The daemon's
   grounding model (`--grounder`) looks for it on the masked screen. It is used when the
   target has no `ref`, or its `label` matches nothing. See "Described targets" below.
+- **`app`** (since 1.1) is an assertion: the app the target must be in, by name or bundle
+  id (`"Keynote"`, `"com.apple.Keynote"`). A target found in another app is not acted
+  on: the step fails with `label_mismatch`. Playbooks use it, so a replay never acts in
+  the wrong app.
 
 #### Actions
 
@@ -347,6 +351,15 @@ A **step report** has these fields:
     step (its `reason` includes `semantic_risk`);
   - `elapsed_ms`;
   - `error`: why the gate did not answer, if it did not.
+- `acted_on` (since 1.1): what the step acted on, as it was found. For a step with a
+  target, the target; for `type`, `key` or `set_value` without one, the focused
+  element. Names only, never a value:
+  - `source` (`ax`, `cdp`), `role` (absent when no element was there), `label`;
+  - `secret`: a password, one-time-code or card field;
+  - `app`, `bundle_id`, `window`, `url`: where it is;
+  - `recognized`: the text on-device recognition found it by;
+  - `described`: the description a grounding model found it by.
+- `dropped_on` (`drag` steps, since 1.1): where it dropped, the same way.
 
 `tier` is absent when the step ended before the firewall classified it, for example when
 its target could not be resolved; nothing was dispatched then.

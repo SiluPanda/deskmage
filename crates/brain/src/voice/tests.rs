@@ -131,6 +131,8 @@ fn result(status: BatchStatus) -> BatchResult {
             aim: None,
             output: None,
             risk: None,
+            acted_on: None,
+            dropped_on: None,
         }],
         generation: 3,
         delta: None,

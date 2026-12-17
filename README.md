@@ -40,7 +40,7 @@ Python and no Electron.
 |---|---|
 | `opendive-core` | **Phase 0 complete.** Everything that decides or acts on the screen: the protocol v1.1 state machine, the micro-batch runner and the safety layer. See [Inside opendive-core](#inside-opendive-core). |
 | `opendive-bench` | **Phase 0 complete.** A deterministic simulated desktop and synthetic audio. It runs the 6-clock benchmark that writes [BENCHMARKS.md](BENCHMARKS.md). |
-| `opendive-cli` | **Working.** The `opendive` binary: `doctor`, `check`, `firewall`, `run`, `daemon`, `voice`, `models`, `decide`, and `mcp`, an MCP server in front of the daemon. `daemon`, `run` and `voice` drive this Mac (or, with `--sim`, the simulated desktop). |
+| `opendive-cli` | **Working.** The `opendive` binary: `doctor`, `check`, `firewall`, `run`, `daemon`, `voice`, `models`, `decide`, `playbook`, and `mcp`, an MCP server in front of the daemon. `daemon`, `run` and `voice` drive this Mac (or, with `--sim`, the simulated desktop). |
 | `opendive-brain` | **Phase 2.** The Tier 0 grammar turns 33 kinds of command ("scroll down a lot", "new tab", "open github.com", "press command shift t") into actions in microseconds, with no model call. It also tells a partial transcript whether to keep listening. A streaming plan parser runs each action the moment its JSON object closes, and is chunking-invariant (property-tested). Streaming turn-based planners: OpenAI, Anthropic, Gemini, Ollama, and any OpenAI-compatible server. Live model clients: `gemini-4-live` (BidiGenerateContent, with session resumption, GoAway handling and context compression) and `gpt-realtime-2.1`. The voice session joins a live model to the engine: barge-in, tool calls with masked screenshots, and instant commands that run once. A [SKILL.md](https://agentskills.io/specification) loader with progressive disclosure, which never reads outside a skill's directory. Phase 3: local grounding models (Deixis, Holo) that find described targets on the masked screen, behind llama.cpp's server, from a catalog of pinned models that are downloaded only on request. A 1-pass decision gate: bounded questions answered by one forward pass, with exact probabilities from log-probabilities (llama.cpp, Ollama, LM Studio, vLLM), the System One API (TypeSafe's Jev, llama.cpp's decision models) or OpenAI's Decisions API, and per-question temperature calibration (ECE, Brier, log loss). Advisor escalation to a frontier model, only when a task is stuck, within a strict budget. |
 | `opendive-platform-macos` | **Phase 2, tested on real macOS.** The Swift 6.3 bridge. Accessibility snapshots and semantic actions. Input scoped to one app and tagged as synthetic. The event-tap kill switch and mouse yield. ScreenCaptureKit capture that blacks out secure fields before the pixels leave it. Vision OCR. The click-through overlay with its review card. Voice audio through VoiceProcessingIO (echo cancellation, noise suppression), with playback that a barge-in silences. The keychain, read-only, for API keys. |
 | `opendive-cdp` | **Phase 2, tested on Chrome 159.** A live DevTools client and page backend: accessibility snapshots, hit-tested trusted clicks, text input, and keys (Return, Tab, shortcuts) as DevTools key events, never OS input. A browser-wide backend follows the tab the user is looking at; its refs name their tab, and a tab switch voids them. Page events void refs in wire order, before any reply that came after them is handled. It attaches only to a validated loopback endpoint the user turned on, or to a disposable headless Chrome that it launches with a temporary profile. |
@@ -59,6 +59,9 @@ Python and no Electron.
   DevTools or on-device text recognition, however far off the model's point is. Bare
   points are corrected by each screen's landmarks. A described target is found by a
   grounding model on the masked screen, and its answer is checked the same way.
+- Playbooks ("muscle memory"): a task recorded from the batches that ran, replayed
+  with new values and no model, through the firewall, and handed back when the screen
+  drifts.
 - Shadow tools: files and data handled directly in a workspace folder, confined to it
   (and, for shell commands, by the macOS sandbox), with undo.
 
@@ -160,6 +163,37 @@ brew install llama.cpp                                # provides llama-server
   point is acted on at its centre. The firewall judges the description as it judges a
   label. A model that says the target is not there is believed: the step fails rather
   than guessing.
+
+### Muscle memory
+
+A task that went well can be kept as a playbook, and replayed with new values and no
+model, at the speed of the machine.
+
+```sh
+./target/release/opendive run --record find-note --goal "find my Q4 revenue deck note" plan.json
+./target/release/opendive playbook                    # playbooks, triggers, parameters
+./target/release/opendive playbook match "find my Trip ideas note"
+./target/release/opendive playbook run find-note --param "search=Trip ideas"
+```
+
+- **Parameters.** Typed text that the goal contains becomes a parameter, and the goal
+  becomes the trigger: `find my {search} note`.
+- **Found again by name.** Refs and points belong to one screen, so a playbook keeps each
+  target by its name, role and app, with a description that quotes the name. When no
+  element has the name, the grounding model and then text recognition look for it.
+- **The firewall decides, every time.** A replay is ordinary batches: every step is
+  classified again, Red steps ask you, and the decision gate checks Yellow ones. A
+  playbook file cannot mark a step safe (the format has no such field, and unknown
+  fields are refused), and a target is never acted on in another app.
+- **Secrets are never written down.** Text typed into a password, one-time-code or card
+  field, or that looks like a key or a card number, becomes a secret parameter. It is
+  read from `$OPENDIVE_SECRET_<NAME>` each time, never from the command line.
+- **Drift is handed back.** After each batch, the playbook waits for what it saw appear
+  (a dialog, the next control). A target that is gone, or a check that fails, stops the
+  replay there, with the error and a fresh look at the screen, for the planner to
+  finish the task and heal the playbook.
+- Playbooks are JSON files in `~/Library/Application Support/OpenDive/playbooks`
+  (`$OPENDIVE_PLAYBOOKS` overrides it), readable only by you.
 
 ### A second opinion in one pass
 

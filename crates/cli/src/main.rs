@@ -12,7 +12,7 @@ use opendive_bench::rig::{Rig, RigExtras};
 use opendive_bench::sim::SimConfig;
 use opendive_cli::decider::DeciderChoice;
 use opendive_cli::models::{GrounderChoice, Grounding};
-use opendive_cli::{check, daemon, decider, doctor, inspect, models, parse_mode, voice};
+use opendive_cli::{check, daemon, decider, doctor, inspect, models, parse_mode, playbook, voice};
 use opendive_core::decide::DecisionGate;
 use opendive_core::shadow::ShadowTools;
 use opendive_core::telemetry::{Clock, TurnClocks};
@@ -169,6 +169,12 @@ enum Cmd {
         #[command(subcommand)]
         cmd: DecideCmd,
     },
+    /// Recorded tasks ("muscle memory"), replayed with no model: list,
+    /// show, run, match a request, or remove them.
+    Playbook {
+        #[command(subcommand)]
+        cmd: Option<PlaybookCmd>,
+    },
     /// Run one batch and print its result and six clocks.
     Run {
         file: Option<PathBuf>,
@@ -177,6 +183,14 @@ enum Cmd {
         sim: bool,
         #[arg(long)]
         mode: Option<String>,
+        /// If the batch completes, keep it as a playbook of this name.
+        #[arg(long, value_name = "NAME", requires = "goal")]
+        record: Option<String>,
+        /// What the batch does, in the words that should run it again
+        /// ("find my Q4 revenue deck note"). Typed text these words
+        /// contain becomes a parameter.
+        #[arg(long, value_name = "TEXT", requires = "record")]
+        goal: Option<String>,
         #[command(flatten)]
         workspace: WorkspaceArg,
         #[command(flatten)]
@@ -186,6 +200,45 @@ enum Cmd {
         #[command(flatten)]
         native: NativeArgs,
     },
+}
+
+#[derive(Subcommand)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "parsed once from the command line: a box would only add an allocation"
+)]
+enum PlaybookCmd {
+    /// The playbooks, with their triggers and parameters (the default).
+    List,
+    /// Print a playbook.
+    Show { name: String },
+    /// Replay a playbook. Every step goes through the firewall: Red steps
+    /// ask you first. It stops where the screen is not what it expects.
+    Run {
+        name: String,
+        /// A parameter, NAME=VALUE. Secret ones are read from
+        /// $OPENDIVE_SECRET_<NAME> instead.
+        #[arg(long = "param", value_name = "NAME=VALUE")]
+        params: Vec<String>,
+        /// Run against the built-in simulated desktop.
+        #[arg(long)]
+        sim: bool,
+        #[command(flatten)]
+        workspace: WorkspaceArg,
+        #[command(flatten)]
+        grounder: GrounderArg,
+        #[command(flatten)]
+        decider: DeciderArg,
+        #[command(flatten)]
+        native: NativeArgs,
+    },
+    /// The playbook a request would run, and the arguments it gives.
+    Match { request: String },
+    /// Delete a playbook.
+    Remove { name: String },
+    /// Print the folder playbooks are kept in ($OPENDIVE_PLAYBOOKS
+    /// overrides it).
+    Dir,
 }
 
 #[derive(Subcommand)]
@@ -646,6 +699,7 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             }?;
             print!("{out}");
         }
+        Cmd::Playbook { cmd } => return playbook_cmd(cmd.unwrap_or(PlaybookCmd::List)),
         Cmd::Decide { cmd } => match cmd {
             DecideCmd::Ask {
                 question,
@@ -752,10 +806,76 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             file,
             sim: false,
             mode,
+            record: Some(name),
+            goal: Some(goal),
             workspace,
             grounder,
             decider,
             native,
+        } => {
+            let mode = mode.as_deref().map(parse_mode).transpose()?;
+            let checked = check::check(&read_input(file)?, mode)?;
+            let grounding = grounder.open()?;
+            let store = playbook::store()?;
+            let (result, saved) = native_session(
+                &native,
+                extras(&workspace, &grounding, &decider)?,
+                move |engine, cancel| {
+                    Box::pin(async move {
+                        Ok(playbook::run_and_record(
+                            &engine,
+                            checked.batch,
+                            &goal,
+                            &name,
+                            &store,
+                            cancel,
+                        )
+                        .await)
+                    })
+                },
+            )?;
+            return recorded(&result, saved);
+        }
+        Cmd::Run {
+            file,
+            sim: true,
+            mode,
+            record: Some(name),
+            goal: Some(goal),
+            workspace,
+            grounder,
+            decider,
+            ..
+        } => {
+            let mode = mode.as_deref().map(parse_mode).transpose()?;
+            let checked = check::check(&read_input(file)?, mode)?;
+            let grounding = grounder.open()?;
+            let parts = extras(&workspace, &grounding, &decider)?;
+            let store = playbook::store()?;
+            let (result, saved) = sim_session(parts, move |rig| {
+                Box::pin(async move {
+                    Ok(playbook::run_and_record(
+                        &rig.engine,
+                        checked.batch,
+                        &goal,
+                        &name,
+                        &store,
+                        opendive_core::runner::BatchCancel::new(),
+                    )
+                    .await)
+                })
+            })?;
+            return recorded(&result, saved);
+        }
+        Cmd::Run {
+            file,
+            sim: false,
+            mode,
+            workspace,
+            grounder,
+            decider,
+            native,
+            ..
         } => {
             let mode = mode.as_deref().map(parse_mode).transpose()?;
             let checked = check::check(&read_input(file)?, mode)?;
@@ -991,6 +1111,175 @@ fn native_daemon(path: PathBuf, args: &NativeArgs, parts: RigExtras) -> Result<(
 
 #[cfg(not(target_os = "macos"))]
 fn native_daemon(_: PathBuf, _: &NativeArgs, _: RigExtras) -> Result<(), String> {
+    Err(NO_NATIVE_BACKEND.into())
+}
+
+/// Print a recorded batch's result, and where it was kept.
+fn recorded(
+    result: &opendive_core::runner::BatchResult,
+    saved: Result<PathBuf, String>,
+) -> Result<ExitCode, String> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(result).map_err(|e| e.to_string())?
+    );
+    match saved {
+        Ok(path) => {
+            eprintln!("opendive: recorded {}", path.display());
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(e) => {
+            eprintln!("opendive: {e}");
+            Ok(ExitCode::from(1))
+        }
+    }
+}
+
+fn playbook_cmd(cmd: PlaybookCmd) -> Result<ExitCode, String> {
+    let store = playbook::store()?;
+    match cmd {
+        PlaybookCmd::List => print!("{}", playbook::list_text(&store)),
+        PlaybookCmd::Dir => println!("{}", store.dir().display()),
+        PlaybookCmd::Show { name } => {
+            let p = playbook::load(&store, &name)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&*p).map_err(|e| e.to_string())?
+            );
+        }
+        PlaybookCmd::Remove { name } => {
+            if !store.remove(&name).map_err(|e| e.to_string())? {
+                return Err(format!("there is no playbook {name:?}"));
+            }
+            eprintln!("opendive: removed {name}");
+        }
+        PlaybookCmd::Match { request } => {
+            let Some(f) = store.find(&request, None) else {
+                eprintln!("opendive: no playbook matches {request:?}");
+                return Ok(ExitCode::from(1));
+            };
+            println!(
+                "{}",
+                serde_json::json!({
+                    "playbook": f.playbook.name,
+                    "trigger": f.trigger,
+                    "args": f.args,
+                    "missing": f.missing,
+                })
+            );
+        }
+        PlaybookCmd::Run {
+            name,
+            params,
+            sim,
+            workspace,
+            grounder,
+            decider,
+            native,
+        } => {
+            let book = playbook::load(&store, &name)?;
+            let args = playbook::arguments(&book, &params, |k| std::env::var(k).ok())?;
+            let grounding = grounder.open()?;
+            let parts = extras(&workspace, &grounding, &decider)?;
+            let rep = if sim {
+                sim_session(parts, move |rig| {
+                    Box::pin(async move {
+                        playbook::run(
+                            &rig.engine,
+                            &store,
+                            &book,
+                            &args,
+                            opendive_core::runner::BatchCancel::new(),
+                        )
+                        .await
+                    })
+                })?
+            } else {
+                native_session(&native, parts, move |engine, cancel| {
+                    Box::pin(
+                        async move { playbook::run(&engine, &store, &book, &args, cancel).await },
+                    )
+                })?
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+            );
+            if !rep.is_completed() {
+                return Ok(ExitCode::from(1));
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+type SessionFuture<T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>> + Send>>;
+
+/// Work with the simulated desktop, its frames running.
+fn sim_session<T: Send + 'static>(
+    parts: RigExtras,
+    work: impl FnOnce(Arc<Rig>) -> SessionFuture<T> + Send + 'static,
+) -> Result<T, String> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    rt.block_on(async move {
+        let mut rig = Rig::basic_with(SimConfig::default(), parts);
+        rig.start_frames();
+        rig.wait_frames(2).await;
+        work(Arc::new(rig)).await
+    })
+}
+
+/// Work with this Mac. Ctrl-C or SIGTERM stops it the safe way: held
+/// input is released.
+#[cfg(target_os = "macos")]
+fn native_session<T: Send + 'static>(
+    args: &NativeArgs,
+    parts: RigExtras,
+    work: impl FnOnce(
+        Arc<opendive_core::runner::Engine>,
+        opendive_core::runner::BatchCancel,
+    ) -> SessionFuture<T>
+    + Send
+    + 'static,
+) -> Result<T, String> {
+    use opendive_cli::native::{self, Native};
+    use opendive_core::runner::BatchCancel;
+    use opendive_core::sovereignty::AbortCause;
+    native::run(
+        native_options(args, false, parts),
+        Box::new(move |n: Native| {
+            Box::pin(async move {
+                let cancel = BatchCancel::new();
+                let run = work(n.engine.clone(), cancel.clone());
+                tokio::pin!(run);
+                tokio::select! {
+                    r = &mut run => r,
+                    () = interrupted() => {
+                        cancel.cancel(AbortCause::ClientRequest);
+                        run.await
+                    }
+                }
+            })
+        }),
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+fn native_session<T: Send + 'static>(
+    _: &NativeArgs,
+    _: RigExtras,
+    _: impl FnOnce(
+        Arc<opendive_core::runner::Engine>,
+        opendive_core::runner::BatchCancel,
+    ) -> SessionFuture<T>
+    + Send
+    + 'static,
+) -> Result<T, String> {
     Err(NO_NATIVE_BACKEND.into())
 }
 

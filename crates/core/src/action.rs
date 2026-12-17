@@ -67,6 +67,10 @@ pub struct Target {
     /// Natural-language hint for the local VLA grounder (Phase 3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vla_hint: Option<String>,
+    /// An assertion: the target must be in this app (its name or bundle
+    /// id). A target found in another app is not acted on (since 1.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
 }
 
 impl Target {
@@ -394,6 +398,15 @@ impl Action {
             }
             if let Some(h) = &t.vla_hint {
                 text_limit("vla_hint", h, MAX_LABEL_LEN)?;
+            }
+            if let Some(a) = &t.app {
+                text_limit("app", a, MAX_LABEL_LEN)?;
+                if a.trim().is_empty() {
+                    return Err(ActionError::Invalid {
+                        op,
+                        msg: "app is empty".into(),
+                    });
+                }
             }
             match t.point {
                 Some(PointSpec::Norm { x, y }) if x > 1000 || y > 1000 => {

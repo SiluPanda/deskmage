@@ -45,6 +45,7 @@ pub mod ground;
 pub mod input;
 pub mod keys;
 pub mod platform;
+pub mod playbook;
 pub mod privacy;
 pub mod protocol;
 pub mod runner;

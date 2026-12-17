@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::Instant;
@@ -294,6 +294,91 @@ pub struct StepReport {
     /// What the decision gate said about the step's risk.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub risk: Option<RiskCheck>,
+    /// What the step acted on, as it was found: its target, or for typing
+    /// and keys without one, the focused element.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acted_on: Option<Box<ActedOn>>,
+    /// Where a drag dropped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dropped_on: Option<Box<ActedOn>>,
+}
+
+/// Whether `app` is the one named: its name or bundle id, in any case.
+fn app_is(app: &AppContext, name: &str) -> bool {
+    let name = name.trim();
+    app.name.trim().eq_ignore_ascii_case(name)
+        || app
+            .bundle_id
+            .as_deref()
+            .is_some_and(|b| b.eq_ignore_ascii_case(name))
+}
+
+/// What a step acted on, as it was found. Names only, never a value: what
+/// the screen shows of it, and where.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActedOn {
+    pub source: ElementSource,
+    /// Absent when no element was under the target: only text read off
+    /// the screen, or a description, says what it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    /// A password, one-time-code or card field: what is typed into it is
+    /// never kept.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secret: bool,
+    pub app: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// The text on-device recognition found it by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recognized: Option<String>,
+    /// The description a grounding model found it by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub described: Option<String>,
+}
+
+impl ActedOn {
+    fn new(
+        source: ElementSource,
+        live: Option<&LiveElement>,
+        app: &AppContext,
+        recognized: Option<&String>,
+        described: Option<&String>,
+    ) -> Self {
+        let info = live.map(LiveElement::firewall_info);
+        let app = live.map_or(app, |l| &l.app);
+        ActedOn {
+            source,
+            role: live.map(|l| l.role.as_str().to_string()),
+            label: live.map(|l| l.label.clone()).unwrap_or_default(),
+            secret: info
+                .as_ref()
+                .is_some_and(|i| i.is_secure() || i.is_payment_field()),
+            app: app.name.clone(),
+            bundle_id: app.bundle_id.clone(),
+            window: app.window_title.clone(),
+            url: app.url.clone(),
+            recognized: recognized.cloned(),
+            described: described.cloned(),
+        }
+    }
+
+    fn resolved(r: &Resolved, app: &AppContext) -> Self {
+        Self::new(
+            r.source,
+            r.live.as_ref(),
+            app,
+            r.recognized.as_ref(),
+            r.described.as_ref(),
+        )
+    }
 }
 
 /// The decision gate's answer about a Yellow step.
@@ -601,6 +686,9 @@ struct Run {
     output: Option<serde_json::Value>,
     /// The current step's risk check, for its report.
     risk: Option<RiskCheck>,
+    /// What the current step acts on, for its report.
+    acted_on: Option<Box<ActedOn>>,
+    dropped_on: Option<Box<ActedOn>>,
 }
 
 impl Run {
@@ -2342,6 +2430,8 @@ impl Engine {
                 aim: run.aim.take(),
                 output: run.output.take(),
                 risk: run.risk.take(),
+                acted_on: run.acted_on.take(),
+                dropped_on: run.dropped_on.take(),
             };
             run.emit(BatchEvent::Step(rep.clone()));
             run.steps.push(rep);
@@ -2377,6 +2467,8 @@ impl Engine {
 
         run.aim = None;
         run.risk = None;
+        run.acted_on = None;
+        run.dropped_on = None;
         if run.cancel.is_cancelled() {
             let cause = self.abort_cause(run);
             return stop_with(
@@ -2600,6 +2692,33 @@ impl Engine {
         } else {
             TerminalLine::Unknown
         };
+        run.acted_on = match (&target, &focused) {
+            (Some(t), _) => Some(ActedOn::resolved(t, &app)),
+            (None, Some(f)) => Some(ActedOn::new(focus_source, Some(f), &app, None, None)),
+            (None, None) => None,
+        }
+        .map(Box::new);
+        run.dropped_on = drop_target
+            .as_ref()
+            .map(|d| Box::new(ActedOn::resolved(d, &app)));
+        // A target asserted to be in an app is acted on only there.
+        let in_app = |t: Option<&Target>, r: Option<&Resolved>| {
+            let want = t.and_then(|t| t.app.as_deref())?;
+            let have = r.and_then(|r| r.live.as_ref()).map_or(&app, |l| &l.app);
+            (!app_is(have, want)).then(|| StepError::LabelMismatch {
+                expected: format!("in {want}"),
+                actual: format!("in {}", have.name),
+            })
+        };
+        let drop_spec = match &action {
+            Action::Drag { to, .. } => Some(to),
+            _ => None,
+        };
+        if let Some(e) = in_app(action.target(), target.as_ref())
+            .or_else(|| in_app(drop_spec, drop_target.as_ref()))
+        {
+            return stop_with(run, err_end(e), None, String::new());
+        }
         let t_info: Option<ElementInfo> = target.as_ref().and_then(Resolved::firewall_info);
         let d_info: Option<ElementInfo> = drop_target.as_ref().and_then(Resolved::firewall_info);
         let f_info: Option<ElementInfo> = focused.as_ref().map(LiveElement::firewall_info);
@@ -2850,6 +2969,8 @@ impl Engine {
             aim: None,
             output: None,
             risk: None,
+            acted_on: None,
+            dropped_on: None,
         };
         let _guard = ActiveGuard { engine: self };
         self.router
