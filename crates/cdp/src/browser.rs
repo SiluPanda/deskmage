@@ -11,6 +11,9 @@ use serde_json::{Value, json};
 use crate::endpoint::LocalEndpoint;
 use crate::transport::{ClientError, Connection, Event, EventListener, EventStream};
 
+/// How long [`Browser::new_page`] waits for its page to load.
+pub const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// A connection to the browser target.
 #[derive(Clone, Debug)]
 pub struct Browser {
@@ -99,17 +102,40 @@ impl Browser {
         Ok(all.into_iter().filter(|t| t.kind == "page").collect())
     }
 
-    /// Open a new tab at `url`, in front, and attach to it. The browser
-    /// has switched tabs when this returns; each page hears of it a moment
-    /// later, over its own channel (until then the tab left behind may
-    /// still report focus).
+    /// Open a new tab in front, attach to it, and wait for `url` to load
+    /// there (as [`Page::navigate`] does, for up to [`LOAD_TIMEOUT`]). The
+    /// browser has switched tabs when this returns; each page hears of it
+    /// a moment later, over its own channel (until then the tab left
+    /// behind may still report focus).
     pub async fn new_page(&self, url: &str) -> Result<Page, ClientError> {
+        // Opened blank, then navigated: a URL handed to `createTarget` goes
+        // on loading after the call returns, with no loader to wait for.
         let v = self
             .conn
-            .call("Target.createTarget", json!({ "url": url }), None)
+            .call("Target.createTarget", json!({ "url": "about:blank" }), None)
             .await?;
         let id = field(&v, "Target.createTarget", "targetId")?.to_string();
-        self.attach(&id).await
+        let page = self.attach(&id).await?;
+        if url.is_empty() || url == "about:blank" {
+            return Ok(page);
+        }
+        let (a, b) = tokio::join!(
+            page.call("Page.enable", json!({})),
+            page.call("Page.setLifecycleEventsEnabled", json!({ "enabled": true })),
+        );
+        let loaded = match a.and(b) {
+            Ok(_) => page.navigate(url, LOAD_TIMEOUT).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = loaded {
+            // No tab left behind that never showed its page.
+            let _ = self
+                .conn
+                .call("Target.closeTarget", json!({ "targetId": id }), None)
+                .await;
+            return Err(e);
+        }
+        Ok(page)
     }
 
     /// Attach to an existing tab.

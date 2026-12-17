@@ -933,8 +933,8 @@ impl<'a> Task<'a> {
                     let cause = self
                         .engine
                         .kill_switch()
-                        .last_record()
-                        .map_or(AbortCause::DoubleEscape, |r| r.cause);
+                        .cause()
+                        .unwrap_or(AbortCause::DoubleEscape);
                     self.stop.stop(cause);
                     break;
                 }

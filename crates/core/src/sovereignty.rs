@@ -191,10 +191,15 @@ pub struct KillRecord {
 ///   re-arms via [`KillSwitch::rearm`].
 /// * [`KillSwitch::cancel_current`] (a client stopping its own batch)
 ///   releases held input and cancels the batch but does not latch.
+///
+/// Either way the switch names its [`cause`](KillSwitch::cause) first,
+/// before anything it does can be seen: whoever notices the latch, the
+/// fuse, the release or the cancellation can ask why.
 pub struct KillSwitch {
     input: Arc<SafeInput>,
     latched: AtomicBool,
     token: Mutex<CancellationToken>,
+    cause: Mutex<Option<AbortCause>>,
     last: Mutex<Option<KillRecord>>,
 }
 
@@ -212,6 +217,7 @@ impl KillSwitch {
             input,
             latched: AtomicBool::new(false),
             token: Mutex::new(CancellationToken::new()),
+            cause: Mutex::new(None),
             last: Mutex::new(None),
         })
     }
@@ -227,17 +233,28 @@ impl KillSwitch {
 
     fn trigger(&self, cause: AbortCause, latching: bool) -> KillRecord {
         let triggered_at = Instant::now();
-        if latching {
-            self.latched.store(true, Ordering::SeqCst);
+        // Why, before anything a runner can notice. A runner whose next
+        // input meets the fuse stops there and then, and reports the cause
+        // without waiting for the release below or the cancellation.
+        {
+            let mut why = self.cause.lock().unwrap_or_else(|e| e.into_inner());
+            // A human's stop keeps its name until a human re-arms: a
+            // client's abort landing on it does not rename it.
+            if latching || !self.is_latched() {
+                *why = Some(cause);
+            }
+            if latching {
+                self.latched.store(true, Ordering::SeqCst);
+            }
         }
-        // Release first: physical safety does not wait for the runner.
+        // Release next: physical safety does not wait for the runner.
         let release = if latching {
             self.input.emergency_release()
         } else {
             self.input.release_held()
         };
-        // Publish why before cancelling: a runner woken by the cancellation
-        // reads this record to report the cause.
+        // The whole record before the cancellation: whoever waits on the
+        // token reads what was released.
         let record = KillRecord {
             cause,
             latching,
@@ -269,8 +286,17 @@ impl KillSwitch {
         self.input.rearm();
     }
 
+    /// What the latest trigger did: its own cause, and what it released.
+    /// Complete before that trigger's cancellation.
     pub fn last_record(&self) -> Option<KillRecord> {
         self.last.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Why work was stopped. Named before the switch latches, fuses input,
+    /// releases it or cancels anything, so whoever notices one of those
+    /// can ask. A human's stop stays the cause until a human re-arms.
+    pub fn cause(&self) -> Option<AbortCause> {
+        *self.cause.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -380,9 +406,10 @@ impl HumanSovereignty {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::action::MouseButton;
     use crate::input::recording::RecordingInput;
-    use crate::keys::Modifier;
-    use crate::platform::KeyDest;
+    use crate::keys::{Modifier, Modifiers};
+    use crate::platform::{KeyDest, MouseEvent, MouseEventKind, PlatformInput, PlatformResult};
     use proptest::prelude::*;
 
     fn key(k: Key, t_ms: u64, synthetic: bool) -> RawInputEvent {
@@ -565,6 +592,95 @@ mod tests {
             kill.panic(AbortCause::DoubleEscape);
             assert_eq!(observer.join().unwrap(), Some(AbortCause::DoubleEscape));
         }
+    }
+
+    /// Input whose release of a held button waits at a gate: it stops the
+    /// kill switch part-way through firing, with the fuse out.
+    struct GatedRelease {
+        rec: RecordingInput,
+        releasing: std::sync::mpsc::Sender<()>,
+        gate: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl PlatformInput for GatedRelease {
+        fn post_key(&self, key: Key, down: bool, dest: KeyDest) -> PlatformResult<()> {
+            self.rec.post_key(key, down, dest)
+        }
+        fn post_text(&self, text: &str, dest: KeyDest) -> PlatformResult<()> {
+            self.rec.post_text(text, dest)
+        }
+        fn post_mouse(&self, ev: MouseEvent) -> PlatformResult<()> {
+            if matches!(ev.kind, MouseEventKind::Up(_)) {
+                let _ = self.releasing.send(());
+                let _ = self.gate.lock().unwrap().recv();
+            }
+            self.rec.post_mouse(ev)
+        }
+        fn post_scroll(&self, at: Point, dx: i32, dy: i32) -> PlatformResult<()> {
+            self.rec.post_scroll(at, dx, dy)
+        }
+        fn cursor_position(&self) -> PlatformResult<Point> {
+            self.rec.cursor_position()
+        }
+    }
+
+    #[test]
+    fn whoever_meets_the_fuse_finds_the_cause() {
+        // The switch fuses input before it releases what is held, and a
+        // runner whose next input meets the fuse reports the cause there
+        // and then, without waiting for the release or the cancellation.
+        // So the cause is known from the moment the fuse is out.
+        let (releasing, began) = std::sync::mpsc::channel();
+        let (open, gate) = std::sync::mpsc::channel();
+        let input = Arc::new(SafeInput::new(Arc::new(GatedRelease {
+            rec: RecordingInput::default(),
+            releasing,
+            gate: Mutex::new(gate),
+        })));
+        let kill = KillSwitch::new(input.clone());
+        input
+            .mouse_down(
+                MouseButton::Left,
+                Point::new(10.0, 10.0),
+                1,
+                Modifiers::NONE,
+            )
+            .unwrap();
+        let token = kill.token();
+        let k = kill.clone();
+        let firing = std::thread::spawn(move || k.panic(AbortCause::DoubleEscape));
+        began
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the switch began to release the button");
+        // Part-way: fused and latched, nothing cancelled yet, cause known.
+        assert!(input.is_fused() && kill.is_latched());
+        assert!(!token.is_cancelled());
+        assert_eq!(kill.cause(), Some(AbortCause::DoubleEscape));
+        open.send(()).unwrap();
+        let record = firing.join().unwrap();
+        assert_eq!(record.cause, AbortCause::DoubleEscape);
+        assert_eq!(record.release.buttons.len(), 1);
+        assert!(token.is_cancelled());
+    }
+
+    #[test]
+    fn a_clients_abort_does_not_rename_a_humans_stop() {
+        let (_, _, kill, _, _) = rig();
+        assert_eq!(kill.cause(), None);
+        kill.panic(AbortCause::DoubleEscape);
+        kill.cancel_current(AbortCause::ClientRequest);
+        assert_eq!(kill.cause(), Some(AbortCause::DoubleEscape));
+        // The record is the latest trigger's own.
+        assert_eq!(
+            kill.last_record().map(|r| r.cause),
+            Some(AbortCause::ClientRequest)
+        );
+        // Once a human has re-armed, a client's abort is its own cause.
+        kill.rearm();
+        kill.cancel_current(AbortCause::ClientRequest);
+        assert_eq!(kill.cause(), Some(AbortCause::ClientRequest));
+        kill.panic(AbortCause::PanicHotkey);
+        assert_eq!(kill.cause(), Some(AbortCause::PanicHotkey));
     }
 
     fn rig() -> Rig {

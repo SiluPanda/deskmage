@@ -145,6 +145,54 @@ async fn until_state(page: &Page, visible: bool, focused: bool) {
     );
 }
 
+/// A page served from loopback whose answer is held back until `answer`
+/// is sent: until then, a browser that asked for it cannot have loaded it.
+struct HeldPage {
+    url: String,
+    /// A message each time the browser asks for the page.
+    asked: tokio::sync::mpsc::UnboundedReceiver<()>,
+    answer: tokio::sync::watch::Sender<bool>,
+}
+
+async fn held_page(html: &'static str) -> HeldPage {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let (asked_tx, asked) = tokio::sync::mpsc::unbounded_channel();
+    let (answer, answered) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        // Each connection on its own: a browser may open more than one.
+        while let Ok((mut conn, _)) = listener.accept().await {
+            let (asked_tx, mut answered) = (asked_tx.clone(), answered.clone());
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match conn.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let reply = if head.starts_with(b"GET / ") {
+                    let _ = asked_tx.send(());
+                    if answered.wait_for(|go| *go).await.is_err() {
+                        return;
+                    }
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{html}",
+                        html.len()
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        .into()
+                };
+                let _ = conn.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    HeldPage { url, asked, answer }
+}
+
 /// Is this a shared CI runner (`CI` set, as GitHub Actions does)? Its
 /// virtual machines stall for hundreds of milliseconds at a time, so a
 /// wall-clock budget is held only on a real machine; everything else a
@@ -514,6 +562,41 @@ async fn a_covered_button_is_refused_and_hit_testing_finds_the_cover() {
 
 /// Two tabs and a tab follower over the browser; the follower is the
 /// engine's backend.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_tab_is_handed_over_once_its_page_has_loaded() {
+    if find_chrome().is_none() {
+        eprintln!("skipped: no Chrome installed");
+        return;
+    }
+    let mut held = held_page("<!doctype html><title>Held</title><button>Held</button>").await;
+    let chrome = HeadlessChrome::launch(&LaunchOptions::default()).expect("launch");
+    let browser = Browser::connect(chrome.endpoint()).await.unwrap();
+    let opening = tokio::spawn({
+        let (browser, url) = (browser.clone(), held.url.clone());
+        async move { browser.new_page(&url).await }
+    });
+    tokio::time::timeout(Duration::from_secs(30), held.asked.recv())
+        .await
+        .expect("the browser asked for the page");
+    // The page cannot have loaded: its answer is still held back.
+    assert!(
+        !opening.is_finished(),
+        "new_page returned before its page could load"
+    );
+    held.answer.send(true).unwrap();
+    let page = tokio::time::timeout(Duration::from_secs(30), opening)
+        .await
+        .expect("new_page returned once the page loaded")
+        .unwrap()
+        .unwrap();
+    assert_eq!(page.evaluate("document.title").await.unwrap(), "Held");
+    assert_eq!(
+        page.evaluate("document.readyState").await.unwrap(),
+        "complete"
+    );
+    drop(chrome);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_tab_in_front_is_followed_and_handles_stay_with_their_tab() {
     use opendive_cdp::tabs::BrowserTabs;

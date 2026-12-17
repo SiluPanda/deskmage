@@ -1712,13 +1712,13 @@ impl Engine {
     }
 
     /// Why `run` was cancelled: its own abort handle's cause, else the kill
-    /// switch's.
+    /// switch's. Both are named before anything a run can notice (its
+    /// token, the fuse), so this is asked the moment a run notices.
     fn abort_cause(&self, run: &Run) -> AbortCause {
-        run.abort.cause().unwrap_or_else(|| {
-            self.kill
-                .last_record()
-                .map_or(AbortCause::ClientRequest, |r| r.cause)
-        })
+        run.abort
+            .cause()
+            .or_else(|| self.kill.cause())
+            .unwrap_or(AbortCause::ClientRequest)
     }
 
     // --------------------------------------------------------------- waiting
@@ -2941,15 +2941,18 @@ impl Engine {
         let Ok(_busy) = self.busy.try_lock() else {
             return self.rejected(id, "another batch is running".into());
         };
+        // A child of the kill switch's token: Esc×2 still stops it, and an
+        // abort that arrived before the start cancels it right away. Taken
+        // before the latch is read: Esc×2 latches before it cancels, so one
+        // that lands between the two cancels this token, and one before is
+        // seen as the latch.
+        let cancel = self.kill.token().child_token();
         if self.kill.is_latched() {
             return self.rejected(
                 id,
                 "stopped by the user (Esc×2); a human must re-arm before agents may act".into(),
             );
         }
-        // A child of the kill switch's token: Esc×2 still stops it, and an
-        // abort that arrived before the start cancels it right away.
-        let cancel = self.kill.token().child_token();
         abort.bind(cancel.clone());
         let mut run = Run {
             id: id.clone(),
