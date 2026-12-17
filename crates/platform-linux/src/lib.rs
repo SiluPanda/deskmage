@@ -41,6 +41,8 @@ pub mod keys;
 #[cfg(unix)]
 pub mod overlay;
 #[cfg(unix)]
+mod poll_stop;
+#[cfg(unix)]
 pub mod portal;
 #[cfg(unix)]
 pub mod secret;

@@ -582,7 +582,10 @@ scripts/xcheck.sh x86_64-pc-windows-msvc
 [CI](.github/workflows/ci.yml) runs the first three on macOS, Linux and Windows, then
 packages for each. A hosted Mac runner is a shared virtual Mac with no speaker, so there
 the macOS desktop tests (a real window, real input, the speaker) print `skipped`. Set
-`OPENDIVE_SKIP_DESKTOP_TESTS` to a reason to skip them the same way anywhere.
+`OPENDIVE_SKIP_DESKTOP_TESTS` to a reason to skip them the same way anywhere. Where `CI`
+is set, as on every hosted runner, the browser form test still fills the form twelve times
+and checks each, but leaves its 300 ms budget to a real machine: a shared virtual machine
+stalls for hundreds of milliseconds at a time.
 
 `crates/bench/tests/workspace_policy.rs` enforces two project rules:
 

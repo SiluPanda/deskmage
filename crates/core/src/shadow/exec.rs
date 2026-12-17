@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 
-use super::paths::{Place, RESERVED, credentials_kind, is_repository_internals, place};
+use super::paths::{Place, RESERVED, credentials_kind, is_repository_internals, place, slashed};
 use super::table::{Format, Query, Table};
 use super::{
     Access, MAX_FILES, MAX_MATCHES, MAX_RETURNED_ROWS, MAX_SCAN_BYTES, MAX_UNDO, PathFact,
@@ -558,7 +558,7 @@ impl ShadowTools {
                     let mut src = self.open_read(at)?;
                     self.write_from(&Place::Workspace(t.clone()), &mut src, WriteHow::CreateNew)?;
                 }
-                Ok(Some(t.display().to_string()))
+                Ok(Some(slashed(&t)))
             }
         }
     }
@@ -577,7 +577,7 @@ impl ShadowTools {
         }
         self.dir
             .copy(p, &self.dir, &copy)
-            .map_err(|e| io_err(&p.display().to_string(), e))?;
+            .map_err(|e| io_err(&slashed(p), e))?;
         log.steps.push(UndoStep::Changed {
             path: p.to_path_buf(),
             copy,
@@ -598,7 +598,7 @@ impl ShadowTools {
         }
         self.dir
             .rename(p, &self.dir, &dest)
-            .map_err(|e| io_err(&p.display().to_string(), e))?;
+            .map_err(|e| io_err(&slashed(p), e))?;
         Ok(dest)
     }
 
@@ -614,7 +614,7 @@ impl ShadowTools {
             &Place::Outside(abs.to_path_buf()),
             &Place::Workspace(t.clone()),
         )?;
-        Ok(t.display().to_string())
+        Ok(slashed(&t))
     }
 
     fn undo(&self) -> Result<Value, ToolError> {
@@ -630,7 +630,6 @@ impl ShadowTools {
         let mut restored = 0;
         let mut skipped = Vec::new();
         for step in steps.iter().rev() {
-            let shown = |p: &Path| p.display().to_string();
             let ok = match step {
                 UndoStep::Created(p) => self.dir.exists(p) && self.to_trash(p, id).is_ok(),
                 UndoStep::CreatedDir(p) => self.dir.remove_dir(p).is_ok(),
@@ -648,9 +647,9 @@ impl ShadowTools {
                 restored += 1;
             } else {
                 skipped.push(match step {
-                    UndoStep::Created(p) | UndoStep::CreatedDir(p) => shown(p),
-                    UndoStep::Changed { path, .. } => shown(path),
-                    UndoStep::Moved { from, .. } => shown(from),
+                    UndoStep::Created(p) | UndoStep::CreatedDir(p) => slashed(p),
+                    UndoStep::Changed { path, .. } => slashed(path),
+                    UndoStep::Moved { from, .. } => slashed(from),
                 });
             }
         }
@@ -661,7 +660,7 @@ impl ShadowTools {
             // What could not be put back is still there to recover by hand.
             Ok(json!({
                 "undone": what, "restored": restored, "skipped": skipped,
-                "copies_in": Self::undo_dir(id).display().to_string(),
+                "copies_in": slashed(&Self::undo_dir(id)),
             }))
         }
     }
@@ -1022,7 +1021,7 @@ impl ShadowTools {
                             from: p.clone(),
                             to: t.clone(),
                         });
-                        Ok(json!({ "deleted": at.shown(), "kept_in": t.display().to_string() }))
+                        Ok(json!({ "deleted": at.shown(), "kept_in": slashed(&t) }))
                     }
                     Place::Outside(p) => {
                         if self.meta(&at)?.is_some_and(|m| m.is_dir) {

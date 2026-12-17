@@ -18,7 +18,6 @@ use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use opendive_core::geometry::Point;
@@ -26,6 +25,7 @@ use opendive_core::platform::{PlatformError, PlatformResult, RawEventHandler, St
 use opendive_core::sovereignty::{RawInputEvent, RawInputKind};
 
 use crate::keys::{evdev, evdev_key, x11_key};
+use crate::poll_stop::PollStop;
 
 /// One `struct input_event` (64-bit Linux: 24 bytes).
 pub const EVENT_SIZE: usize = 24;
@@ -326,20 +326,19 @@ pub fn spawn_reader(
 ) -> PlatformResult<StreamHandle> {
     let err = |e: std::io::Error| PlatformError::Backend(format!("input watch: {e}"));
     let mut poll = mio::Poll::new().map_err(err)?;
-    let waker = mio::Waker::new(poll.registry(), WAKE).map_err(err)?;
+    let stop = PollStop::new(&poll, WAKE).map_err(err)?;
     let mut open: Vec<Option<Open>> = Vec::new();
     for (node, device) in devices {
         register(&poll, &mut open, node, device);
     }
-    let stop = Arc::new(AtomicBool::new(false));
-    let stopping = stop.clone();
+    let stopping = Arc::clone(&stop);
     std::thread::Builder::new()
         .name("opendive-evdev".into())
         .spawn(move || {
             let mut events = mio::Events::with_capacity(32);
             let mut buf = [0u8; EVENT_SIZE * 64];
             let mut next_rescan = Instant::now() + every;
-            while !stopping.load(Ordering::SeqCst) {
+            while !stopping.stopped() {
                 let wait = next_rescan.saturating_duration_since(Instant::now());
                 if let Err(e) = poll.poll(&mut events, Some(wait)) {
                     if e.kind() == std::io::ErrorKind::Interrupted {
@@ -347,7 +346,7 @@ pub fn spawn_reader(
                     }
                     break;
                 }
-                if stopping.load(Ordering::SeqCst) {
+                if stopping.stopped() {
                     break;
                 }
                 for ev in events.iter() {
@@ -390,10 +389,7 @@ pub fn spawn_reader(
             }
         })
         .map_err(|e| PlatformError::Backend(format!("input watch thread: {e}")))?;
-    Ok(StreamHandle::new(move || {
-        stop.store(true, Ordering::SeqCst);
-        let _ = waker.wake();
-    }))
+    Ok(stop.into_handle())
 }
 
 /// Watch XInput2 raw events on the X11 display.
@@ -464,7 +460,7 @@ pub fn watch_x11_on(
     .map_err(|e| err(&e))?;
     let io = |e: std::io::Error| PlatformError::Backend(format!("X11 input watch: {e}"));
     let mut poll = mio::Poll::new().map_err(io)?;
-    let waker = mio::Waker::new(poll.registry(), WAKE).map_err(io)?;
+    let stop = PollStop::new(&poll, WAKE).map_err(io)?;
     let fd = conn.stream().as_raw_fd();
     poll.registry()
         .register(
@@ -473,8 +469,7 @@ pub fn watch_x11_on(
             mio::Interest::READABLE,
         )
         .map_err(io)?;
-    let stop = Arc::new(AtomicBool::new(false));
-    let stopping = stop.clone();
+    let stopping = Arc::clone(&stop);
     std::thread::Builder::new()
         .name("opendive-xinput".into())
         .spawn(move || {
@@ -486,7 +481,7 @@ pub fn watch_x11_on(
                     .unwrap_or_default()
             };
             let mut events = mio::Events::with_capacity(4);
-            while !stopping.load(Ordering::SeqCst) {
+            while !stopping.stopped() {
                 // Everything queued, motion read once at the end.
                 let mut batch = Vec::new();
                 loop {
@@ -547,7 +542,7 @@ pub fn watch_x11_on(
                         synthetic,
                     });
                 }
-                if stopping.load(Ordering::SeqCst) {
+                if stopping.stopped() {
                     break;
                 }
                 if let Err(e) = poll.poll(&mut events, None)
@@ -558,10 +553,7 @@ pub fn watch_x11_on(
             }
         })
         .map_err(|e| PlatformError::Backend(format!("input watch thread: {e}")))?;
-    Ok(StreamHandle::new(move || {
-        stop.store(true, Ordering::SeqCst);
-        let _ = waker.wake();
-    }))
+    Ok(stop.into_handle())
 }
 
 #[cfg(test)]

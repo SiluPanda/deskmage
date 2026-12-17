@@ -18,7 +18,6 @@
 //!   rests on accessibility events.
 
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -40,6 +39,7 @@ use zbus::Connection;
 use crate::a11y::LinuxAccessibility;
 use crate::a11y::apps::app_identity;
 use crate::dbus::{BusThread, from_zbus};
+use crate::poll_stop::PollStop;
 use crate::portal::{self, Image};
 
 /// A frame is taken at least this often, damage or not.
@@ -544,7 +544,7 @@ fn spawn_frames(
     conn.flush().map_err(x_err)?;
     let io = |e: std::io::Error| PlatformError::Backend(format!("frames: {e}"));
     let mut poll = mio::Poll::new().map_err(io)?;
-    let waker = mio::Waker::new(poll.registry(), mio::Token(1)).map_err(io)?;
+    let stop = PollStop::new(&poll, mio::Token(1)).map_err(io)?;
     let fd = conn.stream().as_raw_fd();
     poll.registry()
         .register(
@@ -554,8 +554,7 @@ fn spawn_frames(
         )
         .map_err(io)?;
     let tick = Duration::from_secs(1) / cfg.max_fps.clamp(1, 240);
-    let stop = Arc::new(AtomicBool::new(false));
-    let stopping = stop.clone();
+    let stopping = Arc::clone(&stop);
     std::thread::Builder::new()
         .name("opendive-frames".into())
         .spawn(move || {
@@ -565,7 +564,7 @@ fn spawn_frames(
             let mut last: Option<Vec<u8>> = None;
             let mut last_grab: Option<Instant> = None;
             let mut next = Instant::now();
-            while !stopping.load(Ordering::SeqCst) {
+            while !stopping.stopped() {
                 loop {
                     match conn.poll_for_event() {
                         Ok(Some(x11rb::protocol::Event::DamageNotify(_))) => damaged = true,
@@ -623,10 +622,7 @@ fn spawn_frames(
             }
         })
         .map_err(|e| PlatformError::Backend(format!("frames thread: {e}")))?;
-    Ok(StreamHandle::new(move || {
-        stop.store(true, Ordering::SeqCst);
-        let _ = waker.wake();
-    }))
+    Ok(stop.into_handle())
 }
 
 /// Screen capture on an X11 display.

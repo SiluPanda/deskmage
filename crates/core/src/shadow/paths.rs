@@ -30,13 +30,29 @@ pub(crate) enum Place {
 }
 
 impl Place {
-    /// How a human sees it: relative inside the workspace, absolute outside.
+    /// How a human sees it: relative inside the workspace (see
+    /// [`slashed`]), absolute outside.
     pub(crate) fn shown(&self) -> String {
         match self {
             Place::Workspace(p) if p.as_os_str().is_empty() => ".".into(),
-            Place::Workspace(p) | Place::Outside(p) => p.display().to_string(),
+            Place::Workspace(p) => slashed(p),
+            Place::Outside(p) => p.display().to_string(),
         }
     }
+}
+
+/// A path in the workspace as the tools report it: its parts joined by
+/// `/` on every system, so a model, and a playbook it writes, sees one
+/// form. (On Unix a `\` is part of a name, and stays.)
+pub(crate) fn slashed(rel: &Path) -> String {
+    let mut out = String::new();
+    for c in rel.components() {
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(&c.as_os_str().to_string_lossy());
+    }
+    out
 }
 
 /// Place `given` relative to the workspace `root` (canonical). `~` and
@@ -217,11 +233,17 @@ mod tests {
         );
         assert_eq!(p("."), Place::Workspace(PathBuf::new()));
         assert_eq!(p(".").shown(), ".");
+        assert_eq!(p("docs/new/x.csv").shown(), "docs/new/x.csv");
         // Out by `..`, by an absolute path, by `~`: the real place.
         let up = home.join("secret.txt");
         assert_eq!(p("../secret.txt"), Place::Outside(up.clone()));
         assert_eq!(p("docs/../../secret.txt"), Place::Outside(up.clone()));
-        assert_eq!(p("~/secret.txt"), Place::Outside(up));
+        assert_eq!(p("~/secret.txt"), Place::Outside(up.clone()));
+        let sep = std::path::MAIN_SEPARATOR;
+        let through = format!("{}{sep}docs{sep}..{sep}..{sep}secret.txt", r.display());
+        assert_eq!(p(&through), Place::Outside(up));
+        // Links on the way resolved too (on macOS, /etc is /private/etc).
+        #[cfg(unix)]
         assert_eq!(p("/etc/../etc/hosts").shown(), {
             let real = std::fs::canonicalize("/etc/hosts").unwrap();
             real.display().to_string()

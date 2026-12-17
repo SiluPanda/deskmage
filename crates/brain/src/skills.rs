@@ -749,10 +749,16 @@ fn flow_list(s: &str, no: usize) -> Result<Vec<String>, SkillError> {
 
 /// Read at most `max` bytes of a regular file as UTF-8.
 fn read_text(path: &Path, max: u64, what: &str) -> Result<String, SkillError> {
-    let f = fs::File::open(path)?;
+    let not_a_file = || SkillError::NotAFile(what.to_string());
+    let f = match fs::File::open(path) {
+        Ok(f) => f,
+        // Windows will not open a folder as a file at all (access denied).
+        Err(_) if path.is_dir() => return Err(not_a_file()),
+        Err(e) => return Err(e.into()),
+    };
     let meta = f.metadata()?;
     if !meta.is_file() {
-        return Err(SkillError::NotAFile(what.to_string()));
+        return Err(not_a_file());
     }
     let too_large = || SkillError::TooLarge {
         what: what.to_string(),

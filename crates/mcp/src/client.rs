@@ -855,8 +855,18 @@ mod tests {
 
     #[tokio::test]
     async fn a_server_that_dies_is_reported_with_its_stderr() {
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", "echo 'fatal: no config' >&2; exit 3"]);
+        #[cfg(unix)]
+        let cmd = {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "echo 'fatal: no config' >&2; exit 3"]);
+            cmd
+        };
+        #[cfg(windows)]
+        let cmd = {
+            let mut cmd = Command::new("cmd");
+            cmd.arg("/C").raw_arg("echo fatal: no config 1>&2 & exit 3");
+            cmd
+        };
         match Client::spawn(cmd, opts()).await {
             Err(ClientError::Closed(detail)) => {
                 assert!(detail.contains("fatal: no config"), "{detail}")
