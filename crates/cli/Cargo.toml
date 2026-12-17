@@ -31,6 +31,10 @@ opendive-mcp = { workspace = true }
 opendive-platform-macos = { workspace = true }
 opendive-cdp = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+opendive-platform-linux = { workspace = true }
+opendive-cdp = { workspace = true }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync", "time", "rt", "rt-multi-thread", "macros", "io-util", "net", "process", "test-util"] }
 opendive-brain = { workspace = true, features = ["testkit"] }

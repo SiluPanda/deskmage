@@ -1,0 +1,399 @@
+//! The engine on this Linux desktop.
+//!
+//! Real accessibility (AT-SPI2), input, overlay, sound and (unless turned
+//! off) screen capture, with the kill switch armed before any work starts:
+//!
+//! * on X11, the X server throughout: XTEST input, XInput2 for the user's
+//!   own keys and mouse, XRender-scaled frames;
+//! * on Wayland, the desktop portal, which asks the user once a session
+//!   for remote control, and the kernel's input devices for the kill
+//!   switch (the `input` group). There are no live frames on Wayland:
+//!   waits rest on accessibility events.
+//!
+//! There is no menu bar: after Esc Esc or a yield to the user's mouse,
+//! the pill says so, and a click on it (the user's own, never synthetic
+//! input's) resumes. A browser joins only if the user opts in (`--cdp`).
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use opendive_core::decide::DecisionGate;
+use opendive_core::firewall::Firewall;
+use opendive_core::gate::{ConfirmationGate, DenyAllGate, OverlayGate};
+use opendive_core::geometry::DisplayInfo;
+use opendive_core::ground::Grounder;
+use opendive_core::platform::{
+    CaptureConfig, OverlayCommand, PillMode, PlatformAccessibility, PlatformCapture, PlatformInput,
+    PlatformOverlay, StreamHandle,
+};
+use opendive_core::runner::{Engine, EngineConfig, EngineParts};
+use opendive_core::shadow::ShadowTools;
+use opendive_core::snapshot::{AppContext, ElementSource};
+use opendive_core::sovereignty::{AbortCause, SovereigntySignal};
+use opendive_platform_linux::a11y::LinuxAccessibility;
+use opendive_platform_linux::audio::PulseAudio;
+use opendive_platform_linux::capture::{PortalCapture, X11Capture, stream_displays};
+use opendive_platform_linux::input::{ActivePid, PortalInput, X11Input};
+use opendive_platform_linux::overlay::X11Overlay;
+use opendive_platform_linux::session::{DisplayKind, Session};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+pub use crate::session::{BrowserChoice, HushSlot, WorkFuture};
+
+#[derive(Clone)]
+pub struct NativeOptions {
+    /// Frames for frame-diff waits and `ui_settled` (X11 only), and
+    /// screenshots.
+    pub capture: bool,
+    pub browser: Option<BrowserChoice>,
+    /// Observe and act only in this process (tests; "work in this app").
+    pub scope_pid: Option<i32>,
+    /// The pill's resume control (macOS: the menu bar and command bar).
+    pub shell: bool,
+    /// Started as an app (macOS only): no effect here.
+    pub ask: bool,
+    /// The workspace folder's shadow tools (`tool` steps).
+    pub tools: Option<Arc<ShadowTools>>,
+    /// The grounding model for described targets (`vla_hint`).
+    pub grounder: Option<Arc<dyn Grounder>>,
+    /// The decision gate: a semantic risk check on Yellow steps.
+    pub decisions: Option<DecisionGate>,
+}
+
+impl std::fmt::Debug for NativeOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeOptions")
+            .field("capture", &self.capture)
+            .field("browser", &self.browser)
+            .field("scope_pid", &self.scope_pid)
+            .field("shell", &self.shell)
+            .field("tools", &self.tools)
+            .field("grounder", &self.grounder.as_ref().map(|g| g.model()))
+            .field("decisions", &self.decisions.as_ref().map(|d| d.model()))
+            .finish()
+    }
+}
+
+impl Default for NativeOptions {
+    fn default() -> Self {
+        Self {
+            capture: true,
+            browser: None,
+            scope_pid: None,
+            shell: true,
+            ask: false,
+            tools: None,
+            grounder: None,
+            decisions: None,
+        }
+    }
+}
+
+/// What the work is given.
+pub struct Native {
+    pub engine: Arc<Engine>,
+    pub overlay: Arc<dyn PlatformOverlay>,
+    /// Never cancelled on Linux (no Quit menu); kept for the same work as
+    /// on macOS.
+    pub quit: CancellationToken,
+    /// The browser attached over DevTools, if any.
+    pub browser: Option<AppContext>,
+    /// What a single Esc silences: work that speaks puts its hush here.
+    pub hush: HushSlot,
+}
+
+pub type Work<T> = Box<dyn FnOnce(Native) -> WorkFuture<T> + Send>;
+
+/// The usual Chromium user-data directories, for `--cdp auto`.
+pub fn known_browser_profiles(home: &Path) -> Vec<PathBuf> {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".config"));
+    [
+        "google-chrome",
+        "google-chrome-beta",
+        "google-chrome-unstable",
+        "chromium",
+        "microsoft-edge",
+        "BraveSoftware/Brave-Browser",
+        "vivaldi",
+    ]
+    .iter()
+    .map(|d| config.join(d))
+    .collect()
+}
+
+/// Run `work` against the engine on this desktop.
+pub fn run<T: Send + 'static>(opts: NativeOptions, work: Work<T>) -> Result<T, String> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    rt.block_on(session(opts, work))
+}
+
+/// This desktop's input and capture.
+struct Parts {
+    input: Arc<dyn PlatformInput>,
+    capture: Option<Arc<dyn PlatformCapture>>,
+    /// Live frames (X11 only).
+    frames: Option<Arc<X11Capture>>,
+    screens: Vec<DisplayInfo>,
+}
+
+fn parts(
+    session: &Session,
+    ax: &Arc<LinuxAccessibility>,
+    opts: &NativeOptions,
+) -> Result<Parts, String> {
+    match session.display {
+        DisplayKind::X11 => {
+            let input = X11Input::new(opts.scope_pid).map_err(|e| format!("X11 input: {e}"))?;
+            let capture =
+                Arc::new(X11Capture::new(ax.clone()).map_err(|e| format!("X11 capture: {e}"))?);
+            let screens = capture
+                .displays()
+                .map_err(|e| format!("X11 displays: {e}"))?;
+            Ok(Parts {
+                input: Arc::new(input),
+                capture: opts
+                    .capture
+                    .then(|| capture.clone() as Arc<dyn PlatformCapture>),
+                frames: opts.capture.then_some(capture),
+                screens,
+            })
+        }
+        DisplayKind::Wayland => {
+            let a = ax.clone();
+            let active: ActivePid = Arc::new(move || a.active_pid_blocking());
+            let input = PortalInput::start(opts.scope_pid, active)
+                .map_err(|e| format!("the desktop portal's remote control: {e}"))?;
+            let screens = stream_displays(&input.streams());
+            let capture = if opts.capture {
+                Some(Arc::new(
+                    PortalCapture::new(ax.clone(), screens.clone())
+                        .map_err(|e| format!("portal capture: {e}"))?,
+                ) as Arc<dyn PlatformCapture>)
+            } else {
+                None
+            };
+            Ok(Parts {
+                input: Arc::new(input),
+                capture,
+                frames: None,
+                screens,
+            })
+        }
+        DisplayKind::None => Err(NO_DESKTOP.into()),
+    }
+}
+
+const NO_DESKTOP: &str = "no graphical session: neither WAYLAND_DISPLAY nor DISPLAY is set";
+
+fn pill(overlay: &dyn PlatformOverlay, mode: PillMode, text: &str) {
+    let _ = overlay.apply(OverlayCommand::Pill {
+        mode,
+        text: text.into(),
+    });
+}
+
+async fn session<T>(opts: NativeOptions, work: Work<T>) -> Result<T, String> {
+    let desktop = Session::current();
+    // Before any connection: there is nothing to drive.
+    if matches!(desktop.display, DisplayKind::None) {
+        return Err(NO_DESKTOP.into());
+    }
+    let ax = Arc::new(
+        match opts.scope_pid {
+            Some(pid) => LinuxAccessibility::scoped_to(pid),
+            None => LinuxAccessibility::new(),
+        }
+        .map_err(|e| format!("accessibility: {e}"))?,
+    );
+    let parts = parts(&desktop, &ax, &opts)?;
+    let screen = parts.screens.first().map(|d| d.frame).ok_or("no display")?;
+    let tabs = match &opts.browser {
+        Some(choice) => Some(
+            crate::session::attach_browser(choice, known_browser_profiles, async |pid| {
+                let ax = LinuxAccessibility::scoped_to(pid).map_err(|e| e.to_string())?;
+                ax.frontmost().await.map_err(|e| e.to_string())
+            })
+            .await?,
+        ),
+        None => None,
+    };
+    let extra: Vec<(ElementSource, Arc<dyn PlatformAccessibility>)> = tabs
+        .iter()
+        .map(|t| {
+            (
+                ElementSource::Cdp,
+                t.clone() as Arc<dyn PlatformAccessibility>,
+            )
+        })
+        .collect();
+    // Without an overlay no review card can be shown, so nothing that
+    // needs the user's confirmation can run: those steps are refused.
+    let overlay = match X11Overlay::new() {
+        Ok(o) => Some(Arc::new(o)),
+        Err(e) => {
+            eprintln!(
+                "opendive: no overlay ({e}): steps that need your confirmation will be refused"
+            );
+            None
+        }
+    };
+    let gate: Arc<dyn ConfirmationGate> = match &overlay {
+        Some(o) => Arc::new(OverlayGate::new(o.as_ref()).map_err(|e| e.to_string())?),
+        None => Arc::new(DenyAllGate),
+    };
+    let engine = Engine::new(EngineParts {
+        primary: ax.clone(),
+        primary_source: ElementSource::Ax,
+        extra,
+        input: parts.input.clone(),
+        overlay: overlay.clone().map(|o| o as Arc<dyn PlatformOverlay>),
+        audio: Some(Arc::new(PulseAudio::new())),
+        capture: parts.capture.clone(),
+        tools: opts.tools.clone(),
+        grounder: opts.grounder.clone(),
+        decisions: opts.decisions.clone(),
+        gate,
+        firewall: Firewall::default(),
+        config: EngineConfig {
+            screen,
+            ..Default::default()
+        },
+    });
+    ax.attach(engine.router().clone());
+    if let Some(t) = &tabs {
+        t.attach(engine.router().clone());
+    }
+    let _frames: Option<StreamHandle> = match &parts.frames {
+        Some(c) => Some(
+            c.start_frames(CaptureConfig::default(), engine.router().clone())
+                .map_err(|e| format!("screen capture: {e}"))?,
+        ),
+        None => None,
+    };
+    let (signal_tx, mut signals) = mpsc::unbounded_channel();
+    let hush = HushSlot::default();
+    let on_watch = hush.clone();
+    let _watch = engine
+        .guard_physical_input_with(move |s| {
+            if matches!(s, SovereigntySignal::Hush) {
+                on_watch.hush();
+            }
+            let _ = signal_tx.send(s.clone());
+        })
+        .map_err(|e| format!("the kill switch could not be armed: {e}"))?;
+    if let (Some(o), true) = (&overlay, opts.shell) {
+        // Weak: the overlay keeps its handlers, and the engine its overlay.
+        let (e, ov) = (Arc::downgrade(&engine), Arc::downgrade(o));
+        o.on_resume(move || {
+            let (Some(e), Some(ov)) = (e.upgrade(), ov.upgrade()) else {
+                return;
+            };
+            if e.kill_switch().is_latched() {
+                e.kill_switch().rearm();
+            }
+            e.yield_control().resume();
+            pill(ov.as_ref(), PillMode::Idle, "");
+        });
+    }
+    let shown = overlay.clone();
+    let resumes = opts.shell;
+    let watcher = tokio::spawn(async move {
+        while let Some(s) = signals.recv().await {
+            let Some(o) = &shown else { continue };
+            let how = if resumes {
+                " Click here to resume."
+            } else {
+                ""
+            };
+            match s {
+                // One Esc only silences speech.
+                SovereigntySignal::Hush => {}
+                SovereigntySignal::Abort(_) => pill(
+                    o.as_ref(),
+                    PillMode::Stopped,
+                    &format!("Stopped by Esc Esc.{how}"),
+                ),
+                SovereigntySignal::Yield => pill(
+                    o.as_ref(),
+                    PillMode::Paused,
+                    &format!("You took the mouse, so I let go.{how}"),
+                ),
+            }
+        }
+    });
+    let overlay_dyn: Arc<dyn PlatformOverlay> = match &overlay {
+        Some(o) => o.clone(),
+        None => Arc::new(NoOverlay),
+    };
+    let out = work(Native {
+        engine: engine.clone(),
+        overlay: overlay_dyn,
+        quit: CancellationToken::new(),
+        browser: tabs.as_ref().map(|t| t.app().clone()),
+        hush: hush.clone(),
+    })
+    .await;
+    hush.clear();
+    watcher.abort();
+    // Nothing the work started outlives it.
+    engine.kill_switch().cancel_current(AbortCause::Shutdown);
+    out
+}
+
+/// No overlay: what would be shown goes nowhere, and no card can be.
+struct NoOverlay;
+
+impl PlatformOverlay for NoOverlay {
+    fn apply(&self, cmd: OverlayCommand) -> opendive_core::platform::PlatformResult<()> {
+        match cmd {
+            OverlayCommand::Review { card: Some(_) } => {
+                Err(opendive_core::platform::PlatformError::Unsupported(
+                    "no overlay to show the review card".into(),
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn guard_rects(&self) -> Vec<opendive_core::geometry::Rect> {
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browsers_are_looked_for_in_the_config_folder() {
+        let p = known_browser_profiles(Path::new("/home/u"));
+        assert!(p.iter().all(|p| p.is_absolute()));
+        assert!(p.iter().any(|p| p.ends_with("google-chrome")));
+        assert!(p.iter().any(|p| p.ends_with("BraveSoftware/Brave-Browser")));
+    }
+
+    #[test]
+    fn without_an_overlay_no_card_can_be_shown() {
+        use opendive_core::platform::ReviewCard;
+        let card = ReviewCard {
+            request_id: 1,
+            title: "t".into(),
+            detail: "d".into(),
+            target: None,
+        };
+        assert!(
+            NoOverlay
+                .apply(OverlayCommand::Review { card: Some(card) })
+                .is_err()
+        );
+        assert!(NoOverlay.apply(OverlayCommand::ClearHighlights).is_ok());
+    }
+}

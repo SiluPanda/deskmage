@@ -1,6 +1,6 @@
 [package]
 name = "opendive-platform-linux"
-description = "opendive Linux backend (Phase 4: PipeWire screencast portal, AT-SPI2, libei/uinput input, PipeWire echo-cancel, layer-shell overlay). Until then every capability reports Unsupported."
+description = "opendive Linux backend: AT-SPI2, XTEST and the RemoteDesktop portal, XInput2/evdev physical-input watch, X11 and portal capture with password masking, PulseAudio/PipeWire echo-cancelled audio, X11 overlay, Secret Service"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,7 +8,22 @@ rust-version.workspace = true
 authors.workspace = true
 
 [dependencies]
-opendive-core = { workspace = true }
+opendive-core = { workspace = true, features = ["overlay"] }
+
+# Everything that talks to Linux (D-Bus, X11, event devices) is built on
+# any Unix, so its tests run on macOS too; on Windows the crate is empty.
+[target.'cfg(unix)'.dependencies]
+serde = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+zbus = { version = "6", default-features = false, features = ["tokio", "proxy", "service", "p2p"] }
+x11rb = { version = "0.14", features = ["xtest", "xinput", "xkb", "render", "randr", "damage", "xfixes", "shape"] }
+mio = { version = "1", features = ["os-poll", "os-ext"] }
+png = "0.18"
+zeroize = "1"
+
+[target.'cfg(unix)'.dev-dependencies]
+# The fake X server in the tests parses opendive's requests.
+x11rb-protocol = { version = "0.14", features = ["request-parsing"] }
 
 [lints]
 workspace = true

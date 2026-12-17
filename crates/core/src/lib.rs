@@ -45,6 +45,8 @@ pub mod geometry;
 pub mod ground;
 pub mod input;
 pub mod keys;
+#[cfg(feature = "overlay")]
+pub mod overlay;
 pub mod platform;
 pub mod playbook;
 pub mod privacy;

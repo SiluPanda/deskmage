@@ -15,6 +15,10 @@ const PLAN: &str = r#"[
 
 /// Tests never drive the real desktop: `daemon`, `run` and `voice` must
 /// be simulated (`--sim`) or confined to a test app (`--scope-pid`).
+/// Whether this OS has a native backend, so that `daemon`, `run`, `voice`
+/// and `task` would drive its real desktop.
+const NATIVE: bool = cfg!(any(target_os = "macos", target_os = "linux"));
+
 fn assert_contained(args: &[&str]) {
     let drives = matches!(args.first(), Some(&"daemon" | &"run" | &"voice" | &"task"))
         || args.starts_with(&["playbook", "run"]);
@@ -32,7 +36,7 @@ fn opendive(args: &[&str], stdin: &str) -> Output {
 
 /// With environment variables set for it.
 fn opendive_env(args: &[&str], stdin: &str, env: &[(&str, &Path)]) -> Output {
-    if cfg!(target_os = "macos") {
+    if NATIVE {
         assert_contained(args);
     }
     let mut child = Command::new(env!("CARGO_BIN_EXE_opendive"))
@@ -485,7 +489,7 @@ fn doctor_reports_the_real_machine() {
 
 /// Where there is no native backend, none is pretended. (On macOS the
 /// real daemon is tested in `tests/native.rs`, confined to a test app.)
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 #[test]
 fn native_backend_is_not_pretended() {
     for args in [&["daemon"][..], &["run"][..]] {
@@ -497,6 +501,40 @@ fn native_backend_is_not_pretended() {
             text(&out.stderr)
         );
     }
+}
+
+/// On Linux the native session starts only on a desktop, and says so
+/// before it connects to anything. (Confined to pid 1 all the same, and
+/// with no display or bus to reach.)
+#[cfg(target_os = "linux")]
+#[test]
+fn without_a_desktop_the_linux_session_says_so() {
+    let args = ["run", "--scope-pid", "1", "--no-capture"];
+    assert_contained(&args);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_opendive"))
+        .args(args)
+        .env_remove("XDG_SESSION_TYPE")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("AT_SPI_BUS_ADDRESS")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(PLAN.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    let err = text(&out.stderr);
+    assert!(err.contains("no graphical session"), "{err}");
+    assert!(!err.contains("no native backend"), "{err}");
 }
 
 #[test]

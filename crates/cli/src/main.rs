@@ -90,11 +90,11 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Serve the protocol on a Unix socket, driving this Mac: the overlay,
-    /// the menu-bar item, the ⌃⌥Space command bar and the Esc×2 kill switch
-    /// come with it.
+    /// Serve the protocol on a Unix socket, driving this desktop: the
+    /// overlay and the Esc×2 kill switch come with it (and on macOS the
+    /// menu-bar item and the ⌃⌥Space command bar).
     Daemon {
-        /// Drive the built-in simulated desktop instead of this Mac.
+        /// Drive the built-in simulated desktop instead of this one.
         #[arg(long)]
         sim: bool,
         #[arg(long)]
@@ -148,7 +148,7 @@ enum Cmd {
         #[arg(long)]
         no_quick_pause: bool,
         /// Talk to the built-in simulated desktop and sound device instead
-        /// of this Mac's.
+        /// of this computer's.
         #[arg(long)]
         sim: bool,
         /// With --sim: what the simulated microphone hears first, a 16 kHz
@@ -573,11 +573,12 @@ impl WorkspaceArg {
     }
 }
 
-/// How to drive this Mac (ignored with --sim).
+/// How to drive this desktop (ignored with --sim).
 #[derive(clap::Args, Debug, Clone)]
 struct NativeArgs {
-    /// Do not capture the screen: no Screen Recording needed, but no
-    /// frame-diff waits (`frame_diff_pct`, `ui_settled`) either.
+    /// Do not capture the screen: no Screen Recording permission needed
+    /// (macOS), but no frame-diff waits (`frame_diff_pct`, `ui_settled`)
+    /// either.
     #[arg(long)]
     no_capture: bool,
     /// Also drive a Chromium browser over DevTools: `auto`, or the
@@ -609,7 +610,7 @@ fn launched_as_app(args: &[std::ffi::OsString]) -> bool {
             .all(|a| a.to_string_lossy().starts_with("-psn_"))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn native_options(
     a: &NativeArgs,
     shell: bool,
@@ -631,9 +632,9 @@ fn native_options(
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 const NO_NATIVE_BACKEND: &str =
-    "this OS has no native backend yet (Windows and Linux arrive in Phase 4); pass --sim";
+    "this OS has no native backend yet (Windows arrives in Phase 4); pass --sim";
 
 /// The daemon's socket, and the MCP bridge to it, are Unix sockets so far.
 #[cfg(not(unix))]
@@ -1161,7 +1162,51 @@ fn sim_voice(
     out
 }
 
+/// The microphone and speaker, once the OS lets opendive record.
 #[cfg(target_os = "macos")]
+async fn native_audio() -> Result<Arc<dyn opendive_core::platform::PlatformAudio>, String> {
+    use opendive_core::platform::MicAccess;
+    use opendive_platform_macos::audio::MacAudio;
+    // Off the main thread, whose loop shows the prompt; macOS prompts
+    // only if it never asked.
+    let access = tokio::task::spawn_blocking(|| {
+        MacAudio::new().request_microphone(std::time::Duration::from_secs(60))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if !matches!(access, MicAccess::Granted) {
+        return Err(format!(
+            "the microphone is not available ({access:?}): allow the app that runs \
+             opendive (e.g. your terminal) in System Settings › Privacy & Security › \
+             Microphone"
+        ));
+    }
+    Ok(Arc::new(MacAudio::new()))
+}
+
+/// The microphone and speaker: the sound server, through its tools.
+#[cfg(target_os = "linux")]
+async fn native_audio() -> Result<Arc<dyn opendive_core::platform::PlatformAudio>, String> {
+    use opendive_core::platform::{MicAccess, PlatformAudio};
+    use opendive_platform_linux::audio::PulseAudio;
+    let audio = PulseAudio::new();
+    let access = tokio::task::spawn_blocking({
+        let a = audio.clone();
+        move || a.microphone_access()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if access != MicAccess::Granted {
+        return Err(
+            "no sound server to record from: install pulseaudio-utils (pactl, parec, pacat) \
+             and run PipeWire or PulseAudio"
+                .into(),
+        );
+    }
+    Ok(Arc::new(audio))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn native_voice(
     live: Arc<dyn opendive_brain::live::LiveBackend>,
     cfg: opendive_brain::voice::VoiceConfig,
@@ -1169,27 +1214,13 @@ fn native_voice(
     parts: RigExtras,
 ) -> Result<VoiceOutcome, String> {
     use opendive_cli::native::{self, Native};
-    use opendive_core::platform::{MicAccess, OverlayCommand, PlatformOverlay};
-    use opendive_platform_macos::audio::MacAudio;
+    use opendive_core::platform::{OverlayCommand, PlatformOverlay};
     native::run(
         native_options(args, true, parts),
         Box::new(move |n: Native| {
             Box::pin(async move {
-                // Off the main thread, whose loop shows the prompt; macOS
-                // prompts only if it never asked.
-                let access = tokio::task::spawn_blocking(|| {
-                    MacAudio::new().request_microphone(std::time::Duration::from_secs(60))
-                })
-                .await
-                .map_err(|e| e.to_string())?;
-                if !matches!(access, MicAccess::Granted) {
-                    return Err(format!(
-                        "the microphone is not available ({access:?}): allow the app that runs \
-                         opendive (e.g. your terminal) in System Settings › Privacy & Security › \
-                         Microphone"
-                    ));
-                }
-                let parts = voice_parts(n.engine.clone(), Arc::new(MacAudio::new()), live);
+                let audio = native_audio().await?;
+                let parts = voice_parts(n.engine.clone(), audio, live);
                 let session = opendive_brain::voice::VoiceSession::start(parts, cfg)
                     .await
                     .map_err(|e| e.to_string())?;
@@ -1213,7 +1244,10 @@ fn native_voice(
                     std::io::stdout(),
                     move |e| {
                         if let Some((mode, text)) = pill.on(e) {
-                            let _ = overlay.apply(OverlayCommand::Pill { mode, text });
+                            let _ = PlatformOverlay::apply(
+                                &*overlay,
+                                OverlayCommand::Pill { mode, text },
+                            );
                         }
                     },
                 )
@@ -1225,7 +1259,7 @@ fn native_voice(
     )
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn native_voice(
     _: Arc<dyn opendive_brain::live::LiveBackend>,
     _: opendive_brain::voice::VoiceConfig,
@@ -1235,7 +1269,7 @@ fn native_voice(
     Err(NO_NATIVE_BACKEND.into())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn native_daemon(
     socket: Option<PathBuf>,
     args: &NativeArgs,
@@ -1271,7 +1305,7 @@ fn native_daemon(
     )
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn native_daemon(_: Option<PathBuf>, _: &NativeArgs, _: RigExtras) -> Result<(), String> {
     Err(NO_NATIVE_BACKEND.into())
 }
@@ -1481,9 +1515,9 @@ fn sim_session<T: Send + 'static>(
     })
 }
 
-/// Work with this Mac. Ctrl-C or SIGTERM stops it the safe way: held
+/// Work with this desktop. Ctrl-C or SIGTERM stops it the safe way: held
 /// input is released.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn native_session<T: Send + 'static>(
     args: &NativeArgs,
     parts: RigExtras,
@@ -1510,7 +1544,7 @@ fn native_session<T: Send + 'static>(
     )
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn native_session<T: Send + 'static>(
     _: &NativeArgs,
     _: RigExtras,
@@ -1524,7 +1558,7 @@ type RunOutput = (
     opendive_core::telemetry::ClockRecord,
 );
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn native_run(
     batch: opendive_core::action::Batch,
     args: &NativeArgs,
@@ -1559,7 +1593,7 @@ fn native_run(
     )
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn native_run(
     _: opendive_core::action::Batch,
     _: &NativeArgs,

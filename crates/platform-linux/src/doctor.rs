@@ -1,0 +1,450 @@
+//! What this Linux desktop offers opendive, for `opendive doctor`.
+//!
+//! Every check only looks: it starts no portal session (that would ask
+//! the user), loads no sound module, opens no secret, and reads nothing
+//! from the input devices it counts. Gathering the facts ([`Facts::gather`])
+//! is apart from judging them ([`judge`]), which is tested.
+
+use std::path::Path;
+
+use opendive_core::overlay::Font;
+use opendive_core::shadow::{Sandbox, landlock_available};
+
+use crate::audio::Tools;
+use crate::dbus::{BusThread, call, property};
+use crate::input::watch::event_devices;
+use crate::portal;
+use crate::session::{DisplayKind, Session};
+
+/// One thing opendive needs, and whether it is there.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Check {
+    pub name: &'static str,
+    pub ok: bool,
+    /// What was found.
+    pub found: String,
+    /// What to do when it is missing.
+    pub fix: &'static str,
+}
+
+/// The X server's extensions.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct X11Facts {
+    pub xtest: bool,
+    /// XInput's version.
+    pub xinput: Option<(u32, u32)>,
+    pub shape: bool,
+    pub render: bool,
+    /// A compositing manager runs.
+    pub composited: bool,
+}
+
+/// What the desktop has.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Facts {
+    pub session: Session,
+    /// `org.a11y.Status.IsEnabled`, or why it could not be read.
+    pub a11y: Result<bool, String>,
+    /// The portal interfaces' versions.
+    pub screenshot_portal: Option<u32>,
+    pub remote_desktop_portal: Option<u32>,
+    /// The X display (XWayland's on Wayland), if one answers.
+    pub x11: Option<X11Facts>,
+    /// Keyboards among the event devices, and how many of them opendive
+    /// may read.
+    pub keyboards: (usize, usize),
+    /// The sound server's name (`pactl info`), or what is missing.
+    pub audio: Result<String, String>,
+    /// The Secret Service: running, or started on demand.
+    pub secrets: Option<&'static str>,
+    pub sandbox: String,
+    pub sandboxed: bool,
+    pub landlock: Option<bool>,
+    pub font: Option<String>,
+}
+
+/// `pactl info`'s server name.
+pub fn pactl_server(info: &str) -> Option<String> {
+    info.lines()
+        .find_map(|l| l.strip_prefix("Server Name:"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+impl Facts {
+    /// Look at this desktop.
+    pub fn gather() -> Facts {
+        let session = Session::current();
+        let bus = BusThread::start("opendive-doctor").ok();
+        let version = |iface: &'static str| {
+            bus.as_ref()
+                .and_then(|b| b.block(async move { Ok(portal_version(iface).await) }).ok())
+                .and_then(Result::ok)
+        };
+        let screenshot_portal = version(portal::SCREENSHOT);
+        let remote_desktop_portal = version(portal::REMOTE_DESKTOP);
+        let a11y = match &bus {
+            None => Err("no D-Bus".to_string()),
+            Some(b) => b
+                .block(async { Ok(a11y_enabled().await) })
+                .unwrap_or_else(|e| Err(e.to_string())),
+        };
+        let secrets = bus.as_ref().and_then(|b| {
+            b.block(async {
+                let c = zbus::Connection::session()
+                    .await
+                    .map_err(|e| crate::dbus::from_zbus(e, "the session bus"))?;
+                let (d, p, i) = (
+                    "org.freedesktop.DBus",
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus",
+                );
+                let running: bool =
+                    call(&c, d, p, i, "NameHasOwner", &("org.freedesktop.secrets",)).await?;
+                if running {
+                    return Ok(Some("running"));
+                }
+                let names: Vec<String> = call(&c, d, p, i, "ListActivatableNames", &()).await?;
+                Ok(names
+                    .iter()
+                    .any(|n| n == "org.freedesktop.secrets")
+                    .then_some("started on demand"))
+            })
+            .ok()
+            .flatten()
+        });
+        let keyboards: Vec<_> =
+            event_devices(Path::new("/sys/class/input"), Path::new("/dev/input"))
+                .into_iter()
+                .filter(|d| d.keyboard)
+                .collect();
+        let readable = keyboards
+            .iter()
+            .filter(|d| std::fs::File::open(&d.node).is_ok())
+            .count();
+        let audio = match Tools::from_path() {
+            None => Err("pactl, parec or pacat is not installed".to_string()),
+            Some(t) => match std::process::Command::new(&t.pactl).arg("info").output() {
+                Ok(o) if o.status.success() => pactl_server(&String::from_utf8_lossy(&o.stdout))
+                    .ok_or_else(|| "pactl info named no server".to_string()),
+                Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+                Err(e) => Err(e.to_string()),
+            },
+        };
+        let sandbox = Sandbox::detect();
+        Facts {
+            x11: x11_facts(),
+            session,
+            a11y,
+            screenshot_portal,
+            remote_desktop_portal,
+            keyboards: (keyboards.len(), readable),
+            audio,
+            secrets,
+            sandbox: sandbox.describe().to_string(),
+            sandboxed: sandbox.is_sandboxed(),
+            landlock: landlock_available(),
+            font: Font::find(&Font::system_dirs())
+                .and_then(|(r, _)| r.file_name().map(|n| n.to_string_lossy().to_string())),
+        }
+    }
+}
+
+/// The X screen's monitors (XWayland's on Wayland), if an X display
+/// answers.
+pub fn displays() -> Vec<opendive_core::geometry::DisplayInfo> {
+    crate::capture::connect_display()
+        .ok()
+        .and_then(|(c, s)| crate::capture::x11_displays(&c, s).ok())
+        .unwrap_or_default()
+}
+
+async fn a11y_enabled() -> Result<bool, String> {
+    let c = zbus::Connection::session()
+        .await
+        .map_err(|e| e.to_string())?;
+    property::<bool>(
+        &c,
+        "org.a11y.Bus",
+        "/org/a11y/bus",
+        "org.a11y.Status",
+        "IsEnabled",
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+async fn portal_version(iface: &'static str) -> Result<u32, String> {
+    let c = zbus::Connection::session()
+        .await
+        .map_err(|e| e.to_string())?;
+    property::<u32>(&c, portal::BUS, portal::PATH, iface, "version")
+        .await
+        .map_err(|e| e.to_string())
+}
+
+fn x11_facts() -> Option<X11Facts> {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xinput::ConnectionExt as _;
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    let (conn, screen) = crate::capture::connect_display().ok()?;
+    let has = |name: &str| {
+        conn.query_extension(name.as_bytes())
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|r| r.present)
+    };
+    let xinput = conn
+        .xinput_xi_query_version(2, 2)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|v| (u32::from(v.major_version), u32::from(v.minor_version)));
+    let composited = crate::capture::atom(&conn, &format!("_NET_WM_CM_S{screen}"))
+        .ok()
+        .and_then(|a| conn.get_selection_owner(a).ok())
+        .and_then(|c| c.reply().ok())
+        .is_some_and(|r| r.owner != x11rb::NONE);
+    let _ = conn.setup();
+    Some(X11Facts {
+        xtest: has("XTEST"),
+        xinput,
+        shape: has("SHAPE"),
+        render: has("RENDER"),
+        composited,
+    })
+}
+
+/// What opendive can do with `f`.
+pub fn judge(f: &Facts) -> Vec<Check> {
+    let wayland = f.session.display == DisplayKind::Wayland;
+    let x = f.x11.as_ref();
+    let mut out = vec![Check {
+        name: "Desktop session",
+        ok: f.session.display != DisplayKind::None,
+        found: f.session.describe(),
+        fix: "run opendive inside a graphical session (DISPLAY or WAYLAND_DISPLAY)",
+    }];
+    out.push(Check {
+        name: "Accessibility",
+        ok: f.a11y == Ok(true),
+        found: match &f.a11y {
+            Ok(true) => "AT-SPI2 on".into(),
+            Ok(false) => "AT-SPI2 off: apps do not publish their controls".into(),
+            Err(e) => format!("no AT-SPI2 bus: {e}"),
+        },
+        fix: "gsettings set org.gnome.desktop.interface toolkit-accessibility true, then restart your apps",
+    });
+    if wayland {
+        out.push(Check {
+            name: "Screen",
+            ok: f.screenshot_portal.is_some() && f.remote_desktop_portal.is_some(),
+            found: match (f.screenshot_portal, f.remote_desktop_portal) {
+                (Some(_), Some(_)) => "portal screenshots; no live frames on Wayland".into(),
+                (Some(_), None) => "portal screenshots, but no RemoteDesktop to place them".into(),
+                _ => "no Screenshot portal".into(),
+            },
+            fix: "install xdg-desktop-portal and your desktop's backend (-gnome or -kde)",
+        });
+        out.push(Check {
+            name: "Synthetic input",
+            ok: f.remote_desktop_portal.is_some(),
+            found: f.remote_desktop_portal.map_or_else(
+                || "no RemoteDesktop portal".into(),
+                |v| format!("RemoteDesktop portal v{v}: asks you once a session"),
+            ),
+            fix: "a portal backend with RemoteDesktop: GNOME or KDE (wlroots has none)",
+        });
+        let (all, readable) = f.keyboards;
+        out.push(Check {
+            name: "Kill switch",
+            ok: readable > 0,
+            found: format!("{readable} of {all} keyboards readable"),
+            fix: "sudo usermod -aG input $USER, then log out and back in",
+        });
+    } else {
+        out.push(Check {
+            name: "Screen",
+            ok: x.is_some(),
+            found: match x {
+                Some(x) if x.render => "X11, scaled by XRender".into(),
+                Some(_) => "X11".into(),
+                None => "no X display".into(),
+            },
+            fix: "run opendive in the X session (DISPLAY)",
+        });
+        out.push(Check {
+            name: "Synthetic input",
+            ok: x.is_some_and(|x| x.xtest),
+            found: if x.is_some_and(|x| x.xtest) {
+                "XTEST".into()
+            } else {
+                "no XTEST".into()
+            },
+            fix: "the X server needs its XTEST extension",
+        });
+        let xi = x.and_then(|x| x.xinput);
+        out.push(Check {
+            name: "Kill switch",
+            ok: xi.is_some_and(|v| v >= (2, 1)),
+            found: xi.map_or_else(
+                || "no XInput2".into(),
+                |(a, b)| format!("XInput {a}.{b} raw events"),
+            ),
+            fix: "the X server needs XInput 2.1 or later",
+        });
+    }
+    out.push(Check {
+        name: "Overlay",
+        ok: x.is_some_and(|x| x.shape && x.xinput.is_some()) && f.font.is_some(),
+        found: match (x, &f.font) {
+            (None, _) if wayland => "no XWayland display".into(),
+            (None, _) => "no X display".into(),
+            (Some(x), _) if !x.shape => "no SHAPE extension".into(),
+            (Some(_), None) => "no font".into(),
+            (Some(x), Some(font)) => format!(
+                "{}, {font}",
+                if x.composited {
+                    "translucent window"
+                } else {
+                    "cut-out window (no compositor)"
+                }
+            ),
+        },
+        fix: "an X display (XWayland on Wayland) and a font such as DejaVu Sans",
+    });
+    out.push(Check {
+        name: "Voice audio",
+        ok: f.audio.is_ok(),
+        found: match &f.audio {
+            Ok(s) => format!("{s}; echo cancelling is loaded per voice session"),
+            Err(e) => e.clone(),
+        },
+        fix: "install pulseaudio-utils (pactl, parec, pacat): it works with PipeWire too",
+    });
+    out.push(Check {
+        name: "Secret Service",
+        ok: f.secrets.is_some(),
+        found: f.secrets.unwrap_or("none on the session bus").into(),
+        fix: "install gnome-keyring or KWallet, or set the key in the environment",
+    });
+    out.push(Check {
+        name: "Shell sandbox",
+        ok: f.sandboxed,
+        found: format!(
+            "{}{}",
+            f.sandbox,
+            match f.landlock {
+                Some(true) => "; kernel has Landlock",
+                Some(false) => "; kernel has no Landlock",
+                None => "",
+            }
+        ),
+        fix: "install bubblewrap (bwrap); without it shell commands run unconfined (each still needs your yes)",
+    });
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn facts(display: DisplayKind) -> Facts {
+        Facts {
+            session: Session {
+                display,
+                desktop: Some("GNOME".into()),
+                x11_display: Some(":0".into()),
+            },
+            a11y: Ok(true),
+            screenshot_portal: Some(1),
+            remote_desktop_portal: Some(2),
+            x11: Some(X11Facts {
+                xtest: true,
+                xinput: Some((2, 3)),
+                shape: true,
+                render: true,
+                composited: true,
+            }),
+            keyboards: (2, 0),
+            audio: Ok("PulseAudio (on PipeWire 1.0.5)".into()),
+            secrets: Some("running"),
+            sandbox: "bubblewrap".into(),
+            sandboxed: true,
+            landlock: Some(true),
+            font: Some("DejaVuSans.ttf".into()),
+        }
+    }
+
+    fn check<'a>(c: &'a [Check], name: &str) -> &'a Check {
+        c.iter().find(|c| c.name == name).unwrap()
+    }
+
+    #[test]
+    fn on_x11_the_x_server_answers_for_screen_input_and_the_kill_switch() {
+        let mut f = facts(DisplayKind::X11);
+        let c = judge(&f);
+        assert!(c.iter().all(|c| c.ok), "{c:#?}");
+        assert_eq!(check(&c, "Kill switch").found, "XInput 2.3 raw events");
+        f.x11.as_mut().unwrap().xinput = Some((2, 0));
+        f.x11.as_mut().unwrap().composited = false;
+        let c = judge(&f);
+        assert!(!check(&c, "Kill switch").ok);
+        assert_eq!(
+            check(&c, "Overlay").found,
+            "cut-out window (no compositor), DejaVuSans.ttf"
+        );
+        f.x11 = None;
+        let c = judge(&f);
+        for name in ["Screen", "Synthetic input", "Kill switch", "Overlay"] {
+            assert!(!check(&c, name).ok, "{name}");
+        }
+    }
+
+    #[test]
+    fn on_wayland_the_portals_and_the_input_group_decide() {
+        let mut f = facts(DisplayKind::Wayland);
+        let c = judge(&f);
+        // No keyboard opendive may read: no kill switch, so it will not drive.
+        let k = check(&c, "Kill switch");
+        assert!(!k.ok && k.found == "0 of 2 keyboards readable" && k.fix.contains("input"));
+        f.keyboards = (2, 2);
+        f.remote_desktop_portal = None;
+        let c = judge(&f);
+        assert!(check(&c, "Kill switch").ok);
+        assert!(!check(&c, "Synthetic input").ok && !check(&c, "Screen").ok);
+        f.x11 = None;
+        assert_eq!(check(&judge(&f), "Overlay").found, "no XWayland display");
+    }
+
+    #[test]
+    fn what_is_off_says_how_to_turn_it_on() {
+        let mut f = facts(DisplayKind::X11);
+        f.a11y = Ok(false);
+        f.audio = Err("pactl, parec or pacat is not installed".into());
+        f.secrets = None;
+        f.sandboxed = false;
+        f.sandbox = "nothing".into();
+        f.landlock = Some(false);
+        f.session.display = DisplayKind::None;
+        let c = judge(&f);
+        for name in [
+            "Desktop session",
+            "Accessibility",
+            "Voice audio",
+            "Secret Service",
+            "Shell sandbox",
+        ] {
+            let c = check(&c, name);
+            assert!(!c.ok && !c.fix.is_empty(), "{name}");
+        }
+        assert_eq!(
+            check(&c, "Shell sandbox").found,
+            "nothing; kernel has no Landlock"
+        );
+        assert_eq!(
+            pactl_server("Server String: x\nServer Name: PulseAudio (on PipeWire 1.2.7)\n"),
+            Some("PulseAudio (on PipeWire 1.2.7)".into())
+        );
+        assert_eq!(pactl_server("Server Name:   \n"), None);
+    }
+}

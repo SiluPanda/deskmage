@@ -16,18 +16,26 @@ pub mod mcp;
 pub mod models;
 #[cfg(target_os = "macos")]
 pub mod native;
+#[cfg(target_os = "linux")]
+#[path = "native_linux.rs"]
+pub mod native;
 pub mod playbook;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod session;
 pub mod task;
 pub mod voice;
 
 use opendive_core::action::ExecMode;
 use opendive_core::secret::SecretStore;
 
-/// The OS keychain, read-only, where opendive has one.
+/// The OS keychain, read-only, where opendive has one (macOS: the login
+/// keychain; Linux: the Secret Service).
 pub fn keychain() -> Option<&'static dyn SecretStore> {
     #[cfg(target_os = "macos")]
     return Some(&opendive_platform_macos::keychain::MacKeychain);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    return Some(&opendive_platform_linux::secret::SecretService);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     None
 }
 

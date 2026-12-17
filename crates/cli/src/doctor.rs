@@ -9,8 +9,11 @@ use serde::Serialize;
 pub struct PermissionStatus {
     pub name: &'static str,
     pub granted: bool,
-    /// Where the user grants it.
+    /// Where the user grants it (what to do when it is missing).
     pub grant_in: &'static str,
+    /// What was found, where the backend says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub found: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -75,6 +78,52 @@ const CHROMIUM_BROWSERS: &[(&str, &str)] = &[
     ("Vivaldi", "Vivaldi.app"),
 ];
 
+/// Chromium-family browsers on this machine: apps on macOS, programs on
+/// `PATH` elsewhere.
+fn installed_browsers() -> Vec<&'static str> {
+    if cfg!(target_os = "macos") {
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        return CHROMIUM_BROWSERS
+            .iter()
+            .filter(|(_, app)| {
+                std::path::Path::new("/Applications").join(app).exists()
+                    || home
+                        .as_ref()
+                        .is_some_and(|h| h.join("Applications").join(app).exists())
+            })
+            .map(|(name, _)| *name)
+            .collect();
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let on_path = |exe: &str| {
+        std::env::split_paths(&path)
+            .any(|d| d.join(exe).is_file() || d.join(format!("{exe}.exe")).is_file())
+    };
+    let mut out: Vec<&'static str> = Vec::new();
+    for (name, exes) in CHROMIUM_PROGRAMS {
+        if exes.iter().any(|e| on_path(e)) && !out.contains(name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// Chromium-family browsers by program name, for Linux (and Windows,
+/// where they are on `PATH`).
+const CHROMIUM_PROGRAMS: &[(&str, &[&str])] = &[
+    (
+        "Google Chrome",
+        &["google-chrome", "google-chrome-stable", "chrome"],
+    ),
+    ("Chromium", &["chromium", "chromium-browser"]),
+    (
+        "Microsoft Edge",
+        &["microsoft-edge", "microsoft-edge-stable", "msedge"],
+    ),
+    ("Brave", &["brave-browser", "brave"]),
+    ("Vivaldi", &["vivaldi", "vivaldi-stable"]),
+];
+
 pub fn gather() -> Report {
     gather_with(
         Environment::detect(),
@@ -136,6 +185,7 @@ pub fn gather_with(env: Environment, keys: Vec<KeyStatus>) -> Report {
                 name,
                 granted,
                 grant_in,
+                found: None,
             });
         }
         match system::displays() {
@@ -147,9 +197,30 @@ pub fn gather_with(env: Environment, keys: Vec<KeyStatus>) -> Report {
             notes.push("the sound output is muted: spoken replies will not be heard".into());
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        use opendive_platform_linux::doctor::{Facts, displays as x11_displays, judge};
+        for c in judge(&Facts::gather()) {
+            permissions.push(PermissionStatus {
+                name: c.name,
+                granted: c.ok,
+                grant_in: c.fix,
+                found: Some(c.found),
+            });
+        }
+        displays.extend(x11_displays());
+        if displays.is_empty() {
+            notes.push(
+                "no X display to list the screens: on Wayland the portal shares them when a \
+                 session starts"
+                    .into(),
+            );
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     notes.push("this platform's backend lands in Phase 4; only --sim works here".into());
 
+    #[cfg(target_os = "macos")]
     if permissions.iter().any(|p| !p.granted) {
         notes.push(
             "permissions are granted to the app that launches opendive (e.g. your terminal)".into(),
@@ -162,17 +233,7 @@ pub fn gather_with(env: Environment, keys: Vec<KeyStatus>) -> Report {
             "no 120 Hz panel: the overlay renders at this display's maximum of {max} Hz"
         ));
     }
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    let browsers: Vec<&'static str> = CHROMIUM_BROWSERS
-        .iter()
-        .filter(|(_, app)| {
-            std::path::Path::new("/Applications").join(app).exists()
-                || home
-                    .as_ref()
-                    .is_some_and(|h| h.join("Applications").join(app).exists())
-        })
-        .map(|(name, _)| *name)
-        .collect();
+    let browsers = installed_browsers();
     if browsers.is_empty() {
         notes.push(
             "no Chromium-family browser found: the browser fast path (Phase 1) needs one".into(),
@@ -209,11 +270,15 @@ pub fn render(r: &Report) -> String {
         out.push_str("\npermissions\n");
         for p in &r.permissions {
             let mark = if p.granted { "ok     " } else { "MISSING" };
-            out.push_str(&format!(
-                "  {mark} {:<17}{}\n",
-                p.name,
-                if p.granted { "" } else { p.grant_in }
-            ));
+            let mut detail = p.found.clone().unwrap_or_default();
+            if !p.granted {
+                if !detail.is_empty() {
+                    detail.push_str("; ");
+                }
+                detail.push_str(p.grant_in);
+            }
+            out.push_str(format!("  {mark} {:<17}{detail}", p.name).trim_end());
+            out.push('\n');
         }
     }
     if !r.displays.is_empty() {

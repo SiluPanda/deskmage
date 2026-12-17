@@ -12,16 +12,11 @@
 //! A browser joins only if the user opts in (`--cdp`): opendive attaches
 //! to its remote-debugging endpoint, never to a profile on its own.
 
-use std::future::Future;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use opendive_brain::instant::{Grammar, KeyStyle, Route, Tier0};
 use opendive_brain::task::{Task, TaskConfig, TaskOutcome};
-use opendive_cdp::browser::Browser;
-use opendive_cdp::discovery;
 use opendive_cdp::tabs::BrowserTabs;
 use opendive_core::action::{Batch, ExecMode};
 use opendive_core::decide::DecisionGate;
@@ -47,15 +42,7 @@ use opendive_platform_macos::system::{self, Permissions};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-/// Which browser to attach to over DevTools.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BrowserChoice {
-    /// The first of the usual Chromium browsers found with remote
-    /// debugging on.
-    Auto,
-    /// The browser running on this user-data directory.
-    Profile(PathBuf),
-}
+pub use crate::session::{BrowserChoice, HushSlot, WorkFuture};
 
 #[derive(Clone)]
 pub struct NativeOptions {
@@ -120,31 +107,6 @@ pub struct Native {
     pub hush: HushSlot,
 }
 
-type HushFn = Box<dyn Fn() + Send>;
-
-/// What a single Esc silences. It is called on the event tap's thread the
-/// moment the Esc is seen, before any task hears of it, so it must be
-/// quick and must not block (a voice session's flush is an atomic store).
-#[derive(Clone, Default)]
-pub struct HushSlot(Arc<Mutex<Option<HushFn>>>);
-
-impl HushSlot {
-    pub fn set(&self, hush: impl Fn() + Send + 'static) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hush));
-    }
-
-    pub fn clear(&self) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
-
-    pub fn hush(&self) {
-        if let Some(f) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            f();
-        }
-    }
-}
-
-pub type WorkFuture<T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send>>;
 pub type Work<T> = Box<dyn FnOnce(Native) -> WorkFuture<T> + Send>;
 
 /// Permissions this configuration cannot run without, with where to grant
@@ -356,42 +318,13 @@ pub fn known_browser_profiles(home: &std::path::Path) -> Vec<PathBuf> {
 }
 
 async fn attach_browser(choice: &BrowserChoice) -> Result<Arc<BrowserTabs>, String> {
-    const TIMEOUT: Duration = Duration::from_secs(2);
-    let endpoint = match choice {
-        BrowserChoice::Profile(dir) => discovery::discover(dir, TIMEOUT)
+    crate::session::attach_browser(choice, known_browser_profiles, async |pid| {
+        MacAccessibility::scoped_to(pid)
+            .frontmost()
             .await
-            .map_err(|e| format!("--cdp {}: {e}", dir.display()))?,
-        BrowserChoice::Auto => {
-            let home = std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .ok_or("HOME is not set")?;
-            let mut found = None;
-            for dir in known_browser_profiles(&home) {
-                if let Ok(ep) = discovery::discover(&dir, TIMEOUT).await {
-                    found = Some(ep);
-                    break;
-                }
-            }
-            found.ok_or(
-                "--cdp auto: no Chromium browser has remote debugging on. Turn it on for the \
-                 browser you want opendive to use, or name its user-data directory with --cdp",
-            )?
-        }
-    };
-    let browser = Browser::connect(&endpoint)
-        .await
-        .map_err(|e| format!("DevTools: {e}"))?;
-    let pid = browser.pid().await.map_err(|e| format!("DevTools: {e}"))?;
-    let pid = i32::try_from(pid).map_err(|_| format!("browser pid {pid} is out of range"))?;
-    let app = MacAccessibility::scoped_to(pid)
-        .frontmost()
-        .await
-        .map_err(|e| format!("the browser's app (pid {pid}): {e}"))?;
-    eprintln!(
-        "opendive: attached to {} (pid {pid}) at {}",
-        app.name, endpoint.addr
-    );
-    Ok(Arc::new(BrowserTabs::new(browser, endpoint, app)))
+            .map_err(|e| e.to_string())
+    })
+    .await
 }
 
 fn pill(overlay: &MacOverlay, mode: PillMode, text: impl Into<String>) {

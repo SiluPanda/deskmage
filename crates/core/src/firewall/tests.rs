@@ -808,3 +808,46 @@ proptest! {
         prop_assert_eq!(shell::analyze(&line).tier, RiskTier::Red, "{}", line);
     }
 }
+
+/// The apps a category names are recognised on Linux (executables, Flatpak
+/// and desktop ids) and Windows (executables, any case) as on macOS.
+#[test]
+fn app_categories_cover_linux_and_windows_apps() {
+    use crate::firewall::{AppCategories, Policy};
+    let of = |bundle: &str| AppCategories::of(&app(bundle), &Policy::default());
+    for t in [
+        "com.apple.Terminal",
+        "gnome-terminal-server",
+        "org.kde.konsole",
+        "WindowsTerminal.exe",
+        "PowerShell.exe",
+    ] {
+        assert!(of(t).terminal, "{t}");
+    }
+    for m in [
+        "slack",
+        "org.mozilla.Thunderbird",
+        "OUTLOOK.EXE",
+        "Discord.exe",
+    ] {
+        assert!(of(m).messaging, "{m}");
+    }
+    for c in [
+        "keepassxc",
+        "org.gnome.seahorse.Application",
+        "1Password.exe",
+    ] {
+        assert!(of(c).credential_store, "{c}");
+    }
+    for p in ["polkit-gnome-authentication-agent-1", "consent.exe"] {
+        assert!(of(p).security_prompt, "{p}");
+    }
+    for s in ["gnome-control-center", "regedit.exe"] {
+        assert!(of(s).system_settings, "{s}");
+    }
+    for f in ["com.apple.finder", "org.gnome.Nautilus", "explorer.exe"] {
+        assert!(of(f).file_manager, "{f}");
+    }
+    let plain = of("org.gnome.TextEditor");
+    assert!(!(plain.terminal || plain.messaging || plain.credential_store || plain.file_manager));
+}

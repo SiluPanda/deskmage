@@ -12,6 +12,9 @@ default = []
 # Exposes scripted confirmation gates and recording helpers for tests and the
 # offline benchmark. Never wire these to a model-controlled channel.
 testkit = []
+# The overlay scene and its renderer, for the backends that draw their own
+# overlay window (Linux, Windows).
+overlay = ["dep:tiny-skia", "dep:ab_glyph"]
 
 [dependencies]
 serde = { workspace = true }
@@ -25,6 +28,8 @@ jpeg-encoder = { workspace = true }
 cap-std = { workspace = true }
 regex = { workspace = true }
 process-wrap = { workspace = true, features = ["tokio1", "process-group", "job-object", "kill-on-drop"] }
+tiny-skia = { version = "0.12", optional = true }
+ab_glyph = { version = "0.2", optional = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
