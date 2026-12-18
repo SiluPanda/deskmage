@@ -30,7 +30,7 @@
 //! password field shows (see [`LinuxAccessibility::secure_fields`]).
 //! Semantic actions (press, set value, insert text, focus) are unaffected.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -349,26 +349,86 @@ pub async fn walk(
     max: usize,
     visible_only: bool,
 ) -> PlatformResult<Vec<Walked>> {
-    let mut out: Vec<Walked> = Vec::new();
+    let reach = Reach {
+        max_depth,
+        max,
+        visible_only,
+        probe_beyond: false,
+    };
+    walk_tree(conn, root, reach).await.map(|w| w.nodes)
+}
+
+/// The on-screen objects under `root`, and whether that is all of them:
+/// for finding password fields, where an object that could not be seen
+/// must not pass for one that is not there.
+pub async fn walk_whole(
+    conn: &Connection,
+    root: ObjRef,
+    max_depth: u32,
+    max: usize,
+) -> PlatformResult<Walk> {
+    let reach = Reach {
+        max_depth,
+        max,
+        visible_only: true,
+        probe_beyond: true,
+    };
+    walk_tree(conn, root, reach).await
+}
+
+/// How far a walk goes.
+#[derive(Clone, Copy, Debug)]
+struct Reach {
+    max_depth: u32,
+    max: usize,
+    visible_only: bool,
+    /// Ask the objects at `max_depth` for children too, to know whether
+    /// any were left out.
+    probe_beyond: bool,
+}
+
+/// What a walk saw.
+#[derive(Debug, Default)]
+pub struct Walk {
+    pub nodes: Vec<Walked>,
+    /// The shallowest level (the root's is 0) where objects may be
+    /// missing: cut off by the limits, or one that failed to answer other
+    /// than by being gone. `None`: the walk saw the whole tree.
+    pub missed: Option<u32>,
+}
+
+impl Walk {
+    fn miss(&mut self, level: u32) {
+        self.missed = Some(self.missed.map_or(level, |m| m.min(level)));
+    }
+}
+
+/// Each object is visited once: a tree that leads back into itself ends.
+async fn walk_tree(conn: &Connection, root: ObjRef, reach: Reach) -> PlatformResult<Walk> {
+    let mut walk = Walk::default();
+    let mut seen: HashSet<ObjRef> = HashSet::from([root.clone()]);
     let mut level: Vec<(ObjRef, Option<u32>)> = vec![(root, None)];
     let mut depth = 0u32;
-    while !level.is_empty() && out.len() < max {
-        let expand = depth < max_depth;
+    'walk: while !level.is_empty() {
+        let expand = depth < reach.max_depth;
         let mut next = Vec::new();
         for chunk in level.chunks(IN_FLIGHT) {
+            if walk.nodes.len() >= reach.max {
+                walk.miss(depth);
+                break 'walk;
+            }
             let mut set = JoinSet::new();
             for (i, (obj, parent)) in chunk.iter().cloned().enumerate() {
                 let conn = conn.clone();
                 set.spawn(async move {
                     let info = read_node(&conn, &obj).await;
                     let showing = info.as_ref().is_ok_and(|n| n.states.on_screen());
-                    let kids =
-                        if expand && info.is_ok() && (showing || !visible_only || parent.is_none())
-                        {
-                            children(&conn, &obj).await.unwrap_or_default()
-                        } else {
-                            Vec::new()
-                        };
+                    let open = showing || !reach.visible_only || parent.is_none();
+                    let kids = if info.is_ok() && open && (expand || reach.probe_beyond) {
+                        Some(children(&conn, &obj).await)
+                    } else {
+                        None
+                    };
                     (i, obj, parent, info, kids)
                 });
             }
@@ -378,28 +438,73 @@ pub async fn walk(
                     got.push(r);
                 }
             }
+            if got.len() < chunk.len() {
+                walk.miss(depth);
+            }
             got.sort_by_key(|r| r.0);
             for (_, obj, parent, info, kids) in got {
                 let info = match info {
                     Ok(i) => i,
                     Err(e) if parent.is_none() => return Err(e),
-                    Err(_) => continue,
+                    Err(PlatformError::ElementGone) => continue,
+                    Err(_) => {
+                        walk.miss(depth);
+                        continue;
+                    }
                 };
-                if visible_only && parent.is_some() && !info.states.on_screen() {
+                if reach.visible_only && parent.is_some() && !info.states.on_screen() {
                     continue;
                 }
-                if out.len() >= max {
-                    break;
+                if walk.nodes.len() >= reach.max {
+                    walk.miss(depth);
+                    break 'walk;
                 }
-                let idx = out.len() as u32;
-                out.push(Walked { obj, info, parent });
-                next.extend(kids.into_iter().map(|k| (k, Some(idx))));
+                let idx = walk.nodes.len() as u32;
+                walk.nodes.push(Walked { obj, info, parent });
+                match kids {
+                    None | Some(Err(PlatformError::ElementGone)) => {}
+                    Some(Err(_)) => walk.miss(depth + 1),
+                    Some(Ok(kids)) if !expand => {
+                        if !kids.is_empty() {
+                            walk.miss(depth + 1);
+                        }
+                    }
+                    Some(Ok(kids)) => next.extend(
+                        kids.into_iter()
+                            .filter(|k| seen.insert(k.clone()))
+                            .map(|k| (k, Some(idx))),
+                    ),
+                }
             }
         }
         level = next;
         depth += 1;
     }
-    Ok(out)
+    Ok(walk)
+}
+
+/// Whether `app` shows a window: `Some(true)` if it does, `Some(false)`
+/// if it may (it did not answer), `None` if it shows none.
+async fn app_shown(conn: &Connection, app: &ObjRef) -> Option<bool> {
+    let windows = match children(conn, app).await {
+        Ok(w) => w,
+        Err(PlatformError::ElementGone) => return None,
+        Err(_) => return Some(false),
+    };
+    let mut unknown = false;
+    for w in windows {
+        let showing = async {
+            let role: u32 = call(conn, &w.bus, &w.path, ACCESSIBLE, "GetRole", &()).await?;
+            let st: Vec<u32> = call(conn, &w.bus, &w.path, ACCESSIBLE, "GetState", &()).await?;
+            PlatformResult::Ok(roles::is_window(role) && States::from_words(&st).on_screen())
+        };
+        match showing.await {
+            Ok(true) => return Some(true),
+            Ok(false) | Err(PlatformError::ElementGone) => {}
+            Err(_) => unknown = true,
+        }
+    }
+    unknown.then_some(false)
 }
 
 /// Every app on the registry (their roots).
@@ -1098,39 +1203,83 @@ impl LinuxAccessibility {
     /// With `screen_coords` false (Wayland), extents are not screen
     /// positions: any password field on screen is an error, so no
     /// screenshot is taken while one shows.
+    ///
+    /// An app that cannot be seen in full (too large, or parts of it not
+    /// answering) has its windows masked whole; where those cannot be
+    /// placed either, or on Wayland, or when an app does not answer at
+    /// all, this is an error: no screenshot, rather than one that might
+    /// show a password field.
     pub async fn secure_fields(
         &self,
         region: Rect,
         screen_coords: bool,
     ) -> PlatformResult<Vec<Rect>> {
         let inner = self.inner.clone();
-        let max = inner.max_elements;
+        let (depth, max) = (inner.max_depth, inner.max_elements);
         self.bus
             .run(async move {
                 let conn = inner.conn().await?;
                 let mut set = JoinSet::new();
                 for app in apps(&conn).await? {
                     let conn = conn.clone();
-                    set.spawn(async move { walk(&conn, app, 64, max, true).await });
+                    set.spawn(async move {
+                        let bus = app.bus.clone();
+                        (bus, walk_whole(&conn, app, depth, max).await)
+                    });
                 }
+                let refused = |why: String| {
+                    PlatformError::PermissionDenied(format!(
+                        "{why}; opendive takes no screenshot while it shows"
+                    ))
+                };
                 let mut rects = Vec::new();
                 while let Some(r) = set.join_next().await {
-                    let Ok(Ok(walked)) = r else { continue };
-                    for w in walked.iter().filter(|w| w.info.secure()) {
+                    let (bus, walked) =
+                        r.map_err(|e| PlatformError::Backend(format!("password field walk: {e}")))?;
+                    let walked = match walked {
+                        Ok(w) => w,
+                        // It left the bus, and the screen, meanwhile.
+                        Err(PlatformError::ElementGone) => continue,
+                        Err(e) => {
+                            return Err(refused(format!(
+                                "the app at {bus} on the accessibility bus does not answer ({e}), \
+                                 so a password field of its may be on screen"
+                            )));
+                        }
+                    };
+                    for w in walked.nodes.iter().filter(|w| w.info.secure()) {
                         if !screen_coords {
-                            return Err(PlatformError::PermissionDenied(
-                                "a password field is on screen and Wayland does not say where; \
-                                 opendive takes no screenshot while it shows"
+                            return Err(refused(
+                                "a password field is on screen and Wayland does not say where"
                                     .into(),
                             ));
                         }
                         let Some(r) = w.info.extents else {
-                            return Err(PlatformError::PermissionDenied(
-                                "a password field is on screen but its app does not say where; \
-                                 opendive takes no screenshot while it shows"
+                            return Err(refused(
+                                "a password field is on screen but its app does not say where"
                                     .into(),
                             ));
                         };
+                        if r.intersects(&region) {
+                            rects.push(r);
+                        }
+                    }
+                    let Some(missed) = walked.missed else {
+                        continue;
+                    };
+                    // The app's windows (the walk's first level) all
+                    // known: mask them whole.
+                    let unseen = || {
+                        refused(format!(
+                            "the app at {bus} could not be read in full (too large, or not \
+                             answering), so a password field of its may be on screen"
+                        ))
+                    };
+                    if !screen_coords || missed < 2 {
+                        return Err(unseen());
+                    }
+                    for w in walked.nodes.iter().filter(|w| w.parent == Some(0)) {
+                        let r = w.info.extents.ok_or_else(unseen)?;
                         if r.intersects(&region) {
                             rects.push(r);
                         }
@@ -1144,6 +1293,8 @@ impl LinuxAccessibility {
     /// The apps with a window on screen (showing, not minimized), by
     /// identity and by name. Where windows cannot be located (Wayland),
     /// a screenshot is refused while a credential store is among them.
+    /// An app that does not say whether it shows a window counts as
+    /// showing one; one that cannot be named either is an error.
     pub async fn showing_apps(&self) -> PlatformResult<Vec<String>> {
         let inner = self.inner.clone();
         self.bus
@@ -1153,33 +1304,26 @@ impl LinuxAccessibility {
                 for app in apps(&conn).await? {
                     let conn = conn.clone();
                     set.spawn(async move {
-                        for w in children(&conn, &app).await.unwrap_or_default() {
-                            let showing = async {
-                                let role: u32 =
-                                    call(&conn, &w.bus, &w.path, ACCESSIBLE, "GetRole", &())
-                                        .await?;
-                                let st: Vec<u32> =
-                                    call(&conn, &w.bus, &w.path, ACCESSIBLE, "GetState", &())
-                                        .await?;
-                                PlatformResult::Ok(
-                                    roles::is_window(role) && States::from_words(&st).on_screen(),
-                                )
-                            };
-                            if showing.await.unwrap_or(false) {
-                                return Some(app.bus);
-                            }
-                        }
-                        None
+                        let shown = app_shown(&conn, &app).await;
+                        shown.map(|known| (app.bus, known))
                     });
                 }
                 let mut out = Vec::new();
                 while let Some(r) = set.join_next().await {
-                    if let Ok(Some(bus)) = r {
-                        let a = inner.app(&conn, &bus).await;
-                        out.extend(a.identity);
-                        if !a.name.is_empty() {
-                            out.push(a.name);
-                        }
+                    let r =
+                        r.map_err(|e| PlatformError::Backend(format!("listing the apps: {e}")))?;
+                    let Some((bus, known)) = r else { continue };
+                    let a = inner.app(&conn, &bus).await;
+                    if !known && a.identity.is_none() && a.name.is_empty() {
+                        return Err(PlatformError::PermissionDenied(format!(
+                            "the app at {bus} on the accessibility bus does not answer and \
+                             cannot be named, so it may be a password manager; opendive takes \
+                             no screenshot while it shows"
+                        )));
+                    }
+                    out.extend(a.identity);
+                    if !a.name.is_empty() {
+                        out.push(a.name);
                     }
                 }
                 Ok(out)

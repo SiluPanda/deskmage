@@ -116,6 +116,17 @@ jobs:
         if: runner.os == 'Linux'
         run: shellcheck --severity=warning scripts/*.sh
 
+      # OPENDIVE_SIGN's hook, under PowerShell 7 and Windows PowerShell 5.1
+      # (package-windows.ps1 runs under either): a path with $, ` and ' in it
+      # reaches the signing command whole, and nothing in it runs.
+      - name: Test the signing hook
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          scripts/test-sign-hook.ps1
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-sign-hook.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Test
         shell: bash
         env:

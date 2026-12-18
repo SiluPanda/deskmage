@@ -14,8 +14,16 @@
 //! On Wayland the window goes through XWayland, which GNOME, KDE and the
 //! wlroots desktops run for X programs. The wlr layer-shell protocol is
 //! not used (GNOME does not offer it); without XWayland there is no
-//! overlay, and the review card, which needs one, fails closed.
+//! overlay, and the review card, which needs one, fails closed. There,
+//! every click reaches XWayland from the compositor's one device, the
+//! user's and a program's (the desktop portal's) alike, so XInput2 cannot
+//! tell them apart: a click on the card counts only if the kernel heard a
+//! physical press with it (read from its event devices, as Esc Esc is),
+//! and no other click came with it ([`Pairing`]). The overlay is laid out
+//! in the desktop's logical coordinates, which the portal's input uses,
+//! even where XWayland's pixels are finer (a scaled display).
 
+use std::collections::VecDeque;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,6 +35,7 @@ use opendive_core::geometry::{IRect, Rect};
 use opendive_core::overlay::{Click, Font, Scene};
 use opendive_core::platform::{
     OverlayCommand, PlatformError, PlatformOverlay, PlatformResult, ReviewDecision, ReviewHandler,
+    StreamHandle,
 };
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::Event;
@@ -36,7 +45,7 @@ use x11rb::protocol::xproto::{self, ConnectionExt as _};
 use x11rb::rust_connection::RustConnection;
 
 use crate::capture::{atom, connect_display, x_err, x11_displays};
-use crate::input::watch::xtest_devices;
+use crate::input::watch::{watch_evdev_presses, xtest_devices};
 
 const CONN: Token = Token(0);
 const WAKE: Token = Token(1);
@@ -57,6 +66,8 @@ struct Shared {
     resume: Mutex<Vec<ResumeHandler>>,
     waker: Waker,
     stop: AtomicBool,
+    /// On XWayland: clicks wait for a physical press to pair with.
+    pairing: Option<Mutex<Pairing>>,
 }
 
 impl Shared {
@@ -65,6 +76,77 @@ impl Shared {
             let mut d = self.dirty.lock().unwrap();
             *d = Some(d.map_or(r, |d| d.union(&r)));
         }
+    }
+}
+
+/// Clicks on the overlay paired with the physical presses the kernel
+/// heard, where the display server cannot say whose a click is. A click
+/// counts once [`Pairing::WINDOW`] has passed after it, if a press came
+/// within that time of it, before or after, and no other click did: a
+/// program's click alone has no press, and one racing the user's leaves
+/// two clicks to one press, so neither counts. (A program's click on the
+/// card just as the user clicks elsewhere is not told apart.)
+#[derive(Debug, Default)]
+pub struct Pairing {
+    /// Clicks waiting for their verdict: where (surface pixels) and when.
+    waiting: VecDeque<(f64, f64, Instant)>,
+    /// When recent clicks and presses came.
+    clicks: VecDeque<Instant>,
+    presses: VecDeque<Instant>,
+}
+
+impl Pairing {
+    pub const WINDOW: Duration = Duration::from_millis(400);
+    /// Enough for any honest burst of clicks and presses.
+    const KEEP: usize = 64;
+
+    pub fn click(&mut self, x: f64, y: f64, at: Instant) {
+        self.waiting.push_back((x, y, at));
+        self.clicks.push_back(at);
+        if self.waiting.len() > Self::KEEP {
+            self.waiting.pop_front();
+        }
+        if self.clicks.len() > Self::KEEP {
+            self.clicks.pop_front();
+        }
+    }
+
+    pub fn press(&mut self, at: Instant) {
+        self.presses.push_back(at);
+        if self.presses.len() > Self::KEEP {
+            self.presses.pop_front();
+        }
+    }
+
+    /// The clicks that count, in order, among those whose time is up.
+    pub fn due(&mut self, now: Instant) -> Vec<(f64, f64, Instant)> {
+        let near = |a: Instant, b: Instant| a.max(b) - a.min(b) <= Self::WINDOW;
+        let mut out = Vec::new();
+        while let Some(&(x, y, at)) = self.waiting.front() {
+            if now < at + Self::WINDOW {
+                break;
+            }
+            self.waiting.pop_front();
+            let clicks = self.clicks.iter().filter(|&&t| near(t, at)).count();
+            let pressed = self.presses.iter().any(|&t| near(t, at));
+            if clicks == 1 && pressed {
+                // Its presses prove no other click.
+                self.presses.retain(|&t| !near(t, at));
+                out.push((x, y, at));
+            }
+        }
+        // What no click still waiting (nor any to come) can pair with.
+        let oldest = self.waiting.front().map_or(now, |w| w.2.min(now));
+        if let Some(horizon) = oldest.checked_sub(Self::WINDOW * 2) {
+            self.clicks.retain(|&t| t >= horizon);
+            self.presses.retain(|&t| t >= horizon);
+        }
+        out
+    }
+
+    /// When the next verdict is due.
+    pub fn next_due(&self) -> Option<Instant> {
+        self.waiting.front().map(|w| w.2 + Self::WINDOW)
     }
 }
 
@@ -87,6 +169,8 @@ pub struct X11Overlay {
     shared: Arc<Shared>,
     thread: Option<std::thread::JoinHandle<()>>,
     window: u32,
+    /// On XWayland, the kernel's pointing devices, heard for presses.
+    presses: Mutex<Option<StreamHandle>>,
 }
 
 impl X11Overlay {
@@ -102,30 +186,81 @@ impl X11Overlay {
         Self::over(conn, screen, font)
     }
 
+    /// On Wayland, through XWayland: laid out in the desktop's logical
+    /// coordinates (`logical`: its displays' frames, as the portal gives
+    /// them), and a click on the card counts only with a physical press
+    /// heard on the kernel's pointing devices. Refused where they cannot
+    /// be read: no card can then be decided.
+    pub fn on_xwayland(logical: &[Rect]) -> PlatformResult<Self> {
+        let font = Font::system().ok_or_else(|| {
+            PlatformError::Unsupported(
+                "no font for the overlay: install DejaVu, Noto or Liberation fonts".into(),
+            )
+        })?;
+        let (conn, screen) = connect_display()?;
+        let s = &conn.setup().roots[screen];
+        let scale = xwayland_scale((s.width_in_pixels, s.height_in_pixels), logical);
+        let ov = Self::paired(conn, screen, font, scale)?;
+        let shared = Arc::downgrade(&ov.shared);
+        let heard = watch_evdev_presses(Box::new(move || {
+            if let Some(s) = shared.upgrade() {
+                s.press(Instant::now());
+            }
+        }))?;
+        *ov.presses.lock().unwrap() = Some(heard);
+        Ok(ov)
+    }
+
+    /// The X11 overlay.
     pub fn over(conn: RustConnection, screen: usize, font: Font) -> PlatformResult<Self> {
+        Self::build(conn, screen, font, 1.0, false)
+    }
+
+    /// The XWayland overlay, `scale` pixels to a point, its card's clicks
+    /// paired with the presses given to [`X11Overlay::press`].
+    pub fn paired(
+        conn: RustConnection,
+        screen: usize,
+        font: Font,
+        scale: f64,
+    ) -> PlatformResult<Self> {
+        Self::build(conn, screen, font, scale, true)
+    }
+
+    fn build(
+        conn: RustConnection,
+        screen: usize,
+        font: Font,
+        scale: f64,
+        paired: bool,
+    ) -> PlatformResult<Self> {
         let w = create(&conn, screen)?;
         let s = &conn.setup().roots[screen];
         let surface = Rect::new(
             0.0,
             0.0,
-            f64::from(s.width_in_pixels),
-            f64::from(s.height_in_pixels),
+            f64::from(s.width_in_pixels) / scale,
+            f64::from(s.height_in_pixels) / scale,
         );
         let screens = x11_displays(&conn, screen)?
             .into_iter()
-            .map(|d| d.frame)
+            .map(|d| {
+                let f = d.frame;
+                Rect::new(f.x / scale, f.y / scale, f.w / scale, f.h / scale)
+            })
             .collect();
         let io = |e: std::io::Error| PlatformError::Backend(format!("overlay: {e}"));
         let poll = Poll::new().map_err(io)?;
         let waker = Waker::new(poll.registry(), WAKE).map_err(io)?;
         let shared = Arc::new(Shared {
-            scene: Mutex::new(Scene::new(surface, 1.0, screens)),
+            scene: Mutex::new(Scene::new(surface, scale, screens)),
             font,
             dirty: Mutex::new(None),
             handlers: Mutex::new(Vec::new()),
             resume: Mutex::new(Vec::new()),
             waker,
             stop: AtomicBool::new(false),
+            pairing: paired.then(|| Mutex::new(Pairing::default())),
         });
         let window = w.id;
         let s2 = shared.clone();
@@ -137,7 +272,13 @@ impl X11Overlay {
             shared,
             thread: Some(thread),
             window,
+            presses: Mutex::new(None),
         })
+    }
+
+    /// A physical press the kernel heard, now (on XWayland).
+    pub fn press(&self) {
+        self.shared.press(Instant::now());
     }
 
     /// The overlay's window.
@@ -159,8 +300,38 @@ impl X11Overlay {
     }
 }
 
+impl Shared {
+    fn press(&self, at: Instant) {
+        if let Some(p) = &self.pairing {
+            p.lock().unwrap().press(at);
+        }
+    }
+}
+
+/// XWayland's pixels to a logical point: its screen's width over the
+/// logical desktop's (the portal's displays), 1 where they agree or
+/// either is unknown.
+pub fn xwayland_scale(pixels: (u16, u16), logical: &[Rect]) -> f64 {
+    let Some(extent) = logical.iter().copied().reduce(|a, b| a.union(&b)) else {
+        return 1.0;
+    };
+    if extent.max_x() <= 0.0 || pixels.0 == 0 {
+        return 1.0;
+    }
+    let s = f64::from(pixels.0) / extent.max_x();
+    if (s - 1.0).abs() < 0.01 || !(0.25..=8.0).contains(&s) {
+        1.0
+    } else {
+        s
+    }
+}
+
 impl Drop for X11Overlay {
     fn drop(&mut self) {
+        self.presses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         self.shared.stop.store(true, Ordering::SeqCst);
         let _ = self.shared.waker.wake();
         if let Some(t) = self.thread.take() {
@@ -339,37 +510,26 @@ fn fp1616(v: i32) -> f64 {
 fn events(conn: &RustConnection, w: &Window, shared: &Shared) -> bool {
     loop {
         match conn.poll_for_event() {
-            Ok(Some(Event::Expose(e))) => shared.mark(Some(Rect::new(
-                f64::from(e.x),
-                f64::from(e.y),
-                f64::from(e.width),
-                f64::from(e.height),
-            ))),
+            Ok(Some(Event::Expose(e))) => {
+                // Pixels, to the scene's points.
+                let r = {
+                    let scene = shared.scene.lock().unwrap();
+                    let (x, y) = (f64::from(e.x), f64::from(e.y));
+                    let a = scene.to_point(x, y);
+                    let b = scene.to_point(x + f64::from(e.width), y + f64::from(e.height));
+                    Rect::new(a.x, a.y, b.x - a.x, b.y - a.y)
+                };
+                shared.mark(Some(r));
+            }
             Ok(Some(Event::XinputButtonPress(e))) if e.event == w.id && e.detail == 1 => {
                 // Synthetic input is never a decision about the card.
                 if w.xtest.contains(&e.sourceid) {
                     continue;
                 }
-                let decided = {
-                    let mut scene = shared.scene.lock().unwrap();
-                    let at = scene.to_point(fp1616(e.event_x), fp1616(e.event_y));
-                    scene.click(at, Instant::now())
-                };
-                match decided {
-                    Some((Click::Review(d), gone)) => {
-                        shared.mark(Some(gone));
-                        let handlers = shared.handlers.lock().unwrap().clone();
-                        for h in handlers {
-                            h(d);
-                        }
-                    }
-                    Some((Click::Resume, _)) => {
-                        let handlers = shared.resume.lock().unwrap().clone();
-                        for h in handlers {
-                            h();
-                        }
-                    }
-                    None => {}
+                let (x, y, now) = (fp1616(e.event_x), fp1616(e.event_y), Instant::now());
+                match &shared.pairing {
+                    Some(p) => p.lock().unwrap().click(x, y, now),
+                    None => click(shared, x, y, now),
                 }
             }
             Ok(Some(_)) => {}
@@ -377,6 +537,44 @@ fn events(conn: &RustConnection, w: &Window, shared: &Shared) -> bool {
             Err(_) => return false,
         }
     }
+}
+
+/// A click that counts, at surface pixel (`x`, `y`), made at `at`.
+fn click(shared: &Shared, x: f64, y: f64, at: Instant) {
+    let decided = {
+        let mut scene = shared.scene.lock().unwrap();
+        let p = scene.to_point(x, y);
+        scene.click(p, at)
+    };
+    match decided {
+        Some((Click::Review(d), gone)) => {
+            shared.mark(Some(gone));
+            let handlers = shared.handlers.lock().unwrap().clone();
+            for h in handlers {
+                h(d);
+            }
+        }
+        Some((Click::Resume, _)) => {
+            let handlers = shared.resume.lock().unwrap().clone();
+            for h in handlers {
+                h();
+            }
+        }
+        None => {}
+    }
+}
+
+/// The paired clicks whose time is up (XWayland); when the next is due.
+fn paired_clicks(shared: &Shared, now: Instant) -> Option<Instant> {
+    let p = shared.pairing.as_ref()?;
+    let (due, next) = {
+        let mut p = p.lock().unwrap();
+        (p.due(now), p.next_due())
+    };
+    for (x, y, at) in due {
+        click(shared, x, y, at);
+    }
+    next
 }
 
 fn run(conn: RustConnection, w: Window, mut poll: Poll, shared: Arc<Shared>) {
@@ -420,7 +618,13 @@ fn run(conn: RustConnection, w: Window, mut poll: Poll, shared: Arc<Shared>) {
         if !events(&conn, &w, &shared) {
             break;
         }
-        let timeout = (busy || shared.dirty.lock().unwrap().is_some()).then_some(FRAME);
+        let verdict = paired_clicks(&shared, Instant::now());
+        let frame = (busy || shared.dirty.lock().unwrap().is_some()).then_some(FRAME);
+        let verdict = verdict.map(|t| t.saturating_duration_since(Instant::now()));
+        let timeout = match (frame, verdict) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         if let Err(e) = poll.poll(&mut out, timeout)
             && e.kind() != std::io::ErrorKind::Interrupted
         {
@@ -777,6 +981,137 @@ mod tests {
         let r = pill(&ov, PillMode::Act, "Working");
         assert!(ov.guard_rects().is_empty());
         fake.wait_for("clicks to pass through", |s| !s.shaped(2, at(r).0, at(r).1));
+    }
+
+    /// A click counts with a physical press near it, before or after, and
+    /// no other click near it; each press proves one click.
+    #[test]
+    fn a_click_counts_only_with_a_press_of_its_own() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        assert_eq!(Pairing::WINDOW, Duration::from_millis(400));
+        let mut p = Pairing::default();
+        // No press: a program's click.
+        p.click(1.0, 1.0, ms(0));
+        assert_eq!(p.next_due(), Some(ms(400)));
+        assert!(p.due(ms(399)).is_empty());
+        assert_eq!(p.next_due(), Some(ms(400)));
+        assert!(p.due(ms(400)).is_empty());
+        assert_eq!(p.next_due(), None);
+        // The press heard before the click, or after it.
+        p.press(ms(1000));
+        p.click(2.0, 2.0, ms(1100));
+        p.click(3.0, 3.0, ms(2000));
+        p.press(ms(2350));
+        assert_eq!(p.due(ms(1499)), []);
+        assert_eq!(
+            p.due(ms(2400)),
+            [(2.0, 2.0, ms(1100)), (3.0, 3.0, ms(2000))]
+        );
+        // Too far apart.
+        p.press(ms(3000));
+        p.click(4.0, 4.0, ms(3401));
+        assert!(p.due(ms(5000)).is_empty());
+        // Two clicks to one press: a program's raced the user's.
+        p.press(ms(6000));
+        p.click(5.0, 5.0, ms(6010));
+        p.click(6.0, 6.0, ms(6200));
+        assert!(p.due(ms(7000)).is_empty());
+        // A press proves one click: the next one near it has none left.
+        p.click(7.0, 7.0, ms(7700));
+        p.press(ms(8000));
+        p.click(8.0, 8.0, ms(8300));
+        assert_eq!(p.due(ms(8100)), [(7.0, 7.0, ms(7700))]);
+        assert!(p.due(ms(8700)).is_empty());
+        assert_eq!(p.next_due(), None);
+    }
+
+    #[test]
+    fn xwaylands_pixels_are_scaled_to_the_portals_points() {
+        let one = [Rect::new(0.0, 0.0, 1440.0, 900.0)];
+        assert_eq!(xwayland_scale((2880, 1800), &one), 2.0);
+        assert_eq!(xwayland_scale((1440, 900), &one), 1.0);
+        let two = [
+            Rect::new(0.0, 0.0, 1440.0, 900.0),
+            Rect::new(1440.0, 0.0, 1280.0, 1024.0),
+        ];
+        assert_eq!(xwayland_scale((4080, 2048), &two), 1.5);
+        assert_eq!(xwayland_scale((1920, 1080), &[]), 1.0);
+        assert_eq!(xwayland_scale((0, 0), &one), 1.0);
+    }
+
+    /// On XWayland, a program's click through the portal comes from the
+    /// user's device: only a click with a physical press decides, and
+    /// the card is laid out in the portal's points.
+    #[test]
+    fn on_xwayland_only_a_click_with_a_physical_press_decides() {
+        let mut st = State::default();
+        st.cm_owner = 0x77;
+        st.devices = vec![
+            (4, "Virtual core XTEST pointer".into()),
+            (9, "xwayland-pointer:13".into()),
+        ];
+        let (fake, conn) = FakeX::start(st);
+        let ov = X11Overlay::paired(conn, 0, font(), 2.0).unwrap();
+        ov.shared.scene.lock().unwrap().set_dwell(Duration::ZERO);
+        let (tx, rx) = std::sync::mpsc::channel();
+        ov.on_review(Box::new(move |d| {
+            let _ = tx.send(d);
+        }))
+        .unwrap();
+        let card = ReviewCard {
+            request_id: 5,
+            title: "Send the email?".into(),
+            detail: "To 3 people".into(),
+            target: None,
+        };
+        ov.apply(OverlayCommand::Review { card: Some(card) })
+            .unwrap();
+        let c = ov.shared.scene.lock().unwrap().card().unwrap().clone();
+        // In points: half XWayland's pixels.
+        assert_eq!(ov.guard_rects(), [c.frame]);
+        assert!(c.frame.max_x() <= f64::from(crate::x11fake::WIDTH) / 2.0);
+        let px = |r: Rect| ((r.center().x * 2.0) as i16, (r.center().y * 2.0) as i16);
+        let (go, stop) = (px(c.proceed), px(c.cancel));
+        fake.wait_for("the card to take clicks", |s| s.shaped(2, go.0, go.1));
+        // Read by the overlay's thread once an exposure sent after it is
+        // painted.
+        let synced = |n: u16| {
+            fake.expose(ov.window(), n, n, 1, 1);
+            fake.wait_for("the overlay to catch up", |s| {
+                s.log.contains(&format!("PutImage {n} {n} 1x1"))
+            });
+        };
+        // A click with no press: no decision, once its time is up.
+        fake.xi_button(ov.window(), go.0, go.1, 9);
+        synced(1);
+        let waiting = || {
+            ov.shared
+                .pairing
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .next_due()
+        };
+        assert!(waiting().is_some());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while waiting().is_some() {
+            assert!(Instant::now() < deadline, "no verdict on the click");
+            if let Ok(d) = rx.recv_timeout(Duration::from_millis(20)) {
+                panic!("a click with no press decided: {d:?}");
+            }
+        }
+        synced(2);
+        assert!(rx.try_recv().is_err());
+        // The user's: a press, and its click.
+        ov.press();
+        fake.xi_button(ov.window(), stop.0, stop.1, 9);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)),
+            Ok(ReviewDecision::Cancel(5))
+        );
+        assert!(ov.guard_rects().is_empty());
     }
 
     #[test]

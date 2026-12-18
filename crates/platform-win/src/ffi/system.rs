@@ -7,7 +7,10 @@ use std::sync::OnceLock;
 
 use opendive_core::snapshot::AppContext;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM};
-use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid, TOKEN_ELEVATION,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevation, TokenIntegrityLevel,
+};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
 };
@@ -121,6 +124,61 @@ pub fn process_exe(pid: i32) -> Option<String> {
         ok.ok()?;
         let path = String::from_utf16_lossy(&buf[..len as usize]);
         path.rsplit(['\\', '/']).next().map(str::to_string)
+    }
+}
+
+/// A process's mandatory integrity level: its token label's last RID
+/// (0x2000 medium, 0x3000 high, 0x4000 system). `None` when it cannot be
+/// read.
+pub fn integrity_level(pid: i32) -> Option<u32> {
+    let pid = u32::try_from(pid).ok().filter(|p| *p != 0)?;
+    // SAFETY: a limited-query handle (enough for its token), closed on
+    // every path.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let level = token_integrity(h);
+        let _ = CloseHandle(h);
+        level
+    }
+}
+
+/// This process's integrity level.
+pub fn own_integrity_level() -> Option<u32> {
+    // SAFETY: this process's pseudo-handle, which needs no closing.
+    token_integrity(unsafe { GetCurrentProcess() })
+}
+
+fn token_integrity(process: HANDLE) -> Option<u32> {
+    // SAFETY: the token is closed on every path; its label is read into an
+    // 8-byte-aligned buffer of the size asked for, used only once a whole
+    // label is in it; its SID, inside that live buffer, is checked valid
+    // before its sub-authority count and then its last sub-authority are read.
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
+        let mut len = 0u32;
+        let _ = GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut len);
+        let mut buf = vec![0u64; (len as usize).div_ceil(8).max(1)];
+        let got = GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            Some(buf.as_mut_ptr().cast()),
+            (buf.len() * 8) as u32,
+            &mut len,
+        );
+        let _ = CloseHandle(token);
+        got.ok()?;
+        if (len as usize) < size_of::<TOKEN_MANDATORY_LABEL>() {
+            return None;
+        }
+        let label = &*buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>();
+        let sid = label.Label.Sid;
+        if sid.is_invalid() || !IsValidSid(sid).as_bool() {
+            return None;
+        }
+        let count = GetSidSubAuthorityCount(sid).as_ref().copied()?;
+        let last = u32::from(count.checked_sub(1)?);
+        GetSidSubAuthority(sid, last).as_ref().copied()
     }
 }
 

@@ -259,14 +259,7 @@ impl FakeX {
 
     /// The server's keyboard map changed (a layout switch).
     pub fn mapping_changed(&self) {
-        let e = xproto::MappingNotifyEvent {
-            response_type: xproto::MAPPING_NOTIFY_EVENT,
-            sequence: 0,
-            request: xproto::Mapping::KEYBOARD,
-            first_keycode: MIN_KEYCODE,
-            count: MAX_KEYCODE - MIN_KEYCODE,
-        };
-        self.send(<[u8; 32]>::from(e).to_vec());
+        self.send(mapping_notify());
     }
 
     /// An XInput2 raw key event (13 press, 14 release) from `source`.
@@ -515,11 +508,15 @@ fn serve(
         };
         let n = seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         let mut st = state.lock().unwrap();
+        // As a real server does, a changed keyboard map is announced, to
+        // the client that changed it too.
+        let mut remapped = false;
         let reply = match Request::parse(header, &body, &mut Vec::new(), &Ext) {
             Ok(r) => {
                 if matches!(r, Request::DamageCreate(_)) {
                     st.damage_to = Some((writer.clone(), seq.clone()));
                 }
+                remapped = matches!(r, Request::ChangeKeyboardMapping(_));
                 answer(&mut st, r, n)
             }
             Err(e) => {
@@ -535,7 +532,22 @@ fn serve(
                 return;
             }
         }
+        if remapped {
+            send_to(&(writer.clone(), seq.clone()), mapping_notify());
+        }
     }
+}
+
+/// The event a server sends every client when its keyboard map changes.
+fn mapping_notify() -> Vec<u8> {
+    let e = xproto::MappingNotifyEvent {
+        response_type: xproto::MAPPING_NOTIFY_EVENT,
+        sequence: 0,
+        request: xproto::Mapping::KEYBOARD,
+        first_keycode: MIN_KEYCODE,
+        count: MAX_KEYCODE - MIN_KEYCODE,
+    };
+    <[u8; 32]>::from(e).to_vec()
 }
 
 fn error(seq: u16, major: u8, minor: u8) -> Vec<u8> {

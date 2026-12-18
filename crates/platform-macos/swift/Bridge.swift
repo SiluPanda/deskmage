@@ -181,7 +181,7 @@ private typealias SetWindowLocation = @convention(c) (CGEvent, CGPoint) -> Void
 
 /// `CGEventSetWindowLocation` (private, resolved at run time): the
 /// window-relative, top-left-origin point AppKit hit-tests with.
-nonisolated(unsafe) private let setWindowLocation: SetWindowLocation? = {
+private let setWindowLocation: SetWindowLocation? = {
     guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGEventSetWindowLocation") else { return nil }
     return unsafeBitCast(sym, to: SetWindowLocation.self)
 }()

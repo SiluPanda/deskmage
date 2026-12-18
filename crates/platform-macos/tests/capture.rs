@@ -93,6 +93,60 @@ async fn secure_field_pixels_are_black_even_with_an_empty_caller_mask() {
     );
 }
 
+/// The pixels of `frame` every `step` points across `r` (global points).
+fn samples(frame: &opendive_core::privacy::MaskedFrame, r: Rect, step: f64) -> Vec<[u8; 4]> {
+    let region = frame.region();
+    let (sx, sy) = (
+        f64::from(frame.width()) / region.w,
+        f64::from(frame.height()) / region.h,
+    );
+    let mut out = Vec::new();
+    let mut y = r.y;
+    while y < r.y + r.h {
+        let mut x = r.x;
+        while x < r.x + r.w {
+            let px = ((x - region.x) * sx) as u32;
+            let py = ((y - region.y) * sy) as u32;
+            out.push(frame.pixel(px, py).try_into().unwrap());
+            x += step;
+        }
+        y += step;
+    }
+    out
+}
+
+/// More accessibility elements than the secure-field walk reads stand
+/// between it and the password field (the walk is depth-first, and the
+/// fixture's crowd comes after every other control). Unable to see the
+/// whole window, it masks the window whole: the field never shows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secure_field_beyond_the_walks_reach_is_still_black() {
+    if skip_desktop_test() {
+        return;
+    }
+    let mut f = Fixture::launch(300.0, 80.0, &["--no-banner", "--crowd", "6500"]).unwrap();
+    f.send("set-password hunter2-correct-horse");
+    assert!(
+        f.expect(|l| l.starts_with("event value Password"), WAIT)
+            .is_some()
+    );
+    let cap = MacCapture::window_only(f.window_id);
+    let started = Instant::now();
+    let frame = cap
+        .screenshot(f.frame, &SecureFieldMask::new())
+        .await
+        .expect("Screen Recording is granted");
+    eprintln!("walked the crowd in {:?}", started.elapsed());
+    let black = |r: Rect| {
+        samples(&frame, inner(r, 1.0), 1.0)
+            .iter()
+            .all(|p| *p == [0, 0, 0, 255])
+    };
+    assert!(black(f.secure), "the password field shows");
+    // Masked as a whole: the caption too.
+    assert!(black(f.caption), "the window was not masked whole");
+}
+
 /// A capture of one window shows that window alone, so only its own app's
 /// secure fields are looked up, even when another app's secure field lies
 /// in the same region. A window that is gone stops the capture.

@@ -89,6 +89,8 @@ private let cardButtons = Locked<(rects: [CGRect], window: Int, frame: CGRect)>(
 private let statusPresent = Locked(false)
 /// The main screen's canvas window (tests screenshot what was drawn).
 private let canvasWindow = Locked(0)
+/// Observers and handlers the overlay has registered and not yet removed.
+private let registrations = Locked(0)
 
 // MARK: - Geometry
 
@@ -394,6 +396,9 @@ final class KeyablePanel: NSPanel {
     var armed = false
     private var generation = 0
     var spotlight: CAShapeLayer?
+    /// What the shown card points at, to lay it out again when the screens
+    /// change.
+    private var target: CGRect?
     static let size = NSSize(width: 380, height: 168)
     static let dwell = 0.35
 
@@ -454,11 +459,46 @@ final class KeyablePanel: NSPanel {
     func show(id: UInt64, titleText: String, detailText: String, target: CGRect?, canvases: [Canvas]) {
         hide()
         generation += 1
-        let gen = generation
         requestId = id
         armed = false
         title.stringValue = titleText
         detail.stringValue = detailText
+        self.target = target
+        place(canvases: canvases)
+        notify(.reviewShown, id)
+        armAfterDwell(id)
+    }
+
+    /// The screens changed and the canvases were rebuilt (the spotlight's
+    /// with them): lay a shown card out again on the new ones, its guard
+    /// and button rects included, and arm it again only after another
+    /// dwell, as it may have moved under the pointer.
+    func relayout(canvases: [Canvas]) {
+        guard let id = requestId else { return }
+        generation += 1
+        armed = false
+        spotlight?.removeFromSuperlayer()
+        spotlight = nil
+        place(canvases: canvases)
+        armAfterDwell(id)
+    }
+
+    private func armAfterDwell(_ id: UInt64) {
+        let gen = generation
+        // Arm after a dwell: a click already in flight when the card
+        // appears must not count as a decision about it.
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.dwell) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.generation == gen, self.requestId == id else { return }
+                self.armed = true
+                notify(.reviewArmed, id)
+            }
+        }
+    }
+
+    /// Put the card (and the spotlight on its target) on `canvases`, and
+    /// publish where it is.
+    private func place(canvases: [Canvas]) {
         let screen = canvases.first(where: { c in
             target.map { c.contains(CGPoint(x: $0.midX, y: $0.midY)) } ?? false
         }) ?? canvases.first
@@ -506,22 +546,13 @@ final class KeyablePanel: NSPanel {
             return toCG(self.panel.convertToScreen(inWindow))
         }
         cardButtons.with { $0 = ([toCGButton(proceed), toCGButton(cancel)], panel.windowNumber, toCG(panel.frame)) }
-        notify(.reviewShown, id)
-        // Arm after a dwell: a click already in flight when the card
-        // appears must not count as a decision about it.
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.dwell) { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, self.generation == gen, self.requestId == id else { return }
-                self.armed = true
-                notify(.reviewArmed, id)
-            }
-        }
     }
 
     func hide() {
         generation += 1
         requestId = nil
         armed = false
+        target = nil
         panel.orderOut(nil)
         spotlight?.removeFromSuperlayer()
         spotlight = nil
@@ -740,6 +771,8 @@ final class KeyablePanel: NSPanel {
     var link: CADisplayLink?
     private var lastStamp: CFTimeInterval = 0
     private var hotKey: EventHotKeyRef?
+    private var hotKeyHandler: EventHandlerRef?
+    private var screenObserver: NSObjectProtocol?
 
     init(flags: UInt32) {
         self.flags = flags
@@ -748,11 +781,12 @@ final class KeyablePanel: NSPanel {
 
     func start() {
         buildCanvases()
-        NotificationCenter.default.addObserver(
+        screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { _ in
             MainActor.assumeIsolated { Overlay.shared?.buildCanvases() }
         }
+        registrations.with { $0 += 1 }
         if flags & 1 != 0 { status = StatusMenu(bar: bar) }
         if flags & 2 != 0 { registerHotKey() }
         notify(.ready)
@@ -774,6 +808,7 @@ final class KeyablePanel: NSPanel {
         link?.invalidate()
         link = l
         stats.with { $0.maxRequestedHz = 120 }
+        review.relayout(canvases: canvases)
     }
 
     func canvas(for p: CGPoint) -> Canvas? {
@@ -852,19 +887,27 @@ final class KeyablePanel: NSPanel {
 
     func registerHotKey() {
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(
+        if InstallEventHandler(
             GetApplicationEventTarget(),
             { _, _, _ -> OSStatus in
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated { Overlay.shared?.bar.toggle() }
                 }
                 return noErr
-            }, 1, &spec, nil, nil)
+            }, 1, &spec, nil, &hotKeyHandler) == noErr
+        {
+            registrations.with { $0 += 1 }
+        }
         let id = EventHotKeyID(signature: OSType(0x4F44_4956), id: 1)  // 'ODIV'
-        RegisterEventHotKey(
-            UInt32(kVK_Space), UInt32(controlKey | optionKey), id, GetApplicationEventTarget(), 0, &hotKey)
+        if RegisterEventHotKey(
+            UInt32(kVK_Space), UInt32(controlKey | optionKey), id, GetApplicationEventTarget(), 0, &hotKey) == noErr
+        {
+            registrations.with { $0 += 1 }
+        }
     }
 
+    /// Undo everything `start` did, so a later run starts clean (a handler
+    /// left behind would, say, toggle the command bar a second time).
     func teardown() {
         link?.invalidate()
         link = nil
@@ -872,9 +915,24 @@ final class KeyablePanel: NSPanel {
         bar.hide()
         pill.panel.orderOut(nil)
         status?.remove()
-        if let hotKey { UnregisterEventHotKey(hotKey) }
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+            registrations.with { $0 -= 1 }
+        }
+        screenObserver = nil
+        if let hotKey {
+            UnregisterEventHotKey(hotKey)
+            registrations.with { $0 -= 1 }
+        }
+        hotKey = nil
+        if let hotKeyHandler {
+            RemoveEventHandler(hotKeyHandler)
+            registrations.with { $0 -= 1 }
+        }
+        hotKeyHandler = nil
         for c in canvases { c.close() }
         canvases.removeAll()
+        canvasWindow.with { $0 = 0 }
     }
 }
 
@@ -1064,3 +1122,17 @@ public func od_overlay_test_click(_ which: Int32, _ tagged: Bool) -> Bool {
 
 @_cdecl("od_overlay_canvas_window")
 public func od_overlay_canvas_window() -> UInt32 { UInt32(clamping: canvasWindow.with { $0 }) }
+
+/// Test support: tell the overlay the screens changed, as AppKit does when
+/// a display comes or goes or changes resolution.
+@_cdecl("od_overlay_test_screen_change")
+public func od_overlay_test_screen_change() {
+    DispatchQueue.main.async {
+        NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: NSApp)
+    }
+}
+
+/// Test support: observers and handlers registered and not yet removed
+/// (0 once the overlay has stopped).
+@_cdecl("od_overlay_test_registrations")
+public func od_overlay_test_registrations() -> Int32 { Int32(clamping: registrations.with { $0 }) }

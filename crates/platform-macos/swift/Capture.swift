@@ -94,27 +94,43 @@ private func excludeSet(_ csv: UnsafePointer<CChar>?) -> Set<String> {
 
 // MARK: - Streaming
 
+/// Marks a capture output's queue, so a stop can tell it is running there.
+private let outputQueueKey = DispatchSpecificKey<ObjectIdentifier>()
+
 private final class FrameOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     // Written once before the stream starts, then read on `queue` only.
     let callback: FrameCallback
     let ctx: UInt
     let queue = DispatchQueue(label: "dev.opendive.capture", qos: .userInteractive)
-    /// Set under `lock` by stop; checked before every callback so that no
-    /// callback starts once stop has returned.
-    private let stopped = Locked(false)
+    /// Guards `stopped`, which stop sets and every callback checks first,
+    /// so that no callback starts once stop has returned. Recursive: a
+    /// callback that stops its own stream already holds it.
+    private let lock = NSRecursiveLock()
+    private var stopped = false
     private var rects: [Int32] = []
 
     init(callback: FrameCallback, ctx: UInt) {
         self.callback = callback
         self.ctx = ctx
+        super.init()
+        queue.setSpecific(key: outputQueueKey, value: ObjectIdentifier(self))
     }
 
-    func stop() { stopped.with { $0 = true } }
+    /// Is this the output's own queue (a callback stopping its stream)?
+    var onOwnQueue: Bool { DispatchQueue.getSpecific(key: outputQueueKey) == ObjectIdentifier(self) }
+
+    func stop() {
+        lock.lock()
+        stopped = true
+        lock.unlock()
+    }
 
     private func deliver(_ body: () -> Void) {
         // Holding the lock while calling out: stop() waits for an in-flight
         // callback to finish, and none starts after it.
-        stopped.with { s in if !s { body() } }
+        lock.lock()
+        defer { lock.unlock() }
+        if !stopped { body() }
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -181,6 +197,60 @@ private final class StreamEntry: @unchecked Sendable {
 
 private let streams = Locked<(next: Int64, live: [Int64: StreamEntry])>((1, [:]))
 
+/// A stream start's outcome, settled once by whichever comes first: the
+/// start's completion, or the caller giving up on it. A stream that
+/// starts after the caller gave up has no owner, so its completion stops
+/// it.
+private final class StartRace: @unchecked Sendable {
+    private let lock = NSLock()
+    private var completed = false
+    private var abandoned = false
+    private var failure: String?
+
+    /// The completion: true if the caller gave up first, and a stream that
+    /// started must be stopped here.
+    func complete(_ error: String?) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if abandoned { return true }
+        completed = true
+        failure = error
+        return false
+    }
+
+    /// The caller gives up: true if the completion has not come (it will
+    /// clean up), false if it came meanwhile (its outcome stands).
+    func abandon() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if completed { return false }
+        abandoned = true
+        return true
+    }
+
+    var error: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return failure
+    }
+}
+
+/// Test hook: the start race both ways round. Returns bits: 1 a completion
+/// after the caller gave up is told to stop its stream; 2 a caller giving
+/// up after the completion keeps its outcome; 4 that outcome's error is
+/// kept; 8 a completion before any giving up is not told to stop.
+@_cdecl("od_test_capture_start_race")
+public func od_test_capture_start_race() -> Int32 {
+    var bits: Int32 = 0
+    let late = StartRace()
+    if late.abandon() && late.complete(nil) { bits |= 1 }
+    let early = StartRace()
+    if !early.complete("refused") { bits |= 8 }
+    if !early.abandon() { bits |= 2 }
+    if early.error == "refused" { bits |= 4 }
+    return bits
+}
+
 /// Start a luma stream. `windowId` 0: the display (`displayId` 0: main)
 /// minus the excluded bundle ids (comma-separated) and this process;
 /// otherwise that window alone, cropped to its frame. `info` receives the
@@ -236,17 +306,22 @@ public func od_capture_start(
     } catch {
         return fail("could not add the stream output: \(error.localizedDescription)")
     }
+    let entry = StreamEntry(stream: stream, output: output)
     let sem = DispatchSemaphore(value: 0)
-    let startError = Locked<String?>(nil)
+    let race = StartRace()
     stream.startCapture { error in
-        if let error { startError.with { $0 = error.localizedDescription } }
+        if race.complete(error?.localizedDescription), error == nil {
+            // Started after the caller gave up: nobody owns it.
+            entry.stream.stopCapture { _ in }
+            try? entry.stream.removeStreamOutput(entry.output, type: .screen)
+        }
         sem.signal()
     }
-    if sem.wait(timeout: .now() + 5) == .timedOut {
+    if sem.wait(timeout: .now() + 5) == .timedOut, race.abandon() {
         output.stop()
         return fail("timed out starting the capture stream")
     }
-    if let m = startError.with({ $0 }) {
+    if let m = race.error {
         output.stop()
         return fail(m)
     }
@@ -256,7 +331,6 @@ public func od_capture_start(
         info[2] = region.width
         info[3] = region.height
     }
-    let entry = StreamEntry(stream: stream, output: output)
     return streams.with { s in
         let id = s.next
         s.next += 1
@@ -266,16 +340,28 @@ public func od_capture_start(
 }
 
 /// Stop a stream. When this returns no callback is running and none will
-/// start: the caller may free the callback context.
+/// start: the caller may give the callback context up. Called from a
+/// callback of the stream itself, no other callback starts, that one
+/// finishes (the caller keeps the context alive until it has returned),
+/// and the stream winds down off its queue.
 @_cdecl("od_capture_stop")
 public func od_capture_stop(_ id: Int64) {
     guard let entry = streams.with({ $0.live.removeValue(forKey: id) }) else { return }
-    // Waits for an in-flight callback; none starts afterwards.
+    // Waits for an in-flight callback on another thread; none starts
+    // afterwards.
     entry.output.stop()
-    let sem = DispatchSemaphore(value: 0)
-    entry.stream.stopCapture { _ in sem.signal() }
-    _ = sem.wait(timeout: .now() + 2)
-    try? entry.stream.removeStreamOutput(entry.output, type: .screen)
+    let windDown: @Sendable () -> Void = {
+        let sem = DispatchSemaphore(value: 0)
+        entry.stream.stopCapture { _ in sem.signal() }
+        _ = sem.wait(timeout: .now() + 2)
+        try? entry.stream.removeStreamOutput(entry.output, type: .screen)
+    }
+    if entry.output.onOwnQueue {
+        // The callback that asked still occupies the queue.
+        DispatchQueue.global(qos: .userInitiated).async(execute: windDown)
+    } else {
+        windDown()
+    }
 }
 
 // MARK: - Screenshots
@@ -289,6 +375,7 @@ public func od_capture_stop(_ id: Int64) {
 public func od_capture_screenshot(
     _ displayId: UInt32, _ windowId: UInt32, _ x: Double, _ y: Double, _ w: Double, _ h: Double,
     _ scale: Double, _ exclude: UnsafePointer<CChar>?, _ geom: UnsafeMutablePointer<Int>?,
+    _ covered: UnsafeMutablePointer<Double>?,
     _ err: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?, _ errLen: UnsafeMutablePointer<Int>?
 ) -> UnsafeMutablePointer<UInt8>? {
     func fail(_ m: String) -> UnsafeMutablePointer<UInt8>? {
@@ -345,25 +432,35 @@ public func od_capture_screenshot(
         return fail("out of memory")
     }
     memcpy(out, base, stride * height)
-    // The region actually captured (clipped to the display), global points.
     geom?[0] = width
     geom?[1] = height
     geom?[2] = stride
+    // The region actually captured (clipped to the display), global points.
+    covered?[0] = display.frame.minX + local.minX
+    covered?[1] = display.frame.minY + local.minY
+    covered?[2] = local.width
+    covered?[3] = local.height
     return out
 }
 
 /// The region a screenshot of (x, y, w, h) actually covers once clipped to
 /// its display, in global points; false if it misses every display.
 @_cdecl("od_capture_clip_region")
-public func od_capture_clip_region(_ r: UnsafeMutablePointer<Double>?) -> Bool {
+public func od_capture_clip_region(_ r: UnsafeMutablePointer<Double>?, _ windowId: UInt32) -> Bool {
     guard let r else { return false }
     let want = CGRect(x: r[0], y: r[1], width: r[2], height: r[3])
     var ids = [CGDirectDisplayID](repeating: 0, count: 16)
     var n: UInt32 = 0
     guard CGGetActiveDisplayList(16, &ids, &n) == .success else { return false }
-    let c = CGPoint(x: want.midX, y: want.midY)
     let bounds = ids.prefix(Int(n)).map { CGDisplayBounds($0) }
-    guard let b = bounds.first(where: { $0.contains(c) }) else { return false }
+    // The display a capture of the window uses (the one holding its
+    // center), or else the one holding the region's center.
+    var at = CGPoint(x: want.midX, y: want.midY)
+    if windowId != 0 {
+        guard let frame = windowFrame(windowId) else { return false }
+        at = CGPoint(x: frame.midX, y: frame.midY)
+    }
+    guard let b = bounds.first(where: { $0.contains(at) }) else { return false }
     let clipped = want.intersection(b)
     guard !clipped.isNull, clipped.width >= 1, clipped.height >= 1 else { return false }
     r[0] = clipped.minX
@@ -371,4 +468,13 @@ public func od_capture_clip_region(_ r: UnsafeMutablePointer<Double>?) -> Bool {
     r[2] = clipped.width
     r[3] = clipped.height
     return true
+}
+
+/// A window's frame in global points, from the window server.
+private func windowFrame(_ id: UInt32) -> CGRect? {
+    guard let info = (CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(id))
+            as? [[String: AnyObject]])?.first,
+        let b = info[kCGWindowBounds as String] as? NSDictionary
+    else { return nil }
+    return CGRect(dictionaryRepresentation: b as CFDictionary)
 }

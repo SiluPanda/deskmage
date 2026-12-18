@@ -25,7 +25,9 @@
 // so a crashed test never leaves a fixture behind.
 //
 // Options: --x <pt> --y <pt> (top-left of the window), --no-banner,
-// --regular (Dock icon; default is an accessory app that never takes focus).
+// --regular (Dock icon; default is an accessory app that never takes focus),
+// --crowd <n> (a strip with n bare accessibility elements, after every
+// other control, so a depth-first walk reaches them first).
 
 import AppKit
 import QuartzCore
@@ -59,6 +61,7 @@ struct Options {
     var y: CGFloat = 80
     var banner = true
     var regular = false
+    var crowd = 0
 
     init(_ args: [String]) {
         var it = args.dropFirst().makeIterator()
@@ -68,10 +71,36 @@ struct Options {
             case "--y": y = CGFloat(Double(it.next() ?? "") ?? 80)
             case "--no-banner": banner = false
             case "--regular": regular = true
+            case "--crowd": crowd = max(0, Int(it.next() ?? "") ?? 0)
             default: break
             }
         }
     }
+}
+
+/// A strip whose accessibility children are `count` bare text elements,
+/// with no views behind them.
+final class Crowd: NSView {
+    private var people: [NSAccessibilityElement] = []
+
+    init(frame: NSRect, count: Int) {
+        super.init(frame: frame)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.group)
+        setAccessibilityLabel("Crowd")
+        people = (0..<count).map { i in
+            let e = NSAccessibilityElement()
+            e.setAccessibilityRole(.staticText)
+            e.setAccessibilityValue("person \(i)")
+            e.setAccessibilityParent(self)
+            e.setAccessibilityFrameInParentSpace(NSRect(x: CGFloat(i % 100), y: 0, width: 4, height: 4))
+            return e
+        }
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func accessibilityChildren() -> [Any]? { people }
 }
 
 @MainActor
@@ -170,6 +199,10 @@ final class Fixture: NSObject, NSApplicationDelegate, NSTableViewDataSource, NST
         status.frame = NSRect(x: 20, y: 16, width: 480, height: 22)
         status.setAccessibilityLabel("Status")
         root.addSubview(status)
+
+        if opts.crowd > 0 {
+            root.addSubview(Crowd(frame: NSRect(x: 380, y: 60, width: 110, height: 20), count: opts.crowd))
+        }
 
         monitors.append(
             NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { e in

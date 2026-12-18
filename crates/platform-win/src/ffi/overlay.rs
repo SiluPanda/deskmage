@@ -115,12 +115,7 @@ fn monitors() -> Vec<Rect> {
             if GetMonitorInfoW(m, &mut info).as_bool() {
                 let r = info.rcMonitor;
                 list.push((
-                    Rect::new(
-                        f64::from(r.left),
-                        f64::from(r.top),
-                        f64::from(r.right - r.left),
-                        f64::from(r.bottom - r.top),
-                    ),
+                    crate::screen::rect_from_edges(r.left, r.top, r.right, r.bottom),
                     info.dwFlags & MONITORINFOF_PRIMARY != 0,
                 ));
             }

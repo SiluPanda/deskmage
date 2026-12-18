@@ -39,7 +39,7 @@ mod macos {
     use opendive_platform_macos::input::{MacInput, post_untagged_key};
     use opendive_platform_macos::overlay::{
         self, MacOverlay, OverlayEvent, OverlayFeatures, run_main_loop, test_canvas_window,
-        test_click_review, test_menu,
+        test_click_review, test_menu, test_registrations, test_screen_change,
     };
     use opendive_platform_macos::system;
 
@@ -100,11 +100,40 @@ mod macos {
             regular_app: false,
         });
         assert!(ran, "the overlay must run on the main thread");
+        let left = test_registrations();
         match worker.join() {
-            Ok(Ok(())) => println!("overlay: all checks passed"),
+            Ok(Ok(())) if left == 0 => println!("overlay: all checks passed"),
+            Ok(Ok(())) => {
+                eprintln!("overlay: FAILED: {left} observers or handlers outlived the overlay");
+                std::process::exit(1);
+            }
             _ => {
                 eprintln!("overlay: FAILED");
                 std::process::exit(1);
+            }
+        }
+    }
+
+    /// Pixels of `color` (BGR, each channel within 60) in the column at `x`
+    /// of a screenshot of `area` of the main canvas, once more than 20 show
+    /// (or what showed when the wait ran out).
+    fn column_px(rt: &tokio::runtime::Runtime, area: Rect, x: f64, color: [u8; 3]) -> usize {
+        let cap = MacCapture::window_only(test_canvas_window());
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let shot = rt
+                .block_on(cap.screenshot(area, &SecureFieldMask::new()))
+                .expect("Screen Recording");
+            let r = shot.region();
+            let col = ((x - r.x) * f64::from(shot.width()) / r.w) as u32;
+            let n = (0..shot.height())
+                .filter(|&y| {
+                    let p = shot.pixel(col, y);
+                    (0..3).all(|i| p[i].abs_diff(color[i]) <= 60)
+                })
+                .count();
+            if n > 20 || Instant::now() > deadline {
+                return n;
             }
         }
     }
@@ -225,6 +254,30 @@ mod macos {
         events.wait("card 41 armed", |e| *e == OverlayEvent::ReviewArmed(41));
         let guards = o.guard_rects();
         assert_eq!(guards.len(), 1);
+        // The screens change under the card (a display comes or goes, a
+        // resolution changes): the overlay rebuilds its canvases, lays the
+        // card out on them again, spotlight and guard rects included, and
+        // arms it again only after another dwell.
+        let danger = [51, 107, 255]; // BGR of the spotlight's ring
+        let ring = || column_px(&rt, area, target.x - 6.0, danger);
+        let lit = ring();
+        let canvas = test_canvas_window();
+        test_screen_change();
+        events.wait("card 41 armed again", |e| {
+            *e == OverlayEvent::ReviewArmed(41)
+        });
+        assert_ne!(
+            test_canvas_window(),
+            canvas,
+            "the canvases were not rebuilt"
+        );
+        assert_eq!(o.guard_rects(), guards);
+        let relit = ring();
+        assert!(
+            lit > 20 && relit > 20,
+            "the spotlight's ring: {lit} px before, {relit} after"
+        );
+        println!("ok   review card laid out again on rebuilt canvases ({relit} ring px)");
         // opendive's own input refuses to click inside the card at all…
         let safe = SafeInput::new(Arc::new(MacInput::scoped_to(me)));
         safe.set_guard_rects(guards.clone());

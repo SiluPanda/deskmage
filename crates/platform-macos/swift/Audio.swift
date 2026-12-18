@@ -7,9 +7,11 @@
 // the speakers play. Also here: the default output's mute, and the
 // microphone permission (read without prompting).
 //
-// Real-time rules: the capture and render blocks call straight into Rust
-// under an unfair lock that only `od_audio_stop` ever contends, and they
-// neither allocate nor wait otherwise.
+// Real-time rules: the capture and render blocks call straight into Rust,
+// each under an unfair lock of its own (capture and render may run on two
+// IO threads, and must not wait on each other) that they only ever try:
+// when `od_audio_stop` holds it the stream is going away, and the block
+// skips (render plays silence). They neither allocate nor wait.
 //
 // Measured on an M4 MacBook Air (macOS 26) with voice processing on: the
 // input node delivers 7 identical channels at 48 kHz (channel 0 is the
@@ -28,10 +30,11 @@ import CoreAudio
 import Foundation
 import os
 
-/// Capture callback into Rust: (context, channel-0 samples, frame count,
-/// sample rate, ns of the first sample on the `od_audio_now_ns` clock).
+/// Capture callback into Rust: (context, samples, frame count, samples per
+/// frame (1 unless the buffer is interleaved; channel 0 is first), sample
+/// rate, ns of the first sample on the `od_audio_now_ns` clock).
 public typealias ODAudioInputCallback = @convention(c) (
-    UnsafeMutableRawPointer?, UnsafePointer<Float>?, Int32, Double, UInt64
+    UnsafeMutableRawPointer?, UnsafePointer<Float>?, Int32, Int32, Double, UInt64
 ) -> Void
 
 /// Render callback into Rust: (context, mono output, frame count, ns at
@@ -221,17 +224,60 @@ private struct AudioError: Error, CustomStringConvertible {
 /// What the real-time blocks reach. Holds nothing that owns the engine, so
 /// the blocks (owned by the engine's nodes) make no reference cycle.
 private final class Callbacks: @unchecked Sendable {
-    /// True while callbacks may reach Rust. Every callback runs under it,
-    /// so callbacks into Rust never overlap; only `stop` contends it.
-    let gate = OSAllocatedUnfairLock(initialState: true)
-    let context: UnsafeMutableRawPointer?
+    /// True while capture may reach Rust. Every capture call into Rust
+    /// runs under it, so they never overlap.
+    let inputGate = OSAllocatedUnfairLock(initialState: true)
+    /// The same for render. A gate per side: the two run on threads of
+    /// their own, and neither may wait on the other.
+    let outputGate = OSAllocatedUnfairLock(initialState: true)
+    let inputContext: UnsafeMutableRawPointer?
+    let outputContext: UnsafeMutableRawPointer?
     let onInput: ODAudioInputCallback?
     let onOutput: ODAudioOutputCallback?
 
-    init(context: UnsafeMutableRawPointer?, onInput: ODAudioInputCallback?, onOutput: ODAudioOutputCallback?) {
-        self.context = context
+    init(
+        onInput: ODAudioInputCallback?, onOutput: ODAudioOutputCallback?,
+        inputContext: UnsafeMutableRawPointer?, outputContext: UnsafeMutableRawPointer?
+    ) {
         self.onInput = onInput
         self.onOutput = onOutput
+        self.inputContext = inputContext
+        self.outputContext = outputContext
+    }
+
+    /// Hand a captured buffer to Rust; never waits (stop holding the gate:
+    /// the buffer is dropped).
+    func capture(_ abl: UnsafePointer<AudioBufferList>, _ frames: UInt32, _ rate: Double, _ at: UInt64) {
+        let list = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: abl))
+        guard let deliver = onInput, let first = list.first, let data = first.mData else { return }
+        // An interleaved buffer holds every channel, frame by frame;
+        // deinterleaved, the first buffer is channel 0 alone.
+        let stride = max(Int(first.mNumberChannels), 1)
+        let n = min(Int(frames), Int(first.mDataByteSize) / (MemoryLayout<Float>.size * stride))
+        guard n > 0 else { return }
+        let samples = UnsafePointer(data.assumingMemoryBound(to: Float.self))
+        let context = inputContext
+        _ = inputGate.withLockIfAvailableUnchecked { open in
+            if open { deliver(context, samples, Int32(n), Int32(stride), rate, at) }
+        }
+    }
+
+    /// Have Rust fill `n` mono samples; returns how many came from its
+    /// queue. Never waits (stop holding the gate: 0, the caller plays
+    /// silence).
+    func render(_ out: UnsafeMutablePointer<Float>, _ n: Int, _ at: UInt64) -> Int32 {
+        guard let render = onOutput, n > 0 else { return 0 }
+        let context = outputContext
+        return outputGate.withLockIfAvailableUnchecked { open in
+            open ? render(context, out, Int32(n), at) : 0
+        } ?? 0
+    }
+
+    /// Close both gates, waiting out a call in flight on either side; none
+    /// reaches Rust afterwards.
+    func close() {
+        inputGate.withLock { $0 = false }
+        outputGate.withLock { $0 = false }
     }
 }
 
@@ -288,15 +334,7 @@ private final class VoiceStream: @unchecked Sendable {
             inputChannels = format.channelCount
             let rate = format.sampleRate
             let sink = AVAudioSinkNode { ts, frames, abl -> OSStatus in
-                let list = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: abl))
-                guard let first = list.first, let data = first.mData, let deliver = cb.onInput else {
-                    return noErr
-                }
-                let samples = UnsafePointer(data.assumingMemoryBound(to: Float.self))
-                let at = nanos(ts)
-                cb.gate.withLockUnchecked { open in
-                    if open { deliver(cb.context, samples, Int32(frames), rate, at) }
-                }
+                cb.capture(abl, frames, rate, nanos(ts))
                 return noErr
             }
             engine.attach(sink)
@@ -320,16 +358,11 @@ private final class VoiceStream: @unchecked Sendable {
             let latency = latencyNs
             let source = AVAudioSourceNode(format: format) { isSilence, ts, frames, abl -> OSStatus in
                 let list = UnsafeMutableAudioBufferListPointer(abl)
-                let n = Int(frames)
                 var filled: Int32 = 0
                 if let first = list.first, let data = first.mData {
                     let out = data.assumingMemoryBound(to: Float.self)
-                    if let render = cb.onOutput {
-                        let at = nanos(ts) &+ latency
-                        filled = cb.gate.withLockUnchecked { open in
-                            open ? render(cb.context, out, Int32(n), at) : 0
-                        }
-                    }
+                    let n = min(Int(frames), Int(first.mDataByteSize) / MemoryLayout<Float>.size)
+                    filled = cb.render(out, n, nanos(ts) &+ latency)
                     if filled <= 0 { out.update(repeating: 0, count: n) }
                 }
                 for b in list.dropFirst() {
@@ -369,7 +402,8 @@ private final class VoiceStream: @unchecked Sendable {
         observer = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
         ) { [weak self] _ in
-            audioReconfigureQueue.async { self?.reconfigure() }
+            guard let stream = self else { return }
+            audioReconfigureQueue.async { stream.reconfigure() }
         }
     }
 
@@ -389,7 +423,7 @@ private final class VoiceStream: @unchecked Sendable {
         defer { control.unlock() }
         stopped = true
         // Waits out a callback in flight; none reaches Rust afterwards.
-        callbacks.gate.withLock { $0 = false }
+        callbacks.close()
         if let observer { NotificationCenter.default.removeObserver(observer) }
         observer = nil
         engine.stop()
@@ -416,7 +450,8 @@ private let audioReconfigureQueue = DispatchQueue(label: "opendive.audio-reconfi
 @_cdecl("od_audio_start")
 public func od_audio_start(
     _ flags: UInt32, _ playbackRate: Double, _ ioFrames: UInt32, _ onInput: ODAudioInputCallback?,
-    _ onOutput: ODAudioOutputCallback?, _ ctx: UnsafeMutableRawPointer?,
+    _ onOutput: ODAudioOutputCallback?, _ inputContext: UnsafeMutableRawPointer?,
+    _ outputContext: UnsafeMutableRawPointer?,
     _ info: UnsafeMutablePointer<Double>?, _ err: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
     _ errLen: UnsafeMutablePointer<Int>?
 ) -> Int64 {
@@ -438,7 +473,8 @@ public func od_audio_start(
     }
     let stream = VoiceStream(
         flags: flags, playbackRate: playbackRate, ioFrames: min(ioFrames, 4096),
-        callbacks: Callbacks(context: ctx, onInput: onInput, onOutput: onOutput))
+        callbacks: Callbacks(
+            onInput: onInput, onOutput: onOutput, inputContext: inputContext, outputContext: outputContext))
     do {
         try stream.start()
     } catch {
@@ -461,9 +497,49 @@ public func od_audio_start(
 }
 
 /// Stop a stream. When this returns no callback is running and none will
-/// start: the caller may free the callback context.
+/// start: the caller may free the callback contexts.
 @_cdecl("od_audio_stop")
 public func od_audio_stop(_ id: Int64) {
     guard let s = audioStreams.with({ $0.live.removeValue(forKey: id) }) else { return }
     s.stop()
+}
+
+/// Test hook: drive a stream's real-time paths with no device, as its IO
+/// threads would. Capture sends 4 interleaved stereo frames (channel 0: 1,
+/// 2, 3, 4) stamped 2 while its gate is held (as by a capture call in
+/// flight, or by stop), 3 once it is free and 4 once the gates are closed;
+/// render asks for 4 samples, stamped 1 while the capture gate is held and
+/// 5 once the gates are closed. Rust records which calls reached it.
+/// Returns bits: 1 if render filled samples while the capture gate was
+/// held; 2 once capture has returned with its gate held (it did not
+/// wait); 8 if render filled nothing once the gates were closed.
+@_cdecl("od_test_audio_gates")
+public func od_test_audio_gates(
+    _ onInput: ODAudioInputCallback?, _ onOutput: ODAudioOutputCallback?,
+    _ inputContext: UnsafeMutableRawPointer?, _ outputContext: UnsafeMutableRawPointer?
+) -> UInt32 {
+    let cb = Callbacks(
+        onInput: onInput, onOutput: onOutput, inputContext: inputContext, outputContext: outputContext)
+    var interleaved: [Float] = [1, -1, 2, -2, 3, -3, 4, -4]
+    var out = [Float](repeating: 0, count: 4)
+    var bits: UInt32 = 0
+    interleaved.withUnsafeMutableBytes { raw in
+        var abl = AudioBufferList(
+            mNumberBuffers: 1,
+            mBuffers: AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(raw.count), mData: raw.baseAddress))
+        out.withUnsafeMutableBufferPointer { o in
+            guard let o = o.baseAddress else { return }
+            // A capture call in flight (or stop) holds the capture gate.
+            cb.inputGate.withLockUnchecked { _ in
+                if cb.render(o, 4, 1) > 0 { bits |= 1 }
+                cb.capture(&abl, 4, 48_000, 2)
+                bits |= 2
+            }
+            cb.capture(&abl, 4, 48_000, 3)
+            cb.close()
+            cb.capture(&abl, 4, 48_000, 4)
+            if cb.render(o, 4, 5) == 0 { bits |= 8 }
+        }
+    }
+    return bits
 }

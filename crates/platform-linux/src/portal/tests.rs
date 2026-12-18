@@ -286,6 +286,8 @@ async fn a_screenshot_is_read_as_bgra_and_its_file_deleted() {
     assert_eq!(img.bgra, [0, 0, 255, 255, 255, 0, 0, 128]);
     assert!(!file.exists(), "the unmasked picture stays on disk");
     assert_eq!(*log.lock().unwrap(), ["Screenshot interactive=Some(false)"]);
+    // Its folder, empty now, is the test's own.
+    std::fs::remove_dir(file.parent().unwrap()).unwrap();
 }
 
 #[tokio::test]

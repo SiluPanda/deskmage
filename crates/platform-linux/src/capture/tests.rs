@@ -292,6 +292,144 @@ async fn x11_frames_come_scaled_by_the_server_and_quiet_when_nothing_changed() {
     assert!(log.iter().any(|l| l == "GetImage 0 0 256x144"), "{log:?}");
 }
 
+#[test]
+fn what_the_overlay_draws_is_held_at_its_last_pixels() {
+    // An 8×4 frame of a 80×40 region: 10 points a pixel.
+    let covered = Rect::new(100.0, 0.0, 80.0, 40.0);
+    let prev = vec![1u8; 32];
+    let mut frame = vec![9u8; 32];
+    // 20..30 points across, 10..20 down: pixels 2..3 and 1..2, with a
+    // pixel's margin each way.
+    hold_under(
+        &mut frame,
+        &prev,
+        8,
+        4,
+        covered,
+        &[Rect::new(120.0, 10.0, 10.0, 10.0)],
+    );
+    let rows: Vec<&[u8]> = frame.chunks(8).collect();
+    assert_eq!(rows[0], [9, 1, 1, 1, 9, 9, 9, 9]);
+    assert_eq!(rows[1], [9, 1, 1, 1, 9, 9, 9, 9]);
+    assert_eq!(rows[2], [9, 1, 1, 1, 9, 9, 9, 9]);
+    assert_eq!(rows[3], [9, 9, 9, 9, 9, 9, 9, 9]);
+    // Off the region, or of another size: nothing.
+    let mut f = vec![9u8; 32];
+    hold_under(
+        &mut f,
+        &prev,
+        8,
+        4,
+        covered,
+        &[Rect::new(0.0, 0.0, 50.0, 50.0)],
+    );
+    hold_under(&mut f, &prev[..8], 8, 4, covered, &[covered]);
+    assert_eq!(f, [9u8; 32]);
+}
+
+/// opendive's overlay drawing over the desktop (the cursor gliding from
+/// one place to another) is not the desktop changing, even in the grab
+/// taken as it moved but before it painted; the desktop changing
+/// elsewhere still is.
+#[tokio::test]
+async fn x11_frames_do_not_take_the_overlays_drawing_for_a_change() {
+    let (fake, conn) = FakeX::start(screen());
+    let fake = Arc::new(fake);
+    let first = Mutex::new(Some(conn));
+    let more = fake.clone();
+    let desk = desktop();
+    let (ax, _server) = backend(&desk, None);
+    let cap = X11Capture::with_connect(
+        Arc::new(move || match first.lock().unwrap().take() {
+            Some(c) => Ok((c, 0)),
+            None => Ok((more.connect(), 0)),
+        }),
+        Arc::new(ax),
+    )
+    .unwrap()
+    // Frames are grabbed on damage only: one a damage.
+    .with_keyframe(Duration::from_secs(3600));
+    let drawn: Arc<Mutex<Vec<Rect>>> = Arc::default();
+    let now = drawn.clone();
+    cap.ignore_overlay(Arc::new(move || now.lock().unwrap().clone()));
+    let router = router();
+    let mut events = router.bus().subscribe();
+    let cfg = CaptureConfig {
+        display_id: Some(1),
+        max_fps: 120,
+        ..CaptureConfig::default()
+    };
+    let handle = cap.start_frames(cfg, router.clone()).unwrap();
+    async fn frame(
+        events: &mut tokio::sync::broadcast::Receiver<opendive_core::events::UiEvent>,
+    ) -> opendive_core::frame::FrameSummary {
+        loop {
+            let e = tokio::time::timeout(Duration::from_secs(10), events.recv())
+                .await
+                .expect("a frame")
+                .unwrap();
+            if let UiEventKind::Frame(s) = e.kind {
+                return s;
+            }
+        }
+    }
+    let grabs = |fake: &FakeX| {
+        let st = fake.state.lock().unwrap();
+        st.log.iter().filter(|l| l.starts_with("GetImage")).count()
+    };
+    // One grab, on damage; whether any frame until it saw a change.
+    let grab = async |events: &mut tokio::sync::broadcast::Receiver<_>, fake: &FakeX| {
+        let from = grabs(fake);
+        fake.damage(ROOT);
+        let mut changed = false;
+        while grabs(fake) == from {
+            changed |= frame(events).await.changed_tiles > 0;
+        }
+        // The grab's own frame.
+        changed | (frame(events).await.changed_tiles > 0)
+    };
+    let pixels = |pixel: fn(u32, u32) -> [u8; 4]| fake.state.lock().unwrap().pixel = pixel;
+    let at = |r: Option<Rect>| *drawn.lock().unwrap() = r.into_iter().collect();
+    // The fake reads pixels at the 256×144 frame's own coordinates: a
+    // frame pixel is 7.5 points.
+    fn top_left(x: u32, y: u32) -> [u8; 4] {
+        if x < 20 && y < 20 {
+            [0, 0, 0, 0]
+        } else {
+            [255, 255, 255, 0]
+        }
+    }
+    fn top_middle(x: u32, y: u32) -> [u8; 4] {
+        if (100..120).contains(&x) && y < 20 {
+            [0, 0, 0, 0]
+        } else {
+            [255, 255, 255, 0]
+        }
+    }
+    frame(&mut events).await;
+    assert!(!grab(&mut events, &fake).await);
+    // The overlay draws at the top left.
+    at(Some(Rect::new(0.0, 0.0, 150.0, 150.0)));
+    pixels(top_left);
+    assert!(!grab(&mut events, &fake).await, "drawn");
+    // It moves on: a grab comes before it paints there.
+    at(Some(Rect::new(750.0, 0.0, 150.0, 150.0)));
+    assert!(!grab(&mut events, &fake).await, "moved, not yet painted");
+    pixels(top_middle);
+    assert!(!grab(&mut events, &fake).await, "painted where it moved");
+    assert!(!grab(&mut events, &fake).await, "still");
+    // The desktop changes away from it: the next frame says so.
+    pixels(|x, y| {
+        if (100..120).contains(&x) && y < 20 || x >= 200 {
+            [0, 0, 0, 0]
+        } else {
+            [255, 255, 255, 0]
+        }
+    });
+    assert!(grab(&mut events, &fake).await, "no change seen");
+    drop(handle);
+}
+
 #[tokio::test]
 async fn between_keyframes_a_frame_is_taken_when_damage_says_the_screen_changed() {
     let (fake, conn) = FakeX::start(screen());

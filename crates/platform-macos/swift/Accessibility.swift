@@ -636,9 +636,106 @@ public func od_ax_open_app(_ name: UnsafePointer<CChar>?, _ len: UnsafeMutablePo
 
 // MARK: - Secure fields (for screenshot masking)
 
-/// Writes up to `capacity` rects (x, y, w, h in global points) of secure
-/// text fields that can show in a capture of the region, and returns how
-/// many were found (may exceed `capacity`), or -1.
+/// An AX read: the value, or the error that kept it back.
+enum AXRead<T> {
+    case ok(T)
+    case failed(AXError)
+}
+
+/// What the secure-field walk reads of one element.
+struct SecureWalkItem<Node> {
+    var role: String?
+    var subrole: String?
+    /// `.null` when its position or size could not be read.
+    var frame: CGRect
+    var children: [Node]
+}
+
+/// Walks one app's windows for the secure text fields that can show in a
+/// region. A part it cannot see (an app that will not list its windows, an
+/// element that cannot be read, a tree too large to finish, a secure field
+/// that will not say where it is) makes it give up with nil: the caller
+/// then masks the app's windows there whole, as a field could be anywhere
+/// in them.
+struct SecureWalk<Node: Hashable> {
+    let region: CGRect
+    /// The most elements it reads; an app with more is given up on.
+    let cap: Int
+    let read: (Node) -> AXRead<SecureWalkItem<Node>>
+
+    func fields(in windows: AXRead<[Node]>) -> [CGRect]? {
+        var stack: [Node]
+        switch windows {
+        case .ok(let w): stack = w
+        // No windows to list, or no app any more.
+        case .failed(.noValue), .failed(.attributeUnsupported), .failed(.invalidUIElement): return []
+        case .failed: return nil
+        }
+        var seen = Set<Node>()
+        var rects: [CGRect] = []
+        while let el = stack.popLast() {
+            // An AX tree can loop back on itself: each element once.
+            guard seen.insert(el).inserted else { continue }
+            if seen.count > cap { return nil }
+            let item: SecureWalkItem<Node>
+            switch read(el) {
+            case .ok(let v): item = v
+            // Gone since its parent listed it.
+            case .failed(.invalidUIElement): continue
+            case .failed: return nil
+            }
+            let f = item.frame
+            if !f.isNull, f.width > 0, f.height > 0, !f.intersects(region) { continue }
+            if item.role == "AXSecureTextField" || item.subrole == "AXSecureTextField" {
+                guard !f.isNull else { return nil }
+                rects.append(f)
+                continue
+            }
+            stack.append(contentsOf: item.children)
+        }
+        return rects
+    }
+}
+
+/// The most elements one app's secure-field walk reads.
+private let secureWalkCap = 6000
+
+/// The window server draws the cursor and the menu bar's backdrop. It
+/// serves no accessibility (every read fails), and shows no text field.
+private func isWindowServer(_ pid: pid_t) -> Bool {
+    var buf = [UInt8](repeating: 0, count: 4096)
+    let n = proc_pidpath(pid, &buf, UInt32(buf.count))
+    guard n > 0 else { return false }
+    // The bytes written, up to the NUL that ends them.
+    let bytes = buf.prefix(Int(n)).prefix { $0 != 0 }
+    let path = String(decoding: bytes, as: UTF8.self)
+    return path.hasPrefix("/System/Library/PrivateFrameworks/SkyLight.framework/")
+        && path.hasSuffix("/WindowServer")
+}
+
+private func windowList(_ app: AXUIElement) -> AXRead<[AXUIElement]> {
+    var v: CFTypeRef?
+    let err = AXUIElementCopyAttributeValue(app, "AXWindows" as CFString, &v)
+    guard err == .success else { return .failed(err) }
+    return .ok(asElements(v as AnyObject?))
+}
+
+private func secureWalkRead(_ el: AXUIElement) -> AXRead<SecureWalkItem<AXUIElement>> {
+    let (v, err) = copyMany(el, ["AXRole", "AXSubrole", "AXPosition", "AXSize", "AXChildren"])
+    guard err == .success else { return .failed(err) }
+    var frame = CGRect.null
+    if let p = asPoint(v[2]), let s = asSize(v[3]) { frame = CGRect(origin: p, size: s) }
+    return .ok(SecureWalkItem(role: asString(v[0]), subrole: asString(v[1]), frame: frame, children: asElements(v[4])))
+}
+
+private func boundsOf(_ info: [String: AnyObject]) -> CGRect? {
+    (info[kCGWindowBounds as String] as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0 as CFDictionary) }
+}
+
+/// Writes up to `capacity` rects (x, y, w, h in global points) to mask in
+/// a capture of the region, and returns how many there are (may exceed
+/// `capacity`), or -1: each secure text field that can show there, and
+/// the windows there of any app whose secure fields cannot all be found.
 ///
 /// With `windowId` 0 that means every other process's on-screen window that
 /// intersects the region. A window-only capture (`windowId` set) shows that
@@ -651,44 +748,33 @@ public func od_ax_secure_rects(
 ) -> Int32 {
     guard AXIsProcessTrusted() else { return -1 }
     let region = CGRect(x: x, y: y, width: width, height: height)
-    var pids = Set<pid_t>()
+    // Each app that can show in the capture, with its windows there.
+    var apps: [pid_t: [CGRect]] = [:]
     if windowId != 0 {
         // Off-screen windows too: a window-only capture can show them.
         guard let info = (CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(windowId))
                 as? [[String: AnyObject]])?.first,
             let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
         else { return -1 }
-        if pid != getpid() { pids.insert(pid) }
+        if pid != getpid() { apps[pid, default: []].append(boundsOf(info) ?? region) }
     } else {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
                 as? [[String: AnyObject]]
         else { return -1 }
         for info in list {
             guard let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, pid != getpid(),
-                let b = info[kCGWindowBounds as String] as? NSDictionary,
-                let bounds = CGRect(dictionaryRepresentation: b as CFDictionary), bounds.intersects(region)
+                let bounds = boundsOf(info), bounds.intersects(region)
             else { continue }
-            pids.insert(pid)
+            apps[pid, default: []].append(bounds)
         }
     }
+    let walk = SecureWalk<AXUIElement>(region: region, cap: secureWalkCap, read: secureWalkRead)
     var rects: [CGRect] = []
-    for pid in pids {
-        let app = appElement(pid)
-        var stack = asElements(copyAttr(app, "AXWindows"))
-        var visited = 0
-        while let el = stack.popLast(), visited < 6000 {
-            visited += 1
-            let (v, err) = copyMany(el, ["AXRole", "AXSubrole", "AXPosition", "AXSize", "AXChildren"])
-            guard err == .success else { continue }
-            var frame = CGRect.null
-            if let p = asPoint(v[2]), let s = asSize(v[3]) { frame = CGRect(origin: p, size: s) }
-            if !frame.isNull, frame.width > 0, frame.height > 0, !frame.intersects(region) { continue }
-            let role = asString(v[0]), sub = asString(v[1])
-            if role == "AXSecureTextField" || sub == "AXSecureTextField" {
-                if !frame.isNull { rects.append(frame) }
-                continue
-            }
-            stack.append(contentsOf: asElements(v[4]))
+    for (pid, windows) in apps where !isWindowServer(pid) {
+        if let found = walk.fields(in: windowList(appElement(pid))) {
+            rects += found
+        } else {
+            rects += windows.map { $0.intersection(region) }.filter { !$0.isNull && !$0.isEmpty }
         }
     }
     if let out {
@@ -700,6 +786,50 @@ public func od_ax_secure_rects(
         }
     }
     return Int32(rects.count)
+}
+
+/// Test hook: the secure-field walk over made-up trees, element by
+/// element as AX would answer. Returns bits, each set when the walk did
+/// the right thing: 1 an app that cannot list its windows is given up on;
+/// 2 one with none to list has no fields; 4 a tree that loops is walked
+/// once and its field found; 8 a tree past the cap is given up on, while
+/// 16 one of exactly the cap is walked through; 32 a secure field with no
+/// frame gives the app up; 64 an element that cannot be read does, while
+/// 128 one that vanished is passed over; 256 only fields in the region are
+/// reported.
+@_cdecl("od_test_secure_walk")
+public func od_test_secure_walk() -> Int32 {
+    let region = CGRect(x: 0, y: 0, width: 100, height: 100)
+    let inside = CGRect(x: 10, y: 10, width: 20, height: 10)
+    func item(_ role: String, _ frame: CGRect = .null, _ children: [Int] = []) -> AXRead<SecureWalkItem<Int>> {
+        .ok(SecureWalkItem(role: role, subrole: nil, frame: frame, children: children))
+    }
+    func walk(_ tree: [Int: AXRead<SecureWalkItem<Int>>], cap: Int = 50) -> SecureWalk<Int> {
+        SecureWalk(region: region, cap: cap) { tree[$0] ?? .failed(.invalidUIElement) }
+    }
+    let field = item("AXSecureTextField", inside)
+    var bits: Int32 = 0
+    if walk([:]).fields(in: .failed(.cannotComplete)) == nil { bits |= 1 }
+    if walk([:]).fields(in: .failed(.noValue)) == [] { bits |= 2 }
+    let loop = [1: item("AXWindow", region, [2]), 2: item("AXGroup", region, [1, 3]), 3: field]
+    if walk(loop, cap: 3).fields(in: .ok([1])) == [inside] { bits |= 4 }
+    // A window holding a field and then a crowd, which is walked first.
+    func crowd(_ n: Int) -> [Int: AXRead<SecureWalkItem<Int>>] {
+        var t = [1: item("AXWindow", region, [2] + Array(3..<(3 + n))), 2: field]
+        for i in 3..<(3 + n) { t[i] = item("AXStaticText", inside) }
+        return t
+    }
+    if walk(crowd(48), cap: 49).fields(in: .ok([1])) == nil { bits |= 8 }
+    if walk(crowd(48), cap: 50).fields(in: .ok([1])) == [inside] { bits |= 16 }
+    let blind = [1: item("AXWindow", region, [2]), 2: item("AXSecureTextField")]
+    if walk(blind).fields(in: .ok([1])) == nil { bits |= 32 }
+    let stuck: [Int: AXRead<SecureWalkItem<Int>>] = [1: item("AXWindow", region, [2, 3]), 2: field, 3: .failed(.cannotComplete)]
+    if walk(stuck).fields(in: .ok([1])) == nil { bits |= 64 }
+    let gone = [1: item("AXWindow", region, [2, 4]), 2: field]
+    if walk(gone).fields(in: .ok([1])) == [inside] { bits |= 128 }
+    let far = [1: item("AXWindow", region, [2, 3]), 2: field, 3: item("AXSecureTextField", CGRect(x: 500, y: 0, width: 20, height: 10))]
+    if walk(far).fields(in: .ok([1])) == [inside] { bits |= 256 }
+    return bits
 }
 
 // MARK: - Notifications
@@ -778,7 +908,11 @@ private let observerCallback: AXObserverCallback = { _, element, notification, r
     guard let refcon else { return }
     let watch = Unmanaged<AXWatch>.fromOpaque(refcon).takeUnretainedValue()
     let identity = UInt64(CFHash(element))
-    (notification as String).withCString { watch.callback(watch.context, watch.pid, $0, identity) }
+    // The callback may stop this very watch (inline, on this thread): the
+    // watch and its observer stay alive until the callback has returned.
+    withExtendedLifetime(watch) {
+        (notification as String).withCString { watch.callback(watch.context, watch.pid, $0, identity) }
+    }
 }
 
 /// Start delivering `pid`'s AX notifications to `callback` on the observer
@@ -809,12 +943,14 @@ public func od_ax_watch(_ pid: Int32, _ callback: ODAXCallback?, _ context: Unsa
 }
 
 /// Stop a watch. When this returns, its callback will not be called again,
-/// so the caller may free the context.
+/// so the caller may give its context up. Called from that callback (on
+/// the observer thread), it stops the watch at once and the callback
+/// finishes; the caller keeps the context alive until it has returned.
 @_cdecl("od_ax_unwatch")
 public func od_ax_unwatch(_ id: UInt64) {
     guard let watch = watches.with({ $0.table.removeValue(forKey: id) }) else { return }
-    // On the observer thread, so no callback for this watch is running or
-    // can start once this returns.
+    // On the observer thread, so no callback for this watch is running
+    // (but the caller's own) or can start once this returns.
     let loop = Unchecked(axThread.runLoop)
     axThread.sync {
         for n in watchedNotifications {

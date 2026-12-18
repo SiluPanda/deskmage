@@ -4,16 +4,21 @@
 //! Ownership rules of the bridge:
 //! * buffers returned by `od_*` functions are malloc'd by Swift; they are
 //!   copied out here and returned with `od_free` exactly once;
-//! * callback contexts are `Box`es leaked here and reclaimed only after
-//!   the matching stop function returns, which Swift guarantees means the
-//!   callback can no longer run;
+//! * a callback context is an `Arc` whose raw pointer the bridge holds
+//!   until the matching stop function returns, after which Swift never
+//!   calls back. Each call holds a count of its own for as long as it
+//!   runs, so a handle a callback drops from inside that callback (a
+//!   one-shot watcher) frees the context only once the call has returned.
+//!   The real-time audio callbacks are the exception: their contexts are
+//!   `Box`es that only this crate's own closures reach, and those never
+//!   stop their stream;
 //! * a Rust panic never unwinds into Swift: callbacks catch it.
 
 #![allow(unsafe_code)]
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use zeroize::Zeroize;
 
@@ -25,7 +30,7 @@ type TapCallback = extern "C" fn(*mut c_void, i32, i32, bool, f64, f64, u64, boo
 type OverlayCallback = extern "C" fn(*mut c_void, i32, u64, *const c_char);
 type FrameCallback =
     extern "C" fn(*mut c_void, *const u8, i32, i32, isize, *const i32, i32, u64, i32);
-type AudioInputCallback = extern "C" fn(*mut c_void, *const f32, i32, f64, u64);
+type AudioInputCallback = extern "C" fn(*mut c_void, *const f32, i32, i32, f64, u64);
 type AudioOutputCallback = extern "C" fn(*mut c_void, *mut f32, i32, u64) -> i32;
 
 unsafe extern "C" {
@@ -101,10 +106,11 @@ unsafe extern "C" {
         scale: f64,
         exclude: *const c_char,
         geom: *mut isize,
+        covered: *mut f64,
         err: *mut *mut u8,
         err_len: *mut isize,
     ) -> *mut u8;
-    fn od_capture_clip_region(r: *mut f64) -> bool;
+    fn od_capture_clip_region(r: *mut f64, window_id: u32) -> bool;
 
     fn od_overlay_set_callback(callback: Option<OverlayCallback>, context: *mut c_void);
     fn od_overlay_run(flags: u32) -> bool;
@@ -119,6 +125,8 @@ unsafe extern "C" {
     fn od_overlay_test_menu(index: i32);
     fn od_overlay_test_click(which: i32, tagged: bool) -> bool;
     fn od_overlay_canvas_window() -> u32;
+    fn od_overlay_test_screen_change();
+    fn od_overlay_test_registrations() -> i32;
 
     fn od_ocr_recognize(
         pixels: *const u8,
@@ -148,12 +156,28 @@ unsafe extern "C" {
         io_frames: u32,
         on_input: Option<AudioInputCallback>,
         on_output: Option<AudioOutputCallback>,
-        context: *mut c_void,
+        input_context: *mut c_void,
+        output_context: *mut c_void,
         info: *mut f64,
         err: *mut *mut u8,
         err_len: *mut isize,
     ) -> i64;
     fn od_audio_stop(id: i64);
+}
+
+// Hooks the unit tests drive the bridge's own logic through, with no device
+// or keychain behind it.
+#[cfg(test)]
+unsafe extern "C" {
+    fn od_test_audio_gates(
+        on_input: Option<AudioInputCallback>,
+        on_output: Option<AudioOutputCallback>,
+        input_context: *mut c_void,
+        output_context: *mut c_void,
+    ) -> u32;
+    fn od_test_keychain_ui_guard() -> i32;
+    fn od_test_capture_start_race() -> i32;
+    fn od_test_secure_walk() -> i32;
 }
 
 // ------------------------------------------------------------------ system
@@ -330,6 +354,24 @@ pub(crate) fn ax_secure_rects(
     Err(SecureRectsError::Unsettled)
 }
 
+/// Another count of the `Arc<T>` whose raw pointer the bridge holds, for
+/// the length of one callback.
+///
+/// # Safety
+///
+/// `ctx` must come from `Arc::<T>::into_raw`, and that count must still be
+/// held: the bridge calls back only before its stop function returns, and
+/// the handle gives the count back only after that.
+unsafe fn hold<T>(ctx: *mut c_void) -> Arc<T> {
+    let p = ctx.cast_const().cast::<T>();
+    // SAFETY: by the contract `p` is a live `Arc<T>`'s pointer: adding a
+    // count and taking it as an `Arc` leaves the bridge's count as it was.
+    unsafe {
+        Arc::increment_strong_count(p);
+        Arc::from_raw(p)
+    }
+}
+
 /// Receives (pid, notification name, element identity) on the AX thread.
 pub(crate) type AxHandler = Box<dyn Fn(i32, &str, u64) + Send + Sync>;
 
@@ -337,33 +379,36 @@ extern "C" fn ax_trampoline(ctx: *mut c_void, pid: i32, name: *const c_char, ide
     if ctx.is_null() || name.is_null() {
         return;
     }
-    // SAFETY: `ctx` is the `Box<AxHandler>` leaked by `ax_watch`; it stays
-    // alive until `od_ax_unwatch` has returned, after which Swift never
-    // calls back. `name` is a NUL-terminated string valid for this call.
-    let (handler, name) = unsafe { (&*ctx.cast::<AxHandler>(), CStr::from_ptr(name)) };
+    // SAFETY: `ctx` is the `Arc<AxHandler>` `ax_watch` gave the bridge,
+    // whose count the watch holds until `od_ax_unwatch` has returned; Swift
+    // calls back only before that. `name` is NUL-terminated and valid for
+    // this call.
+    let (handler, name) = unsafe { (hold::<AxHandler>(ctx), CStr::from_ptr(name)) };
     let name = name.to_string_lossy();
     let _ = catch_unwind(AssertUnwindSafe(|| handler(pid, &name, identity)));
+    // `handler` is the last count if the call dropped its own watch.
 }
 
-/// A running AX observer; stopping it (or dropping it) unregisters it.
+/// A running AX observer; stopping it (or dropping it) unregisters it,
+/// from any thread, its own callback's included.
 pub(crate) struct AxWatch {
     id: u64,
-    ctx: *mut AxHandler,
+    ctx: *const AxHandler,
 }
 
-// SAFETY: the context is only touched by the AX thread (through the
-// trampoline) and by `drop`, which runs after Swift stopped calling back;
-// the handler itself is `Send + Sync`.
+// SAFETY: the context is an `Arc` of a `Send + Sync` handler; this handle
+// only gives its count back, in `drop`.
 unsafe impl Send for AxWatch {}
 
 pub(crate) fn ax_watch(pid: i32, handler: AxHandler) -> Option<AxWatch> {
-    let ctx = Box::into_raw(Box::new(handler));
-    // SAFETY: `ctx` is a valid leaked Box that outlives the watch (it is
-    // freed in `AxWatch::drop` after `od_ax_unwatch`).
-    let id = unsafe { od_ax_watch(pid, Some(ax_trampoline), ctx.cast()) };
+    let ctx = Arc::into_raw(Arc::new(handler));
+    // SAFETY: `ctx` is a live `Arc` whose count the watch keeps until after
+    // `od_ax_unwatch` (in `AxWatch::drop`).
+    let id = unsafe { od_ax_watch(pid, Some(ax_trampoline), ctx.cast_mut().cast()) };
     if id == 0 {
-        // SAFETY: the watch was not created, so Swift holds no reference.
-        drop(unsafe { Box::from_raw(ctx) });
+        // SAFETY: the watch was not created, so Swift holds no reference;
+        // this is the count `into_raw` gave.
+        drop(unsafe { Arc::from_raw(ctx) });
         return None;
     }
     Some(AxWatch { id, ctx })
@@ -372,10 +417,12 @@ pub(crate) fn ax_watch(pid: i32, handler: AxHandler) -> Option<AxWatch> {
 impl Drop for AxWatch {
     fn drop(&mut self) {
         // SAFETY: `id` came from `od_ax_watch`; when this returns the
-        // callback can no longer run.
+        // callback cannot start again (one running on this thread, which
+        // is dropping its own watch, finishes on its own count).
         unsafe { od_ax_unwatch(self.id) };
-        // SAFETY: `ctx` was leaked in `ax_watch` and nothing references it now.
-        drop(unsafe { Box::from_raw(self.ctx) });
+        // SAFETY: the count `ax_watch` took with `into_raw`, given back
+        // once.
+        drop(unsafe { Arc::from_raw(self.ctx) });
     }
 }
 
@@ -455,9 +502,10 @@ extern "C" fn tap_trampoline(
     if ctx.is_null() {
         return;
     }
-    // SAFETY: `ctx` is the `Mutex<TapHandler>` leaked by `tap_start`; it
-    // stays alive until `od_input_tap_stop` has returned.
-    let handler = unsafe { &*ctx.cast::<Mutex<TapHandler>>() };
+    // SAFETY: `ctx` is the `Arc<Mutex<TapHandler>>` `tap_start` gave the
+    // bridge, whose count the tap holds until `od_input_tap_stop` has
+    // returned; Swift calls back only before that.
+    let handler = unsafe { hold::<Mutex<TapHandler>>(ctx) };
     let ev = TapEvent {
         kind,
         keycode,
@@ -471,25 +519,29 @@ extern "C" fn tap_trampoline(
         let mut h = handler.lock().unwrap_or_else(|e| e.into_inner());
         h(ev);
     }));
+    // `handler` is the last count if the call dropped its own tap.
 }
 
-/// A running tap; dropping it removes the tap.
+/// A running tap; dropping it removes the tap, from any thread, its own
+/// callback's included.
 pub(crate) struct Tap {
     id: u64,
-    ctx: *mut Mutex<TapHandler>,
+    ctx: *const Mutex<TapHandler>,
 }
 
-// SAFETY: the context is only used by the tap thread (via the trampoline,
-// under the mutex) and by `drop` after the tap stopped.
+// SAFETY: the context is an `Arc` of a `Mutex` of a `Send` handler; this
+// handle only gives its count back, in `drop`.
 unsafe impl Send for Tap {}
 
 pub(crate) fn tap_start(pid: i32, handler: TapHandler) -> Option<Tap> {
-    let ctx = Box::into_raw(Box::new(Mutex::new(handler)));
-    // SAFETY: `ctx` is a valid leaked Box that outlives the tap.
-    let id = unsafe { od_input_tap_start(pid, Some(tap_trampoline), ctx.cast()) };
+    let ctx = Arc::into_raw(Arc::new(Mutex::new(handler)));
+    // SAFETY: `ctx` is a live `Arc` whose count the tap keeps until after
+    // `od_input_tap_stop` (in `Tap::drop`).
+    let id = unsafe { od_input_tap_start(pid, Some(tap_trampoline), ctx.cast_mut().cast()) };
     if id == 0 {
-        // SAFETY: no tap was created, so Swift holds no reference to `ctx`.
-        drop(unsafe { Box::from_raw(ctx) });
+        // SAFETY: no tap was created, so Swift holds no reference; this is
+        // the count `into_raw` gave.
+        drop(unsafe { Arc::from_raw(ctx) });
         return None;
     }
     Some(Tap { id, ctx })
@@ -498,10 +550,12 @@ pub(crate) fn tap_start(pid: i32, handler: TapHandler) -> Option<Tap> {
 impl Drop for Tap {
     fn drop(&mut self) {
         // SAFETY: `id` came from `od_input_tap_start`; afterwards the
-        // callback cannot run.
+        // callback cannot start again (one running on this thread, which
+        // is dropping its own tap, finishes on its own count).
         unsafe { od_input_tap_stop(self.id) };
-        // SAFETY: `ctx` was leaked in `tap_start` and is unreferenced now.
-        drop(unsafe { Box::from_raw(self.ctx) });
+        // SAFETY: the count `tap_start` took with `into_raw`, given back
+        // once.
+        drop(unsafe { Arc::from_raw(self.ctx) });
     }
 }
 
@@ -541,9 +595,10 @@ extern "C" fn frame_trampoline(
     if ctx.is_null() {
         return;
     }
-    // SAFETY: `ctx` is the `Mutex<FrameHandler>` leaked by `capture_start`;
-    // it stays alive until `od_capture_stop` has returned.
-    let handler = unsafe { &*ctx.cast::<Mutex<FrameHandler>>() };
+    // SAFETY: `ctx` is the `Arc<Mutex<FrameHandler>>` `capture_start` gave
+    // the bridge, whose count the stream holds until `od_capture_stop` has
+    // returned; Swift calls back only before that.
+    let handler = unsafe { hold::<Mutex<FrameHandler>>(ctx) };
     let frame = match kind {
         0 => {
             let (Ok(w), Ok(h), Ok(stride)) = (
@@ -604,14 +659,15 @@ fn bridge_err(p: *mut u8, len: isize) -> (String, String) {
         .map_or_else(|_| fallback(), |w| (w.error.code, w.error.message))
 }
 
-/// A running capture stream; dropping it stops the stream.
+/// A running capture stream; dropping it stops the stream, from any
+/// thread, its own callback's included.
 pub(crate) struct CaptureStream {
     id: i64,
-    ctx: *mut Mutex<FrameHandler>,
+    ctx: *const Mutex<FrameHandler>,
 }
 
-// SAFETY: the context is only used by the capture queue (via the
-// trampoline, under the mutex) and by `drop` after the stream stopped.
+// SAFETY: the context is an `Arc` of a `Mutex` of a `Send` handler; this
+// handle only gives its count back, in `drop`.
 unsafe impl Send for CaptureStream {}
 
 /// Start streaming; returns the stream and the global-point region the
@@ -630,13 +686,13 @@ pub(crate) fn capture_start(
             "bundle id with a NUL byte".to_string(),
         )
     })?;
-    let ctx = Box::into_raw(Box::new(Mutex::new(handler)));
+    let ctx = Arc::into_raw(Arc::new(Mutex::new(handler)));
     let mut info = [0f64; 4];
     let mut err: *mut u8 = std::ptr::null_mut();
     let mut err_len: isize = 0;
-    // SAFETY: `ctx` is a valid leaked Box that outlives the stream; `exclude`
-    // is NUL-terminated; `info` has room for 4 doubles; the error
-    // out-pointers are valid for the call.
+    // SAFETY: `ctx` is a live `Arc` whose count the stream keeps until after
+    // `od_capture_stop`; `exclude` is NUL-terminated; `info` has room for 4
+    // doubles; the error out-pointers are valid for the call.
     let id = unsafe {
         od_capture_start(
             display_id,
@@ -645,15 +701,16 @@ pub(crate) fn capture_start(
             max_fps,
             exclude.as_ptr(),
             Some(frame_trampoline),
-            ctx.cast(),
+            ctx.cast_mut().cast(),
             info.as_mut_ptr(),
             &mut err,
             &mut err_len,
         )
     };
     if id == 0 {
-        // SAFETY: no stream was created, so Swift holds no reference to `ctx`.
-        drop(unsafe { Box::from_raw(ctx) });
+        // SAFETY: no stream was created, so Swift holds no reference; this
+        // is the count `into_raw` gave.
+        drop(unsafe { Arc::from_raw(ctx) });
         return Err(bridge_err(err, err_len));
     }
     Ok((CaptureStream { id, ctx }, info))
@@ -662,10 +719,12 @@ pub(crate) fn capture_start(
 impl Drop for CaptureStream {
     fn drop(&mut self) {
         // SAFETY: `id` came from `od_capture_start`; once stop returns no
-        // callback is running and none will start.
+        // callback starts again (one running on this thread, which is
+        // stopping its own stream, finishes on its own count).
         unsafe { od_capture_stop(self.id) };
-        // SAFETY: `ctx` was leaked in `capture_start` and is unreferenced now.
-        drop(unsafe { Box::from_raw(self.ctx) });
+        // SAFETY: the count `capture_start` took with `into_raw`, given back
+        // once.
+        drop(unsafe { Arc::from_raw(self.ctx) });
     }
 }
 
@@ -675,6 +734,8 @@ pub(crate) struct Bgra {
     pub width: u32,
     pub height: u32,
     pub stride: usize,
+    /// The region the pixels show, in global points.
+    pub covered: [f64; 4],
 }
 
 pub(crate) fn capture_screenshot(
@@ -691,10 +752,11 @@ pub(crate) fn capture_screenshot(
         )
     })?;
     let mut geom = [0isize; 3];
+    let mut covered = [0f64; 4];
     let mut err: *mut u8 = std::ptr::null_mut();
     let mut err_len: isize = 0;
-    // SAFETY: `exclude` is NUL-terminated; `geom` has room for 3 values;
-    // the error out-pointers are valid for the call.
+    // SAFETY: `exclude` is NUL-terminated; `geom` has room for 3 values and
+    // `covered` for 4; the error out-pointers are valid for the call.
     let p = unsafe {
         od_capture_screenshot(
             display_id,
@@ -706,6 +768,7 @@ pub(crate) fn capture_screenshot(
             scale,
             exclude.as_ptr(),
             geom.as_mut_ptr(),
+            covered.as_mut_ptr(),
             &mut err,
             &mut err_len,
         )
@@ -726,14 +789,16 @@ pub(crate) fn capture_screenshot(
         width: u32::try_from(w).unwrap_or(0),
         height: u32::try_from(h).unwrap_or(0),
         stride,
+        covered,
     })
 }
 
-/// Clip a global-point region to the display holding its center.
-pub(crate) fn capture_clip_region(r: [f64; 4]) -> Option<[f64; 4]> {
+/// Clip a global-point region to the display a screenshot of it uses: the
+/// one holding `window`'s center for a window's, else the region's.
+pub(crate) fn capture_clip_region(r: [f64; 4], window: u32) -> Option<[f64; 4]> {
     let mut r = r;
     // SAFETY: `r` holds the 4 doubles the bridge reads and rewrites.
-    unsafe { od_capture_clip_region(r.as_mut_ptr()) }.then_some(r)
+    unsafe { od_capture_clip_region(r.as_mut_ptr(), window) }.then_some(r)
 }
 
 // --------------------------------------------------------------------- ocr
@@ -878,6 +943,17 @@ pub(crate) fn overlay_canvas_window() -> u32 {
     unsafe { od_overlay_canvas_window() }
 }
 
+pub(crate) fn overlay_test_screen_change() {
+    // SAFETY: no arguments; it only queues a notification on the main
+    // thread.
+    unsafe { od_overlay_test_screen_change() }
+}
+
+pub(crate) fn overlay_test_registrations() -> i32 {
+    // SAFETY: no arguments.
+    unsafe { od_overlay_test_registrations() }
+}
+
 // ------------------------------------------------------------------- audio
 
 /// The clock of audio timestamps and of the input tap (ns).
@@ -918,6 +994,25 @@ pub(crate) enum KeychainFind {
     Failed(i32),
 }
 
+/// `errSecUnimplemented`: the bridge cannot turn keychain prompts off on
+/// this macOS, so it did not look.
+pub(crate) const KEYCHAIN_UNGUARDED: i32 = -4;
+
+/// What a lookup that found nothing returned, by its OSStatus.
+pub(crate) fn keychain_status(status: i32) -> KeychainFind {
+    const ITEM_NOT_FOUND: i32 = -25300;
+    // Each is what a lookup that may not ask gets for an item whose access
+    // list does not include us: interaction not allowed (-25308), or
+    // required (-25315), authorization failed (-25293), or canceled
+    // (-128).
+    const NEEDS_APPROVAL: [i32; 4] = [-25308, -25315, -25293, -128];
+    match status {
+        ITEM_NOT_FOUND => KeychainFind::Missing,
+        s if NEEDS_APPROVAL.contains(&s) => KeychainFind::NeedsApproval,
+        s => KeychainFind::Failed(s),
+    }
+}
+
 /// The generic password `service` / `account`, never prompting.
 pub(crate) fn keychain_find(service: &str, account: &str) -> KeychainFind {
     const ERR_SEC_PARAM: i32 = -50;
@@ -953,9 +1048,7 @@ pub(crate) fn keychain_find(service: &str, account: &str) -> KeychainFind {
             unsafe { od_free(out.cast()) };
             KeychainFind::Found(bytes)
         }
-        0 => KeychainFind::Missing,
-        -1 => KeychainFind::NeedsApproval,
-        _ => KeychainFind::Failed(status),
+        _ => keychain_status(status),
     }
 }
 
@@ -972,35 +1065,81 @@ pub(crate) type AudioInput = Box<dyn FnMut(&[f32], f64, u64) + Send>;
 /// Returns how many samples came from the queue.
 pub(crate) type AudioOutput = Box<dyn FnMut(&mut [f32], u64) -> usize + Send>;
 
-/// The real-time callbacks of one stream. The bridge runs every callback
-/// of a stream under one lock, so they never overlap.
+/// The real-time callbacks of one stream.
 pub(crate) struct AudioCallbacks {
     pub input: Option<AudioInput>,
     pub output: Option<AudioOutput>,
+}
+
+/// Frames of channel 0 the capture side copies out of interleaved input
+/// per call of its sink (more come in further calls).
+const DEINTERLEAVE_FRAMES: usize = 4096;
+
+/// The capture side's context. Capture and render run on threads of
+/// their own (two IO threads when the devices differ), so each side has a
+/// context, and a gate in the bridge, of its own: neither waits on the
+/// other.
+struct AudioIn {
+    sink: AudioInput,
+    /// Channel 0 of interleaved input; its capacity is reserved up front,
+    /// so the real-time thread never allocates.
+    scratch: Vec<f32>,
+}
+
+impl AudioIn {
+    fn new(sink: AudioInput) -> Self {
+        Self {
+            sink,
+            scratch: Vec::with_capacity(DEINTERLEAVE_FRAMES),
+        }
+    }
+
+    /// `data` holds frames of `stride` interleaved samples (1: one channel
+    /// of a deinterleaved buffer); the sink gets channel 0.
+    fn deliver(&mut self, data: &[f32], stride: usize, rate: f64, at_ns: u64) {
+        if stride == 1 {
+            (self.sink)(data, rate, at_ns);
+            return;
+        }
+        let mut frames = data.chunks_exact(stride).map(|f| f[0]).peekable();
+        let mut done = 0usize;
+        while frames.peek().is_some() {
+            self.scratch.clear();
+            self.scratch
+                .extend(frames.by_ref().take(DEINTERLEAVE_FRAMES));
+            let offset = (done as f64 * 1e9 / rate.max(1.0)) as u64;
+            (self.sink)(&self.scratch, rate, at_ns.saturating_add(offset));
+            done += self.scratch.len();
+        }
+    }
 }
 
 extern "C" fn audio_input_trampoline(
     ctx: *mut c_void,
     samples: *const f32,
     frames: i32,
+    stride: i32,
     rate: f64,
     at_ns: u64,
 ) {
-    let Ok(n) = usize::try_from(frames) else {
+    let (Ok(n), Ok(stride)) = (usize::try_from(frames), usize::try_from(stride)) else {
         return;
     };
-    if ctx.is_null() || samples.is_null() || n == 0 {
+    let Some(len) = n.checked_mul(stride) else {
+        return;
+    };
+    if ctx.is_null() || samples.is_null() || len == 0 {
         return;
     }
-    // SAFETY: `ctx` is the `AudioCallbacks` leaked by `audio_start`, alive
-    // until `od_audio_stop` has returned; the bridge never runs two
-    // callbacks of a stream at once, so this is the only reference.
-    let cbs = unsafe { &mut *ctx.cast::<AudioCallbacks>() };
-    // SAFETY: the bridge passes `frames` samples, valid until we return.
-    let data = unsafe { std::slice::from_raw_parts(samples, n) };
-    if let Some(f) = cbs.input.as_mut() {
-        let _ = catch_unwind(AssertUnwindSafe(|| f(data, rate, at_ns)));
-    }
+    // SAFETY: `ctx` is the capture side's `AudioIn`, leaked by
+    // `audio_start` and alive until `od_audio_stop` has returned; the
+    // bridge calls it only under that side's gate, so this is the only
+    // reference.
+    let cb = unsafe { &mut *ctx.cast::<AudioIn>() };
+    // SAFETY: the bridge passes `frames` frames of `stride` samples, valid
+    // until we return.
+    let data = unsafe { std::slice::from_raw_parts(samples, len) };
+    let _ = catch_unwind(AssertUnwindSafe(|| cb.deliver(data, stride, rate, at_ns)));
 }
 
 extern "C" fn audio_output_trampoline(
@@ -1015,15 +1154,15 @@ extern "C" fn audio_output_trampoline(
     if ctx.is_null() || out.is_null() || n == 0 {
         return 0;
     }
-    // SAFETY: as in `audio_input_trampoline`.
-    let cbs = unsafe { &mut *ctx.cast::<AudioCallbacks>() };
+    // SAFETY: `ctx` is the render side's `AudioOutput`, leaked by
+    // `audio_start` and alive until `od_audio_stop` has returned; the
+    // bridge calls it only under that side's gate, so this is the only
+    // reference.
+    let render = unsafe { &mut *ctx.cast::<AudioOutput>() };
     // SAFETY: the bridge passes a buffer of `frames` samples for us to
     // fill, valid and unaliased until we return.
     let buf = unsafe { std::slice::from_raw_parts_mut(out, n) };
-    let Some(f) = cbs.output.as_mut() else {
-        return 0;
-    };
-    catch_unwind(AssertUnwindSafe(|| f(buf, at_ns)))
+    catch_unwind(AssertUnwindSafe(|| render(buf, at_ns)))
         .map_or(0, |filled| i32::try_from(filled.min(n)).unwrap_or(0))
 }
 
@@ -1040,12 +1179,31 @@ pub(crate) struct AudioStreamInfo {
 /// A running voice stream; dropping it stops the engine.
 pub(crate) struct AudioStreamFfi {
     id: i64,
-    ctx: *mut AudioCallbacks,
+    input: *mut AudioIn,
+    output: *mut AudioOutput,
 }
 
-// SAFETY: the context is only used by the audio threads (through the
-// trampolines, one at a time) and by `drop` after the stream stopped.
+// SAFETY: each context is only used by its side's audio thread (through
+// its trampoline, one call at a time) and by `drop` after the stream
+// stopped; both hold only `Send` callbacks.
 unsafe impl Send for AudioStreamFfi {}
+
+/// Leak a side's context for the bridge (null if the side is off).
+fn leak<T>(side: Option<T>) -> *mut T {
+    side.map_or(std::ptr::null_mut(), |v| Box::into_raw(Box::new(v)))
+}
+
+/// Reclaim a context `leak` gave.
+///
+/// # Safety
+///
+/// `p` is null or came from `leak::<T>`, and nothing else uses it any more.
+unsafe fn reclaim<T>(p: *mut T) {
+    if !p.is_null() {
+        // SAFETY: by the contract, a leaked Box no one else holds.
+        drop(unsafe { Box::from_raw(p) });
+    }
+}
 
 /// Bits of `od_audio_start`'s flags.
 pub(crate) const AUDIO_CAPTURE: u32 = 1;
@@ -1067,13 +1225,14 @@ pub(crate) fn audio_start(
         .output
         .is_some()
         .then_some(audio_output_trampoline as AudioOutputCallback);
-    let ctx = Box::into_raw(Box::new(callbacks));
+    let input = leak(callbacks.input.map(AudioIn::new));
+    let output = leak(callbacks.output);
     let mut info = [0f64; 5];
     let mut err: *mut u8 = std::ptr::null_mut();
     let mut err_len: isize = 0;
-    // SAFETY: `ctx` is a valid leaked Box that outlives the stream; `info`
-    // has room for the 5 doubles written; the error out-pointers are valid
-    // for the call.
+    // SAFETY: each context is a leaked Box (or null with its callback None)
+    // that outlives the stream; `info` has room for the 5 doubles written;
+    // the error out-pointers are valid for the call.
     let id = unsafe {
         od_audio_start(
             flags,
@@ -1081,15 +1240,20 @@ pub(crate) fn audio_start(
             io_frames,
             on_input,
             on_output,
-            ctx.cast(),
+            input.cast(),
+            output.cast(),
             info.as_mut_ptr(),
             &mut err,
             &mut err_len,
         )
     };
     if id == 0 {
-        // SAFETY: no stream was created, so Swift holds no reference to `ctx`.
-        drop(unsafe { Box::from_raw(ctx) });
+        // SAFETY: no stream was created, so Swift holds no reference to the
+        // contexts.
+        unsafe {
+            reclaim(input);
+            reclaim(output);
+        }
         return Err(bridge_err(err, err_len));
     }
     let info = AudioStreamInfo {
@@ -1099,7 +1263,7 @@ pub(crate) fn audio_start(
         output_latency_ns: info[3] as u64,
         voice_processing: info[4] != 0.0,
     };
-    Ok((AudioStreamFfi { id, ctx }, info))
+    Ok((AudioStreamFfi { id, input, output }, info))
 }
 
 impl Drop for AudioStreamFfi {
@@ -1107,7 +1271,246 @@ impl Drop for AudioStreamFfi {
         // SAFETY: `id` came from `od_audio_start`; once stop returns no
         // callback is running and none will start.
         unsafe { od_audio_stop(self.id) };
-        // SAFETY: `ctx` was leaked in `audio_start` and is unreferenced now.
-        drop(unsafe { Box::from_raw(self.ctx) });
+        // SAFETY: both were leaked in `audio_start` and are unreferenced now.
+        unsafe {
+            reclaim(self.input);
+            reclaim(self.output);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    /// Sets its flag when dropped: dropped with a handler, it says when
+    /// the handler's state was freed.
+    struct Canary(&'static AtomicBool);
+
+    impl Drop for Canary {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    // No watch, tap or stream has these ids, so the bridge's stop function
+    // does nothing: the handle's own `drop` is what is tested.
+    const NO_WATCH: u64 = u64::MAX;
+    const NO_STREAM: i64 = i64::MAX;
+
+    /// A one-shot handler drops its own handle; the flags say whether its
+    /// state was freed during the call (never) and after it (always).
+    fn check(gone: &AtomicBool, gone_mid_call: &AtomicBool) {
+        assert!(
+            !gone_mid_call.load(Ordering::SeqCst),
+            "the handler was freed while it ran"
+        );
+        assert!(
+            gone.load(Ordering::SeqCst),
+            "the handler outlived its handle"
+        );
+    }
+
+    #[test]
+    fn a_tap_its_own_callback_drops_is_freed_only_after_the_call() {
+        static GONE: AtomicBool = AtomicBool::new(false);
+        static GONE_MID_CALL: AtomicBool = AtomicBool::new(false);
+        let slot: Arc<Mutex<Option<Tap>>> = Arc::default();
+        let mine = slot.clone();
+        let canary = Canary(&GONE);
+        let handler: TapHandler = Box::new(move |_| {
+            let _alive = &canary;
+            let tap = mine.lock().unwrap().take();
+            drop(tap);
+            GONE_MID_CALL.store(GONE.load(Ordering::SeqCst), Ordering::SeqCst);
+        });
+        let ctx = Arc::into_raw(Arc::new(Mutex::new(handler)));
+        *slot.lock().unwrap() = Some(Tap { id: NO_WATCH, ctx });
+        // As the bridge calls it.
+        tap_trampoline(ctx.cast_mut().cast(), 0, 53, false, 0.0, 0.0, 1, false);
+        check(&GONE, &GONE_MID_CALL);
+    }
+
+    #[test]
+    fn an_ax_watch_its_own_callback_drops_is_freed_only_after_the_call() {
+        static GONE: AtomicBool = AtomicBool::new(false);
+        static GONE_MID_CALL: AtomicBool = AtomicBool::new(false);
+        let slot: Arc<Mutex<Option<AxWatch>>> = Arc::default();
+        let mine = slot.clone();
+        let canary = Canary(&GONE);
+        let handler: AxHandler = Box::new(move |_, _, _| {
+            let _alive = &canary;
+            let watch = mine.lock().unwrap().take();
+            drop(watch);
+            GONE_MID_CALL.store(GONE.load(Ordering::SeqCst), Ordering::SeqCst);
+        });
+        let ctx = Arc::into_raw(Arc::new(handler));
+        *slot.lock().unwrap() = Some(AxWatch { id: NO_WATCH, ctx });
+        ax_trampoline(ctx.cast_mut().cast(), 1, c"AXValueChanged".as_ptr(), 7);
+        check(&GONE, &GONE_MID_CALL);
+    }
+
+    #[test]
+    fn a_capture_stream_its_own_callback_drops_is_freed_only_after_the_call() {
+        static GONE: AtomicBool = AtomicBool::new(false);
+        static GONE_MID_CALL: AtomicBool = AtomicBool::new(false);
+        let slot: Arc<Mutex<Option<CaptureStream>>> = Arc::default();
+        let mine = slot.clone();
+        let canary = Canary(&GONE);
+        let handler: FrameHandler = Box::new(move |_| {
+            let _alive = &canary;
+            let stream = mine.lock().unwrap().take();
+            drop(stream);
+            GONE_MID_CALL.store(GONE.load(Ordering::SeqCst), Ordering::SeqCst);
+        });
+        let ctx = Arc::into_raw(Arc::new(Mutex::new(handler)));
+        *slot.lock().unwrap() = Some(CaptureStream { id: NO_STREAM, ctx });
+        // An "unchanged" frame: no pixels.
+        frame_trampoline(
+            ctx.cast_mut().cast(),
+            std::ptr::null(),
+            0,
+            0,
+            0,
+            std::ptr::null(),
+            0,
+            1,
+            1,
+        );
+        check(&GONE, &GONE_MID_CALL);
+    }
+
+    #[test]
+    fn a_keychain_item_that_may_not_be_read_without_asking_needs_approval() {
+        let approval = |s| matches!(keychain_status(s), KeychainFind::NeedsApproval);
+        // errSecInteractionRequired, as a file-based keychain answers with
+        // interaction off, included.
+        for s in [-25308, -25315, -25293, -128] {
+            assert!(approval(s), "{s}");
+        }
+        assert!(matches!(keychain_status(-25300), KeychainFind::Missing));
+        assert!(matches!(
+            keychain_status(KEYCHAIN_UNGUARDED),
+            KeychainFind::Failed(KEYCHAIN_UNGUARDED)
+        ));
+        assert!(matches!(
+            keychain_status(-25307),
+            KeychainFind::Failed(-25307)
+        ));
+    }
+
+    /// No keychain is touched: the hook stands in for the lookup itself.
+    #[test]
+    fn a_keychain_lookup_runs_with_prompts_off_and_puts_the_switch_back() {
+        // SAFETY: no arguments; the hook restores what it changes.
+        let bits = unsafe { od_test_keychain_ui_guard() };
+        assert_ne!(bits, -1, "this macOS has no keychain interaction switch");
+        assert_eq!(bits & 1, 1, "a lookup ran with keychain prompts allowed");
+        assert_eq!(bits & 2, 2, "the switch was not put back");
+        assert_eq!(bits & 4, 4, "a host's own setting was overwritten");
+        assert_eq!(bits & 8, 8, "the lookup's answer was lost");
+    }
+
+    #[test]
+    fn a_capture_stream_that_starts_after_its_caller_gave_up_is_stopped() {
+        // SAFETY: no arguments, no state outside the hook.
+        let bits = unsafe { od_test_capture_start_race() };
+        assert_eq!(bits & 1, 1, "a late start was left running");
+        assert_eq!(bits & 8, 8, "a timely start was stopped");
+        assert_eq!(bits & 6, 6, "a completion just after the timeout was lost");
+    }
+
+    #[test]
+    fn the_secure_field_walk_gives_an_app_up_whenever_it_cannot_see_all_of_it() {
+        // SAFETY: no arguments; the hook walks trees of its own.
+        let bits = unsafe { od_test_secure_walk() };
+        let expect = [
+            (1, "an app that cannot list its windows was trusted"),
+            (2, "an app with no windows was given up on"),
+            (4, "a looping tree was not walked once through"),
+            (8, "a tree past the cap was trusted"),
+            (16, "a tree of exactly the cap was given up on"),
+            (32, "a secure field with no frame was passed over"),
+            (64, "an element that could not be read was passed over"),
+            (128, "a vanished element gave the app up"),
+            (256, "the fields reported were not those in the region"),
+        ];
+        for (bit, what) in expect {
+            assert_eq!(bits & bit, bit, "{what} ({bits:#b})");
+        }
+    }
+
+    type Delivered = Arc<Mutex<Vec<(Vec<f32>, f64, u64)>>>;
+
+    fn recording_input() -> (AudioIn, Delivered) {
+        let got = Delivered::default();
+        let sink = got.clone();
+        let input = AudioIn::new(Box::new(move |s: &[f32], rate, at| {
+            sink.lock().unwrap().push((s.to_vec(), rate, at));
+        }));
+        (input, got)
+    }
+
+    #[test]
+    fn capture_and_render_never_wait_on_each_other_or_on_stop() {
+        let (input, got) = recording_input();
+        let rendered: Arc<Mutex<Vec<u64>>> = Arc::default();
+        let seen = rendered.clone();
+        let output: AudioOutput = Box::new(move |buf: &mut [f32], at| {
+            buf.fill(0.5);
+            seen.lock().unwrap().push(at);
+            buf.len()
+        });
+        let (i, o) = (leak(Some(input)), leak(Some(output)));
+        // SAFETY: the contexts match the trampolines, and live until
+        // `reclaim` below; the hook drops its callbacks before it returns.
+        let bits = unsafe {
+            od_test_audio_gates(
+                Some(audio_input_trampoline),
+                Some(audio_output_trampoline),
+                i.cast(),
+                o.cast(),
+            )
+        };
+        // SAFETY: leaked above; the hook holds them no more.
+        unsafe {
+            reclaim(i);
+            reclaim(o);
+        }
+        assert_eq!(bits & 1, 1, "render had to wait for the capture side");
+        assert_eq!(bits & 2, 2, "capture waited for a gate held by stop");
+        assert_eq!(bits & 8, 8, "render reached Rust after stop");
+        // Capture reached Rust once: with its gate free, before the stop,
+        // channel 0 of the interleaved frames.
+        assert_eq!(
+            *got.lock().unwrap(),
+            vec![(vec![1.0, 2.0, 3.0, 4.0], 48_000.0, 3)]
+        );
+        assert_eq!(*rendered.lock().unwrap(), vec![1]);
+    }
+
+    #[test]
+    fn interleaved_capture_hands_on_channel_0_in_bounded_chunks() {
+        let (mut input, got) = recording_input();
+        let frames = DEINTERLEAVE_FRAMES + 904;
+        let data: Vec<f32> = (0..frames).flat_map(|f| [f as f32, -1.0, -2.0]).collect();
+        input.deliver(&data, 3, 48_000.0, 1_000);
+        let got = got.lock().unwrap();
+        assert_eq!(got.len(), 2);
+        let all: Vec<f32> = got.iter().flat_map(|(s, _, _)| s.clone()).collect();
+        assert_eq!(all, (0..frames).map(|f| f as f32).collect::<Vec<_>>());
+        assert_eq!(got[0].2, 1_000);
+        // The second chunk starts DEINTERLEAVE_FRAMES frames later.
+        assert_eq!(got[1].2, 1_000 + 85_333_333);
+        // The scratch buffer never grew: the real-time thread did not
+        // allocate.
+        assert_eq!(input.scratch.capacity(), DEINTERLEAVE_FRAMES);
+        drop(got);
+        // One channel of a deinterleaved buffer passes straight through.
+        let (mut mono, got) = recording_input();
+        mono.deliver(&[0.25, 0.5], 1, 16_000.0, 7);
+        assert_eq!(*got.lock().unwrap(), vec![(vec![0.25, 0.5], 16_000.0, 7)]);
     }
 }

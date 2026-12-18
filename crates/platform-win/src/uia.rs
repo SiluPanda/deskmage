@@ -269,7 +269,8 @@ pub fn role_of(f: &Facts<'_>) -> Role {
 
 /// An element's identity: its runtime id hashed (FNV-1a). Stable for the
 /// element's life, and what its handle is, so a snapshot's handles stay
-/// valid in the next one.
+/// valid in the next one. Never 0 (no identity), and never has the
+/// [`UNNAMED`] bit.
 pub fn identity(runtime_id: &[i32]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for v in runtime_id {
@@ -278,7 +279,49 @@ pub fn identity(runtime_id: &[i32]) -> u64 {
             h = h.wrapping_mul(0x0100_0000_01b3);
         }
     }
-    h
+    match h & !UNNAMED {
+        0 => 1,
+        h => h,
+    }
+}
+
+/// Whether a search of a window for password fields can be trusted to
+/// find them, given its app's integrity level and opendive's: not for an
+/// app above opendive's (User Interface Privilege Isolation lets UI
+/// Automation answer for it with no elements rather than an error), nor
+/// for one whose level, or opendive's, cannot be read. Such a window is
+/// masked whole.
+pub fn password_search_sees(theirs: Option<u32>, ours: Option<u32>) -> bool {
+    matches!((theirs, ours), (Some(t), Some(o)) if t <= o)
+}
+
+/// How many elements a SAFEARRAY's (inclusive) bounds hold, none when
+/// they are inverted, counted without overflow.
+pub fn bounds_len(lo: i32, hi: i32) -> usize {
+    usize::try_from(i64::from(hi) - i64::from(lo) + 1).unwrap_or(0)
+}
+
+/// The bit of the handles of elements with no runtime id, which no
+/// identity has: neither is ever taken for the other.
+pub const UNNAMED: u64 = 1 << 63;
+
+/// Handles for the elements a snapshot shows. An element's identity is its
+/// handle; one with no identity (0: some MSAA-bridged and custom controls
+/// have no runtime id) gets one of its own, new each time it is seen, so
+/// it can still be read and acted on while it is kept.
+#[derive(Debug, Default)]
+pub struct Handles {
+    unnamed: u64,
+}
+
+impl Handles {
+    pub fn handle(&mut self, identity: u64) -> u64 {
+        if identity != 0 {
+            return identity;
+        }
+        self.unnamed = self.unnamed.wrapping_add(1) & !UNNAMED;
+        UNNAMED | self.unnamed
+    }
 }
 
 /// The scroll percentage after scrolling `delta` pixels in a view
@@ -467,6 +510,46 @@ mod tests {
         assert_ne!(identity(&a), identity(&[42, 0x1234, 8]));
         assert_ne!(identity(&[1, 2]), identity(&[2, 1]));
         assert_ne!(identity(&[]), identity(&[0]));
+    }
+
+    #[test]
+    fn a_window_above_opendives_integrity_is_masked_whole() {
+        const MEDIUM: u32 = 0x2000;
+        const HIGH: u32 = 0x3000;
+        const SYSTEM: u32 = 0x4000;
+        assert!(password_search_sees(Some(MEDIUM), Some(MEDIUM)));
+        assert!(password_search_sees(Some(0x1000), Some(MEDIUM)));
+        assert!(password_search_sees(Some(HIGH), Some(HIGH)));
+        // An elevated app's, a system process's, or one that cannot be
+        // read: not searched.
+        assert!(!password_search_sees(Some(HIGH), Some(MEDIUM)));
+        assert!(!password_search_sees(Some(SYSTEM), Some(HIGH)));
+        assert!(!password_search_sees(None, Some(MEDIUM)));
+        assert!(!password_search_sees(Some(MEDIUM), None));
+    }
+
+    #[test]
+    fn array_bounds_count_their_elements_without_overflow() {
+        assert_eq!(bounds_len(0, 2), 3);
+        assert_eq!(bounds_len(1, 1), 1);
+        assert_eq!(bounds_len(5, 4), 0);
+        assert_eq!(bounds_len(i32::MAX, i32::MIN), 0);
+        assert_eq!(bounds_len(i32::MIN, i32::MAX), 1 << 32);
+    }
+
+    #[test]
+    fn an_element_with_no_runtime_id_gets_a_handle_of_its_own() {
+        let mut h = Handles::default();
+        let (a, b) = (h.handle(0), h.handle(0));
+        assert!(a != 0 && b != 0 && a != b, "{a:#x} {b:#x}");
+        // An identity is its own handle, and never one of those.
+        for rid in [vec![42, 0x1234, 7], vec![], vec![0], vec![-1; 8]] {
+            let id = identity(&rid);
+            assert_ne!(id, 0);
+            assert_eq!(id & UNNAMED, 0);
+            assert_eq!(h.handle(id), id);
+        }
+        assert_eq!(a & UNNAMED, UNNAMED);
     }
 
     #[test]

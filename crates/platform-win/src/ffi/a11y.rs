@@ -9,8 +9,9 @@
 //!   that have one and are not password fields ([`uia::value_query`]). A
 //!   password field's text is never asked for.
 //! * A handle is the element's runtime id hashed: stable for the element's
-//!   life, so it is its identity too. Elements are kept by handle for two
-//!   snapshots after they were last seen.
+//!   life, so it is its identity too. An element with no runtime id gets a
+//!   handle of its own each time it is seen ([`uia::Handles`]). Elements
+//!   are kept by handle for two snapshots after they were last seen.
 //! * Events: focus everywhere, new top-level windows, and the followed
 //!   apps' windows (structure, property and automation events), delivered
 //!   to the router. A property change's new value is never read.
@@ -81,12 +82,7 @@ fn gone() -> PlatformError {
 }
 
 fn rect_of(r: RECT) -> Rect {
-    Rect::new(
-        f64::from(r.left),
-        f64::from(r.top),
-        f64::from(r.right - r.left),
-        f64::from(r.bottom - r.top),
-    )
+    crate::screen::rect_from_edges(r.left, r.top, r.right, r.bottom)
 }
 
 /// What one element's cache says.
@@ -352,6 +348,8 @@ struct Uia {
     ids: IUIAutomationCacheRequest,
     name: IUIAutomationCacheRequest,
     handles: HashMap<u64, (IUIAutomationElement, u64)>,
+    /// Handles of the elements with no runtime id.
+    unnamed: uia::Handles,
     generation: u64,
     jobs: mpsc::Sender<Job>,
     subs: Vec<Subscription>,
@@ -405,6 +403,7 @@ impl Uia {
             ids,
             name,
             handles: HashMap::new(),
+            unnamed: uia::Handles::default(),
             generation: 0,
             jobs,
             subs: Vec::new(),
@@ -413,10 +412,11 @@ impl Uia {
         })
     }
 
-    fn keep(&mut self, identity: u64, el: &IUIAutomationElement) {
-        if identity != 0 {
-            self.handles.insert(identity, (el.clone(), self.generation));
-        }
+    /// Keep `el` for its handle (its identity's, or one of its own).
+    fn keep(&mut self, identity: u64, el: &IUIAutomationElement) -> NativeHandle {
+        let h = self.unnamed.handle(identity);
+        self.handles.insert(h, (el.clone(), self.generation));
+        NativeHandle(h)
     }
 
     fn element(&self, h: NativeHandle) -> PlatformResult<IUIAutomationElement> {
@@ -527,9 +527,9 @@ impl Uia {
                 continue;
             }
             let idx = elements.len() as u32;
-            self.keep(n.identity, &el);
+            let handle = self.keep(n.identity, &el);
             elements.push(RawElement {
-                handle: NativeHandle(n.identity),
+                handle,
                 identity: n.identity,
                 value: if n.secure {
                     None
@@ -584,7 +584,7 @@ impl Uia {
         }
         .map(|b| text(&b))
         .filter(|s| !s.is_empty());
-        self.keep(n.identity, fresh);
+        let handle = self.keep(n.identity, fresh);
         LiveElement {
             role: n.role,
             label: n.name,
@@ -597,7 +597,7 @@ impl Uia {
             autocomplete: None,
             input_type: None,
             identity: n.identity,
-            handle: NativeHandle(n.identity),
+            handle,
             app: system::app_context(n.pid, None),
         }
     }
@@ -784,6 +784,7 @@ impl Uia {
     fn secure_rects(&self, region: Rect, exclude: &[String]) -> PlatformResult<Vec<Rect>> {
         let e = err("password fields");
         let mut out = Vec::new();
+        let ours = system::own_integrity_level();
         // SAFETY: calls on live UI Automation objects of this thread.
         unsafe {
             let root = self.auto.GetRootElement().map_err(&e)?;
@@ -802,6 +803,12 @@ impl Uia {
                 let Ok(w) = tops.GetElement(i) else { continue };
                 let n = read_cached(&w);
                 if n.offscreen || !n.frame.intersects(&region) {
+                    continue;
+                }
+                // An app UI Automation may not see into (UIPI answers for it
+                // with nothing, not an error): masked whole.
+                if !uia::password_search_sees(system::integrity_level(n.pid), ours) {
+                    out.push(n.frame);
                     continue;
                 }
                 let exe = system::process_exe(n.pid).unwrap_or_default();

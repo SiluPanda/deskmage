@@ -25,7 +25,9 @@
 # The build is reproducible in the same way as the macOS one:
 # - its dependencies are --locked;
 # - its target directory is separate from development builds;
-# - the binary carries no build-machine paths (checked).
+# - the binary carries no build-machine paths (checked by
+#   scripts/check-build-paths.sh, on every binary packaged, built here or
+#   given with OPENDIVE_BIN).
 set -euo pipefail
 
 die() {
@@ -80,13 +82,10 @@ else
 	cargo build --release --locked -p opendive-cli --bin opendive
 	BIN="$CARGO_TARGET_DIR/release/opendive"
 	[[ -x "$BIN" ]] || die "cargo did not produce $BIN"
-	leaks="$(grep -c -a -F "$HOME" "$BIN" || true)"
-	if [[ "$leaks" != 0 ]]; then
-		# Whole strings, so the file that recorded its path can be named.
-		strings -a "$BIN" | grep -F "$HOME" | head -5 >&2 || true
-		die "the binary holds build-machine paths (above); it would publish them"
-	fi
 fi
+# Built here or not, before it runs: no path of this machine in it.
+"$ROOT/scripts/check-build-paths.sh" "$BIN" ||
+	die "the binary holds build-machine paths (above); it would publish them"
 
 step "checking that the binary runs"
 said="$("$BIN" version)" || die "the binary does not run"

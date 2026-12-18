@@ -49,6 +49,19 @@ impl VirtualDesktop {
     }
 }
 
+/// A rectangle from its edges (a Windows `RECT`'s), in f64: no
+/// coordinate, however wild (an app's `CW_USEDEFAULT`, `i32::MIN`), wraps
+/// its size around; inverted edges make an empty one.
+pub fn rect_from_edges(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+    let (l, t) = (f64::from(left), f64::from(top));
+    Rect::new(
+        l,
+        t,
+        (f64::from(right) - l).max(0.0),
+        (f64::from(bottom) - t).max(0.0),
+    )
+}
+
 /// A monitor's scale: its DPI over the 96 that is 100 percent.
 pub fn dpi_scale(dpi: u32) -> f64 {
     if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 }
@@ -278,6 +291,22 @@ pub fn rgba_to_bgra(pixels: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rect_of_any_edges_has_its_true_size() {
+        let r = rect_from_edges(i32::MIN, 0, 100, 10);
+        assert_eq!(r.w, 100.0 + 2_147_483_648.0);
+        assert_eq!(r.h, 10.0);
+        let r = rect_from_edges(-10, i32::MIN, i32::MAX, i32::MAX);
+        assert_eq!((r.w, r.h), (f64::from(i32::MAX) + 10.0, 4_294_967_295.0));
+        // Inverted: empty.
+        let r = rect_from_edges(100, 100, 0, 50);
+        assert!(r.is_empty() && r.w == 0.0 && r.h == 0.0);
+        assert_eq!(
+            rect_from_edges(10, 20, 30, 60),
+            Rect::new(10.0, 20.0, 20.0, 40.0)
+        );
+    }
 
     #[test]
     fn absolute_coordinates_land_on_the_pixel_they_name() {

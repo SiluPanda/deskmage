@@ -2,7 +2,9 @@
 //! only the user's SID), and each end checks who runs the other, as the
 //! Unix socket checks uids. A pipe of the same name made first by anyone
 //! else is refused: the daemon will not start on it, and the bridge will
-//! not talk to it.
+//! not talk to it. The bridge opens it anonymously, so a server that is
+//! not the daemon learns nothing of the user by impersonating it before
+//! the bridge checks who serves the pipe.
 
 #![allow(unsafe_code)]
 
@@ -12,24 +14,33 @@ use std::os::windows::io::AsRawHandle;
 use tokio::net::windows::named_pipe::{
     ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
 };
-use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_BUSY, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_CANT_OPEN_ANONYMOUS, ERROR_PIPE_BUSY, HANDLE, HLOCAL, LocalFree,
+};
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::{
-    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
-    TokenUser,
+    GetTokenInformation, PSECURITY_DESCRIPTOR, RevertToSelf, SECURITY_ATTRIBUTES,
+    SECURITY_IMPERSONATION_LEVEL, TOKEN_QUERY, TOKEN_USER, TokenImpersonationLevel, TokenUser,
 };
 use windows::Win32::System::Pipes::{
-    GetNamedPipeClientProcessId, GetNamedPipeServerProcessId, WaitNamedPipeW,
+    GetNamedPipeClientProcessId, GetNamedPipeServerProcessId, ImpersonateNamedPipeClient,
+    WaitNamedPipeW,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetCurrentThread, OpenProcess, OpenProcessToken, OpenThreadToken,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::core::{HSTRING, PWSTR};
 
 /// How long to wait for a free instance when every one is busy, in ms.
 const BUSY_WAIT_MS: u32 = 5_000;
+
+/// `SECURITY_ANONYMOUS` (`SecurityAnonymous << 16`): the server may not
+/// identify the client, let alone act as it. (Tokio adds
+/// `SECURITY_SQOS_PRESENT`, without which the level is not applied.)
+const SECURITY_ANONYMOUS: u32 = 0;
 
 fn other(what: &'static str) -> impl Fn(windows_core::Error) -> io::Error {
     move |e| io::Error::other(format!("{what}: {}", e.message()))
@@ -133,7 +144,10 @@ pub fn server_sid(pipe: &NamedPipeClient) -> io::Result<String> {
 pub async fn open(name: &str) -> io::Result<NamedPipeClient> {
     let busy = || io::Error::new(io::ErrorKind::TimedOut, "the opendive daemon is busy");
     for _ in 0..8 {
-        match ClientOptions::new().open(name) {
+        match ClientOptions::new()
+            .security_qos_flags(SECURITY_ANONYMOUS)
+            .open(name)
+        {
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) => {
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 let wide = HSTRING::from(name);
@@ -152,4 +166,40 @@ pub async fn open(name: &str) -> io::Result<NamedPipeClient> {
         }
     }
     Err(busy())
+}
+
+/// Whether the client of `pipe` lets its server learn who it is: the
+/// server acts as the client of the last message read (for a moment, on
+/// this thread) and asks for that identity. For tests of the bridge's
+/// anonymity: `Ok(false)` is what a server gets from it.
+#[doc(hidden)]
+pub fn client_identifiable(pipe: &NamedPipeServer) -> io::Result<bool> {
+    // SAFETY: the impersonation is this thread's and ends before the
+    // function returns (RevertToSelf, whatever happened); the token opened
+    // is closed after it is read into a value of its own size.
+    unsafe {
+        ImpersonateNamedPipeClient(HANDLE(pipe.as_raw_handle()))
+            .map_err(other("acting as the pipe's client"))?;
+        let mut token = HANDLE::default();
+        let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token);
+        RevertToSelf().map_err(other("ending the pipe client's impersonation"))?;
+        match opened {
+            Err(e) if e.code() == ERROR_CANT_OPEN_ANONYMOUS.to_hresult() => return Ok(false),
+            Err(e) => return Err(other("the pipe client's token")(e)),
+            Ok(()) => {}
+        }
+        let mut level = SECURITY_IMPERSONATION_LEVEL::default();
+        let mut len = 0u32;
+        let got = GetTokenInformation(
+            token,
+            TokenImpersonationLevel,
+            Some((&mut level as *mut SECURITY_IMPERSONATION_LEVEL).cast()),
+            size_of::<SECURITY_IMPERSONATION_LEVEL>() as u32,
+            &mut len,
+        );
+        let _ = CloseHandle(token);
+        got.map_err(other("the pipe client's impersonation level"))?;
+        // SecurityAnonymous is 0; Identification and above name the user.
+        Ok(level.0 > 0)
+    }
 }

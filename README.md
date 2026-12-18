@@ -199,14 +199,18 @@ that only your user can reach. [PROTOCOL.md](PROTOCOL.md) documents every messag
 ### Talking to it
 
 ```sh
-security add-generic-password -s dev.opendive.app -a gemini -w   # asks for your Gemini key
+security add-generic-password -s dev.opendive.app -a gemini \
+    -T "$PWD/target/release/opendive" -w           # asks for your Gemini key
 ./target/release/opendive voice                    # Gemini Live, on this Mac
 ./target/release/opendive voice --backend openai   # OpenAI Realtime (account: openai)
 ./target/release/opendive voice --sim --mic speech.wav   # the simulated desktop
 ```
 
 A key can also come from `GEMINI_API_KEY` or `OPENAI_API_KEY`. `opendive doctor` says
-where it found each key, by name, never by value.
+where it found each key, by name, never by value. `-T` puts that opendive on the key's
+access list. opendive never lets the keychain prompt: a key it may not read (one stored
+without `-T`, or after a rebuild, which macOS sees as another program) is reported with
+how to allow it, in Keychain Access or by storing the key again.
 
 - **How a session runs.** The model hears the microphone and answers aloud. It acts
   through the engine and its firewall, like any other agent, and sees a masked

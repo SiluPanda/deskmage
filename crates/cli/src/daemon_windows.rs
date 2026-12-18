@@ -5,7 +5,10 @@
 //!
 //! 1. The pipe is named for the user (`\\.\pipe\opendive-<SID>`) and its
 //!    first instance must be new: a pipe of that name made first by anyone
-//!    else stops the daemon rather than being shared.
+//!    else stops the daemon rather than being shared. That first instance
+//!    is kept, disconnected (no client can open it), for as long as the
+//!    daemon runs: the name is never free for someone else to take while
+//!    the instances clients use come and go.
 //! 2. Its DACL lets only that user open it, and remote clients are refused.
 //! 3. Every connection's client process is checked to run as that user
 //!    before a single byte is read from it.
@@ -51,6 +54,9 @@ pub fn peer_allowed(peer: &str, owner: &str) -> bool {
 pub struct Listener {
     name: String,
     owner: String,
+    /// The pipe's first instance, holding its name: disconnected, so no
+    /// client reaches it.
+    _anchor: NamedPipeServer,
     next: Option<NamedPipeServer>,
 }
 
@@ -70,7 +76,7 @@ fn pipe_path(path: &Path) -> io::Result<String> {
 pub async fn bind(path: &Path) -> io::Result<(Listener, String)> {
     let name = pipe_path(path)?;
     let owner = pipe::user_sid()?;
-    let next = pipe::create(&name, &owner, true).map_err(|e| {
+    let anchor = pipe::create(&name, &owner, true).map_err(|e| {
         // ERROR_ACCESS_DENIED: the name is taken.
         if e.raw_os_error() == Some(5) {
             io::Error::new(
@@ -81,10 +87,15 @@ pub async fn bind(path: &Path) -> io::Result<(Listener, String)> {
             e
         }
     })?;
+    // Disconnected, an instance takes no client until it listens again,
+    // which this one never does.
+    anchor.disconnect()?;
+    let next = pipe::create(&name, &owner, false)?;
     Ok((
         Listener {
             name,
             owner: owner.clone(),
+            _anchor: anchor,
             next: Some(next),
         },
         owner,
@@ -279,6 +290,60 @@ mod tests {
         c.welcomed().await;
         stop.send(()).unwrap();
         server.await.unwrap().unwrap();
+    }
+
+    /// A refused client, with no session running and no next instance
+    /// to be made, leaves the pipe's name held all the same.
+    #[tokio::test]
+    async fn the_pipe_stays_the_daemons_while_no_instance_serves() {
+        let name = format!(r"\\.\pipe\opendive-test-held-{}", std::process::id());
+        let (mut listener, _) = bind(Path::new(&name)).await.unwrap();
+        // No instance after the first can be made, and every client is
+        // refused (it is not SYSTEM).
+        listener.owner = "S-1-not-a-sid".into();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve(listener, "S-1-5-18".into(), engine(), async {
+            let _ = stopped.await;
+        }));
+        // Refused: the daemon's end goes, and nothing comes.
+        let mut c = Client::open(&name).await;
+        assert!(matches!(c.lines.next_line().await, Ok(None) | Err(_)));
+        // The name is still taken: nobody else can make the pipe.
+        assert_eq!(
+            bind(Path::new(&name)).await.err().map(|e| e.kind()),
+            Some(io::ErrorKind::AddrInUse)
+        );
+        stop.send(()).unwrap();
+        server.await.unwrap().unwrap();
+    }
+
+    /// The bridge opens the pipe anonymously: whoever serves it cannot
+    /// learn who opened it by acting as the client.
+    #[tokio::test]
+    async fn the_bridge_does_not_let_the_server_act_as_it() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let name = format!(r"\\.\pipe\opendive-test-anon-{}", std::process::id());
+        let sid = pipe::user_sid().unwrap();
+        let server = pipe::create(&name, &sid, true).unwrap();
+        let mut client = pipe::open(&name).await.unwrap();
+        server.connect().await.unwrap();
+        // A server acts as its client as of a message it read.
+        client.write_all(b"x").await.unwrap();
+        let mut server = server;
+        let mut one = [0u8; 1];
+        server.read_exact(&mut one).await.unwrap();
+        assert!(!pipe::client_identifiable(&server).unwrap());
+        // As opened without asking for anonymity, it would be known.
+        let known = format!(r"\\.\pipe\opendive-test-known-{}", std::process::id());
+        let mut server = pipe::create(&known, &sid, true).unwrap();
+        let mut client = tokio::net::windows::named_pipe::ClientOptions::new()
+            .open(&known)
+            .unwrap();
+        server.connect().await.unwrap();
+        client.write_all(b"x").await.unwrap();
+        server.read_exact(&mut one).await.unwrap();
+        assert!(pipe::client_identifiable(&server).unwrap());
     }
 
     #[tokio::test(start_paused = true)]

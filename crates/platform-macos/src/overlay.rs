@@ -239,6 +239,20 @@ pub fn test_canvas_window() -> u32 {
     ffi::overlay_canvas_window()
 }
 
+/// Test support: tell the overlay the screens changed, as AppKit does when
+/// a display comes or goes or changes resolution.
+#[doc(hidden)]
+pub fn test_screen_change() {
+    ffi::overlay_test_screen_change();
+}
+
+/// Test support: the observers and handlers the overlay has registered and
+/// not removed (0 once it has stopped).
+#[doc(hidden)]
+pub fn test_registrations() -> i32 {
+    ffi::overlay_test_registrations()
+}
+
 /// Test support: choose item `index` of the menu-bar item's menu.
 #[doc(hidden)]
 pub fn test_menu(index: i32) {

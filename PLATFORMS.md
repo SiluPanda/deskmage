@@ -33,10 +33,12 @@ through `zbus`, X11 through `x11rb`. Building needs no `cmake` and no `-dev` pac
 
 Password fields never leave capture, and their text is never read:
 
-- On X11, every screenshot has them blacked out, and password managers' windows too. If
-  a password field shows and cannot be located, no screenshot is taken.
+- On X11, every screenshot has them blacked out, and password managers' windows too. An
+  app whose accessibility tree cannot be read in full has its windows blacked out whole.
+  If a password field shows and cannot be located, or an app does not answer, no
+  screenshot is taken.
 - On Wayland, where no app learns where windows are, no screenshot is taken while one
-  shows.
+  shows. An app that does not say whether it shows counts as showing.
 
 The frames for change detection are scaled-down brightness only. They never leave the
 process.
@@ -44,6 +46,10 @@ process.
 There is no menu bar. After Esc Esc, or after the user takes the mouse, the pill says
 so, and the user's own click on it resumes. A synthetic click never does. A review card
 also counts only the user's clicks, and only once it has been on screen for 350 ms.
+Through XWayland, whose X server cannot tell the portal's clicks from the user's, a click
+on the overlay counts only if the kernel's input devices saw a button press or a touch at
+that moment, and no other click came with it. That needs the `input` group, as the kill
+switch does; without it the overlay does not start.
 
 The overlay may fail to start: there may be no X display, no SHAPE or XInput2
 extension, or no font. opendive then says why. With no review card to show, every step
@@ -113,8 +119,10 @@ None of the following has run on a real Linux desktop yet:
 - **Both**:
   - There is no on-device text recognition. Aim verification uses accessibility and
     DevTools only.
-  - The overlay's own pixels are in frames and screenshots. (On macOS, capture excludes
-    the overlay.)
+  - The overlay's own pixels are in screenshots. (On macOS, capture excludes the
+    overlay.) The X11 frames for change detection hold the pixels under what the
+    overlay draws at their last values, so its drawing is never taken for a change on
+    screen.
 
 ## Windows
 
@@ -145,7 +153,9 @@ Password fields never leave capture, and their text is never read:
   for elements that are not password fields.
 - Each screenshot is blacked out over the password fields and credential managers'
   windows found just before the pixels are taken, and again just after. A window that
-  cannot be read is blacked out whole.
+  cannot be read is blacked out whole, and so is the window of an app with a higher
+  integrity level than opendive's (one running as administrator while opendive does
+  not), since UI Automation shows opendive none of its elements.
 
 The frames for change detection are scaled-down brightness only. They never leave the
 process.

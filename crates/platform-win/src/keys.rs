@@ -247,6 +247,14 @@ pub fn wheel_units(pixels: i32) -> i32 {
     if units == 0 { pixels.signum() } else { units }
 }
 
+/// Wheel units for a vertical scroll of `dy` pixels: the wheel turns
+/// away from the user (positive) to scroll up, the other way from
+/// opendive's `dy`; at the far end (`i32::MIN`) the sign flips without
+/// overflowing.
+pub fn vertical_wheel_units(dy: i32) -> i32 {
+    wheel_units(dy).saturating_neg()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -402,5 +410,14 @@ mod tests {
         assert_eq!(wheel_units(-1), -2);
         assert_eq!(wheel_units(25), 60);
         assert!(wheel_units(i32::MAX) > 0 && wheel_units(i32::MIN) < 0);
+    }
+
+    #[test]
+    fn a_vertical_scroll_turns_the_wheel_the_other_way_even_at_the_far_end() {
+        assert_eq!(vertical_wheel_units(50), -120);
+        assert_eq!(vertical_wheel_units(-50), 120);
+        assert_eq!(vertical_wheel_units(0), 0);
+        assert_eq!(vertical_wheel_units(i32::MIN), i32::MAX);
+        assert_eq!(vertical_wheel_units(i32::MAX), -i32::MAX);
     }
 }

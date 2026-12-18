@@ -63,12 +63,7 @@ use crate::stop::Stop;
 const RETRY: Duration = Duration::from_secs(1);
 
 fn rect_of(r: RECT) -> Rect {
-    Rect::new(
-        f64::from(r.left),
-        f64::from(r.top),
-        f64::from(r.right - r.left),
-        f64::from(r.bottom - r.top),
-    )
+    crate::screen::rect_from_edges(r.left, r.top, r.right, r.bottom)
 }
 
 /// One display: an adapter's output attached to the desktop.
@@ -386,13 +381,16 @@ impl Duplication {
         let mut rects = Vec::with_capacity(moves.len() * 2 + dirty.len());
         for m in &moves {
             let d = m.DestinationRect;
-            let (w, h) = (d.right - d.left, d.bottom - d.top);
+            let (w, h) = (
+                d.right.saturating_sub(d.left),
+                d.bottom.saturating_sub(d.top),
+            );
             rects.push((d.left, d.top, d.right, d.bottom));
             rects.push((
                 m.SourcePoint.x,
                 m.SourcePoint.y,
-                m.SourcePoint.x + w,
-                m.SourcePoint.y + h,
+                m.SourcePoint.x.saturating_add(w),
+                m.SourcePoint.y.saturating_add(h),
             ));
         }
         rects.extend(dirty.iter().map(|r| (r.left, r.top, r.right, r.bottom)));

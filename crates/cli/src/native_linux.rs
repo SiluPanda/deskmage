@@ -7,8 +7,9 @@
 //!   own keys and mouse, XRender-scaled frames;
 //! * on Wayland, the desktop portal, which asks the user once a session
 //!   for remote control, and the kernel's input devices for the kill
-//!   switch (the `input` group). There are no live frames on Wayland:
-//!   waits rest on accessibility events.
+//!   switch and for the review card, whose clicks count only with a
+//!   physical press (the `input` group). There are no live frames on
+//!   Wayland: waits rest on accessibility events.
 //!
 //! There is no menu bar: after Esc Esc or a yield to the user's mouse,
 //! the pill says so, and a click on it (the user's own, never synthetic
@@ -235,8 +236,17 @@ async fn session<T>(opts: NativeOptions, work: Work<T>) -> Result<T, String> {
         })
         .collect();
     // Without an overlay no review card can be shown, so nothing that
-    // needs the user's confirmation can run: those steps are refused.
-    let overlay = match X11Overlay::new() {
+    // needs the user's confirmation can run: those steps are refused. On
+    // Wayland the card needs the kernel's pointing devices too, to tell
+    // the user's clicks from the portal's.
+    let made = match desktop.display {
+        DisplayKind::Wayland => {
+            let logical: Vec<_> = parts.screens.iter().map(|d| d.frame).collect();
+            X11Overlay::on_xwayland(&logical)
+        }
+        _ => X11Overlay::new(),
+    };
+    let overlay = match made {
         Ok(o) => Some(Arc::new(o)),
         Err(e) => {
             eprintln!(
@@ -245,6 +255,14 @@ async fn session<T>(opts: NativeOptions, work: Work<T>) -> Result<T, String> {
             None
         }
     };
+    // Its own drawing is not the desktop changing (X11 frames would take
+    // it in: no window can be left out of them there).
+    if let (Some(frames), Some(o)) = (&parts.frames, &overlay) {
+        let o = Arc::downgrade(o);
+        frames.ignore_overlay(Arc::new(move || {
+            o.upgrade().map(|o| o.drawn()).unwrap_or_default()
+        }));
+    }
     let gate: Arc<dyn ConfirmationGate> = match &overlay {
         Some(o) => Arc::new(OverlayGate::new(o.as_ref()).map_err(|e| e.to_string())?),
         None => Arc::new(DenyAllGate),

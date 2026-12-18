@@ -28,7 +28,7 @@ use opendive_brain::live::gemini::{GeminiConfig, GeminiLive};
 use opendive_brain::live::openai::{OpenAiConfig, OpenAiRealtime};
 use opendive_brain::voice::{VoiceEvent, VoiceSession, VoiceStats};
 use opendive_core::platform::PillMode;
-use opendive_core::secret::{KEYCHAIN_SERVICE, KeySource, Provider, Secret, SecretStore, find_key};
+use opendive_core::secret::{KeySource, Provider, Secret, SecretStore, find_key};
 use tokio::sync::mpsc;
 
 /// The live model service.
@@ -73,12 +73,11 @@ pub fn key_for(
     match find_key(p, env, store) {
         Ok(Some(found)) => Ok(found),
         Ok(None) => Err(format!(
-            "no {} API key: set {}, or store it in the keychain with \
-             `security add-generic-password -s {KEYCHAIN_SERVICE} -a {} -w` \
+            "no {} API key: set {}, or store it in the keychain with `{}` \
              (it asks for the key, which keeps it out of your shell history)",
             backend.name(),
             p.env_vars().join(" or "),
-            p.id(),
+            crate::store_key_command(p.id()),
         )),
         Err(e) => Err(e.to_string()),
     }
@@ -372,8 +371,10 @@ mod tests {
     fn a_missing_key_says_where_to_put_one_and_a_found_one_says_where_from() {
         let e = key_for(Backend::Gemini, |_| None, None).unwrap_err();
         assert!(e.contains("GEMINI_API_KEY or GOOGLE_API_KEY"), "{e}");
+        assert!(e.contains(&crate::store_key_command("gemini")), "{e}");
+        #[cfg(target_os = "macos")]
         assert!(
-            e.contains("security add-generic-password -s dev.opendive.app -a gemini -w"),
+            e.contains("security add-generic-password -s dev.opendive.app -a gemini -T "),
             "{e}"
         );
         let env = |v: &str| (v == "OPENAI_API_KEY").then(|| "sk-test-1".to_string());

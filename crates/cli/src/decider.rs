@@ -9,7 +9,7 @@ use opendive_brain::decider::{
 };
 use opendive_core::decide::calibrate::{Calibration, KindFit, MIN_SAMPLES, Sample};
 use opendive_core::decide::{Choice, Decider, Decision, DecisionGate, Question, QuestionKind};
-use opendive_core::secret::{KEYCHAIN_SERVICE, Provider, Secret, SecretStore, find_key};
+use opendive_core::secret::{Provider, Secret, SecretStore, find_key};
 
 /// `p`'s key, from `env` then `store`; without one, where to put it.
 pub fn cloud_key(
@@ -20,12 +20,11 @@ pub fn cloud_key(
     match find_key(p, env, store) {
         Ok(Some((k, _))) => Ok(k),
         Ok(None) => Err(format!(
-            "no {} API key: set {}, or store it in the keychain with \
-             `security add-generic-password -s {KEYCHAIN_SERVICE} -a {} -w` \
+            "no {} API key: set {}, or store it in the keychain with `{}` \
              (it asks for the key, which keeps it out of your shell history)",
             p.id(),
             p.env_vars().join(" or "),
-            p.id(),
+            crate::store_key_command(p.id()),
         )),
         Err(e) => Err(e.to_string()),
     }

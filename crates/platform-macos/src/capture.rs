@@ -111,15 +111,36 @@ fn masked_screenshot(
     window: u32,
     exclude: &[String],
     region: Rect,
-    mut mask: SecureFieldMask,
+    mask: SecureFieldMask,
 ) -> PlatformResult<MaskedFrame> {
-    let [x, y, w, h] = ffi::capture_clip_region([region.x, region.y, region.w, region.h])
+    masked_with(
+        region,
+        mask,
+        |r| ffi::capture_clip_region(r, window),
+        |r| ax::secure_field_rects(r, (window != 0).then_some(window)),
+        |r| ffi::capture_screenshot(0, window, r, 0.0, exclude).map_err(capture_error),
+    )
+}
+
+/// [`masked_screenshot`] with the system's parts given: `clip` the region
+/// to the display the capture will use, find the `secure` fields there,
+/// and `capture` it.
+fn masked_with(
+    region: Rect,
+    mut mask: SecureFieldMask,
+    clip: impl FnOnce([f64; 4]) -> Option<[f64; 4]>,
+    secure: impl FnOnce(Rect) -> PlatformResult<Vec<Rect>>,
+    capture: impl FnOnce([f64; 4]) -> PlatformResult<ffi::Bgra>,
+) -> PlatformResult<MaskedFrame> {
+    let [x, y, w, h] = clip([region.x, region.y, region.w, region.h])
         .ok_or_else(|| PlatformError::NotFound("the region is not on any display".into()))?;
     let region = Rect::new(x, y, w, h);
     // Enumerate secure fields first: without them, no pixels at all.
-    let secure = ax::secure_field_rects(region, (window != 0).then_some(window))?;
-    let px =
-        ffi::capture_screenshot(0, window, [x, y, w, h], 0.0, exclude).map_err(capture_error)?;
+    let secure = secure(region)?;
+    let px = capture([x, y, w, h])?;
+    // The masks are placed by `region`: pixels of anywhere else would have
+    // them beside the fields they hide.
+    covered_as_asked(region, px.covered)?;
     for r in secure {
         mask.add(r);
     }
@@ -133,6 +154,26 @@ fn masked_screenshot(
     )
     .ok_or_else(|| PlatformError::Backend("the capture returned a malformed image".into()))?;
     Ok(mask.apply(raw))
+}
+
+/// Do the pixels show the region whose secure fields were found (to half
+/// a point)?
+fn covered_as_asked(asked: Rect, covered: [f64; 4]) -> PlatformResult<()> {
+    let [x, y, w, h] = covered;
+    let near = |a: f64, b: f64| (a - b).abs() <= 0.5;
+    let same = near(x, asked.x)
+        && near(y, asked.y)
+        && near(x + w, asked.x + asked.w)
+        && near(y + h, asked.y + asked.h);
+    if same {
+        Ok(())
+    } else {
+        Err(PlatformError::Backend(format!(
+            "the screenshot covered ({x}, {y}, {w}×{h}), not the region its secure fields were \
+             found in ({}, {}, {}×{}): no pixels are returned",
+            asked.x, asked.y, asked.w, asked.h
+        )))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -269,5 +310,75 @@ impl PlatformCapture for MacCapture {
         // copy (the pixels are already masked).
         let copy = frame.clone();
         Box::pin(blocking(move || recognize(&copy, level)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A white 20×10 capture (1 pixel per point) that shows `covered`.
+    fn white(covered: [f64; 4]) -> ffi::Bgra {
+        ffi::Bgra {
+            data: vec![255; 20 * 10 * 4],
+            width: 20,
+            height: 10,
+            stride: 20 * 4,
+            covered,
+        }
+    }
+
+    fn shot(covered: [f64; 4]) -> PlatformResult<MaskedFrame> {
+        masked_with(
+            Rect::new(100.0, 50.0, 20.0, 10.0),
+            SecureFieldMask::new(),
+            Some,
+            // A password field over the left half.
+            |_| Ok(vec![Rect::new(100.0, 50.0, 10.0, 10.0)]),
+            |_| Ok(white(covered)),
+        )
+    }
+
+    #[test]
+    fn a_screenshot_masks_the_secure_fields_of_the_region_it_shows() {
+        let f = shot([100.0, 50.0, 20.0, 10.0]).unwrap();
+        assert_eq!(f.pixel(2, 5), [0, 0, 0, 255], "the field shows");
+        assert_eq!(f.pixel(17, 5), [255, 255, 255, 255]);
+    }
+
+    /// A capture of another display's part of a window (or anywhere else)
+    /// would show the field beside its mask: nothing is returned.
+    #[test]
+    fn a_screenshot_of_another_region_than_asked_returns_no_pixels() {
+        for covered in [
+            [1540.0, 50.0, 20.0, 10.0],
+            [100.0, 50.0, 10.0, 10.0],
+            [110.0, 50.0, 20.0, 10.0],
+        ] {
+            let e = shot(covered)
+                .err()
+                .unwrap_or_else(|| panic!("{covered:?}: pixels of another region came back"));
+            assert!(matches!(e, PlatformError::Backend(_)), "{covered:?}: {e}");
+        }
+        // Rounding to the pixel grid is not another region.
+        assert!(shot([100.25, 49.75, 20.0, 10.5]).is_ok());
+    }
+
+    /// The fields are found before any pixels are taken.
+    #[test]
+    fn no_pixels_are_taken_when_the_secure_fields_cannot_be_listed() {
+        let mut captured = false;
+        let r = masked_with(
+            Rect::new(0.0, 0.0, 20.0, 10.0),
+            SecureFieldMask::new(),
+            Some,
+            |_| Err(PlatformError::PermissionDenied("Accessibility".into())),
+            |r| {
+                captured = true;
+                Ok(white(r))
+            },
+        );
+        assert!(r.is_err());
+        assert!(!captured);
     }
 }

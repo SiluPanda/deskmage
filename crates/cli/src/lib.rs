@@ -51,6 +51,24 @@ pub fn keychain() -> Option<&'static dyn SecretStore> {
     None
 }
 
+/// A command that stores `account`'s key where [`keychain`] reads it. Each
+/// asks for the key itself, which keeps it out of shell history.
+pub fn store_key_command(account: &str) -> String {
+    use opendive_core::secret::KEYCHAIN_SERVICE;
+    // macOS: `-T` puts this program on the item's access list, or reading
+    // it would need the user's approval.
+    #[cfg(target_os = "macos")]
+    return opendive_platform_macos::keychain::store_command(KEYCHAIN_SERVICE, account);
+    #[cfg(target_os = "linux")]
+    return format!(
+        "secret-tool store --label=\"opendive {account}\" service {KEYCHAIN_SERVICE} account {account}"
+    );
+    #[cfg(windows)]
+    return format!("cmdkey /generic:{KEYCHAIN_SERVICE}/{account} /user:{account} /pass");
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    format!("(no keychain here; {KEYCHAIN_SERVICE} / {account} cannot be stored)")
+}
+
 /// Parse an execution mode name (`background`, `drive`, `guide`, `dry_run`
 /// or `dry-run`).
 pub fn parse_mode(s: &str) -> Result<ExecMode, String> {

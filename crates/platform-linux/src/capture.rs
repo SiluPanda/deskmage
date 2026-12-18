@@ -511,7 +511,41 @@ fn grab(conn: &RustConnection, chain: &Chain) -> PlatformResult<(Vec<u8>, u32, u
     Ok((luma(&bgra), u32::from(w), u32::from(h)))
 }
 
-/// Stream frames of `region` from `conn` into `router` until stopped.
+/// What opendive's overlay draws now (global points). X11 has no way to
+/// leave a window out of the screen's pixels, so frames hold what was
+/// under it instead (see [`hold_under`]).
+pub type Drawn = Arc<dyn Fn() -> Vec<Rect> + Send + Sync>;
+
+/// Put back `prev`'s pixels in `frame` (both `w`×`h` luma of `covered`)
+/// wherever `rects` (global points) are, with a pixel's margin for the
+/// scaling's blur: what the overlay draws is never a change of the
+/// desktop's. What it covers shows again once it moves on.
+pub fn hold_under(frame: &mut [u8], prev: &[u8], w: u32, h: u32, covered: Rect, rects: &[Rect]) {
+    let (wu, hu) = (w as usize, h as usize);
+    if frame.len() != wu * hu || prev.len() != frame.len() || covered.is_empty() {
+        return;
+    }
+    let (sx, sy) = (f64::from(w) / covered.w, f64::from(h) / covered.h);
+    let span = |a: f64, b: f64, to: usize| {
+        let lo = (a.floor() - 1.0).clamp(0.0, to as f64) as usize;
+        let hi = (b.ceil() + 1.0).clamp(0.0, to as f64) as usize;
+        (lo, hi)
+    };
+    for r in rects
+        .iter()
+        .filter(|r| r.is_finite() && r.intersects(&covered))
+    {
+        let (x0, x1) = span((r.x - covered.x) * sx, (r.max_x() - covered.x) * sx, wu);
+        let (y0, y1) = span((r.y - covered.y) * sy, (r.max_y() - covered.y) * sy, hu);
+        for row in y0..y1 {
+            let at = row * wu;
+            frame[at + x0..at + x1].copy_from_slice(&prev[at + x0..at + x1]);
+        }
+    }
+}
+
+/// Stream frames of `region` from `conn` into `router` until stopped,
+/// holding still what `overlay` draws.
 fn spawn_frames(
     conn: RustConnection,
     screen: usize,
@@ -519,6 +553,7 @@ fn spawn_frames(
     cfg: &CaptureConfig,
     router: Arc<EventRouter>,
     keyframe: Duration,
+    overlay: Option<Drawn>,
 ) -> PlatformResult<StreamHandle> {
     let s = &conn.setup().roots[screen];
     let (root, sw, sh) = (s.root, s.width_in_pixels, s.height_in_pixels);
@@ -562,6 +597,9 @@ fn spawn_frames(
             let mut seq = 1u64;
             let mut damaged = true;
             let mut last: Option<Vec<u8>> = None;
+            // What the overlay drew around the last grab: its pixels may
+            // still be on screen (it paints a moment after it moves).
+            let mut drawn_then: Vec<Rect> = Vec::new();
             let mut last_grab: Option<Instant> = None;
             let mut next = Instant::now();
             while !stopping.stopped() {
@@ -584,9 +622,20 @@ fn spawn_frames(
                         }
                         damaged = false;
                         last_grab = Some(now);
-                        let Ok((y, w, h)) = grab(&conn, &chain) else {
+                        let before = overlay.as_ref().map(|f| f()).unwrap_or_default();
+                        let Ok((mut y, w, h)) = grab(&conn, &chain) else {
                             return;
                         };
+                        if let Some(f) = &overlay {
+                            let mut drawn = before;
+                            drawn.extend(f());
+                            if let Some(prev) = &last {
+                                let mut under = drawn.clone();
+                                under.extend_from_slice(&drawn_then);
+                                hold_under(&mut y, prev, w, h, covered, &under);
+                            }
+                            drawn_then = drawn;
+                        }
                         if last.as_ref() == Some(&y) {
                             router.unchanged_frame(seq);
                         } else {
@@ -632,6 +681,7 @@ pub struct X11Capture {
     a11y: Arc<LinuxAccessibility>,
     exclude: Vec<String>,
     keyframe: Duration,
+    overlay: Mutex<Option<Drawn>>,
 }
 
 impl std::fmt::Debug for X11Capture {
@@ -655,7 +705,16 @@ impl X11Capture {
             a11y,
             exclude: exclusions(&[]),
             keyframe: KEYFRAME,
+            overlay: Mutex::new(None),
         })
+    }
+
+    /// Frames started from now on hold still what opendive's overlay
+    /// draws, so its own drawing (the cursor's glide, the pill) is never
+    /// taken for the desktop changing. Screenshots still show it: X11
+    /// cannot leave a window out of the screen's pixels.
+    pub fn ignore_overlay(&self, drawn: Drawn) {
+        *self.overlay.lock().unwrap_or_else(|e| e.into_inner()) = Some(drawn);
     }
 
     /// Take a frame at least this often, damage or not.
@@ -694,7 +753,12 @@ impl PlatformCapture for X11Capture {
     ) -> PlatformResult<StreamHandle> {
         let region = self.display_region(&cfg)?;
         let (conn, screen) = (self.connect)()?;
-        spawn_frames(conn, screen, region, &cfg, router, self.keyframe)
+        let overlay = self
+            .overlay
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        spawn_frames(conn, screen, region, &cfg, router, self.keyframe, overlay)
     }
 
     fn screenshot<'a>(

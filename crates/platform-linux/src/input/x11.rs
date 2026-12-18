@@ -46,14 +46,36 @@ pub fn keycode_for(map: &[u32], per: u8, min: u8, sym: u32) -> Option<(u8, bool)
 }
 
 /// A keycode with no keysyms at all, to borrow for unmapped characters
-/// (the highest, which no layout uses).
-pub fn spare_keycode(map: &[u32], per: u8, min: u8) -> Option<u8> {
+/// (the highest, which no layout uses), other than those in `taken`.
+pub fn spare_keycode(map: &[u32], per: u8, min: u8, taken: &[u8]) -> Option<u8> {
     let per = usize::from(per.max(1));
     map.chunks(per)
         .enumerate()
         .rev()
-        .find(|(_, syms)| syms.iter().all(|s| *s == 0))
-        .and_then(|(i, _)| u8::try_from(usize::from(min) + i).ok())
+        .filter(|(_, syms)| syms.iter().all(|s| *s == 0))
+        .filter_map(|(i, _)| u8::try_from(usize::from(min) + i).ok())
+        .find(|kc| !taken.contains(kc))
+}
+
+/// How many keycodes a server's range holds. The core protocol keeps
+/// keycodes within 8..=255, so the count fits the request's byte; a server
+/// that says otherwise is refused rather than misread.
+pub fn keycode_count(min: u8, max: u8) -> PlatformResult<u8> {
+    if min < 8 || max < min {
+        return Err(PlatformError::Backend(format!(
+            "X11: the server's keycodes run from {min} to {max}, outside 8..=255"
+        )));
+    }
+    Ok(max - min + 1)
+}
+
+/// A spare keycode lent to a keysym while its key is down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Borrowed {
+    sym: u32,
+    keycode: u8,
+    /// Presses not yet released.
+    held: u32,
 }
 
 /// The X11 button of a mouse button.
@@ -94,7 +116,10 @@ struct X11 {
     min: u8,
     per: u8,
     map: Vec<u32>,
-    spare: Option<u8>,
+    /// Keys borrowed for keysyms the map lacks, until released. Kept
+    /// apart from the map: borrowing changes it, and the server's notice
+    /// of that makes it be read again.
+    borrowed: Vec<Borrowed>,
     xkb: bool,
 }
 
@@ -124,7 +149,7 @@ impl X11 {
             min: 0,
             per: 1,
             map: Vec::new(),
-            spare: None,
+            borrowed: Vec::new(),
             xkb,
         };
         x.reload()?;
@@ -133,15 +158,15 @@ impl X11 {
 
     fn reload(&mut self) -> PlatformResult<()> {
         let (min, max) = (self.conn.setup().min_keycode, self.conn.setup().max_keycode);
+        let count = keycode_count(min, max)?;
         let reply = self
             .conn
-            .get_keyboard_mapping(min, max - min + 1)
+            .get_keyboard_mapping(min, count)
             .map_err(x_err)?
             .reply()
             .map_err(x_err)?;
         self.min = min;
         self.per = reply.keysyms_per_keycode;
-        self.spare = spare_keycode(&reply.keysyms, reply.keysyms_per_keycode, min);
         self.map = reply.keysyms;
         Ok(())
     }
@@ -200,8 +225,10 @@ impl X11 {
         keycode_for(&self.map, self.per, self.min, sym)
     }
 
-    fn remap_spare(&self, sym: u32) -> PlatformResult<u8> {
-        let spare = self.spare.ok_or_else(|| {
+    /// Lend a spare key to `sym`.
+    fn borrow(&mut self, sym: u32) -> PlatformResult<u8> {
+        let taken: Vec<u8> = self.borrowed.iter().map(|b| b.keycode).collect();
+        let spare = spare_keycode(&self.map, self.per, self.min, &taken).ok_or_else(|| {
             PlatformError::Unsupported(format!(
                 "the keyboard map has no key for keysym {sym:#x} and no spare key to borrow"
             ))
@@ -211,25 +238,54 @@ impl X11 {
             .change_keyboard_mapping(1, spare, self.per, &syms)
             .map_err(x_err)?;
         self.sync()?;
+        self.borrowed.push(Borrowed {
+            sym,
+            keycode: spare,
+            held: 1,
+        });
         Ok(spare)
     }
 
-    fn unmap_spare(&self, spare: u8) -> PlatformResult<()> {
-        let syms = vec![0u32; usize::from(self.per)];
-        self.conn
-            .change_keyboard_mapping(1, spare, self.per, &syms)
-            .map_err(x_err)?;
-        self.sync()
+    /// Release `sym`'s borrowed key, giving it back once no press of it
+    /// is left; false if `sym` has none.
+    fn release_borrowed(&mut self, sym: u32) -> PlatformResult<bool> {
+        let Some(i) = self.borrowed.iter().position(|b| b.sym == sym) else {
+            return Ok(false);
+        };
+        let b = &mut self.borrowed[i];
+        b.held = b.held.saturating_sub(1);
+        let (keycode, done) = (b.keycode, b.held == 0);
+        self.fake(xproto::KEY_RELEASE_EVENT, keycode, 0, 0)?;
+        if done {
+            self.borrowed.remove(i);
+            self.sync()?;
+            let syms = vec![0u32; usize::from(self.per)];
+            self.conn
+                .change_keyboard_mapping(1, keycode, self.per, &syms)
+                .map_err(x_err)?;
+            self.sync()?;
+        }
+        Ok(true)
     }
 
     /// Press or release the key for `sym` in layout `group` (sent with
     /// the next round trip).
-    fn key(&self, sym: u32, down: bool, group: u8) -> PlatformResult<()> {
+    fn key(&mut self, sym: u32, down: bool, group: u8) -> PlatformResult<()> {
         let kind = if down {
             xproto::KEY_PRESS_EVENT
         } else {
             xproto::KEY_RELEASE_EVENT
         };
+        // A borrowed key first: once lent, the map (read again after the
+        // server's notice) shows `sym` on it as if it were the layout's.
+        if !down && self.release_borrowed(sym)? {
+            return Ok(());
+        }
+        if down && let Some(b) = self.borrowed.iter_mut().find(|b| b.sym == sym) {
+            b.held += 1;
+            let keycode = b.keycode;
+            return self.fake(kind, keycode, 0, 0);
+        }
         match self.keycode(sym, group) {
             Some((kc, shift)) => {
                 let shift_kc = if shift {
@@ -251,22 +307,16 @@ impl X11 {
                 Ok(())
             }
             None if down => {
-                // Pressed now, released (and unmapped) by the matching up.
-                let spare = self.remap_spare(sym)?;
+                // Pressed now, released (and given back) by the matching up.
+                let spare = self.borrow(sym)?;
                 self.fake(kind, spare, 0, 0)
             }
-            None => match self.spare {
-                Some(spare) => {
-                    self.fake(kind, spare, 0, 0)?;
-                    self.sync()?;
-                    self.unmap_spare(spare)
-                }
-                None => Ok(()),
-            },
+            // Not down: nothing to release.
+            None => Ok(()),
         }
     }
 
-    fn type_char(&self, c: char, group: u8) -> PlatformResult<()> {
+    fn type_char(&mut self, c: char, group: u8) -> PlatformResult<()> {
         let sym = char_keysym(c);
         self.key(sym, true, group)?;
         self.key(sym, false, group)
@@ -362,7 +412,7 @@ impl X11Input {
         super::keys_allowed(dest, self.scope, || x.active_pid())
     }
 
-    fn modifiers(&self, x: &X11, mods: Modifiers, down: bool) -> PlatformResult<()> {
+    fn modifiers(&self, x: &mut X11, mods: Modifiers, down: bool) -> PlatformResult<()> {
         for sym in super::modifier_keysyms(mods, down) {
             x.key(sym, down, 0)?;
         }
@@ -373,7 +423,7 @@ impl X11Input {
 impl PlatformInput for X11Input {
     fn post_key(&self, key: Key, down: bool, dest: KeyDest) -> PlatformResult<()> {
         let mut x = self.x();
-        self.check_keys(&x, dest)?;
+        super::key_event_allowed(down, dest, self.scope, || x.active_pid())?;
         let sym = key_keysym(key)
             .ok_or_else(|| PlatformError::unsupported(format!("{key:?} has no X11 key")))?;
         x.refresh()?;
@@ -395,18 +445,18 @@ impl PlatformInput for X11Input {
 
     fn post_mouse(&self, ev: MouseEvent) -> PlatformResult<()> {
         super::pointer_allowed(self.scope)?;
-        let x = self.x();
+        let mut x = self.x();
         let (px, py) = (coord(ev.at.x), coord(ev.at.y));
         x.fake(xproto::MOTION_NOTIFY_EVENT, 0, px, py)?;
         match ev.kind {
             MouseEventKind::Move | MouseEventKind::Drag(_) => {}
             MouseEventKind::Down(b) => {
-                self.modifiers(&x, ev.modifiers, true)?;
+                self.modifiers(&mut x, ev.modifiers, true)?;
                 x.fake(xproto::BUTTON_PRESS_EVENT, button(b), px, py)?;
             }
             MouseEventKind::Up(b) => {
                 x.fake(xproto::BUTTON_RELEASE_EVENT, button(b), px, py)?;
-                self.modifiers(&x, ev.modifiers, false)?;
+                self.modifiers(&mut x, ev.modifiers, false)?;
             }
         }
         x.sync()
@@ -437,10 +487,11 @@ impl PlatformInput for X11Input {
 
 #[cfg(test)]
 mod tests {
+    use opendive_core::input::SafeInput;
     use opendive_core::keys::{Modifier, NamedKey};
 
     use super::*;
-    use crate::x11fake::{FakeX, ROOT, State};
+    use crate::x11fake::{FakeX, MAX_KEYCODE, MIN_KEYCODE, PER, ROOT, State};
 
     /// A US layout on the fake display.
     fn display(group: u8) -> (FakeX, X11Input) {
@@ -506,6 +557,88 @@ mod tests {
         );
     }
 
+    /// A key the layout lacks, pressed and released in two calls: in
+    /// between, the server's notice of the borrowing makes the map be read
+    /// again, and the borrowed key must still be released and given back.
+    #[test]
+    fn a_borrowed_key_held_across_calls_is_released_and_given_back() {
+        let euro = Key::Char('€');
+        for group in [0, 1] {
+            let (fake, input) = display(group);
+            input.post_key(euro, true, KeyDest::Hid).unwrap();
+            input.post_key(euro, false, KeyDest::Hid).unwrap();
+            assert_eq!(
+                fake.take_log(),
+                [
+                    "ChangeKeyboardMapping 255 0x10020ac",
+                    "KeyPress 255",
+                    "KeyRelease 255",
+                    "ChangeKeyboardMapping 255 0x0",
+                ],
+                "group {group}"
+            );
+            // Nothing is left mapped.
+            let st = fake.state.lock().unwrap();
+            let at = usize::from(255 - MIN_KEYCODE) * usize::from(PER);
+            assert_eq!(st.keymap[at..at + usize::from(PER)], [0, 0]);
+        }
+    }
+
+    /// In another layout every character borrows; with one spare key, the
+    /// held one is still released (the map read again has no spare left).
+    #[test]
+    fn the_last_spare_key_is_released_too() {
+        let (fake, input) = display(1);
+        {
+            let mut st = fake.state.lock().unwrap();
+            for kc in MIN_KEYCODE..MAX_KEYCODE {
+                let at = usize::from(kc - MIN_KEYCODE) * usize::from(PER);
+                if st.keymap[at] == 0 {
+                    st.map_key(kc, [0x1000 + u32::from(kc), 0]);
+                }
+            }
+        }
+        let a = Key::Char('a');
+        let safe = SafeInput::new(std::sync::Arc::new(input));
+        safe.key_down(a, KeyDest::Hid).unwrap();
+        let report = safe.emergency_release();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(
+            fake.take_log(),
+            [
+                "ChangeKeyboardMapping 255 0x61",
+                "KeyPress 255",
+                "KeyRelease 255",
+                "ChangeKeyboardMapping 255 0x0",
+            ]
+        );
+    }
+
+    /// Two missing keys held at once borrow two keys, each given back by
+    /// its own release.
+    #[test]
+    fn keys_held_together_borrow_keys_of_their_own() {
+        let (fake, input) = display(0);
+        let (euro, yen) = (Key::Char('€'), Key::Char('¥'));
+        input.post_key(euro, true, KeyDest::Hid).unwrap();
+        input.post_key(yen, true, KeyDest::Hid).unwrap();
+        input.post_key(euro, false, KeyDest::Hid).unwrap();
+        input.post_key(yen, false, KeyDest::Hid).unwrap();
+        assert_eq!(
+            fake.take_log(),
+            [
+                "ChangeKeyboardMapping 255 0x10020ac",
+                "KeyPress 255",
+                "ChangeKeyboardMapping 254 0xa5",
+                "KeyPress 254",
+                "KeyRelease 255",
+                "ChangeKeyboardMapping 255 0x0",
+                "KeyRelease 254",
+                "ChangeKeyboardMapping 254 0x0",
+            ]
+        );
+    }
+
     #[test]
     fn a_changed_keyboard_map_is_read_again() {
         let (fake, input) = display(0);
@@ -526,11 +659,14 @@ mod tests {
         let esc = Key::Named(NamedKey::Escape);
         input.post_key(esc, true, KeyDest::Pid(4242)).unwrap();
         assert!(matches!(
-            input.post_key(esc, false, KeyDest::Pid(1)),
+            input.post_key(esc, true, KeyDest::Pid(1)),
             Err(PlatformError::Unsupported(_))
         ));
         assert!(input.post_text("a", KeyDest::Pid(1)).is_err());
-        assert_eq!(fake.take_log(), ["KeyPress 9"]);
+        // A release types nothing, and a held key must not stick: it always
+        // goes out.
+        input.post_key(esc, false, KeyDest::Pid(1)).unwrap();
+        assert_eq!(fake.take_log(), ["KeyPress 9", "KeyRelease 9"]);
         // A scoped backend types only into its app, and never clicks.
         let (fake, conn) = FakeX::start({
             let mut st = State::default();
@@ -543,6 +679,26 @@ mod tests {
         assert!(scoped.post_text("a", KeyDest::Hid).is_err());
         assert!(scoped.post_scroll(Point::new(1.0, 1.0), 0, 50).is_err());
         assert!(!fake.take_log().iter().any(|l| l.starts_with("Key")));
+    }
+
+    /// The kill switch releases a held key after the user has clicked into
+    /// another app: the release goes out, and nothing stays down.
+    #[test]
+    fn a_held_key_is_released_after_the_focus_moves_on() {
+        let (fake, input) = display(0);
+        let safe = SafeInput::new(std::sync::Arc::new(input));
+        let esc = Key::Named(NamedKey::Escape);
+        safe.key_down(esc, KeyDest::Pid(4242)).unwrap();
+        {
+            let mut st = fake.state.lock().unwrap();
+            st.set_prop(ROOT, "_NET_ACTIVE_WINDOW", 33, vec![0x50_0002]);
+            st.set_prop(0x50_0002, "_NET_WM_PID", 6, vec![999]);
+        }
+        assert!(safe.key_down(esc, KeyDest::Pid(4242)).is_err());
+        let report = safe.emergency_release();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.keys, [esc]);
+        assert_eq!(fake.take_log(), ["KeyPress 9", "KeyRelease 9"]);
     }
 
     #[test]
@@ -614,11 +770,20 @@ mod tests {
     }
 
     #[test]
+    fn a_keycode_range_outside_the_protocol_is_refused() {
+        assert_eq!(keycode_count(8, 255).unwrap(), 248);
+        assert_eq!(keycode_count(8, 8).unwrap(), 1);
+        for (min, max) in [(0, 255), (0, 7), (9, 8), (255, 8)] {
+            assert!(keycode_count(min, max).is_err(), "{min}..={max}");
+        }
+    }
+
+    #[test]
     fn the_spare_keycode_is_one_no_layout_uses() {
         let (map, per, min) = us_map();
-        assert_eq!(spare_keycode(&map, per, min), Some(255));
+        assert_eq!(spare_keycode(&map, per, min, &[]), Some(255));
         let full: Vec<u32> = (1..=10).collect();
-        assert_eq!(spare_keycode(&full, 2, 8), None);
+        assert_eq!(spare_keycode(&full, 2, 8, &[]), None);
     }
 
     #[test]

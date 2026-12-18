@@ -52,6 +52,23 @@ pub fn keys_allowed(
     }
 }
 
+/// [`keys_allowed`] for one key event. A release always goes out: core
+/// forgets a held key just before releasing it, so a release refused
+/// because the focus has moved on would leave the key stuck down (the kill
+/// switch's releases above all), and a release types nothing.
+pub fn key_event_allowed(
+    down: bool,
+    dest: KeyDest,
+    scope: Option<i32>,
+    active: impl FnOnce() -> PlatformResult<Option<i32>>,
+) -> PlatformResult<()> {
+    if down {
+        keys_allowed(dest, scope, active)
+    } else {
+        Ok(())
+    }
+}
+
 /// Clicks would move the user's pointer: refused in a scoped backend.
 pub fn pointer_allowed(scope: Option<i32>) -> PlatformResult<()> {
     match scope {
@@ -150,7 +167,7 @@ impl PortalInput {
 
 impl PlatformInput for PortalInput {
     fn post_key(&self, key: Key, down: bool, dest: KeyDest) -> PlatformResult<()> {
-        self.check_keys(dest)?;
+        key_event_allowed(down, dest, self.scope, || (self.active)())?;
         let sym = key_keysym(key)
             .ok_or_else(|| PlatformError::unsupported(format!("{key:?} has no Linux key")))?;
         self.keys(vec![(sym, down)])
@@ -234,13 +251,19 @@ impl Drop for PortalInput {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicI32, Ordering};
 
+    use opendive_core::input::SafeInput;
     use opendive_core::keys::NamedKey;
 
     use super::*;
     use crate::portal::tests::{Log, portal};
 
     fn input(scope: Option<i32>, active: Option<i32>) -> (PortalInput, Log, zbus::Connection) {
+        input_with(scope, Arc::new(move || Ok(active)))
+    }
+
+    fn input_with(scope: Option<i32>, active: ActivePid) -> (PortalInput, Log, zbus::Connection) {
         let bus = BusThread::start("test-portal").unwrap();
         let (client, server, log) = bus
             .block(async { Ok(portal(PathBuf::new(), 0).await) })
@@ -249,7 +272,7 @@ mod tests {
             .block(async move { RemoteSession::start(&client).await })
             .unwrap();
         log.lock().unwrap().clear();
-        let input = PortalInput::over(bus, session, scope, Arc::new(move || Ok(active)));
+        let input = PortalInput::over(bus, session, scope, active);
         (input, log, server)
     }
 
@@ -285,6 +308,32 @@ mod tests {
         ));
         assert!(pointer_allowed(None).is_ok());
         assert!(pointer_allowed(Some(7)).is_err());
+        // A press is checked; a release never is (nor asks).
+        assert!(key_event_allowed(true, KeyDest::Pid(7), None, || Ok(Some(8))).is_err());
+        for (dest, scope) in [(KeyDest::Pid(7), None), (KeyDest::Hid, Some(7))] {
+            assert!(key_event_allowed(false, dest, scope, none).is_ok());
+        }
+    }
+
+    /// The kill switch releases a held key after the user has clicked into
+    /// another app: the release goes out, and nothing stays down.
+    #[test]
+    fn a_held_key_is_released_after_the_focus_moves_on() {
+        let active = Arc::new(AtomicI32::new(4242));
+        let now = active.clone();
+        let (input, log, _server) =
+            input_with(None, Arc::new(move || Ok(Some(now.load(Ordering::SeqCst)))));
+        let safe = SafeInput::new(Arc::new(input));
+        let esc = Key::Named(NamedKey::Escape);
+        safe.key_down(esc, KeyDest::Pid(4242)).unwrap();
+        active.store(999, Ordering::SeqCst);
+        // A new press for the app is refused now…
+        assert!(safe.key_down(esc, KeyDest::Pid(4242)).is_err());
+        // …but the release of the one it holds goes out.
+        let report = safe.emergency_release();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.keys, [esc]);
+        assert_eq!(take(&log), ["Keysym 0xff1b 1", "Keysym 0xff1b 0"]);
     }
 
     #[test]

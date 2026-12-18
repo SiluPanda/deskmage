@@ -25,7 +25,7 @@
 #
 # Every build is the same build: dependencies are --locked, its target directory is
 # separate from development builds, and the binary carries no build-machine paths
-# (checked).
+# (checked by scripts/check-build-paths.sh).
 set -euo pipefail
 
 die() {
@@ -79,11 +79,8 @@ cargo build --release --locked -p opendive-cli --bin opendive
 BIN="$CARGO_TARGET_DIR/release/opendive"
 [[ -x "$BIN" ]] || die "cargo did not produce $BIN"
 
-leaks="$(strings - "$BIN" | grep -cF "$HOME" || true)"
-if [[ "$leaks" != 0 ]]; then
-	strings - "$BIN" | grep -F "$HOME" | head -5 >&2
-	die "the binary holds $leaks build-machine paths (above); it would publish them"
-fi
+"$ROOT/scripts/check-build-paths.sh" "$BIN" ||
+	die "the binary holds build-machine paths (above); it would publish them"
 rm -rf "$OUT/opendive.dSYM"
 if [[ -d "$BIN.dSYM" ]]; then
 	ditto "$BIN.dSYM" "$OUT/opendive.dSYM"

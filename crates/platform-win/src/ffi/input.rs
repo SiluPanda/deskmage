@@ -37,7 +37,7 @@ use windows::core::PCWSTR;
 use crate::hook::{KeyWatch, SYNTHETIC_TAG, mouse_event};
 use crate::keys::{
     TextUnit, is_extended, key_event_allowed, key_vk, keys_allowed, pointer_allowed, text_units,
-    wheel_units,
+    vertical_wheel_units, wheel_units,
 };
 use crate::screen::VirtualDesktop;
 
@@ -248,7 +248,12 @@ impl PlatformInput for WinInput {
         let mut inputs = vec![mouse_input(x, y, 0, ABSOLUTE)];
         // The wheel turns away from the user (positive) to scroll up.
         if dy != 0 {
-            inputs.push(mouse_input(0, 0, -wheel_units(dy), MOUSEEVENTF_WHEEL));
+            inputs.push(mouse_input(
+                0,
+                0,
+                vertical_wheel_units(dy),
+                MOUSEEVENTF_WHEEL,
+            ));
         }
         if dx != 0 {
             inputs.push(mouse_input(0, 0, wheel_units(dx), MOUSEEVENTF_HWHEEL));

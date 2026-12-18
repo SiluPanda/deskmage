@@ -230,6 +230,12 @@ private let taps = Locked<(next: UInt64, table: [UInt64: Tap])>((1, [:]))
 private let tapCallback: CGEventTapCallBack = { _, type, event, refcon in
     guard let refcon else { return Unmanaged.passUnretained(event) }
     let tap = Unmanaged<Tap>.fromOpaque(refcon).takeUnretainedValue()
+    // The callback may stop this very tap (inline, on this thread): the tap
+    // and its port stay alive until the callback has returned.
+    return withExtendedLifetime(tap) { deliverTapEvent(tap, type, event) }
+}
+
+private func deliverTapEvent(_ tap: Tap, _ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
     let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
     let synthetic = event.getIntegerValueField(.eventSourceUserData) == odSyntheticTag
     let p = event.location
@@ -299,7 +305,9 @@ public func od_input_tap_start(_ pid: Int32, _ callback: ODInputCallback?, _ con
 }
 
 /// Remove a tap. When this returns its callback will not run again, so the
-/// caller may free the context.
+/// caller may give its context up. Called from that callback (on the tap
+/// thread), it removes the tap at once and the callback finishes; the
+/// caller keeps the context alive until it has returned.
 @_cdecl("od_input_tap_stop")
 public func od_input_tap_stop(_ id: UInt64) {
     guard let tap = taps.with({ $0.table.removeValue(forKey: id) }) else { return }

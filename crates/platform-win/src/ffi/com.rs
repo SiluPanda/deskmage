@@ -69,7 +69,7 @@ pub unsafe fn i32_array(sa: *const SAFEARRAY) -> Vec<i32> {
     let (Ok(lo), Ok(hi)) = (lo, hi) else {
         return Vec::new();
     };
-    let n = (hi - lo + 1).max(0) as usize;
+    let n = crate::uia::bounds_len(lo, hi);
     let mut data: *mut core::ffi::c_void = core::ptr::null_mut();
     // SAFETY: as above; the data pointer is released by
     // SafeArrayUnaccessData below, on every path.

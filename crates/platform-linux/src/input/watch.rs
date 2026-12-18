@@ -128,7 +128,8 @@ impl Tracker {
                     &mut self.abs.1
                 };
                 if let Some(prev) = last.replace(e.value) {
-                    let d = f64::from(e.value - prev);
+                    // In f64: a device's axis may span all of i32.
+                    let d = f64::from(e.value) - f64::from(prev);
                     if axis == ABS_X {
                         self.pos.x += d;
                     } else {
@@ -153,6 +154,8 @@ pub struct EventDevice {
     pub node: PathBuf,
     pub name: String,
     pub keyboard: bool,
+    /// It has a left button or a touch surface: it can click.
+    pub clicks: bool,
 }
 
 /// A sysfs capability bitmask (hex words, most significant first).
@@ -190,8 +193,10 @@ pub fn event_devices(sys_input: &Path, dev: &Path) -> Vec<EventDevice> {
                 std::fs::read_to_string(e.path().join("device/capabilities").join(c))
                     .unwrap_or_default()
             };
-            let ev = cap("ev");
-            let keyboard = has_bit(&cap("key"), usize::from(evdev::KEY_ESC));
+            let (ev, key) = (cap("ev"), cap("key"));
+            let keyboard = has_bit(&key, usize::from(evdev::KEY_ESC));
+            let clicks = has_bit(&key, usize::from(evdev::BTN_LEFT))
+                || has_bit(&key, usize::from(evdev::BTN_TOUCH));
             let pointer = has_bit(&ev, usize::from(EV_REL)) || has_bit(&ev, usize::from(EV_ABS));
             if !keyboard && !pointer {
                 return None;
@@ -202,6 +207,7 @@ pub fn event_devices(sys_input: &Path, dev: &Path) -> Vec<EventDevice> {
                     .map(|n| n.trim().to_string())
                     .unwrap_or_default(),
                 keyboard,
+                clicks,
             })
         })
         .collect();
@@ -259,6 +265,55 @@ pub fn watch_evdev(handler: RawEventHandler) -> PlatformResult<StreamHandle> {
             .collect()
     });
     spawn_reader(opened, rescan, RESCAN, handler)
+}
+
+/// A press of a physical button or touch surface (a mouse's or
+/// touchpad's left button, a tap or touch): what shows a click is the
+/// user's where the display server cannot tell (XWayland, where the
+/// portal's synthetic clicks come from the same device as the user's).
+pub fn is_physical_press(e: &InputEvent) -> bool {
+    e.kind == EV_KEY && e.value == 1 && matches!(e.code, evdev::BTN_LEFT | evdev::BTN_TOUCH)
+}
+
+/// Call `on_press` at each physical press of the kernel's pointing
+/// devices (see [`is_physical_press`]). Refused when none can be read.
+pub fn watch_evdev_presses(on_press: Box<dyn FnMut() + Send>) -> PlatformResult<StreamHandle> {
+    const SYS: &str = "/sys/class/input";
+    const DEV: &str = "/dev/input";
+    let open = |known: &HashSet<PathBuf>| {
+        event_devices(Path::new(SYS), Path::new(DEV))
+            .into_iter()
+            .filter(|d| d.clicks && !known.contains(&d.node))
+            .filter_map(|d| {
+                let f = open_nonblocking(&d.node).ok()?;
+                Some((d.node, Box::new(f) as Box<dyn Device>))
+            })
+            .collect::<Vec<_>>()
+    };
+    let opened = open(&HashSet::new());
+    if opened.is_empty() {
+        return Err(PlatformError::PermissionDenied(
+            "opendive cannot read your mouse or touchpad, so it could not tell your click on \
+             a review card from a program's: add yourself to the input group (sudo usermod \
+             -aG input $USER, then log in again), or use an X11 session"
+                .into(),
+        ));
+    }
+    spawn_presses(opened, Box::new(open), RESCAN, on_press)
+}
+
+/// As [`spawn_reader`], calling `on_press` at each physical press.
+pub fn spawn_presses(
+    devices: Vec<(PathBuf, Box<dyn Device>)>,
+    rescan: Rescan,
+    every: Duration,
+    mut on_press: Box<dyn FnMut() + Send>,
+) -> PlatformResult<StreamHandle> {
+    spawn_events(devices, rescan, every, move |_, e, _| {
+        if is_physical_press(&e) {
+            on_press();
+        }
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -320,9 +375,24 @@ fn register(
 /// goes away is dropped; the others go on.
 pub fn spawn_reader(
     devices: Vec<(PathBuf, Box<dyn Device>)>,
-    mut rescan: Rescan,
+    rescan: Rescan,
     every: Duration,
     mut handler: RawEventHandler,
+) -> PlatformResult<StreamHandle> {
+    spawn_events(devices, rescan, every, move |tracker, e, at| {
+        if let Some(raw) = tracker.feed(e, at) {
+            handler(&raw);
+        }
+    })
+}
+
+/// Read every device as [`spawn_reader`] does, giving each event (with
+/// its device's tracker, and when it was read) to `on_event`.
+fn spawn_events(
+    devices: Vec<(PathBuf, Box<dyn Device>)>,
+    mut rescan: Rescan,
+    every: Duration,
+    mut on_event: impl FnMut(&mut Tracker, InputEvent, u64) + Send + 'static,
 ) -> PlatformResult<StreamHandle> {
     let err = |e: std::io::Error| PlatformError::Backend(format!("input watch: {e}"));
     let mut poll = mio::Poll::new().map_err(err)?;
@@ -362,9 +432,7 @@ pub fn spawn_reader(
                                 d.pending.extend_from_slice(&buf[..n]);
                                 let whole = d.pending.len() / EVENT_SIZE * EVENT_SIZE;
                                 for e in parse_events(&d.pending[..whole]) {
-                                    if let Some(raw) = d.tracker.feed(e, at) {
-                                        handler(&raw);
-                                    }
+                                    on_event(&mut d.tracker, e, at);
                                 }
                                 d.pending.drain(..whole);
                             }
@@ -584,6 +652,30 @@ mod tests {
             .collect()
     }
 
+    /// An absolute axis may report anything in i32: a jump across all of
+    /// it moves the pointer by that much, without overflowing.
+    #[test]
+    fn an_absolute_jump_across_the_whole_axis_moves_without_overflow() {
+        let mut t = Tracker::default();
+        let got = feed(
+            &mut t,
+            &[
+                (EV_ABS, ABS_X, i32::MIN),
+                (EV_ABS, ABS_X, i32::MAX),
+                (EV_ABS, ABS_Y, i32::MAX),
+                (EV_ABS, ABS_Y, i32::MIN),
+                (EV_SYN, 0, 0),
+            ],
+        );
+        let span = f64::from(i32::MAX) - f64::from(i32::MIN);
+        assert_eq!(
+            got,
+            [RawInputKind::MouseMoved {
+                at: Point::new(span, -span)
+            }]
+        );
+    }
+
     #[test]
     fn records_are_24_bytes_and_partial_ones_are_ignored() {
         let mut bytes = record(EV_KEY, 1, 1).to_vec();
@@ -777,6 +869,51 @@ mod tests {
         assert_eq!(next(), Err(RecvTimeoutError::Disconnected));
     }
 
+    /// Only a physical left button or a touch is a press: not the other
+    /// buttons, a finger merely resting on a touchpad, or a release.
+    #[test]
+    fn physical_presses_are_left_buttons_and_touches() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        use std::sync::mpsc::RecvTimeoutError;
+
+        let (w, r) = UnixStream::pair().unwrap();
+        r.set_nonblocking(true).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = spawn_presses(
+            vec![(PathBuf::from("/dev/input/event4"), Box::new(r))],
+            Box::new(|_| Vec::new()),
+            Duration::from_secs(60),
+            Box::new(move || {
+                let _ = tx.send(());
+            }),
+        )
+        .unwrap();
+        let send = |events: &[(u16, u16, i32)]| {
+            let bytes: Vec<u8> = events
+                .iter()
+                .flat_map(|(k, c, v)| record(*k, *c, *v))
+                .collect();
+            (&w).write_all(&bytes).unwrap();
+        };
+        // Neither the right button, nor a finger's touch tool, nor
+        // releases; then a left press, and a touch: two presses.
+        send(&[
+            (EV_KEY, 0x111, 1),
+            (EV_KEY, 0x145, 1),
+            (EV_KEY, evdev::BTN_LEFT, 0),
+            (EV_KEY, evdev::BTN_LEFT, 1),
+            (EV_SYN, 0, 0),
+            (EV_KEY, evdev::BTN_TOUCH, 1),
+            (EV_KEY, 1, 1),
+        ]);
+        let next = || rx.recv_timeout(Duration::from_secs(10));
+        assert_eq!(next(), Ok(()));
+        assert_eq!(next(), Ok(()));
+        drop(handle);
+        assert_eq!(next(), Err(RecvTimeoutError::Disconnected));
+    }
+
     #[test]
     fn x11_raw_events_are_heard_and_xtest_ones_are_synthetic() {
         use std::sync::mpsc::RecvTimeoutError;
@@ -880,11 +1017,14 @@ mod tests {
             "Power Button\n",
         );
         let found = event_devices(&class, Path::new("/dev/input"));
-        let names: Vec<(&str, bool)> = found
+        let names: Vec<(&str, bool, bool)> = found
             .iter()
-            .map(|d| (d.name.as_str(), d.keyboard))
+            .map(|d| (d.name.as_str(), d.keyboard, d.clicks))
             .collect();
-        assert_eq!(names, [("AT keyboard", true), ("USB mouse", false)]);
+        assert_eq!(
+            names,
+            [("AT keyboard", true, false), ("USB mouse", false, true)]
+        );
         assert_eq!(found[0].node, PathBuf::from("/dev/input/event0"));
         let _ = std::fs::remove_dir_all(&root);
     }

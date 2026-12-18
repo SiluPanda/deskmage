@@ -386,6 +386,151 @@ async fn password_fields_are_masked_where_they_are_and_wayland_takes_no_screensh
     ));
 }
 
+const SCREEN: Rect = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+/// The sign-in window, and the terminal's sudo password field.
+const SIGN_IN: Rect = Rect::new(100.0, 100.0, 400.0, 300.0);
+const SUDO: Rect = Rect::new(620.0, 150.0, 200.0, 24.0);
+
+async fn masked(ax: &LinuxAccessibility) -> Vec<Rect> {
+    let mut rects = ax.secure_fields(SCREEN, true).await.unwrap();
+    rects.sort_by(|a, b| a.x.total_cmp(&b.x));
+    rects
+}
+
+/// A password field under an object that does not answer cannot be
+/// found: its app's windows are masked whole on X11; on Wayland, or where
+/// the windows themselves cannot be placed, no screenshot is taken.
+#[tokio::test]
+async fn an_app_that_cannot_be_read_in_full_is_masked_whole_or_refused() {
+    let refused = |r: PlatformResult<Vec<Rect>>, why: &str| match r {
+        Err(PlatformError::PermissionDenied(m)) => assert!(m.contains(APP), "{why}: {m}"),
+        r => panic!("{why}: {r:?}"),
+    };
+    // The panel holding the password field, or only its list of children.
+    for half in [false, true] {
+        let desk = desktop();
+        {
+            let mut d = desk.lock().unwrap();
+            let panel = d.node(APP, &p(2));
+            if half {
+                panel.broken_children = true;
+            } else {
+                panel.broken = true;
+            }
+        }
+        let (ax, _server) = backend(&desk, None);
+        assert_eq!(masked(&ax).await, [SIGN_IN, SUDO], "children only: {half}");
+        // Away from the window, nothing needs masking.
+        let corner = Rect::new(0.0, 900.0, 100.0, 100.0);
+        assert!(ax.secure_fields(corner, true).await.unwrap().is_empty());
+        refused(ax.secure_fields(SCREEN, false).await, "on Wayland");
+    }
+    // A window that does not answer cannot be placed; nor can the windows
+    // of an app that does not answer at all.
+    for (path, what) in [(p(1), "a window"), (ROOT_PATH.to_string(), "an app")] {
+        let desk = desktop();
+        desk.lock().unwrap().node(APP, &path).broken = true;
+        let (ax, _server) = backend(&desk, None);
+        refused(ax.secure_fields(SCREEN, true).await, what);
+    }
+}
+
+/// An app larger than the walk may go through, by count or by depth, is
+/// masked whole.
+#[tokio::test]
+async fn an_app_beyond_the_walks_reach_is_masked_whole() {
+    for (max_elements, max_depth) in [(4, 64), (5000, 2)] {
+        let desk = desktop();
+        let (mut ax, _server) = backend(&desk, None);
+        let inner = Arc::get_mut(&mut ax.inner).unwrap();
+        (inner.max_elements, inner.max_depth) = (max_elements, max_depth);
+        assert_eq!(
+            masked(&ax).await,
+            [SIGN_IN, SUDO],
+            "{max_elements} objects, {max_depth} levels"
+        );
+    }
+}
+
+/// A tree that leads back into itself is walked once: it neither runs
+/// into the limits nor lists an object twice.
+#[tokio::test]
+async fn a_tree_that_leads_back_into_itself_is_walked_once() {
+    let desk = desktop();
+    desk.lock()
+        .unwrap()
+        .node(APP, &p(2))
+        .children
+        .push((APP.into(), p(1)));
+    let (ax, _server) = backend(&desk, None);
+    assert_eq!(
+        masked(&ax).await,
+        [Rect::new(180.0, 180.0, 200.0, 24.0), SUDO]
+    );
+    let s = ax.snapshot(&visible()).await.unwrap().remove(0);
+    let n = s.elements.iter().filter(|e| e.label == "Sign in").count();
+    assert_eq!(n, 1, "{:#?}", s.elements);
+}
+
+/// On Wayland a screenshot is refused while a password manager shows: one
+/// that does not say whether it does counts as showing, and one that
+/// cannot even be named refuses the screenshot.
+#[tokio::test]
+async fn an_app_that_does_not_say_whether_it_shows_counts_as_showing() {
+    const VAULT: &str = ":1.11";
+    for part in ["window", "window list", "app"] {
+        let desk = desktop();
+        {
+            let mut d = desk.lock().unwrap();
+            d.app(VAULT, 4_000_011, "KeePassXC");
+            d.add(
+                VAULT,
+                &p(1),
+                ROOT_PATH,
+                Node::new(role::FRAME, "Vault").at(0, 0, 500, 400),
+            );
+            match part {
+                "window" => d.node(VAULT, &p(1)).broken = true,
+                "window list" => d.node(VAULT, ROOT_PATH).broken_children = true,
+                _ => d.node(VAULT, ROOT_PATH).broken = true,
+            }
+        }
+        let (ax, _server) = backend(&desk, None);
+        let showing = ax.showing_apps().await;
+        if part == "app" {
+            match showing {
+                Err(PlatformError::PermissionDenied(m)) => assert!(m.contains(VAULT), "{m}"),
+                r => panic!("{r:?}"),
+            }
+            continue;
+        }
+        let showing = showing.unwrap();
+        assert!(
+            showing.iter().any(|a| a == "KeePassXC"),
+            "{part}: {showing:?}"
+        );
+        // The apps that answer are as they are: the iconified window's
+        // app shows its other one, and both are listed.
+        assert!(showing.iter().any(|a| a == "Login Demo"), "{showing:?}");
+        assert!(showing.iter().any(|a| a == "Terminal"), "{showing:?}");
+    }
+    // Hidden, it is not listed.
+    let desk = desktop();
+    {
+        let mut d = desk.lock().unwrap();
+        d.app(VAULT, 4_000_011, "KeePassXC");
+        d.add(
+            VAULT,
+            &p(1),
+            ROOT_PATH,
+            Node::new(role::FRAME, "Vault").without(state::SHOWING),
+        );
+    }
+    let (ax, _server) = backend(&desk, None);
+    let showing = ax.showing_apps().await.unwrap();
+    assert!(!showing.iter().any(|a| a == "KeePassXC"), "{showing:?}");
+}
+
 #[tokio::test]
 async fn an_element_that_went_away_is_gone() {
     let desk = desktop();

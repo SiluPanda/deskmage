@@ -7,8 +7,9 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{engine_for, find, percentile, visible};
@@ -16,7 +17,7 @@ use opendive_core::action::MouseButton;
 use opendive_core::geometry::Point;
 use opendive_core::keys::{Key, Modifier, Modifiers};
 use opendive_core::platform::{
-    KeyDest, MouseEvent, MouseEventKind, PlatformAccessibility, PlatformInput,
+    KeyDest, MouseEvent, MouseEventKind, PlatformAccessibility, PlatformInput, StreamHandle,
 };
 use opendive_core::snapshot::Role;
 use opendive_core::sovereignty::{AbortCause, RawInputKind};
@@ -168,6 +169,42 @@ fn the_tap_reports_physical_and_synthetic_events_apart() {
     }
     assert_eq!(seen, vec![true, false]);
     drop(tap);
+}
+
+/// A one-shot watcher: the handler drops its own tap on the first key.
+/// That stops the tap there and then, from the tap's own thread, and the
+/// handler (still running) is freed only once it has returned.
+#[test]
+fn a_tap_handler_can_stop_its_own_tap() {
+    if skip_desktop_test() {
+        return;
+    }
+    let f = Fixture::launch(40.0, 60.0, &["--no-banner"]).unwrap();
+    let input = MacInput::scoped_to(f.pid);
+    let slot: Arc<Mutex<Option<StreamHandle>>> = Arc::default();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (mine, counted, (tx, rx)) = (slot.clone(), calls.clone(), channel());
+    let tap = input
+        .watch_physical_input(Box::new(move |ev| {
+            if !matches!(ev.kind, RawInputKind::KeyDown { .. }) {
+                return;
+            }
+            counted.fetch_add(1, Ordering::SeqCst);
+            let handle = mine.lock().unwrap().take();
+            drop(handle);
+            let _ = tx.send(());
+        }))
+        .expect("Input Monitoring is granted");
+    *slot.lock().unwrap() = Some(tap);
+    post_untagged_key(ESCAPE, true, f.pid).unwrap();
+    rx.recv_timeout(WAIT).expect("the tap heard the first key");
+    assert!(slot.lock().unwrap().is_none());
+    // The tap is gone: the fixture gets the next key, the handler does not.
+    post_untagged_key(ESCAPE, false, f.pid).unwrap();
+    post_untagged_key(Key::Char('a'), true, f.pid).unwrap();
+    post_untagged_key(Key::Char('a'), false, f.pid).unwrap();
+    assert!(f.expect(|l| l == key_line("up", 0, false), WAIT).is_some());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 /// The production path: `Engine::guard_physical_input` over the real tap.

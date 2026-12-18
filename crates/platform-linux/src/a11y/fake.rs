@@ -35,6 +35,10 @@ pub struct Node {
     pub caret: i32,
     pub labelled_by: Option<Key>,
     pub attributes: HashMap<String, String>,
+    /// Every call on it fails, as an app that does not answer in time.
+    pub broken: bool,
+    /// Only listing its children fails.
+    pub broken_children: bool,
 }
 
 impl Node {
@@ -179,10 +183,17 @@ fn on<T>(
         .nodes
         .get(&k)
         .ok_or_else(|| fdo::Error::UnknownObject(format!("{} {}", k.0, k.1)))?;
+    if node.broken {
+        return Err(no_reply(&k));
+    }
     if !node.interfaces.contains(&iface) {
         return Err(fdo::Error::UnknownInterface(iface.into()));
     }
     f(&mut d, &k)
+}
+
+fn no_reply(k: &Key) -> fdo::Error {
+    fdo::Error::NoReply(format!("{} {} does not answer", k.0, k.1))
 }
 
 fn prop_key(h: Option<Header<'_>>) -> Key {
@@ -218,6 +229,9 @@ impl Accessible {
         #[zbus(header)] h: Header<'_>,
     ) -> fdo::Result<Vec<(String, OwnedObjectPath)>> {
         on(&self.0, key(&h), ACCESSIBLE, |d, k| {
+            if d.nodes[k].broken_children {
+                return Err(no_reply(k));
+            }
             Ok(d.nodes[k].children.iter().map(wire).collect())
         })
     }

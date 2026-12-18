@@ -9,7 +9,10 @@
 
     Every build is the same build. Its dependencies are --locked, and its target
     directory is separate from development builds. The binary carries no debug
-    information, and no build-machine paths (checked).
+    information, and no path of the home folder or of the checkout (checked, on
+    every binary packaged, built here or given with -Bin). Paths under
+    CARGO_HOME are allowed when it is outside the home folder, as CI sets it:
+    cl, unlike gcc and clang, cannot rewrite the paths C code records.
 
     Signing is a hook. Set OPENDIVE_SIGN to a command that signs one file, with
     {file} where its path goes. For example, with a code-signing certificate in
@@ -17,9 +20,11 @@
 
         $env:OPENDIVE_SIGN = 'signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /a "{file}"'
 
-    The command runs in PowerShell, so a cmdlet works too. Afterwards the signature
-    must check out (Get-AuthenticodeSignature says Valid). Without OPENDIVE_SIGN
-    the binary is unsigned, and SmartScreen warns the first time it runs.
+    The command runs in PowerShell, so a cmdlet works too (sign-hook.ps1 runs
+    it). The path is passed as a variable, never pasted into the command, so no
+    character of it is read as PowerShell. Afterwards the signature must check
+    out (Get-AuthenticodeSignature says Valid). Without OPENDIVE_SIGN the binary
+    is unsigned, and SmartScreen warns the first time it runs.
 
 .PARAMETER Bin
     Package this opendive.exe instead of building one. It must be this version's
@@ -86,18 +91,21 @@ $Arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'aarch64' } else { 'x86_6
 $Out = Join-Path $Root 'target\package'
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+$rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $HOME '.rustup' }
+
 # ------------------------------------------------------------------ build
 if ($Bin) {
     Step "packaging $Bin (not built here)"
     if (-not (Test-Path -LiteralPath $Bin -PathType Leaf)) { Die "$Bin is not a file" }
+    # A full path: .NET reads files from its own current folder, not this one.
+    $Bin = (Resolve-Path -LiteralPath $Bin).ProviderPath
 } else {
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { Die 'cargo not found' }
     Step "building opendive $Version ($Commit) for $Arch"
     $env:CARGO_TARGET_DIR = Join-Path $Out 'cargo'
     # aws-lc-sys (under rustls) links its prebuilt assembly, so NASM is not needed.
     if (-not $env:AWS_LC_SYS_PREBUILT_NASM) { $env:AWS_LC_SYS_PREBUILT_NASM = '1' }
-    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
-    $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $HOME '.rustup' }
     # Paths in panic messages are rewritten (the last matching prefix wins). With
     # no debug information there is no PDB, and so no PDB path in the binary.
     $env:CARGO_ENCODED_RUSTFLAGS = @(
@@ -113,26 +121,28 @@ if ($Bin) {
     if ($LASTEXITCODE -ne 0) { Die 'cargo build failed' }
     $Bin = Join-Path $env:CARGO_TARGET_DIR 'release\opendive.exe'
     if (-not (Test-Path -LiteralPath $Bin -PathType Leaf)) { Die "cargo did not produce $Bin" }
+}
 
-    # Latin-1 maps each byte to one character, so a path stored as text is found.
-    $bytes = [System.IO.File]::ReadAllBytes($Bin)
-    $text = [System.Text.Encoding]::GetEncoding(28591).GetString($bytes)
-    foreach ($path in @($HOME, $Root)) {
-        $at = $text.IndexOf($path, [StringComparison]::OrdinalIgnoreCase)
-        if ($at -ge 0) {
-            $end = $text.IndexOf([char]0, $at)
-            if ($end -lt 0 -or $end - $at -gt 300) { $end = [math]::Min($text.Length, $at + 300) }
-            $found = $text.Substring($at, $end - $at)
-            [Console]::Error.WriteLine("  $found")
-            # gcc and clang rewrite the paths C code records; cl cannot, and
-            # aws-lc (under rustls) names its own source files.
-            if ($found.StartsWith($cargoHome, [StringComparison]::OrdinalIgnoreCase)) {
-                Die ("the binary names a file under $cargoHome (above), so it would publish that path. " +
-                    'The C compiler recorded it, and cl cannot rewrite such paths. Build with the ' +
-                    "crates in a folder outside your own, e.g. `$env:CARGO_HOME = 'C:\cargo'")
-            }
-            Die "the binary holds a build-machine path, $path (above); it would publish it"
+# Every binary packaged, built here or not: none may name the home folder or
+# the checkout. Latin-1 maps each byte to one character, so a path stored as
+# text is found.
+$bytes = [System.IO.File]::ReadAllBytes($Bin)
+$text = [System.Text.Encoding]::GetEncoding(28591).GetString($bytes)
+foreach ($path in @($HOME, $Root)) {
+    $at = $text.IndexOf($path, [StringComparison]::OrdinalIgnoreCase)
+    if ($at -ge 0) {
+        $end = $text.IndexOf([char]0, $at)
+        if ($end -lt 0 -or $end - $at -gt 300) { $end = [math]::Min($text.Length, $at + 300) }
+        $found = $text.Substring($at, $end - $at)
+        [Console]::Error.WriteLine("  $found")
+        # gcc and clang rewrite the paths C code records; cl cannot, and
+        # aws-lc (under rustls) names its own source files.
+        if ($found.StartsWith($cargoHome, [StringComparison]::OrdinalIgnoreCase)) {
+            Die ("the binary names a file under $cargoHome (above), so it would publish that path. " +
+                'The C compiler recorded it, and cl cannot rewrite such paths. Build with the ' +
+                "crates in a folder outside your own, e.g. `$env:CARGO_HOME = 'C:\cargo'")
         }
+        Die "the binary holds a build-machine path, $path (above); it would publish it"
     }
 }
 
@@ -164,8 +174,13 @@ if (-not (Select-String -LiteralPath $notices -SimpleMatch -Quiet -Pattern 'base
 if ($env:OPENDIVE_SIGN) {
     Step 'signing'
     if (-not $env:OPENDIVE_SIGN.Contains('{file}')) { Die 'OPENDIVE_SIGN must say where the file goes: {file}' }
-    $global:LASTEXITCODE = 0
-    Invoke-Expression $env:OPENDIVE_SIGN.Replace('{file}', $Exe)
+    # The path goes in as a variable, never as text of the command: a $, ` or '
+    # in it is not PowerShell (sign-hook.ps1).
+    try {
+        & (Join-Path $PSScriptRoot 'sign-hook.ps1') -Command $env:OPENDIVE_SIGN -File $Exe
+    } catch {
+        Die "the signing command failed: $_"
+    }
     if ($LASTEXITCODE -ne 0) { Die "the signing command failed (exit $LASTEXITCODE)" }
     $sig = Get-AuthenticodeSignature -LiteralPath $Exe
     if ($sig.Status -ne 'Valid') { Die "the signature is $($sig.Status): $($sig.StatusMessage)" }
