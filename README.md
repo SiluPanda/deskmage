@@ -12,11 +12,14 @@
   </p>
 
   <p>
+    <a href="https://silupanda.github.io/opendive"><strong>Homepage</strong></a> ·
+    <a href="#use-opendive-with-your-ai-agent"><strong>Agent Setup</strong></a> ·
     <a href="#quick-start">Quick Start</a> ·
     <a href="#what-works-today">Architecture</a> ·
     <a href="BENCHMARKS.md">Benchmarks</a> ·
     <a href="PLATFORMS.md">Platforms</a> ·
     <a href="PROTOCOL.md">Protocol</a> ·
+    <a href="docs/AGENTS.md">Agent Guide</a> ·
     <a href="CONTRIBUTING.md">Contributing</a> ·
     <a href="SECURITY.md">Security</a>
   </p>
@@ -53,7 +56,35 @@ APIs. **No Python, no Electron.**
 - **5-Tier Cascading Execution:** Instant local command grammar (`<1 ms`) → Compiled Playbooks ("muscle memory", `0` model calls) & workspace-jailed Shadow Tools (`9–11×` faster than GUI clicks) → Semantic OS Accessibility (`10.9 ms p50`) & Chromium DevTools (`22.8 ms p50` 2-step form) → Local System-1 VLA Grounder (`Deixis` / `Holo-3.1`) + On-Device OCR → 1-Pass Calibrated Decision Gate + Streaming Planners / Full-Duplex Voice + Budgeted Advisor Escalation.
 - **Full-Duplex Voice with Hardware AEC:** `VoiceProcessingIO` echo cancellation on macOS with capture-thread barge-in (**19.7 ms p95** flush-to-silence on Apple M4) and live `gemini-4-live` / `gpt-realtime-2.1` clients.
 - **Code-Enforced Safety & Zero-Trust Privacy:** `Green` / `Yellow` / `Red` Risk Firewall (never trusted to LLM prompts), type-system `SecureFieldMask` blacking out password fields before pixels leave capture, volatile `zeroize` API keys from OS keychains, physical-only review-card clicks, and synchronous `Esc×2` kill switch (**0.29 ms p90** modifier release on Apple M4).
-- **Model-Agnostic & MCP-Native:** Bring Anthropic, OpenAI, Gemini, Ollama, `llama.cpp`, or any OpenAI-compatible endpoint; plug `opendive` into Claude Code, Cursor, Codex, or any MCP client via `opendive mcp`, and load `SKILL.md` playbooks.
+- **Model-Agnostic & MCP-Native:** Bring Anthropic, OpenAI, Gemini, Ollama, `llama.cpp`, or any OpenAI-compatible endpoint; plug `opendive` into Antigravity, Claude Code/Desktop, Codex, Cursor, Windsurf, Zed, or any MCP client via `opendive mcp`, and load `SKILL.md` playbooks.
+
+## Use opendive with Your AI Agent
+
+> [!IMPORTANT]
+> **Start the daemon once, connect any agent safely:** `opendive daemon` owns your OS permissions, deterministic Rust Risk Firewall, physical-only Red review card, and `Esc×2` kill switch. Agents connect through `opendive mcp` (stdio) or the user-private local socket — **no agent can ever approve its own `Red` actions**.
+>
+> **First time?** Run `opendive daemon --sim` to test any agent against a simulated desktop before granting live OS permissions.
+
+### 30-Second Onboarding
+
+| Agent / Client | One-Command or Drop-In Setup |
+|---|---|
+| **Google Antigravity** (`agy` CLI / App) | `agy mcp add opendive -- opendive mcp` *(or `~/.gemini/antigravity/mcp_config.json`)* |
+| **Claude Code** | `claude mcp add --scope user opendive -- /path/to/opendive mcp` |
+| **Claude Desktop** | Add `{"mcpServers":{"opendive":{"command":"/path/to/opendive","args":["mcp"]}}}` to `claude_desktop_config.json` |
+| **OpenAI Codex CLI** | `codex mcp add opendive -- opendive mcp` *(or `[mcp_servers.opendive]` in `~/.codex/config.toml`)* |
+| **Cursor / Windsurf / Cline / VS Code** | Standard stdio `mcpServers` entry pointing to `"/path/to/opendive"` with `args: ["mcp"]` |
+| **Zed** | Add `context_servers.opendive` (`path: "/path/to/opendive"`, `args: ["mcp"]`) in `settings.json` |
+| **Custom / Non-MCP Agents** | Direct NDJSON over Unix socket / Windows Named Pipe ([PROTOCOL.md](PROTOCOL.md) v1.1), CLI (`opendive run` / `task` / `firewall`), or `SKILL.md` skills |
+
+> [!TIP]
+> **Highlighted Guidelines for Driving `opendive` Well** *(full copy-paste guide + troubleshooting in [docs/AGENTS.md](docs/AGENTS.md))*:
+> - **Observe first, act by `ref` (`s12:4`):** Never guess coordinates or reuse stale refs after UI changes.
+> - **Stream micro-batches (1–64 steps) with event-driven `wait_for` / `expect`:** Zero blind sleeps, 10–28 ms per batch instead of 600+ ms per LLM click.
+> - **Keep `mode: "background"` by default & use Shadow Tools (`--workspace`):** Semantic AX/DevTools control leaves your mouse free; workspace-jailed file/CSV/JSON tools run 9× faster with atomic undo.
+> - **Respect `Red` blocks & human sovereignty:** `Red` steps pause for a physical human click; moving the physical mouse pauses `drive` mode; `Esc×2` aborts immediately (`0.29 ms p90` modifier release).
+
+👉 **See [docs/AGENTS.md](docs/AGENTS.md)** for complete per-client config snippets, MCP tool schemas (`observe`, `run_batch`, `guide_highlight`), raw socket examples, and troubleshooting.
 
 > **v0.1.0.** On macOS (Apple Silicon, macOS 14 or later), every layer is tested on a
 > real Mac:
@@ -354,8 +385,7 @@ llama-server -m MODEL.gguf --port 8080        # any instruct model, or Ollama 0.
 
 ### From an MCP client
 
-`opendive mcp` serves [MCP](https://modelcontextprotocol.io) on stdio. Register it with
-your client like this:
+`opendive mcp` serves [MCP](https://modelcontextprotocol.io) on stdio (`2026-07-28` and `2025-*` revisions). See [Use opendive with Your AI Agent](#use-opendive-with-your-ai-agent) and [docs/AGENTS.md](docs/AGENTS.md) for copy-paste setup for Antigravity, Claude Code/Desktop, Codex, Cursor, Windsurf, VS Code, and Zed, or register it generically like this:
 
 ```json
 { "mcpServers": { "opendive": { "command": "/path/to/opendive", "args": ["mcp"] } } }

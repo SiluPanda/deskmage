@@ -1,0 +1,275 @@
+# Agent Onboarding & Integration Guide
+
+`opendive` exposes one deterministic, code-enforced computer-use runtime to **any** AI agent — over [MCP](https://modelcontextprotocol.io) (`2026-07-28` and `2025-*` revisions), raw NDJSON local sockets ([PROTOCOL.md](../PROTOCOL.md) v1.1), CLI commands, or progressive-disclosure `SKILL.md` playbooks.
+
+> [!IMPORTANT]
+> **How the architecture works:** `opendive daemon` owns the desktop engine, the deterministic Rust Risk Firewall, the click-through overlay, the physical-only Red review card, and the `Esc×2` kill switch. Your AI agent connects via `opendive mcp` (stdio) or the local user-only socket, so **every agent shares the exact same safety boundaries and OS permission grants** — and no agent can ever approve its own `Red` actions.
+
+---
+
+## 60-Second First-Run Checklist
+
+Before connecting an agent to your live desktop, verify your local installation in three quick commands:
+
+```sh
+# 1. Build (or install from a packaged release)
+cargo build --release
+export PATH="$PWD/target/release:$PATH"
+
+# 2. Zero-risk tour on the simulated desktop (no API key, no OS permissions)
+opendive demo
+
+# 3. Check OS permissions, displays, browsers, and sandbox availability
+opendive doctor
+```
+
+Then start the daemon in the mode you want:
+
+```sh
+# Safe sandboxed practice (simulated desktop — never touches your real screen)
+opendive daemon --sim
+
+# Live desktop (macOS: Accessibility + Input Monitoring + Screen Recording)
+opendive daemon
+
+# Live desktop + Chromium DevTools fast path + workspace-jailed Shadow Tools
+opendive daemon --cdp auto --workspace ~/Projects/my-workspace
+```
+
+> [!TIP]
+> **Start with `opendive daemon --sim` first** when testing a new agent client! Your agent will connect over real MCP / Protocol v1.1, call `observe` and `run_batch`, hit real `Green`/`Yellow`/`Red` firewall rules, and never touch a single window on your actual desktop.
+
+---
+
+## Connect Your Agent (Copy-Paste Setup)
+
+> [!NOTE]
+> Replace `opendive` below with the full absolute path to your binary (e.g., `/Applications/OpenDive.app/Contents/MacOS/OpenDive` or `/Users/<you>/.cargo/bin/opendive`) if your GUI agent app does not inherit your shell `PATH`.
+
+### Google Antigravity (`agy` CLI & Antigravity App/IDE)
+
+**One-command CLI registration:**
+
+```sh
+agy mcp add opendive -- opendive mcp
+```
+
+**Or edit `~/.gemini/antigravity/mcp_config.json` directly:**
+
+```json
+{
+  "mcpServers": {
+    "opendive": {
+      "command": "/path/to/opendive",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+### Claude Code
+
+**One-command CLI registration:**
+
+```sh
+claude mcp add opendive -- opendive mcp
+```
+
+To make it available across all projects (user scope):
+
+```sh
+claude mcp add --scope user opendive -- /path/to/opendive mcp
+```
+
+### Claude Desktop
+
+Add `opendive` to your Claude Desktop config:
+- **macOS:** `~/Library/Application Support/Claude/claude_desktop_config.json`
+- **Windows:** `%APPDATA%\Claude\claude_desktop_config.json`
+
+```json
+{
+  "mcpServers": {
+    "opendive": {
+      "command": "/path/to/opendive",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Restart Claude Desktop after saving.
+
+### OpenAI Codex CLI
+
+**One-command CLI registration:**
+
+```sh
+codex mcp add opendive -- opendive mcp
+```
+
+**Or add to `~/.codex/config.toml`:**
+
+```toml
+[mcp_servers.opendive]
+command = "/path/to/opendive"
+args = ["mcp"]
+```
+
+### Cursor
+
+Add to `.cursor/mcp.json` (project) or `~/.cursor/mcp.json` (global):
+
+```json
+{
+  "mcpServers": {
+    "opendive": {
+      "command": "/path/to/opendive",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+### Windsurf
+
+Add to `~/.codeium/windsurf/mcp_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "opendive": {
+      "command": "/path/to/opendive",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+### VS Code / GitHub Copilot
+
+Add to `.vscode/mcp.json`:
+
+```json
+{
+  "servers": {
+    "opendive": {
+      "type": "stdio",
+      "command": "/path/to/opendive",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+### Zed
+
+Add to Zed `settings.json` (`~/.config/zed/settings.json`):
+
+```json
+{
+  "context_servers": {
+    "opendive": {
+      "command": {
+        "path": "/path/to/opendive",
+        "args": ["mcp"]
+      }
+    }
+  }
+}
+```
+
+### Cline, Roo Code & Any Other MCP Client
+
+Any client speaking MCP stdio (`2026-07-28`, `2025-11-25`, `2025-06-18`, or `2025-03-26`) works out of the box:
+
+- **Transport:** `stdio`
+- **Command:** `/path/to/opendive`
+- **Args:** `["mcp"]` (or `["mcp", "--socket", "/custom/path/daemon.sock"]`)
+
+---
+
+## What Your Agent Gets Over MCP
+
+`opendive mcp` registers three focused, high-leverage tools:
+
+| Tool | Purpose | Key Guarantees |
+|---|---|---|
+| `observe` | Returns a compact semantic snapshot of the frontmost app (and attached Chrome tab) with snapshot-bound refs like `s12:4`, roles, labels, values, and frames. | Secure/password/OTP/card field values are **never** returned. Each `observe` bumps the snapshot generation; stale refs from prior screens are refused rather than guessed. |
+| `run_batch` | Executes **1–64 UI or Shadow Tool actions** in a single round trip with per-step progress notifications (`background`, `drive`, `guide`, or `dry_run` modes). | Every step passes the Rust Risk Firewall before running. Cancelling the MCP call immediately aborts the active batch on the daemon. |
+| `guide_highlight` | Draws a non-intrusive visual ring + optional label over a target element without clicking, typing, or mutating anything. | Strictly read-only guidance for human-in-the-loop walkthroughs. |
+
+---
+
+## Highlighted Guidelines for Reliable & Safe Agent Execution
+
+Copy or adapt these guidelines into your agent's system prompt, `CLAUDE.md`, `AGENTS.md`, or `.cursorrules`:
+
+> [!TIP]
+> **The 6 Golden Rules for Driving `opendive` Well:**
+> 1. **Observe first, target by `ref` (`s<gen>:<idx>`), never guess coordinates.** Every `observe` returns fresh snapshot-bound tokens. If the UI changes, call `observe` again rather than reusing stale refs or clicking remembered screen points.
+> 2. **Stream micro-batches, not single-click ping-pong.** Chain deterministic UI steps (`set_value` → `press` → `wait_for` / `expect`) into a single `run_batch` (1–64 actions). One batch takes ~13–28 ms instead of 600+ ms per LLM round trip.
+> 3. **Use event-driven `wait_for` / `expect` — never blind sleeps.** Wait on `{"ax_changed": true}`, `{"title_contains": "..."}`, `{"element_exists": {"label": "..."}}`, or `{"frame_diff_pct": 1.5}` with bounded `timeout_ms`.
+> 4. **Keep `mode: "background"` (the default) whenever possible.** Background mode uses native Accessibility (`AXPress` / `AXSetValue`) and Chrome DevTools without hijacking the user's mouse cursor. Escalate to `mode: "drive"` only for unlabeled canvases, custom toolkits, or drag-and-drop.
+> 5. **Use Shadow Tools for workspace files & data (`op: "tool"`).** When the daemon is started with `--workspace <dir>`, batch file edits (`replace_text`, `write_file`, `csv_query`, `json_query`, `rename_batch`, `undo`) execute 9× faster than GUI clicks, stay confined to the workspace, and support crash-safe atomic undo.
+> 6. **Never attempt to work around a `Red` denial.** `Red` actions (sending messages/emails, deleting files, paying, running shell commands, typing into terminals or credential fields) wait for a physical human click on the review card. If the human declines, stop and ask the user how to proceed.
+
+### Risk Firewall Tiers (Enforced in Rust, Never Trusted to Prompts)
+
+| Tier | Examples | Behavior |
+|---|---|---|
+| **Green** | `observe`, `highlight`, `scroll`, read-only Shadow Tools (`read_file`, `list_dir`, `search`, `csv_query`), benign non-destructive buttons (`New Note`, `Next`) | Runs immediately without interruption. |
+| **Yellow** | Non-destructive text edits (`set_value`, `type`), workspace file writes (`write_file`, `replace_text`, with undo), `open_app`, non-privileged URLs | Runs automatically; when `--decider` is configured, a 1-pass decision model double-checks risky intent and can **only escalate** Yellow → Red (never downgrade). |
+| **Red** | Destructive/external labels (`Send`, `Delete`, `Pay`, `Publish`, `Confirm`, including Unicode look-alikes like `Sénd`), terminal commands with side effects/pipes/continuations, credential/OTP/payment fields, `delete` / `shell` / outside-workspace tools | Blocks at the daemon's confirmation gate until a **physical human click** approves on screen. Agents have no `approve` tool or protocol message. |
+
+> [!CAUTION]
+> **Human Sovereignty Always Wins:**
+> - **Move the physical mouse** while an agent is in `drive` mode → `opendive` immediately yields and pauses.
+> - **Press `Esc` twice (`Esc×2`)** → synchronous hardware kill switch aborts any running batch (including active `shell` subprocess trees and grounder calls) and releases every held key/modifier in `< 0.3 ms` (`p90` on Apple M4). Input stays fused until a human explicitly re-arms.
+
+---
+
+## Custom / Non-MCP Agents
+
+### Option A: Raw Local Socket (`PROTOCOL.md` v1.1)
+
+Connect directly to the user-private Unix domain socket (`$XDG_RUNTIME_DIR/opendive/daemon.sock`, fallback `$TMPDIR/opendive-<uid>/daemon.sock` or `/tmp/opendive-<uid>/daemon.sock`) or Windows Named Pipe (`\\.\pipe\opendive-<SID>`) and exchange UTF-8 newline-delimited JSON:
+
+```json
+{"v":1,"id":1,"type":"hello","client":"my-custom-agent","protocol":{"major":1,"minor":1}}
+{"v":1,"id":2,"type":"observe"}
+{"v":1,"id":3,"type":"run_batch","mode":"background","actions":[{"op":"press","target":{"ref":"s1:4","label":"New Note"}},{"op":"wait_for","any":[{"ax_changed":true}],"timeout_ms":1500}]}
+```
+
+See [PROTOCOL.md](../PROTOCOL.md) for every message type, error code, streaming event, and security limit (1 MiB max line, max 64 concurrent sessions, automatic abort on disconnect).
+
+### Option B: CLI Subprocess Integration
+
+Drive `opendive` from any shell, Python, or Node agent without running a persistent MCP client:
+
+```sh
+# Classify an action through the deterministic Risk Firewall before running it
+opendive firewall '{"op":"key","combo":"Return"}' --app com.apple.Terminal --terminal-line 'rm -rf ~'
+
+# Pipe a JSON action batch directly into the engine
+echo '[{"op":"press","target":{"label":"New Note"}}]' | opendive run --sim
+
+# Run an end-to-end cascading task (Playbook → Streaming Planner → Done Gate → Budgeted Advisor)
+opendive task "find my Q4 revenue deck note" --record --planner anthropic
+```
+
+### Option C: `SKILL.md` Progressive-Disclosure Skills
+
+`opendive` implements the open [Agent Skills (`SKILL.md`) specification](https://agentskills.io/specification) with strict containment (no symlinks escaping the skill directory, non-blocking regular-file checks, progressive loading so prompts stay compact). Place skill directories containing `SKILL.md` under your skills directory so `opendive task` and voice sessions load instructions on demand.
+
+---
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `the opendive daemon is not running` | Start `opendive daemon` (or `opendive daemon --sim` for simulated testing) in another terminal, or launch `OpenDive.app` on macOS. |
+| `observe` / `run_batch` returns `busy` | Another batch is currently executing on the daemon. `opendive mcp` automatically queues sequential calls from the same client; if another client holds the daemon, wait or abort that batch first. |
+| macOS Accessibility / Screen Recording / Input Monitoring denied | Run `opendive doctor` to see exact missing grants. Remember macOS grants permissions to the app running `opendive daemon` (your terminal or `OpenDive.app`), **not** to the MCP client calling `opendive mcp`. |
+| Browser pages not visible in `observe` | Launch Chrome with remote debugging enabled and start the daemon with `opendive daemon --cdp auto` (opendive never enables browser remote debugging automatically). |
+| Keychain key not found after rebuilding `opendive` | Re-store with `-T` pointing at the rebuilt binary: `security add-generic-password -U -s dev.opendive.app -a gemini -T "/path/to/opendive" -w`. |
