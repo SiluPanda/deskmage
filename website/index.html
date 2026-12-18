@@ -1,0 +1,582 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>opendive — Fast, Local, Open-Source Runtime for Computer-Use Agents</title>
+  <meta name="description" content="A compiled Rust + Swift 6.3 runtime for computer-use agents. 10.9 ms semantic clicks, 22.8 ms browser forms, full-duplex voice, deterministic Rust Risk Firewall, and one-command MCP onboarding for Antigravity, Claude, Codex, and Cursor." />
+  <meta property="og:title" content="opendive — Fast, Local, Open-Source Runtime for Computer-Use Agents" />
+  <meta property="og:description" content="No Python. No Electron. No blind sleeps. Plug snapshot-bound OS + Chrome control and a code-enforced Risk Firewall into Antigravity, Claude, Codex, or any MCP client." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://silupanda.github.io/opendive/" />
+  <meta property="og:image" content="https://silupanda.github.io/opendive/assets/demo.gif" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <link rel="icon" type="image/svg+xml" href="assets/opendive.svg" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="nav">
+    <div class="container nav-inner">
+      <a class="brand" href="#">
+        <img src="assets/opendive.svg" alt="opendive logo" />
+        <span>opendive</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#agents">Agent Setup</a>
+        <a href="#architecture">5-Tier Cascade</a>
+        <a href="#safety">Safety</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#install">Install</a>
+      </nav>
+      <div class="nav-actions">
+        <button id="theme-toggle" class="icon-btn" type="button" title="Toggle theme" aria-label="Switch to light theme">☀</button>
+        <a class="btn btn-primary btn-sm" href="https://github.com/SiluPanda/opendive" target="_blank" rel="noopener">
+          GitHub ↗
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container">
+        <div class="hero-badge">
+          <span class="pulse-dot" aria-hidden="true"></span>
+          <span>v0.1.0 · Pure Rust + Swift 6.3 · MIT / Apache-2.0 · 3-OS CI Verified</span>
+        </div>
+        <h1>
+          The fast, local runtime for<br />
+          <span class="gradient-text">computer-use agents.</span>
+        </h1>
+        <p class="hero-sub">
+          No Python. No Electron. No blind sleeps. Snapshot-bound semantic OS &amp; Chrome control,
+          full-duplex voice, and a deterministic Rust Risk Firewall — plug into Antigravity, Claude,
+          Codex, or any MCP client in one command.
+        </p>
+        <div class="hero-ctas">
+          <a class="btn btn-primary" href="#agents">Connect Your Agent</a>
+          <a class="btn btn-secondary" href="#install">Try <code>opendive demo</code></a>
+          <a class="btn btn-secondary" href="https://github.com/SiluPanda/opendive" target="_blank" rel="noopener">Star on GitHub</a>
+        </div>
+
+        <div class="terminal-frame">
+          <div class="terminal-bar">
+            <span class="traffic-lights" aria-hidden="true">
+              <span class="tl-red"></span>
+              <span class="tl-yellow"></span>
+              <span class="tl-green"></span>
+            </span>
+            <span>opendive demo — zero API key · zero permissions · 100% real Rust engine</span>
+            <span>v0.1.0</span>
+          </div>
+          <img src="assets/demo.gif" alt="Real terminal recording of opendive demo showing instant commands, risk firewall, muscle-memory playbooks, shadow tools, aim verification, and 6-clock telemetry" loading="eager" />
+        </div>
+        <p class="terminal-caption">
+          Real terminal output of <code>opendive demo</code> on a simulated desktop — never touches your real screen, keyboard, or microphone.
+        </p>
+      </div>
+    </section>
+
+    <!-- Metrics Strip -->
+    <section class="metrics-strip" aria-label="Verified Apple M4 Benchmarks">
+      <div class="container">
+        <div class="metrics-grid">
+          <div class="metric-card">
+            <div class="metric-val">10.9<span>ms</span></div>
+            <div class="metric-label">Semantic AX click batch (p50, Apple M4)</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-val">22.8<span>ms</span></div>
+            <div class="metric-label">2-step Chrome form (6 actions + expect)</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-val">0.29<span>ms</span></div>
+            <div class="metric-label">Esc×2 kill switch → all modifiers released (p90)</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-val">19.7<span>ms</span></div>
+            <div class="metric-label">Voice barge-in flush to speaker silence (p95)</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-val">0.12<span>ms</span></div>
+            <div class="metric-label">Overlay work/frame (0 dropped, 0.04% idle)</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-val">9<span>×</span></div>
+            <div class="metric-label">Faster bulk edits via Shadow Tools vs GUI</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Agent Onboarding -->
+    <section id="agents" class="band">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">Simple Agent Onboarding</span>
+          <h2>Plug into Antigravity, Claude, Codex, or any MCP agent in 30 seconds.</h2>
+          <p>
+            <code>opendive daemon</code> holds the OS permissions, Risk Firewall, review card, and
+            <code>Esc×2</code> kill switch. Any agent connects over <code>opendive mcp</code> (stdio)
+            or the local user-private socket — and can never approve its own <code>Red</code> steps.
+          </p>
+        </div>
+
+        <div class="onboarding-steps">
+          <div class="step-pill">
+            <h3><span class="step-num">1</span>Test safely first</h3>
+            <p>Run <code>opendive demo</code>, then start <code>opendive daemon --sim</code> to test your agent against a simulated desktop with zero risk.</p>
+          </div>
+          <div class="step-pill">
+            <h3><span class="step-num">2</span>Start the local daemon</h3>
+            <p>Run <code>opendive doctor</code> then <code>opendive daemon</code> (add <code>--cdp auto --workspace ./dir</code> for Chrome &amp; Shadow Tools).</p>
+          </div>
+          <div class="step-pill">
+            <h3><span class="step-num">3</span>Register <code>opendive mcp</code></h3>
+            <p>Exposes <code>observe</code>, <code>run_batch</code> (1–64 steps + progress), and read-only <code>guide_highlight</code> across MCP 2026-07-28 &amp; 2025-*.</p>
+          </div>
+        </div>
+
+        <div class="tab-box" data-tabs>
+          <div class="tab-list" role="tablist" aria-label="Agent clients">
+            <button class="tab-btn active" role="tab" aria-selected="true" data-tab="agy">Antigravity</button>
+            <button class="tab-btn" role="tab" aria-selected="false" data-tab="claude">Claude Code &amp; Desktop</button>
+            <button class="tab-btn" role="tab" aria-selected="false" data-tab="codex">Codex CLI</button>
+            <button class="tab-btn" role="tab" aria-selected="false" data-tab="ide">Cursor / Windsurf / Zed</button>
+            <button class="tab-btn" role="tab" aria-selected="false" data-tab="protocol">Raw Protocol v1.1</button>
+          </div>
+
+          <div class="tab-panel active" data-panel="agy">
+            <p class="tab-panel-note">Register via the <code>agy</code> CLI or add directly to <code>~/.gemini/antigravity/mcp_config.json</code>.</p>
+            <div class="code-block">
+              <div class="code-head"><span>Antigravity CLI</span><button class="copy-btn" data-copy>Copy</button></div>
+              <pre>agy mcp add opendive -- opendive mcp</pre>
+            </div>
+            <div class="code-block">
+              <div class="code-head"><span>~/.gemini/antigravity/mcp_config.json</span><button class="copy-btn" data-copy>Copy</button></div>
+              <pre>{
+  "mcpServers": {
+    "opendive": {
+      "command": "/path/to/opendive",
+      "args": ["mcp"]
+    }
+  }
+}</pre>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-panel="claude">
+            <p class="tab-panel-note">Works with both Claude Code CLI and Claude Desktop (<code>~/Library/Application Support/Claude/claude_desktop_config.json</code>).</p>
+            <div class="code-block">
+              <div class="code-head"><span>Claude Code CLI</span><button class="copy-btn" data-copy>Copy</button></div>
+              <pre>claude mcp add --scope user opendive -- /path/to/opendive mcp</pre>
+            </div>
+            <div class="code-block">
+              <div class="code-head"><span>claude_desktop_config.json</span><button class="copy-btn" data-copy>Copy</button></div>
+              <pre>{
+  "mcpServers": {
+    "opendive": {
+      "command": "/path/to/opendive",
+      "args": ["mcp"]
+    }
+  }
+}</pre>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-panel="codex">
+            <p class="tab-panel-note">Register in one line via <code>codex mcp add</code> or edit <code>~/.codex/config.toml</code>.</p>
+            <div class="code-block">
+              <div class="code-head"><span>OpenAI Codex CLI</span><button class="copy-btn" data-copy>Copy</button></div>
+              <pre>codex mcp add opendive -- opendive mcp</pre>
+            </div>
+            <div class="code-block">
+              <div class="code-head"><span>~/.codex/config.toml</span><button class="copy-btn" data-copy>Copy</button></div>
+              <pre>[mcp_servers.opendive]
+command = "/path/to/opendive"
+args = ["mcp"]</pre>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-panel="ide">
+            <p class="tab-panel-note">Drop into Cursor (<code>.cursor/mcp.json</code>), Windsurf (<code>mcp_config.json</code>), VS Code (<code>.vscode/mcp.json</code>), or Zed.</p>
+            <div class="code-block">
+              <div class="code-head"><span>Cursor / Windsurf / Cline / Generic MCP</span><button class="copy-btn" data-copy>Copy</button></div>
+              <pre>{
+  "mcpServers": {
+    "opendive": {
+      "command": "/path/to/opendive",
+      "args": ["mcp"]
+    }
+  }
+}</pre>
+            </div>
+            <div class="code-block">
+              <div class="code-head"><span>Zed (~/.config/zed/settings.json)</span><button class="copy-btn" data-copy>Copy</button></div>
+              <pre>{
+  "context_servers": {
+    "opendive": {
+      "command": { "path": "/path/to/opendive", "args": ["mcp"] }
+    }
+  }
+}</pre>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-panel="protocol">
+            <p class="tab-panel-note">Build custom agents in any language over user-only Unix sockets (<code>$XDG_RUNTIME_DIR/opendive/daemon.sock</code>) or Windows Named Pipes (<code>\\.\pipe\opendive-&lt;SID&gt;</code>).</p>
+            <div class="code-block">
+              <div class="code-head"><span>NDJSON over Local Socket (PROTOCOL.md v1.1)</span><button class="copy-btn" data-copy>Copy</button></div>
+              <pre>{"v":1,"id":1,"type":"hello","client":"my-agent","protocol":{"major":1,"minor":1}}
+{"v":1,"id":2,"type":"observe"}
+{"v":1,"id":3,"type":"run_batch","mode":"background","actions":[
+  {"op":"press","target":{"ref":"s1:4","label":"New Note"}},
+  {"op":"wait_for","any":[{"ax_changed":true}],"timeout_ms":1500}
+]}</pre>
+            </div>
+          </div>
+        </div>
+
+        <div class="callout" aria-label="Agent Best Practices">
+          <div class="callout-item">
+            <strong>Always target snapshot-bound refs (<code>s12:4</code>)</strong>
+            <p>Never guess coordinates or reuse stale refs after UI changes. Call <code>observe</code> again whenever the screen shifts.</p>
+          </div>
+          <div class="callout-item">
+            <strong>Batch 1–64 actions with event-driven waits</strong>
+            <p>Chain <code>set_value → press → wait_for</code> in one round trip instead of paying an LLM call per click.</p>
+          </div>
+          <div class="callout-item">
+            <strong>Default to <code>background</code> mode + Shadow Tools</strong>
+            <p>Semantic AX/DevTools control leaves the user's cursor free; workspace-jailed file tools run 9× faster with atomic undo.</p>
+          </div>
+          <div class="callout-item">
+            <strong>Full guidelines in <code>docs/AGENTS.md</code></strong>
+            <p><a href="https://github.com/SiluPanda/opendive/blob/main/docs/AGENTS.md" target="_blank" rel="noopener" style="color: var(--cyan); text-decoration: underline;">Read the complete agent onboarding &amp; troubleshooting guide →</a></p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5-Tier Cascade -->
+    <section id="architecture" class="band">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">Architecture</span>
+          <h2>5-tier cascading execution: only pay for intelligence when the screen demands it.</h2>
+          <p>
+            Screenshot-loop agents burn hundreds of milliseconds and thousands of tokens per click.
+            <code>opendive</code> resolves every command at the fastest deterministic layer available.
+          </p>
+        </div>
+
+        <div class="cascade-list">
+          <div class="tier-row">
+            <div class="tier-tag">TIER 0 · INSTANT</div>
+            <div class="tier-body">
+              <h3>Deterministic Local Command Grammar</h3>
+              <p>33 command families (<code>scroll down a lot</code>, <code>new tab</code>, <code>open github.com</code>, <code>press cmd+shift+t</code>) parsed locally with zero model calls and voice deduplication.</p>
+            </div>
+            <div class="tier-speed">0.5 µs parse<br />0 tokens</div>
+          </div>
+          <div class="tier-row">
+            <div class="tier-tag">TIER 1 · MEMORY</div>
+            <div class="tier-body">
+              <h3>Compiled Playbooks &amp; Sandboxed Shadow Tools</h3>
+              <p>Replay learned parameterized workflows with zero model calls (auto-healing on UI drift), or execute bulk file/CSV/JSON/sandboxed-shell ops directly inside the workspace with atomic undo.</p>
+            </div>
+            <div class="tier-speed">6.8×–9× faster<br />0 model calls</div>
+          </div>
+          <div class="tier-row">
+            <div class="tier-tag">TIER 2 · SEMANTIC</div>
+            <div class="tier-body">
+              <h3>OS Accessibility + Chromium DevTools (<code>opendive-cdp</code>)</h3>
+              <p>Native AX / AT-SPI2 / UIA semantic controls plus wire-ordered CDP snapshots, hit-tested clicks, and tab-tracking — no OS input required for browser workflows.</p>
+            </div>
+            <div class="tier-speed">10.9 ms AX<br />22.8 ms Chrome</div>
+          </div>
+          <div class="tier-row">
+            <div class="tier-tag">TIER 3 · PERCEPTION</div>
+            <div class="tier-body">
+              <h3>Local System-1 VLA Grounders &amp; On-Device OCR</h3>
+              <p>Finds unlabeled icons and canvas targets on masked pixels via Apple Vision / Windows OCR or local pinned <code>Deixis</code> / <code>Holo-3.1</code> models behind <code>llama-server</code> (SHA-256 verified).</p>
+            </div>
+            <div class="tier-speed">6.9 ms Fast OCR<br />20/20 aim snap</div>
+          </div>
+          <div class="tier-row">
+            <div class="tier-tag">TIER 4 · REASONING</div>
+            <div class="tier-body">
+              <h3>1-Pass Calibrated Gate, Streaming Planners &amp; Full-Duplex Voice</h3>
+              <p>Calibrated logprob / System One risk &amp; completion gate, streaming NDJSON planners (Anthropic, OpenAI, Gemini, Ollama, compat), hardware-AEC voice (<code>gemini-4-live</code> / <code>gpt-realtime-2.1</code>), and budgeted frontier advisor.</p>
+            </div>
+            <div class="tier-speed">19.7 ms barge-in<br />strict budgets</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Safety -->
+    <section id="safety" class="band">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">Zero-Trust Safety</span>
+          <h2>Safety is compiled Rust, never a prompt suggestion.</h2>
+          <p>
+            Every UI click, keystroke, URL navigation, playbook replay, and tool call passes the
+            same deterministic Rust Risk Firewall and type-system privacy boundary — hardened across
+            3 full rounds of automated security &amp; concurrency review (52 defects found &amp; fixed with 908 tests).
+          </p>
+        </div>
+
+        <div class="safety-grid">
+          <div class="firewall-examples">
+            <h3>Deterministic Risk Firewall Verdicts</h3>
+            <div class="verdict-row">
+              <div>
+                <div class="verdict-cmd">press {"label": "New Note", "role": "button"}</div>
+                <span class="verdict-reason">Benign semantic control — runs immediately</span>
+              </div>
+              <span class="pill pill-green">GREEN</span>
+            </div>
+            <div class="verdict-row">
+              <div>
+                <div class="verdict-cmd">tool: replace_text (workspace/*.md)</div>
+                <span class="verdict-reason">Workspace-confined write with atomic undo; optional 1-pass decider can escalate to Red</span>
+              </div>
+              <span class="pill pill-yellow">YELLOW</span>
+            </div>
+            <div class="verdict-row">
+              <div>
+                <div class="verdict-cmd">press {"label": "Sénd"} <span style="opacity:.65">(NFKD spoof)</span></div>
+                <span class="verdict-reason">Unicode NFKD normalization catches look-alike Send/Delete/Pay buttons</span>
+              </div>
+              <span class="pill pill-red">RED · HUMAN</span>
+            </div>
+            <div class="verdict-row">
+              <div>
+                <div class="verdict-cmd">Terminal: r\<br />m -rf ~ &nbsp; / &nbsp; git -c core.fsmonitor=id status</div>
+                <span class="verdict-reason">Full POSIX shell lexer catches continuations, stdin redirects, pipes, wrappers &amp; git exec flags</span>
+              </div>
+              <span class="pill pill-red">RED · HUMAN</span>
+            </div>
+            <div class="verdict-row">
+              <div>
+                <div class="verdict-cmd">navigate "java\tscript:..." &nbsp; / &nbsp; type card #</div>
+                <span class="verdict-reason">WHATWG URL parsing, Luhn sliding-window card check &amp; API-key secret detection</span>
+              </div>
+              <span class="pill pill-red">RED · HUMAN</span>
+            </div>
+          </div>
+
+          <div class="guarantees-stack">
+            <div class="guarantee-card">
+              <h4>No Agent Self-Approval</h4>
+              <p><code>PROTOCOL.md</code> and <code>opendive mcp</code> intentionally have zero <code>approve</code> command. Red steps wait for a physical human click on the review card (synthetic clicks are rejected) and re-verify target/app/terminal state post-approval.</p>
+            </div>
+            <div class="guarantee-card">
+              <h4>Type-System Pixel Masking (<code>SecureFieldMask</code>)</h4>
+              <p>Password, 2FA/OTP (<code>one-time-code</code>), and payment (<code>cc-*</code>) fields are omitted from snapshots and blacked out before pixels leave capture — failing closed on unreadable or elevated windows.</p>
+            </div>
+            <div class="guarantee-card">
+              <h4>Closed-by-Default OS Sandboxes</h4>
+              <p>Workspace shell tools run inside a deny-by-default macOS Seatbelt profile (blocking LaunchServices, Keychain, and <code>.opendive</code>) or Linux <code>bubblewrap</code> with live CI enforcement.</p>
+            </div>
+            <div class="guarantee-card">
+              <h4>Hardware Kill Switch &amp; Mouse Yield</h4>
+              <p><code>Esc×2</code> aborts active batches (including shell child trees &amp; grounders) and releases held modifiers in <code>0.29 ms p90</code>. Moving the physical mouse immediately pauses drive mode.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Benchmarks & Platforms -->
+    <section id="benchmarks" class="band">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">Reproducible Benchmarks</span>
+          <h2>Measured on real Apple M4 hardware, checked against real app state.</h2>
+          <p>
+            Every row below is generated by <code>cargo run --release -p opendive-bench -- --device</code>
+            on Apple M4 (macOS 26.7.3, 60 Hz display, Chrome 159 headless) and confirmed against the target app's own state.
+          </p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Benchmark (Real Device — Apple M4)</th>
+                <th class="num">p50</th>
+                <th class="num">p90 / p95</th>
+                <th class="num">Gate</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Semantic click (<code>AXPress</code>, whole batch + firewall + ref check)</td>
+                <td class="num">10.9 ms</td>
+                <td class="num">13.2 ms (p90)</td>
+                <td class="num pass-badge">&lt; 40 ms ✓</td>
+              </tr>
+              <tr>
+                <td>Semantic <code>AXSetValue</code> (whole batch)</td>
+                <td class="num">0.51 ms</td>
+                <td class="num">0.62 ms (p90)</td>
+                <td class="num pass-badge">verified ✓</td>
+              </tr>
+              <tr>
+                <td>Two-step Chrome form over DevTools (6 actions + <code>expect</code>, 1 batch)</td>
+                <td class="num">22.8 ms</td>
+                <td class="num">27.5 ms (p90)</td>
+                <td class="num pass-badge">&lt; 300 ms ✓</td>
+              </tr>
+              <tr>
+                <td>Kill switch on real event tap (second <code>Esc</code> → 4 modifiers up)</td>
+                <td class="num">185.8 µs</td>
+                <td class="num">287.2 µs (p90)</td>
+                <td class="num pass-badge">&lt; 5 ms ✓</td>
+              </tr>
+              <tr>
+                <td>Voice barge-in flush → silence at speaker (hardware AEC)</td>
+                <td class="num">18.6 ms</td>
+                <td class="num">19.7 ms (p95)</td>
+                <td class="num pass-badge">&lt; 30 ms ✓</td>
+              </tr>
+              <tr>
+                <td>Apple Vision Fast OCR (whole 1040×936 window)</td>
+                <td class="num">6.90 ms</td>
+                <td class="num">9.60 ms (p90)</td>
+                <td class="num pass-badge">verified ✓</td>
+              </tr>
+              <tr>
+                <td>Overlay frame pacing (0/373 dropped frames, 0.04% idle CPU)</td>
+                <td class="num">0.09 ms</td>
+                <td class="num">0.12 ms (p95)</td>
+                <td class="num pass-badge">&lt; 4 ms ✓</td>
+              </tr>
+              <tr>
+                <td>Bulk edit 12 notes: 1 Shadow Tool call vs 36 GUI actions</td>
+                <td class="num">70.5 ms</td>
+                <td class="num">75.2 ms (p90)</td>
+                <td class="num pass-badge">9× faster ✓</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="platform-grid">
+          <div class="platform-card">
+            <h3>macOS 14+ (Apple Silicon) <span class="pill pill-green">HARDWARE TESTED</span></h3>
+            <p>Full Swift 6.3 bridge: AX, CGEventTap kill switch, ScreenCaptureKit masking, Vision OCR, VoiceProcessingIO AEC, Keychain, and <code>OpenDive.app</code> menu-bar app.</p>
+          </div>
+          <div class="platform-card">
+            <h3>Linux (X11 &amp; Wayland) <span class="pill pill-yellow">CI + PROTOCOL FAKED</span></h3>
+            <p>100% safe Rust (zero C libraries): AT-SPI2, XTEST/RemoteDesktop portal, evdev/XInput2 kill switch, live <code>bubblewrap</code> sandbox in CI, Secret Service, tarball/AppImage.</p>
+          </div>
+          <div class="platform-card">
+            <h3>Windows 10 1809+ <span class="pill pill-yellow">CI + UNIT TESTED</span></h3>
+            <p>UI Automation, <code>SendInput</code> synthetic tagging, low-level hooks, DXGI Desktop Duplication, Windows OCR, WASAPI voice, user-SID Named Pipe daemon, and zip packaging.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Install -->
+    <section id="install" class="band">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">Get Started</span>
+          <h2>Build and run in under two minutes.</h2>
+          <p>Requires Rust 1.94.1+ and a C compiler. Start with <code>opendive demo</code> — no keys, no permissions, no network.</p>
+        </div>
+
+        <div class="tab-box" data-tabs>
+          <div class="tab-list" role="tablist" aria-label="Install platforms">
+            <button class="tab-btn active" role="tab" aria-selected="true" data-tab="macos">macOS</button>
+            <button class="tab-btn" role="tab" aria-selected="false" data-tab="linux">Linux</button>
+            <button class="tab-btn" role="tab" aria-selected="false" data-tab="windows">Windows</button>
+            <button class="tab-btn" role="tab" aria-selected="false" data-tab="voice">Voice &amp; Tasks</button>
+          </div>
+
+          <div class="tab-panel active" data-panel="macos">
+            <p class="tab-panel-note">Requires Command Line Tools (Swift 6.3 toolchain — full Xcode is not needed).</p>
+            <div class="code-block">
+              <div class="code-head"><span>Build &amp; Run Demo (macOS)</span><button class="copy-btn" data-copy>Copy</button></div>
+              <pre>git clone https://github.com/SiluPanda/opendive.git
+cd opendive
+cargo build --release
+./target/release/opendive demo
+./target/release/opendive doctor</pre>
+            </div>
+            <div class="code-block">
+              <div class="code-head"><span>Package OpenDive.app &amp; .dmg</span><button class="copy-btn" data-copy>Copy</button></div>
+              <pre>scripts/package-macos.sh</pre>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-panel="linux">
+            <p class="tab-panel-note">Zero <code>-dev</code> packages or CMake required. Install <code>bubblewrap</code> for sandboxed Shadow Tools.</p>
+            <div class="code-block">
+              <div class="code-head"><span>Build &amp; Package Tarball (Linux)</span><button class="copy-btn" data-copy>Copy</button></div>
+              <pre>git clone https://github.com/SiluPanda/opendive.git
+cd opendive
+scripts/package-linux.sh
+tar -xzf target/package/opendive-*-linux-*.tar.gz -C ~/.local --strip-components=1
+opendive demo</pre>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-panel="windows">
+            <p class="tab-panel-note">Requires Visual Studio Build Tools (C++ workload). <code>package-windows.ps1</code> enables prebuilt NASM automatically.</p>
+            <div class="code-block">
+              <div class="code-head"><span>Build &amp; Package Zip (PowerShell)</span><button class="copy-btn" data-copy>Copy</button></div>
+              <pre>git clone https://github.com/SiluPanda/opendive.git
+cd opendive
+$env:CARGO_HOME = 'C:\cargo'
+scripts\package-windows.ps1
+.\target\package\opendive-0.1.0-windows-x86_64\opendive.exe demo</pre>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-panel="voice">
+            <p class="tab-panel-note">Store API keys in your OS keychain (never logged or written to playbooks) and launch full-duplex voice or cascading tasks.</p>
+            <div class="code-block">
+              <div class="code-head"><span>Full-Duplex Voice &amp; Cascading Tasks</span><button class="copy-btn" data-copy>Copy</button></div>
+              <pre># Store key in macOS Keychain with explicit binary ACL (-T)
+security add-generic-password -s dev.opendive.app -a gemini \
+  -T "$PWD/target/release/opendive" -w
+
+# Full-duplex voice with hardware echo cancellation &amp; barge-in
+./target/release/opendive voice
+
+# Run a cascading task and record a zero-token muscle-memory playbook
+./target/release/opendive task "find my Q4 revenue deck note" --record --planner anthropic</pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <div>
+        <strong>opendive</strong> · Dual-licensed under MIT OR Apache-2.0. Built in Rust &amp; Swift 6.3.
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/SiluPanda/opendive" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/SiluPanda/opendive/blob/main/docs/AGENTS.md" target="_blank" rel="noopener">Agent Guide</a>
+        <a href="https://github.com/SiluPanda/opendive/blob/main/BENCHMARKS.md" target="_blank" rel="noopener">Benchmarks</a>
+        <a href="https://github.com/SiluPanda/opendive/blob/main/PROTOCOL.md" target="_blank" rel="noopener">Protocol v1.1</a>
+        <a href="https://github.com/SiluPanda/opendive/blob/main/PLATFORMS.md" target="_blank" rel="noopener">Platforms</a>
+        <a href="https://github.com/SiluPanda/opendive/blob/main/SECURITY.md" target="_blank" rel="noopener">Security</a>
+        <a href="https://github.com/SiluPanda/opendive/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener">Contributing</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>
