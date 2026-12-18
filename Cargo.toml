@@ -55,6 +55,12 @@ unicode-normalization = "0.1"
 # handle, component by component, so `..` and symbolic links cannot lead
 # out of it (no check-then-open race).
 cap-std = "3"
+# O_NONBLOCK, so opening an untrusted file never waits on a named pipe
+# (already in the tree through tokio).
+libc = "0.2"
+# This process's effective uid, without `unsafe` or a runtime (already in
+# the tree through fs4 and cap-std).
+rustix = { version = "1", features = ["process"] }
 regex = "1"
 # URLs read as browsers read them (the WHATWG URL standard, with IDNA host
 # mapping), for the firewall's scheme and host rules.

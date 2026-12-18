@@ -132,6 +132,12 @@ pub fn read_calibration(path: &Path, model: &str) -> Result<Calibration, String>
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let cal: Calibration =
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !cal.temperatures.is_empty() && cal.model.trim().is_empty() {
+        return Err(format!(
+            "{} names no model: a temperature fits one model only",
+            path.display()
+        ));
+    }
     if !cal.model.is_empty() && cal.model != model {
         return Err(format!(
             "{} was fitted for {}, not {model}: a temperature fits one model only",
@@ -297,6 +303,18 @@ mod tests {
         assert_eq!(cal.temperature(QuestionKind::Risk), Some(1.5));
         let e = read_calibration(&p, "deem-4b").unwrap_err();
         assert!(e.contains("fitted for qwen, not deem-4b"), "{e}");
+        // Temperatures for no model, or a misspelled key, are refused.
+        let unnamed = dir.path().join("unnamed.json");
+        std::fs::write(&unnamed, r#"{"temperatures":{"risk":20.0}}"#).unwrap();
+        let e = read_calibration(&unnamed, "qwen").unwrap_err();
+        assert!(e.contains("names no model"), "{e}");
+        std::fs::write(
+            &unnamed,
+            r#"{"modle":"deem-4b","temperatures":{"risk":20.0}}"#,
+        )
+        .unwrap();
+        let e = read_calibration(&unnamed, "qwen").unwrap_err();
+        assert!(e.contains("unknown field"), "{e}");
         let mut c = choice("systemone");
         c.url = Some("http://127.0.0.1:9/v1".into());
         c.model = Some("qwen".into());

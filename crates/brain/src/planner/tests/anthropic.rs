@@ -2,7 +2,7 @@
 
 use opendive_core::secret::Secret;
 
-use super::super::anthropic::{AnthropicConfig, AnthropicPlanner};
+use super::super::anthropic::{AnthropicConfig, AnthropicPlanner, redact_for};
 use super::*;
 
 const KEY: &str = "sk-ant-test-789";
@@ -318,4 +318,28 @@ async fn an_overload_in_the_stream_ends_the_reply_with_an_error() {
     s.end().await;
     let (_, out) = read_all(reply.unwrap()).await;
     assert!(matches!(out, Err(PlannerError::Stream(_))), "{out:?}");
+}
+
+#[test]
+fn without_a_key_the_credentials_the_sdk_signs_in_with_are_taken_out() {
+    let env = |var: &str| match var {
+        "ANTHROPIC_API_KEY" => Some("sk-ant-env".to_string()),
+        "ANTHROPIC_AUTH_TOKEN" => Some(" tok-env\n".to_string()),
+        _ => None,
+    };
+    assert_eq!(
+        redact_for(None, env).text("bad key sk-ant-env, bad token tok-env".into()),
+        "bad key [key], bad token [key]"
+    );
+    // With a key, the SDK signs in with that alone.
+    let own = Secret::new("sk-ant-own").unwrap();
+    assert_eq!(
+        redact_for(Some(&own), env).text("sk-ant-own".into()),
+        "[key]"
+    );
+    assert_eq!(
+        redact_for(None, |_| Some("  ".to_string())).text("a  b".into()),
+        "a  b",
+        "a blank variable is no key"
+    );
 }

@@ -32,7 +32,7 @@
 mod mic;
 pub mod tools;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -40,6 +40,7 @@ use std::time::Duration;
 use opendive_core::action::{Action, Batch, ExecMode};
 use opendive_core::audio::{ItemPush, Playback, PlaybackWriter, playback};
 use opendive_core::endpoint::{Pause, Vad, WordTiming, looks_incomplete};
+use opendive_core::firewall::{is_token_sep, redact_secrets};
 use opendive_core::platform::{AudioConfig, AudioStream, PlatformAudio, PlatformError};
 use opendive_core::runner::{BatchCancel, BatchResult, BatchStatus, Engine};
 use opendive_core::snapshot::Snapshot;
@@ -51,8 +52,8 @@ use tokio::task::JoinHandle;
 
 use crate::instant::{Partial, Route, Tier0};
 use crate::live::{
-    Attachment, ClientMsg, LiveBackend, LiveError, LiveEvent, LiveSender, LiveSession, LiveSetup,
-    OUTPUT_RATE, Scheduling, ToolCall, ToolResult,
+    Attachment, ClientMsg, INPUT_RATE, LiveBackend, LiveError, LiveEvent, LiveSender, LiveSession,
+    LiveSetup, OUTPUT_RATE, Scheduling, ToolCall, ToolResult,
 };
 use crate::planner::prompt::live_instructions;
 
@@ -101,6 +102,8 @@ impl Default for VideoOptions {
 pub struct VoiceConfig {
     /// How the agent's batches run: the model's and instant commands'.
     pub mode: ExecMode,
+    /// The audio; its `sample_rate` must be [`INPUT_RATE`], the rate the
+    /// endpointer and the model take.
     pub audio: AudioConfig,
     /// The user speaking stops the agent's running batch, so that they
     /// can steer it.
@@ -150,6 +153,8 @@ pub struct VoiceParts {
 
 #[derive(Debug, Error)]
 pub enum VoiceError {
+    #[error("voice configuration: {0}")]
+    Config(String),
     #[error(transparent)]
     Live(#[from] LiveError),
     #[error("starting the audio: {0}")]
@@ -304,6 +309,14 @@ pub struct VoiceSession {
 impl VoiceSession {
     /// Connect the model, start the audio and listen.
     pub async fn start(parts: VoiceParts, cfg: VoiceConfig) -> Result<VoiceSession, VoiceError> {
+        // The endpointer and the model take 16 kHz: audio at another rate
+        // would be heard too fast or too slow.
+        if cfg.audio.sample_rate != INPUT_RATE {
+            return Err(VoiceError::Config(format!(
+                "the microphone is taken at {INPUT_RATE} Hz, not {} Hz",
+                cfg.audio.sample_rate
+            )));
+        }
         let setup = LiveSetup {
             instructions: live_instructions(cfg.instructions.as_deref()),
             tools: tools::specs(),
@@ -370,7 +383,11 @@ impl VoiceSession {
             interrupted: 0,
             voiced: 0,
             utter: Utterance::default(),
+            claims: Claims::default(),
+            spoken: Spoken::default(),
             speaking: None,
+            unreported: false,
+            heard_end_ns: None,
             speech_end_ns: None,
             next_job: 0,
             jobs: HashMap::new(),
@@ -619,13 +636,109 @@ struct Utterance {
     ended: bool,
     /// An instant command or a control word took it.
     handled: bool,
-    /// The job an instant command runs as, and its actions.
-    instant: Option<(u64, Vec<Action>)>,
-    /// That job's result, once it is done.
-    instant_done: Option<BatchResult>,
     /// The model called `act` since the user started.
     model_acted: bool,
 }
+
+/// Instant commands' runs, each waiting to answer the model's call for the
+/// same actions (the model heard the words too) instead of their running
+/// again. They outlive the utterance: the model's call for one can come
+/// after the user started saying something else. One answers one call:
+/// another call for the same actions runs them again, and so does a call
+/// after [`CLAIM_FOR_NS`], a new request.
+#[derive(Debug, Default)]
+struct Claims(VecDeque<Claim>);
+
+#[derive(Debug)]
+struct Claim {
+    job: u64,
+    actions: Vec<Action>,
+    /// The run's result, once it is done.
+    result: Option<BatchResult>,
+    /// When it started, on the sound device's clock.
+    at_ns: u64,
+}
+
+/// The most runs waiting for the model's call.
+const MAX_CLAIMS: usize = 8;
+/// How long a run waits for the model's call: the model calls within
+/// seconds of the words.
+const CLAIM_FOR_NS: u64 = 10_000_000_000;
+
+impl Claims {
+    fn add(&mut self, job: u64, actions: Vec<Action>, now_ns: u64) {
+        self.lapse(now_ns);
+        if self.0.len() == MAX_CLAIMS {
+            self.0.pop_front();
+        }
+        self.0.push_back(Claim {
+            job,
+            actions,
+            result: None,
+            at_ns: now_ns,
+        });
+    }
+
+    /// The oldest run of `actions` still waiting, which no other call
+    /// gets.
+    fn take(&mut self, actions: &[Action], now_ns: u64) -> Option<Claim> {
+        self.lapse(now_ns);
+        let i = self.0.iter().position(|c| c.actions == actions)?;
+        self.0.remove(i)
+    }
+
+    /// The run of `job` is done.
+    fn done(&mut self, job: u64, result: &BatchResult) {
+        if let Some(c) = self.0.iter_mut().find(|c| c.job == job) {
+            c.result = Some(result.clone());
+        }
+    }
+
+    fn lapse(&mut self, now_ns: u64) {
+        self.0
+            .retain(|c| now_ns.saturating_sub(c.at_ns) < CLAIM_FOR_NS);
+    }
+}
+
+/// What the agent says, shown with any secret taken out, a whole token at
+/// a time (up to a space or punctuation, or any character keys are not
+/// written in): a key it reads out comes in many pieces, and is only seen
+/// whole once its token ends.
+#[derive(Debug, Default)]
+struct Spoken {
+    turn: u64,
+    /// The turn's text since the last token that ended.
+    rest: String,
+}
+
+impl Spoken {
+    /// `text` said in `turn`: what can be shown now, by turn (a new turn
+    /// lets go of the last one's rest first).
+    fn add(&mut self, turn: u64, text: &str) -> Vec<(u64, String)> {
+        let mut out = Vec::new();
+        if turn != self.turn {
+            out.extend(self.rest());
+            self.turn = turn;
+        }
+        self.rest.push_str(text);
+        if let Some((i, c)) = self.rest.char_indices().rfind(|&(_, c)| is_token_sep(c)) {
+            let whole: String = self.rest.drain(..i + c.len_utf8()).collect();
+            out.push((self.turn, redact_secrets(&whole).0));
+        }
+        out
+    }
+
+    /// The rest of the turn, once it ends.
+    fn rest(&mut self) -> Option<(u64, String)> {
+        (!self.rest.is_empty())
+            .then(|| (self.turn, redact_secrets(&std::mem::take(&mut self.rest)).0))
+    }
+}
+
+/// How late the provider's voice detection can report speech the
+/// endpointer heard, after its end: it reports a start once it has heard
+/// enough of the speech, and the report crosses the network.
+const LATE_REPORT_NS: u64 = 1_500_000_000;
 
 impl Utterance {
     fn text(&self) -> String {
@@ -723,8 +836,18 @@ struct Session {
     /// The latest reply whose audio began.
     voiced: u64,
     utter: Utterance,
+    /// Instant commands' runs, for the model's calls.
+    claims: Claims,
+    /// The agent's words, until each is whole.
+    spoken: Spoken,
     /// Who is hearing the user speak right now, if anyone.
     speaking: Option<Ear>,
+    /// The endpointer heard the user start, and the provider's voice
+    /// detection has not said so yet.
+    unreported: bool,
+    /// Where the speech the endpointer last heard ended (sound device
+    /// clock).
+    heard_end_ns: Option<u64>,
     /// When the user's latest utterance ended, until a reply starts.
     speech_end_ns: Option<u64>,
     next_job: u64,
@@ -794,6 +917,7 @@ impl Session {
                 // The endpointer caught up with speech the provider heard
                 // first: the same utterance.
                 if self.speaking.replace(Ear::Local) != Some(Ear::Provider) {
+                    self.unreported = true;
                     self.user_started(flush.dropped).await;
                 }
             }
@@ -805,6 +929,7 @@ impl Session {
                     st.last_endpoint_ms = Some(at_ns.saturating_sub(speech_end_ns) as f64 / 1e6);
                 });
                 self.speaking = None;
+                self.heard_end_ns = Some(speech_end_ns);
                 self.user_stopped(Some(speech_end_ns)).await;
             }
             Signal::Hush { flush } => {
@@ -903,7 +1028,7 @@ impl Session {
                     rule,
                     actions: actions.clone(),
                 });
-                self.utter.instant = Some((job, actions.clone()));
+                self.claims.add(job, actions.clone(), self.audio.clock_ns());
                 self.stat(|st| st.instant_runs += 1);
                 let cancel = self.jobs[&job].cancel.clone();
                 let _ = self.work.send(Work::Act {
@@ -976,7 +1101,9 @@ impl Session {
             }
             LiveEvent::OutputTranscript { turn, text } => {
                 if turn > self.cut_turn.load(Ordering::Acquire) {
-                    self.emit(VoiceEvent::AgentSaid { turn, text });
+                    for (turn, text) in self.spoken.add(turn, &text) {
+                        self.emit(VoiceEvent::AgentSaid { turn, text });
+                    }
                 }
             }
             LiveEvent::InputTranscript {
@@ -989,8 +1116,9 @@ impl Session {
                 // Without the quick pause, the timings earn it nothing.
                 let heard_to_ms = self.utter.heard_to_ms().filter(|_| self.cfg.quick_pause);
                 self.pause.set(pause_for(&self.tier0, &said, heard_to_ms));
+                // Shown with any secret taken out; routed as heard.
                 self.emit(VoiceEvent::UserSaid {
-                    text: said,
+                    text: redact_secrets(&said).0,
                     settled: self.utter.guess.trim().is_empty(),
                 });
                 self.maybe_instant().await;
@@ -1005,8 +1133,17 @@ impl Session {
                 }
             }
             LiveEvent::SpeechStarted => {
+                // Speech the endpointer heard, and heard end, reported
+                // late: the same utterance, over already (its stop, too,
+                // is the provider's late report).
+                let owed = std::mem::take(&mut self.unreported);
+                let now = self.audio.clock_ns();
+                let late = owed
+                    && self
+                        .heard_end_ns
+                        .is_some_and(|end| now.saturating_sub(end) < LATE_REPORT_NS);
                 // The provider heard speech the endpointer did not (yet).
-                if self.speaking.is_none() {
+                if self.speaking.is_none() && !late {
                     self.speaking = Some(Ear::Provider);
                     let flush = self.playback.flush(self.audio.clock_ns());
                     self.user_started(flush.dropped).await;
@@ -1025,14 +1162,39 @@ impl Session {
                 let flush = self.playback.flush(self.audio.clock_ns());
                 self.cut_reply(flush.dropped).await;
             }
-            LiveEvent::TurnComplete => self.reply_open = false,
+            LiveEvent::Reconnected { resumed } => {
+                // Whatever was coming of the reply is not coming now (what
+                // came still plays, and a barge-in still cuts it).
+                self.reply_open = false;
+                if !resumed {
+                    // A new conversation, which never made the calls in
+                    // progress (as if it cancelled them: their results go
+                    // nowhere), and will never ask for an instant
+                    // command's run. The user's own commands run on.
+                    for job in self.jobs.values_mut() {
+                        job.echoes.clear();
+                        if !matches!(job.origin, Origin::Instant { .. }) {
+                            job.dropped = true;
+                            job.stopped.get_or_insert(AbortCause::ClientRequest);
+                            job.cancel.cancel(AbortCause::ClientRequest);
+                        }
+                    }
+                    self.calls.clear();
+                    self.claims = Claims::default();
+                }
+            }
+            LiveEvent::Dormant => self.reply_open = false,
+            LiveEvent::TurnComplete => {
+                self.reply_open = false;
+                if let Some((turn, text)) = self.spoken.rest() {
+                    self.emit(VoiceEvent::AgentSaid { turn, text });
+                }
+            }
             LiveEvent::Error { message } => self.emit(VoiceEvent::Error { message }),
             LiveEvent::Ready
             | LiveEvent::GenerationComplete
             | LiveEvent::Status(_)
             | LiveEvent::Usage(_)
-            | LiveEvent::Reconnected { .. }
-            | LiveEvent::Dormant
             | LiveEvent::Closed { .. } => {}
         }
     }
@@ -1060,19 +1222,20 @@ impl Session {
                     Ok(a) => a,
                     Err(why) => return self.answer(id, name, tools::rejected(&why)).await,
                 };
-                // The same actions an instant command ran (or runs) for
-                // this utterance: answered with that run.
-                if let Some((job, ran)) = &self.utter.instant
-                    && *ran == actions
-                {
-                    let job = *job;
-                    self.stat(|st| st.deduplicated += 1);
-                    if let Some(result) = self.utter.instant_done.clone() {
+                // The same actions an instant command ran (or runs) for the
+                // user's words: the model's call for them is answered with
+                // that run.
+                if let Some(claim) = self.claims.take(&actions, self.audio.clock_ns()) {
+                    if let Some(result) = claim.result {
+                        self.stat(|st| st.deduplicated += 1);
                         self.echo(id, name, result);
-                    } else if let Some(j) = self.jobs.get_mut(&job) {
-                        j.echoes.push((id, name));
+                        return;
                     }
-                    return;
+                    if let Some(j) = self.jobs.get_mut(&claim.job) {
+                        j.echoes.push((id, name));
+                        self.stat(|st| st.deduplicated += 1);
+                        return;
+                    }
                 }
                 self.utter.model_acted = true;
                 let n = actions.len();
@@ -1189,14 +1352,7 @@ impl Session {
                 if result.is_completed() {
                     self.tier0.remember(&actions);
                 }
-                if self
-                    .utter
-                    .instant
-                    .as_ref()
-                    .is_some_and(|(j, _)| *j == d.job)
-                {
-                    self.utter.instant_done = Some(result.clone());
-                }
+                self.claims.done(d.job, &result);
                 for (id, name) in job.echoes {
                     self.echo(id, name, result.clone());
                 }

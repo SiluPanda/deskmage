@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use opendive_brain::instant::{Grammar, KeyStyle, Route, Tier0};
-use opendive_brain::task::{Task, TaskConfig, TaskOutcome};
+use opendive_brain::task::{Task, TaskConfig, TaskOutcome, TaskStop};
 use opendive_cdp::tabs::BrowserTabs;
 use opendive_core::action::{Batch, ExecMode};
 use opendive_core::decide::DecisionGate;
@@ -254,6 +254,14 @@ async fn session<T>(
             ..Default::default()
         },
     });
+    // Ending at once (a second Ctrl-C) leaves no input held, and none can
+    // follow.
+    let _held = crate::signals::on_force({
+        let engine = engine.clone();
+        move || {
+            let _ = engine.kill_switch().panic(AbortCause::Shutdown);
+        }
+    });
     ax.attach(engine.router().clone());
     if let Some(t) = &tabs {
         t.attach(engine.router().clone());
@@ -279,11 +287,13 @@ async fn session<T>(
         })
         .map_err(|e| format!("the kill switch could not be armed: {e}"))?;
     let quit = CancellationToken::new();
+    let shell_done = CancellationToken::new();
     let shell = tokio::spawn(shell(
         Shell::new(engine.clone(), overlay.clone(), quit.clone())
             .with_playbooks(PlaybookStore::default_dir().map(PlaybookStore::new)),
         events,
         signals,
+        shell_done.clone(),
     ));
     let out = work(Native {
         engine: engine.clone(),
@@ -294,7 +304,9 @@ async fn session<T>(
     })
     .await;
     hush.clear();
-    shell.abort();
+    // The bar's command is stopped, and has ended, before the end.
+    shell_done.cancel();
+    let _ = shell.await;
     // Nothing the work started outlives it.
     engine.kill_switch().cancel_current(AbortCause::Shutdown);
     out
@@ -334,23 +346,28 @@ fn pill(overlay: &MacOverlay, mode: PillMode, text: impl Into<String>) {
     });
 }
 
-/// The menu, the command bar and the watchdog's signals.
+/// The menu, the command bar and the watchdog's signals, until `done` (or
+/// the overlay is gone): then the bar's command is stopped, and the shell
+/// ends once it has.
 async fn shell(
     mut sh: Shell,
     mut events: mpsc::UnboundedReceiver<OverlayEvent>,
     mut signals: mpsc::UnboundedReceiver<SovereigntySignal>,
+    done: CancellationToken,
 ) {
     loop {
         tokio::select! {
+            () = done.cancelled() => break,
             e = events.recv() => match e {
                 Some(e) => {
                     sh.on_event(e);
                 }
-                None => return,
+                None => break,
             },
             Some(s) = signals.recv() => sh.on_signal(&s),
         }
     }
+    sh.finish().await;
 }
 
 /// What the overlay shell does with each event.
@@ -364,6 +381,14 @@ pub struct Shell {
     submitted: Option<String>,
     /// Where a command no instant one covers finds a playbook.
     playbooks: Option<Arc<PlaybookStore>>,
+    /// The bar's latest command, running or ended: one runs at a time.
+    running: Option<Running>,
+}
+
+/// A command from the bar, and its stop.
+struct Running {
+    stop: TaskStop,
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl Shell {
@@ -375,6 +400,7 @@ impl Shell {
             quit,
             submitted: None,
             playbooks: None,
+            running: None,
         }
     }
 
@@ -385,9 +411,9 @@ impl Shell {
         self
     }
 
-    /// Handle one overlay event. A command that starts running is
-    /// returned.
-    pub fn on_event(&mut self, e: OverlayEvent) -> Option<tokio::task::JoinHandle<()>> {
+    /// Handle one overlay event; whether a command started running (see
+    /// [`settle`](Self::settle)).
+    pub fn on_event(&mut self, e: OverlayEvent) -> bool {
         match e {
             OverlayEvent::MenuStop => {
                 self.engine.kill_switch().panic(AbortCause::PanicHotkey);
@@ -406,18 +432,85 @@ impl Shell {
             OverlayEvent::Command(text) => self.submitted = Some(text),
             OverlayEvent::CommandBarShown => pill(&self.overlay, PillMode::Idle, ""),
             OverlayEvent::CommandBarHidden => {
-                let text = self.submitted.take()?;
-                return Some(tokio::spawn(run_command(
-                    self.engine.clone(),
-                    self.overlay.clone(),
-                    self.tier0.clone(),
-                    self.playbooks.clone(),
-                    text,
-                )));
+                let Some(text) = self.submitted.take() else {
+                    return false;
+                };
+                let route = self
+                    .tier0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .route(&text);
+                match route {
+                    // Control words act at once, whatever is running.
+                    Route::Stop => {
+                        self.stop_running(AbortCause::ClientRequest);
+                        self.engine
+                            .kill_switch()
+                            .cancel_current(AbortCause::ClientRequest);
+                    }
+                    Route::Pause => {
+                        self.engine.yield_control().request_yield();
+                        self.overlay.set_paused(true);
+                        pill(&self.overlay, PillMode::Paused, "Paused");
+                    }
+                    Route::Resume => resume(&self.engine, &self.overlay),
+                    route @ (Route::Run { .. } | Route::Planner) => {
+                        self.start(text, route);
+                        return true;
+                    }
+                }
             }
             _ => {}
         }
-        None
+        false
+    }
+
+    /// Run the bar's `text` as `route` says, once the command before it
+    /// has ended: that one is stopped now if it still runs (the newest
+    /// command takes over), so that two never overlap.
+    fn start(&mut self, text: String, route: Route) {
+        let before = self.running.take().map(|r| {
+            r.stop.stop(AbortCause::ClientRequest);
+            r.task
+        });
+        let stop = TaskStop::new();
+        let command = run_command(
+            self.engine.clone(),
+            self.overlay.clone(),
+            self.tier0.clone(),
+            self.playbooks.clone(),
+            text,
+            route,
+            stop.clone(),
+        );
+        let task = tokio::spawn(async move {
+            if let Some(before) = before {
+                let _ = before.await;
+            }
+            command.await;
+        });
+        self.running = Some(Running { stop, task });
+    }
+
+    /// Stop the bar's command, if one runs.
+    fn stop_running(&self, cause: AbortCause) {
+        if let Some(r) = &self.running {
+            r.stop.stop(cause);
+        }
+    }
+
+    /// Wait for the bar's command, if one ran, to end.
+    pub async fn settle(&mut self) {
+        if let Some(r) = self.running.take() {
+            let _ = r.task.await;
+        }
+    }
+
+    /// Stop the bar's command, if one runs, and wait for it to end: none
+    /// outlives the shell.
+    pub async fn finish(&mut self) {
+        self.stop_running(AbortCause::Shutdown);
+        self.settle().await;
     }
 
     pub fn on_signal(&mut self, s: &SovereigntySignal) {
@@ -452,14 +545,22 @@ fn resume(engine: &Engine, overlay: &MacOverlay) {
     pill(overlay, PillMode::Idle, "");
 }
 
+/// Run one of the bar's commands (an instant one, or a playbook's
+/// replay) until it ends or `stop` stops it.
 async fn run_command(
     engine: Arc<Engine>,
     overlay: Arc<MacOverlay>,
     tier0: Arc<Mutex<Tier0>>,
     playbooks: Option<Arc<PlaybookStore>>,
     text: String,
+    route: Route,
+    stop: TaskStop,
 ) {
-    let route = tier0.lock().unwrap_or_else(|e| e.into_inner()).route(&text);
+    // A command stopped (by the user, or for the next one) shows nothing.
+    let stopped = || stop.cause().is_some();
+    if stopped() {
+        return;
+    }
     match route {
         Route::Run { rule, actions } => {
             let batch = Batch {
@@ -467,13 +568,15 @@ async fn run_command(
                 mode: ExecMode::Background,
                 actions: actions.clone(),
             };
-            let result = engine.run_batch(batch, None, None).await;
+            let result = engine
+                .run_batch_with(batch, None, None, stop.batch_cancel())
+                .await;
             if result.is_completed() {
                 tier0
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remember(&actions);
-            } else if !engine.kill_switch().is_latched() {
+            } else if !engine.kill_switch().is_latched() && !stopped() {
                 let why = serde_json::to_value(&result)
                     .ok()
                     .and_then(|v| {
@@ -486,22 +589,14 @@ async fn run_command(
                 pill(&overlay, PillMode::Stopped, format!("“{text}”: {why}"));
             }
         }
-        Route::Stop => {
-            engine
-                .kill_switch()
-                .cancel_current(AbortCause::ClientRequest);
-        }
-        Route::Pause => {
-            engine.yield_control().request_yield();
-            overlay.set_paused(true);
-            pill(&overlay, PillMode::Paused, "Paused");
-        }
-        Route::Resume => resume(&engine, &overlay),
         Route::Planner => {
             let replayed = match playbooks {
-                Some(store) => replay_playbook(&engine, &store, &text).await,
+                Some(store) => replay_playbook(&engine, &store, &text, stop.clone()).await,
                 None => BarReplay::NoPlaybook,
             };
+            if stopped() {
+                return;
+            }
             match replayed {
                 BarReplay::Show(mode, line) => pill(&overlay, mode, line),
                 // A stop shows its own pill.
@@ -517,6 +612,8 @@ async fn run_command(
                 ),
             }
         }
+        // The shell acts on control words itself.
+        Route::Stop | Route::Pause | Route::Resume => {}
     }
 }
 
@@ -528,8 +625,14 @@ enum BarReplay {
     Stopped,
 }
 
-/// Replay the playbook `text` asks for, if one does: what to show then.
-async fn replay_playbook(engine: &Engine, store: &PlaybookStore, text: &str) -> BarReplay {
+/// Replay the playbook `text` asks for, if one does, until it ends or
+/// `stop` stops it: what to show then.
+async fn replay_playbook(
+    engine: &Engine,
+    store: &PlaybookStore,
+    text: &str,
+    stop: TaskStop,
+) -> BarReplay {
     let cfg = TaskConfig {
         screenshots: None,
         ..TaskConfig::default()
@@ -537,6 +640,7 @@ async fn replay_playbook(engine: &Engine, store: &PlaybookStore, text: &str) -> 
     let secrets = crate::task::secrets_from(std::env::vars());
     let report = Task {
         store: Some(store),
+        stop,
         ..Task::new(engine, &cfg, &secrets)
     }
     .run(text)
@@ -613,19 +717,11 @@ mod tests {
         assert!(rig.sim.sheet_open());
 
         // Submitted while the bar still has the keys: nothing runs yet.
-        assert!(
-            sh.on_event(OverlayEvent::Command("press escape".into()))
-                .is_none()
-        );
-        let job = sh
-            .on_event(OverlayEvent::CommandBarHidden)
-            .expect("runs now");
-        job.await.unwrap();
+        assert!(!sh.on_event(OverlayEvent::Command("press escape".into())));
+        assert!(sh.on_event(OverlayEvent::CommandBarHidden), "runs now");
+        sh.settle().await;
         assert!(!rig.sim.sheet_open(), "Esc reached the app");
-        assert!(
-            sh.on_event(OverlayEvent::CommandBarHidden).is_none(),
-            "once"
-        );
+        assert!(!sh.on_event(OverlayEvent::CommandBarHidden), "once");
 
         // "again" repeats the last command that completed.
         rig.sim
@@ -634,18 +730,14 @@ mod tests {
             .unwrap();
         rig.wait_frames(3).await;
         sh.on_event(OverlayEvent::Command("again".into()));
-        sh.on_event(OverlayEvent::CommandBarHidden)
-            .unwrap()
-            .await
-            .unwrap();
+        assert!(sh.on_event(OverlayEvent::CommandBarHidden));
+        sh.settle().await;
         assert!(!rig.sim.sheet_open());
 
         // Anything bigger, with no playbook for it: nothing is done.
         sh.on_event(OverlayEvent::Command("share the note with Ada".into()));
-        sh.on_event(OverlayEvent::CommandBarHidden)
-            .unwrap()
-            .await
-            .unwrap();
+        assert!(sh.on_event(OverlayEvent::CommandBarHidden));
+        sh.settle().await;
         assert!(!rig.sim.sheet_open());
 
         // Stop latches until Resume; Pause yields until Resume.
@@ -667,21 +759,143 @@ mod tests {
         rig.wait_frames(3).await;
         sh.on_event(OverlayEvent::MenuStop);
         sh.on_event(OverlayEvent::Command("press escape".into()));
-        sh.on_event(OverlayEvent::CommandBarHidden)
-            .unwrap()
-            .await
-            .unwrap();
+        assert!(sh.on_event(OverlayEvent::CommandBarHidden));
+        sh.settle().await;
         assert!(rig.sim.sheet_open(), "no input while stopped");
         sh.on_event(OverlayEvent::MenuResume);
         sh.on_event(OverlayEvent::Command("press escape".into()));
-        sh.on_event(OverlayEvent::CommandBarHidden)
-            .unwrap()
-            .await
-            .unwrap();
+        assert!(sh.on_event(OverlayEvent::CommandBarHidden));
+        sh.settle().await;
         assert!(!rig.sim.sheet_open());
 
         sh.on_event(OverlayEvent::MenuQuit);
         assert!(quit.is_cancelled());
+    }
+
+    /// The bar's commands run one at a time: a new one takes over from one
+    /// still running, "stop" acts at once, and none outlives the shell.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_command_takes_over_and_none_outlives_the_shell() {
+        use std::time::Duration;
+
+        use opendive_bench::rig::Rig;
+        use opendive_bench::sim::{SimConfig, SimLog};
+        use opendive_core::action::{Action, Target};
+        use opendive_core::playbook::{FORMAT, PlayStep, Playbook};
+
+        const WAIT: Duration = Duration::from_secs(10);
+        let mut rig = Rig::basic(SimConfig::default());
+        rig.start_frames();
+        rig.wait_frames(2).await;
+        // A playbook that selects a note, then waits for what never comes
+        // (one batch: once the note is pressed, it waits).
+        let dir = tempfile::tempdir().unwrap();
+        let wait_for_never: Action = serde_json::from_value(serde_json::json!({
+            "op": "wait_for",
+            "any": [{ "element_exists": { "label": "Never" } }],
+            "timeout_ms": 60_000,
+        }))
+        .unwrap();
+        PlaybookStore::new(dir.path())
+            .save(&Playbook {
+                format: FORMAT,
+                name: "never".into(),
+                goal: "check the never list".into(),
+                triggers: vec!["check the never list".into()],
+                params: Vec::new(),
+                starts_in: None,
+                mode: ExecMode::Background,
+                steps: vec![
+                    PlayStep::new(Action::Press {
+                        target: Target::label_role("Groceries", "row"),
+                    }),
+                    PlayStep::new(wait_for_never),
+                ],
+                version: 1,
+                stats: Default::default(),
+            })
+            .unwrap();
+        let new_shell = || {
+            Shell::new(
+                rig.engine.clone(),
+                MacOverlay::shared(),
+                CancellationToken::new(),
+            )
+            .with_playbooks(Some(PlaybookStore::new(dir.path())))
+        };
+        let count =
+            |pick: &dyn Fn(&SimLog) -> bool| rig.sim.log().iter().filter(|l| pick(l)).count();
+        let presses =
+            || count(&|l| matches!(l, SimLog::Pressed { label, .. } if label == "Groceries"));
+        let scrolls = || count(&|l| matches!(l, SimLog::Scroll { .. }));
+        // Frame by frame, until the playbook has pressed the note `n` times.
+        let waiting = async |n: usize| {
+            tokio::time::timeout(WAIT, async {
+                while presses() < n {
+                    rig.wait_frames(1).await;
+                }
+            })
+            .await
+            .expect("the playbook runs");
+        };
+
+        // A new command takes over from the one waiting: that one stops,
+        // then this one runs.
+        let mut sh = new_shell();
+        sh.on_event(OverlayEvent::Command("check the never list".into()));
+        assert!(sh.on_event(OverlayEvent::CommandBarHidden));
+        waiting(1).await;
+        sh.on_event(OverlayEvent::Command("scroll down".into()));
+        assert!(sh.on_event(OverlayEvent::CommandBarHidden), "takes over");
+        tokio::time::timeout(WAIT, sh.settle())
+            .await
+            .expect("the first stopped and the second ran");
+        assert_eq!(scrolls(), 1);
+
+        // "stop" from the bar acts at once.
+        sh.on_event(OverlayEvent::Command("check the never list".into()));
+        assert!(sh.on_event(OverlayEvent::CommandBarHidden));
+        waiting(2).await;
+        sh.on_event(OverlayEvent::Command("stop".into()));
+        assert!(
+            !sh.on_event(OverlayEvent::CommandBarHidden),
+            "no command of its own"
+        );
+        tokio::time::timeout(WAIT, sh.settle())
+            .await
+            .expect("stopped");
+        assert!(!rig.engine.kill_switch().is_latched());
+
+        // The shell ends with its command ended.
+        let (events, events_rx) = mpsc::unbounded_channel();
+        let (_signals, signals_rx) = mpsc::unbounded_channel();
+        let done = CancellationToken::new();
+        let shell_task = tokio::spawn(shell(new_shell(), events_rx, signals_rx, done.clone()));
+        events
+            .send(OverlayEvent::Command("check the never list".into()))
+            .unwrap();
+        events.send(OverlayEvent::CommandBarHidden).unwrap();
+        waiting(3).await;
+        done.cancel();
+        tokio::time::timeout(WAIT, shell_task)
+            .await
+            .expect("the shell ended")
+            .unwrap();
+        let free = rig
+            .engine
+            .run_batch(
+                Batch {
+                    id: None,
+                    mode: ExecMode::Background,
+                    actions: vec![Action::Press {
+                        target: Target::label_role("Trip ideas", "row"),
+                    }],
+                },
+                None,
+                None,
+            )
+            .await;
+        assert!(free.is_completed(), "the engine is free: {:?}", free.status);
     }
 
     #[test]
@@ -741,7 +955,7 @@ mod tests {
         );
         assert_eq!(rig.sim.selected_title().as_deref(), Some("Groceries"));
         assert_eq!(
-            replay_playbook(&rig.engine, &store, "open my trip ideas").await,
+            replay_playbook(&rig.engine, &store, "open my trip ideas", TaskStop::new()).await,
             BarReplay::Show(
                 PillMode::Idle,
                 "“open my trip ideas”: done by playbook trip".into()
@@ -749,7 +963,13 @@ mod tests {
         );
         assert_eq!(rig.sim.selected_title().as_deref(), Some("Trip ideas"));
         assert_eq!(
-            replay_playbook(&rig.engine, &store, "share the note with Ada").await,
+            replay_playbook(
+                &rig.engine,
+                &store,
+                "share the note with Ada",
+                TaskStop::new()
+            )
+            .await,
             BarReplay::NoPlaybook
         );
 
@@ -774,10 +994,8 @@ mod tests {
                 .is_completed()
         );
         sh.on_event(OverlayEvent::Command("Open my trip ideas".into()));
-        sh.on_event(OverlayEvent::CommandBarHidden)
-            .unwrap()
-            .await
-            .unwrap();
+        assert!(sh.on_event(OverlayEvent::CommandBarHidden));
+        sh.settle().await;
         assert_eq!(rig.sim.selected_title().as_deref(), Some("Trip ideas"));
         assert_eq!(store.load("trip").unwrap().stats.completed, 2);
     }

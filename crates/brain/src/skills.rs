@@ -19,6 +19,14 @@
 //! 3. [`SkillSet::resource`] reads one of its files when the instructions
 //!    call for it, and never reads a file outside the skill's directory.
 //!
+//! Containment holds for links too: a skill directory is loaded only if it
+//! stays inside the folder it was found in, and its `SKILL.md` only if it
+//! stays inside the skill's directory, links resolved. Every file is
+//! opened beneath the skill's directory handle, component by component,
+//! so nothing swapped in between a check and the open can lead out; only
+//! regular files are read, and a named pipe is refused without waiting
+//! for a writer.
+//!
 //! Skills are untrusted text that anyone can write. They steer the
 //! planner, never the safety layer:
 //! * every action a skill leads to goes through the risk firewall;
@@ -40,6 +48,7 @@ use std::iter::Peekable;
 use std::path::{Component, Path, PathBuf};
 use std::str::CharIndices;
 
+use cap_std::fs::Dir;
 use thiserror::Error;
 
 pub const SKILL_FILE: &str = "SKILL.md";
@@ -90,6 +99,8 @@ pub enum SkillError {
     Unknown(String),
     #[error("{0:?} is not a relative path inside the skill")]
     OutsideSkill(String),
+    #[error("the skill directory {0:?} is a link that leads outside the folder it is in")]
+    OutsideRoot(String),
     #[error("{0:?} is not a regular file")]
     NotAFile(String),
     #[error("{0:?} is not UTF-8 text")]
@@ -747,19 +758,42 @@ fn flow_list(s: &str, no: usize) -> Result<Vec<String>, SkillError> {
 
 // ---- Loading ---------------------------------------------------------
 
-/// Read at most `max` bytes of a regular file as UTF-8.
-fn read_text(path: &Path, max: u64, what: &str) -> Result<String, SkillError> {
+/// `path`, links resolved, is inside `dir` (itself resolved).
+fn resolves_inside(dir: &Path, path: &Path) -> Result<bool, SkillError> {
+    Ok(fs::canonicalize(path)?.starts_with(dir))
+}
+
+/// A directory handle to open files beneath.
+fn open_dir(dir: &Path) -> Result<Dir, SkillError> {
+    Ok(Dir::open_ambient_dir(dir, cap_std::ambient_authority())?)
+}
+
+/// Open `rel` beneath `dir` to read it. The system resolves the path
+/// component by component and refuses a link that leads out of `dir`, so
+/// nothing swapped in between a check and the open can lead out. Only a
+/// regular file is opened; a named pipe is opened without waiting for a
+/// writer (which could be never), then refused.
+fn open_file(dir: &Dir, rel: &Path, what: &str) -> Result<fs::File, SkillError> {
     let not_a_file = || SkillError::NotAFile(what.to_string());
-    let f = match fs::File::open(path) {
-        Ok(f) => f,
+    let mut o = cap_std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    cap_std::fs::OpenOptionsExt::custom_flags(&mut o, libc::O_NONBLOCK);
+    let f = match dir.open_with(rel, &o) {
+        Ok(f) => f.into_std(),
         // Windows will not open a folder as a file at all (access denied).
-        Err(_) if path.is_dir() => return Err(not_a_file()),
+        Err(_) if dir.metadata(rel).is_ok_and(|m| m.is_dir()) => return Err(not_a_file()),
         Err(e) => return Err(e.into()),
     };
-    let meta = f.metadata()?;
-    if !meta.is_file() {
+    if !f.metadata()?.is_file() {
         return Err(not_a_file());
     }
+    Ok(f)
+}
+
+/// Read at most `max` bytes of an opened regular file as UTF-8.
+fn read_text(f: fs::File, max: u64, what: &str) -> Result<String, SkillError> {
+    let meta = f.metadata()?;
     let too_large = || SkillError::TooLarge {
         what: what.to_string(),
         max,
@@ -775,9 +809,9 @@ fn read_text(path: &Path, max: u64, what: &str) -> Result<String, SkillError> {
     String::from_utf8(bytes).map_err(|_| SkillError::NotText(what.to_string()))
 }
 
-/// SKILL.md up to the end of its frontmatter: the body is not read.
-fn read_head(path: &Path) -> Result<String, SkillError> {
-    let f = fs::File::open(path)?;
+/// An opened SKILL.md up to the end of its frontmatter: the body is not
+/// read.
+fn read_head(f: fs::File) -> Result<String, SkillError> {
     if f.metadata()?.len() > MAX_SKILL_BYTES {
         return Err(SkillError::TooLarge {
             what: SKILL_FILE.to_string(),
@@ -820,21 +854,33 @@ fn hidden(p: &Path) -> bool {
         .is_none_or(|n| n.starts_with('.'))
 }
 
-fn load_one(dir: &Path) -> Result<Skill, SkillError> {
+/// SKILL.md of the skill in `dir` (resolved), opened beneath it; refused
+/// if it is a link that leads out of the skill's directory.
+fn open_skill_file(dir: &Path) -> Result<fs::File, SkillError> {
+    if !resolves_inside(dir, &dir.join(SKILL_FILE))? {
+        return Err(SkillError::OutsideSkill(SKILL_FILE.to_string()));
+    }
+    open_file(&open_dir(dir)?, Path::new(SKILL_FILE), SKILL_FILE)
+}
+
+/// The skill in `entry`, a directory found in `root` (resolved).
+fn load_one(root: &Path, entry: &Path) -> Result<Skill, SkillError> {
     let dir_name =
-        dir.file_name()
+        entry
+            .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| SkillError::InvalidName {
-                name: dir.display().to_string(),
+                name: entry.display().to_string(),
                 reason: "the directory name is not UTF-8",
             })?;
-    let head = read_head(&dir.join(SKILL_FILE))?;
+    let dir = fs::canonicalize(entry)?;
+    if !dir.starts_with(root) {
+        return Err(SkillError::OutsideRoot(dir_name.to_string()));
+    }
+    let head = read_head(open_skill_file(&dir)?)?;
     let (fm, _) = split_frontmatter(&head)?;
     let meta = meta_from(parse_yaml(fm)?, dir_name)?;
-    Ok(Skill {
-        meta,
-        dir: fs::canonicalize(dir)?,
-    })
+    Ok(Skill { meta, dir })
 }
 
 /// Files under `dir`, relative and '/'-separated: no hidden files, no
@@ -907,8 +953,9 @@ impl SkillSet {
         let mut set = SkillSet::default();
         for root in roots {
             let root = root.as_ref();
-            let entries = match fs::read_dir(root) {
-                Ok(e) => e,
+            let opened = fs::canonicalize(root).and_then(|r| fs::read_dir(&r).map(|e| (r, e)));
+            let (root, entries) = match opened {
+                Ok(o) => o,
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 Err(e) => {
                     set.problems.push((root.to_path_buf(), e.into()));
@@ -923,7 +970,7 @@ impl SkillSet {
             dirs.sort();
             for dir in dirs {
                 let file = dir.join(SKILL_FILE);
-                match load_one(&dir) {
+                match load_one(&root, &dir) {
                     Ok(skill) if set.skills.contains_key(&skill.meta.name) => {
                         set.problems
                             .push((file, SkillError::Duplicate(skill.meta.name)));
@@ -985,7 +1032,7 @@ impl SkillSet {
         let skill = self
             .get(name)
             .ok_or_else(|| SkillError::Unknown(name.to_string()))?;
-        let text = read_text(&skill.dir.join(SKILL_FILE), MAX_SKILL_BYTES, SKILL_FILE)?;
+        let text = read_text(open_skill_file(&skill.dir)?, MAX_SKILL_BYTES, SKILL_FILE)?;
         let (meta, body) = parse_skill(&text, name)?;
         let (files, files_truncated) = list_files(&skill.dir);
         Ok(ActiveSkill {
@@ -1011,11 +1058,11 @@ impl SkillSet {
         if !relative {
             return Err(SkillError::OutsideSkill(rel.to_string()));
         }
-        let full = fs::canonicalize(skill.dir.join(p))?;
-        if !full.starts_with(&skill.dir) {
+        if !resolves_inside(&skill.dir, &skill.dir.join(p))? {
             return Err(SkillError::OutsideSkill(rel.to_string()));
         }
-        read_text(&full, MAX_RESOURCE_BYTES, rel)
+        let f = open_file(&open_dir(&skill.dir)?, p, rel)?;
+        read_text(f, MAX_RESOURCE_BYTES, rel)
     }
 }
 
@@ -1446,5 +1493,119 @@ mod tests {
             !listed.iter().any(|f| f.contains("link")),
             "symlinks are not listed: {listed:?}"
         );
+    }
+    /// `f`, run on another thread, or a failure (not a hang) if it has not
+    /// returned in ten seconds; `unblock` then frees the thread.
+    #[cfg(unix)]
+    fn returns<T: Send + 'static>(
+        what: &str,
+        f: impl FnOnce() -> T + Send + 'static,
+        unblock: impl FnOnce(),
+    ) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(v) => v,
+            Err(_) => {
+                unblock();
+                panic!("{what} waited for a writer");
+            }
+        }
+    }
+
+    /// Links lead nowhere outside: a skill directory linked from outside
+    /// its folder is not loaded, nor a SKILL.md linked from outside its
+    /// skill, nor one swapped for such a link after loading. A named pipe
+    /// is refused at once, where opening it would wait for a writer.
+    #[cfg(unix)]
+    #[test]
+    fn links_and_pipes_never_lead_a_skill_outside() {
+        use std::os::unix::fs::symlink;
+        let (t, outside) = (Tmp::new(), Tmp::new());
+        // A valid skill outside the folder, named as the link to it is.
+        outside.write("evil/SKILL.md", skill_md("evil", "d"));
+        outside.write("evil/notes.txt", "outside");
+        symlink(outside.0.join("evil"), t.0.join("evil")).unwrap();
+        // A SKILL.md that is a link to a valid skill file outside.
+        outside.write("other/SKILL.md", skill_md("linked", "d"));
+        fs::create_dir_all(t.0.join("linked")).unwrap();
+        symlink(
+            outside.0.join("other/SKILL.md"),
+            t.0.join("linked/SKILL.md"),
+        )
+        .unwrap();
+        // A link that stays inside the folder is a skill like any other.
+        t.write(".versions/docs-2/SKILL.md", skill_md("docs", "d"));
+        symlink(t.0.join(".versions/docs-2"), t.0.join("docs")).unwrap();
+        t.write("pdf/SKILL.md", skill_md("pdf", "d"));
+        t.write("tools/SKILL.md", skill_md("tools", "d"));
+        let set = SkillSet::load(&[&t.0]);
+        let names: Vec<&str> = set.iter().map(|s| s.meta.name.as_str()).collect();
+        assert_eq!(names, ["docs", "pdf", "tools"], "{:?}", set.problems());
+        let problem = |dir: &str| {
+            set.problems()
+                .iter()
+                .find(|(p, _)| p.parent().and_then(Path::file_name) == Some(dir.as_ref()))
+                .map(|(_, e)| e.to_string())
+        };
+        assert_eq!(
+            problem("evil").as_deref(),
+            Some(SkillError::OutsideRoot("evil".into()).to_string().as_str())
+        );
+        assert_eq!(
+            problem("linked").as_deref(),
+            Some(
+                SkillError::OutsideSkill(SKILL_FILE.into())
+                    .to_string()
+                    .as_str()
+            )
+        );
+        assert!(matches!(
+            set.resource("evil", "notes.txt"),
+            Err(SkillError::Unknown(_))
+        ));
+        assert!(set.activate("docs").is_ok());
+        // SKILL.md swapped, after loading, for a link to a valid skill file
+        // of the same name outside: activating it reads nothing outside.
+        outside.write("copy/SKILL.md", skill_md("pdf", "the outside copy"));
+        fs::remove_file(t.0.join("pdf/SKILL.md")).unwrap();
+        symlink(outside.0.join("copy/SKILL.md"), t.0.join("pdf/SKILL.md")).unwrap();
+        assert!(matches!(
+            set.activate("pdf"),
+            Err(SkillError::OutsideSkill(_))
+        ));
+        // Named pipes, as a resource and as a SKILL.md swapped in after
+        // loading: refused, never waited on.
+        let mkfifo = |p: &Path| {
+            let made = std::process::Command::new("mkfifo")
+                .arg(p)
+                .status()
+                .unwrap();
+            assert!(made.success(), "mkfifo {}", p.display());
+        };
+        fs::create_dir_all(t.0.join("tools/refs")).unwrap();
+        let pipe = t.0.join("tools/refs/pipe.md");
+        mkfifo(&pipe);
+        fs::remove_file(t.0.join("tools/SKILL.md")).unwrap();
+        let skill_pipe = t.0.join("tools/SKILL.md");
+        mkfifo(&skill_pipe);
+        let unblock = |p: PathBuf| move || drop(fs::OpenOptions::new().write(true).open(p));
+        let set = std::sync::Arc::new(set);
+        let s = set.clone();
+        let read = returns(
+            "reading a pipe",
+            move || s.resource("tools", "refs/pipe.md"),
+            unblock(pipe),
+        );
+        assert!(matches!(read, Err(SkillError::NotAFile(_))), "{read:?}");
+        let s = set.clone();
+        let active = returns(
+            "activating a pipe",
+            move || s.activate("tools").map(|a| a.name),
+            unblock(skill_pipe),
+        );
+        assert!(matches!(active, Err(SkillError::NotAFile(_))), "{active:?}");
     }
 }

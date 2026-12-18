@@ -428,3 +428,56 @@ async fn openai_decisions_asks_a_choice_question_and_handles_refusals() {
     let got = ask.await.unwrap().unwrap();
     assert!(close(got.probs[0], 0.9) && close(got.probs[1], 0.05));
 }
+
+/// An answer that names none of the question's choices, or one whose
+/// probabilities are no distribution, is no answer: never an even split
+/// that a threshold of one half would read as a yes.
+#[test]
+fn an_answer_that_names_none_of_the_choices_is_no_answer() {
+    let q = question();
+    for strict in [false, true] {
+        let e = by_name(&q.choices, |_| None, strict).unwrap_err();
+        assert!(matches!(e, DecideError::BadAnswer(_)), "{e}");
+    }
+    let e = by_name(&q.choices, |_| Some(0.9), false).unwrap_err();
+    assert!(
+        matches!(&e, DecideError::BadAnswer(m) if m.contains("2.700")),
+        "{e}"
+    );
+    // Rounding is not malformed, and a partial answer still shares the rest.
+    let rounded = by_name(
+        &q.choices,
+        |id| Some(if id == "yes" { 0.5 } else { 0.26 }),
+        true,
+    );
+    assert!(close(rounded.unwrap().iter().sum::<f64>(), 1.0));
+    let partial = by_name(&q.choices, |id| (id == "no").then_some(0.6), false).unwrap();
+    assert!(
+        close(partial[0], 0.2) && close(partial[1], 0.6),
+        "{partial:?}"
+    );
+}
+
+#[tokio::test]
+async fn openai_decisions_without_a_probability_for_any_choice_is_a_bad_answer() {
+    let mut server = MockHttp::start().await;
+    let mut cfg = DecisionsConfig::new("gpt-6-luna");
+    cfg.url = server.url("/v1");
+    let d = Arc::new(OpenAiDecisions::new(cfg).unwrap());
+    for answer in [
+        json!({ "type": "choice" }),
+        json!({ "type": "choice", "choice": "maybe", "confidence": 0.9 }),
+        json!({ "type": "choice", "choice": "yes" }),
+        json!({ "type": "choice", "probabilities": [{ "value": "other", "probability": 0.9 }] }),
+    ] {
+        let d2 = d.clone();
+        let ask = tokio::spawn(async move { d2.decide(&question(), None).await });
+        ok(
+            server.request().await,
+            &json!({ "answers": [answer.clone()] }).to_string(),
+        )
+        .await;
+        let e = ask.await.unwrap().unwrap_err();
+        assert!(matches!(e, DecideError::BadAnswer(_)), "{answer}: {e}");
+    }
+}

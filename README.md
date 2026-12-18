@@ -216,7 +216,8 @@ where it found each key, by name, never by value.
 - **Instant commands.** Whole Tier 0 commands ("scroll down", "next tab") run the
   moment you stop speaking, without waiting for the model, and never twice.
 - **Typing and output.** Typed lines go to the model as text. Every event prints as a
-  JSON line (`user_said`, `agent_said`, `acting`, `acted`, `instant`, …).
+  JSON line (`user_said`, `agent_said`, `acting`, `acted`, `instant`, …). Keys and
+  tokens in what you and the agent say are shown as `[redacted: …]`.
 - **Permissions.** Voice needs the Microphone permission, which macOS asks for the
   first time.
 

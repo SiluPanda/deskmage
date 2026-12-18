@@ -511,13 +511,43 @@ impl<'a> Task<'a> {
             .await
     }
 
+    /// Why the task was stopped, if it was: its own stop, or the engine's
+    /// kill switch latched by a human (Esc×2, the panic hotkey, the menu's
+    /// Stop), by the cause the switch names.
     fn stopped(&self) -> Option<AbortCause> {
         self.stop.cause().or_else(|| {
-            self.engine
-                .kill_switch()
+            let switch = self.engine.kill_switch();
+            switch
                 .is_latched()
-                .then_some(AbortCause::DoubleEscape)
+                .then(|| switch.cause().unwrap_or(AbortCause::DoubleEscape))
         })
+    }
+
+    /// `work`, unless the task is stopped first: by its stop, or by the
+    /// engine's kill switch (Esc×2, the menu's Stop, a client's abort). A
+    /// model's answer can take minutes; a stop does not wait for it.
+    async fn unless_stopped<T>(&self, work: impl Future<Output = T>) -> Result<T, AbortCause> {
+        let mut stop = self.stop.tx.subscribe();
+        let kill = self.engine.kill_switch().token();
+        if let Some(cause) = self.stopped() {
+            return Err(cause);
+        }
+        tokio::select! {
+            biased;
+            () = TaskStop::stopped(&mut stop) => {
+                Err(self.stop.cause().unwrap_or(AbortCause::ClientRequest))
+            }
+            () = kill.cancelled() => {
+                let cause = self
+                    .engine
+                    .kill_switch()
+                    .cause()
+                    .unwrap_or(AbortCause::DoubleEscape);
+                self.stop.stop(cause);
+                Err(cause)
+            }
+            t = work => Ok(t),
+        }
     }
 
     /// The planner's turns.
@@ -549,7 +579,10 @@ impl<'a> Task<'a> {
             if let Some(cause) = self.stopped() {
                 return TaskOutcome::Stopped { cause };
             }
-            let (now, jpeg) = self.look(screen.take()).await;
+            let (now, jpeg) = match self.unless_stopped(self.look(screen.take())).await {
+                Ok(look) => look,
+                Err(cause) => return TaskOutcome::Stopped { cause },
+            };
             let mut parts = vec![Part::Text(format!(
                 "{}\n{}",
                 pending.trim_end(),
@@ -578,14 +611,15 @@ impl<'a> Task<'a> {
                 first_text_ms: None,
                 elapsed_ms: 0.0,
             };
-            // What the planner said, for the conversation and the report.
+            // What the planner said, for the conversation and the report,
+            // and why it stopped.
             let mut said = None;
             match ran.plan {
                 Some(Ok(PlanTurn { outcome, .. })) => {
                     report.usage.planner(&outcome.usage);
                     tr.model = Some(outcome.model.clone());
                     tr.first_text_ms = outcome.first_text.map(millis);
-                    said = Some(outcome.reply.text.clone());
+                    said = Some((outcome.reply.text.clone(), outcome.stop.clone()));
                     turns.push(Turn::Assistant(outcome.reply));
                 }
                 Some(Err(TurnError::Refused { outcome, .. })) => {
@@ -648,20 +682,34 @@ impl<'a> Task<'a> {
                 report.turns.push(tr);
                 // A reply that broke off (an unreadable plan: the planner
                 // has been told) is neither a "done" nor a question.
-                let Some(said) = said else {
+                let Some((said, stop)) = said else {
                     screen = now;
                     continue;
                 };
-                // Nor is one that said nothing.
-                if said.trim().is_empty() {
-                    pending.push_str(
-                        "Your reply had no actions and no answer. Send the next actions, or \
-                         one line that starts with `Done:` or `Question:`.\n",
-                    );
+                // Nor is one that said nothing, or that was cut off before
+                // its end (unless it claimed the task: a summary cut short
+                // is still a claim; a question cut short is no question).
+                let cut = stop != StopReason::Done && claims_done(&said).is_none();
+                let words = classify(&said).filter(|_| !cut);
+                let Some(words) = words else {
+                    let (feedback, error) = if cut {
+                        (
+                            "Your reply was cut off before any action. Send the next actions \
+                             first, or one short line that starts with `Done:` or `Question:`.\n",
+                            "cut off before any action",
+                        )
+                    } else {
+                        (
+                            "Your reply had no actions and no answer. Send the next actions, \
+                             or one line that starts with `Done:` or `Question:`.\n",
+                            "no actions and no answer",
+                        )
+                    };
+                    pending.push_str(feedback);
                     attempts.push(format!("turn {turn}: a reply with no actions"));
                     if let Escalate::BudgetSpent(stuck) = esc.observe(Signal::Failed {
                         target: "the plan",
-                        error: "no actions and no answer",
+                        error,
                     }) {
                         return TaskOutcome::Stuck {
                             reason: stuck.to_string(),
@@ -669,8 +717,8 @@ impl<'a> Task<'a> {
                     }
                     screen = now;
                     continue;
-                }
-                match classify(&said) {
+                };
+                match words {
                     Said::Question(q) => return TaskOutcome::NeedsUser { question: q },
                     Said::Done(summary) => {
                         match self
@@ -786,7 +834,7 @@ impl<'a> Task<'a> {
             match escalate {
                 Escalate::No => {}
                 Escalate::Ask(stuck) => {
-                    let text = self
+                    match self
                         .advise(
                             request,
                             &stuck,
@@ -795,8 +843,11 @@ impl<'a> Task<'a> {
                             &mut esc,
                             report,
                         )
-                        .await;
-                    pending.push_str(&text);
+                        .await
+                    {
+                        Ok(text) => pending.push_str(&text),
+                        Err(cause) => return TaskOutcome::Stopped { cause },
+                    }
                 }
                 Escalate::BudgetSpent(stuck) => {
                     return TaskOutcome::Stuck {
@@ -805,7 +856,9 @@ impl<'a> Task<'a> {
                 }
             }
             // A plan that ends with "Done:" claims the task with its batch.
-            if completed && let Some(summary) = said.as_deref().and_then(claims_done) {
+            if completed
+                && let Some(summary) = said.as_ref().and_then(|(text, _)| claims_done(text))
+            {
                 match self
                     .judge_done(
                         request,
@@ -979,15 +1032,21 @@ impl<'a> Task<'a> {
         let q = done_question(request, summary, screen);
         let started = Instant::now();
         let frame = if gate.sees() {
-            self.engine
-                .masked_screenshot(self.engine.config().screen)
-                .await
-                .ok()
+            let shot = self.engine.masked_screenshot(self.engine.config().screen);
+            match self.unless_stopped(shot).await {
+                Ok(f) => f.ok(),
+                Err(cause) => return Judged::End(TaskOutcome::Stopped { cause }),
+            }
         } else {
             None
         };
         report.usage.gate_calls += 1;
-        let check = match gate.ask(&q, frame.as_ref()).await {
+        let asked = match self.unless_stopped(gate.ask(&q, frame.as_ref())).await {
+            Ok(a) => a,
+            // Not a "done": stopped while the gate was asked.
+            Err(cause) => return Judged::End(TaskOutcome::Stopped { cause }),
+        };
+        let check = match asked {
             Ok(d) => DoneCheck {
                 p_done: d.p(&q, DONE),
                 model: d.model,
@@ -1021,11 +1080,13 @@ impl<'a> Task<'a> {
         match esc.observe(Signal::DoneNotCorroborated) {
             Escalate::No => {}
             Escalate::Ask(stuck) => {
-                text.push_str(
-                    &self
-                        .advise(request, &stuck, attempts, Some(screen), esc, report)
-                        .await,
-                );
+                match self
+                    .advise(request, &stuck, attempts, Some(screen), esc, report)
+                    .await
+                {
+                    Ok(advice) => text.push_str(&advice),
+                    Err(cause) => return Judged::End(TaskOutcome::Stopped { cause }),
+                }
             }
             Escalate::BudgetSpent(_) => {
                 return Judged::End(TaskOutcome::Unconfirmed {
@@ -1037,7 +1098,8 @@ impl<'a> Task<'a> {
         Judged::Again(text)
     }
 
-    /// Ask the advisor, if there is one. The text to give the planner.
+    /// Ask the advisor, if there is one. The text to give the planner, or
+    /// why the task was stopped while it was asked.
     async fn advise(
         &self,
         request: &str,
@@ -1046,25 +1108,25 @@ impl<'a> Task<'a> {
         screen: Option<&Snapshot>,
         esc: &mut Escalation,
         report: &mut TaskReport,
-    ) -> String {
+    ) -> Result<String, AbortCause> {
         let Some(advisor) = self.advisor else {
-            return String::new();
+            return Ok(String::new());
         };
         self.tell(Progress::Advising {
             why: stuck.to_string(),
         });
         let outline = screen.map(Snapshot::to_compact_text).unwrap_or_default();
         let started = Instant::now();
-        let asked = advisor
-            .advise(&AdviceRequest {
+        let asked = self
+            .unless_stopped(advisor.advise(&AdviceRequest {
                 goal: request,
                 stuck,
                 attempts,
                 screen: &outline,
-            })
-            .await;
+            }))
+            .await?;
         report.usage.advisor_calls += 1;
-        match asked {
+        Ok(match asked {
             Ok(a) => {
                 esc.spent(&a.usage);
                 let tokens = tokens_of(&a.usage);
@@ -1094,7 +1156,7 @@ impl<'a> Task<'a> {
                 });
                 String::new()
             }
-        }
+        })
     }
 
     /// Keep the run: heal the playbook it finished, or record a new one.
@@ -1221,20 +1283,25 @@ fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
         .then(|| s[prefix.len()..].trim())
 }
 
-/// A reply with no actions: a question for the user, or "done".
-fn classify(text: &str) -> Said {
+/// A reply with no actions: a question for the user, or "done". `None`
+/// when it has no words at all: nothing, or only brackets and fences
+/// (`[]`).
+fn classify(text: &str) -> Option<Said> {
     let line = last_prose(text);
+    if line.is_empty() {
+        return None;
+    }
     if let Some(q) = strip_prefix_ci(line, "question:") {
-        return Said::Question(q.to_string());
+        return Some(Said::Question(q.to_string()));
     }
     if let Some(d) = strip_prefix_ci(line, "done:") {
-        return Said::Done(d.to_string());
+        return Some(Said::Done(d.to_string()));
     }
-    if line.ends_with('?') {
+    Some(if line.ends_with('?') {
         Said::Question(line.to_string())
     } else {
         Said::Done(line.to_string())
-    }
+    })
 }
 
 /// A plan whose last line says it is done.

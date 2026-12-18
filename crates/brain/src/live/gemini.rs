@@ -20,7 +20,9 @@
 //!   time runs short. A dropped connection resumes the same way. The
 //!   service closes clients that are quiet for 120 s, so a session quiet
 //!   for [`GeminiConfig::idle_close`] closes itself cleanly and resumes
-//!   on the next input.
+//!   on the next input. Input is what goes on the wire: a frame too soon
+//!   after the last, a result nobody waits for, or an interrupt the
+//!   service detects for itself is none.
 //! * **Barge-in.** The service's own voice detection interrupts a reply
 //!   (`interrupted`). A local interrupt (the endpointer, or Esc)
 //!   additionally drops the rest of the current reply. With client-side
@@ -39,9 +41,10 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::ws::{self, Incoming, Ws, close_of, close_ws, json_of};
 use super::{
-    ClientMsg, InteractionStatus, LiveBackend, LiveError, LiveEvent, LiveSession, LiveSetup,
-    Scheduling, ToolCall, ToolResult, Usage, b64, pcm_bytes, pcm_samples, unb64,
+    ClientMsg, EventTx, InteractionStatus, LiveBackend, LiveError, LiveEvent, LiveSession,
+    LiveSetup, Scheduling, ToolCall, ToolResult, Usage, b64, pcm_bytes, pcm_samples, unb64,
 };
+use crate::planner::http::Redact;
 
 pub const DEFAULT_URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 pub const DEFAULT_MODEL: &str = "models/gemini-4-live";
@@ -199,8 +202,9 @@ impl GeminiConfig {
                 "the idle close must come before the service's 120 s limit".into(),
             ));
         }
-        // TLS, or this machine: checked now, before anything is set up.
-        ws::target(&self.url)?;
+        // TLS, or this machine, and no key in the URL: checked now, before
+        // anything is set up.
+        ws::checked_url(&self.url)?;
         Ok(())
     }
 }
@@ -232,7 +236,8 @@ impl LiveBackend for GeminiLive {
             let setup = Arc::new(setup.clone());
             let (ws, early) = open(&self.cfg, &setup, None).await?;
             let cfg = self.cfg.clone();
-            Ok(LiveSession::spawn(move |cmds, ev| {
+            let redact = Redact::new(Some(&cfg.key));
+            Ok(LiveSession::spawn(redact, move |cmds, ev| {
                 Box::pin(Actor::new(cfg, setup, ev).run(ws, early, cmds))
             }))
         })
@@ -499,19 +504,43 @@ fn is_fatal(code: u16) -> bool {
     matches!(code, 1003 | 1007 | 1008)
 }
 
+/// The most messages, and bytes, taken before `setupComplete`.
+const MAX_EARLY: usize = 64;
+const MAX_EARLY_BYTES: usize = 16 << 20;
+
 /// Connect, set up (resuming `handle` if given) and wait for
-/// `setupComplete`. Messages that came before it are returned.
+/// `setupComplete`. Messages that came before it, and its own, are
+/// returned. The key is taken out of every error.
 async fn open(
     cfg: &GeminiConfig,
     setup: &LiveSetup,
     handle: Option<&str>,
 ) -> Result<(Ws, Vec<Value>), LiveError> {
+    let redact = Redact::new(Some(&cfg.key));
+    open_as(cfg, setup, handle, &redact)
+        .await
+        .map_err(|e| redact.live(e))
+}
+
+async fn open_as(
+    cfg: &GeminiConfig,
+    setup: &LiveSetup,
+    handle: Option<&str>,
+    redact: &Redact,
+) -> Result<(Ws, Vec<Value>), LiveError> {
     let key = ws::secret_header("", &cfg.key)?;
-    let mut ws = ws::connect(&cfg.url, vec![("x-goog-api-key", key)], cfg.connect_timeout).await?;
+    let mut ws = ws::connect(
+        &cfg.url,
+        vec![("x-goog-api-key", key)],
+        cfg.connect_timeout,
+        redact,
+    )
+    .await?;
     ws.send(Message::text(setup_message(cfg, setup, handle).to_string()))
         .await
         .map_err(|e| LiveError::Connect(e.to_string()))?;
     let mut early = Vec::new();
+    let mut early_bytes = 0;
     let wait = async {
         loop {
             match ws.next().await {
@@ -520,8 +549,22 @@ async fn open(
                     return Err(LiveError::Closed { code, reason });
                 }
                 Some(Ok(m)) => match json_of(&m) {
-                    Some(Ok(v)) if v.get("setupComplete").is_some() => return Ok(()),
-                    Some(Ok(v)) => early.push(v),
+                    // Kept for what else the message carries (its usage,
+                    // say), which the session reads like any other.
+                    Some(Ok(v)) if v.get("setupComplete").is_some() => {
+                        early.push(v);
+                        return Ok(());
+                    }
+                    Some(Ok(v)) => {
+                        early_bytes += m.len();
+                        if early.len() == MAX_EARLY || early_bytes > MAX_EARLY_BYTES {
+                            return Err(LiveError::Protocol(format!(
+                                "more than {MAX_EARLY} messages or {MAX_EARLY_BYTES} bytes before \
+                                 the setup completed"
+                            )));
+                        }
+                        early.push(v);
+                    }
                     Some(Err(e)) => return Err(e),
                     None => {}
                 },
@@ -551,7 +594,7 @@ async fn recv(conn: &mut Option<Ws>) -> Incoming {
 struct Actor {
     cfg: Arc<GeminiConfig>,
     setup: Arc<LiveSetup>,
-    ev: mpsc::Sender<LiveEvent>,
+    ev: EventTx,
     /// The latest resumable session handle.
     handle: Option<String>,
     /// Calls awaiting a result.
@@ -568,7 +611,7 @@ struct Actor {
 }
 
 impl Actor {
-    fn new(cfg: Arc<GeminiConfig>, setup: Arc<LiveSetup>, ev: mpsc::Sender<LiveEvent>) -> Self {
+    fn new(cfg: Arc<GeminiConfig>, setup: Arc<LiveSetup>, ev: EventTx) -> Self {
         Actor {
             cfg,
             setup,
@@ -623,14 +666,20 @@ impl Actor {
                         }
                         Some(c) => c,
                     };
-                    self.last_input = Instant::now();
-                    if conn.is_none() {
-                        conn = self.reconnect(None, "input after an idle close").await;
+                    // Only what goes on the wire is input: what never
+                    // does neither keeps a connection open (the service
+                    // would still find it quiet) nor wakes one closed.
+                    let now = Instant::now();
+                    if self.sends(&cmd, now) {
+                        self.last_input = now;
                         if conn.is_none() {
-                            return;
+                            conn = self.reconnect(None, "input after an idle close").await;
+                            if conn.is_none() {
+                                return;
+                            }
                         }
                     }
-                    if let Some(msg) = self.encode(cmd) {
+                    if let Some(msg) = self.encode(cmd, now) {
                         let m = Message::text(msg.to_string());
                         let sent = match conn.as_mut() {
                             Some(ws) => ws.send(m.clone()).await.is_ok(),
@@ -671,7 +720,38 @@ impl Actor {
     }
 
     /// The wire message for a client message, or `None` to send nothing.
-    fn encode(&mut self, cmd: ClientMsg) -> Option<Value> {
+    /// Whether `cmd` goes on the wire at `now`: a frame sooner than
+    /// [`GeminiConfig::min_frame_interval`] after the last, a result for a
+    /// call the model no longer waits for (cancelled, or made in a
+    /// conversation that ended), and an interrupt the service detects for
+    /// itself do not.
+    fn sends(&self, cmd: &ClientMsg, now: Instant) -> bool {
+        match cmd {
+            ClientMsg::Video(_) => self
+                .last_frame
+                .is_none_or(|t| now.duration_since(t) >= self.cfg.min_frame_interval),
+            ClientMsg::ToolResult(r) => self.pending.contains(&r.id),
+            ClientMsg::Interrupt { .. } => {
+                matches!(self.cfg.activity, ActivityDetection::Client)
+            }
+            ClientMsg::Close => false,
+            ClientMsg::Audio(_)
+            | ClientMsg::AudioEnd
+            | ClientMsg::Text(_)
+            | ClientMsg::ActivityStart
+            | ClientMsg::ActivityEnd => true,
+        }
+    }
+
+    /// The message for `cmd`, if it [`sends`](Self::sends) one at `now`.
+    fn encode(&mut self, cmd: ClientMsg, now: Instant) -> Option<Value> {
+        if let ClientMsg::Interrupt { .. } = cmd {
+            // The rest of the turn is not wanted, whoever detects speech.
+            self.hushed = self.in_turn;
+        }
+        if !self.sends(&cmd, now) {
+            return None;
+        }
         let input = |v: Value| Some(json!({ "realtimeInput": v }));
         match cmd {
             ClientMsg::Audio(s) => input(json!({ "audio": {
@@ -680,22 +760,11 @@ impl Actor {
             } })),
             ClientMsg::AudioEnd => input(json!({ "audioStreamEnd": true })),
             ClientMsg::Video(jpeg) => {
-                let now = Instant::now();
-                if self
-                    .last_frame
-                    .is_some_and(|t| now.duration_since(t) < self.cfg.min_frame_interval)
-                {
-                    return None;
-                }
                 self.last_frame = Some(now);
                 input(json!({ "video": { "data": b64(&jpeg), "mimeType": "image/jpeg" } }))
             }
             ClientMsg::Text(t) => input(json!({ "text": t })),
             ClientMsg::ToolResult(r) => {
-                // Cancelled (or never made): the model does not want it.
-                if !self.pending.contains(&r.id) {
-                    return None;
-                }
                 if !r.will_continue {
                     self.pending.remove(&r.id);
                 }
@@ -707,14 +776,9 @@ impl Actor {
                 let scheduled = non_blocking && self.cfg.thinking == ThinkingLevel::Minimal;
                 Some(tool_response(&r, scheduled))
             }
-            ClientMsg::Interrupt { .. } => {
-                self.hushed = self.in_turn;
-                match self.cfg.activity {
-                    ActivityDetection::Client => input(json!({ "activityStart": {} })),
-                    ActivityDetection::Server { .. } => None,
-                }
+            ClientMsg::Interrupt { .. } | ClientMsg::ActivityStart => {
+                input(json!({ "activityStart": {} }))
             }
-            ClientMsg::ActivityStart => input(json!({ "activityStart": {} })),
             ClientMsg::ActivityEnd => input(json!({ "activityEnd": {} })),
             ClientMsg::Close => None,
         }

@@ -52,9 +52,15 @@ fn said(c: &Choice) -> &str {
     }
 }
 
+/// How far over 1 the probabilities a service gives may sum and still be
+/// read as a distribution (rounding); more is a malformed answer.
+const SUM_SLACK: f64 = 0.05;
+
 /// Probabilities a service gave by answer name, in the question's order
 /// and summing to 1. When the service may list only some answers (not
-/// `strict`), one it left out shares what the others leave.
+/// `strict`), one it left out shares what the others leave. An answer
+/// that gives none of the choices a probability, or probabilities summing
+/// to clearly more than 1, is an error: never a made-up distribution.
 fn by_name(
     choices: &[Choice],
     given: impl Fn(&str) -> Option<f64>,
@@ -77,7 +83,17 @@ fn by_name(
         }
         probs.push(p);
     }
+    if probs.iter().all(Option::is_none) {
+        return Err(DecideError::BadAnswer(
+            "the answer gives none of the choices a probability".into(),
+        ));
+    }
     let listed: f64 = probs.iter().flatten().sum();
+    if listed > 1.0 + SUM_SLACK {
+        return Err(DecideError::BadAnswer(format!(
+            "the probabilities sum to {listed:.3}, not 1"
+        )));
+    }
     let missing = probs.iter().filter(|p| p.is_none()).count();
     let rest = if missing == 0 {
         0.0

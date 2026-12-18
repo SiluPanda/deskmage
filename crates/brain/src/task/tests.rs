@@ -11,22 +11,32 @@ use crate::stream::parse_plan;
 fn a_reply_in_words_is_a_question_or_a_done() {
     assert_eq!(
         classify("Done: the Q4 deck is open"),
-        Said::Done("the Q4 deck is open".into())
+        Some(Said::Done("the Q4 deck is open".into()))
     );
     assert_eq!(
         classify("question: which of the two accounts?"),
-        Said::Question("which of the two accounts?".into())
+        Some(Said::Question("which of the two accounts?".into()))
     );
     // Without the prefixes: a question mark asks.
     assert_eq!(
         classify("Which calendar should it go in?"),
-        Said::Question("Which calendar should it go in?".into())
+        Some(Said::Question("Which calendar should it go in?".into()))
     );
-    assert_eq!(classify("All set."), Said::Done("All set.".into()));
+    assert_eq!(classify("All set."), Some(Said::Done("All set.".into())));
     // The last line of prose counts; actions and fences do not.
     let text = "Checking first.\n```json\n{\"op\": \"observe\"}\n```\nDone: it is there\n";
-    assert_eq!(classify(text), Said::Done("it is there".into()));
-    assert_eq!(classify(""), Said::Done(String::new()));
+    assert_eq!(classify(text), Some(Said::Done("it is there".into())));
+    // No words at all is neither.
+    for nothing in [
+        "",
+        "  \n",
+        "[]\n",
+        "[\n]\n",
+        "```json\n```\n",
+        "```\n[]\n```",
+    ] {
+        assert_eq!(classify(nothing), None, "{nothing:?}");
+    }
 }
 
 #[test]

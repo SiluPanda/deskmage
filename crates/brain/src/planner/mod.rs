@@ -202,19 +202,31 @@ pub trait Planner: Send + Sync {
     fn plan<'a>(&'a self, req: &'a PlanRequest) -> PlanFuture<'a>;
 }
 
+/// The longest reply kept: far past any model's output limit, so only a
+/// server that never stops reaches it.
+pub(crate) const MAX_REPLY: usize = 4 * 1024 * 1024;
+
 /// Where an adapter puts the reply's text.
 pub(crate) struct TextSink {
     tx: mpsc::Sender<String>,
     started: Instant,
     first: Option<Duration>,
     text: String,
+    /// The reply reached [`MAX_REPLY`]: it ends there, cut short.
+    full: bool,
 }
 
 impl TextSink {
-    /// Forward a piece of the reply. False once nobody is reading.
+    /// Forward a piece of the reply. False once nobody is reading, or the
+    /// reply is too long to read on (its outcome then says it was cut
+    /// short, whatever the adapter reports).
     pub(crate) async fn push(&mut self, t: &str) -> bool {
         if t.is_empty() {
             return true;
+        }
+        if self.text.len() + t.len() > MAX_REPLY {
+            self.full = true;
+            return false;
         }
         self.first.get_or_insert_with(|| self.started.elapsed());
         self.text.push_str(t);
@@ -238,7 +250,11 @@ impl TextSink {
                 text: self.text,
                 native,
             },
-            stop,
+            stop: if self.full {
+                StopReason::MaxTokens
+            } else {
+                stop
+            },
             usage,
             model,
             first_text: self.first,
@@ -261,6 +277,7 @@ where
         started,
         first: None,
         text: String::new(),
+        full: false,
     };
     let task = tokio::spawn(async move {
         let out = run(sink).await.map_err(|e| redact.error(e));

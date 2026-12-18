@@ -27,8 +27,11 @@ pub mod native;
 #[path = "native_windows.rs"]
 pub mod native;
 pub mod playbook;
+#[cfg(any(unix, windows))]
+mod retry;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub mod session;
+pub mod signals;
 pub mod task;
 pub mod voice;
 

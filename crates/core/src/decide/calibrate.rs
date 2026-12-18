@@ -178,7 +178,10 @@ pub fn fit_temperature(samples: &[&Sample]) -> f64 {
 }
 
 /// The fitted temperatures for one decision model.
+/// A file's misspelled key is an error: it would otherwise drop the
+/// model binding or the temperatures without a word.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Calibration {
     /// The model they were fitted for.
     #[serde(default)]
@@ -200,6 +203,12 @@ pub struct KindFit {
 }
 
 impl Calibration {
+    /// Whether these temperatures were fitted for `model`: a temperature
+    /// fits one model only, so one fitted for no model fits none.
+    pub fn is_for(&self, model: &str) -> bool {
+        !self.model.is_empty() && self.model == model
+    }
+
     /// The temperature for `kind`, when one was fitted (and is sane).
     pub fn temperature(&self, kind: QuestionKind) -> Option<f64> {
         self.temperatures
@@ -215,6 +224,9 @@ impl Calibration {
         samples: &[Sample],
         min_samples: usize,
     ) -> Result<(Calibration, Vec<KindFit>), String> {
+        if model.trim().is_empty() {
+            return Err("name the model the samples were recorded from".into());
+        }
         for (i, s) in samples.iter().enumerate() {
             s.validate().map_err(|e| format!("sample {}: {e}", i + 1))?;
         }

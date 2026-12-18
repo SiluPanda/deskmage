@@ -1413,8 +1413,9 @@ pub fn secret_kind(text: &str) -> Option<&'static str> {
 /// What ends a token that may be a secret: anything but the characters
 /// keys and tokens are written in (letters, digits, `- _ . + /`). So a
 /// secret is found wrapped in any punctuation: `KEY=sk-…;`, `?key=AIza…&`,
-/// `` `ghp_…` ``, `(sk-ant-…)`, `{"k":"…"}`.
-pub(crate) fn is_token_sep(c: char) -> bool {
+/// `` `ghp_…` ``, `(sk-ant-…)`, `{"k":"…"}`. Text cut just after one is
+/// redacted by [`redact_secrets`] the same in pieces as whole.
+pub fn is_token_sep(c: char) -> bool {
     !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/'))
 }
 

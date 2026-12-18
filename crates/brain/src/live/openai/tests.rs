@@ -197,19 +197,20 @@ async fn replies_stream_with_transcripts_usage_and_cache_hits() {
     let want = [
         LiveEvent::SpeechStarted,
         LiveEvent::SpeechStopped,
-        // The pieces add up: each report is the whole guess so far.
+        // The pieces add up: each report is the whole guess so far, a new
+        // word after whatever was heard before.
         LiveEvent::InputTranscript {
-            text: "open".into(),
+            text: " open".into(),
             interim: true,
             words: vec![],
         },
         LiveEvent::InputTranscript {
-            text: "open my".into(),
+            text: " open my".into(),
             interim: true,
             words: vec![],
         },
         LiveEvent::InputTranscript {
-            text: "open my inbox".into(),
+            text: " open my inbox".into(),
             interim: false,
             words: vec![],
         },
@@ -232,6 +233,31 @@ async fn replies_stream_with_transcripts_usage_and_cache_hits() {
     for w in want {
         assert_eq!(next(&mut session).await, w);
     }
+}
+
+#[tokio::test]
+async fn two_stretches_of_speech_are_two_words() {
+    let mut server = MockServer::start().await;
+    let c = cfg(&server);
+    let (mut session, mut conn, _) = start(&mut server, c).await;
+    // The voice detection split "scroll down" in two.
+    for (item, said) in [("u1", "scroll"), ("u2", "down")] {
+        conn.send(json!({ "type": "conversation.item.input_audio_transcription.completed", "item_id": item, "transcript": said }))
+            .await;
+    }
+    let mut joined = String::new();
+    for _ in 0..2 {
+        match next(&mut session).await {
+            LiveEvent::InputTranscript {
+                text,
+                interim: false,
+                ..
+            } => joined.push_str(&text),
+            other => panic!("{other:?}"),
+        }
+    }
+    // Joined as given, as the voice session joins them.
+    assert_eq!(joined, " scroll down");
 }
 
 #[tokio::test]
@@ -508,6 +534,57 @@ async fn client_turns_commit_on_activity_end_and_errors_are_survived() {
             reason: "session expired".into()
         }
     );
+}
+
+#[tokio::test]
+async fn the_key_is_taken_out_of_errors_the_service_sends() {
+    // During the setup.
+    let mut server = MockServer::start().await;
+    let backend = OpenAiRealtime::new(cfg(&server)).unwrap();
+    let connecting = tokio::spawn(async move { backend.connect(&setup()).await });
+    let mut conn = server.accept().await;
+    conn.send(json!({ "type": "error", "error": { "code": "invalid_api_key", "message": "Incorrect API key provided: sk-test-456." } }))
+        .await;
+    let err = match connecting.await.unwrap() {
+        Err(e) => e,
+        Ok(_) => panic!("refused"),
+    };
+    assert_eq!(
+        err.to_string(),
+        "the live session setup failed: invalid_api_key: Incorrect API key provided: [key]."
+    );
+    // In a session.
+    let c = cfg(&server);
+    let (mut session, mut conn, _) = start(&mut server, c).await;
+    conn.send(
+        json!({ "type": "error", "error": { "message": "the key sk-test-456 is over its quota" } }),
+    )
+    .await;
+    assert_eq!(
+        next(&mut session).await,
+        LiveEvent::Error {
+            message: "the key [key] is over its quota".into()
+        }
+    );
+    conn.close(1008, "revoked: sk-test-456").await;
+    assert_eq!(
+        next(&mut session).await,
+        LiveEvent::Closed {
+            code: Some(1008),
+            reason: "revoked: [key]".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_configured_url_with_a_query_is_refused() {
+    let mut c = OpenAiConfig::new(Secret::new("sk-test-456").unwrap());
+    c.url = "wss://api.openai.com/v1/realtime?api_key=sk-test-456".into();
+    match OpenAiRealtime::new(c) {
+        Err(LiveError::Config(m)) => assert!(!m.contains("sk-test"), "{m}"),
+        Err(e) => panic!("{e:?}"),
+        Ok(_) => panic!("a key in the URL"),
+    }
 }
 
 #[tokio::test]

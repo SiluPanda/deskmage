@@ -515,6 +515,8 @@ struct DeciderArg {
     #[arg(long, requires = "decider")]
     decider_remote: bool,
     /// Fitted temperatures for the model, from `opendive decide calibrate`.
+    /// They temper only answers from that model, as the server names it:
+    /// to calibrate a cloud model, pin its snapshot with --decider-model.
     #[arg(long, value_name = "FILE", requires = "decider")]
     decider_calibration: Option<PathBuf>,
 }
@@ -718,28 +720,20 @@ fn read_input(file: Option<PathBuf>) -> Result<String, String> {
     }
 }
 
-/// Ctrl-C or SIGTERM: either way, shut down cleanly (abort and release
-/// input, remove the socket).
-async fn interrupted() {
-    #[cfg(unix)]
-    let term = async {
-        use tokio::signal::unix::{SignalKind, signal};
-        match signal(SignalKind::terminate()) {
-            Ok(mut s) => {
-                s.recv().await;
-            }
-            Err(_) => std::future::pending::<()>().await,
-        }
-    };
-    #[cfg(not(unix))]
-    let term = std::future::pending::<()>();
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        () = term => {}
-    }
+/// Ctrl-C, SIGTERM or SIGHUP: either way, shut down cleanly (abort and
+/// release input, remove the socket). A second one stops at once.
+fn interrupted() -> impl std::future::Future<Output = ()> + Send + 'static {
+    opendive_cli::signals::interrupted()
 }
 
 fn main() -> ExitCode {
+    // Before anything is started: no signal ends the process with a model
+    // server left running.
+    if let Err(e) = opendive_cli::signals::install() {
+        eprintln!(
+            "opendive: signals cannot be caught ({e}): a Ctrl-C may leave a model server running"
+        );
+    }
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let app = launched_as_app(&args);
     let cmd = if app {

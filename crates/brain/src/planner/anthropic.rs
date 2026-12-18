@@ -89,6 +89,22 @@ impl Default for AnthropicConfig {
     }
 }
 
+/// What to take out of the SDK's errors: the key, or without one, the
+/// credentials the SDK signs in with from the environment (`lookup` gives
+/// a variable's value). A sign-in saved by `ant auth login` is the SDK's
+/// own to read, and is not looked at here.
+pub(super) fn redact_for(key: Option<&Secret>, lookup: impl Fn(&str) -> Option<String>) -> Redact {
+    let mut redact = Redact::new(key);
+    if key.is_none() {
+        for var in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"] {
+            if let Some(k) = lookup(var).and_then(Secret::new) {
+                redact = redact.and(k);
+            }
+        }
+    }
+    redact
+}
+
 pub struct AnthropicPlanner {
     cfg: Arc<AnthropicConfig>,
     client: Client,
@@ -117,7 +133,7 @@ impl AnthropicPlanner {
             .build()
             .map_err(|e| PlannerError::Config(e.to_string()))?;
         Ok(AnthropicPlanner {
-            redact: Redact::new(cfg.key.as_ref()),
+            redact: redact_for(cfg.key.as_ref(), |var| std::env::var(var).ok()),
             cfg: Arc::new(cfg),
             client,
         })

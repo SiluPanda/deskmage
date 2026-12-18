@@ -33,6 +33,8 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use crate::planner::http::Redact;
+
 pub mod gemini;
 #[cfg(any(test, feature = "testkit"))]
 pub mod mock;
@@ -193,6 +195,11 @@ pub enum LiveEvent {
     /// words of `text` with their times, from a recognizer that gives them
     /// (on the clock of [`WordTiming`]), and empty otherwise: the live
     /// speech-to-speech APIs give none.
+    ///
+    /// Pieces join as given, so a piece that starts a new word starts with
+    /// a space: Gemini's carry their own, even within a word (`" Ho"`,
+    /// `"w"`), and a transcript of a whole stretch of speech (OpenAI's) is
+    /// given one.
     InputTranscript {
         text: String,
         interim: bool,
@@ -274,6 +281,56 @@ impl LiveSender {
     }
 }
 
+/// Where a session's events go. What a server said in an event (an error,
+/// a close reason) has the key taken out first: a server may quote it,
+/// and events reach the session's user and logs.
+#[derive(Clone)]
+pub(crate) struct EventTx {
+    tx: mpsc::Sender<LiveEvent>,
+    redact: Redact,
+}
+
+impl EventTx {
+    pub(crate) async fn send(&self, e: LiveEvent) -> Result<(), mpsc::error::SendError<LiveEvent>> {
+        self.tx.send(self.redact.event(e)).await
+    }
+}
+
+impl Redact {
+    /// `e`, with the key taken out of what a server said in it.
+    pub(crate) fn event(&self, e: LiveEvent) -> LiveEvent {
+        match e {
+            LiveEvent::Error { message } => LiveEvent::Error {
+                message: self.text(message),
+            },
+            LiveEvent::Closed { code, reason } => LiveEvent::Closed {
+                code,
+                reason: self.text(reason),
+            },
+            e => e,
+        }
+    }
+
+    /// `e`, with the key taken out of its message.
+    pub(crate) fn live(&self, e: LiveError) -> LiveError {
+        match e {
+            LiveError::Config(m) => LiveError::Config(self.text(m)),
+            LiveError::Connect(m) => LiveError::Connect(self.text(m)),
+            LiveError::Rejected { status, body } => LiveError::Rejected {
+                status,
+                body: self.text(body),
+            },
+            LiveError::Setup(m) => LiveError::Setup(self.text(m)),
+            LiveError::Closed { code, reason } => LiveError::Closed {
+                code,
+                reason: self.text(reason),
+            },
+            LiveError::Protocol(m) => LiveError::Protocol(self.text(m)),
+            e @ (LiveError::Timeout(_) | LiveError::Ended) => e,
+        }
+    }
+}
+
 /// A running session. Dropping it ends the session.
 pub struct LiveSession {
     pub tx: LiveSender,
@@ -282,12 +339,14 @@ pub struct LiveSession {
 }
 
 impl LiveSession {
+    /// The session's task, sending its events through `redact`.
     fn spawn(
-        run: impl FnOnce(mpsc::Receiver<ClientMsg>, mpsc::Sender<LiveEvent>) -> SessionTask,
+        redact: Redact,
+        run: impl FnOnce(mpsc::Receiver<ClientMsg>, EventTx) -> SessionTask,
     ) -> LiveSession {
         let (tx, cmds) = mpsc::channel(256);
         let (ev, events) = mpsc::channel(1024);
-        let task = tokio::spawn(run(cmds, ev));
+        let task = tokio::spawn(run(cmds, EventTx { tx: ev, redact }));
         LiveSession {
             tx: LiveSender(tx),
             events,

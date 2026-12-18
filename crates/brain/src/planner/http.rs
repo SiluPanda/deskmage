@@ -45,12 +45,20 @@ pub(crate) fn is_loopback(host: &str) -> bool {
 
 /// A base URL the planners may use: `https`, or `http` to this machine
 /// only (a key or a screenshot never crosses the network unencrypted).
+/// It holds no credentials, query or fragment: a key in it would be shown
+/// wherever the URL is (an error names it), and a path is added to it.
 pub(crate) fn checked_base(url: &str) -> Result<Url, PlannerError> {
     let u = Url::parse(url.trim_end_matches('/'))
         .map_err(|e| PlannerError::Config(format!("bad planner URL: {e}")))?;
     if !u.username().is_empty() || u.password().is_some() {
         return Err(PlannerError::Config(
             "put credentials in the key, not the URL".into(),
+        ));
+    }
+    if u.query().is_some() || u.fragment().is_some() {
+        return Err(PlannerError::Config(
+            "the planner URL takes no query or fragment (a key goes in the key, not the URL)"
+                .into(),
         ));
     }
     match u.scheme() {
@@ -72,21 +80,27 @@ pub(crate) fn secret_value(prefix: &str, secret: &str) -> Result<HeaderValue, Pl
     Ok(v)
 }
 
-/// Takes a key out of text a server sent back (an error message may quote
-/// it), so the key never reaches a log.
+/// Takes keys out of text a server sent back (an error message may quote
+/// one), so a key never reaches a log.
 #[derive(Clone, Default)]
-pub(crate) struct Redact(Option<Secret>);
+pub(crate) struct Redact(Vec<Secret>);
 
 impl Redact {
     pub(crate) fn new(key: Option<&Secret>) -> Self {
-        Redact(key.cloned())
+        Redact(key.cloned().into_iter().collect())
     }
 
-    fn scrub(&self, s: &mut String) {
-        if let Some(k) = &self.0
-            && s.contains(k.expose())
-        {
-            *s = s.replace(k.expose(), "[key]");
+    /// Takes `key` out too.
+    pub(crate) fn and(mut self, key: Secret) -> Self {
+        self.0.push(key);
+        self
+    }
+
+    pub(crate) fn scrub(&self, s: &mut String) {
+        for k in &self.0 {
+            if !k.expose().is_empty() && s.contains(k.expose()) {
+                *s = s.replace(k.expose(), "[key]");
+            }
         }
     }
 
@@ -186,7 +200,7 @@ impl Http {
 }
 
 fn send_error(e: &reqwest::Error) -> PlannerError {
-    // The URL never carries a key, so it may be shown.
+    // The URL never carries a key ([`checked_base`]), so it may be shown.
     if e.is_timeout() {
         PlannerError::Timeout("connecting")
     } else {
@@ -272,12 +286,28 @@ mod tests {
             "ftp://example.com",
             "https://user:pw@example.com",
             "not a url",
+            // A key in a query would be shown in errors, and a path added
+            // after it would land in the query.
+            "https://gateway.example/v1?api_key=SECRET",
+            "http://127.0.0.1:8000/v1#frag",
         ] {
             assert!(
                 matches!(checked_base(bad), Err(PlannerError::Config(_))),
                 "{bad}"
             );
         }
+        let e = checked_base("https://gateway.example/v1?api_key=SECRET").unwrap_err();
+        assert!(!e.to_string().contains("SECRET"), "{e}");
+    }
+
+    #[test]
+    fn every_key_is_taken_out_of_what_a_server_says() {
+        let r = Redact::new(Secret::new("sk-one").as_ref()).and(Secret::new("tok-two").unwrap());
+        assert_eq!(
+            r.text("sk-one and tok-two, then sk-one".into()),
+            "[key] and [key], then [key]"
+        );
+        assert_eq!(Redact::default().text("sk-one".into()), "sk-one");
     }
 
     #[test]

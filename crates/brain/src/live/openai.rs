@@ -36,9 +36,10 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::ws::{self, Incoming, Ws, close_of, close_ws, json_of};
 use super::{
-    Attachment, ClientMsg, LiveBackend, LiveError, LiveEvent, LiveSession, LiveSetup, Scheduling,
-    ToolCall, ToolResult, Usage, b64, pcm_samples, unb64,
+    Attachment, ClientMsg, EventTx, LiveBackend, LiveError, LiveEvent, LiveSession, LiveSetup,
+    Scheduling, ToolCall, ToolResult, Usage, b64, pcm_samples, unb64,
 };
+use crate::planner::http::Redact;
 
 pub const DEFAULT_URL: &str = "wss://api.openai.com/v1/realtime";
 pub const DEFAULT_MODEL: &str = "gpt-realtime-2.1";
@@ -124,8 +125,9 @@ impl OpenAiRealtime {
                 "noise reduction is near_field or far_field, not {n}"
             )));
         }
-        // TLS, or this machine: checked now, before anything is set up.
-        ws::target(&cfg.url)?;
+        // TLS, or this machine, and no key in the URL: checked now, before
+        // anything is set up.
+        ws::checked_url(&cfg.url)?;
         Ok(OpenAiRealtime { cfg: Arc::new(cfg) })
     }
 }
@@ -142,9 +144,12 @@ impl LiveBackend for OpenAiRealtime {
         Box<dyn std::future::Future<Output = Result<LiveSession, LiveError>> + Send + 'a>,
     > {
         Box::pin(async move {
-            let ws = open(&self.cfg, setup).await?;
+            let redact = Redact::new(Some(&self.cfg.key));
+            let ws = open(&self.cfg, setup, &redact)
+                .await
+                .map_err(|e| redact.live(e))?;
             let actor = Actor::new(self.cfg.clone());
-            Ok(LiveSession::spawn(move |cmds, ev| {
+            Ok(LiveSession::spawn(redact, move |cmds, ev| {
                 Box::pin(actor.run(ws, cmds, ev))
             }))
         })
@@ -240,10 +245,19 @@ fn image_item(images: &[&Attachment], caption: Option<String>) -> Value {
 
 /// Connect, wait for `session.created`, configure, and wait for
 /// `session.updated`.
-async fn open(cfg: &OpenAiConfig, setup: &LiveSetup) -> Result<Ws, LiveError> {
+async fn open(cfg: &OpenAiConfig, setup: &LiveSetup, redact: &Redact) -> Result<Ws, LiveError> {
     let auth = ws::secret_header("Bearer ", &cfg.key)?;
-    let url = format!("{}?model={}", cfg.url, cfg.model);
-    let mut ws = ws::connect(&url, vec![("authorization", auth)], cfg.connect_timeout).await?;
+    // The model is the URL's only query ([`ws::checked_url`]).
+    let mut url =
+        reqwest::Url::parse(&cfg.url).map_err(|e| LiveError::Config(format!("bad URL: {e}")))?;
+    url.query_pairs_mut().append_pair("model", &cfg.model);
+    let mut ws = ws::connect(
+        url.as_str(),
+        vec![("authorization", auth)],
+        cfg.connect_timeout,
+        redact,
+    )
+    .await?;
     let mut updated = false;
     let wait = async {
         loop {
@@ -337,12 +351,7 @@ impl Actor {
         }
     }
 
-    async fn run(
-        mut self,
-        mut ws: Ws,
-        mut cmds: mpsc::Receiver<ClientMsg>,
-        ev: mpsc::Sender<LiveEvent>,
-    ) {
+    async fn run(mut self, mut ws: Ws, mut cmds: mpsc::Receiver<ClientMsg>, ev: EventTx) {
         let _ = ev.send(LiveEvent::Ready).await;
         loop {
             let (out, events, end) = tokio::select! {
@@ -580,7 +589,7 @@ impl Actor {
                 };
                 heard.push_str(v["delta"].as_str().unwrap_or_default());
                 events.push(LiveEvent::InputTranscript {
-                    text: heard.clone(),
+                    text: new_word(heard),
                     interim: true,
                     words: Vec::new(),
                 });
@@ -594,7 +603,7 @@ impl Actor {
                     self.heard = None;
                 }
                 events.push(LiveEvent::InputTranscript {
-                    text: v["transcript"].as_str().unwrap_or_default().to_string(),
+                    text: new_word(v["transcript"].as_str().unwrap_or_default()),
                     interim: false,
                     words: Vec::new(),
                 });
@@ -610,6 +619,17 @@ impl Actor {
             _ => {}
         }
         (out, events)
+    }
+}
+
+/// A stretch of speech's transcript, which starts a new word: pieces join
+/// as given (see [`LiveEvent::InputTranscript`]), and two stretches the
+/// voice detection split ("open", then "Safari") are two words.
+fn new_word(text: &str) -> String {
+    if text.is_empty() || text.starts_with(char::is_whitespace) {
+        text.to_string()
+    } else {
+        format!(" {text}")
     }
 }
 

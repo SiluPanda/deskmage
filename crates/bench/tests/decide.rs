@@ -175,7 +175,10 @@ async fn the_threshold_reads_calibrated_probabilities() {
     assert_eq!(res.status, BatchStatus::Denied { step: 0 });
     // But the model is overconfident: tempered by 3, its 0.7 is about
     // 0.57, under it.
-    let mut cal = Calibration::default();
+    let mut cal = Calibration {
+        model: "risk-model".into(),
+        ..Default::default()
+    };
     cal.temperatures.insert(QuestionKind::Risk, 3.0);
     let r = rig_with(model(), cal, cfg);
     let res = run(&r, vec![click("Search")]).await;

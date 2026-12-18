@@ -278,6 +278,8 @@ impl MockStream {
 pub struct ScriptedPlanner {
     model: String,
     answer: Box<Answer>,
+    /// Why each reply stops, in order; past the last, `Done`.
+    stops: Vec<super::StopReason>,
     requests: std::sync::Mutex<Vec<super::PlanRequest>>,
 }
 
@@ -294,8 +296,16 @@ impl ScriptedPlanner {
         ScriptedPlanner {
             model: model.into(),
             answer: Box::new(answer),
+            stops: Vec::new(),
             requests: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Why each reply stops, in order (a reply cut off at the output limit:
+    /// [`super::StopReason::MaxTokens`]); past the last, `Done`.
+    pub fn stopping(mut self, stops: impl IntoIterator<Item = super::StopReason>) -> Self {
+        self.stops = stops.into_iter().collect();
+        self
     }
 
     /// One reply per request, in order; past the last, an error.
@@ -329,10 +339,16 @@ impl super::Planner for ScriptedPlanner {
     }
 
     fn plan<'a>(&'a self, req: &'a super::PlanRequest) -> super::PlanFuture<'a> {
-        self.requests
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(req.clone());
+        let index = {
+            let mut requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+            requests.push(req.clone());
+            requests.len() - 1
+        };
+        let stop = self
+            .stops
+            .get(index)
+            .cloned()
+            .unwrap_or(super::StopReason::Done);
         let answer = (self.answer)(req);
         let model = self.model.clone();
         // About four characters a token, as the accounting needs a count.
@@ -369,7 +385,7 @@ impl super::Planner for ScriptedPlanner {
                         cached_tokens: 0,
                         total_tokens: input + output,
                     };
-                    Ok(sink.outcome(super::StopReason::Done, usage, model, None))
+                    Ok(sink.outcome(stop, usage, model, None))
                 },
             ))
         })

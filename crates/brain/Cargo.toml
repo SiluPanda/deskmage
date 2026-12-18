@@ -34,6 +34,14 @@ sha2 = { workspace = true }
 # Object); free disk space is checked before a download.
 process-wrap = { workspace = true, features = ["std", "process-group", "job-object", "kill-on-drop", "creation-flags"] }
 fs4 = { workspace = true }
+# Skill files are opened beneath their directory, never through a link
+# that leads out of it.
+cap-std = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+# Stops the model servers' process groups when the process must end now.
+rustix = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

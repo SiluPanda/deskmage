@@ -5,7 +5,8 @@
 //! * `ws://`: only to this machine (the local mock servers). A key is
 //!   never sent anywhere in the clear.
 //!
-//! Credentials go in headers flagged sensitive, never in the URL.
+//! Credentials go in headers flagged sensitive, never in the URL, and are
+//! taken out of what a refusing server sends back.
 
 use std::io;
 use std::net::IpAddr;
@@ -22,6 +23,8 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
+
+use crate::planner::http::Redact;
 use tokio_rustls::client::TlsStream;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite;
@@ -146,11 +149,31 @@ pub(crate) fn target(url: &str) -> Result<(String, u16, bool), LiveError> {
     Ok((host, port, tls))
 }
 
-/// Open a WebSocket to `url` with `headers`, within `timeout`.
+/// A live service's URL as configured: TLS, or this machine ([`target`]),
+/// with no credentials, query or fragment in it. The key goes in a header,
+/// never in a URL that an error or a log would show.
+pub(crate) fn checked_url(url: &str) -> Result<(), LiveError> {
+    let u = reqwest::Url::parse(url).map_err(|e| LiveError::Config(format!("bad URL: {e}")))?;
+    if !u.username().is_empty() || u.password().is_some() {
+        return Err(LiveError::Config(
+            "put credentials in the key, not the URL".into(),
+        ));
+    }
+    if u.query().is_some() || u.fragment().is_some() {
+        return Err(LiveError::Config(
+            "the URL takes no query or fragment (the key goes in the key, not the URL)".into(),
+        ));
+    }
+    target(url).map(|_| ())
+}
+
+/// Open a WebSocket to `url` with `headers`, within `timeout`. What a
+/// refusal says goes through `redact`.
 pub(crate) async fn connect(
     url: &str,
     headers: Vec<(&'static str, HeaderValue)>,
     timeout: Duration,
+    redact: &Redact,
 ) -> Result<Ws, LiveError> {
     let (host, port, tls) = target(url)?;
     let mut req = url
@@ -180,7 +203,7 @@ pub(crate) async fn connect(
             .max_frame_size(Some(16 << 20));
         let (ws, _) = tokio_tungstenite::client_async_with_config(req, stream, Some(cfg))
             .await
-            .map_err(handshake_error)?;
+            .map_err(|e| handshake_error(e, redact))?;
         Ok(ws)
     };
     tokio::time::timeout(timeout, dial)
@@ -240,23 +263,24 @@ pub(crate) async fn close_ws(ws: &mut Ws, reason: &str) {
     let _ = tokio::time::timeout(Duration::from_secs(2), ws.close(Some(frame))).await;
 }
 
-fn handshake_error(e: tungstenite::Error) -> LiveError {
+/// A refused handshake: its status, and the start of its body. The key is
+/// taken out before the body is cut, so no part of a key is left at the
+/// cut.
+fn handshake_error(e: tungstenite::Error, redact: &Redact) -> LiveError {
     match e {
         tungstenite::Error::Http(resp) => {
-            let body: String = resp
+            let body = resp
                 .body()
                 .as_deref()
                 .map(String::from_utf8_lossy)
                 .unwrap_or_default()
-                .chars()
-                .take(400)
-                .collect();
+                .into_owned();
             LiveError::Rejected {
                 status: resp.status().as_u16(),
-                body,
+                body: redact.text(body).chars().take(400).collect(),
             }
         }
-        other => LiveError::Connect(other.to_string()),
+        other => LiveError::Connect(redact.text(other.to_string())),
     }
 }
 
@@ -287,6 +311,22 @@ mod tests {
             ("api.openai.com".into(), 443, true)
         );
         assert!(target("https://api.openai.com/").is_err());
+    }
+
+    #[test]
+    fn a_configured_url_carries_no_key() {
+        assert!(checked_url("wss://api.openai.com/v1/realtime").is_ok());
+        assert!(checked_url("ws://127.0.0.1:9/live").is_ok());
+        for bad in [
+            "wss://generativelanguage.googleapis.com/ws?key=AIzaSECRET",
+            "wss://user:pw@api.openai.com/v1/realtime",
+            "ws://127.0.0.1:9/live#frag",
+            "ws://example.com/",
+        ] {
+            let e = checked_url(bad).unwrap_err();
+            assert!(matches!(e, LiveError::Config(_)), "{bad}: {e}");
+            assert!(!e.to_string().contains("SECRET"), "{e}");
+        }
     }
 
     #[test]

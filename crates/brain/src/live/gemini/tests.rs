@@ -528,6 +528,96 @@ async fn a_refused_handshake_reports_the_status_but_never_the_key() {
 }
 
 #[tokio::test]
+async fn the_key_is_taken_out_of_whatever_the_service_says() {
+    async fn refusal(body: &str) -> String {
+        let server = MockServer::refusing(400, body).await;
+        match GeminiLive::new(cfg(&server))
+            .unwrap()
+            .connect(&LiveSetup::default())
+            .await
+        {
+            Err(LiveError::Rejected { status: 400, body }) => body,
+            Err(e) => panic!("{e:?}"),
+            Ok(_) => panic!("refused"),
+        }
+    }
+    assert_eq!(
+        refusal("API key test-key-123 is not valid").await,
+        "API key [key] is not valid"
+    );
+    // A key across the cut is taken out before the body is cut.
+    let body = refusal(&format!("{}test-key-123 is not valid", "x".repeat(396))).await;
+    assert_eq!(body.chars().count(), 400);
+    assert!(!body.contains("test"), "{body}");
+
+    // A session that is closed with a reason quoting it.
+    let mut server = MockServer::start().await;
+    let c = cfg(&server);
+    let (mut session, mut conn, _) = start(&mut server, c).await;
+    conn.close(1008, "API key test-key-123 is not valid").await;
+    assert_eq!(
+        next(&mut session).await,
+        LiveEvent::Closed {
+            code: Some(1008),
+            reason: "API key [key] is not valid".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn what_comes_before_the_setup_is_bounded_and_the_setups_message_is_read() {
+    let mut server = MockServer::start().await;
+    let c = cfg(&server);
+    let backend = GeminiLive::new(c.clone()).unwrap();
+    let connecting = tokio::spawn(async move {
+        let setup = LiveSetup {
+            instructions: "You drive the desktop.".into(),
+            tools: tools(),
+            voice: None,
+        };
+        backend.connect(&setup).await
+    });
+    let mut conn = server.accept().await;
+    conn.recv().await;
+    // A service that talks on and on, and never says it is set up.
+    for i in 0..=MAX_EARLY {
+        conn.send(
+            json!({ "serverContent": { "outputTranscription": { "text": format!("{i} ") } } }),
+        )
+        .await;
+    }
+    let refused = connecting.await.unwrap().err().expect("refused");
+    assert!(
+        matches!(refused, LiveError::Protocol(ref m) if m.contains("before the setup completed")),
+        "{refused}"
+    );
+
+    // What `setupComplete`'s own message carries is read.
+    let backend = GeminiLive::new(c).unwrap();
+    let connecting = tokio::spawn(async move {
+        let setup = LiveSetup {
+            instructions: "You drive the desktop.".into(),
+            tools: tools(),
+            voice: None,
+        };
+        backend.connect(&setup).await
+    });
+    let mut conn = server.accept().await;
+    conn.recv().await;
+    conn.send(json!({
+        "setupComplete": {},
+        "usageMetadata": { "promptTokenCount": 300, "totalTokenCount": 300 },
+    }))
+    .await;
+    let mut session = connecting.await.unwrap().unwrap();
+    assert_eq!(next(&mut session).await, LiveEvent::Ready);
+    assert!(
+        matches!(next(&mut session).await, LiveEvent::Usage(u) if u.input_tokens == 300),
+        "the usage that came with the setup"
+    );
+}
+
+#[tokio::test]
 async fn a_quiet_session_closes_itself_and_resumes_on_input() {
     let mut server = MockServer::start().await;
     let mut c = cfg(&server);
@@ -552,6 +642,107 @@ async fn a_quiet_session_closes_itself_and_resumes_on_input() {
     assert!(
         conn2.recv().await["realtimeInput"]["audio"].is_object(),
         "the input that woke it is delivered"
+    );
+}
+
+/// An actor that has not connected, for what it would send.
+fn actor(activity: ActivityDetection) -> Actor {
+    let mut c = GeminiConfig::new(Secret::new("test-key-123").unwrap());
+    c.activity = activity;
+    let (tx, _) = mpsc::channel(1);
+    let setup = LiveSetup {
+        instructions: String::new(),
+        tools: tools(),
+        voice: None,
+    };
+    Actor::new(
+        Arc::new(c),
+        Arc::new(setup),
+        EventTx {
+            tx,
+            redact: Redact::new(None),
+        },
+    )
+}
+
+#[test]
+fn only_what_goes_on_the_wire_is_input() {
+    let now = Instant::now();
+    let mut a = actor(ActivityDetection::default());
+    assert!(a.sends(&ClientMsg::Audio(vec![1]), now));
+    assert!(a.sends(&ClientMsg::Text("hi".into()), now));
+    // The service detects speech itself: an interrupt only hushes.
+    let interrupt = ClientMsg::Interrupt { played_ms: None };
+    assert!(!a.sends(&interrupt, now));
+    assert_eq!(a.encode(interrupt, now), None);
+    // A result for a call the model never made, or no longer waits for.
+    assert!(!a.sends(&ClientMsg::ToolResult(result("c1", "act")), now));
+    a.pending.insert("c1".into());
+    assert!(a.sends(&ClientMsg::ToolResult(result("c1", "act")), now));
+    assert!(
+        a.encode(ClientMsg::ToolResult(result("c1", "act")), now)
+            .is_some()
+    );
+    assert!(
+        !a.sends(&ClientMsg::ToolResult(result("c1", "act")), now),
+        "answered"
+    );
+    // At most a frame a second.
+    assert!(a.encode(ClientMsg::Video(vec![1]), now).is_some());
+    let soon = now + Duration::from_millis(500);
+    assert!(!a.sends(&ClientMsg::Video(vec![2]), soon));
+    assert_eq!(a.encode(ClientMsg::Video(vec![2]), soon), None);
+    assert!(a.sends(&ClientMsg::Video(vec![3]), now + Duration::from_secs(1)));
+    // With the client's own detection, an interrupt starts the user's turn.
+    let a = actor(ActivityDetection::Client);
+    assert!(a.sends(&ClientMsg::Interrupt { played_ms: None }, now));
+}
+
+#[tokio::test]
+async fn what_never_goes_on_the_wire_keeps_no_connection_open_and_wakes_none() {
+    let mut server = MockServer::start().await;
+    let mut c = cfg(&server);
+    c.idle_close = Duration::from_millis(200);
+    let (mut session, mut conn, _) = start(&mut server, c).await;
+    conn.send(json!({ "sessionResumptionUpdate": { "newHandle": "h1", "resumable": true } }))
+        .await;
+    // Interrupts the service never hears of, and results for a call it
+    // never made, keep coming, faster than the idle close: they are no
+    // input.
+    let tx = session.tx.clone();
+    let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+    let noise = tokio::spawn(async move {
+        let mut every = tokio::time::interval(Duration::from_millis(20));
+        loop {
+            tokio::select! {
+                _ = &mut stopped => break,
+                _ = every.tick() => {
+                    let _ = tx.send(ClientMsg::Interrupt { played_ms: None }).await;
+                    let _ = tx.send(ClientMsg::ToolResult(result("never-made", "act"))).await;
+                }
+            }
+        }
+    });
+    assert_eq!(conn.closed_by_client().await, Some((1000, "idle".into())));
+    assert_eq!(next(&mut session).await, LiveEvent::Dormant);
+    let _ = stop.send(());
+    noise.await.unwrap();
+    // Nor do they wake it: the client handles its messages in order, and
+    // a reconnect for either would hold up its close.
+    let tx = &session.tx;
+    tx.send(ClientMsg::Interrupt { played_ms: None })
+        .await
+        .unwrap();
+    tx.send(ClientMsg::ToolResult(result("never-made", "act")))
+        .await
+        .unwrap();
+    session.tx.send(ClientMsg::Close).await.unwrap();
+    assert_eq!(
+        next(&mut session).await,
+        LiveEvent::Closed {
+            code: Some(1000),
+            reason: "closed by the client".into()
+        }
     );
 }
 

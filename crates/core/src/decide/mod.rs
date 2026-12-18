@@ -278,7 +278,11 @@ impl DecisionGate {
 
     /// Ask `q`. The frame is passed on only to a model that looks at one.
     /// The answer is checked to be a distribution over the choices, and
-    /// tempered by the kind's fitted temperature when there is one.
+    /// tempered by the kind's fitted temperature when there is one and the
+    /// answer comes from the model it was fitted for, as the server names
+    /// the model that answered. An answer from another model (an alias
+    /// that moved on to a new snapshot, a server with another model
+    /// loaded) is left as it is, and says it is not calibrated.
     pub async fn ask(
         &self,
         q: &Question,
@@ -288,7 +292,11 @@ impl DecisionGate {
         let frame = frame.filter(|_| self.decider.sees());
         let mut d = self.decider.decide(q, frame).await?;
         d.check(q)?;
-        if let Some(t) = self.calibration.temperature(q.kind) {
+        let fitted = self
+            .calibration
+            .temperature(q.kind)
+            .filter(|_| self.calibration.is_for(&d.model));
+        if let Some(t) = fitted {
             d.probs = calibrate::temper(&d.probs, t);
             d.calibrated = true;
         }

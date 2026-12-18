@@ -5,21 +5,24 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use opendive_bench::rig::Rig;
 use opendive_bench::sim::{SimConfig, SimLog};
 use opendive_brain::advisor::{Advisor, EscalationPolicy};
 use opendive_brain::planner::mock::ScriptedPlanner;
-use opendive_brain::planner::{Part, PlanRequest, Turn};
+use opendive_brain::planner::{Part, PlanFuture, PlanRequest, Planner, StopReason, Turn};
 use opendive_brain::task::{Progress, Saved, Task, TaskConfig, TaskOutcome, TaskStop};
 use opendive_core::action::{Action, Batch, ExecMode, Target};
-use opendive_core::decide::DecisionGate;
 use opendive_core::decide::calibrate::Calibration;
 use opendive_core::decide::testkit::FnDecider;
+use opendive_core::decide::{DecideFuture, Decider, DecisionGate, Question};
 use opendive_core::gate::{ConfirmationGate, DenyAllGate};
 use opendive_core::playbook::{Args, PlaybookStore, Recorder, ReplayOutcome, replay};
+use opendive_core::privacy::MaskedFrame;
 use opendive_core::runner::{BatchCancel, EngineConfig};
 use opendive_core::sovereignty::AbortCause;
+use tokio::sync::Notify;
 
 fn rig(gate: Arc<dyn ConfirmationGate>) -> Rig {
     let mut r = Rig::new(SimConfig::default(), EngineConfig::default(), gate);
@@ -502,6 +505,178 @@ async fn a_reply_that_breaks_off_or_says_nothing_is_never_a_done() {
         "{third}"
     );
     assert!(report.turns[0].error.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_cut_off_before_any_action_or_with_no_words_is_never_a_done() {
+    let r = ready().await;
+    let planner = ScriptedPlanner::replies(
+        "planner",
+        [
+            // Prose, cut off at the output limit before its first action.
+            "I need to open System Settings first, then find the",
+            // An empty plan.
+            "```json\n[]\n```\n",
+            // A claim cut short is still a claim.
+            "Done: nothing was needed, as the notes were tidy alr",
+        ],
+    )
+    .stopping([
+        StopReason::MaxTokens,
+        StopReason::Done,
+        StopReason::MaxTokens,
+    ]);
+    let cfg = config();
+    let secrets = Args::new();
+    let task = Task {
+        planner: Some(&planner),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    let report = task.run("tidy the notes").await;
+    assert_eq!(
+        report.outcome,
+        TaskOutcome::Done {
+            summary: "nothing was needed, as the notes were tidy alr".into()
+        },
+        "{report:#?}"
+    );
+    let reqs = planner.requests();
+    assert_eq!(reqs.len(), 3);
+    let second = last_user_text(&reqs[1]);
+    assert!(
+        second.contains("Your reply was cut off before any action"),
+        "{second}"
+    );
+    let third = last_user_text(&reqs[2]);
+    assert!(
+        third.contains("Your reply had no actions and no answer"),
+        "{third}"
+    );
+
+    // A question cut short is put to nobody: the planner asks again.
+    let planner = ScriptedPlanner::replies(
+        "planner",
+        ["Question: which of the two acc", "Question: which account?"],
+    )
+    .stopping([StopReason::MaxTokens]);
+    let task = Task {
+        planner: Some(&planner),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    assert_eq!(
+        task.run("tidy the notes").await.outcome,
+        TaskOutcome::NeedsUser {
+            question: "which account?".into()
+        }
+    );
+}
+
+/// A model that never answers, and says when it is asked: an advisor or a
+/// decision gate whose server has hung.
+#[derive(Default)]
+struct Silent(Notify);
+
+impl Planner for Silent {
+    fn name(&self) -> &'static str {
+        "silent"
+    }
+    fn model(&self) -> &str {
+        "silent"
+    }
+    fn plan<'a>(&'a self, _: &'a PlanRequest) -> PlanFuture<'a> {
+        self.0.notify_one();
+        Box::pin(std::future::pending())
+    }
+}
+
+impl Decider for Silent {
+    fn model(&self) -> &str {
+        "silent"
+    }
+    fn decide<'a>(&'a self, _: &'a Question, _: Option<&'a MaskedFrame>) -> DecideFuture<'a> {
+        self.0.notify_one();
+        Box::pin(std::future::pending())
+    }
+}
+
+/// Long past any stop (tokio's paused clock: no real wait).
+const STOPPED_WITHIN: Duration = Duration::from_secs(10);
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_never_waits_for_the_advisor_or_the_done_gate() {
+    let r = ready().await;
+    let cfg = config();
+    let secrets = Args::new();
+
+    // Stopped while the gate checks a "done": stopped, not done.
+    let silent = Arc::new(Silent::default());
+    let gate = DecisionGate::new(silent.clone(), Calibration::default());
+    let planner = ScriptedPlanner::replies("planner", ["Done: it was already tidy"]);
+    let stop = TaskStop::new();
+    let task = Task {
+        planner: Some(&planner),
+        gate: Some(&gate),
+        stop: stop.clone(),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    let stopping = async {
+        silent.0.notified().await;
+        stop.stop(AbortCause::ClientRequest);
+    };
+    let (report, ()) = tokio::time::timeout(STOPPED_WITHIN, async {
+        tokio::join!(task.run("tidy up"), stopping)
+    })
+    .await
+    .expect("the stop ended the task while the gate was asked");
+    assert_eq!(
+        report.outcome,
+        TaskOutcome::Stopped {
+            cause: AbortCause::ClientRequest
+        }
+    );
+
+    // Stopped by the menu's Stop while the advisor is asked (the gate does
+    // not see the "done"): by that name.
+    let (_, gate) = judge(0.1, 0.1);
+    let silent = Arc::new(Silent::default());
+    let advisor = Advisor::new(silent.clone(), &EscalationPolicy::default());
+    let planner = ScriptedPlanner::replies("planner", ["Done: it was already tidy"]);
+    let task = Task {
+        planner: Some(&planner),
+        gate: Some(&gate),
+        advisor: Some(&advisor),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    let stopping = async {
+        silent.0.notified().await;
+        r.engine.kill_switch().panic(AbortCause::PanicHotkey);
+    };
+    let (report, ()) = tokio::time::timeout(STOPPED_WITHIN, async {
+        tokio::join!(task.run("tidy up"), stopping)
+    })
+    .await
+    .expect("the stop ended the task while the advisor was asked");
+    assert_eq!(
+        report.outcome,
+        TaskOutcome::Stopped {
+            cause: AbortCause::PanicHotkey
+        }
+    );
+
+    // Latched before the task starts: by the switch's cause too, not as
+    // Esc×2.
+    let planner = no_planner();
+    let task = Task {
+        planner: Some(&planner),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    assert_eq!(
+        task.run("tidy up").await.outcome,
+        TaskOutcome::Stopped {
+            cause: AbortCause::PanicHotkey
+        }
+    );
+    assert!(planner.requests().is_empty());
 }
 
 #[tokio::test(start_paused = true)]

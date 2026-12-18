@@ -175,6 +175,35 @@ fn finish(reason: &str) -> Value {
 }
 
 #[tokio::test]
+async fn a_reply_that_never_stops_is_cut_at_its_cap() {
+    let piece = "y".repeat(64 * 1024);
+    let reply = spawn_reply(
+        std::time::Instant::now(),
+        http::Redact::new(None),
+        move |mut sink| async move {
+            // A server that streams on and on (here: twice the cap); an
+            // adapter stops when the sink refuses more, and says nobody
+            // was reading.
+            for _ in 0..2 * MAX_REPLY / piece.len() {
+                if !sink.push(&piece).await {
+                    return Ok(sink.outcome(
+                        StopReason::Abandoned,
+                        Usage::default(),
+                        "m".into(),
+                        None,
+                    ));
+                }
+            }
+            Ok(sink.outcome(StopReason::Done, Usage::default(), "m".into(), None))
+        },
+    );
+    let out = reply.finish().await.unwrap();
+    assert_eq!(out.stop, StopReason::MaxTokens, "cut short, not abandoned");
+    assert!(out.reply.text.len() <= MAX_REPLY);
+    assert!(out.reply.text.len() > MAX_REPLY - 64 * 1024);
+}
+
+#[tokio::test]
 async fn actions_run_while_the_plan_is_still_streaming() {
     let mut server = MockHttp::start().await;
     let planner = compat(&server);

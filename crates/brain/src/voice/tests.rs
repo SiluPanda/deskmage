@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use super::mic::SharedPause;
 use super::tools::{self, ACT, OBSERVE};
-use super::{Utterance, pause_for, scheduling};
+use super::{Spoken, Utterance, pause_for, scheduling};
 use crate::instant::{Grammar, KeyStyle, Tier0};
 use crate::live::Scheduling;
 use crate::planner::prompt::EXAMPLES;
@@ -218,6 +218,53 @@ fn an_utterance_is_its_settled_text_and_the_current_guess() {
     u.settled.push_str(" down ");
     u.guess = " a  lot".into();
     assert_eq!(u.text(), "scroll down a lot");
+}
+
+#[test]
+fn pieces_join_as_given_even_within_a_word() {
+    // Gemini's pieces carry their own spaces, in the middle of a word too:
+    // a space between pieces would split "How".
+    let mut u = Utterance::default();
+    for piece in [" Ho", "w", " are", " you"] {
+        u.hear(piece.into(), false, &[]);
+    }
+    assert_eq!(u.text(), "How are you");
+}
+
+#[test]
+fn the_agent_s_words_are_shown_whole_with_secrets_taken_out() {
+    let mut s = Spoken::default();
+    let mut shown: Vec<(u64, String)> = Vec::new();
+    // A key read out comes in pieces: no piece holds all of it.
+    for piece in [
+        "Your key is sk-proj-abc",
+        "defghijklmnop",
+        "qrstuvwxyz0123 and",
+        " that is all.",
+    ] {
+        shown.extend(s.add(1, piece));
+    }
+    assert!(
+        shown
+            .iter()
+            .all(|(_, t)| !t.contains("abcdef") && !t.contains("sk-proj")),
+        "{shown:?}"
+    );
+    // The turn's last word, once the turn ends.
+    shown.extend(s.rest());
+    let all: String = shown.iter().map(|(_, t)| t.as_str()).collect();
+    assert_eq!(
+        all,
+        "Your key is [redacted: OpenAI API key] and that is all."
+    );
+    assert!(shown.iter().all(|(turn, _)| *turn == 1));
+    assert_eq!(s.rest(), None);
+    // A new turn lets go of the last one's rest first.
+    assert_eq!(s.add(2, "Done"), []);
+    assert_eq!(s.add(3, "Next "), [(2, "Done".into()), (3, "Next ".into())]);
+    // Words without spaces between them still show as they come.
+    assert_eq!(s.add(4, "完了しました"), [(4, "完了しました".into())]);
+    assert_eq!(s.add(4, "。鍵はsk-proj-abc"), [(4, "。鍵は".into())]);
 }
 
 #[test]

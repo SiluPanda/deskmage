@@ -13,7 +13,11 @@ and this document has a bug.
 ## Transport
 
 - **A Unix domain socket.** The default path is `$XDG_RUNTIME_DIR/opendive/daemon.sock`,
-  falling back to `$TMPDIR` and then `/tmp`. Override it with `--socket`.
+  falling back to `$TMPDIR/opendive-<uid>/daemon.sock` and then
+  `/tmp/opendive-<uid>/daemon.sock` (a variable that is empty or not an absolute
+  path is skipped). Override it with `--socket`.
+- **One daemon per socket.** The daemon holds a lock on `<socket>.lock` while it
+  runs; a second daemon for the same socket is refused.
 - **Access is limited to your own user account**:
   - the socket's directory must be mode `0700`, owned by your user, and not a symlink;
   - the socket itself is mode `0600`;
@@ -24,6 +28,8 @@ and this document has a bug.
   `line_too_long` error and the daemon closes the connection.
 - **Disconnecting aborts.** If the client disconnects while its batch is running, that
   batch is aborted.
+- **At most 64 sessions at once.** A further connection waits, unanswered, until one
+  of them ends; then its `hello` gets its `welcome`.
 
 Try it without touching the real desktop. This starts a daemon backed by a simulated
 notes app:

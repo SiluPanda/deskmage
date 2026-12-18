@@ -17,7 +17,7 @@ use opendive_brain::live::mock::{FakeBackend, FakeModel, WAIT};
 use opendive_brain::live::{
     ClientMsg, LiveEvent, LiveSetup, OUTPUT_RATE, Scheduling, ToolCall, ToolResult,
 };
-use opendive_brain::voice::{VoiceConfig, VoiceEvent, VoiceParts, VoiceSession};
+use opendive_brain::voice::{VoiceConfig, VoiceError, VoiceEvent, VoiceParts, VoiceSession};
 use opendive_core::endpoint::{Endpointer, EndpointerConfig, WordTiming};
 use opendive_core::keys::Key;
 use opendive_core::runner::BatchStatus;
@@ -420,6 +420,361 @@ async fn an_instant_command_runs_once_when_the_user_stops_and_the_model_gets_tha
     assert_eq!(l.scrolls(), 1);
     let st = l.voice.stats();
     assert_eq!((st.instant_runs, st.deduplicated), (1, 1));
+}
+
+/// The user says `words`, a whole instant command, the recognizer
+/// settles them, and the user stops: the command runs.
+async fn say_instant(l: &mut Live, words: &[&str]) {
+    let lead = l.quiet(300);
+    l.hear(&lead).await;
+    let speech = l.words(words);
+    l.hear(&speech).await;
+    l.model
+        .send(LiveEvent::InputTranscript {
+            text: words.join(" "),
+            interim: false,
+            words: vec![],
+        })
+        .await;
+    let tail = l.quiet(800);
+    l.hear(&tail).await;
+    l.event(|e| *e == VoiceEvent::UserDone).await;
+    let e = l.event(|e| matches!(e, VoiceEvent::Instant { .. })).await;
+    assert!(
+        matches!(
+            e,
+            VoiceEvent::Instant {
+                status: BatchStatus::Completed,
+                ..
+            }
+        ),
+        "{e:?}"
+    );
+}
+
+fn act(said: &str) -> Value {
+    json!({ "actions": serde_json::to_value(instant(said)).unwrap() })
+}
+
+/// Whether the model's call was answered with an instant command's run.
+fn echoed(r: &ToolResult) -> bool {
+    r.response["note"]
+        .as_str()
+        .is_some_and(|n| n.contains("did not run again"))
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_instant_run_answers_one_model_call_and_a_repeat_runs_again() {
+    let mut l = start(VoiceConfig::default()).await;
+    say_instant(&mut l, &["scroll", "down"]).await;
+    assert_eq!(l.scrolls(), 1);
+    // The user types while the model's call for the words is on its way:
+    // that call still gets the run.
+    l.voice.say("and then?");
+    l.call("m1", "act", act("scroll down")).await;
+    let r = l.result().await;
+    assert!(echoed(&r), "{:?}", r.response);
+    assert_eq!(l.scrolls(), 1);
+    // The model looks at the page, and scrolls further: that runs.
+    l.call("m2", "act", act("scroll down")).await;
+    let r = l.result().await;
+    assert_eq!(r.id, "m2");
+    assert_eq!(r.response["status"], "completed");
+    assert!(!echoed(&r), "{:?}", r.response);
+    assert_eq!(l.scrolls(), 2);
+    let st = l.voice.stats();
+    assert_eq!((st.instant_runs, st.deduplicated), (1, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_model_s_calls_for_two_quick_commands_each_get_their_run() {
+    let mut l = start(VoiceConfig::default()).await;
+    say_instant(&mut l, &["scroll", "down"]).await;
+    say_instant(&mut l, &["scroll", "down"]).await;
+    assert_eq!(l.scrolls(), 2);
+    // The model's calls come once the user said both.
+    for id in ["m1", "m2"] {
+        l.call(id, "act", act("scroll down")).await;
+        let r = l.result().await;
+        assert_eq!(r.id, id);
+        assert!(echoed(&r), "{id}: {:?}", r.response);
+    }
+    assert_eq!(l.scrolls(), 2, "nothing ran twice");
+    let st = l.voice.stats();
+    assert_eq!((st.instant_runs, st.deduplicated), (2, 2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_provider_s_late_report_of_speech_already_over_starts_nothing() {
+    let mut l = start(VoiceConfig::default()).await;
+    say_instant(&mut l, &["scroll", "down"]).await;
+    // The provider's voice detection reports that speech now, late (a slow
+    // network), then the model's call for it comes.
+    l.model.send(LiveEvent::SpeechStarted).await;
+    l.model.send(LiveEvent::SpeechStopped).await;
+    l.call("m1", "act", act("scroll down")).await;
+    let r = l.result().await;
+    assert!(echoed(&r), "{:?}", r.response);
+    assert_eq!(l.scrolls(), 1);
+    let st = l.voice.stats();
+    assert_eq!((st.utterances, st.barge_ins, st.deduplicated), (1, 0, 1));
+
+    // Speech only the provider hears, well after the last the endpointer
+    // heard (which the provider never reported), is the user speaking.
+    say_instant(&mut l, &["scroll", "down"]).await;
+    let later = l.quiet(1500);
+    l.hear(&later).await;
+    l.model.send(LiveEvent::SpeechStarted).await;
+    l.event(|e| matches!(e, VoiceEvent::UserSpeaking { .. }))
+        .await;
+    assert_eq!(l.voice.stats().utterances, 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_instant_run_the_model_never_asked_for_lapses() {
+    let mut l = start(VoiceConfig::default()).await;
+    say_instant(&mut l, &["scroll", "down"]).await;
+    // The model answered in words only. Much later, the user types a
+    // request that comes to the same actions: they run.
+    let later = l.quiet(10_000);
+    l.hear(&later).await;
+    l.voice.say("scroll down please");
+    l.call("m1", "act", act("scroll down")).await;
+    let r = l.result().await;
+    assert!(!echoed(&r), "{:?}", r.response);
+    assert_eq!(l.scrolls(), 2);
+    assert_eq!(l.voice.stats().deduplicated, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stretches_of_speech_join_as_words_and_secrets_never_show() {
+    let mut l = start(VoiceConfig::default()).await;
+    // One command the provider heard as two stretches of speech, each a
+    // new word (as the OpenAI client gives them).
+    let lead = l.quiet(300);
+    l.hear(&lead).await;
+    let words = l.words(&["scroll", "down"]);
+    l.hear(&words).await;
+    for piece in [" scroll", " down"] {
+        l.model
+            .send(LiveEvent::InputTranscript {
+                text: piece.into(),
+                interim: false,
+                words: vec![],
+            })
+            .await;
+    }
+    let tail = l.quiet(800);
+    l.hear(&tail).await;
+    l.event(|e| matches!(e, VoiceEvent::Instant { .. })).await;
+    assert_eq!(l.scrolls(), 1, "the two pieces were one command");
+
+    // The user reads out a key: shown without it.
+    let lead = l.quiet(300);
+    l.hear(&lead).await;
+    let words = l.words(&["my", "key", "is"]);
+    l.hear(&words).await;
+    let key = "sk-proj-abcdefghijklmnopqrstuvwxyz0123";
+    l.model
+        .send(LiveEvent::InputTranscript {
+            text: format!(" my key is {key}"),
+            interim: false,
+            words: vec![],
+        })
+        .await;
+    let said = l.event(|e| matches!(e, VoiceEvent::UserSaid { .. })).await;
+    assert_eq!(
+        said,
+        VoiceEvent::UserSaid {
+            text: "my key is [redacted: OpenAI API key]".into(),
+            settled: true
+        }
+    );
+    // The agent reads it back, in pieces none of which holds all of it.
+    for piece in [
+        "It is sk-proj-abc",
+        "defghijklmnopqrstuvwxyz",
+        "0123",
+        " for now.",
+    ] {
+        l.model
+            .send(LiveEvent::OutputTranscript {
+                turn: 1,
+                text: piece.into(),
+            })
+            .await;
+    }
+    l.model.send(LiveEvent::TurnComplete).await;
+    let mut shown = String::new();
+    while !shown.ends_with('.') {
+        if let VoiceEvent::AgentSaid { text, .. } =
+            l.event(|e| matches!(e, VoiceEvent::AgentSaid { .. })).await
+        {
+            assert!(!text.contains("abcdef"), "{text}");
+            shown.push_str(&text);
+        }
+    }
+    assert_eq!(shown, "It is [redacted: OpenAI API key] for now.");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reconnect_ends_the_reply_and_a_new_conversation_drops_the_old_calls() {
+    let mut l = start(VoiceConfig::default()).await;
+    // The model is replying, and acting, when its connection drops.
+    l.reply(1, 300).await;
+    l.call("m1", "act", waits(60_000)).await;
+    l.event(|e| matches!(e, VoiceEvent::Acting { .. })).await;
+    // What came of its voice plays out.
+    let quiet = l.quiet(1000);
+    l.hear(&quiet).await;
+    // It is back, as a new conversation: the old one could not resume.
+    l.model
+        .send(LiveEvent::Reconnected { resumed: false })
+        .await;
+    // The call it never made in this conversation stops, unanswered.
+    assert_eq!(
+        l.event(|e| matches!(e, VoiceEvent::Acted { .. })).await,
+        VoiceEvent::Acted {
+            call: "m1".into(),
+            status: BatchStatus::Aborted {
+                cause: AbortCause::ClientRequest
+            },
+            answered: false
+        }
+    );
+    // The user speaks: there is no reply to cut off.
+    let words = l.words(&["hello", "there"]);
+    l.hear(&words).await;
+    assert_eq!(
+        l.event(|e| matches!(e, VoiceEvent::UserSpeaking { .. }))
+            .await,
+        VoiceEvent::UserSpeaking { barge_in: None }
+    );
+    assert_eq!(l.voice.stats().barge_ins, 0);
+    let mut interrupts = 0;
+    while let Ok(m) = l.model.cmds.try_recv() {
+        interrupts += usize::from(matches!(m, ClientMsg::Interrupt { .. }));
+        assert!(
+            !matches!(m, ClientMsg::ToolResult(_)),
+            "a result for a call the new conversation never made: {m:?}"
+        );
+    }
+    assert_eq!(interrupts, 0, "the new conversation was told of a cut");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connection_closed_while_idle_has_no_reply_to_cut() {
+    let mut l = start(VoiceConfig::default()).await;
+    l.reply(1, 300).await;
+    let quiet = l.quiet(1000);
+    l.hear(&quiet).await;
+    // Its end never came, and the connection closed while idle.
+    l.model.send(LiveEvent::Dormant).await;
+    let words = l.words(&["hello", "there"]);
+    l.hear(&words).await;
+    assert_eq!(
+        l.event(|e| matches!(e, VoiceEvent::UserSpeaking { .. }))
+            .await,
+        VoiceEvent::UserSpeaking { barge_in: None }
+    );
+    assert_eq!(l.voice.stats().barge_ins, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_instant_run_answers_only_the_conversation_that_heard_it() {
+    let mut l = start(VoiceConfig::default()).await;
+    // The connection moved and the conversation resumed: it heard the
+    // words, and its call for them gets their run.
+    say_instant(&mut l, &["scroll", "down"]).await;
+    l.model.send(LiveEvent::Reconnected { resumed: true }).await;
+    l.call("m1", "act", act("scroll down")).await;
+    let r = l.result().await;
+    assert!(echoed(&r), "{:?}", r.response);
+    assert_eq!(l.scrolls(), 1);
+
+    // A new conversation never heard them: its call is a request of its
+    // own, and runs.
+    say_instant(&mut l, &["scroll", "down"]).await;
+    l.model
+        .send(LiveEvent::Reconnected { resumed: false })
+        .await;
+    l.call("n1", "act", act("scroll down")).await;
+    let r = l.result().await;
+    assert_eq!(r.id, "n1");
+    assert!(!echoed(&r), "{:?}", r.response);
+    assert_eq!(l.scrolls(), 3);
+
+    // The old conversation's call came while the run was going (the
+    // simulated scroll takes time): the run goes on, and its result goes
+    // to no call of the new conversation.
+    let lead = l.quiet(300);
+    l.hear(&lead).await;
+    let speech = l.words(&["scroll", "down"]);
+    l.hear(&speech).await;
+    l.model
+        .send(LiveEvent::InputTranscript {
+            text: " scroll down".into(),
+            interim: false,
+            words: vec![],
+        })
+        .await;
+    let tail = l.quiet(800);
+    l.hear(&tail).await;
+    l.event(|e| *e == VoiceEvent::UserDone).await;
+    l.call("m2", "act", act("scroll down")).await;
+    l.model
+        .send(LiveEvent::Reconnected { resumed: false })
+        .await;
+    let e = l.event(|e| matches!(e, VoiceEvent::Instant { .. })).await;
+    assert!(
+        matches!(
+            e,
+            VoiceEvent::Instant {
+                status: BatchStatus::Completed,
+                ..
+            }
+        ),
+        "{e:?}"
+    );
+    assert_eq!(l.scrolls(), 4);
+    assert_eq!(l.voice.stats().deduplicated, 2, "m2 was taken for the run");
+    let late = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        l.model.next_where(|m| match m {
+            ClientMsg::ToolResult(r) => Some(r.id),
+            _ => None,
+        }),
+    )
+    .await;
+    assert!(
+        late.is_err(),
+        "a result for the old conversation's call: {late:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_microphone_must_come_at_the_rate_the_endpointer_and_model_hear() {
+    let rig = Rig::basic(SimConfig::default());
+    let (backend, mut models) = FakeBackend::new();
+    let mut cfg = VoiceConfig::default();
+    cfg.audio.sample_rate = 48_000;
+    let started = VoiceSession::start(
+        VoiceParts {
+            engine: rig.engine.clone(),
+            audio: rig.sim.clone(),
+            live: Arc::new(backend),
+            tier0: Tier0::new(Grammar::new(KeyStyle::Mac)),
+            vad: Box::new(Endpointer::new(EndpointerConfig::default())),
+        },
+        cfg,
+    )
+    .await;
+    assert!(
+        matches!(started, Err(VoiceError::Config(ref m)) if m.contains("16000 Hz")),
+        "{:?}",
+        started.err()
+    );
+    assert!(models.try_recv().is_err(), "nothing connected");
 }
 
 /// The recognizer's word timings for `timeline` (word ends, in samples

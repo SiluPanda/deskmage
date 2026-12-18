@@ -379,11 +379,15 @@ impl DaemonConn {
             .take();
     }
 
+    /// Whether the session still works both ways: replies are routed, and
+    /// the writer still takes requests (it stops when a write fails).
     fn alive(&self) -> bool {
-        self.waiters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
+        !self.out.is_closed()
+            && self
+                .waiters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
     }
 
     fn request(&self, mut body: Value) -> Result<(u64, mpsc::UnboundedReceiver<Value>), String> {
@@ -402,9 +406,10 @@ impl DaemonConn {
             }
             None => return Err(DISCONNECTED.into()),
         }
-        self.out
-            .send(body.to_string())
-            .map_err(|_| DISCONNECTED.to_string())?;
+        if self.out.send(body.to_string()).is_err() {
+            self.forget(id);
+            return Err(DISCONNECTED.into());
+        }
         Ok((id, rx))
     }
 
@@ -532,7 +537,9 @@ pub struct DaemonHost(Arc<State>);
 struct State {
     socket: PathBuf,
     conn: tokio::sync::Mutex<Option<Arc<DaemonConn>>>,
-    /// The daemon runs one batch per session at a time; calls queue here.
+    /// The daemon runs one batch per session at a time, and refuses to
+    /// observe while one runs: calls queue here, a cancelled batch's
+    /// included until it has stopped.
     turn: tokio::sync::Mutex<()>,
 }
 
@@ -558,8 +565,29 @@ impl State {
         Ok(c)
     }
 
-    async fn observe(self: Arc<Self>) -> CallResult {
-        let conn = match self.conn().await {
+    /// [`Self::conn`], unless the call is cancelled first.
+    async fn conn_for(&self, cx: &CallContext) -> Result<Arc<DaemonConn>, String> {
+        tokio::select! {
+            c = self.conn() => c,
+            () = cx.cancel.cancelled() => Err("cancelled while connecting to the daemon".into()),
+        }
+    }
+
+    /// The call's turn, unless it is cancelled while it waits.
+    async fn turn(&self, cx: &CallContext) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        tokio::select! {
+            t = self.turn.lock() => Some(t),
+            () = cx.cancel.cancelled() => None,
+        }
+    }
+
+    async fn observe(self: Arc<Self>, cx: CallContext) -> CallResult {
+        // After any batch of ours, a cancelled one too until it has
+        // stopped: the daemon refuses to observe while a batch runs.
+        let Some(_turn) = self.turn(&cx).await else {
+            return CallResult::error("cancelled before it started");
+        };
+        let conn = match self.conn_for(&cx).await {
             Ok(c) => c,
             Err(e) => return CallResult::error(e),
         };
@@ -567,7 +595,16 @@ impl State {
             Ok(r) => r,
             Err(e) => return CallResult::error(e),
         };
-        let reply = rx.recv().await;
+        // A cancelled observe is not waited for: the daemon answers a
+        // session's requests in order, so the next call still comes after
+        // it.
+        let reply = tokio::select! {
+            r = rx.recv() => r,
+            () = cx.cancel.cancelled() => {
+                conn.forget(id);
+                return CallResult::error("cancelled");
+            }
+        };
         conn.forget(id);
         match reply {
             Some(m) if m["type"] == "snapshot" => {
@@ -581,11 +618,10 @@ impl State {
 
     async fn batch(self: Arc<Self>, batch: Value, cx: CallContext) -> CallResult {
         let total = batch["actions"].as_array().map_or(1, Vec::len);
-        let _turn = tokio::select! {
-            t = self.turn.lock() => t,
-            _ = cx.cancel.cancelled() => return CallResult::error("cancelled before it started"),
+        let Some(_turn) = self.turn(&cx).await else {
+            return CallResult::error("cancelled before it started");
         };
-        let conn = match self.conn().await {
+        let conn = match self.conn_for(&cx).await {
             Ok(c) => c,
             Err(e) => return CallResult::error(e),
         };
@@ -645,7 +681,7 @@ impl ToolHost for DaemonHost {
     fn call(&self, name: &str, args: Map<String, Value>, cx: CallContext) -> ToolFuture {
         let host = self.0.clone();
         match name {
-            OBSERVE => Box::pin(host.observe()),
+            OBSERVE => Box::pin(host.observe(cx)),
             RUN_BATCH => match args.get("actions") {
                 Some(Value::Array(a)) if (1..=64).contains(&a.len()) => {
                     Box::pin(host.batch(Value::Object(args), cx))
@@ -739,6 +775,182 @@ mod tests {
             let _ = closed_tx.send(());
         });
         (started, closed)
+    }
+
+    /// A daemon that keeps the real one's rules: a session runs one batch
+    /// at a time, and `observe` is refused as busy while it runs. A batch
+    /// runs until the test finishes it; the daemon says when one starts,
+    /// when it is asked to abort, and how it answered each observe.
+    #[cfg(unix)]
+    struct FakeDaemon {
+        started: mpsc::UnboundedReceiver<()>,
+        aborting: mpsc::UnboundedReceiver<()>,
+        finish: mpsc::UnboundedSender<()>,
+        observed: mpsc::UnboundedReceiver<&'static str>,
+    }
+
+    #[cfg(unix)]
+    async fn fake_daemon(path: &Path) -> FakeDaemon {
+        let (listener, _) = daemon::bind(path).await.unwrap();
+        let (started_tx, started) = mpsc::unbounded_channel();
+        let (aborting_tx, aborting) = mpsc::unbounded_channel();
+        let (finish, mut finish_rx) = mpsc::unbounded_channel::<()>();
+        let (observed_tx, observed) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                let (r, mut w) = s.into_split();
+                let mut lines = tokio::io::BufReader::new(r).lines();
+                let mut running: Option<Value> = None;
+                loop {
+                    let reply = tokio::select! {
+                        l = lines.next_line() => {
+                            let Ok(Some(l)) = l else { break };
+                            let m: Value = serde_json::from_str(&l).unwrap();
+                            let id = m["id"].clone();
+                            match m["type"].as_str() {
+                                Some("hello") => Some(json!({"v": 1, "id": id, "type": "welcome",
+                                    "server": "fake", "version": "0", "session": 1,
+                                    "protocol": {"major": 1, "minor": 0}})),
+                                Some("run_batch") => {
+                                    running = Some(id);
+                                    let _ = started_tx.send(());
+                                    None
+                                }
+                                Some("abort") => {
+                                    let _ = aborting_tx.send(());
+                                    None
+                                }
+                                Some("observe") if running.is_some() => {
+                                    let _ = observed_tx.send("busy");
+                                    Some(json!({"v": 1, "id": id, "type": "error", "code": "busy",
+                                        "message": "another batch is already running"}))
+                                }
+                                Some("observe") => {
+                                    let _ = observed_tx.send("snapshot");
+                                    Some(json!({"v": 1, "id": id, "type": "snapshot",
+                                        "text": "the screen", "snapshot": {"generation": 2}}))
+                                }
+                                _ => None,
+                            }
+                        }
+                        Some(()) = finish_rx.recv(), if running.is_some() => {
+                            Some(json!({"v": 1, "id": running.take(), "type": "batch_result",
+                                "result": {"id": "b1", "status": "aborted", "cause": "client",
+                                    "generation": 1, "steps": []}}))
+                        }
+                    };
+                    if let Some(r) = reply {
+                        w.write_all(format!("{r}\n").as_bytes()).await.unwrap();
+                    }
+                }
+            }
+        });
+        FakeDaemon {
+            started,
+            aborting,
+            finish,
+            observed,
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn observe_waits_for_a_cancelled_batch_to_stop_and_can_be_cancelled() {
+        let dir = std::env::temp_dir().join(format!("odm-turn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut d = fake_daemon(&dir.join("d.sock")).await;
+        let host = DaemonHost::new(dir.join("d.sock"));
+        let actions = json!({"actions": [{"op": "wait_for", "target": {"label": "Done"}}]});
+        let actions = actions.as_object().unwrap();
+
+        // A batch is cancelled; while it stops, the agent observes.
+        let cx = CallContext::detached();
+        let cancel = cx.cancel.clone();
+        let batch = tokio::spawn(host.call(RUN_BATCH, actions.clone(), cx));
+        d.started.recv().await.unwrap();
+        cancel.cancel();
+        d.aborting.recv().await.unwrap();
+        let mut observe = tokio::spawn(host.call(OBSERVE, Map::new(), CallContext::detached()));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), &mut observe)
+                .await
+                .is_err(),
+            "observe went to the daemon beside the stopping batch"
+        );
+        d.finish.send(()).unwrap();
+        let b = batch.await.unwrap();
+        assert!(b.text_content().contains("aborted"), "{}", b.text_content());
+        let o = observe.await.unwrap();
+        assert!(!o.is_error, "{}", o.text_content());
+        assert_eq!(o.text_content(), "the screen");
+        assert_eq!(d.observed.recv().await, Some("snapshot"));
+
+        // An observe queued behind a batch stops waiting when cancelled,
+        // and never reaches the daemon.
+        let batch = tokio::spawn(host.call(RUN_BATCH, actions.clone(), CallContext::detached()));
+        d.started.recv().await.unwrap();
+        let cx = CallContext::detached();
+        let cancel = cx.cancel.clone();
+        let observe = tokio::spawn(host.call(OBSERVE, Map::new(), cx));
+        cancel.cancel();
+        let o = tokio::time::timeout(std::time::Duration::from_secs(1), observe)
+            .await
+            .expect("a cancelled observe stops waiting")
+            .unwrap();
+        assert!(o.is_error);
+        assert!(
+            o.text_content().contains("cancelled"),
+            "{}",
+            o.text_content()
+        );
+        d.finish.send(()).unwrap();
+        batch.await.unwrap();
+        let o = host
+            .call(OBSERVE, Map::new(), CallContext::detached())
+            .await;
+        assert!(!o.is_error, "{}", o.text_content());
+        assert_eq!(d.observed.recv().await, Some("snapshot"));
+        assert!(
+            d.observed.try_recv().is_err(),
+            "the cancelled observe was sent"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_session_that_can_no_longer_send_is_replaced_and_keeps_no_waiter() {
+        let dir = std::env::temp_dir().join(format!("odm-dead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut d = fake_daemon(&dir.join("d.sock")).await;
+        let host = DaemonHost::new(dir.join("d.sock"));
+        // Its writer has stopped (a write failed), its reader has not.
+        let (out, out_rx) = mpsc::unbounded_channel();
+        drop(out_rx);
+        let broken = Arc::new(DaemonConn {
+            out,
+            waiters: Arc::new(Mutex::new(Some(HashMap::new()))),
+            next: AtomicU64::new(1),
+            closer: tokio_util::sync::CancellationToken::new(),
+        });
+        assert!(!broken.alive());
+        assert_eq!(
+            broken.request(json!({"type": "observe"})).unwrap_err(),
+            DISCONNECTED
+        );
+        assert!(broken.waiters.lock().unwrap().as_ref().unwrap().is_empty());
+        *host.0.conn.lock().await = Some(broken.clone());
+        let o = host
+            .call(OBSERVE, Map::new(), CallContext::detached())
+            .await;
+        assert!(!o.is_error, "{}", o.text_content());
+        assert_eq!(d.observed.recv().await, Some("snapshot"));
+        let current = host.0.conn.lock().await.clone().unwrap();
+        assert!(
+            !Arc::ptr_eq(&current, &broken),
+            "the broken session was reused"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

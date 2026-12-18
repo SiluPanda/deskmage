@@ -200,7 +200,10 @@ fn questions_are_checked() {
 #[tokio::test]
 async fn the_gate_checks_answers_and_applies_the_kinds_temperature() {
     let d = Arc::new(FnDecider::always("m", "yes", 0.9));
-    let mut cal = Calibration::default();
+    let mut cal = Calibration {
+        model: "m".into(),
+        ..Default::default()
+    };
     cal.temperatures.insert(QuestionKind::Done, 2.0);
     let gate = DecisionGate::new(d.clone(), cal);
     let got = gate.ask(&yes_no(QuestionKind::Done), None).await.unwrap();
@@ -252,4 +255,59 @@ async fn only_a_model_that_looks_is_given_the_screen() {
         .await
         .unwrap();
     assert_eq!(seeing.asked()[0].frame, Some((8, 4)));
+}
+
+/// A server that names the model that answered, which need not be the
+/// name it was asked by (an alias it resolves to a snapshot).
+struct Served(&'static str);
+
+impl Decider for Served {
+    fn model(&self) -> &str {
+        "luna"
+    }
+
+    fn decide<'a>(&'a self, _: &'a Question, _: Option<&'a MaskedFrame>) -> DecideFuture<'a> {
+        Box::pin(async move {
+            Ok(Decision {
+                probs: vec![0.9, 0.1],
+                coverage: None,
+                model: self.0.to_string(),
+                elapsed: std::time::Duration::ZERO,
+                calibrated: false,
+            })
+        })
+    }
+}
+
+/// A temperature fits the model it was fitted for: it tempers answers
+/// that model gave, never those of the snapshot an alias moved on to, and
+/// temperatures fitted for no model temper nothing.
+#[tokio::test]
+async fn a_temperature_tempers_only_answers_from_the_model_it_was_fitted_for() {
+    let mut cal = Calibration {
+        model: "luna-2026-12-01".into(),
+        ..Default::default()
+    };
+    cal.temperatures.insert(QuestionKind::Done, 2.0);
+    let done = yes_no(QuestionKind::Done);
+    let same = DecisionGate::new(Arc::new(Served("luna-2026-12-01")), cal.clone());
+    let got = same.ask(&done, None).await.unwrap();
+    assert!(
+        got.calibrated && close(got.probs[0], 0.75, 1e-12),
+        "{got:?}"
+    );
+    let moved = DecisionGate::new(Arc::new(Served("luna-2027-02-01")), cal.clone());
+    let got = moved.ask(&done, None).await.unwrap();
+    assert!(
+        !got.calibrated && close(got.probs[0], 0.9, 1e-12),
+        "{got:?}"
+    );
+    assert_eq!(got.model, "luna-2027-02-01");
+    cal.model.clear();
+    let unnamed = DecisionGate::new(Arc::new(Served("luna-2026-12-01")), cal);
+    assert!(!unnamed.ask(&done, None).await.unwrap().calibrated);
+    // A fit names its model, and a file's misspelled key is an error.
+    assert!(Calibration::fit(" ", &[], 30).is_err());
+    let misspelled = r#"{"modle":"luna","temperatures":{"done":2.0}}"#;
+    assert!(serde_json::from_str::<Calibration>(misspelled).is_err());
 }

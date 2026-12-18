@@ -9,7 +9,9 @@
 //! The server runs as a process tree: its own process group on Unix, a Job
 //! Object on Windows (which also stops it if opendive itself dies). Only
 //! this handle reaps it, and only after stopping it, so what it stops can
-//! never be another process that has taken its number since.
+//! never be another process that has taken its number since. On Unix a
+//! process that must end at once stops the groups first ([`stop_all`]):
+//! the terminal's Ctrl-C does not reach them.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
@@ -89,6 +91,41 @@ pub enum ServerError {
 
 /// The most lines of a server's output kept, for errors.
 const KEEP_LINES: usize = 40;
+/// The longest line of its output kept: the rest of a longer one (a
+/// progress bar redrawn without a line break, say) is skipped.
+const MAX_LINE: usize = 4096;
+
+/// The lines of `stream`, broken at LF or CR (blank ones skipped), each cut
+/// to `max` bytes, to its end.
+fn lines(stream: impl Read, max: usize, mut each: impl FnMut(String)) {
+    let mut r = BufReader::new(stream);
+    let mut line = Vec::new();
+    let mut end = |line: &mut Vec<u8>| {
+        let text = String::from_utf8_lossy(line).trim_end().to_string();
+        line.clear();
+        if !text.is_empty() {
+            each(text);
+        }
+    };
+    loop {
+        let buf = match r.fill_buf() {
+            Ok([]) => break,
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let n = buf.len();
+        for &b in buf {
+            match b {
+                b'\n' | b'\r' => end(&mut line),
+                _ if line.len() < max => line.push(b),
+                _ => {}
+            }
+        }
+        r.consume(n);
+    }
+    end(&mut line);
+}
 
 enum Event {
     Line(String),
@@ -104,6 +141,38 @@ pub struct ModelServer {
     url: String,
     output: Arc<Mutex<VecDeque<String>>>,
     child: Box<dyn ChildWrapper>,
+}
+
+/// The servers running: each one's process group (led by the server),
+/// from its start until it is stopped, unreaped all that time, so a number
+/// here is never another process's. Closed by [`stop_all`].
+static RUNNING: Mutex<Running> = Mutex::new(Running {
+    groups: Vec::new(),
+    closed: false,
+});
+
+struct Running {
+    groups: Vec<u32>,
+    /// The process is ending: no server starts.
+    closed: bool,
+}
+
+/// Stop every model server this process has running, and all they
+/// started, now, without waiting, and start no more: for a process about
+/// to exit without dropping them (a second Ctrl-C). On Windows their Job
+/// Objects do it as the process exits.
+pub fn stop_all() {
+    let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    running.closed = true;
+    #[cfg(unix)]
+    for &pid in &running.groups {
+        if let Some(group) = i32::try_from(pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        }
+    }
 }
 
 impl ModelServer {
@@ -135,11 +204,21 @@ impl ModelServer {
                 .wrap(process_wrap::std::KillOnDrop)
                 .wrap(process_wrap::std::JobObject);
         }
-        let mut child = wrap.spawn().map_err(|e| ServerError::Spawn {
+        // Started and listed under the lock `stop_all` takes: a process
+        // that ends at any moment stops it.
+        let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        let spawned = if running.closed {
+            Err("this process is ending".to_string())
+        } else {
+            wrap.spawn().map_err(|e| e.to_string())
+        };
+        let mut child = spawned.map_err(|error| ServerError::Spawn {
             program: spec.program.display().to_string(),
-            error: e.to_string(),
+            error,
         })?;
         let pid = child.id();
+        running.groups.push(pid);
+        drop(running);
         let output = Arc::new(Mutex::new(VecDeque::new()));
         let (tx, rx) = mpsc::channel();
         let streams: [Option<Box<dyn Read + Send>>; 2] = [
@@ -157,12 +236,10 @@ impl ModelServer {
             // Read to the end, ready or not: a server whose output nobody
             // reads stalls once the pipe is full.
             std::thread::spawn(move || {
-                for line in BufReader::new(stream).split(b'\n') {
-                    let Ok(line) = line else { break };
-                    let line = String::from_utf8_lossy(&line).trim_end().to_string();
+                lines(stream, MAX_LINE, |line| {
                     keep(&output, line.clone());
                     let _ = tx.send(Event::Line(line));
-                }
+                });
                 let _ = tx.send(Event::Closed);
             });
         }
@@ -230,6 +307,12 @@ impl ModelServer {
     /// Stop it and everything it started, then reap it (no zombie is left
     /// behind), and say how it ended.
     fn stop(&mut self) -> String {
+        // Out of the list before it is reaped (and its number freed).
+        RUNNING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .groups
+            .retain(|&p| p != self.pid);
         let _ = self.child.start_kill();
         match self.child.wait() {
             Ok(s) => s.to_string(),
@@ -305,4 +388,34 @@ pub fn find_program(name: &str) -> Option<PathBuf> {
         .chain(extra.iter().map(PathBuf::from))
         .map(|d| d.join(&file))
         .find(|p| p.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(bytes: &[u8], max: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        lines(bytes, max, |l| out.push(l));
+        out
+    }
+
+    #[test]
+    fn output_lines_end_at_any_break_and_never_grow_past_the_cap() {
+        assert_eq!(read(b"a\nb\r\nc\rd", 100), ["a", "b", "c", "d"]);
+        assert_eq!(read(b"\n\n  \nready  \n", 100), ["ready"]);
+        // A progress bar redrawn without a line break, then the line the
+        // start waits for.
+        let mut out = "#".repeat(10 * MAX_LINE).into_bytes();
+        out.extend_from_slice(b"\rmodel loaded\n");
+        let got = read(&out, MAX_LINE);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].len(), MAX_LINE);
+        assert_eq!(got[1], "model loaded");
+        // Split anywhere by the reader's buffer: the same lines.
+        let mut long = vec![b'z'; 20_000];
+        long.push(b'\n');
+        long.extend_from_slice(b"tail");
+        assert_eq!(read(&long, 100), ["z".repeat(100), "tail".into()]);
+    }
 }

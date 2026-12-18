@@ -6,6 +6,8 @@ use super::PlannerError;
 
 /// The longest line accepted.
 const MAX_LINE: usize = 16 * 1024 * 1024;
+/// The most data one event may carry, over all its `data` lines.
+const MAX_EVENT: usize = 16 * 1024 * 1024;
 
 /// Splits bytes into lines on LF, CRLF or a lone CR.
 #[derive(Default)]
@@ -143,6 +145,11 @@ impl Sse {
         match field {
             "event" => *event = value.to_string(),
             "data" => {
+                if data.len() + usize::from(*has_data) + value.len() > MAX_EVENT {
+                    return Err(PlannerError::Protocol(format!(
+                        "an event longer than {MAX_EVENT} bytes"
+                    )));
+                }
                 if *has_data {
                     data.push('\n');
                 }
@@ -189,6 +196,33 @@ impl JsonLines {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_event_that_never_ends_is_refused_at_its_cap() {
+        let mut p = Sse::default();
+        let mut out = Vec::new();
+        // Lines well under the line cap, with no blank line to end the
+        // event: its data would grow without end.
+        let line = format!("data: {}\n", "x".repeat(1 << 20));
+        let mut refused = None;
+        for i in 0..(MAX_EVENT >> 20) + 2 {
+            if let Err(e) = p.push(line.as_bytes(), &mut out) {
+                refused = Some((i, e));
+                break;
+            }
+        }
+        let (i, e) = refused.expect("refused");
+        assert!(i >= (MAX_EVENT >> 20) - 1, "refused early, at line {i}");
+        assert!(
+            matches!(e, PlannerError::Protocol(ref m) if m.contains("event longer")),
+            "{e}"
+        );
+        assert!(out.is_empty());
+        // Events under it pass, joined as ever.
+        let mut p = Sse::default();
+        p.push(b"data: a\ndata: b\n\n", &mut out).unwrap();
+        assert_eq!(out[0].data, "a\nb");
+    }
 
     fn events(chunks: &[&[u8]]) -> Vec<Event> {
         let mut p = Sse::default();

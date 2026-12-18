@@ -28,6 +28,10 @@ tempfile = { workspace = true }
 opendive-mcp = { workspace = true }
 
 
+# The daemon socket's owner and its per-user directory.
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+
 # The native session: its backend, and Chromium over DevTools (`--cdp`).
 [target.'cfg(target_os = "macos")'.dependencies]
 opendive-platform-macos = { workspace = true }

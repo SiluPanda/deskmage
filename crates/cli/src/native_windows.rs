@@ -204,6 +204,14 @@ async fn session<T>(opts: NativeOptions, work: Work<T>) -> Result<T, String> {
             ..Default::default()
         },
     });
+    // Ending at once (a second Ctrl-C) leaves no input held, and none can
+    // follow.
+    let _held = crate::signals::on_force({
+        let engine = engine.clone();
+        move || {
+            let _ = engine.kill_switch().panic(AbortCause::Shutdown);
+        }
+    });
     ax.attach(engine.router().clone())
         .map_err(|e| format!("UI Automation events: {e}"))?;
     if let Some(t) = &tabs {
