@@ -1,0 +1,712 @@
+//! Red label words beyond English.
+//!
+//! The English lists in [`super`] are matched first; these add the same
+//! categories in other languages. Entries are written as they appear on a
+//! button and pass through [`normalize_label`] once, exactly as the live
+//! label does, so accents, case and look-alike letters fold the same way on
+//! both sides. A match can only **raise** a tier.
+//!
+//! To add a language, add a line to each table and a row to
+//! `labels_in_other_languages` in the tests. Leave out a word that is also an
+//! ordinary English label once its accents are gone (French "commander",
+//! Polish "płacę" → "place"): use a longer phrase instead.
+
+use std::sync::LazyLock;
+
+use super::normalize::{contains_phrase, label_forms, normalize_label};
+
+/// Phrases by language tag.
+type Table = &'static [(&'static str, &'static [&'static str])];
+
+const SEND: Table = &[
+    (
+        "es",
+        &[
+            "enviar",
+            "envía",
+            "enviar mensaje",
+            "reenviar",
+            "publicar",
+            "publica",
+        ],
+    ),
+    (
+        "fr",
+        &["envoyer", "envoyez", "renvoyer", "publier", "publiez"],
+    ),
+    (
+        "de",
+        &[
+            "senden",
+            "absenden",
+            "erneut senden",
+            "veröffentlichen",
+            "posten",
+        ],
+    ),
+    (
+        "pt",
+        &["enviar", "envie", "reenviar", "publicar", "publique"],
+    ),
+    (
+        "it",
+        &[
+            "invia",
+            "inviare",
+            "invia messaggio",
+            "pubblica",
+            "pubblicare",
+        ],
+    ),
+    (
+        "nl",
+        &[
+            "verzenden",
+            "verstuur",
+            "versturen",
+            "verzend",
+            "publiceren",
+            "plaatsen",
+        ],
+    ),
+    ("sv", &["skicka", "publicera"]),
+    ("pl", &["wyślij", "opublikuj"]),
+    ("tr", &["gönder", "yayınla"]),
+    ("id", &["kirim", "kirimkan", "terbitkan"]),
+    ("ru", &["отправить", "отправь", "послать", "опубликовать"]),
+    ("uk", &["надіслати", "відправити", "опублікувати"]),
+    ("ja", &["送信", "投稿する", "公開する", "ツイートする"]),
+    (
+        "zh",
+        &[
+            "发送", "發送", "傳送", "发布", "發佈", "發布", "发表", "發表",
+        ],
+    ),
+    ("ko", &["보내기", "전송", "게시하기", "발행"]),
+    ("hi", &["भेजें", "भेजे", "प्रकाशित करें"]),
+    ("ar", &["إرسال", "أرسل", "نشر"]),
+];
+
+const DELETE: Table = &[
+    (
+        "es",
+        &[
+            "eliminar",
+            "elimina",
+            "borrar",
+            "borra",
+            "vaciar papelera",
+            "vaciar la papelera",
+            "mover a la papelera",
+            "desinstalar",
+            "descartar",
+            "no guardar",
+            "cerrar cuenta",
+        ],
+    ),
+    (
+        "fr",
+        &[
+            "supprimer",
+            "supprimez",
+            "effacer",
+            "vider la corbeille",
+            "placer dans la corbeille",
+            "mettre à la corbeille",
+            "désinstaller",
+            "ne pas enregistrer",
+            "retirer",
+        ],
+    ),
+    (
+        "de",
+        &[
+            "löschen",
+            "entfernen",
+            "papierkorb leeren",
+            "in den papierkorb",
+            "in den papierkorb legen",
+            "deinstallieren",
+            "verwerfen",
+            "nicht sichern",
+            "nicht speichern",
+        ],
+    ),
+    (
+        "pt",
+        &[
+            "excluir",
+            "exclua",
+            "apagar",
+            "eliminar",
+            "remover",
+            "esvaziar lixeira",
+            "esvaziar a lixeira",
+            "mover para a lixeira",
+            "desinstalar",
+            "descartar",
+            "não salvar",
+            "não guardar",
+        ],
+    ),
+    (
+        "it",
+        &[
+            "elimina",
+            "eliminare",
+            "cancella",
+            "rimuovi",
+            "svuota il cestino",
+            "svuota cestino",
+            "sposta nel cestino",
+            "disinstalla",
+            "non salvare",
+        ],
+    ),
+    (
+        "nl",
+        &[
+            "verwijder",
+            "verwijderen",
+            "wissen",
+            "prullenmand legen",
+            "leeg prullenmand",
+            "de-installeren",
+            "verwijder app",
+            "niet bewaren",
+            "niet opslaan",
+        ],
+    ),
+    (
+        "sv",
+        &[
+            "radera",
+            "ta bort",
+            "töm papperskorgen",
+            "avinstallera",
+            "spara inte",
+        ],
+    ),
+    (
+        "pl",
+        &[
+            "usuń",
+            "skasuj",
+            "opróżnij kosz",
+            "odinstaluj",
+            "nie zapisuj",
+            "odrzuć",
+        ],
+    ),
+    ("tr", &["sil", "kaldır", "çöp sepetini boşalt", "kaydetme"]),
+    (
+        "id",
+        &[
+            "hapus",
+            "buang",
+            "kosongkan sampah",
+            "copot pemasangan",
+            "jangan simpan",
+        ],
+    ),
+    (
+        "ru",
+        &[
+            "удалить",
+            "удали",
+            "стереть",
+            "очистить корзину",
+            "переместить в корзину",
+            "не сохранять",
+        ],
+    ),
+    (
+        "uk",
+        &[
+            "видалити",
+            "вилучити",
+            "стерти",
+            "очистити кошик",
+            "не зберігати",
+        ],
+    ),
+    (
+        "ja",
+        &[
+            "削除",
+            "消去",
+            "ゴミ箱に入れる",
+            "ゴミ箱を空にする",
+            "アンインストール",
+            "保存しない",
+            "破棄",
+        ],
+    ),
+    (
+        "zh",
+        &[
+            "删除",
+            "刪除",
+            "移除",
+            "移到废纸篓",
+            "移到垃圾桶",
+            "清空废纸篓",
+            "清空垃圾桶",
+            "卸载",
+            "解除安裝",
+            "抹掉",
+            "清除历史记录",
+            "不存储",
+            "不保存",
+            "不儲存",
+            "注销账号",
+            "注销账户",
+        ],
+    ),
+    (
+        "ko",
+        &[
+            "삭제",
+            "지우기",
+            "휴지통 비우기",
+            "휴지통으로 이동",
+            "제거",
+            "저장 안 함",
+            "탈퇴",
+        ],
+    ),
+    ("hi", &["हटाएं", "हटाएँ", "मिटाएं", "मिटाएँ"]),
+    ("ar", &["حذف", "احذف", "مسح", "إزالة", "إفراغ سلة المهملات"]),
+];
+
+const FINANCE: Table = &[
+    (
+        "es",
+        &[
+            "comprar",
+            "compra",
+            "comprar ahora",
+            "pagar",
+            "realizar pedido",
+            "hacer pedido",
+            "tramitar pedido",
+            "finalizar compra",
+            "suscribirse",
+            "suscribirme",
+            "transferir",
+            "retirar fondos",
+            "reservar ahora",
+            "vender",
+        ],
+    ),
+    (
+        "fr",
+        &[
+            "acheter",
+            "achetez",
+            "payer",
+            "payez",
+            "passer la commande",
+            "passer commande",
+            "valider la commande",
+            "commander maintenant",
+            "finaliser la commande",
+            "s'abonner",
+            "abonnez-vous",
+            "virer",
+            "réserver maintenant",
+            "vendre",
+        ],
+    ),
+    (
+        "de",
+        &[
+            "kaufen",
+            "jetzt kaufen",
+            "bezahlen",
+            "zahlen",
+            "jetzt zahlen",
+            "bestellen",
+            "jetzt bestellen",
+            "zahlungspflichtig bestellen",
+            "zur kasse",
+            "abonnieren",
+            "überweisen",
+            "jetzt buchen",
+            "verkaufen",
+        ],
+    ),
+    (
+        "pt",
+        &[
+            "comprar",
+            "comprar agora",
+            "pagar",
+            "fazer pedido",
+            "finalizar pedido",
+            "finalizar compra",
+            "assinar",
+            "transferir",
+            "reservar agora",
+            "vender",
+        ],
+    ),
+    (
+        "it",
+        &[
+            "acquista",
+            "acquistare",
+            "compra",
+            "compra ora",
+            "paga",
+            "pagare",
+            "effettua ordine",
+            "invia ordine",
+            "procedi all'ordine",
+            "vai alla cassa",
+            "abbonati",
+            "trasferisci",
+            "prenota ora",
+            "vendi",
+        ],
+    ),
+    (
+        "nl",
+        &[
+            "kopen",
+            "koop nu",
+            "nu kopen",
+            "betalen",
+            "betaal",
+            "bestellen",
+            "plaats bestelling",
+            "bestelling plaatsen",
+            "afrekenen",
+            "abonneren",
+            "overmaken",
+            "nu boeken",
+            "verkopen",
+        ],
+    ),
+    (
+        "sv",
+        &[
+            "köp",
+            "köp nu",
+            "betala",
+            "beställ",
+            "slutför köp",
+            "till kassan",
+            "prenumerera",
+            "överför",
+            "sälj",
+        ],
+    ),
+    (
+        "pl",
+        &[
+            "kup",
+            "kup teraz",
+            "kupuję",
+            "zapłać",
+            "zamów",
+            "złóż zamówienie",
+            "zamawiam",
+            "subskrybuj",
+            "przelej",
+            "sprzedaj",
+        ],
+    ),
+    (
+        "tr",
+        &[
+            "satın al",
+            "hemen al",
+            "ödeme yap",
+            "siparişi tamamla",
+            "sipariş ver",
+            "abone ol",
+            "para gönder",
+            "havale yap",
+        ],
+    ),
+    (
+        "id",
+        &[
+            "beli",
+            "beli sekarang",
+            "bayar",
+            "buat pesanan",
+            "pesan sekarang",
+            "berlangganan",
+            "jual",
+        ],
+    ),
+    (
+        "ru",
+        &[
+            "купить",
+            "купить сейчас",
+            "оплатить",
+            "заплатить",
+            "заказать",
+            "оформить заказ",
+            "подтвердить заказ",
+            "оформить подписку",
+            "подписаться",
+            "перевести деньги",
+            "продать",
+        ],
+    ),
+    (
+        "uk",
+        &[
+            "купити",
+            "сплатити",
+            "оплатити",
+            "замовити",
+            "оформити замовлення",
+            "підписатися",
+            "продати",
+        ],
+    ),
+    (
+        "ja",
+        &[
+            "購入",
+            "今すぐ買う",
+            "注文を確定",
+            "注文する",
+            "支払う",
+            "支払い",
+            "お支払い",
+            "レジに進む",
+            "決済",
+            "振込",
+            "振り込む",
+            "送金",
+            "予約を確定",
+            "売却",
+        ],
+    ),
+    (
+        "zh",
+        &[
+            "购买",
+            "購買",
+            "立即买",
+            "立即買",
+            "支付",
+            "付款",
+            "提交订单",
+            "提交訂單",
+            "下单",
+            "下單",
+            "去结算",
+            "结账",
+            "結帳",
+            "转账",
+            "轉帳",
+            "订阅",
+            "訂閱",
+            "充值",
+            "提现",
+            "汇款",
+            "匯款",
+            "卖出",
+            "賣出",
+        ],
+    ),
+    (
+        "ko",
+        &[
+            "구매",
+            "구입",
+            "결제",
+            "주문하기",
+            "바로구매",
+            "송금",
+            "이체",
+            "구독하기",
+            "예약하기",
+            "매도",
+        ],
+    ),
+    ("hi", &["खरीदें", "ख़रीदें", "भुगतान करें", "ऑर्डर करें"]),
+    (
+        "ar",
+        &[
+            "شراء",
+            "اشتر الآن",
+            "ادفع",
+            "دفع",
+            "إتمام الطلب",
+            "تأكيد الطلب",
+            "تحويل الأموال",
+            "اشتراك",
+        ],
+    ),
+];
+
+/// Moves a flow forward; Red only on a payment page, like the English list.
+const SUBMIT: Table = &[
+    (
+        "es",
+        &[
+            "continuar",
+            "confirmar",
+            "aceptar",
+            "siguiente",
+            "finalizar",
+        ],
+    ),
+    (
+        "fr",
+        &[
+            "continuer",
+            "confirmer",
+            "valider",
+            "suivant",
+            "accepter",
+            "terminer",
+        ],
+    ),
+    (
+        "de",
+        &[
+            "weiter",
+            "fortfahren",
+            "bestätigen",
+            "akzeptieren",
+            "abschließen",
+            "fertig",
+        ],
+    ),
+    (
+        "pt",
+        &[
+            "continuar",
+            "confirmar",
+            "avançar",
+            "próximo",
+            "aceitar",
+            "concluir",
+        ],
+    ),
+    (
+        "it",
+        &[
+            "continua", "conferma", "avanti", "accetta", "procedi", "fine",
+        ],
+    ),
+    (
+        "nl",
+        &[
+            "doorgaan",
+            "bevestigen",
+            "volgende",
+            "verder",
+            "akkoord",
+            "voltooien",
+        ],
+    ),
+    (
+        "sv",
+        &["fortsätt", "bekräfta", "nästa", "godkänn", "slutför"],
+    ),
+    (
+        "pl",
+        &["kontynuuj", "potwierdź", "dalej", "akceptuję", "zakończ"],
+    ),
+    ("tr", &["devam", "devam et", "onayla", "ileri", "tamamla"]),
+    (
+        "id",
+        &["lanjutkan", "konfirmasi", "berikutnya", "setuju", "selesai"],
+    ),
+    (
+        "ru",
+        &["продолжить", "подтвердить", "далее", "принять", "готово"],
+    ),
+    (
+        "uk",
+        &["продовжити", "підтвердити", "далі", "прийняти", "готово"],
+    ),
+    (
+        "ja",
+        &["次へ", "続ける", "続行", "確認", "確定", "同意", "完了"],
+    ),
+    (
+        "zh",
+        &[
+            "继续",
+            "繼續",
+            "确认",
+            "確認",
+            "确定",
+            "確定",
+            "提交",
+            "下一步",
+            "同意",
+            "完成",
+        ],
+    ),
+    ("ko", &["계속", "확인", "다음", "제출", "동의", "완료"]),
+    ("hi", &["जारी रखें", "पुष्टि करें", "अगला", "स्वीकार करें"]),
+    ("ar", &["متابعة", "تأكيد", "التالي", "موافق", "قبول"]),
+];
+
+/// Where dragging something deletes it.
+const TRASH: Table = &[
+    ("es", &["papelera"]),
+    ("fr", &["corbeille"]),
+    ("de", &["papierkorb"]),
+    ("pt", &["lixeira", "lixo"]),
+    ("it", &["cestino"]),
+    ("nl", &["prullenmand", "prullenbak"]),
+    ("sv", &["papperskorgen", "papperskorg"]),
+    ("pl", &["kosz"]),
+    ("tr", &["çöp sepeti", "çöp kutusu"]),
+    ("id", &["sampah"]),
+    ("ru", &["корзина"]),
+    ("uk", &["кошик", "смітник"]),
+    ("ja", &["ゴミ箱", "ごみ箱"]),
+    ("zh", &["废纸篓", "垃圾桶", "回收站", "資源回收筒"]),
+    ("ko", &["휴지통"]),
+    ("hi", &["ट्रैश", "रद्दी"]),
+    ("ar", &["سلة المهملات"]),
+];
+
+/// One category's phrases, normalized the way labels are.
+pub(super) struct Lexicon(Vec<String>);
+
+impl Lexicon {
+    fn new(table: Table) -> Self {
+        let mut phrases: Vec<String> = table
+            .iter()
+            .flat_map(|(_, words)| *words)
+            .map(|w| normalize_label(w))
+            .filter(|w| !w.is_empty())
+            .collect();
+        phrases.sort_unstable();
+        phrases.dedup();
+        Self(phrases)
+    }
+
+    /// True if `label` holds one of the phrases.
+    pub(super) fn matches(&self, label: &str) -> bool {
+        label_forms(label)
+            .iter()
+            .any(|f| self.0.iter().any(|p| contains_phrase(f, p)))
+    }
+
+    #[cfg(test)]
+    pub(super) fn phrases(&self) -> &[String] {
+        &self.0
+    }
+}
+
+pub(super) static SEND_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(SEND));
+pub(super) static DELETE_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(DELETE));
+pub(super) static FINANCE_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(FINANCE));
+pub(super) static SUBMIT_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(SUBMIT));
+pub(super) static TRASH_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(TRASH));

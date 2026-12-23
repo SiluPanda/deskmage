@@ -16,6 +16,7 @@
 //!   exact action ([`crate::gate`]): sending messages, deleting data,
 //!   payments, credential entry, system settings, destructive shell commands.
 
+mod lexicon;
 pub mod normalize;
 pub mod shell;
 mod tools;
@@ -988,9 +989,10 @@ impl Firewall {
             Action::Drag { .. } => {
                 v.add(RiskTier::Yellow, "drag", "");
                 if let Some(t) = ctx.drop_target
-                    && t.labels()
-                        .iter()
-                        .any(|l| any_phrase(l, &["trash", "bin", "delete"]))
+                    && t.labels().iter().any(|l| {
+                        any_phrase(l, &["trash", "bin", "delete"])
+                            || lexicon::TRASH_LABELS.matches(l)
+                    })
                 {
                     v.add(
                         RiskTier::Red,
@@ -1030,13 +1032,13 @@ impl Firewall {
     }
 
     fn red_label(&self, label: &str, cats: &AppCategories, v: &mut Verdict) {
-        if any_phrase(label, SEND_WORDS) {
+        if any_phrase(label, SEND_WORDS) || lexicon::SEND_LABELS.matches(label) {
             v.add(RiskTier::Red, "send_message", format!("{label:?}"));
         }
-        if any_phrase(label, DELETE_WORDS) {
+        if any_phrase(label, DELETE_WORDS) || lexicon::DELETE_LABELS.matches(label) {
             v.add(RiskTier::Red, "delete_data", format!("{label:?}"));
         }
-        if any_phrase(label, FINANCE_WORDS) {
+        if any_phrase(label, FINANCE_WORDS) || lexicon::FINANCE_LABELS.matches(label) {
             v.add(RiskTier::Red, "financial", format!("{label:?}"));
         }
         if any_phrase(label, ALWAYS_RED_SECURITY_WORDS) {
@@ -1051,7 +1053,9 @@ impl Firewall {
                 format!("{label:?} in a system prompt"),
             );
         }
-        if cats.finance && any_phrase(label, SUBMIT_WORDS) {
+        if cats.finance
+            && (any_phrase(label, SUBMIT_WORDS) || lexicon::SUBMIT_LABELS.matches(label))
+        {
             v.add(
                 RiskTier::Red,
                 "financial",

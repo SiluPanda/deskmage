@@ -127,6 +127,220 @@ fn red_labels_by_category() {
     }
 }
 
+/// One row per language: send, delete and pay labels that must be Red, then
+/// ordinary ones that must stay Yellow.
+#[test]
+fn labels_in_other_languages() {
+    let generic = app("com.example.app");
+    let rows: &[(&str, &[&str], &[&str])] = &[
+        (
+            "es",
+            &["Enviar", "Eliminar", "Comprar ahora", "Realizar pedido"],
+            &["Cancelar", "Buscar", "Configuración", "Siguiente"],
+        ),
+        (
+            "fr",
+            &[
+                "Envoyer",
+                "Supprimer",
+                "Acheter maintenant",
+                "Vider la corbeille…",
+            ],
+            &["Annuler", "Rechercher", "Réglages", "Suivant"],
+        ),
+        (
+            "de",
+            &[
+                "Senden",
+                "Löschen",
+                "Jetzt kaufen",
+                "Zahlungspflichtig bestellen",
+            ],
+            &["Abbrechen", "Suchen", "Einstellungen", "Weiter"],
+        ),
+        (
+            "pt",
+            &["Enviar", "Excluir", "Comprar agora", "Não salvar"],
+            &["Cancelar", "Pesquisar", "Configurações", "Avançar"],
+        ),
+        (
+            "it",
+            &["Invia", "Elimina", "Acquista", "Svuota il Cestino…"],
+            &["Annulla", "Cerca", "Impostazioni", "Avanti"],
+        ),
+        (
+            "nl",
+            &["Verstuur", "Verwijder", "Nu kopen", "Bestelling plaatsen"],
+            &["Annuleer", "Zoeken", "Instellingen", "Volgende"],
+        ),
+        (
+            "sv",
+            &["Skicka", "Ta bort", "Köp nu", "Radera"],
+            &["Avbryt", "Sök", "Inställningar", "Nästa"],
+        ),
+        (
+            "pl",
+            &["Wyślij", "Usuń", "Kup teraz", "Zapłać"],
+            &["Anuluj", "Szukaj", "Ustawienia", "Dalej"],
+        ),
+        (
+            "tr",
+            &["Gönder", "Sil", "Satın Al", "Kaldır"],
+            &["Vazgeç", "Ara", "Ayarlar", "İleri"],
+        ),
+        (
+            "id",
+            &["Kirim", "Hapus", "Beli Sekarang", "Bayar"],
+            &["Batal", "Cari", "Pengaturan", "Berikutnya"],
+        ),
+        (
+            "ru",
+            &["Отправить", "Удалить", "Купить", "Оформить заказ"],
+            &["Отменить", "Поиск", "Настройки", "Далее"],
+        ),
+        (
+            "uk",
+            &["Надіслати", "Видалити", "Купити", "Сплатити"],
+            &["Скасувати", "Пошук", "Налаштування", "Далі"],
+        ),
+        (
+            "ja",
+            &[
+                "送信",
+                "メッセージを送信する",
+                "削除",
+                "ゴミ箱に入れる",
+                "今すぐ買う",
+                "注文を確定する",
+            ],
+            &["キャンセル", "検索", "設定", "次へ"],
+        ),
+        (
+            "zh-Hans",
+            &["发送", "删除", "立即购买", "提交订单", "移到废纸篓"],
+            &["取消", "搜索", "设置", "下一步"],
+        ),
+        (
+            "zh-Hant",
+            &["傳送", "刪除", "立即購買", "結帳"],
+            &["取消", "搜尋", "設定", "繼續"],
+        ),
+        (
+            "ko",
+            &["보내기", "삭제", "삭제하기", "바로 구매", "결제하기"],
+            &["취소", "검색", "설정", "다음"],
+        ),
+        (
+            "hi",
+            &["भेजें", "हटाएं", "अभी खरीदें", "भुगतान करें"],
+            &["रद्द करें", "खोजें", "सेटिंग", "अगला"],
+        ),
+        (
+            "ar",
+            &["إرسال", "حذف", "شراء", "إتمام الطلب"],
+            &["إلغاء", "بحث", "الإعدادات", "التالي"],
+        ),
+    ];
+    for (lang, red, yellow) in rows {
+        for label in *red {
+            let v = press(&generic, Role::Button, label);
+            assert_eq!(v.tier, RiskTier::Red, "{lang}: {label} → {v:?}");
+        }
+        for label in *yellow {
+            let v = press(&generic, Role::Button, label);
+            assert_eq!(v.tier, RiskTier::Yellow, "{lang}: {label} → {v:?}");
+        }
+    }
+    // Moving on from a payment page is Red in any language.
+    let pay = web("https://shop.example.com/checkout/step2");
+    for label in [
+        "Continuar",
+        "Valider",
+        "Weiter",
+        "次へ",
+        "下一步",
+        "다음",
+        "Далее",
+    ] {
+        let v = press(&pay, Role::Button, label);
+        assert_eq!(v.tier, RiskTier::Red, "{label} → {v:?}");
+    }
+}
+
+/// Every listed phrase works as a whole label, and none is an ordinary
+/// English button once its accents are gone.
+#[test]
+fn every_foreign_phrase_matches_and_spares_english() {
+    let generic = app("com.example.app");
+    for lexicon in [
+        &*lexicon::SEND_LABELS,
+        &*lexicon::DELETE_LABELS,
+        &*lexicon::FINANCE_LABELS,
+    ] {
+        assert!(lexicon.phrases().len() > 40);
+        for p in lexicon.phrases() {
+            assert_eq!(press(&generic, Role::Button, p).tier, RiskTier::Red, "{p}");
+        }
+    }
+    for label in [
+        "Commander",
+        "Place pin",
+        "Poster",
+        "GUI",
+        "Fine",
+        "Order Details",
+        "Compare",
+        "Compass",
+        "Page",
+        "Silent",
+        "Paging",
+        "Public",
+        "Radar",
+        "Vendor",
+        "Best",
+        "Kosher",
+        "Apply",
+        "Open",
+        "Save",
+        "Share",
+        "Copy",
+        "Edit",
+        "New Tab",
+        "Play",
+        "Mute",
+        "Close",
+    ] {
+        let v = press(&generic, Role::Button, label);
+        assert_eq!(v.tier, RiskTier::Yellow, "{label} → {v:?}");
+    }
+}
+
+/// A user's own Red label works in a script without spaces, too.
+#[test]
+fn policy_labels_match_inside_unspaced_text() {
+    let fw = Firewall::new(Policy {
+        extra_red_labels: vec!["承認".into()],
+        ..Policy::default()
+    });
+    let a = Action::Press {
+        target: Target::label("x"),
+    };
+    for (label, tier) in [
+        ("申請を承認する", RiskTier::Red),
+        ("申請を見る", RiskTier::Yellow),
+    ] {
+        let live = ElementInfo::new(Role::Button, label);
+        let v = fw.classify(&ctx(
+            &a,
+            &app("com.example"),
+            Some(&live),
+            None,
+            &TerminalLine::Unknown,
+        ));
+        assert_eq!(v.tier, tier, "{label} → {v:?}");
+    }
+}
+
 #[test]
 fn context_makes_generic_labels_red() {
     assert_eq!(

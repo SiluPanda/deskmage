@@ -191,7 +191,9 @@ pub fn label_forms(s: &str) -> Vec<String> {
 /// True if `phrase` (already normalized, space-separated words) occurs in
 /// `normalized` on word boundaries. Words are also matched with their
 /// letters run together ("s e n d", "send-now" → "send now"), which defeats
-/// spacing obfuscation.
+/// spacing obfuscation. A phrase in a script written without spaces between
+/// words (Chinese, Japanese; Korean, which adds endings to a word) is found
+/// anywhere in the label.
 pub fn contains_phrase(normalized: &str, phrase: &str) -> bool {
     if normalized.is_empty() || phrase.is_empty() {
         return false;
@@ -214,7 +216,20 @@ pub fn contains_phrase(normalized: &str, phrase: &str) -> bool {
             run.clear();
         }
     }
-    false
+    joined_phrase.chars().any(is_unspaced_script) && words.concat().contains(&joined_phrase)
+}
+
+/// Letters of scripts whose words are not set apart by spaces, as they are
+/// after NFKD: Han, kana, and the jamo that Hangul syllables decompose into.
+fn is_unspaced_script(c: char) -> bool {
+    matches!(c as u32,
+        0x1100..=0x11FF
+        | 0x3005..=0x3007
+        | 0x3040..=0x30FF
+        | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF
+        | 0xF900..=0xFAFF
+        | 0x20000..=0x3FFFF)
 }
 
 #[cfg(test)]

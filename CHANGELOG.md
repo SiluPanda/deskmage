@@ -8,6 +8,9 @@ All notable changes to `opendive` are documented in this file.
   Windows (x86_64), with a `SHA256SUMS` file. A pushed `v*` tag builds and publishes them.
 - `scripts/install.sh`: a one-line install for macOS and Linux that checks the download
   against `SHA256SUMS` first and needs no sudo.
+- The Risk Firewall reads button labels in 17 more languages, so "Acheter maintenant",
+  "Löschen" and "送信" wait for a person as "Buy now", "Delete" and "Send" do. Your own
+  `extra_red_labels` now match inside Chinese, Japanese and Korean text too.
 - A shorter README introduction, and install steps that no longer start with a compiler.
 
 ## [0.1.0] — 2026-12-17

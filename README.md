@@ -36,7 +36,7 @@ opendive demo
 ## Why opendive?
 
 - **It remembers how.** Ask for a task once and a model works it out. Ask again and the saved playbook runs with new values, **0 model calls and 0 tokens**. If the screen has changed, it stops and hands the task back to the model.
-- **It can't approve its own risky clicks.** Code sorts every step into Green, Yellow or Red before it runs. Buttons that send, delete or buy are Red, and wait for a person. An agent has no way to say yes. The label rules are English-only for now; an [optional decision model](#a-second-opinion-in-one-pass) checks the rest.
+- **It can't approve its own risky clicks.** Code sorts every step into Green, Yellow or Red before it runs. Buttons that send, delete or buy are Red, and wait for a person. An agent has no way to say yes. The rules read button labels in 18 languages, and an [optional decision model](#a-second-opinion-in-one-pass) double-checks the rest.
 - **It uses what the OS already knows.** opendive reads the accessibility tree and Chrome DevTools before it looks at pixels. A semantic click takes 10.9 ms (p50, Apple M4).
 - **You stay in charge.** Press Esc twice to stop everything. Move your mouse and it lets go. Password fields are blacked out before a screenshot leaves the capture layer.
 - **Bring your own model or agent.** Anthropic, OpenAI, Gemini, Ollama or any OpenAI-compatible server. Claude Code, Codex, Cursor and other agents connect over MCP.
@@ -421,6 +421,10 @@ breaks.
 - **An agent cannot approve its own Red steps.** The protocol has no approve message.
 - **Look-alike labels are caught.** Labels are Unicode-normalised (NFKD) before
   matching, so tricks like `Sénd` are still recognised.
+- **Labels are read in 18 languages.** Beyond English: Arabic, Chinese, Dutch, French,
+  German, Hindi, Indonesian, Italian, Japanese, Korean, Polish, Portuguese, Russian,
+  Spanish, Swedish, Turkish and Ukrainian. Native speakers have not reviewed the
+  [word lists](crates/core/src/firewall/lexicon.rs) yet: corrections are welcome.
 
 **Acting on the right thing**
 
