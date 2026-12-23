@@ -1,8 +1,8 @@
 <div align="center">
   <img src="scripts/opendive.svg" alt="opendive logo" width="84" height="84" />
   <h1>opendive</h1>
-  <p><strong>An open-source alternative to OpenAI Skydive that learns a task once, then replays it with no model.</strong></p>
-  <p>Works with any model. Written in Rust, about 9 MB to download. macOS today, Linux and Windows in preview.</p>
+  <p><strong>An open-source alternative to OpenAI Skydive that runs on your own computer.</strong></p>
+  <p>Use a local model, a cloud model, or just the built-in rules. Written in Rust, about 9 MB to download. macOS today, Linux and Windows in preview.</p>
 
   <p>
     <a href="https://github.com/SiluPanda/opendive/actions/workflows/ci.yml"><img src="https://github.com/SiluPanda/opendive/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
@@ -21,7 +21,7 @@
 </div>
 
 <p align="center">
-  <img src="docs/assets/demo.gif" alt="opendive demo: instant commands, the risk firewall, a playbook replayed with no model, and aim checks" width="900" />
+  <img src="docs/assets/demo.gif" alt="opendive demo: instant commands, the risk firewall, a saved task repeated with new values, and aim checks" width="900" />
 </p>
 
 <p align="center">
@@ -35,13 +35,16 @@ opendive demo
 
 ## Why opendive?
 
-- **It remembers how.** Ask for a task once and a model works it out. Ask again and the saved playbook runs with new values, **0 model calls and 0 tokens**. If the screen has changed, it stops and hands the task back to the model.
+- **You choose the brain.** Use a local model through Ollama or any OpenAI-compatible server, or a cloud one from Anthropic, OpenAI or Google. Claude Code, Codex, Cursor and other agents connect over MCP.
+- **Or skip the model.** Built-in rules handle everyday commands such as "new tab", "scroll down" and "open github.com", and repeat any task you have saved.
+- **It learns your tasks.** The first time, a model works out the steps, and opendive can save them. Next time it repeats them with new values. If the screen has changed, it goes back to the model.
 - **It can't approve its own risky clicks.** Code sorts every step into Green, Yellow or Red before it runs. Buttons that send, delete or buy are Red, and wait for a person. An agent has no way to say yes. The rules read button labels in 18 languages, and an [optional decision model](#a-second-opinion-in-one-pass) double-checks the rest.
 - **It uses what the OS already knows.** opendive reads the accessibility tree and Chrome DevTools before it looks at pixels. A semantic click takes 10.9 ms (p50, Apple M4).
 - **You stay in charge.** Press Esc twice to stop everything. Move your mouse and it lets go. Password fields are blacked out before a screenshot leaves the capture layer.
-- **Bring your own model or agent.** Anthropic, OpenAI, Gemini, Ollama or any OpenAI-compatible server. Claude Code, Codex, Cursor and other agents connect over MCP.
 
 > **Where it stands.** macOS on Apple Silicon is tested on a real Mac. The Linux and Windows builds pass their tests, but **have not run on a real desktop yet**. If you try one, please [tell us how it went](https://github.com/SiluPanda/opendive/issues).
+
+> **Where it's going.** The goal is one small model, fine-tuned for desktop work, that runs on your computer and can do what Skydive does. It will be optional, and it isn't out yet. Today you connect a model you choose, and voice still needs a cloud one.
 
 ## Use opendive with Your AI Agent
 

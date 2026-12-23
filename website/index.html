@@ -4,9 +4,9 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>opendive: open-source alternative to OpenAI Skydive</title>
-  <meta name="description" content="An open-source alternative to OpenAI Skydive that learns a task once, then replays it with no model. Any model, written in Rust, and it cannot approve its own risky clicks." />
+  <meta name="description" content="An open-source alternative to OpenAI Skydive that runs on your own computer. Use a local model, a cloud model, or just the built-in rules. It cannot approve its own risky clicks." />
   <meta property="og:title" content="opendive: open-source alternative to OpenAI Skydive" />
-  <meta property="og:description" content="Learns a task once, then replays it with 0 model calls. Any model, written in Rust." />
+  <meta property="og:description" content="Runs on your own computer, with a local model, a cloud model, or just the built-in rules." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://silupanda.github.io/opendive/" />
   <meta property="og:image" content="https://silupanda.github.io/opendive/assets/social.png" />
@@ -48,13 +48,13 @@
           <span>Open source · MIT or Apache-2.0 · macOS, with Linux and Windows in preview</span>
         </div>
         <h1>
-          Teach it once.<br />
-          <span class="gradient-text">It replays with no model.</span>
+          Tell your computer what to do.<br />
+          <span class="gradient-text">It does the clicking.</span>
         </h1>
         <p class="hero-sub">
-          opendive is an open-source alternative to OpenAI Skydive. A model works out a task the
-          first time. After that it runs from memory, with 0 model calls. It works with any model,
-          and it cannot approve its own risky clicks.
+          opendive is an open-source alternative to OpenAI Skydive that runs on your own computer.
+          Use a local model, a cloud model, or just the built-in rules. It cannot approve its own
+          risky clicks.
         </p>
         <div class="hero-ctas">
           <a class="btn btn-primary" href="#install">Install</a>
@@ -277,17 +277,17 @@ args = ["mcp"]</pre>
             <div class="tier-tag">TIER 0 · INSTANT</div>
             <div class="tier-body">
               <h3>Deterministic Local Command Grammar</h3>
-              <p>33 command families (<code>scroll down a lot</code>, <code>new tab</code>, <code>open github.com</code>, <code>press cmd+shift+t</code>) parsed locally with zero model calls and voice deduplication.</p>
+              <p>33 command families (<code>scroll down a lot</code>, <code>new tab</code>, <code>open github.com</code>, <code>press cmd+shift+t</code>) carried out by built-in rules on your machine, with voice deduplication.</p>
             </div>
-            <div class="tier-speed">0.5 µs parse<br />0 tokens</div>
+            <div class="tier-speed">0.5 µs parse<br />built-in rules</div>
           </div>
           <div class="tier-row">
             <div class="tier-tag">TIER 1 · MEMORY</div>
             <div class="tier-body">
               <h3>Compiled Playbooks &amp; Sandboxed Shadow Tools</h3>
-              <p>Replay learned parameterized workflows with zero model calls (auto-healing on UI drift), or execute bulk file/CSV/JSON/sandboxed-shell ops directly inside the workspace with atomic undo.</p>
+              <p>Repeat tasks you have saved, with new values (they heal themselves when the UI drifts), or execute bulk file/CSV/JSON/sandboxed-shell ops directly inside the workspace with atomic undo.</p>
             </div>
-            <div class="tier-speed">6.8×–9× faster<br />0 model calls</div>
+            <div class="tier-speed">6.8×–9× faster<br />saved tasks</div>
           </div>
           <div class="tier-row">
             <div class="tier-tag">TIER 2 · SEMANTIC</div>

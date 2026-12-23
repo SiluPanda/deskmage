@@ -8,13 +8,13 @@
   </g>
   <g font-family="Helvetica, Arial, sans-serif" fill="#f1f5f9">
     <text x="194" y="132" font-size="44" font-weight="700">opendive</text>
-    <text x="88" y="286" font-size="84" font-weight="700">Teach it once.</text>
-    <text x="88" y="382" font-size="84" font-weight="700" fill="#38bdf8">It replays with no model.</text>
-    <text x="88" y="470" font-size="34" fill="#94a3b8">The open-source alternative to OpenAI Skydive. Any model.</text>
+    <text x="88" y="286" font-size="84" font-weight="700">Tell your computer</text>
+    <text x="88" y="382" font-size="84" font-weight="700" fill="#38bdf8">what to do.</text>
+    <text x="88" y="470" font-size="34" fill="#94a3b8">The open-source alternative to OpenAI Skydive.</text>
   </g>
   <g font-family="Menlo, Consolas, monospace" font-size="26">
-    <rect x="88" y="522" width="700" height="62" rx="12" fill="#10192e"/>
+    <rect x="88" y="522" width="866" height="62" rx="12" fill="#10192e"/>
     <text x="114" y="562" fill="#10b981">✓</text>
-    <text x="146" y="562" fill="#f1f5f9">second run: 0 model calls · 0 tokens</text>
+    <text x="146" y="562" fill="#f1f5f9">local model · cloud model · or just built-in rules</text>
   </g>
 </svg>
