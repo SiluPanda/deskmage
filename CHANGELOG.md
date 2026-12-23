@@ -2,6 +2,14 @@
 
 All notable changes to `opendive` are documented in this file.
 
+## [0.1.1]
+
+- Releases now carry ready-to-run packages for macOS (Apple Silicon), Linux (x86_64) and
+  Windows (x86_64), with a `SHA256SUMS` file. A pushed `v*` tag builds and publishes them.
+- `scripts/install.sh`: a one-line install for macOS and Linux that checks the download
+  against `SHA256SUMS` first and needs no sudo.
+- A shorter README introduction, and install steps that no longer start with a compiler.
+
 ## [0.1.0] — 2026-12-17
 
 Initial open-source release implementing Phases 0–4 of [PLAN.md](PLAN.md):

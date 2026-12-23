@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.94.1"
@@ -13,16 +13,16 @@ repository = "https://github.com/SiluPanda/opendive"
 [workspace.dependencies]
 # Internal crates are listed once a member depends on them (the Windows
 # backend joins with its CLI wiring).
-opendive-core = { path = "crates/core", version = "0.1.0" }
-opendive-brain = { path = "crates/brain", version = "0.1.0" }
+opendive-core = { path = "crates/core", version = "0.1.1" }
+opendive-brain = { path = "crates/brain", version = "0.1.1" }
 # Without default features: opendive-cli wants the simulator, not the
 # Phase 3 scenarios and the testkit they need.
-opendive-bench = { path = "crates/bench", version = "0.1.0", default-features = false }
-opendive-platform-macos = { path = "crates/platform-macos", version = "0.1.0" }
-opendive-platform-linux = { path = "crates/platform-linux", version = "0.1.0" }
-opendive-platform-win = { path = "crates/platform-win", version = "0.1.0" }
-opendive-cdp = { path = "crates/cdp", version = "0.1.0" }
-opendive-mcp = { path = "crates/mcp", version = "0.1.0" }
+opendive-bench = { path = "crates/bench", version = "0.1.1", default-features = false }
+opendive-platform-macos = { path = "crates/platform-macos", version = "0.1.1" }
+opendive-platform-linux = { path = "crates/platform-linux", version = "0.1.1" }
+opendive-platform-win = { path = "crates/platform-win", version = "0.1.1" }
+opendive-cdp = { path = "crates/cdp", version = "0.1.1" }
+opendive-mcp = { path = "crates/mcp", version = "0.1.1" }
 
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"

@@ -1,62 +1,47 @@
 <div align="center">
   <img src="scripts/opendive.svg" alt="opendive logo" width="84" height="84" />
   <h1>opendive</h1>
-  <p><strong>A fast, local, open-source runtime for agents that use your computer — macOS first, with native Linux and Windows backends.</strong></p>
+  <p><strong>An open-source alternative to OpenAI Skydive that learns a task once, then replays it with no model.</strong></p>
+  <p>Works with any model. Written in Rust, about 9 MB to download. macOS today, Linux and Windows in preview.</p>
 
   <p>
     <a href="https://github.com/SiluPanda/opendive/actions/workflows/ci.yml"><img src="https://github.com/SiluPanda/opendive/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <a href="https://github.com/SiluPanda/opendive/releases/latest"><img src="https://img.shields.io/github/v/release/SiluPanda/opendive?label=download" alt="Latest release" /></a>
     <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0" /></a>
-    <img src="https://img.shields.io/badge/rust-1.94.1%2B-orange.svg" alt="Rust 1.94.1+" />
-    <img src="https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-lightgrey.svg" alt="Platforms: macOS, Linux, Windows" />
-    <a href="PROTOCOL.md"><img src="https://img.shields.io/badge/protocol-v1.1-informational.svg" alt="Protocol v1.1" /></a>
   </p>
 
   <p>
-    <a href="https://silupanda.github.io/opendive"><strong>Homepage</strong></a> ·
-    <a href="#use-opendive-with-your-ai-agent"><strong>Agent Setup</strong></a> ·
-    <a href="#quick-start">Quick Start</a> ·
-    <a href="#what-works-today">Architecture</a> ·
+    <a href="#install">Install</a> ·
+    <a href="#use-opendive-with-your-ai-agent">Connect your agent</a> ·
+    <a href="#safety-is-code-not-a-prompt">Safety</a> ·
     <a href="BENCHMARKS.md">Benchmarks</a> ·
-    <a href="PLATFORMS.md">Platforms</a> ·
     <a href="PROTOCOL.md">Protocol</a> ·
-    <a href="docs/AGENTS.md">Agent Guide</a> ·
-    <a href="CONTRIBUTING.md">Contributing</a> ·
-    <a href="SECURITY.md">Security</a>
+    <a href="https://silupanda.github.io/opendive">Homepage</a>
   </p>
 </div>
 
 <p align="center">
-  <img src="docs/assets/demo.gif" alt="opendive demo — instant commands, risk firewall, muscle memory playbooks, shadow tools, aim verification, and 6-clock telemetry" width="900" />
+  <img src="docs/assets/demo.gif" alt="opendive demo: instant commands, the risk firewall, a playbook replayed with no model, and aim checks" width="900" />
 </p>
 
 <p align="center">
-  <sub>Real terminal recording of <code>opendive demo</code> — zero API key, zero permissions, 100% real Rust engine.</sub>
+  <sub><code>opendive demo</code>, recorded in a terminal. It runs on a simulated desktop, so it needs no API key and no permission.</sub>
 </p>
 
----
+```sh
+curl -fsSL https://raw.githubusercontent.com/SiluPanda/opendive/main/scripts/install.sh | sh
+opendive demo
+```
 
-An agent (a voice assistant, an LLM planner, an MCP client) asks `opendive` what is on
-screen and gets a compact list of elements, each bound to a snapshot token like `s12:4`.
-It then streams a **micro-batch** of actions:
+## Why opendive?
 
-- focus the search field;
-- type;
-- press Return;
-- wait until the UI reacts (event-driven — zero blind sleeps).
+- **It remembers how.** Ask for a task once and a model works it out. Ask again and the saved playbook runs with new values, **0 model calls and 0 tokens**. If the screen has changed, it stops and hands the task back to the model.
+- **It can't approve its own risky clicks.** Code sorts every step into Green, Yellow or Red before it runs. Buttons that send, delete or buy are Red, and wait for a person. An agent has no way to say yes. The label rules are English-only for now; an [optional decision model](#a-second-opinion-in-one-pass) checks the rest.
+- **It uses what the OS already knows.** opendive reads the accessibility tree and Chrome DevTools before it looks at pixels. A semantic click takes 10.9 ms (p50, Apple M4).
+- **You stay in charge.** Press Esc twice to stop everything. Move your mouse and it lets go. Password fields are blacked out before a screenshot leaves the capture layer.
+- **Bring your own model or agent.** Anthropic, OpenAI, Gemini, Ollama or any OpenAI-compatible server. Claude Code, Codex, Cursor and other agents connect over MCP.
 
-`opendive` resolves every target against live state and classifies every step through a
-**deterministic Rust risk firewall** before executing the whole batch without a model round
-trip per step, reporting each step as it finishes.
-
-It is a single compiled **Rust** workspace plus a thin native **Swift 6.3** bridge for macOS
-APIs. **No Python, no Electron.**
-
-### Why opendive?
-
-- **5-Tier Cascading Execution:** Instant local command grammar (`<1 ms`) → Compiled Playbooks ("muscle memory", `0` model calls) & workspace-jailed Shadow Tools (`9–11×` faster than GUI clicks) → Semantic OS Accessibility (`10.9 ms p50`) & Chromium DevTools (`22.8 ms p50` 2-step form) → Local System-1 VLA Grounder (`Deixis` / `Holo-3.1`) + On-Device OCR → 1-Pass Calibrated Decision Gate + Streaming Planners / Full-Duplex Voice + Budgeted Advisor Escalation.
-- **Full-Duplex Voice with Hardware AEC:** `VoiceProcessingIO` echo cancellation on macOS with capture-thread barge-in (**19.7 ms p95** flush-to-silence on Apple M4) and live `gemini-4-live` / `gpt-realtime-2.1` clients.
-- **Code-Enforced Safety & Zero-Trust Privacy:** `Green` / `Yellow` / `Red` Risk Firewall (never trusted to LLM prompts), type-system `SecureFieldMask` blacking out password fields before pixels leave capture, volatile `zeroize` API keys from OS keychains, physical-only review-card clicks, and synchronous `Esc×2` kill switch (**0.29 ms p90** modifier release on Apple M4).
-- **Model-Agnostic & MCP-Native:** Bring Anthropic, OpenAI, Gemini, Ollama, `llama.cpp`, or any OpenAI-compatible endpoint; plug `opendive` into Antigravity, Claude Code/Desktop, Codex, Cursor, Windsurf, Zed, or any MCP client via `opendive mcp`, and load `SKILL.md` playbooks.
+> **Where it stands.** macOS on Apple Silicon is tested on a real Mac. The Linux and Windows builds pass their tests, but **have not run on a real desktop yet**. If you try one, please [tell us how it went](https://github.com/SiluPanda/opendive/issues).
 
 ## Use opendive with Your AI Agent
 
@@ -163,8 +148,24 @@ APIs. **No Python, no Electron.**
 
 ## Install
 
-There are no published binaries yet. Build from source, or package for your OS with
-the scripts in [Packaging](#packaging). CI runs the same scripts.
+**macOS (Apple Silicon) and Linux (x86_64):**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/SiluPanda/opendive/main/scripts/install.sh | sh
+```
+
+The [script](scripts/install.sh) checks the download against the release's `SHA256SUMS`
+and needs no sudo. On macOS it puts `OpenDive.app` in `~/Applications`; on Linux it
+installs under `~/.local`. Both add an `opendive` command in `~/.local/bin`.
+
+**Windows (preview):** download the zip from the
+[latest release](https://github.com/SiluPanda/opendive/releases/latest), unzip it, and put
+its folder on your `PATH`.
+
+The macOS app is not notarized yet. If you download the disk image in a browser, macOS
+blocks the first open: allow it in System Settings › Privacy & Security.
+
+### Build from source
 
 Every OS needs Rust 1.94.1 or later ([rustup](https://rustup.rs)) and a C compiler, for
 the TLS library (aws-lc):
