@@ -6,6 +6,7 @@ on:
     paths:
       - "website/**"
       - "docs/assets/demo.gif"
+      - "docs/assets/social.png"
       - "scripts/opendive.svg"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
@@ -31,6 +32,7 @@ jobs:
           cp -R website/* _site/
           cp docs/assets/demo.gif _site/assets/demo.gif
           cp scripts/opendive.svg _site/assets/opendive.svg
+          cp docs/assets/social.png _site/assets/social.png
           touch _site/.nojekyll
 
       - uses: actions/configure-pages@v5

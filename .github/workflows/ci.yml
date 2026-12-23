@@ -230,6 +230,27 @@ jobs:
           CARGO_HOME: ${{ runner.temp }}\cargo-home
         run: scripts/package-windows.ps1
 
+      # What a user runs, on this package: it installs, starts, and refuses a
+      # file whose checksum does not match.
+      - name: The installer
+        if: runner.os != 'Windows'
+        run: |
+          mkdir "$RUNNER_TEMP/release"
+          cp target/package/OpenDive-*.dmg target/package/opendive-*.tar.gz "$RUNNER_TEMP/release/" 2>/dev/null || true
+          cd "$RUNNER_TEMP/release"
+          shasum -a 256 -- * > ../SHA256SUMS && mv ../SHA256SUMS .
+          export OPENDIVE_BASE_URL="file://$PWD"
+          export OPENDIVE_PREFIX="$RUNNER_TEMP/local" OPENDIVE_APPS="$RUNNER_TEMP/Applications"
+          sh "$GITHUB_WORKSPACE/scripts/install.sh"
+          "$OPENDIVE_PREFIX/bin/opendive" demo --no-input
+          for f in OpenDive-* opendive-*; do [ ! -f "$f" ] || echo tampered >> "$f"; done
+          export OPENDIVE_PREFIX="$RUNNER_TEMP/bad" OPENDIVE_APPS="$RUNNER_TEMP/bad-apps"
+          if sh "$GITHUB_WORKSPACE/scripts/install.sh"; then
+            echo "::error::the installer accepted a tampered package"
+            exit 1
+          fi
+          test ! -e "$RUNNER_TEMP/bad/bin/opendive"
+
       - uses: actions/upload-artifact@v4
         with:
           name: opendive-${{ runner.os }}

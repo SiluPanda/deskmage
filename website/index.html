@@ -3,13 +3,15 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>opendive — Fast, Local, Open-Source Runtime for Computer-Use Agents</title>
-  <meta name="description" content="A compiled Rust + Swift 6.3 runtime for computer-use agents. 10.9 ms semantic clicks, 22.8 ms browser forms, full-duplex voice, deterministic Rust Risk Firewall, and one-command MCP onboarding for Antigravity, Claude, Codex, and Cursor." />
-  <meta property="og:title" content="opendive — Fast, Local, Open-Source Runtime for Computer-Use Agents" />
-  <meta property="og:description" content="No Python. No Electron. No blind sleeps. Plug snapshot-bound OS + Chrome control and a code-enforced Risk Firewall into Antigravity, Claude, Codex, or any MCP client." />
+  <title>opendive: open-source alternative to OpenAI Skydive</title>
+  <meta name="description" content="An open-source alternative to OpenAI Skydive that learns a task once, then replays it with no model. Any model, written in Rust, and it cannot approve its own risky clicks." />
+  <meta property="og:title" content="opendive: open-source alternative to OpenAI Skydive" />
+  <meta property="og:description" content="Learns a task once, then replays it with 0 model calls. Any model, written in Rust." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://silupanda.github.io/opendive/" />
-  <meta property="og:image" content="https://silupanda.github.io/opendive/assets/demo.gif" />
+  <meta property="og:image" content="https://silupanda.github.io/opendive/assets/social.png" />
+  <meta property="og:image:width" content="1280" />
+  <meta property="og:image:height" content="640" />
   <meta name="twitter:card" content="summary_large_image" />
   <link rel="icon" type="image/svg+xml" href="assets/opendive.svg" />
   <link rel="stylesheet" href="styles.css" />
@@ -43,20 +45,20 @@
       <div class="container">
         <div class="hero-badge">
           <span class="pulse-dot" aria-hidden="true"></span>
-          <span>v0.1.0 · Pure Rust + Swift 6.3 · MIT / Apache-2.0 · 3-OS CI Verified</span>
+          <span>Open source · MIT or Apache-2.0 · macOS, with Linux and Windows in preview</span>
         </div>
         <h1>
-          The fast, local runtime for<br />
-          <span class="gradient-text">computer-use agents.</span>
+          Teach it once.<br />
+          <span class="gradient-text">It replays with no model.</span>
         </h1>
         <p class="hero-sub">
-          No Python. No Electron. No blind sleeps. Snapshot-bound semantic OS &amp; Chrome control,
-          full-duplex voice, and a deterministic Rust Risk Firewall — plug into Antigravity, Claude,
-          Codex, or any MCP client in one command.
+          opendive is an open-source alternative to OpenAI Skydive. A model works out a task the
+          first time. After that it runs from memory, with 0 model calls. It works with any model,
+          and it cannot approve its own risky clicks.
         </p>
         <div class="hero-ctas">
-          <a class="btn btn-primary" href="#agents">Connect Your Agent</a>
-          <a class="btn btn-secondary" href="#install">Try <code>opendive demo</code></a>
+          <a class="btn btn-primary" href="#install">Install</a>
+          <a class="btn btn-secondary" href="#agents">Connect your agent</a>
           <a class="btn btn-secondary" href="https://github.com/SiluPanda/opendive" target="_blank" rel="noopener">Star on GitHub</a>
         </div>
 
@@ -68,7 +70,6 @@
               <span class="tl-green"></span>
             </span>
             <span>opendive demo — zero API key · zero permissions · 100% real Rust engine</span>
-            <span>v0.1.0</span>
           </div>
           <img src="assets/demo.gif" alt="Real terminal recording of opendive demo showing instant commands, risk firewall, muscle-memory playbooks, shadow tools, aim verification, and 6-clock telemetry" loading="eager" />
         </div>
@@ -488,8 +489,8 @@ args = ["mcp"]</pre>
       <div class="container">
         <div class="section-head">
           <span class="section-kicker">Get Started</span>
-          <h2>Build and run in under two minutes.</h2>
-          <p>Requires Rust 1.94.1+ and a C compiler. Start with <code>opendive demo</code> — no keys, no permissions, no network.</p>
+          <h2>Install it with one line.</h2>
+          <p>Start with <code>opendive demo</code>. It runs on a simulated desktop, so it needs no key and no permission.</p>
         </div>
 
         <div class="tab-box" data-tabs>
@@ -501,42 +502,38 @@ args = ["mcp"]</pre>
           </div>
 
           <div class="tab-panel active" data-panel="macos">
-            <p class="tab-panel-note">Requires Command Line Tools (Swift 6.3 toolchain — full Xcode is not needed).</p>
+            <p class="tab-panel-note">macOS 14 or later on Apple Silicon. Checks the download against <code>SHA256SUMS</code>; no sudo.</p>
             <div class="code-block">
-              <div class="code-head"><span>Build &amp; Run Demo (macOS)</span><button class="copy-btn" data-copy>Copy</button></div>
-              <pre>git clone https://github.com/SiluPanda/opendive.git
-cd opendive
-cargo build --release
-./target/release/opendive demo
-./target/release/opendive doctor</pre>
+              <div class="code-head"><span>Install (macOS)</span><button class="copy-btn" data-copy>Copy</button></div>
+              <pre>curl -fsSL https://raw.githubusercontent.com/SiluPanda/opendive/main/scripts/install.sh | sh
+opendive demo
+opendive doctor</pre>
             </div>
             <div class="code-block">
-              <div class="code-head"><span>Package OpenDive.app &amp; .dmg</span><button class="copy-btn" data-copy>Copy</button></div>
-              <pre>scripts/package-macos.sh</pre>
+              <div class="code-head"><span>Or build from source (Rust 1.94.1+, Swift 6.3)</span><button class="copy-btn" data-copy>Copy</button></div>
+              <pre>git clone https://github.com/SiluPanda/opendive.git
+cd opendive
+cargo build --release</pre>
             </div>
           </div>
 
           <div class="tab-panel" data-panel="linux">
-            <p class="tab-panel-note">Zero <code>-dev</code> packages or CMake required. Install <code>bubblewrap</code> for sandboxed Shadow Tools.</p>
+            <p class="tab-panel-note">Preview: tested in CI, not yet on a real desktop. x86_64. Add <code>bubblewrap</code> for sandboxed Shadow Tools.</p>
             <div class="code-block">
-              <div class="code-head"><span>Build &amp; Package Tarball (Linux)</span><button class="copy-btn" data-copy>Copy</button></div>
-              <pre>git clone https://github.com/SiluPanda/opendive.git
-cd opendive
-scripts/package-linux.sh
-tar -xzf target/package/opendive-*-linux-*.tar.gz -C ~/.local --strip-components=1
-opendive demo</pre>
+              <div class="code-head"><span>Install (Linux)</span><button class="copy-btn" data-copy>Copy</button></div>
+              <pre>curl -fsSL https://raw.githubusercontent.com/SiluPanda/opendive/main/scripts/install.sh | sh
+opendive demo
+opendive doctor</pre>
             </div>
           </div>
 
           <div class="tab-panel" data-panel="windows">
-            <p class="tab-panel-note">Requires Visual Studio Build Tools (C++ workload). <code>package-windows.ps1</code> enables prebuilt NASM automatically.</p>
+            <p class="tab-panel-note">Preview: tested in CI, not yet on a real desktop. Download the zip from the <a href="https://github.com/SiluPanda/opendive/releases/latest">latest release</a> and unzip it anywhere.</p>
             <div class="code-block">
-              <div class="code-head"><span>Build &amp; Package Zip (PowerShell)</span><button class="copy-btn" data-copy>Copy</button></div>
-              <pre>git clone https://github.com/SiluPanda/opendive.git
-cd opendive
-$env:CARGO_HOME = 'C:\cargo'
-scripts\package-windows.ps1
-.\target\package\opendive-0.1.0-windows-x86_64\opendive.exe demo</pre>
+              <div class="code-head"><span>Run it (PowerShell)</span><button class="copy-btn" data-copy>Copy</button></div>
+              <pre># in the unzipped folder
+.\opendive.exe demo
+.\opendive.exe doctor</pre>
             </div>
           </div>
 
@@ -546,13 +543,13 @@ scripts\package-windows.ps1
               <div class="code-head"><span>Full-Duplex Voice &amp; Cascading Tasks</span><button class="copy-btn" data-copy>Copy</button></div>
               <pre># Store key in macOS Keychain with explicit binary ACL (-T)
 security add-generic-password -s dev.opendive.app -a gemini \
-  -T "$PWD/target/release/opendive" -w
+  -T "$(command -v opendive)" -w
 
 # Full-duplex voice with hardware echo cancellation &amp; barge-in
-./target/release/opendive voice
+opendive voice
 
 # Run a cascading task and record a zero-token muscle-memory playbook
-./target/release/opendive task "find my Q4 revenue deck note" --record --planner anthropic</pre>
+opendive task "find my Q4 revenue deck note" --record --planner anthropic</pre>
             </div>
           </div>
         </div>
