@@ -4,122 +4,142 @@ All notable changes to `deskmage` are documented in this file.
 
 ## [Unreleased]
 
-- **The command bar carries out requests in words.** What you type after ⌃⌥Space is an
-  instant command, a task you saved, or now a request that a model works out step by step.
-  The bar names each step as it runs. If something is missing, it asks, and takes the next
-  thing you type as the answer.
-- **Hold ⌃⌥Space and speak** (macOS). What you say becomes text on the Mac itself, with
-  Apple's on-device recognition, and runs as if you had typed it. The microphone is on
-  only while you hold the keys. It needs the app, which macOS asks for the Microphone and
-  Speech Recognition permissions once.
-- `deskmage task` names each step in the terminal, as it is done, and says how it ended. The
-  report as JSON is for scripts now (the output of a pipe), and for `--json`. It asks its
-  question in the terminal too, and goes on with your answer.
-- `deskmage task --log FILE` writes down what the planner was shown and what it answered, word
-  for word, and each step: for bug reports.
-- `--planner local`: a model that deskmage runs itself. It loads when it is needed, and is
-  unloaded after ten quiet minutes.
-- **A model of our own, `deskmage-e2b`.** `deskmage models pull` gets Google's Gemma 4 E2B
-  (3.35 GB) and a small file with what we taught it: to read a screen's outline and write the
-  next steps. `deskmage task` and the command bar then use it by themselves.
-- `deskmage models pull` also gets `llama-server`, which runs the models, on Macs with Apple
-  silicon, on Linux and on Windows: llama.cpp's own build, pinned by size and SHA-256. A
-  download that breaks goes on where it stopped, also on the next try.
-- `--planner-prompt compact` understands models that were not trained on its steps better:
-  `click 7`, `- press "Send"` or `press Return` count too. A sentence is still no step.
-- `deskmage doctor` lists the local models and what runs them, and the Speech Recognition
-  permission.
-- **Safety:** the `llama-server` that deskmage starts answers only to a key made up for that
-  run. Before, a web page that found its port could have used it while a session with
-  `--grounder` was running.
-- **Linux has run on a live X11 desktop** (Ubuntu 24.04 on a virtual screen, with GTK 3 and
-  GTK 4 apps), and what did not work there does now: clicks land in GTK 4 apps and in open
-  menus, `open_app` brings the app's window to the front or starts it, typing works right
-  after an app opens, waits for a change on the screen see it, and apps that accessibility
-  does not know, such as xterm, can still be opened and typed into.
-- **Safety (Linux):** GTK 4 calls some password fields plain text and hands out what is in
-  them. A field that draws dots, or whose label says password or PIN in one of 18 languages,
-  now counts as a password field: it is not read, it is masked in screenshots, and typing
-  into it asks first.
-- **Safety:** keys and text are judged by the button they press. Return in a dialog or a web
-  form whose default button says "Send" or "Empty Trash" asks first, and so does text with a
-  space or a new line while such a button has the focus. Before, only the Return and Space
-  keys on a button in focus did. Words are not typed into a button at all now, letters while
-  a menu is open ask first, and text is judged again if the focus moves to another field just
-  before it is typed.
-- A row called "Buy milk" or "Pay rent" in a to-do list, notes, a calendar, a text editor or
-  a file manager is no purchase, and is not asked about any more. Buttons there are judged
-  as before, and so is everything on web pages and in other apps.
-- **GNOME** (on X11): the app in front is told from the program that draws its title bar.
-  An approved step could fail there with "target changed".
-- After you take the mouse and click the pill to go on, deskmage waits until the mouse is
-  still. Moving it off the pill paused it again before, and on X11 the click itself could.
-  The pill keeps saying how to go on.
-- A plan goes on when the screen changes in a way that does not matter to it: a tooltip, a
-  status line or a clock no longer voids its refs. deskmage looks again, and the refs stay
-  good if every element is still the same one, with the same name, in the same place.
-  Another name, another place or a new dialog still stops it.
-- Linux: what is scrolled out of its window or list is no longer reported as visible, as on
-  macOS and Windows. A calendar listed two thousand elements, most of them far below the
-  screen, and took 0.8 s to read.
-- Buttons that show only a symbol (`+`, `=`, `×`) are found by it.
-- `open_app` finds an app by a part of its name ("Chrome") on macOS too, and by what another
-  system calls it ("Finder" opens Files on Linux). On Linux it also takes what an app is
-  ("file manager"). It works when no app is open. When there is no such app, the error names
-  the ones there are. "Settings" means the system's, and not another app's settings.
-- `open_app` closes an open menu that keeps the keyboard (X11), as a click elsewhere would.
-- Linux: planners are told which apps are open, as on macOS.
-- GTK 3 apps: what opens a dialog ("Open…") is clicked in `auto` and `drive` mode, and refused in
-  `background`. Pressed through accessibility, it left the app without an answer to anything
-  until the dialog was closed. The hidden columns of their tables are left out.
-- Linux: an app that does not answer is named, not the call it did not answer.
-- `--planner-prompt compact` shows less and says more. Behind an open dialog nothing is
-  listed, nor are buttons that have no name and do nothing. A step after which the screen was
-  the same is marked "nothing changed". After the second one on an icon or in a list, the
-  model is told to double-click.
-- Planners and the live voice are told today's date, so that "tomorrow" and "next Friday" mean
-  something.
-- After a step, deskmage waits for what it set off (1.2 s at most) before it shows a planner the
-  screen. Before, a dialog that opened a moment later was missed.
-- `--planner-prompt compact` shows up to 300 characters of a text there is to read, such as a
-  paragraph or a mail. It was 80.
-- A task ends when the planner tries the same thing three times and nothing comes of it.
-- **Commands in an app's menus** (macOS): "Export as PDF…" or "Sort By Name" is pressed by its
-  name, and no menu opens for it. Planners are shown the commands that share a word with the
-  task. Tried only against stand-ins so far, not on a live Mac desktop.
-- **A new mode, `auto`** (protocol 1.2), for `deskmage task` and the command bar: steps run in
-  the background, and the mouse is used only for what an app offers no other way for, such as
-  a drag, or opening a file in GNOME's file manager. deskmage waits until your hand has left
-  the mouse before it takes it, and gives it back after the step. A step that asks for your
-  approval is judged by what the click would land on.
-- Which row, file or tab is selected is told (`selected`), and selecting one counts as a
-  change on the screen.
-- Linux: pressing something that takes no press says so. It could run another of its actions
-  before: "pressing" a file in GTK 4 only scrolled to it. A toggle button in GTK 4 tells
-  whether it is down, and helpers without a window are not listed as open apps.
+**In short**
+
+- **A model of our own that runs on your computer.** `deskmage models pull` gets Google's
+  Gemma 4 E2B (3.35 GB) and `deskmage-e2b`, a small file with what we taught it: to read a
+  screen's outline and write the next steps.
+- **Ask in your own words**, in the command bar or with `deskmage task`. On a Mac you can
+  hold ⌃⌥Space and say it.
+- **Two safety holes are closed.** If you use 0.1.0 or 0.1.1, please update: see Safety below.
+- **The Linux and Windows downloads start now,** and Linux has run on a live X11 desktop.
+
+**Safety**
+
+- Keys and text are judged by the button they press. Return in a dialog or a web form whose
+  default button says "Send" or "Empty Trash" asks first, and so does text with a space or a
+  new line while such a button has the focus. Before, only the Return and Space keys on a
+  button in focus did. Words are not typed into a button at all now, letters while a menu is
+  open ask first, and text is judged again if the focus moves to another field just before it
+  is typed.
+- A click on a group, a row or a whole page is judged as the control in its middle. Before, a
+  click on a group named "Toolbar" could press the "Send" button inside it without asking.
+- The `llama-server` that deskmage starts answers only to a key made up for that run. Before,
+  a web page that found its port could have used it while a session with `--grounder` was
+  running.
+- Linux: GTK 4 calls some password fields plain text and hands out what is in them. A field
+  that draws dots, or whose label says password or PIN in one of 18 languages, now counts as a
+  password field: it is not read, it is masked in screenshots, and typing into it asks first.
 - The approval card says in plain words why it asks ("This sends a message."), and always
   shows which app it is about, also when the text to be typed is long. Its letters are as
   large on Linux and Windows as on a Mac; they were a quarter smaller.
+- A row called "Buy milk" or "Pay rent" in a to-do list, notes, a calendar, a text editor or
+  a file manager is no purchase, and is not asked about any more. Buttons there are judged
+  as before, and so is everything on web pages and in other apps.
 
-## [0.1.2] — 2026-12-24
+**Asking in words**
 
-- **The Linux and Windows downloads start now.** The 0.1.1 Linux package needed glibc 2.43,
-  which few systems have, and the Windows one needed the Visual C++ runtime. The Linux
-  package now runs on glibc 2.35 or newer (Ubuntu 22.04, Debian 12), and the Windows one
-  needs nothing else. Packaging refuses a build that asks for more.
-- **Safety:** a click on a group, a row or a whole page is now judged as the control in
-  its middle. Before, a click on a group named "Toolbar" could press the "Send" button
-  inside it without asking.
-- A short prompt for small local models (`--planner-prompt compact`): one step per line, and
-  the elements that fit the task first when a screen is too long.
-- The default background mode does more: double-clicks open, right-clicks show the
-  context menu, and pressing a row in a list selects it (macOS and web pages; on Linux and
-  Windows where the element offers it).
-- macOS: pages in Chrome and in Electron apps such as VS Code and Slack can be read and
-  used without DevTools, and the page's address is known, so sites that send messages or
-  handle money are recognized there too.
-- macOS: `navigate` opens the default browser when no browser is in front, and sliders and
-  check boxes can be set by value ("40", "50%", "on").
+- The command bar carries out requests in words. What you type after ⌃⌥Space is an instant
+  command, a task you saved, or now a request that a model works out step by step. The bar
+  names each step as it runs. If something is missing, it asks, and takes the next thing you
+  type as the answer.
+- Hold ⌃⌥Space and speak (macOS). What you say becomes text on the Mac itself, with Apple's
+  on-device recognition, and runs as if you had typed it. The microphone is on only while you
+  hold the keys. It needs the app, which macOS asks for the Microphone and Speech Recognition
+  permissions once.
+- `deskmage task` names each step in the terminal, as it is done, and says how it ended. It
+  asks its question there too, and goes on with your answer. The report as JSON is for scripts
+  now (the output of a pipe), and for `--json`.
+- `deskmage task --log FILE` writes down what the planner was shown and what it answered, word
+  for word, and each step: for bug reports.
+- A new mode, `auto` (protocol 1.2), for `deskmage task` and the command bar: steps run in the
+  background, and the mouse is used only for what an app offers no other way for, such as a
+  drag, or opening a file in GNOME's file manager. deskmage waits until your hand has left the
+  mouse before it takes it, and gives it back after the step. A step that asks for your
+  approval is judged by what the click would land on.
+- After you take the mouse and click the pill to go on, deskmage waits until the mouse is
+  still. Moving it off the pill paused it again before, and on X11 the click itself could.
+  The pill keeps saying how to go on.
+- Planners and the live voice are told today's date, so that "tomorrow" and "next Friday" mean
+  something.
+- After a step, deskmage waits for what it set off (1.2 s at most) before it shows a planner
+  the screen. Before, a dialog that opened a moment later was missed.
+- A task ends when the planner tries the same thing three times and nothing comes of it.
+
+**Local models**
+
+- `--planner local`: a model that deskmage runs itself. It loads when it is needed, and is
+  unloaded after ten quiet minutes. Once `deskmage-e2b` is there, `deskmage task` and the
+  command bar use it by themselves.
+- `deskmage models pull` also gets `llama-server`, which runs the models, on Macs with Apple
+  silicon, on Linux and on Windows: llama.cpp's own build, pinned by size and SHA-256. A
+  download that breaks goes on where it stopped, also on the next try.
+- `--planner-prompt compact`: a short prompt for small models, with one step per line. When a
+  screen is too long, the elements that fit the task come first. Behind an open dialog
+  nothing is listed. A step after which the screen was the same is marked "nothing changed",
+  and after the second one on an icon or in a list, the model is told to double-click.
+- It understands models that were not trained on its steps better: `click 7`,
+  `- press "Send"` or `press Return` count too. A sentence is still no step.
+- `deskmage doctor` lists the local models and what runs them, and the Speech Recognition
+  permission.
+
+**Working with apps**
+
+- The default background mode does more: double-clicks open, right-clicks show the context
+  menu, and pressing a row in a list selects it (macOS and web pages; on Linux and Windows
+  where the element offers it).
+- `open_app` finds an app by a part of its name ("Chrome") on macOS too, and by what another
+  system calls it ("Finder" opens Files on Linux). It works when no app is open. When there is
+  no such app, the error names the ones there are. "Settings" means the system's, and not
+  another app's settings.
+- A plan goes on when the screen changes in a way that does not matter to it: a tooltip, a
+  status line or a clock no longer voids its refs. deskmage looks again, and the refs stay
+  good if every element is still the same one, with the same name, in the same place. Another
+  name, another place or a new dialog still stops it.
+- Which row, file or tab is selected is told (`selected`), and selecting one counts as a change
+  on the screen.
+- Buttons that show only a symbol (`+`, `=`, `×`) are found by it.
+
+**macOS**
+
+- Pages in Chrome and in Electron apps such as VS Code and Slack can be read and used without
+  DevTools, and the page's address is known, so sites that send messages or handle money are
+  recognized there too.
+- `navigate` opens the default browser when no browser is in front, and sliders and check boxes
+  can be set by value ("40", "50%", "on").
+- Commands in an app's menus: "Export as PDF…" or "Sort By Name" is pressed by its name, and no
+  menu opens for it. Planners are shown the commands that share a word with the task. Tried
+  only against stand-ins so far, not on a live Mac desktop.
+
+**Linux**
+
+- The download starts on more systems: it needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12).
+  The 0.1.1 one needed glibc 2.43, which few systems have. Packaging refuses a build that asks
+  for more.
+- deskmage has run on a live X11 desktop (Ubuntu 24.04 on a virtual screen, under openbox and
+  under GNOME, with GTK 3 and GTK 4 apps), and what did not work there does now: clicks land in
+  GTK 4 apps and in open menus, `open_app` brings the app's window to the front or starts it,
+  typing works right after an app opens, waits for a change on the screen see it, and apps that
+  accessibility does not know, such as xterm, can still be opened and typed into.
+- GNOME: the app in front is told from the program that draws its title bar. An approved step
+  could fail there with "target changed".
+- GTK 3 apps: what opens a dialog ("Open…") is clicked in `auto` and `drive` mode, and refused in
+  `background`. Pressed through accessibility, it left the app without an answer to anything
+  until the dialog was closed. The hidden columns of their tables are left out.
+- Pressing something that takes no press says so. It could run another of its actions before:
+  "pressing" a file in GTK 4 only scrolled to it. A toggle button in GTK 4 tells whether it is
+  down.
+- What is scrolled out of its window or list is no longer reported as visible, as on macOS and
+  Windows. A calendar listed two thousand elements, most of them far below the screen, and took
+  0.8 s to read.
+- `open_app` takes what an app is, too ("file manager"), and closes an open menu that keeps the
+  keyboard, as a click elsewhere would.
+- Planners are told which apps are open, as on macOS. Helpers without a window are not listed.
+- An app that does not answer is named, not the call it did not answer.
+
+**Windows**
+
+- The download needs nothing else. The 0.1.1 one needed the Visual C++ runtime.
 
 ## [0.1.1] — 2026-12-23
 
