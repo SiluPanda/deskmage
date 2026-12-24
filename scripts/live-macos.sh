@@ -131,7 +131,7 @@ is_text() { shown TextEdit | grep -qi "buy milk and eggs"; }
 is_folder() { [ -d "$docs/Trip" ]; }
 is_renamed() { [ -f "$docs/plan.txt" ] && [ ! -e "$docs/draft.txt" ]; }
 is_reminder() { [ "$(rows '*reminders*/Data-*.sqlite' "select count(*) from ZREMCDREMINDER where ZTITLE like '%call mom%'")" -gt 0 ]; }
-is_contact() { [ "$(rows '*AddressBook*/AddressBook-v22.abcddb' "select count(*) from ZABCDRECORD where ZFIRSTNAME like '%Anna%' and ZLASTNAME like '%Silva%'")" -gt 0 ]; }
+is_contact() { [ "$(rows '*AddressBook*/AddressBook-v22.abcddb' "select count(*) from ZABCDRECORD r join ZABCDPHONENUMBER p on p.ZOWNER = r.Z_PK where r.ZFIRSTNAME = 'Anna' and r.ZLASTNAME = 'Silva' and p.ZFULLNUMBER like '%555%0142%'")" -gt 0 ]; }
 is_event() { shown Calendar | grep -qi "dentist.*$tomorrow at 3:00"; }
 is_note() { [ "$(rows '*/NoteStore.sqlite' "select count(*) from ZICCLOUDSYNCINGOBJECT where ZTITLE1 like '%parcel%'")" -gt 0 ]; }
 is_page() { shown Safari | grep -qi "github\.com"; }

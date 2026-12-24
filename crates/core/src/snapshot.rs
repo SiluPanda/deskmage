@@ -523,6 +523,90 @@ pub enum Reaffirmed {
     TooEarly,
 }
 
+/// A fresh look at the screen of a snapshot, for
+/// [`SnapshotRegistry::reaffirm`].
+struct Look<'a> {
+    snap: &'a Snapshot,
+    seen: Vec<(ElementSource, &'a RawElement)>,
+    /// Which of `seen` each element of the snapshot is, if it is there.
+    is: Vec<Option<usize>>,
+}
+
+impl<'a> Look<'a> {
+    /// An element is still there if one, and only one, is the same object
+    /// with the same role and name. The object alone would not do: in a row
+    /// of Contacts on a Mac, the field, its label and its button go by one
+    /// identity. With `typed`, a text or its field may be another object, if
+    /// it is the only one of its name that is not accounted for.
+    fn of(snap: &'a Snapshot, parts: &'a [RawSnapshot], typed: bool) -> Self {
+        let seen: Vec<(ElementSource, &RawElement)> = parts
+            .iter()
+            .flat_map(|p| p.elements.iter().map(|e| (p.source, e)))
+            .collect();
+        let only = |its: Vec<usize>| its.first().copied().filter(|_| its.len() == 1);
+        let mut at: HashMap<(ElementSource, u64), Vec<usize>> = HashMap::new();
+        for (n, (source, e)) in seen.iter().enumerate() {
+            at.entry((*source, e.identity)).or_default().push(n);
+        }
+        let object = |e: &Element| {
+            let title = matches!(e.role, Role::Window | Role::Application);
+            let name = label_key(&e.label);
+            let mut its = at.get(&(e.source, e.identity))?.clone();
+            its.retain(|n| {
+                let now = seen[*n].1;
+                now.role == e.role && (title || label_key(&now.label) == name)
+            });
+            only(its)
+        };
+        let mut is: Vec<Option<usize>> = snap.elements.iter().map(object).collect();
+        if typed {
+            let is_text = |role: &Role| role.is_text_input() || *role == Role::StaticText;
+            let known: HashSet<usize> = is.iter().flatten().copied().collect();
+            let mut anew: HashMap<(ElementSource, &Role, String), Vec<usize>> = HashMap::new();
+            for (n, (source, e)) in seen.iter().enumerate() {
+                if is_text(&e.role) && !known.contains(&n) {
+                    let name = (*source, &e.role, label_key(&e.label));
+                    anew.entry(name).or_default().push(n);
+                }
+            }
+            for (e, is) in snap.elements.iter().zip(&mut is) {
+                if is.is_none() && is_text(&e.role) && !e.label.trim().is_empty() {
+                    let its = anew.get(&(e.source, &e.role, label_key(&e.label)));
+                    *is = its.cloned().and_then(only);
+                }
+            }
+        }
+        Self { snap, seen, is }
+    }
+
+    /// Did text that grew push the element at `i`, which is gone, out of
+    /// sight? Then what came before it went down, and it would be below all
+    /// that did.
+    fn pushed_out(&self, i: usize) -> bool {
+        let all = &self.snap.elements;
+        let gone = &all[i];
+        let down = |k: usize| Some(self.seen[self.is[k]?].1.frame.y - all[k].frame.y);
+        let mut before = (0..i).rev().filter(|k| all[*k].source == gone.source);
+        let Some(by) = before.find_map(down).filter(|by| *by > SAME_PLACE) else {
+            return false;
+        };
+        let middle = gone.frame.center().y + by;
+        let around: Vec<usize> =
+            std::iter::successors(Some(i), |k| all[*k].parent.map(|p| p as usize))
+                .take(all.len())
+                .collect();
+        all.iter().enumerate().all(|(k, e)| {
+            let Some(n) = self.is[k] else { return true };
+            let went = down(k).is_some_and(|by| by > SAME_PLACE);
+            !went
+                || e.source != gone.source
+                || e.label.trim().is_empty()
+                || around.contains(&k)
+                || k < i && self.seen[n].1.frame.max_y() <= middle
+        })
+    }
+}
+
 /// What a UI change invalidates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InvalidationScope {
@@ -815,9 +899,10 @@ impl SnapshotRegistry {
     ///
     /// `typed`: deskmage has put text in a field since the snapshot, and a
     /// field that grows pushes aside what is next to it. Then places may be
-    /// other ones too, if all that has a name is still in the same order.
-    /// A text field may also be another object: some apps make a field anew
-    /// when the cursor comes or goes. The snapshot takes on what is new.
+    /// other ones too, if all that has a name is still in the same order,
+    /// and what was at the bottom may be out of sight. A text or its field
+    /// may also be another object: some apps make them anew when the cursor
+    /// comes or goes. The snapshot takes on what is new.
     pub fn reaffirm(&mut self, parts: &[RawSnapshot], changes: u64, typed: bool) -> Reaffirmed {
         if self.changes != changes {
             return Reaffirmed::TooEarly;
@@ -825,25 +910,15 @@ impl SnapshotRegistry {
         let Some(snap) = self.current.clone().filter(|_| self.invalid_all.is_none()) else {
             return Reaffirmed::Changed;
         };
-        // Each with its number in the look. None: several go by this
-        // identity, so it says nothing.
-        let mut now: HashMap<(ElementSource, u64), Option<(usize, &RawElement)>> = HashMap::new();
-        let seen: Vec<(ElementSource, &RawElement)> = parts
-            .iter()
-            .flat_map(|p| p.elements.iter().map(|e| (p.source, e)))
-            .collect();
-        for (n, (source, e)) in seen.iter().enumerate() {
-            now.entry((*source, e.identity))
-                .and_modify(|one| *one = None)
-                .or_insert(Some((n, e)));
-        }
         let comes_up = |e: &RawElement| match &e.role {
             Role::Window | Role::Dialog | Role::MenuItem => true,
             Role::Other(o) => matches!(o.as_str(), "menu" | "popover"),
             _ => false,
         };
         let new = |p: &RawSnapshot, e: &RawElement| {
-            !self.by_identity.contains_key(&(p.source, e.identity))
+            let was = self.by_identity.get(&(p.source, e.identity));
+            let is_it = |i: &u32| snap.elements[*i as usize].role == e.role;
+            !was.is_some_and(|its| its.iter().any(is_it))
         };
         if parts.iter().any(|p| {
             let up = |(i, e)| comes_up(e) && new(p, e) && !in_closed_menu(&p.elements, i);
@@ -851,20 +926,7 @@ impl SnapshotRegistry {
         }) {
             return Reaffirmed::Changed;
         }
-        // The only field that is new and goes by the name of `e`.
-        let made_anew = |e: &Element| {
-            if !typed || !e.role.is_text_input() || e.label.trim().is_empty() {
-                return None;
-            }
-            let mut its = seen.iter().enumerate().filter(|(_, (source, n))| {
-                *source == e.source
-                    && n.role == e.role
-                    && label_key(&n.label) == label_key(&e.label)
-                    && !self.by_identity.contains_key(&(*source, n.identity))
-            });
-            let one = its.next().filter(|_| its.next().is_none());
-            one.map(|(i, (_, n))| (i, *n))
-        };
+        let look = Look::of(&snap, parts, typed);
         let mut good = Vec::new();
         let mut moved = Vec::new();
         let mut fresh = Vec::new();
@@ -874,30 +936,28 @@ impl SnapshotRegistry {
                 good.push(e.token.index);
                 continue;
             }
-            let title = matches!(e.role, Role::Window | Role::Application);
             let named = !e.label.trim().is_empty();
-            let same = match now.get(&(e.source, e.identity)) {
-                Some(one) => one.filter(|(_, n)| {
-                    n.role == e.role && (title || label_key(&n.label) == label_key(&e.label))
-                }),
-                None => made_anew(e),
+            let Some(n) = look.is[i] else {
+                if named && !(typed && look.pushed_out(i)) {
+                    return Reaffirmed::Changed;
+                }
+                continue;
             };
-            match same {
-                Some((_, n)) if n.frame.approx_eq(&e.frame, SAME_PLACE) => {}
-                Some((_, n)) if typed => moved.push((i, n.frame)),
-                _ if named => return Reaffirmed::Changed,
-                _ => continue,
+            let now = look.seen[n].1;
+            if !now.frame.approx_eq(&e.frame, SAME_PLACE) {
+                if typed {
+                    moved.push((i, now.frame));
+                } else if named {
+                    return Reaffirmed::Changed;
+                } else {
+                    continue;
+                }
             }
-            if let Some((n, _)) = same
-                && typed
-                && last.insert(e.source, n).is_some_and(|before| before > n)
-            {
+            if typed && last.insert(e.source, n).is_some_and(|before| before >= n) {
                 return Reaffirmed::Changed;
             }
             good.push(e.token.index);
-            if let Some((_, n)) = same {
-                fresh.push((i, n));
-            }
+            fresh.push((i, now));
         }
         // A look may end the handles of those before it.
         for (i, n) in &fresh {
@@ -1368,6 +1428,108 @@ mod tests {
                 Reaffirmed::Changed,
                 "{what}"
             );
+        }
+    }
+
+    /// The end of a card in Contacts on a Mac: a name, a number, and a line
+    /// that just fits in the window. What is in one cell goes by one identity.
+    fn card() -> Vec<RawElement> {
+        let at = |id, role, label: &str, parent, y: f64| RawElement {
+            frame: Rect::new(20.0, y, 100.0, 20.0),
+            ..raw(id, role, label, parent)
+        };
+        let row = || Role::Other("row".into());
+        vec![
+            raw(10, Role::Window, "Contacts", None),
+            at(11, Role::TextField, "First", Some(0), 0.0),
+            at(12, Role::Other("table".into()), "", Some(0), 20.0),
+            at(13, row(), "mobile", Some(2), 20.0),
+            at(14, Role::StaticText, "mobile", Some(3), 20.0),
+            at(14, Role::TextField, "mobile", Some(3), 20.0),
+            at(15, row(), "home", Some(2), 40.0),
+            at(16, Role::TextField, "ZIP", Some(6), 40.0),
+            at(17, Role::TextField, "Country", Some(6), 60.0),
+            raw(18, Role::Button, "", Some(0)),
+            raw(19, Role::Button, "Done", Some(0)),
+        ]
+    }
+
+    /// [`card`] after its number was filled in: that brings a button into
+    /// the row and a row for the next number, and the last line is out of
+    /// sight.
+    fn card_with_a_number() -> Vec<RawElement> {
+        let mut now = card();
+        now.remove(8);
+        now[2].frame.h += 20.0;
+        now[5].value = Some("555 0142".into());
+        now[6..8].iter_mut().for_each(|e| e.frame.y += 20.0);
+        now[7].parent = Some(9);
+        now[8].frame.h += 5.0;
+        now.insert(4, raw(14, Role::Button, "Remove Phone", Some(3)));
+        let next = |role, parent, id| raw(id, role, "iPhone", Some(parent));
+        now.insert(7, next(Role::Other("row".into()), 2, 20));
+        now.insert(8, next(Role::TextField, 7, 21));
+        now
+    }
+
+    #[test]
+    fn a_number_filled_in_on_a_card_leaves_the_rest_of_it_good() {
+        let voided = || {
+            let mut reg = SnapshotRegistry::new();
+            reg.install(vec![part(card())]).unwrap();
+            reg.invalidate(InvalidationScope::Source(ElementSource::Sim), CREATED);
+            let n = reg.changes();
+            (reg, n)
+        };
+        let at = |i| ElementToken::new(1, i);
+        // The same where each of a cell's children has an identity, and the
+        // button takes the label's, which takes the field's.
+        let mut one_each = (card(), card_with_a_number());
+        one_each.0[5].identity = 140;
+        one_each.1[5].identity = 140;
+        one_each.1[6].identity = 141;
+        for (then, now) in [(card(), card_with_a_number()), one_each] {
+            let mut reg = SnapshotRegistry::new();
+            reg.install(vec![part(then)]).unwrap();
+            reg.invalidate(InvalidationScope::Source(ElementSource::Sim), CREATED);
+            let n = reg.changes();
+            let look = [part(now.clone())];
+            assert_eq!(reg.reaffirm(&look, n, false), Reaffirmed::Changed);
+            assert_eq!(reg.reaffirm(&look, n, true), Reaffirmed::Same);
+            for (i, new) in [(1, 1), (4, 5), (5, 6), (7, 10), (10, 12)] {
+                let is = reg.resolve(at(i)).unwrap().element;
+                let now = &now[new];
+                assert_eq!(
+                    (&is.role, &is.label, is.frame, is.identity),
+                    (&now.role, &now.label, now.frame, now.identity)
+                );
+            }
+            // Nobody sees the last line now, so its ref is not good.
+            assert!(reg.resolve(at(8)).is_err());
+        }
+        // Not if it could be gone for another reason, or more has changed.
+        type Change = fn(&mut Vec<RawElement>);
+        let changes: [(&str, Change); 6] = [
+            ("a line in the middle is gone", |v| drop(v.remove(6))),
+            ("nothing went down", |v| {
+                v[9..11].iter_mut().for_each(|e| e.frame.y -= 20.0);
+            }),
+            ("another went further down", |v| v[1].frame.y += 200.0),
+            ("what came after it went down too", |v| {
+                v[12].frame.y += 20.0;
+            }),
+            ("another button", |v| v[12].label = "Delete".into()),
+            ("a dialog of an identity there was", |v| {
+                v.push(raw(14, Role::Dialog, "", Some(0)));
+            }),
+        ];
+        for (what, change) in changes {
+            let mut now = card_with_a_number();
+            change(&mut now);
+            let (mut reg, n) = voided();
+            let is = reg.reaffirm(&[part(now)], n, true);
+            assert_eq!(is, Reaffirmed::Changed, "{what}");
+            assert!(reg.resolve(at(1)).is_err(), "{what}");
         }
     }
 

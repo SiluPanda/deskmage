@@ -129,8 +129,9 @@ All notable changes to `deskmage` are documented in this file.
 - In `auto` mode the next step waits for what a press opened: a folder, a page, a menu. Before,
   a plan that pressed "Documents" and then "Save" was quicker than the dialog, and the file went
   to the folder that was open before.
-- A plan goes on when an app makes a text field anew as the cursor comes or goes. Contacts on a
-  Mac does so with every field of a card.
+- A plan goes on when an app makes a text field anew as the cursor comes or goes, and when what was
+  filled in pushes the last lines out of the window. Contacts on a Mac does both: a number brings a
+  row for the next one.
 - A small model hears what a number box takes ("a number from 0 to 23"). Told only that it did not
   work, it put "7:30" into the box for the hours again.
 - `open_app` waits until the app's window can be read (3 s at most). An app that was starting
