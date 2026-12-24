@@ -2,6 +2,23 @@
 
 All notable changes to `deskmage` are documented in this file.
 
+## [Unreleased]
+
+- **The command bar carries out requests in words.** What you type after ⌃⌥Space is an
+  instant command, a task you saved, or now a request that a model works out step by step.
+  The bar names each step as it runs. If something is missing, it asks, and takes the next
+  thing you type as the answer.
+- `deskmage task` asks its question in the terminal too, and goes on with your answer.
+- `--planner local`: a model that deskmage runs itself. It loads when it is needed, and is
+  unloaded after ten quiet minutes.
+- `deskmage models pull` also gets `llama-server`, which runs the models, on Macs with Apple
+  silicon and on Linux: llama.cpp's own build, pinned by size and SHA-256. A download that
+  breaks goes on where it stopped, also on the next try.
+- `deskmage doctor` lists the local models and what runs them.
+- **Safety:** the `llama-server` that deskmage starts answers only to a key made up for that
+  run. Before, a web page that found its port could have used it while a session with
+  `--grounder` was running.
+
 ## [0.1.2] — 2026-12-24
 
 - **The Linux and Windows downloads start now.** The 0.1.1 Linux package needed glibc 2.43,

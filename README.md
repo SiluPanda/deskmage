@@ -269,7 +269,6 @@ games and unlabeled icons have no accessibility name, so a small vision model ru
 this Mac finds them on the masked screen.
 
 ```sh
-brew install llama.cpp                                # provides llama-server
 ./target/release/deskmage models                      # the catalog
 ./target/release/deskmage models pull deixis-0.8b     # 740 MB; asks first
 ./target/release/deskmage daemon --grounder deixis-0.8b
@@ -277,12 +276,17 @@ brew install llama.cpp                                # provides llama-server
 
 - **Downloaded only when you ask.** `deskmage models pull` downloads a model only after
   you agree. It checks every file against the size and SHA-256 pinned in the catalog,
-  and keeps nothing that does not match. Files go to
-  `~/Library/Application Support/Deskmage/models` (`$DESKMAGE_MODELS` overrides it).
+  and keeps nothing that does not match. A download that breaks goes on where it
+  stopped. Files go to `~/Library/Application Support/Deskmage/models`
+  (`$DESKMAGE_MODELS` overrides it).
+- **With what runs it.** On a Mac with Apple silicon, and on Linux, the first model brings
+  llama.cpp's own build of `llama-server` (18 MB on a Mac), pinned the same way and kept
+  in the models' folder. If you have `llama-server` already, that one is used. On Windows
+  you install it: `winget install llama.cpp`.
 - **Sessions never download.** A session starts only with a model that is already on
   disk and checked.
-- **On this machine.** `llama-server` runs for the session on a loopback port and stops
-  with it.
+- **On this machine.** `llama-server` runs for the session on a loopback port, answers
+  only to a key made up for that run, and stops with it.
 - **Your own server.** `--grounder-url` points at a vision server you already run. One
   on another machine is used only with `--grounder-remote`, over https.
 - **Checked like any aim.** The model sees only the masked screen. A control under its
@@ -494,8 +498,8 @@ synthetic audio, so treat the ratios as indicative.
 - Voice needs a live model in the cloud (Gemini Live or OpenAI Realtime) and your key.
   There is no local speech path yet. Planning can be local (Ollama, or any
   OpenAI-compatible server).
-- The local grounding and decision models run behind a llama.cpp server that you
-  install. Their weights download only when you ask, and the benchmarks use stand-ins
+- The local decision model runs behind a llama.cpp server that you start. The weights of
+  the other local models download only when you ask, and the benchmarks use stand-ins
   for them.
 - No task-success benchmark (such as OSWorld) has been run. The numbers here are
   latencies, plus counts from scripted scenarios on the simulator.
