@@ -2,13 +2,17 @@
 
 All notable changes to `deskmage` are documented in this file.
 
-## [Unreleased]
+## [0.1.2] — 2026-12-24
 
+- **The Linux and Windows downloads start now.** The 0.1.1 Linux package needed glibc 2.43,
+  which few systems have, and the Windows one needed the Visual C++ runtime. The Linux
+  package now runs on glibc 2.35 or newer (Ubuntu 22.04, Debian 12), and the Windows one
+  needs nothing else. Packaging refuses a build that asks for more.
 - **Safety:** a click on a group, a row or a whole page is now judged as the control in
   its middle. Before, a click on a group named "Toolbar" could press the "Send" button
   inside it without asking.
-- A short prompt for small local models (`--planner-prompt compact`): one step per turn,
-  and only the elements that matter for the task.
+- A short prompt for small local models (`--planner-prompt compact`): one step per line, and
+  the elements that fit the task first when a screen is too long.
 - The default background mode does more: double-clicks open, right-clicks show the
   context menu, and pressing a row in a list selects it (macOS and web pages; on Linux and
   Windows where the element offers it).
@@ -29,8 +33,6 @@ All notable changes to `deskmage` are documented in this file.
 - A new icon, which the macOS app now carries too.
 - Releases now carry ready-to-run packages for macOS (Apple Silicon), Linux (x86_64) and
   Windows (x86_64), with a `SHA256SUMS` file. A pushed `v*` tag builds and publishes them.
-  The Linux one runs on glibc 2.35 or newer (Ubuntu 22.04, Debian 12), and the Windows one
-  needs no Visual C++ runtime. Packaging refuses a build that asks for more.
 - `scripts/install.sh`: a one-line install for macOS and Linux that checks the download
   against `SHA256SUMS` first and needs no sudo.
 - The Risk Firewall reads button labels in 17 more languages, so "Acheter maintenant",

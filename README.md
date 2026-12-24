@@ -74,7 +74,7 @@ deskmage demo
 
 👉 **See [docs/AGENTS.md](docs/AGENTS.md)** for complete per-client config snippets, MCP tool schemas (`observe`, `run_batch`, `guide_highlight`), raw socket examples, and troubleshooting.
 
-> **v0.1.1.** On macOS (Apple Silicon, macOS 14 or later), every layer is tested on a
+> **v0.1.2.** On macOS (Apple Silicon, macOS 14 or later), every layer is tested on a
 > real Mac:
 >
 > - the engine and the safety layer;
