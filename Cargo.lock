@@ -503,6 +503,7 @@ dependencies = [
  "deskmage-core",
  "fs4",
  "futures-util",
+ "getrandom 0.4.4",
  "httparse",
  "jpeg-decoder",
  "libc",

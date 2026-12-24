@@ -354,8 +354,9 @@ pub fn open_grounder(choice: &GrounderChoice) -> Result<Grounding, String> {
         eprintln!("deskmage: loading {} in {} …", m.id, program.display());
         let server = ModelServer::start(&ServerSpec::llama_vision(program, &weights, &projector))
             .map_err(|e| e.to_string())?;
-        let g = HttpGrounder::new(HttpGrounderConfig::new(server.url(), m.id, style))
-            .map_err(|e| e.to_string())?;
+        let mut cfg = HttpGrounderConfig::new(server.url(), m.id, style);
+        cfg.key = Some(server.key().clone());
+        let g = HttpGrounder::new(cfg).map_err(|e| e.to_string())?;
         eprintln!("deskmage: grounding with {} at {}", m.id, server.url());
         return Ok(Grounding {
             grounder: Some(Arc::new(g)),

@@ -6,6 +6,10 @@
 //! arrive as events, and the only timeout is the bound on how long loading
 //! may take.
 //!
+//! What a server is asked says what is on the user's screen, so it answers
+//! only to a key made up for this one run: loopback alone would leave it
+//! open to every web page and every user of the machine.
+//!
 //! The server runs as a process tree: its own process group on Unix, a Job
 //! Object on Windows (which also stops it if deskmage itself dies). Only
 //! this handle reaps it, and only after stopping it, so what it stops can
@@ -21,6 +25,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use deskmage_core::secret::Secret;
 use process_wrap::std::{ChildWrapper, CommandWrap};
 use regex::Regex;
 
@@ -32,7 +37,9 @@ pub struct ServerSpec {
     pub args: Vec<String>,
     /// Its environment, besides PATH, HOME, TMPDIR and LANG (nothing else
     /// is passed on: no keys, no settings meant for another server).
-    /// `{port}` is replaced here too.
+    /// `{port}` is replaced here too, and `{key}` with the key made up for
+    /// this run ([`ModelServer::key`]). Unlike its arguments, other users
+    /// of the machine cannot read it.
     pub env: Vec<(String, String)>,
     /// A line of its output that says it is ready to answer.
     pub ready: Regex,
@@ -81,7 +88,14 @@ impl ServerSpec {
         ServerSpec {
             program,
             args: args.map(String::from).into(),
-            env: Vec::new(),
+            env: [
+                ("LLAMA_API_KEY", "{key}"),
+                // By default it keeps up to 8 GB of earlier prompts. Set
+                // here, builds older than the setting ignore it.
+                ("LLAMA_ARG_CACHE_RAM", "0"),
+            ]
+            .map(|(k, v)| (k.into(), v.into()))
+            .into(),
             // Printed once the model is loaded (not "HTTP server is
             // listening", which comes before it).
             ready: Regex::new(r"model loaded|starting the main loop").expect("valid pattern"),
@@ -97,6 +111,8 @@ pub enum ServerError {
     Spawn { program: String, error: String },
     #[error("no free port on this machine: {0}")]
     Port(String),
+    #[error("no key for the model server: {0}")]
+    Key(String),
     #[error("the model server stopped while starting ({status}); its last output:\n{output}")]
     Exited { status: String, output: String },
     #[error("the model server was not ready after {secs} s; its last output:\n{output}")]
@@ -153,6 +169,7 @@ pub struct ModelServer {
     pid: u32,
     port: u16,
     url: String,
+    key: Secret,
     output: Arc<Mutex<VecDeque<String>>>,
     child: Box<dyn ChildWrapper>,
 }
@@ -194,12 +211,17 @@ impl ModelServer {
     /// it before the async runtime, or from `spawn_blocking`.
     pub fn start(spec: &ServerSpec) -> Result<Self, ServerError> {
         let port = free_port()?;
+        let key = fresh_key()?;
         let fill = |s: &str| s.replace("{port}", &port.to_string());
         let mut cmd = Command::new(&spec.program);
         cmd.args(spec.args.iter().map(|a| fill(a)))
             .env_clear()
             .envs(passed_env())
-            .envs(spec.env.iter().map(|(k, v)| (k.clone(), fill(v))))
+            .envs(
+                spec.env
+                    .iter()
+                    .map(|(k, v)| (k.clone(), fill(v).replace("{key}", key.expose()))),
+            )
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -262,6 +284,7 @@ impl ModelServer {
             pid,
             port,
             url: format!("http://127.0.0.1:{port}{}", spec.api_path),
+            key,
             output,
             child,
         };
@@ -300,6 +323,11 @@ impl ModelServer {
     /// The OpenAI-compatible root, e.g. `http://127.0.0.1:52011/v1`.
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// What it was given for `{key}`: to be sent with every request.
+    pub fn key(&self) -> &Secret {
+        &self.key
     }
 
     pub fn port(&self) -> u16 {
@@ -358,6 +386,14 @@ fn free_port() -> Result<u16, ServerError> {
     l.local_addr()
         .map(|a| a.port())
         .map_err(|e| ServerError::Port(e.to_string()))
+}
+
+/// A key nobody can guess.
+fn fresh_key() -> Result<Secret, ServerError> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|e| ServerError::Key(e.to_string()))?;
+    let hex: String = b.iter().map(|b| format!("{b:02x}")).collect();
+    Secret::new(hex).ok_or_else(|| ServerError::Key("it is empty".into()))
 }
 
 /// The environment a server gets from ours.

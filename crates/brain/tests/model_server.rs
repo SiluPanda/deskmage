@@ -77,8 +77,12 @@ fn fake_main(mode: &str) {
     }
 }
 
-/// A request's first line and body.
+/// A request's first line and body. One without the key this server was
+/// started with is refused, as llama-server does.
 fn request(conn: &TcpStream) -> Option<(String, Vec<u8>)> {
+    let key = std::env::var("DESKMAGE_FAKE_KEY").unwrap();
+    assert!(key.len() >= 32, "{key}");
+    let mut known = false;
     let mut reader = BufReader::new(conn.try_clone().unwrap());
     let mut len = 0usize;
     let mut first = String::new();
@@ -93,12 +97,24 @@ fn request(conn: &TcpStream) -> Option<(String, Vec<u8>)> {
         if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
             len = v.trim().parse().unwrap_or(0);
         }
+        known |= line
+            .trim_end()
+            .eq_ignore_ascii_case(&format!("authorization: Bearer {key}"));
         if line == "\r\n" {
             break;
         }
     }
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body).unwrap();
+    if !known {
+        let e = r#"{"error":{"message":"Invalid API Key"}}"#;
+        let _ = write!(
+            &mut &*conn,
+            "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{e}",
+            e.len()
+        );
+        return None;
+    }
     Some((first, body))
 }
 
@@ -161,6 +177,7 @@ fn spec(mode: &str, watch: &Watch) -> ServerSpec {
         env: vec![
             ("DESKMAGE_FAKE_MODE".into(), mode.into()),
             ("DESKMAGE_FAKE_PORT".into(), "{port}".into()),
+            ("DESKMAGE_FAKE_KEY".into(), "{key}".into()),
             ("DESKMAGE_FAKE_WATCH".into(), watch.addr.clone()),
         ],
         ready: Regex::new("model loaded").unwrap(),
@@ -271,7 +288,17 @@ fn a_model_server_is_ready_when_it_says_so_and_stops_with_all_it_started() {
         .enable_all()
         .build()
         .unwrap();
-    let g = HttpGrounder::new(HttpGrounderConfig::new(&url, "fake", PromptStyle::Holo)).unwrap();
+    let mut cfg = HttpGrounderConfig::new(&url, "fake", PromptStyle::Holo);
+    // Nobody else does: the key is this run's own, and not in what the
+    // server prints.
+    let stranger = HttpGrounder::new(cfg.clone()).unwrap();
+    let refused = rt.block_on(stranger.ground(&frame(), "the Save button"));
+    assert!(
+        matches!(&refused, Err(e) if e.to_string().contains("Invalid API Key")),
+        "{refused:?}"
+    );
+    cfg.key = Some(server.key().clone());
+    let g = HttpGrounder::new(cfg).unwrap();
     let got = rt.block_on(g.ground(&frame(), "the Save button")).unwrap();
     assert_eq!(got.at, NormPoint::new(250, 750).unwrap());
     let pid = server.pid();
@@ -344,6 +371,9 @@ fn llama_servers_arguments_keep_it_on_this_machine() {
     for s in [&sees, &reads] {
         let args = s.args.join(" ");
         assert!(args.contains("--host 127.0.0.1 --port {port}"), "{args}");
+        // The key goes in its environment, which others cannot read.
+        assert!(!args.contains("key"), "{args}");
+        assert!(s.env.contains(&("LLAMA_API_KEY".into(), "{key}".into())));
         assert!(s.ready.is_match("srv    operator(): model loaded"));
         assert!(s.ready.is_match(
             "main: server is listening on http://127.0.0.1:8080 - starting the main loop"

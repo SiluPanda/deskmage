@@ -31,6 +31,8 @@ url = { workspace = true }
 httparse = "1"
 regex = { workspace = true }
 sha2 = { workspace = true }
+# The key a model server is given for one run.
+getrandom = "0.4"
 # A model server's whole process tree is stopped (process group, Job
 # Object); free disk space is checked before a download.
 process-wrap = { workspace = true, features = ["std", "process-group", "job-object", "kill-on-drop", "creation-flags"] }

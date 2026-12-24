@@ -50,7 +50,8 @@ fn next(asked: &str) -> String {
 
 fn answer(mut conn: TcpStream) {
     let mut reader = BufReader::new(conn.try_clone().unwrap());
-    let mut len = 0;
+    let key = format!("Bearer {}", std::env::var("LLAMA_API_KEY").unwrap());
+    let (mut len, mut known) = (0, false);
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).unwrap_or(0) == 0 {
@@ -59,12 +60,14 @@ fn answer(mut conn: TcpStream) {
         if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
             len = v.trim().parse().unwrap();
         }
+        known |= line.trim_end().ends_with(&key);
         if line == "\r\n" {
             break;
         }
     }
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body).unwrap();
+    assert!(known, "asked without the key it was started with");
     let v: Value = serde_json::from_slice(&body).unwrap();
     let e = serde_json::json!({ "choices": [{
         "delta": { "content": next(v["messages"][1]["content"].as_str().unwrap()) },

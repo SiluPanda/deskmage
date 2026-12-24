@@ -77,7 +77,8 @@ impl LocalPlanner {
             .await
             .map_err(|e| PlannerError::Connect(format!("the model server's start: {e}")))?
             .map_err(|e| PlannerError::Connect(e.to_string()))?;
-        let mut cfg = CompatConfig::new(server.url(), &*self.model, None);
+        let key = Some(server.key().clone());
+        let mut cfg = CompatConfig::new(server.url(), &*self.model, key);
         cfg.think = Some(false);
         cfg.temperature = Some(0.0);
         let (asked, watched) = watch::channel(Instant::now());
