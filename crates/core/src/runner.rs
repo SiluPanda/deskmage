@@ -586,6 +586,36 @@ impl Resolved {
     }
 }
 
+/// The step before, if it may have opened the menu that is on the screen: a
+/// right-click, or a press on something that is no menu's item. Doing it
+/// again opens the menu again.
+#[derive(Clone, Debug)]
+struct Opener {
+    action: Action,
+    mode: ExecMode,
+    target: Resolved,
+    app: AppContext,
+    /// The items of menus that were open just before it.
+    before: Vec<String>,
+}
+
+impl Opener {
+    /// What the menu is about, where it says: the thing right-clicked.
+    fn about(&self) -> Option<&str> {
+        let label = self.target.live.as_ref().map(|l| l.label.as_str())?;
+        (right_clicks(&self.action) && !label.trim().is_empty()).then_some(label)
+    }
+}
+
+/// A human's answer about a step.
+enum Answer {
+    No,
+    Yes,
+    /// Yes, and this is its target now: the menu that it is in was opened
+    /// again.
+    YesTo(Box<Resolved>),
+}
+
 /// What a confirmed step depends on besides its target, so the scene can
 /// be read again after the human approves.
 #[derive(Clone, Copy, Default)]
@@ -641,6 +671,12 @@ pub struct Engine {
     last_input: AtomicU64,
     /// Observations list the commands of closed menus that fit this request.
     menus_for: Mutex<Option<Arc<str>>>,
+    /// What may have opened the menu on the screen, of any batch.
+    opener: Mutex<Option<Opener>>,
+    /// Nothing was done since the last observation.
+    looked: AtomicBool,
+    /// Text was put in a field since the last observation.
+    typed: AtomicBool,
 }
 
 /// While it lives, observations list what fits a request in the closed menus
@@ -955,6 +991,9 @@ impl Engine {
             batch_running: AtomicBool::new(false),
             last_input: AtomicU64::new(0),
             menus_for: Mutex::new(None),
+            opener: Mutex::new(None),
+            looked: AtomicBool::new(false),
+            typed: AtomicBool::new(false),
         })
     }
 
@@ -1164,9 +1203,12 @@ impl Engine {
         if !batch && self.batch_running.load(Ordering::SeqCst) {
             return Err(StepError::Busy);
         }
-        registry
+        let installed = registry
             .install(parts)
-            .map_err(|e| StepError::Platform(PlatformError::Backend(e.to_string())))
+            .map_err(|e| StepError::Platform(PlatformError::Backend(e.to_string())))?;
+        self.looked.store(true, Ordering::SeqCst);
+        self.typed.store(false, Ordering::SeqCst);
+        Ok(installed)
     }
 
     fn set_batch_running(&self, running: bool) {
@@ -1323,6 +1365,7 @@ impl Engine {
     /// tells whether it touched anything one would act on. So a tooltip
     /// that comes up between two steps does not cost the planner a turn.
     async fn element_of(&self, token: ElementToken) -> Result<(Element, NativeHandle), StepError> {
+        let typed = self.typed.load(Ordering::SeqCst);
         let mut looks = 0;
         loop {
             let (found, changes) = {
@@ -1339,7 +1382,7 @@ impl Engine {
                 return Err(void.into());
             };
             let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-            match reg.reaffirm(&parts, changes) {
+            match reg.reaffirm(&parts, changes, typed) {
                 Reaffirmed::TooEarly => {}
                 Reaffirmed::Changed => return Err(void.into()),
                 Reaffirmed::Same => {
@@ -1348,6 +1391,29 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// Has what deskmage typed since the snapshot changed only places on the
+    /// screen? The installed snapshot then has the new ones.
+    async fn only_pushed_aside(&self) -> bool {
+        if !self.typed.load(Ordering::SeqCst) {
+            return false;
+        }
+        for _ in 0..MAX_LOOKS {
+            let changes = {
+                let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                reg.changes()
+            };
+            let Ok(parts) = self.raw_snapshot().await else {
+                return false;
+            };
+            let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            match reg.reaffirm(&parts, changes, true) {
+                Reaffirmed::TooEarly => {}
+                r => return r == Reaffirmed::Same,
+            }
+        }
+        false
     }
 
     async fn read_and_verify(
@@ -1854,10 +1920,14 @@ impl Engine {
         menus: bool,
     ) -> Result<(Resolved, AimHow), StepError> {
         if let Some(tok) = t.element {
-            let (el, handle) = self.element_of(tok).await?;
-            let live = self
-                .verify_live(&el, handle, t.label.as_deref(), t.role.as_deref())
-                .await?;
+            let (label, role) = (t.label.as_deref(), t.role.as_deref());
+            let (mut el, mut handle) = self.element_of(tok).await?;
+            let mut live = self.verify_live(&el, handle, label, role).await;
+            if matches!(live, Err(StepError::Shifted(_))) && self.only_pushed_aside().await {
+                (el, handle) = self.element_of(tok).await?;
+                live = self.verify_live(&el, handle, label, role).await;
+            }
+            let live = live?;
             let r = Resolved {
                 source: el.source,
                 point: live.frame.center(),
@@ -2131,16 +2201,29 @@ impl Engine {
         summary: Option<String>,
         spec: SceneSpec<'_>,
         scene: Scene,
-    ) -> Result<bool, StepEnd> {
+    ) -> Result<Answer, StepEnd> {
         let id = self.confirm_seq.fetch_add(1, Ordering::SeqCst);
-        let summary =
-            summary.unwrap_or_else(|| describe(action, target.and_then(|t| t.live.as_ref()), app));
+        let opener = target.and_then(|t| self.opener_of(t));
+        let summary = summary.unwrap_or_else(|| {
+            let about = opener.as_ref().and_then(Opener::about);
+            describe_about(action, target.and_then(|t| t.live.as_ref()), about, app)
+        });
         let fingerprint = Fingerprint::of(
             action,
             target.and_then(Resolved::identity).as_ref(),
             app,
             &scene,
         );
+        // An open menu takes the click on the card for its own, and closes.
+        // So it is closed first, and opened again once the step is approved.
+        let closed = match (&opener, target) {
+            (Some(_), Some(t)) => self.close_menu(run, t, app).await,
+            _ => false,
+        };
+        let shown = match &opener {
+            Some(o) if closed => Some(&o.target),
+            _ => target,
+        };
         let req = ConfirmationRequest {
             id,
             batch_id: run.id.clone(),
@@ -2148,7 +2231,7 @@ impl Engine {
             action: action.clone(),
             summary: summary.clone(),
             verdict: verdict.clone(),
-            target_rect: target
+            target_rect: shown
                 .filter(|t| t.place().is_some())
                 .and_then(|t| t.live.as_ref())
                 .map(|l| l.frame),
@@ -2222,7 +2305,7 @@ impl Engine {
             approved,
         });
         if !approved {
-            return Ok(false);
+            return Ok(Answer::No);
         }
         // Read again all the approval covers: exactly what was shown, where
         // it lands (the app in front, the focused field, the drop target, a
@@ -2241,9 +2324,26 @@ impl Engine {
                         error: StepError::NoBackend(t.source),
                     }));
                 };
-                match backend.read_live(live.handle).await {
-                    Ok(n) => Some((t.source, n)),
-                    Err(_) => return changed(),
+                let now = backend.read_live(live.handle).await.ok();
+                let there = |n: &LiveElement| Some(live_identity(t.source, n)) == t.identity();
+                match (now, &opener) {
+                    // Its menu was closed: for the card, or by the click.
+                    (n, Some(o)) if !n.as_ref().is_some_and(there) => {
+                        let again = self.reopen(run, index, action, o, t).await?;
+                        let Some(live) = again.live.as_ref() else {
+                            return changed();
+                        };
+                        let Ok(scene) = self.read_scene(run, &spec, Some(live)).await else {
+                            return changed();
+                        };
+                        let fp = Fingerprint::of(action, t.identity().as_ref(), &live.app, &scene);
+                        return match ApprovalProof::for_request(&req).matches_fingerprint(&fp) {
+                            true => Ok(Answer::YesTo(Box::new(again))),
+                            false => changed(),
+                        };
+                    }
+                    (Some(n), _) => Some((t.source, n)),
+                    (None, _) => return changed(),
                 }
             }
             None => None,
@@ -2268,7 +2368,216 @@ impl Engine {
         if !ApprovalProof::for_request(&req).matches_fingerprint(&fp) {
             return changed();
         }
-        Ok(true)
+        Ok(Answer::Yes)
+    }
+
+    /// Keep a step that was done, if it may have opened a menu, until the
+    /// next one.
+    fn keep_opener(
+        &self,
+        action: &Action,
+        mode: ExecMode,
+        target: Option<&Resolved>,
+        app: &AppContext,
+    ) {
+        let looked = self.looked.swap(false, Ordering::SeqCst);
+        let may_open = |t: &&Resolved| {
+            let item = t.live.as_ref().is_none_or(|l| l.role == Role::MenuItem);
+            // A right-click opens a menu of its own. A press may also have
+            // done something else while a menu was open: that is known only
+            // if the screen was looked at just before it.
+            t.source != ElementSource::Cdp && !item && (looked || right_clicks(action))
+        };
+        let opener = target
+            .filter(|_| presses(action))
+            .filter(may_open)
+            .map(|t| Opener {
+                action: action.clone(),
+                mode,
+                target: t.clone(),
+                app: app.clone(),
+                before: match right_clicks(action) {
+                    true => Vec::new(),
+                    false => self.open_menu_items(),
+                },
+            });
+        *self.opener.lock().unwrap_or_else(|e| e.into_inner()) = opener;
+    }
+
+    /// The items of open menus in the last observation.
+    fn open_menu_items(&self) -> Vec<String> {
+        let Some(s) = self.current_snapshot() else {
+            return Vec::new();
+        };
+        s.elements
+            .iter()
+            .filter(|e| e.role == Role::MenuItem && !e.frame.is_empty())
+            .map(|e| label_key(&e.label))
+            .collect()
+    }
+
+    /// What opened the menu that `t` is an item of, if that is known.
+    fn opener_of(&self, t: &Resolved) -> Option<Opener> {
+        let item = t.live.as_ref().filter(|l| l.role == Role::MenuItem)?;
+        if t.source == ElementSource::Cdp || t.place().is_none() {
+            return None;
+        }
+        let kept = self.opener.lock().unwrap_or_else(|e| e.into_inner());
+        kept.clone().filter(|o| {
+            o.target.source == t.source
+                && o.app.pid == item.app.pid
+                && !o.before.contains(&label_key(&item.label))
+        })
+    }
+
+    /// Close the menu that `t` is an item of, as Escape does, once for each
+    /// menu that opened from another. Has it closed?
+    async fn close_menu(&self, run: &Run, t: &Resolved, app: &AppContext) -> bool {
+        const MENUS: usize = 3;
+        const CLOSES_WITHIN: Duration = Duration::from_millis(800);
+        let escape = KeyCombo::named(NamedKey::Escape);
+        let (Ok(dest), Some(b), Some(h)) = (
+            self.key_dest(run, app),
+            self.backend(t.source),
+            t.backend_handle(),
+        ) else {
+            return false;
+        };
+        let mut rx = self.router.bus().subscribe();
+        for _ in 0..MENUS {
+            if self.input.tap(&escape, dest).is_err() {
+                return false;
+            }
+            let deadline = Instant::now() + CLOSES_WITHIN;
+            loop {
+                let there = b.read_live(h).await.ok();
+                if there.is_none_or(|l| Some(live_identity(t.source, &l)) != t.identity()) {
+                    return true;
+                }
+                if !self.screen_changes(run, &mut rx, deadline).await {
+                    break;
+                }
+            }
+        }
+        false
+    }
+
+    /// Open the menu again that `t`, which `action` is about, is an item of,
+    /// by the step that opened it, and find `t` in it. The approval was for
+    /// these two: what the menu is about, and the item. One that is not what
+    /// it was voids it.
+    async fn reopen(
+        &self,
+        run: &mut Run,
+        index: usize,
+        action: &Action,
+        opener: &Opener,
+        t: &Resolved,
+    ) -> Result<Resolved, StepEnd> {
+        const OPENS_WITHIN: Duration = Duration::from_secs(3);
+        let changed = || {
+            StepEnd::Stop(BatchStatus::Diverged {
+                step: index,
+                error: StepError::ChangedDuringConfirmation,
+            })
+        };
+        let from = &opener.target;
+        let (Some(b), Some(h)) = (self.backend(from.source), from.backend_handle()) else {
+            return Err(changed());
+        };
+        let from = Resolved {
+            live: Some(b.read_live(h).await.map_err(|_| changed())?),
+            ..from.clone()
+        };
+        if from.identity() != opener.target.identity() {
+            return Err(changed());
+        }
+        let mut rx = self.router.bus().subscribe();
+        let mode = run.mode;
+        self.step_in(run, opener.mode);
+        let opened = self
+            .dispatch(
+                run,
+                index,
+                &opener.action,
+                Some(&from),
+                None,
+                &opener.app,
+                from.source,
+                None,
+            )
+            .await;
+        self.step_in(run, mode);
+        opened?;
+        let deadline = Instant::now() + OPENS_WITHIN;
+        loop {
+            if let Some(again) = self.item_again(action, run.mode, t).await {
+                return Ok(again);
+            }
+            if !self.screen_changes(run, &mut rx, deadline).await {
+                return Err(match run.cancel.is_cancelled() {
+                    true => StepEnd::Stop(BatchStatus::Aborted {
+                        cause: self.abort_cause(run),
+                    }),
+                    false => changed(),
+                });
+            }
+        }
+    }
+
+    /// The item `t` in a menu that was opened again: the only one that is
+    /// called so, and the same in all that the step was judged by.
+    async fn item_again(&self, action: &Action, mode: ExecMode, t: &Resolved) -> Option<Resolved> {
+        let was = t.live.as_ref()?;
+        let parts = self.raw_snapshot().await.ok()?;
+        let mut found = parts
+            .iter()
+            .filter(|p| p.source == t.source && p.app.pid == was.app.pid)
+            .flat_map(|p| &p.elements)
+            .filter(|e| e.role == Role::MenuItem && !e.frame.is_empty())
+            .filter(|e| label_key(&e.label) == label_key(&was.label));
+        let (Some(item), None) = (found.next(), found.next()) else {
+            return None;
+        };
+        let live = self.backend(t.source)?.read_live(item.handle).await.ok()?;
+        let again = Resolved {
+            source: t.source,
+            point: live.frame.center(),
+            live: Some(live),
+            recognized: None,
+            described: None,
+        };
+        let again = match lands_in_the_middle(action, mode, t.source) {
+            true => self.landing(again).await,
+            false => again,
+        };
+        let same = again.live.as_ref().is_some_and(|l| {
+            l.enabled && l.firewall_info() == was.firewall_info() && same_app(&l.app, &was.app)
+        });
+        same.then_some(again)
+    }
+
+    /// Wait until an app says that something changed. `false`: nothing did
+    /// before `deadline`, or the run was stopped.
+    async fn screen_changes(
+        &self,
+        run: &Run,
+        rx: &mut broadcast::Receiver<UiEvent>,
+        deadline: Instant,
+    ) -> bool {
+        use tokio::sync::broadcast::error::RecvError;
+        loop {
+            tokio::select! {
+                biased;
+                _ = run.cancel.cancelled() => return false,
+                _ = tokio::time::sleep_until(deadline) => return false,
+                ev = rx.recv() => match ev {
+                    Ok(UiEvent { kind: UiEventKind::Ax { .. }, .. }) | Err(RecvError::Lagged(_)) => return true,
+                    Ok(_) => {}
+                    Err(RecvError::Closed) => return false,
+                },
+            }
+        }
     }
 
     /// Why `run` was cancelled: its own abort handle's cause, else the kill
@@ -3474,8 +3783,8 @@ impl Engine {
                     )
                     .await
                 {
-                    Ok(true) => {}
-                    Ok(false) => {
+                    Ok(Answer::Yes | Answer::YesTo(_)) => {}
+                    Ok(Answer::No) => {
                         return stop_with(
                             run,
                             StepEnd::Stop(BatchStatus::Denied { step: index }),
@@ -3576,7 +3885,7 @@ impl Engine {
             return StepEnd::Continue;
         }
         // From here on, a click is what it lands on.
-        let target = match target {
+        let mut target = match target {
             Some(t) if t.place().is_some() && lands_in_the_middle(action, run.mode, t.source) => {
                 Some(self.landing(t).await)
             }
@@ -3783,8 +4092,9 @@ impl Engine {
                 )
                 .await
             {
-                Ok(true) => {}
-                Ok(false) => {
+                Ok(Answer::Yes) => {}
+                Ok(Answer::YesTo(now)) => target = Some(*now),
+                Ok(Answer::No) => {
                     return stop_with(
                         run,
                         StepEnd::Stop(BatchStatus::Denied { step: index }),
@@ -3850,6 +4160,10 @@ impl Engine {
                     run.inputs += 1;
                     run.settled_since = None;
                     run.clicked = clicked_field(action, run.mode, target.as_ref());
+                    self.keep_opener(action, run.mode, target.as_ref(), &app);
+                    if matches!(action, Action::SetValue { .. } | Action::Type { .. }) {
+                        self.typed.store(true, Ordering::SeqCst);
+                    }
                     // A settle seen before this input is not the one after
                     // the last action.
                     run.clear(Clock::UiSettled);
@@ -4162,6 +4476,11 @@ fn may_point(run: &Run, t: &Resolved) -> bool {
     (run.auto || run.mode == ExecMode::Drive) && t.place().is_some()
 }
 
+/// Is the action a right-click?
+fn right_clicks(action: &Action) -> bool {
+    matches!(action, Action::Click { button, .. } if *button == crate::action::MouseButton::Right)
+}
+
 /// Is the action a press, or a click?
 fn presses(action: &Action) -> bool {
     matches!(
@@ -4234,10 +4553,22 @@ fn or_clicked(run: &Run, focused: Option<LiveElement>) -> Option<LiveElement> {
 
 /// One-line human description of an action for the review card.
 pub fn describe(action: &Action, target: Option<&LiveElement>, app: &AppContext) -> String {
+    describe_about(action, target, None, app)
+}
+
+/// The same, of an item in the menu of the thing called `about`.
+fn describe_about(
+    action: &Action,
+    target: Option<&LiveElement>,
+    about: Option<&str>,
+    app: &AppContext,
+) -> String {
+    let about = about.map(|a| format!(" for “{}”", truncate(a, 40)));
     let what = target
         .map(|t| {
             let role = t.role.as_str().replace('_', " ");
-            format!("{role} “{}”", truncate(&t.label, 60))
+            let about = about.as_deref().unwrap_or_default();
+            format!("{role} “{}”{about}", truncate(&t.label, 60))
         })
         .unwrap_or_default();
     let app_name = if app.name.is_empty() {
@@ -4762,13 +5093,38 @@ mod page_backend_tests {
     }
 
     /// A window where pressing the first button makes something new appear
-    /// (`adds`), or gives the second one another name (`renames`).
+    /// (`adds`), gives the second one another name (`renames`), or pushes it
+    /// down (`pushes`). Its app announces the change, or not (`quiet`).
     struct Lively {
         now: Mutex<RawSnapshot>,
         router: std::sync::OnceLock<Arc<crate::events::EventRouter>>,
         adds: Option<RawElement>,
         renames: Option<&'static str>,
+        pushes: f64,
+        quiet: bool,
         pressed: Mutex<Vec<u64>>,
+    }
+
+    impl Lively {
+        fn engine(self: &Arc<Self>) -> Arc<Engine> {
+            let e = Engine::new(EngineParts {
+                primary: self.clone(),
+                primary_source: ElementSource::Ax,
+                extra: vec![],
+                input: Arc::new(RecordingInput::default()),
+                overlay: None,
+                audio: None,
+                capture: None,
+                tools: None,
+                grounder: None,
+                decisions: None,
+                gate: Arc::new(DenyAllGate),
+                firewall: Firewall::default(),
+                config: EngineConfig::default(),
+            });
+            let _ = self.router.set(e.router().clone());
+            e
+        }
     }
 
     impl PlatformAccessibility for Lively {
@@ -4806,6 +5162,13 @@ mod page_backend_tests {
                 now.elements[2].label = name.into();
             }
             now.elements.extend(self.adds.clone());
+            if h.0 == 2 {
+                now.elements[1].frame.h += self.pushes;
+                now.elements[2].frame.y += self.pushes;
+            }
+            if self.quiet {
+                return Box::pin(async { Ok(()) });
+            }
             let router = self.router.get().unwrap();
             router.ax_notification(
                 ElementSource::Ax,
@@ -4851,24 +5214,11 @@ mod page_backend_tests {
                 router: std::sync::OnceLock::new(),
                 adds,
                 renames,
+                pushes: 0.0,
+                quiet: false,
                 pressed: Mutex::default(),
             });
-            let e = Engine::new(EngineParts {
-                primary: desk.clone(),
-                primary_source: ElementSource::Ax,
-                extra: vec![],
-                input: Arc::new(RecordingInput::default()),
-                overlay: None,
-                audio: None,
-                capture: None,
-                tools: None,
-                grounder: None,
-                decisions: None,
-                gate: Arc::new(DenyAllGate),
-                firewall: Firewall::default(),
-                config: EngineConfig::default(),
-            });
-            let _ = desk.router.set(e.router().clone());
+            let e = desk.engine();
             let s = e.observe().await.unwrap();
             let actions = [1, 2]
                 .map(|i| Action::Press {
@@ -4886,6 +5236,67 @@ mod page_backend_tests {
                 matches!(res.status, BatchStatus::Completed),
                 pressed.len() == 2
             );
+        }
+    }
+
+    /// A field that grows with its text pushes aside what is next to it. That
+    /// is no reason to stop, where it is all that changed. Only typing does
+    /// that: what a press moves is looked at first.
+    #[tokio::test]
+    async fn a_plan_goes_on_after_text_that_only_pushed_things_aside() {
+        for (types, renames, quiet, done) in [
+            (true, None, true, vec![2, 3]),
+            (true, None, false, vec![2, 3]),
+            (true, Some("Delete"), true, vec![2]),
+            (true, Some("Delete"), false, vec![2]),
+            (false, None, true, vec![2]),
+            (false, None, false, vec![2]),
+        ] {
+            let desk = Arc::new(Lively {
+                now: Mutex::new(RawSnapshot {
+                    source: ElementSource::Ax,
+                    app: app("Notes", 7),
+                    elements: vec![
+                        el(1, Role::Window, "Notes", None),
+                        el(2, Role::TextField, "Note", Some(0)),
+                        el(3, Role::Button, "Add", Some(0)),
+                    ],
+                }),
+                router: std::sync::OnceLock::new(),
+                adds: None,
+                renames,
+                pushes: 18.0,
+                quiet,
+                pressed: Mutex::default(),
+            });
+            let e = desk.engine();
+            let s = e.observe().await.unwrap();
+            let [field, add] = [1, 2].map(|i| Target::token(s.elements[i].token));
+            let first = if types {
+                Action::SetValue {
+                    target: field,
+                    value: "milk\neggs".into(),
+                }
+            } else {
+                Action::Press { target: field }
+            };
+            let batch = Batch {
+                id: None,
+                mode: ExecMode::Background,
+                actions: vec![first, Action::Press { target: add }],
+            };
+            let res = e.run_batch(batch, None, None).await;
+            let case = format!("typed: {types}, renamed: {renames:?}, quiet: {quiet}");
+            assert_eq!(*desk.pressed.lock().unwrap(), done, "{case}: {res:?}");
+            let all = done.len() == 2;
+            assert_eq!(
+                matches!(res.status, BatchStatus::Completed),
+                all,
+                "{case}: {res:?}"
+            );
+            // A new look starts afresh: nothing was typed since.
+            e.observe().await.unwrap();
+            assert!(!e.typed.load(Ordering::SeqCst));
         }
     }
 
@@ -5497,6 +5908,287 @@ mod page_backend_tests {
         assert_eq!(asked.len(), 2);
         assert!(asked.iter().all(|r| r.target_rect.is_none()), "{asked:?}");
         assert!(input.posted().is_empty());
+    }
+
+    /// A folder's window. Its files and its button "More" have a menu, a new
+    /// one each time it opens. Escape closes it.
+    struct Folder {
+        file: Mutex<&'static str>,
+        /// What the first menu to open calls its item, and what others do.
+        items: [&'static str; 2],
+        /// The menu that is open: the how-manieth.
+        open: Mutex<Option<u64>>,
+        did: Mutex<Vec<String>>,
+        input: Arc<RecordingInput>,
+        escapes: Mutex<usize>,
+    }
+
+    const FILE: Rect = Rect::new(10.0, 10.0, 80.0, 20.0);
+    const ITEM: Rect = Rect::new(50.0, 50.0, 100.0, 20.0);
+
+    impl Folder {
+        fn new(items: [&'static str; 2]) -> Arc<Self> {
+            Arc::new(Folder {
+                file: Mutex::new("Old notes.txt"),
+                items,
+                open: Mutex::default(),
+                did: Mutex::default(),
+                input: Arc::default(),
+                escapes: Mutex::default(),
+            })
+        }
+
+        fn menu(&self) -> Option<u64> {
+            let escape = |p: &&Posted| matches!(p, Posted::Key { key, down: true, .. } if *key == Key::Named(NamedKey::Escape));
+            let escapes = self.input.posted().iter().filter(escape).count();
+            let mut open = self.open.lock().unwrap();
+            if std::mem::replace(&mut *self.escapes.lock().unwrap(), escapes) != escapes {
+                *open = None;
+            }
+            *open
+        }
+
+        fn show_menu(&self, of: &str) {
+            let nth = self.did().iter().filter(|d| d.starts_with("menu")).count() as u64 + 1;
+            self.did.lock().unwrap().push(format!("menu of {of}"));
+            self.menu();
+            *self.open.lock().unwrap() = Some(nth);
+        }
+
+        fn did(&self) -> Vec<String> {
+            self.did.lock().unwrap().clone()
+        }
+
+        fn elements(&self) -> Vec<RawElement> {
+            let mut all = vec![
+                el(1, Role::Window, "Documents", None),
+                el(2, Role::Cell, *self.file.lock().unwrap(), Some(0)),
+                el(3, Role::Button, "More", Some(0)),
+                el(4, Role::Button, "Refresh", Some(0)),
+            ];
+            all[1].frame = FILE;
+            if let Some(n) = self.menu() {
+                let name = self.items[usize::from(n > 1)];
+                all.push(el(n * 100, Role::MenuItem, name, Some(0)));
+                all[4].frame = ITEM;
+            }
+            all
+        }
+
+        fn engine(self: &Arc<Self>, gate: Arc<dyn ConfirmationGate>) -> Arc<Engine> {
+            Engine::new(EngineParts {
+                primary: self.clone(),
+                primary_source: ElementSource::Ax,
+                extra: Vec::new(),
+                input: self.input.clone(),
+                overlay: None,
+                audio: None,
+                capture: None,
+                tools: None,
+                grounder: None,
+                decisions: None,
+                gate,
+                firewall: Firewall::default(),
+                config: EngineConfig::default(),
+            })
+        }
+    }
+
+    impl PlatformAccessibility for Folder {
+        fn name(&self) -> &'static str {
+            "folder"
+        }
+        fn snapshot<'a>(&'a self, _: &'a ObserveScope) -> PlatformFuture<'a, Vec<RawSnapshot>> {
+            let window = RawSnapshot {
+                source: ElementSource::Ax,
+                app: app("Files", 7),
+                elements: self.elements(),
+            };
+            Box::pin(async move { Ok(vec![window]) })
+        }
+        fn read_live(&self, h: NativeHandle) -> PlatformFuture<'_, LiveElement> {
+            let found = self.elements().into_iter().find(|e| e.handle == h);
+            let live = found.map(|e| LiveElement {
+                role: e.role,
+                label: e.label,
+                value: None,
+                frame: e.frame,
+                enabled: true,
+                focused: false,
+                secure: false,
+                parent_label: None,
+                autocomplete: None,
+                input_type: None,
+                identity: e.identity,
+                handle: h,
+                app: app("Files", 7),
+            });
+            Box::pin(async move { live.ok_or(PlatformError::ElementGone) })
+        }
+        fn perform(&self, h: NativeHandle, op: ElementOp) -> PlatformFuture<'_, ()> {
+            match (h.0, op) {
+                (2, ElementOp::ShowMenu) => self.show_menu("the file"),
+                (3, ElementOp::Press) => self.show_menu("More"),
+                (4, ElementOp::Press) => self.did.lock().unwrap().push("refresh".into()),
+                (h, op) => self.did.lock().unwrap().push(format!("{op:?} {h}")),
+            }
+            Box::pin(async { Ok(()) })
+        }
+        fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn hit_test(&self, _: Point) -> PlatformFuture<'_, Option<LiveElement>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn frontmost(&self) -> PlatformFuture<'_, AppContext> {
+            Box::pin(async { Ok(app("Files", 7)) })
+        }
+    }
+
+    /// Something happens while a person decides.
+    struct Meanwhile<F>(F, crate::gate::ScriptedGate);
+
+    impl<F: Fn() + Send + Sync> ConfirmationGate for Meanwhile<F> {
+        fn request(&self, r: ConfirmationRequest) -> tokio::sync::oneshot::Receiver<HumanDecision> {
+            (self.0)();
+            self.1.request(r)
+        }
+    }
+
+    fn right_click(label: &str) -> Action {
+        click_on(Target::label(label), crate::action::MouseButton::Right, 1)
+    }
+
+    fn press(label: &str) -> Action {
+        Action::Press {
+            target: Target::label(label),
+        }
+    }
+
+    async fn all_of(e: &Arc<Engine>, actions: Vec<Action>) -> BatchStatus {
+        let batch = Batch {
+            id: None,
+            mode: ExecMode::Auto,
+            actions,
+        };
+        e.run_batch(batch, None, None).await.status
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_menu_is_closed_for_the_review_and_opened_again_by_the_step_that_opened_it() {
+        use crate::gate::{Scripted, ScriptedGate};
+        const TRASH: [&str; 2] = ["Move to Trash"; 2];
+        // Its own right-click, in the batch or in the one before, or a press
+        // on what has a menu.
+        for (first, then, of, about) in [
+            (None, "Old notes.txt", "the file", " for “Old notes.txt”"),
+            (
+                Some("Old notes.txt"),
+                "",
+                "the file",
+                " for “Old notes.txt”",
+            ),
+            (None, "More", "More", ""),
+        ] {
+            let desk = Folder::new(TRASH);
+            let gate = Arc::new(ScriptedGate::new([Scripted::Approve]));
+            let e = desk.engine(gate.clone());
+            let opens = |what: &str| match what {
+                "More" => press(what),
+                file => right_click(file),
+            };
+            if let Some(what) = first {
+                let status = all_of(&e, vec![opens(what)]).await;
+                assert!(matches!(status, BatchStatus::Completed), "{status:?}");
+            }
+            e.observe().await.unwrap();
+            let steps = Some(then).filter(|t| !t.is_empty()).map(opens);
+            let steps = steps.into_iter().chain([press("Move to Trash")]).collect();
+            let status = all_of(&e, steps).await;
+            assert!(matches!(status, BatchStatus::Completed), "{status:?}");
+            let menu = format!("menu of {of}");
+            assert_eq!(desk.did(), [&*menu, &*menu, "Press 200"]);
+            let asked = gate.requests();
+            assert_eq!(asked.len(), 1);
+            let summary = format!("Click menu item “Move to Trash”{about} in Files");
+            assert_eq!(asked[0].summary, summary);
+            // The menu was gone, so the card points at what it is about.
+            assert_ne!(asked[0].target_rect, Some(ITEM));
+            // One yes, one press: the next asks again.
+            desk.show_menu("the file");
+            let status = all_of(&e, vec![press("Move to Trash")]).await;
+            assert!(matches!(status, BatchStatus::Denied { .. }), "{status:?}");
+            assert_eq!(gate.requests().len(), 2);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_approval_is_void_where_the_menu_or_what_it_is_about_is_not_the_same_again() {
+        use crate::gate::{Scripted, ScriptedGate};
+        let steps = || vec![right_click("Old notes.txt"), press("Move to Trash")];
+        // A no: the menu stays closed.
+        let desk = Folder::new(["Move to Trash"; 2]);
+        let e = desk.engine(Arc::new(DenyAllGate));
+        let status = all_of(&e, steps()).await;
+        assert!(matches!(status, BatchStatus::Denied { step: 1 }));
+        assert_eq!((desk.did().len(), desk.menu()), (1, None));
+        // The menu has another item now, or the file is another one.
+        for (second, file, opened) in [
+            ("Delete Permanently", "Old notes.txt", 2),
+            ("Move to Trash", "Thesis.txt", 1),
+        ] {
+            let desk = Folder::new(["Move to Trash", second]);
+            let there = desk.clone();
+            let gate = Meanwhile(
+                move || *there.file.lock().unwrap() = file,
+                ScriptedGate::new([Scripted::Approve]),
+            );
+            let e = desk.engine(Arc::new(gate));
+            let status = all_of(&e, steps()).await;
+            let void = matches!(
+                status,
+                BatchStatus::Diverged {
+                    step: 1,
+                    error: StepError::ChangedDuringConfirmation
+                }
+            );
+            assert!(void, "{status:?}");
+            assert_eq!(desk.did(), vec!["menu of the file"; opened]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_step_that_may_not_have_opened_the_menu_is_not_done_again() {
+        use crate::gate::{Scripted, ScriptedGate};
+        for (by_hand, steps, did) in [
+            // The person opened it.
+            (true, vec![], vec!["menu of the file", "Press 100"]),
+            // It was open before the press.
+            (
+                true,
+                vec![press("Refresh")],
+                vec!["menu of the file", "refresh", "Press 100"],
+            ),
+            // No look at the screen tells which of the two opened it.
+            (
+                false,
+                vec![press("Refresh"), press("More")],
+                vec!["refresh", "menu of More", "Press 100"],
+            ),
+        ] {
+            let desk = Folder::new(["Move to Trash"; 2]);
+            let gate = Arc::new(ScriptedGate::new([Scripted::Approve]));
+            let e = desk.engine(gate.clone());
+            if by_hand {
+                desk.show_menu("the file");
+            }
+            let steps = steps.into_iter().chain([press("Move to Trash")]);
+            let status = all_of(&e, steps.collect()).await;
+            assert!(matches!(status, BatchStatus::Completed), "{status:?}");
+            assert_eq!(desk.did(), did);
+            assert!(desk.input.posted().is_empty());
+            assert_eq!(gate.requests()[0].target_rect, Some(ITEM));
+        }
     }
 
     #[tokio::test]

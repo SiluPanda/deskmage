@@ -127,6 +127,10 @@ live state before acting, and rejects it if:
   page that was left is never good again;
 - **`shifted` or `label_mismatch`**: the element moved or changed.
 
+Text that was filled in since the snapshot (`set_value`, `type`) may push things aside. After
+it, places may be other ones too, as long as every element with a name is still the same one
+and all are in the same order.
+
 It never clicks remembered coordinates. Each `observe` starts a new generation, so
 while a batch runs (this session's or another's) `observe` is refused with `busy`: a
 new generation would make the refs the batch is acting on stale. A batch observes

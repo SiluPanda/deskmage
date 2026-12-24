@@ -812,21 +812,28 @@ impl SnapshotRegistry {
     /// and a window's title do not matter. Nor do the commands of closed
     /// menus, which `parts` need not have: they are read again when one is
     /// pressed. `changes` is [`Self::changes`] from before the look.
-    pub fn reaffirm(&mut self, parts: &[RawSnapshot], changes: u64) -> Reaffirmed {
+    ///
+    /// `typed`: deskmage has put text in a field since the snapshot, and a
+    /// field that grows pushes aside what is next to it. Then places may be
+    /// other ones too, if all that has a name is still in the same order.
+    /// The snapshot takes on the new places.
+    pub fn reaffirm(&mut self, parts: &[RawSnapshot], changes: u64, typed: bool) -> Reaffirmed {
         if self.changes != changes {
             return Reaffirmed::TooEarly;
         }
         let Some(snap) = self.current.clone().filter(|_| self.invalid_all.is_none()) else {
             return Reaffirmed::Changed;
         };
-        // None: several go by this identity, so it says nothing.
-        let mut now: HashMap<(ElementSource, u64), Option<&RawElement>> = HashMap::new();
-        for p in parts {
-            for e in &p.elements {
-                now.entry((p.source, e.identity))
-                    .and_modify(|one| *one = None)
-                    .or_insert(Some(e));
-            }
+        // Each with its number in the look. None: several go by this
+        // identity, so it says nothing.
+        let mut now: HashMap<(ElementSource, u64), Option<(usize, &RawElement)>> = HashMap::new();
+        let seen = parts
+            .iter()
+            .flat_map(|p| p.elements.iter().map(|e| (p.source, e)));
+        for (n, (source, e)) in seen.enumerate() {
+            now.entry((source, e.identity))
+                .and_modify(|one| *one = None)
+                .or_insert(Some((n, e)));
         }
         let comes_up = |e: &RawElement| match &e.role {
             Role::Window | Role::Dialog | Role::MenuItem => true,
@@ -843,23 +850,39 @@ impl SnapshotRegistry {
             return Reaffirmed::Changed;
         }
         let mut good = Vec::new();
+        let mut moved = Vec::new();
+        let mut last: HashMap<ElementSource, usize> = HashMap::new();
         for (i, e) in snap.elements.iter().enumerate() {
             if in_closed_menu(&snap.elements, i) {
                 good.push(e.token.index);
                 continue;
             }
             let title = matches!(e.role, Role::Window | Role::Application);
-            let same = now.get(&(e.source, e.identity)).is_some_and(|n| {
-                n.is_some_and(|n| {
-                    n.role == e.role
-                        && n.frame.approx_eq(&e.frame, SAME_PLACE)
-                        && (title || label_key(&n.label) == label_key(&e.label))
-                })
+            let named = !e.label.trim().is_empty();
+            let same = now.get(&(e.source, e.identity)).copied().flatten();
+            let same = same.filter(|(_, n)| {
+                n.role == e.role && (title || label_key(&n.label) == label_key(&e.label))
             });
-            if same {
-                good.push(e.token.index);
-            } else if !e.label.trim().is_empty() {
+            match same {
+                Some((_, n)) if n.frame.approx_eq(&e.frame, SAME_PLACE) => {}
+                Some((_, n)) if typed => moved.push((i, n.frame)),
+                _ if named => return Reaffirmed::Changed,
+                _ => continue,
+            }
+            if let Some((n, _)) = same
+                && typed
+                && last.insert(e.source, n).is_some_and(|before| before > n)
+            {
                 return Reaffirmed::Changed;
+            }
+            good.push(e.token.index);
+        }
+        if !moved.is_empty()
+            && let Some(current) = &mut self.current
+        {
+            let current = Arc::make_mut(current);
+            for (i, frame) in moved {
+                current.elements[i].frame = frame;
             }
         }
         for i in good {
@@ -1164,7 +1187,7 @@ mod tests {
         let at = |i| ElementToken::new(1, i);
         assert!(reg.resolve(at(2)).is_err());
         let changes = reg.changes();
-        assert_eq!(reg.reaffirm(&[part(now)], changes), Reaffirmed::Same);
+        assert_eq!(reg.reaffirm(&[part(now)], changes, false), Reaffirmed::Same);
         for i in 0..5 {
             assert_eq!(
                 reg.resolve(at(i)).unwrap().element.identity,
@@ -1201,7 +1224,54 @@ mod tests {
             change(&mut now);
             let mut reg = voided(CREATED);
             let n = reg.changes();
-            assert_eq!(reg.reaffirm(&[part(now)], n), Reaffirmed::Changed, "{what}");
+            assert_eq!(
+                reg.reaffirm(&[part(now)], n, false),
+                Reaffirmed::Changed,
+                "{what}"
+            );
+            assert!(reg.resolve(ElementToken::new(1, 2)).is_err(), "{what}");
+        }
+    }
+
+    #[test]
+    fn what_was_typed_may_push_aside_what_is_next_to_it() {
+        // The title grows as it is filled in, and pushes the rest down.
+        let mut now = form();
+        now[1].value = Some("Groceries for the week".into());
+        now[1].frame.h += 18.0;
+        now[2..].iter_mut().for_each(|e| e.frame.y += 18.0);
+        let all = 0..5;
+        let mut reg = voided(CREATED);
+        let n = reg.changes();
+        assert_eq!(
+            reg.reaffirm(&[part(now.clone())], n, false),
+            Reaffirmed::Changed,
+            "nothing was typed"
+        );
+        assert_eq!(
+            reg.reaffirm(&[part(now.clone())], n, true),
+            Reaffirmed::Same
+        );
+        for i in all {
+            let e = reg.resolve(ElementToken::new(1, i)).unwrap().element;
+            assert_eq!(e.frame, now[i as usize].frame, "{i}");
+        }
+        // Places are all that typing changes.
+        type Change = fn(&mut Vec<RawElement>);
+        let changes: [(&str, Change); 5] = [
+            ("another name", |v| v[2].label = "Delete".into()),
+            ("another role", |v| v[2].role = Role::Link),
+            ("gone", |v| drop(v.remove(3))),
+            ("another order", |v| v.swap(2, 3)),
+            ("a dialog", |v| v.push(raw(20, Role::Dialog, "", Some(0)))),
+        ];
+        for (what, change) in changes {
+            let mut now = now.clone();
+            change(&mut now);
+            let mut reg = voided(CREATED);
+            let n = reg.changes();
+            let is = reg.reaffirm(&[part(now)], n, true);
+            assert_eq!(is, Reaffirmed::Changed, "{what}");
             assert!(reg.resolve(ElementToken::new(1, 2)).is_err(), "{what}");
         }
     }
@@ -1226,7 +1296,10 @@ mod tests {
             e.parent = e.parent.map(|p| p + 1);
         });
         let n = reg.changes();
-        assert_eq!(reg.reaffirm(&[part(now.clone())], n), Reaffirmed::Same);
+        assert_eq!(
+            reg.reaffirm(&[part(now.clone())], n, false),
+            Reaffirmed::Same
+        );
         assert_eq!(reg.resolve(command).unwrap().element.label, "Export");
         let snap = reg.current().unwrap();
         let (all_text, shown) = (snap.to_compact_text(), snap.to_shown_text());
@@ -1237,7 +1310,7 @@ mod tests {
         now.push(raw(40, Role::MenuItem, "Cut", Some(1)));
         reg.invalidate(all, CREATED);
         let n = reg.changes();
-        assert_eq!(reg.reaffirm(&[part(now)], n), Reaffirmed::Changed);
+        assert_eq!(reg.reaffirm(&[part(now)], n, false), Reaffirmed::Changed);
         assert!(reg.resolve(command).is_err());
     }
 
@@ -1247,7 +1320,7 @@ mod tests {
         now[4].frame.x += 30.0;
         let mut reg = voided(CREATED);
         let n = reg.changes();
-        assert_eq!(reg.reaffirm(&[part(now)], n), Reaffirmed::Same);
+        assert_eq!(reg.reaffirm(&[part(now)], n, false), Reaffirmed::Same);
         assert!(reg.resolve(ElementToken::new(1, 3)).is_ok());
         assert!(reg.resolve(ElementToken::new(1, 4)).is_err());
     }
@@ -1259,13 +1332,16 @@ mod tests {
         // A later change does not make up for it.
         reg.invalidate(all.clone(), CREATED);
         let n = reg.changes();
-        reg.reaffirm(&[part(form())], n);
+        reg.reaffirm(&[part(form())], n, false);
         assert!(reg.resolve(ElementToken::new(1, 2)).is_err());
 
         let mut reg = voided(CREATED);
         let n = reg.changes();
         reg.invalidate(all, CREATED);
-        assert_eq!(reg.reaffirm(&[part(form())], n), Reaffirmed::TooEarly);
+        assert_eq!(
+            reg.reaffirm(&[part(form())], n, false),
+            Reaffirmed::TooEarly
+        );
         assert!(reg.resolve(ElementToken::new(1, 2)).is_err());
     }
 

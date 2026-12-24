@@ -641,6 +641,8 @@ struct Painter<'a> {
     /// The input shape now (surface pixels).
     input: Vec<IRect>,
     raised: Option<Instant>,
+    /// A card was on the last frame.
+    card: bool,
     /// Without a compositor: which pixels are drawn, and each row's runs
     /// of them (the window's shape).
     opaque: Vec<bool>,
@@ -657,6 +659,7 @@ impl<'a> Painter<'a> {
             w,
             input: Vec::new(),
             raised: None,
+            card: false,
             opaque: if cut {
                 vec![false; width * height]
             } else {
@@ -676,7 +679,7 @@ impl<'a> Painter<'a> {
         dirty: Rect,
         shared: &Shared,
     ) -> Result<(), x11rb::errors::ConnectionError> {
-        let (pm, px, input) = {
+        let (pm, px, input, card) = {
             let scene = shared.scene.lock().unwrap();
             let Some(px) = scene.to_pixels(dirty) else {
                 return Ok(());
@@ -686,7 +689,8 @@ impl<'a> Painter<'a> {
                 .into_iter()
                 .filter_map(|r| scene.to_pixels(r))
                 .collect();
-            (scene.render(px, &shared.font), px, input)
+            let card = scene.card().is_some();
+            (scene.render(px, &shared.font), px, input, card)
         };
         let Some(pm) = pm else { return Ok(()) };
         let mut data = Vec::with_capacity(pm.data().len());
@@ -698,6 +702,14 @@ impl<'a> Painter<'a> {
                 data.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
             }
         }
+        // GNOME draws pop-ups in the order in which they opened, whatever is
+        // raised since. The window opens anew for a card, or a menu that is
+        // open would cover it. What it showed is asked for again (Expose).
+        if card && !self.card {
+            self.conn.unmap_window(self.w.id)?;
+            self.conn.map_window(self.w.id)?;
+        }
+        self.card = card;
         let row = px.w as usize * 4;
         let rows = (self.conn.maximum_request_bytes().saturating_sub(64) / row).max(1);
         let mut y = 0;
@@ -936,6 +948,15 @@ mod tests {
         assert_eq!(ov.guard_rects(), [c.frame]);
         let (go, stop) = (at(c.proceed), at(c.cancel));
         fake.wait_for("the card to take clicks", |s| s.shaped(2, go.0, go.1));
+        // It is drawn in a window that opened after any menu.
+        let log = fake.take_log();
+        let last = |what: String| log.iter().rposition(|l| l.starts_with(&what));
+        let anew = [
+            last(format!("UnmapWindow {:#x}", ov.window())),
+            last(format!("MapWindow {:#x}", ov.window())),
+            last("PutImage".into()),
+        ];
+        assert!(anew[0].is_some() && anew.is_sorted(), "{log:?}");
         assert!(!fake.state.lock().unwrap().shaped(2, 5, 5));
         // The user's click on Continue within the dwell (already on its
         // way as the card showed): not a decision. An exposure sent after

@@ -20,6 +20,12 @@ breaks.
 - **Red steps need a human.** They wait for approval through the daemon's own
   confirmation gate.
 - **An agent cannot approve its own Red steps.** The protocol has no approve message.
+- **A yes counts once, for what the card showed.** If the app or the element is another one
+  when you click Continue, nothing is done.
+- **An open menu is closed before you are asked.** It would cover the card, and take your
+  click. The card names what the menu was about ("Move to Trash" for "Old notes.txt"). After
+  your yes, the step that opened the menu is done again, and the same command is pressed. If
+  either is not the same any more, nothing is.
 - **Look-alike labels are caught.** Labels are Unicode-normalised (NFKD) before
   matching, so tricks like `Sénd` are still recognised.
 - **Labels are read in 18 languages.** Beyond English: Arabic, Chinese, Dutch, French,
@@ -30,7 +36,9 @@ breaks.
 **Acting on the right thing**
 
 - **Targets must still be what the agent saw.** An element token from an old snapshot,
-  or an element that moved or changed, is rejected.
+  or an element that moved or changed, is rejected. The one exception: text that deskmage
+  fills in makes some fields grow, and pushes aside what is next to them. A target that
+  moved then still counts if everything with a name is the same, and in the same order.
 - **Text goes to the field it was judged for.** If the focus moves just before the keys,
   the step is judged again. Words are never typed into a button, where a space would press
   it.

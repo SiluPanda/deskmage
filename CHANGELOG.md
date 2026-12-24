@@ -38,6 +38,11 @@ All notable changes to `deskmage` are documented in this file.
 - The approval card says in plain words why it asks ("This sends a message."), and always
   shows which app it is about, also when the text to be typed is long. Its letters are as
   large on Linux and Windows as on a Mac; they were a quarter smaller.
+- A command in an open menu can be approved. Before, the menu could cover the card, and on
+  Linux the click on Continue only closed the menu, after which the step failed. Now deskmage
+  closes the menu before it asks, and the card names what the menu was about ("Move to Trash"
+  for "Old notes.txt"). After your yes it opens the menu again and presses the command, if both
+  are still the same.
 - A row called "Buy milk" or "Pay rent" in a to-do list, notes, a calendar, a text editor or
   a file manager is no purchase, and is not asked about any more. Buttons there are judged
   as before, and so is everything on web pages and in other apps.
@@ -109,6 +114,9 @@ All notable changes to `deskmage` are documented in this file.
   status line or a clock no longer voids its refs. deskmage looks again, and the refs stay
   good if every element is still the same one, with the same name, in the same place. Another
   name, another place or a new dialog still stops it.
+- A plan also goes on when the text it filled in pushed things aside. The Finder's field for a
+  file's name is as wide as the name, and in Contacts "Last" moves as "First" is filled in, so
+  the next step was refused each time.
 - Which row, file or tab is selected is told (`selected`), and selecting one counts as a change
   on the screen.
 - Buttons that show only a symbol (`+`, `=`, `×`) are found by it.
@@ -159,6 +167,16 @@ All notable changes to `deskmage` are documented in this file.
 **Windows**
 
 - The download needs nothing else. The 0.1.1 one needed the Visual C++ runtime.
+- deskmage has run on a real Windows desktop (Windows Server 2025, on GitHub's own machines), and
+  what went wrong there is fixed:
+  - Changes in an app's window could end the program without a word. File Explorer sends many.
+  - Only the first of several buttons in a row was pressed, in Calculator for one.
+  - A press on a folder beside File Explorer's list only marked it. Now it opens. A press on a
+    file selects it, as a click does; before, it opened the file.
+  - `open_app` waits for the window of an app that was running already. Before, the next step
+    could look at the app that had been in front.
+  - deskmage took its own clicks for yours, and paused: "You took the mouse".
+- A model's download can start anew when the server asks for that.
 
 ## [0.1.1] — 2026-12-23
 

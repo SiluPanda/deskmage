@@ -727,6 +727,10 @@ fn answer(st: &mut State, r: Request<'_>, sequence: u16) -> Option<Vec<u8>> {
             st.log.push(format!("MapWindow {:#x}", m.window));
             return None;
         }
+        Request::UnmapWindow(u) => {
+            st.log.push(format!("UnmapWindow {:#x}", u.window));
+            return None;
+        }
         Request::DestroyWindow(d) => {
             st.log.push(format!("DestroyWindow {:#x}", d.window));
             return None;
