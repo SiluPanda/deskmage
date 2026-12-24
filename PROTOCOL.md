@@ -187,6 +187,12 @@ until a human re-arms the daemon.
   or the step fails with `label_mismatch`.
 - **A label that matches several elements** fails with `ambiguous`; target one by ref
   instead.
+- **A command in a closed menu** (macOS): where a `press` or click has a `label` that nothing
+  on the screen has, the commands in the menus of the app in front are looked through for
+  one with that whole name. It is pressed without opening the menu, in every mode. Nothing
+  else can be done with it: it has no place on the screen. During `deskmage task` the
+  commands that share a word with the task are listed at the end of a snapshot, with an
+  empty `frame`.
 - **`point`** is one of:
   - `{"norm": {"x", "y"}}`: 0–1000 in each axis, relative to the primary display;
   - `{"global": {"x", "y"}}`: global screen points.

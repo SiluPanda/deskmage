@@ -74,6 +74,7 @@ const REFERENCE: &str = r#"
 `{"ref": "s7:12", "label": "Send", "role": "button", "point": {"norm": {"x": 500, "y": 80}}}`, any of them:
 - `ref` names an element of the latest snapshot (`s<snapshot>:<index>`). Use refs from the latest snapshot only: older ones are refused, never guessed at. With a `ref`, a `label` is checked against the element.
 - `label` (with `role` when it helps) finds an element by its name. A label that matches several elements is refused: use the ref.
+- On a Mac, many commands are only in the app's closed menus at the top of the screen. Those that share a word with the task are listed last, under a `menu_bar` and without a place. `press` one by its ref, or any other by its whole name (`{"label": "Export as PDF…", "role": "menu_item"}`). Do not open the menu for it.
 - `point` is a last resort: 0 to 1000 on each axis of the main display.
 - `vla_hint` describes a target that has no name to find it by (an icon, a spot on a canvas or in a game): "the gear icon at the top right". A vision model looks for it on the screen. Quote any text on it (the “Start game” button), and add a `point` where you see it.
 
@@ -143,6 +144,7 @@ mod tests {
 
     use deskmage_core::action::{Condition, OPS, Target};
     use deskmage_core::keys::KeyCombo;
+    use deskmage_core::snapshot::Role;
 
     use super::*;
     use crate::stream::parse_plan;
@@ -199,13 +201,16 @@ mod tests {
         for c in conditions {
             serde_json::from_str::<Condition>(c).unwrap_or_else(|e| panic!("{c}: {e}"));
         }
-        let targets: Vec<&str> = spans(&prompt, "# Targets")
+        let targets: Vec<Target> = spans(&prompt, "# Targets")
             .into_iter()
             .filter(|s| s.starts_with('{'))
+            .map(|s| serde_json::from_str(s).unwrap_or_else(|e| panic!("{s}: {e}")))
             .collect();
-        assert_eq!(targets.len(), 1);
-        let t: Target = serde_json::from_str(targets[0]).unwrap();
-        assert!(t.element.is_some() && t.label.is_some() && t.point.is_some());
+        let [all, command] = targets.as_slice() else {
+            panic!("{targets:?}")
+        };
+        assert!(all.element.is_some() && all.label.is_some() && all.point.is_some());
+        assert_eq!(command.role.as_deref(), Some(Role::MenuItem.as_str()));
 
         let key_line = prompt.lines().find(|l| l.starts_with("- `key`:")).unwrap();
         let combos: Vec<&str> = key_line.split('"').skip(1).step_by(2).collect();

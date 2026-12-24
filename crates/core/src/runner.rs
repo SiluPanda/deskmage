@@ -52,6 +52,7 @@ use crate::geometry::{NormPoint, Point, Rect};
 use crate::ground::{self, GroundError, Grounder};
 use crate::input::{InputError, SafeInput};
 use crate::keys::{Key, KeyCombo, Modifier, Modifiers, NamedKey};
+use crate::menus::{MenuLook, in_closed_menu};
 use crate::platform::{
     ElementOp, KeyDest, LiveElement, ObserveScope, OcrText, OverlayCommand, PillMode,
     PlatformAccessibility, PlatformAudio, PlatformCapture, PlatformError, PlatformInput,
@@ -564,6 +565,16 @@ impl Resolved {
         self.live.as_ref().map(|l| l.handle)
     }
 
+    /// Where the pointer goes for it. Nowhere for a command of a closed
+    /// menu, which is only asked to do its work.
+    fn place(&self) -> Option<Point> {
+        let nowhere = self.source != ElementSource::Cdp
+            && self.live.as_ref().is_some_and(|l| {
+                l.role == Role::MenuItem && (l.frame.w <= 0.0 || l.frame.h <= 0.0)
+            });
+        (!nowhere).then_some(self.point)
+    }
+
     fn identity(&self) -> Option<TargetIdentity> {
         self.live.as_ref().map(|l| {
             TargetIdentity::new(self.source, l.identity, l.role.as_str(), &l.label, &l.frame)
@@ -624,6 +635,19 @@ pub struct Engine {
     batch_running: AtomicBool,
     /// Bus sequence just before the last input, of any batch.
     last_input: AtomicU64,
+    /// Observations list the commands of closed menus that fit this request.
+    menus_for: Mutex<Option<Arc<str>>>,
+}
+
+/// While it lives, observations list what fits a request in the closed menus
+/// ([`Engine::look_in_menus`]).
+#[must_use]
+pub struct MenusListed<'a>(&'a Engine);
+
+impl Drop for MenusListed<'_> {
+    fn drop(&mut self) {
+        *self.0.menus_for.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 impl std::fmt::Debug for Engine {
@@ -924,6 +948,7 @@ impl Engine {
             busy: tokio::sync::Mutex::new(()),
             batch_running: AtomicBool::new(false),
             last_input: AtomicU64::new(0),
+            menus_for: Mutex::new(None),
         })
     }
 
@@ -1010,8 +1035,17 @@ impl Engine {
     /// a page is never listed twice. An extra backend that fails is left
     /// out and the primary's view kept: the OS tree is still true.
     async fn raw_snapshot(&self) -> Result<Vec<RawSnapshot>, StepError> {
+        self.raw_snapshot_and(None).await
+    }
+
+    /// The same, with these commands of the app's closed menus.
+    async fn raw_snapshot_and(
+        &self,
+        menus: Option<MenuLook>,
+    ) -> Result<Vec<RawSnapshot>, StepError> {
         let scope = ObserveScope {
             visible_only: true,
+            menus,
             ..Default::default()
         };
         let mut parts = self.primary.snapshot(&scope).await?;
@@ -1027,7 +1061,11 @@ impl Engine {
         let mut pages = Vec::new();
         for (_, b) in &self.extra {
             for &pid in &pids {
-                let scope = ObserveScope { pid, ..scope };
+                let scope = ObserveScope {
+                    pid,
+                    visible_only: true,
+                    ..Default::default()
+                };
                 let Ok(found) = b.snapshot(&scope).await else {
                     continue;
                 };
@@ -1049,6 +1087,14 @@ impl Engine {
     /// itself with its `observe` step, and when it fails or diverges).
     pub async fn observe(&self) -> Result<Arc<Snapshot>, StepError> {
         self.observe_as(false).await
+    }
+
+    /// Until the returned guard is dropped, observations also list the
+    /// commands in the closed menus of the app in front that share a word
+    /// with `request`. Only macOS has menus that no window shows.
+    pub fn look_in_menus(&self, request: &str) -> MenusListed<'_> {
+        *self.menus_for.lock().unwrap_or_else(|e| e.into_inner()) = Some(request.into());
+        MenusListed(self)
     }
 
     /// The names of the open apps. Empty where the system cannot say.
@@ -1103,7 +1149,9 @@ impl Engine {
         if !batch && self.batch_running.load(Ordering::SeqCst) {
             return Err(StepError::Busy);
         }
-        let parts = self.raw_snapshot().await?;
+        let request = self.menus_for.lock().map(|r| r.clone());
+        let menus = request.unwrap_or_default().map(MenuLook::About);
+        let parts = self.raw_snapshot_and(menus).await?;
         let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
         // Checked again where it counts: a batch that started while the
         // sources were read must not find its refs replaced.
@@ -1401,6 +1449,7 @@ impl Engine {
                 LabelCandidate {
                     exact: exact.contains(t),
                     interactive: e.is_some_and(|e| e.role.is_interactive()),
+                    shown: !in_closed_menu(&snap.elements, t.index as usize),
                     enabled: e.is_some_and(|e| e.enabled),
                 }
             })
@@ -1537,21 +1586,23 @@ impl Engine {
         &self,
         run: &mut Run,
         t: &Target,
+        menus: bool,
     ) -> Option<Result<Resolved, StepError>> {
         let stop = run.cancel.clone();
         tokio::select! {
             biased;
             () = stop.cancelled() => None,
-            r = self.resolve(run, t) => Some(r),
+            r = self.resolve(run, t, menus) => Some(r),
         }
     }
 
-    async fn resolve(&self, run: &mut Run, t: &Target) -> Result<Resolved, StepError> {
+    /// `menus`: a name may be that of a command in a closed menu.
+    async fn resolve(&self, run: &mut Run, t: &Target, menus: bool) -> Result<Resolved, StepError> {
         let aimed = t.point.map(|p| self.aimed_point(p)).transpose()?;
         // A name (or ref) decides. The model's point only chooses between
         // controls that share the name, and becomes a landmark.
         if t.element.is_some() || t.label.is_some() {
-            match self.resolve_named(t, aimed).await {
+            match self.resolve_named(t, aimed, menus).await {
                 Ok((r, how)) => {
                     if let Some(a) = aimed {
                         run.aim = Some(AimReport::found(how, a, r.point));
@@ -1793,6 +1844,7 @@ impl Engine {
         &self,
         t: &Target,
         aimed: Option<Point>,
+        menus: bool,
     ) -> Result<(Resolved, AimHow), StepError> {
         if let Some(tok) = t.element {
             let (el, handle) = self.element_of(tok).await?;
@@ -1862,7 +1914,14 @@ impl Engine {
             };
             return Ok((r, how(picked)));
         }
-        // 3. Text on the screen that no element carries (canvases, games,
+        // 3. A command in a menu that is closed, by its whole name.
+        if menus
+            && role.as_ref().is_none_or(|r| *r == Role::MenuItem)
+            && let Some(r) = self.command_named(label).await?
+        {
+            return Ok((r, AimHow::Snapped));
+        }
+        // 4. Text on the screen that no element carries (canvases, games,
         //    apps whose accessibility is broken): on-device recognition.
         //    A role cannot be checked on pixels, so a target with one is
         //    never found this way.
@@ -1872,6 +1931,50 @@ impl Engine {
             return Ok((r, AimHow::Ocr));
         }
         Err(StepError::NotFound(label.to_string()))
+    }
+
+    /// The command `label` of the app's closed menus, where it has such.
+    async fn command_named(&self, label: &str) -> Result<Option<Resolved>, StepError> {
+        if !self.primary.has_closed_menus() {
+            return Ok(None);
+        }
+        let look = MenuLook::Named(label.into());
+        let parts = self.raw_snapshot_and(Some(look)).await?;
+        let mut found: Vec<&RawElement> = Vec::new();
+        for p in parts.iter().filter(|p| p.source == self.primary_source) {
+            for (i, e) in p.elements.iter().enumerate() {
+                if e.role == Role::MenuItem && in_closed_menu(&p.elements, i) {
+                    found.push(e);
+                }
+            }
+        }
+        if found.len() > 1 && found.iter().any(|e| e.enabled) {
+            found.retain(|e| e.enabled);
+        }
+        let command = match found.as_slice() {
+            [] => return Ok(None),
+            [one] => one,
+            several => {
+                return Err(StepError::Ambiguous {
+                    label: label.to_string(),
+                    count: several.len(),
+                });
+            }
+        };
+        let live = self.primary.read_live(command.handle).await?;
+        if live.role != command.role || label_key(&live.label) != label_key(&command.label) {
+            return Err(StepError::Shifted(format!(
+                "{:?} changed while resolving",
+                command.label
+            )));
+        }
+        Ok(Some(Resolved {
+            source: self.primary_source,
+            point: live.frame.center(),
+            live: Some(live),
+            recognized: None,
+            described: None,
+        }))
     }
 
     /// `label` read off the screen by on-device text recognition. Secure
@@ -2038,7 +2141,10 @@ impl Engine {
             action: action.clone(),
             summary: summary.clone(),
             verdict: verdict.clone(),
-            target_rect: target.and_then(|t| t.live.as_ref()).map(|l| l.frame),
+            target_rect: target
+                .filter(|t| t.place().is_some())
+                .and_then(|t| t.live.as_ref())
+                .map(|l| l.frame),
             app: app.clone(),
             fingerprint,
         };
@@ -2220,7 +2326,7 @@ impl Engine {
         Ok(match c {
             Condition::ElementExists(q) => self.element_query(q).await?,
             Condition::ElementGone(q) => !self.element_query(q).await?,
-            Condition::ValueEquals(v) => match self.resolve(run, &v.target).await {
+            Condition::ValueEquals(v) => match self.resolve(run, &v.target, false).await {
                 Ok(r) => r
                     .live
                     .and_then(|l| l.value)
@@ -2228,7 +2334,7 @@ impl Engine {
                 Err(StepError::NotFound(_) | StepError::Shifted(_) | StepError::Token(_)) => false,
                 Err(e) => return Err(e),
             },
-            Condition::Focused(t) => match self.resolve(run, t).await {
+            Condition::Focused(t) => match self.resolve(run, t, false).await {
                 Ok(r) => r.live.is_some_and(|l| l.focused),
                 Err(StepError::NotFound(_) | StepError::Shifted(_) | StepError::Token(_)) => false,
                 Err(e) => return Err(e),
@@ -2791,14 +2897,8 @@ impl Engine {
         if let Some(o) = &self.overlay {
             self.input.set_guard_rects(o.guard_rects());
         }
-        if let Some(t) = target {
-            self.overlay(
-                run,
-                OverlayCommand::Cursor {
-                    at: t.point,
-                    visible: true,
-                },
-            );
+        if let Some(at) = target.and_then(Resolved::place) {
+            self.overlay(run, OverlayCommand::Cursor { at, visible: true });
         }
         if action.is_input() && run.mode == ExecMode::Drive {
             self.wait_resumed(run, index).await?;
@@ -2812,7 +2912,7 @@ impl Engine {
                 Action::Drag { .. } => target.into_iter().chain(drop_target).collect(),
                 _ => Vec::new(),
             };
-            for t in landing {
+            for t in landing.into_iter().filter(|t| t.place().is_some()) {
                 if let Some(e) = self.covered(t).await {
                     return Err(fail(e));
                 }
@@ -3065,7 +3165,7 @@ impl Engine {
     /// Whether only the pointer can do the step, which may be done so: what
     /// it asks of `t`, the element does not offer.
     async fn only_by_pointer(&self, run: &Run, action: &Action, t: &Resolved) -> bool {
-        let Some(op) = asks_for(action, run.mode, t).filter(|_| may_point(run)) else {
+        let Some(op) = asks_for(action, run.mode, t).filter(|_| may_point(run, t)) else {
             return false;
         };
         let (Some(handle), Some(b)) = (t.backend_handle(), self.backend(t.source)) else {
@@ -3352,7 +3452,7 @@ impl Engine {
         // Resolve targets against live state. Resolving can wait on a
         // grounding model; a stop ends the wait.
         let target = match action.target() {
-            Some(t) => match self.resolve_until_stopped(run, t).await {
+            Some(t) => match self.resolve_until_stopped(run, t, presses(action)).await {
                 Some(Ok(r)) => Some(r),
                 Some(Err(e)) => return stop_with(run, err_end(e), None, String::new()),
                 None => {
@@ -3363,6 +3463,13 @@ impl Engine {
             },
             None => None,
         };
+        if let Some(t) = &target
+            && t.place().is_none()
+            && !presses(action)
+        {
+            let e = StepError::Unsupported("a command in a closed menu is only pressed".into());
+            return stop_with(run, err_end(e), None, String::new());
+        }
         // Known before anyone is asked about the step: the pointer goes to
         // what is in the middle, which may be something else.
         if may_restart
@@ -3375,13 +3482,13 @@ impl Engine {
         }
         // From here on, a click is what it lands on.
         let target = match target {
-            Some(t) if lands_in_the_middle(action, run.mode, t.source) => {
+            Some(t) if t.place().is_some() && lands_in_the_middle(action, run.mode, t.source) => {
                 Some(self.landing(t).await)
             }
             t => t,
         };
         let drop_target = match action {
-            Action::Drag { to, .. } => match self.resolve_until_stopped(run, to).await {
+            Action::Drag { to, .. } => match self.resolve_until_stopped(run, to, false).await {
                 Some(Ok(r)) => Some(r),
                 Some(Err(e)) => return stop_with(run, err_end(e), None, String::new()),
                 None => {
@@ -3521,21 +3628,13 @@ impl Engine {
         if verdict.tier == RiskTier::Yellow
             && let Some(gate) = self.decisions.clone()
         {
-            if let Some(t) = &target {
-                self.overlay(
-                    run,
-                    OverlayCommand::Cursor {
-                        at: t.point,
-                        visible: true,
-                    },
-                );
+            let at = target.as_ref().and_then(Resolved::place);
+            if let Some(at) = at {
+                self.overlay(run, OverlayCommand::Cursor { at, visible: true });
             }
             let live = target.as_ref().and_then(|t| t.live.as_ref());
             let q = risk_question(action, live, &app, t_info.as_ref());
-            match self
-                .check_risk(run, &gate, &q, target.as_ref().map(|t| t.point))
-                .await
-            {
+            match self.check_risk(run, &gate, &q, at).await {
                 Ok(check) => {
                     if check.raised {
                         let detail = match check.p {
@@ -3694,10 +3793,9 @@ impl Engine {
                 error: StepError::Platform(PlatformError::Unsupported(_)),
                 ..
             })) if may_restart
-                && may_point(run)
-                && target
-                    .as_ref()
-                    .is_some_and(|t| asks_for(action, run.mode, t).is_some()) =>
+                && target.as_ref().is_some_and(|t| {
+                    may_point(run, t) && asks_for(action, run.mode, t).is_some()
+                }) =>
             {
                 run.by_pointer = true;
                 run.again = true;
@@ -3966,14 +4064,25 @@ fn takes_clicks(role: &Role) -> bool {
 /// May the current step be done with the pointer, although it would first
 /// ask the element? A press in Drive mode is, too, where nothing else is
 /// left.
-fn may_point(run: &Run) -> bool {
-    run.auto || run.mode == ExecMode::Drive
+fn may_point(run: &Run, t: &Resolved) -> bool {
+    (run.auto || run.mode == ExecMode::Drive) && t.place().is_some()
+}
+
+/// Is the action a press, or a click?
+fn presses(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Press { .. } | Action::Click { .. } | Action::FocusOrClick { .. }
+    )
 }
 
 /// What a press, or a click, asks the element to do. `None` for a click
 /// with the pointer, and for all other actions.
 fn asks_for(action: &Action, mode: ExecMode, t: &Resolved) -> Option<ElementOp> {
     let text = || t.live.as_ref().is_some_and(|l| l.role.is_text_input());
+    if t.place().is_none() {
+        return presses(action).then_some(ElementOp::Press);
+    }
     Some(match action {
         Action::Press { .. } => ElementOp::Press,
         Action::FocusOrClick { .. } if text() => ElementOp::Focus,
@@ -4175,8 +4284,8 @@ fn clamp_point(r: &Rect, p: Point) -> Point {
     )
 }
 
-/// The element of a fresh look with this label, and whether the model's
-/// aim had to pick it from several.
+/// The element of a fresh look (one without the commands of closed menus)
+/// with this label, and whether the model's aim had to pick it from several.
 fn pick_raw<'a>(
     parts: &'a [RawSnapshot],
     label: &str,
@@ -4207,6 +4316,7 @@ fn pick_raw<'a>(
         .map(|(_, e, exact)| LabelCandidate {
             exact: *exact,
             interactive: e.role.is_interactive(),
+            shown: true,
             enabled: e.enabled,
         })
         .collect();
@@ -4273,6 +4383,7 @@ mod page_backend_tests {
     use super::*;
     use crate::gate::DenyAllGate;
     use crate::input::recording::{Posted, RecordingInput};
+    use crate::menus::{Command, Menu, MenuBar, add_commands};
     use crate::platform::{LiveElement, PlatformFuture};
     use crate::snapshot::NativeHandle;
 
@@ -4690,6 +4801,9 @@ mod page_backend_tests {
         /// What an element says it does not do, and what turns out so.
         lacks: Mutex<Vec<(u64, ElementOp)>>,
         refuses: Mutex<Vec<(u64, ElementOp)>>,
+        /// Its closed menus, and which looks went into them.
+        menus: Mutex<Option<MenuBar>>,
+        looks: Mutex<Vec<MenuLook>>,
     }
 
     impl Covering {
@@ -4702,6 +4816,8 @@ mod page_backend_tests {
                 done: Mutex::default(),
                 lacks: Mutex::default(),
                 refuses: Mutex::default(),
+                menus: Mutex::default(),
+                looks: Mutex::default(),
             })
         }
     }
@@ -4710,12 +4826,40 @@ mod page_backend_tests {
         fn name(&self) -> &'static str {
             "covering"
         }
-        fn snapshot<'a>(&'a self, _: &'a ObserveScope) -> PlatformFuture<'a, Vec<RawSnapshot>> {
-            let parts = self.parts.clone();
+        fn snapshot<'a>(&'a self, scope: &'a ObserveScope) -> PlatformFuture<'a, Vec<RawSnapshot>> {
+            let mut parts = self.parts.clone();
+            if let Some(look) = &scope.menus {
+                self.looks.lock().unwrap().push(look.clone());
+                let bar = self.menus.lock().unwrap().clone();
+                add_commands(look, &mut parts[0].elements, || bar);
+            }
             Box::pin(async move { Ok(parts) })
+        }
+        fn has_closed_menus(&self) -> bool {
+            self.menus.lock().unwrap().is_some()
         }
         fn read_live(&self, h: NativeHandle) -> PlatformFuture<'_, LiveElement> {
             let app = self.parts[0].app.clone();
+            let menus = self.menus.lock().unwrap();
+            let commands = menus.iter().flat_map(|m| &m.commands);
+            if let Some(c) = commands.into_iter().find(|c| c.handle == h.0) {
+                let command = LiveElement {
+                    role: Role::MenuItem,
+                    label: c.label.clone(),
+                    value: None,
+                    frame: Rect::default(),
+                    enabled: c.enabled,
+                    focused: false,
+                    secure: false,
+                    parent_label: None,
+                    autocomplete: None,
+                    input_type: None,
+                    identity: c.identity,
+                    handle: h,
+                    app,
+                };
+                return Box::pin(async move { Ok(command) });
+            }
             let found = self.parts[0]
                 .elements
                 .iter()
@@ -5005,6 +5149,253 @@ mod page_backend_tests {
         let once = vec![(Left, 1)];
         let drive = ExecMode::Drive;
         assert_eq!(run(drive, 2, &press("Documents")).await, (true, once, true));
+    }
+
+    /// What the engine shows.
+    #[derive(Default)]
+    struct Shown(Mutex<Vec<OverlayCommand>>);
+
+    impl PlatformOverlay for Shown {
+        fn apply(&self, cmd: OverlayCommand) -> crate::platform::PlatformResult<()> {
+            self.0.lock().unwrap().push(cmd);
+            Ok(())
+        }
+        fn guard_rects(&self) -> Vec<Rect> {
+            Vec::new()
+        }
+    }
+
+    /// An editor with a letter, and closed menus.
+    fn editor() -> (Arc<Covering>, Arc<RecordingInput>, Arc<Shown>) {
+        let letter = RawSnapshot {
+            source: ElementSource::Ax,
+            app: app("Editor", 7),
+            elements: vec![
+                el(1, Role::Window, "Letter", None),
+                el(2, Role::TextArea, "", Some(0)),
+                el(3, Role::Button, "Share", Some(0)),
+            ],
+        };
+        let desk = Covering::new(vec![letter], 9);
+        let menu = |title: &str| Menu {
+            title: title.into(),
+            ..Default::default()
+        };
+        let command = |handle, label: &str, menu| Command {
+            handle,
+            identity: handle,
+            label: label.into(),
+            enabled: label != "Print…",
+            marked: false,
+            menu,
+        };
+        *desk.menus.lock().unwrap() = Some(MenuBar {
+            menus: vec![menu("File"), menu("Edit"), menu("Find")],
+            commands: vec![
+                command(100, "Export as PDF…", 0),
+                command(101, "Print…", 0),
+                command(102, "Share", 0),
+                command(103, "Delete", 1),
+                command(104, "Find…", 1),
+                command(105, "Find…", 2),
+            ],
+            ..Default::default()
+        });
+        (desk, Arc::default(), Arc::default())
+    }
+
+    fn editing(
+        desk: &Arc<Covering>,
+        input: &Arc<RecordingInput>,
+        shown: &Arc<Shown>,
+        gate: Arc<dyn ConfirmationGate>,
+    ) -> Arc<Engine> {
+        Engine::new(EngineParts {
+            primary: desk.clone(),
+            primary_source: ElementSource::Ax,
+            extra: Vec::new(),
+            input: input.clone(),
+            overlay: Some(shown.clone()),
+            audio: None,
+            capture: None,
+            tools: None,
+            grounder: None,
+            decisions: None,
+            gate,
+            firewall: Firewall::default(),
+            config: EngineConfig::default(),
+        })
+    }
+
+    fn one(mode: ExecMode, action: Action) -> Batch {
+        Batch {
+            id: None,
+            mode,
+            actions: vec![action],
+        }
+    }
+
+    fn click_on(target: Target, button: crate::action::MouseButton, count: u8) -> Action {
+        Action::Click {
+            target,
+            button,
+            count,
+            modifiers: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_command_of_a_closed_menu_is_pressed_and_the_pointer_has_nowhere_to_go() {
+        use crate::action::MouseButton::{Left, Right};
+        let (desk, input, shown) = editor();
+        let e = editing(&desk, &input, &shown, Arc::new(DenyAllGate));
+        let listed = e.look_in_menus("Please export this letter as a pdf");
+        let snap = e.observe().await.unwrap();
+        let last = snap.elements.last().unwrap().clone();
+        assert_eq!(
+            (last.label.as_str(), snap.elements.len()),
+            ("Export as PDF…", 6)
+        );
+        // A step that fails is followed by a new look at the screen.
+        let it = || Target::token(e.snapshot().unwrap().elements[5].token);
+        let ways = [
+            Action::Press { target: it() },
+            Action::FocusOrClick { target: it() },
+            click_on(it(), Left, 1),
+            click_on(it(), Left, 2),
+            click_on(it(), Right, 1),
+        ];
+        for mode in [ExecMode::Background, ExecMode::Auto, ExecMode::Drive] {
+            for way in &ways {
+                let res = e.run_batch(one(mode, way.clone()), None, None).await;
+                assert!(res.is_completed(), "{mode:?} {way:?}: {:?}", res.status);
+                let done = std::mem::take(&mut *desk.done.lock().unwrap());
+                assert_eq!(done, [(100, ElementOp::Press)], "{mode:?} {way:?}");
+            }
+        }
+        // An app that does not take it is not clicked at instead.
+        *desk.refuses.lock().unwrap() = vec![(100, ElementOp::Press)];
+        for mode in [ExecMode::Auto, ExecMode::Drive] {
+            let press = Action::Press { target: it() };
+            let res = e.run_batch(one(mode, press), None, None).await;
+            let refused = StepError::Platform(PlatformError::unsupported("it does not do that"));
+            let status = BatchStatus::Failed {
+                step: 0,
+                error: refused,
+            };
+            assert_eq!(res.status, status, "{mode:?}");
+        }
+        desk.done.lock().unwrap().clear();
+        // Nor does it take anything else.
+        let others: [fn(Target) -> Action; 3] = [
+            |target| Action::Focus { target },
+            |target| Action::SetValue {
+                target,
+                value: "Report".into(),
+            },
+            |target| Action::Scroll {
+                target: Some(target),
+                dx: 0,
+                dy: 40,
+            },
+        ];
+        for other in others {
+            let batch = one(ExecMode::Auto, other(it()));
+            let res = e.run_batch(batch, None, None).await;
+            let BatchStatus::Failed { error, .. } = &res.status else {
+                panic!("{:?}", res.status);
+            };
+            assert!(error.to_string().contains("only pressed"), "{error}");
+        }
+        assert_eq!(*desk.done.lock().unwrap(), []);
+        assert!(input.posted().is_empty(), "{:?}", input.posted());
+        let cursor = |c: &OverlayCommand| matches!(c, OverlayCommand::Cursor { visible: true, .. });
+        assert!(!shown.0.lock().unwrap().iter().any(cursor));
+        drop(listed);
+        assert_eq!(e.observe().await.unwrap().elements.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_command_that_was_not_listed_can_be_pressed_by_its_name() {
+        let (desk, input, shown) = editor();
+        let e = editing(&desk, &input, &shown, Arc::new(DenyAllGate));
+        let press = async |label: &str| {
+            e.observe().await.unwrap();
+            let action = Action::Press {
+                target: Target::label(label),
+            };
+            let res = e.run_batch(one(ExecMode::Auto, action), None, None).await;
+            let error = match res.status {
+                BatchStatus::Completed => None,
+                BatchStatus::Failed { error, .. } => Some(error),
+                s => panic!("{label}: {s:?}"),
+            };
+            let done = std::mem::take(&mut *desk.done.lock().unwrap());
+            (done, error)
+        };
+        assert_eq!(
+            press("Export as PDF").await,
+            (vec![(100, ElementOp::Press)], None)
+        );
+        let look = MenuLook::Named("Export as PDF".into());
+        assert_eq!(*desk.looks.lock().unwrap(), [look]);
+        // What the window shows comes first, without a look at the menus.
+        assert_eq!(press("Share").await, (vec![(3, ElementOp::Press)], None));
+        assert_eq!(desk.looks.lock().unwrap().len(), 1);
+        assert_eq!(press("Print").await, (vec![], Some(StepError::Disabled)));
+        let several = StepError::Ambiguous {
+            label: "Find".into(),
+            count: 2,
+        };
+        assert_eq!(press("Find").await, (vec![], Some(several)));
+        let no_such = StepError::NotFound("Export".into());
+        assert_eq!(press("Export").await, (vec![], Some(no_such)));
+        // Only a press looks there. And what is in a closed menu is not on
+        // the screen, listed or not.
+        let looks = desk.looks.lock().unwrap().len();
+        let _listed = e.look_in_menus("export it as pdf");
+        e.observe().await.unwrap();
+        let query = ElementQuerySpec {
+            label: Some("Export as PDF".into()),
+            role: None,
+            exact: true,
+        };
+        let expect = Action::Expect {
+            any: Vec::new(),
+            all: vec![Condition::ElementExists(query)],
+            timeout_ms: 50,
+        };
+        let res = e.run_batch(one(ExecMode::Auto, expect), None, None).await;
+        assert!(!res.is_completed(), "{:?}", res.status);
+        let after = desk.looks.lock().unwrap().split_off(looks);
+        let observed = |l: &MenuLook| matches!(l, MenuLook::About(_));
+        assert!(after.iter().all(observed), "{after:?}");
+        assert!(input.posted().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_risky_command_of_a_closed_menu_asks_and_the_card_points_nowhere() {
+        use crate::gate::{Scripted, ScriptedGate};
+        let (desk, input, shown) = editor();
+        let gate = Arc::new(ScriptedGate::new([Scripted::Deny, Scripted::Approve]));
+        let e = editing(&desk, &input, &shown, gate.clone());
+        let delete = Action::Press {
+            target: Target::label("Delete"),
+        };
+        e.observe().await.unwrap();
+        let res = e
+            .run_batch(one(ExecMode::Auto, delete.clone()), None, None)
+            .await;
+        assert!(matches!(res.status, BatchStatus::Denied { step: 0 }));
+        assert_eq!(*desk.done.lock().unwrap(), []);
+        e.observe().await.unwrap();
+        let res = e.run_batch(one(ExecMode::Auto, delete), None, None).await;
+        assert!(res.is_completed(), "{:?}", res.status);
+        assert_eq!(*desk.done.lock().unwrap(), [(103, ElementOp::Press)]);
+        let asked = gate.requests();
+        assert_eq!(asked.len(), 2);
+        assert!(asked.iter().all(|r| r.target_rect.is_none()), "{asked:?}");
+        assert!(input.posted().is_empty());
     }
 
     #[tokio::test]

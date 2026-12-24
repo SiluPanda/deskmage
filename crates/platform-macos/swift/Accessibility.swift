@@ -3,6 +3,7 @@
 // * Snapshots: a depth-first walk of an app's windows, one IPC round trip
 //   per element (AXUIElementCopyMultipleAttributeValues), pruned to what is
 //   visible inside its window and scroll areas.
+// * Menus: the commands of an app's closed menus, read when asked for.
 // * Handles: every element handed to Rust is a handle into a table here;
 //   a handle is only meaningful to this process and is retired two
 //   snapshots later.
@@ -607,12 +608,120 @@ private func walk(_ windows: [AXUIElement], _ scope: WalkScope) -> Walk {
     return out
 }
 
+// MARK: - Menus
+
+/// Most that is read of closed menus: commands of one menu and of all, and
+/// how long it may take. Some apps list all bookmarks or fonts in theirs.
+private let menuCommandsEach = 100
+private let menuCommands = 600
+private let menuTime = DispatchTimeInterval.milliseconds(200)
+
+/// The commands in the menus of `pid` at the top of the screen, and those in
+/// the menus in them. Nothing opens for it. Returns the JSON `null` when the
+/// app has no menus.
+@_cdecl("od_ax_menus")
+public func od_ax_menus(_ pid: Int32, _ len: UnsafeMutablePointer<Int>?) -> UnsafeMutablePointer<UInt8>? {
+    guard AXIsProcessTrusted() else {
+        return odError("permission", "Accessibility permission is not granted", len)
+    }
+    guard let bar = asElement(copyAttr(appElement(pid), "AXMenuBar")) else { return odBuffer("null", len) }
+    struct Command {
+        let element: AXUIElement
+        let label: String
+        let enabled: Bool
+        let marked: Bool
+        let menu: Int
+    }
+    var menus: [(element: AXUIElement, title: String, inner: Bool)] = []
+    var commands: [Command] = []
+    let until = DispatchTime.now() + menuTime
+
+    func menuAmong(_ children: [AXUIElement]) -> AXUIElement? {
+        children.first { asString(copyAttr($0, "AXRole")) == "AXMenu" }
+    }
+    func read(_ menu: AXUIElement, title: String, inner: Bool) {
+        let at = menus.count
+        menus.append((menu, title, inner))
+        for item in asElements(copyAttr(menu, "AXChildren")).prefix(menuCommandsEach) {
+            guard commands.count < menuCommands, DispatchTime.now() < until else { return }
+            let (v, err) = copyMany(item, ["AXTitle", "AXEnabled", "AXMenuItemMarkChar", "AXChildren"])
+            // A line between two groups has no title.
+            guard err == .success, let label = nonEmpty(asString(v[0])) else { continue }
+            let below = asElements(v[3])
+            if !below.isEmpty {
+                // What other apps offer for the selection is not its own.
+                if !inner, label != "Services", let more = menuAmong(below) {
+                    read(more, title: label, inner: true)
+                }
+                continue
+            }
+            commands.append(
+                Command(
+                    element: item, label: clip(label, maxLabelChars), enabled: asBool(v[1]) ?? true,
+                    marked: nonEmpty(asString(v[2])) != nil, menu: at))
+        }
+    }
+    for item in asElements(copyAttr(bar, "AXChildren")) {
+        guard DispatchTime.now() < until, let title = nonEmpty(asString(copyAttr(item, "AXTitle"))),
+            // The system's own menu, the same in every app: sleep, shut down.
+            title != "Apple", let menu = menuAmong(asElements(copyAttr(item, "AXChildren")))
+        else { continue }
+        read(menu, title: title, inner: false)
+    }
+
+    let epoch = currentEpoch(pid: pid)
+    func name(_ w: inout JSONWriter, _ el: AXUIElement) {
+        w.field("handle", register(el, pid: pid, epoch: epoch))
+        w.field("identity", UInt64(CFHash(el)))
+    }
+    var w = JSONWriter()
+    w.beginObject()
+    name(&w, bar)
+    w.beginArray("menus")
+    for m in menus {
+        w.beginObject()
+        name(&w, m.element)
+        w.field("title", clip(m.title, maxLabelChars))
+        w.field("inner", m.inner)
+        w.endObject()
+    }
+    w.endArray()
+    w.beginArray("commands")
+    for c in commands {
+        w.beginObject()
+        name(&w, c.element)
+        w.field("label", c.label)
+        w.field("enabled", c.enabled)
+        w.field("marked", c.marked)
+        w.field("menu", Int64(c.menu))
+        w.endObject()
+    }
+    w.endArray()
+    w.endObject()
+    return odBuffer(w.out, len)
+}
+
+/// Whether `item` is in a menu of the menu bar that is closed: then it is
+/// nowhere on the screen, whatever place it gives.
+private func isInClosedMenu(_ item: AXUIElement) -> Bool {
+    var at: AXUIElement? = item
+    for _ in 0..<8 {
+        guard let e = at else { return false }
+        let (v, err) = copyMany(e, ["AXRole", "AXParent", "AXSelected"])
+        guard err == .success, let role = asString(v[0]), menuRoles.contains(role) else { return false }
+        if role == "AXMenuBarItem" { return asBool(v[2]) != true }
+        at = asElement(v[1])
+    }
+    return false
+}
+
 // MARK: - Live reads
 
 private func writeLive(
     _ w: inout JSONWriter, handle: UInt64, element: AXUIElement, info: Info, pid: pid_t
 ) {
     var info = info
+    if info.role == "AXMenuItem", isInClosedMenu(element) { info.frame = .zero }
     if info.label.isEmpty, inheritsTextLabel.contains(info.role), let t = descendantText(element, role: info.role) {
         info.label = t
     }

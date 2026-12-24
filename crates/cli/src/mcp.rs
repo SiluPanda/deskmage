@@ -59,8 +59,9 @@ value and frame. Secure fields never show their value. Each observe starts a new
 refs from an older one are refused rather than guessed, so observe again once the UI has changed.";
 
 const RUN_BATCH_DESCRIPTION: &str = "Run 1-64 UI actions in order, each as soon as the UI is \
-ready. Target elements by ref from the latest observe (best), or by label plus role. Every action \
-passes deskmage's risk firewall. Red actions (sending, deleting, paying, …) stop for a human to \
+ready. Target elements by ref from the latest observe (best), or by label plus role. On macOS, \
+press also finds a command in the app's closed menus by its whole name, such as \"Export as \
+PDF…\", with no menu opened. Every action passes deskmage's risk firewall. Red actions (sending, deleting, paying, …) stop for a human to \
 approve them on screen; this tool cannot approve them. Modes: background (default) uses semantic \
 actions and never moves the pointer; auto does too, but uses the real pointer for a step that an \
 app offers no other way for; drive uses the real pointer and keyboard; dry_run only \

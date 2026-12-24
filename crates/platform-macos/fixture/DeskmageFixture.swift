@@ -4,13 +4,15 @@
 // It shows a window with a text field ("Name"), a secure field ("Password"),
 // buttons ("Save", "Delete", "Add Row"), a slider ("Volume"), a check box
 // ("Sync"), a table whose rows open and have a menu, a large OCR caption and
-// an animated banner, and it reports everything that happens to it on
+// an animated banner; it has a menu "Rows" at the top of the screen (seen
+// only while the app is active); and it reports everything that happens to it on
 // stdout, one event per line, so tests can verify effects without trusting
 // the accessibility API they are testing:
 //
 //   ready pid=<pid> window=<id> frame=<x>,<y>,<w>,<h> banner=<x>,<y>,<w>,<h> …
 //   event pressed Save
 //   event selected <row>    event opened <row>    event menu <row>
+//   event command <title>   (of the menu at the top of the screen)
 //   event loaded            (--page: the web page is there)
 //   event value Name=<text>
 //   event value Password len=<n>        (never the password itself)
@@ -114,7 +116,8 @@ final class Crowd: NSView {
 
 @MainActor
 final class Fixture: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate,
-    NSTextFieldDelegate, NSWindowDelegate, NSMenuDelegate, WKNavigationDelegate
+    NSTextFieldDelegate, NSWindowDelegate, NSMenuDelegate, NSMenuItemValidation,
+    WKNavigationDelegate
 {
     let opts: Options
     var window: NSWindow!
@@ -223,6 +226,7 @@ final class Fixture: NSObject, NSApplicationDelegate, NSTableViewDataSource, NST
         status.setAccessibilityLabel("Status")
         root.addSubview(status)
 
+        NSApp.mainMenu = commands()
         if opts.crowd > 0 {
             root.addSubview(Crowd(frame: NSRect(x: 380, y: 60, width: 110, height: 20), count: opts.crowd))
         }
@@ -328,6 +332,49 @@ final class Fixture: NSObject, NSApplicationDelegate, NSTableViewDataSource, NST
         } else {
             status.stringValue = "\(sender.title) pressed"
         }
+    }
+
+    /// The menus at the top of the screen. Without shortcuts: they would
+    /// take keys from the tests.
+    func commands() -> NSMenu {
+        func item(_ title: String, enabled: Bool = true, on: Bool = false) -> NSMenuItem {
+            let i = NSMenuItem(title: title, action: #selector(commandChosen(_:)), keyEquivalent: "")
+            i.target = self
+            i.isEnabled = enabled
+            i.state = on ? .on : .off
+            return i
+        }
+        func menu(_ title: String, _ items: [NSMenuItem]) -> NSMenuItem {
+            let holder = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            let m = NSMenu(title: title)
+            m.autoenablesItems = false
+            items.forEach(m.addItem)
+            holder.submenu = m
+            return holder
+        }
+        // AppKit asks `validateMenuItem` about this one.
+        let edit = menu("Edit", [item("Clear Name")])
+        edit.submenu?.autoenablesItems = true
+        let bar = NSMenu()
+        bar.addItem(menu("Deskmage Fixture", [item("About Deskmage Fixture")]))
+        bar.addItem(edit)
+        bar.addItem(
+            menu(
+                "Rows",
+                [
+                    item("Add Another Row"), .separator(),
+                    menu("Remove Rows", [item("Last One"), item("Every One", enabled: false)]),
+                    item("Keep Sorted", on: true),
+                ]))
+        return bar
+    }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        item.title != "Clear Name" || !name.stringValue.isEmpty
+    }
+
+    @objc func commandChosen(_ sender: NSMenuItem) {
+        emit("event command \(sender.title)")
     }
 
     @objc func addRowPressed(_ sender: NSButton) {

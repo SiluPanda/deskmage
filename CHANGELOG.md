@@ -69,6 +69,9 @@ All notable changes to `deskmage` are documented in this file.
 - `--planner-prompt compact` shows up to 300 characters of a text there is to read, such as a
   paragraph or a mail. It was 80.
 - A task ends when the planner tries the same thing three times and nothing comes of it.
+- **Commands in an app's menus** (macOS): "Export as PDF…" or "Sort By Name" is pressed by its
+  name, and no menu opens for it. Planners are shown the commands that share a word with the
+  task. Tried only against stand-ins so far, not on a live Mac desktop.
 - **A new mode, `auto`** (protocol 1.2), for `deskmage task` and the command bar: steps run in
   the background, and the mouse is used only for what an app offers no other way for, such as
   a drag, or opening a file in GNOME's file manager. deskmage waits until your hand has left

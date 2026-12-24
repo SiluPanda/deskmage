@@ -31,6 +31,7 @@ use crate::audio::PlaybackReader;
 use crate::events::EventRouter;
 use crate::geometry::{DisplayInfo, Point, Rect};
 use crate::keys::{Key, KeyCombo, Modifiers};
+use crate::menus::MenuLook;
 use crate::privacy::{MaskedFrame, SecureFieldMask};
 use crate::snapshot::{AppContext, NativeHandle, RawSnapshot, Role};
 use crate::sovereignty::RawInputEvent;
@@ -191,6 +192,9 @@ pub struct ObserveScope {
     pub max_depth: Option<u32>,
     /// Only on-screen (visible) elements.
     pub visible_only: bool,
+    /// Also these commands of the app's closed menus, put last
+    /// ([`crate::menus`]). A backend without such menus leaves it.
+    pub menus: Option<MenuLook>,
 }
 
 /// Semantic tree backend: OS accessibility, browser CDP, or the simulator.
@@ -212,6 +216,13 @@ pub trait PlatformAccessibility: Send + Sync {
     /// says yes, and [`Self::perform`] is `Unsupported` then.
     fn offers<'a>(&'a self, _handle: NativeHandle, _op: &'a ElementOp) -> PlatformFuture<'a, bool> {
         Box::pin(async { Ok(true) })
+    }
+
+    /// Whether apps keep commands in menus that no window shows, for
+    /// [`ObserveScope::menus`] to ask for. Pressed, they do their work and
+    /// the menu stays closed; their frame is empty.
+    fn has_closed_menus(&self) -> bool {
+        false
     }
 
     /// The focused element of the frontmost app, if any.

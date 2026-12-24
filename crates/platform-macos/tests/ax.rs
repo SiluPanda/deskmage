@@ -11,8 +11,10 @@ use std::time::{Duration, Instant};
 use common::{default_engine, find, percentile, visible};
 use deskmage_core::action::{Action, Batch, ExecMode, Target};
 use deskmage_core::events::{AxNotification, UiEventKind};
-use deskmage_core::platform::{ElementOp, PlatformAccessibility, PlatformError};
-use deskmage_core::snapshot::{ElementSource, Role, TokenError};
+use deskmage_core::geometry::Rect;
+use deskmage_core::menus::MenuLook;
+use deskmage_core::platform::{ElementOp, ObserveScope, PlatformAccessibility, PlatformError};
+use deskmage_core::snapshot::{ElementSource, RawElement, RawSnapshot, Role, TokenError};
 use deskmage_platform_macos::ax::{self, MacAccessibility};
 use deskmage_platform_macos::fixture::{Fixture, skip_desktop_test};
 
@@ -207,6 +209,64 @@ async fn rows_are_selected_opened_and_show_their_menu_in_the_background() {
     assert!(f.expect(|l| l == "event menu Q4 deck", WAIT).is_some());
     f.send("close-menu");
     assert!(f.expect(|l| l == "event menu closed", WAIT).is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_of_closed_menus_are_listed_for_a_request_and_pressed() {
+    if skip_desktop_test() {
+        return;
+    }
+    let mut f = Fixture::launch(0.0, 30.0, &["--no-banner"]).unwrap();
+    let ax = MacAccessibility::scoped_to(f.pid);
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let commands = |s: &RawSnapshot| {
+        let is = |e: &&RawElement| e.role == Role::MenuItem;
+        let of = s.elements.iter().filter(is);
+        of.map(|e| e.label.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(commands(s), [""; 0], "only where they are asked for");
+    let scope = |look| ObserveScope {
+        menus: Some(look),
+        ..visible()
+    };
+    let about = MenuLook::About("remove the last row and keep the rest".into());
+    let s = &ax.snapshot(&scope(about)).await.unwrap()[0];
+    assert_eq!(
+        commands(s),
+        ["Add Another Row", "Last One", "Every One", "Keep Sorted"]
+    );
+    assert!(!find(s, "Every One", Role::MenuItem).enabled);
+    let sorted = find(s, "Keep Sorted", Role::MenuItem);
+    assert_eq!(sorted.value.as_deref(), Some("1"));
+    let last = find(s, "Last One", Role::MenuItem);
+    let live = ax.read_live(last.handle).await.unwrap();
+    assert_eq!(
+        (live.role, live.label.as_str(), live.enabled),
+        (Role::MenuItem, "Last One", true)
+    );
+    assert_eq!((last.frame, live.frame), (Rect::default(), Rect::default()));
+    ax.perform(last.handle, ElementOp::Press).await.unwrap();
+    assert!(f.expect(|l| l == "event command Last One", WAIT).is_some());
+    let named = |name: &str| scope(MenuLook::Named(name.into()));
+    let s = &ax.snapshot(&named("keep sorted")).await.unwrap()[0];
+    assert_eq!(commands(s), ["Keep Sorted"]);
+    // What can be done now is told as it is now, though the menu was never
+    // open since.
+    let clear = async || {
+        let s = &ax.snapshot(&named("Clear Name")).await.unwrap()[0];
+        let command = find(s, "Clear Name", Role::MenuItem);
+        (command.enabled, command.handle)
+    };
+    assert!(!clear().await.0, "there is no name yet");
+    let name = find(s, "Name", Role::TextField).handle;
+    let ada = ElementOp::SetValue("Ada".into());
+    ax.perform(name, ada).await.unwrap();
+    let (enabled, handle) = clear().await;
+    assert!(enabled);
+    assert!(ax.read_live(handle).await.unwrap().enabled);
+    let seen = f.sync();
+    let opened = |l: &String| l.starts_with("event menu") || l.starts_with("event mouse");
+    assert!(!seen.iter().any(opened), "nothing opens for it: {seen:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

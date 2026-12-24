@@ -823,6 +823,60 @@ async fn a_small_model_is_told_that_nothing_changed_and_stopped_when_it_goes_on(
     assert!(prompts[2].contains(&told), "{}", prompts[2]);
 }
 
+/// What an app can do is often in none of its windows. A small model is shown
+/// the commands of the closed menus that have to do with the request.
+#[tokio::test(start_paused = true)]
+async fn a_small_model_is_shown_the_menu_commands_that_fit_and_presses_one() {
+    let sim = SimConfig {
+        closed_menus: true,
+        ..SimConfig::default()
+    };
+    let mut r = Rig::new(sim, EngineConfig::default(), Arc::new(DenyAllGate));
+    r.start_frames();
+    r.wait_frames(2).await;
+    r.engine.observe().await.unwrap();
+    let search = Batch {
+        id: None,
+        mode: ExecMode::Background,
+        actions: vec![Action::SetValue {
+            target: Target::label("Search"),
+            value: "Groceries".into(),
+        }],
+    };
+    assert!(r.engine.run_batch(search, None, None).await.is_completed());
+    let small = Arc::new(ScriptedPlanner::new("small", |req| {
+        let text = last_user_text(req);
+        if text.contains("menu_item \"Clear Search\" disabled") {
+            return Ok("done All notes are listed again.".into());
+        }
+        let n = number_of(&text, "menu_item \"Clear Search\"").expect("the command");
+        Ok(format!("press {n} \"Clear Search\""))
+    }));
+    let planner = CompactPlanner::new(small.clone());
+    let cfg = config();
+    let secrets = Args::new();
+    let task = Task {
+        planner: Some(&planner),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    let report = task.run("clear the search").await;
+    let prompts: Vec<String> = small.requests().iter().map(last_user_text).collect();
+    assert!(report.is_done(), "{report:#?}\n{}", prompts.join("\n\n"));
+    assert_eq!(prompts.len(), 2);
+    assert!(r.sim.query().is_empty() && r.sim.visible_rows().len() > 1);
+    // They come last, and only what has to do with it does.
+    let screen: Vec<&str> = prompts[0].lines().collect();
+    let last = &screen[screen.len() - 2..];
+    assert!(last[0].ends_with(" menu \"Edit\""), "{last:?}");
+    assert!(last[1].ends_with(" menu_item \"Clear Search\""), "{last:?}");
+    assert!(!prompts[0].contains("menu_item \"New Note\""));
+    // The pointer had no part in it, and later looks do not list them.
+    let mouse = |l: &SimLog| matches!(l, SimLog::Mouse(_));
+    assert!(!r.sim.log().iter().any(mouse));
+    let after = r.engine.observe().await.unwrap().to_compact_text();
+    assert!(!after.contains("menu"), "{after}");
+}
+
 /// An app takes a press at once and shows what came of it later. Whoever
 /// looks in between sees the old screen, and does the same thing again.
 #[tokio::test(start_paused = true)]

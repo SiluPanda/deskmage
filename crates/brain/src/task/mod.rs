@@ -418,6 +418,7 @@ impl<'a> Task<'a> {
         if let Some(cause) = self.stopped() {
             return TaskOutcome::Stopped { cause };
         }
+        let _listed = self.engine.look_in_menus(request);
         let mut screen = self.engine.observe().await.ok();
         let mut heal = None;
         let mut args = Args::new();
@@ -1463,7 +1464,7 @@ fn done_question(goal: &str, claim: &str, screen: &Snapshot) -> Question {
         ));
     }
     context.push_str("The screen:\n");
-    context.push_str(&truncate(&screen.to_compact_text(), 3000));
+    context.push_str(&truncate(&screen.to_shown_text(), 3000));
     Question {
         kind: QuestionKind::Done,
         context: context.trim_end().to_string(),

@@ -30,6 +30,7 @@ use thiserror::Error;
 use crate::events::AxNotification;
 use crate::firewall::normalize::label_key;
 use crate::geometry::Rect;
+use crate::menus::in_closed_menu;
 use crate::token::ElementToken;
 
 /// Which backend produced an element (and therefore must act on it).
@@ -195,6 +196,7 @@ impl Role {
             "AXToolbar" => Role::Toolbar,
             "AXWebArea" => Role::WebArea,
             "AXHeading" => Role::Heading,
+            "AXMenuBar" => Role::Other("menu_bar".into()),
             other => Role::Other(other.trim_start_matches("AX").to_ascii_lowercase()),
         }
     }
@@ -284,20 +286,23 @@ pub struct LabelCandidate {
     /// The whole label matched (not just some of its words).
     pub exact: bool,
     pub interactive: bool,
+    /// It is on the screen, not in a menu that is closed.
+    pub shown: bool,
     pub enabled: bool,
 }
 
 /// Which of several label matches the caller means, or `None` if it is
 /// still ambiguous. Exact matches beat word matches; then the only
 /// interactive one wins (a text field over the caption it takes its label
-/// from); then the only enabled one. A preference that rules out every
-/// candidate is skipped.
+/// from); then the only one on the screen (a button over the command of
+/// that name in a closed menu); then the only enabled one. A preference
+/// that rules out every candidate is skipped.
 pub fn pick_label_match(c: &[LabelCandidate]) -> Option<usize> {
     let mut pool: Vec<usize> = (0..c.len()).filter(|&i| c[i].exact).collect();
     if pool.is_empty() {
         pool = (0..c.len()).collect();
     }
-    let prefs: [fn(&LabelCandidate) -> bool; 2] = [|x| x.interactive, |x| x.enabled];
+    let prefs: [fn(&LabelCandidate) -> bool; 3] = [|x| x.interactive, |x| x.shown, |x| x.enabled];
     for pref in prefs {
         if pool.len() == 1 {
             break;
@@ -422,6 +427,16 @@ impl Snapshot {
 
     /// Compact, model-facing text rendering (one element per line).
     pub fn to_compact_text(&self) -> String {
+        self.text(true)
+    }
+
+    /// The same without the commands of closed menus: only what is on the
+    /// screen.
+    pub fn to_shown_text(&self) -> String {
+        self.text(false)
+    }
+
+    fn text(&self, menus: bool) -> String {
         let mut out = String::new();
         for (src, app) in &self.apps {
             out.push_str(&format!(
@@ -440,11 +455,18 @@ impl Snapshot {
                     .unwrap_or_default(),
             ));
         }
-        for e in &self.elements {
-            out.push_str(&format!(
-                "{} {} {:?} [{:.0},{:.0} {:.0}x{:.0}]",
-                e.token, e.role, e.label, e.frame.x, e.frame.y, e.frame.w, e.frame.h
-            ));
+        for (i, e) in self.elements.iter().enumerate() {
+            let closed = in_closed_menu(&self.elements, i);
+            if closed && !menus {
+                continue;
+            }
+            out.push_str(&format!("{} {} {:?}", e.token, e.role, e.label));
+            // A command of a closed menu is nowhere.
+            if !closed {
+                let f = &e.frame;
+                let place = format!(" [{:.0},{:.0} {:.0}x{:.0}]", f.x, f.y, f.w, f.h);
+                out.push_str(&place);
+            }
             // Never a secure field's value, however the snapshot was made
             // (it is public and deserializable, not only installed).
             if let Some(v) = e.value.as_ref().filter(|_| !e.is_secure()) {
@@ -787,8 +809,9 @@ impl SnapshotRegistry {
     /// with a name is still there (the same object, with the same role and
     /// name, in the same place) and no window, dialog or menu came up. A
     /// tooltip or a field's “clear” button that is new, what a field holds,
-    /// and a window's title do not matter. `changes` is [`Self::changes`]
-    /// from before the look.
+    /// and a window's title do not matter. Nor do the commands of closed
+    /// menus, which `parts` need not have: they are read again when one is
+    /// pressed. `changes` is [`Self::changes`] from before the look.
     pub fn reaffirm(&mut self, parts: &[RawSnapshot], changes: u64) -> Reaffirmed {
         if self.changes != changes {
             return Reaffirmed::TooEarly;
@@ -813,14 +836,18 @@ impl SnapshotRegistry {
         let new = |p: &RawSnapshot, e: &RawElement| {
             !self.by_identity.contains_key(&(p.source, e.identity))
         };
-        if parts
-            .iter()
-            .any(|p| p.elements.iter().any(|e| comes_up(e) && new(p, e)))
-        {
+        if parts.iter().any(|p| {
+            let up = |(i, e)| comes_up(e) && new(p, e) && !in_closed_menu(&p.elements, i);
+            p.elements.iter().enumerate().any(up)
+        }) {
             return Reaffirmed::Changed;
         }
         let mut good = Vec::new();
-        for e in &snap.elements {
+        for (i, e) in snap.elements.iter().enumerate() {
+            if in_closed_menu(&snap.elements, i) {
+                good.push(e.token.index);
+                continue;
+            }
             let title = matches!(e.role, Role::Window | Role::Application);
             let same = now.get(&(e.source, e.identity)).is_some_and(|n| {
                 n.is_some_and(|n| {
@@ -1180,6 +1207,41 @@ mod tests {
     }
 
     #[test]
+    fn commands_of_closed_menus_are_not_looked_at_again() {
+        let mut then = form();
+        then.push(raw(30, Role::Other("menu_bar".into()), "", None));
+        then.push(raw(31, Role::Other("menu".into()), "File", Some(5)));
+        then.push(raw(32, Role::MenuItem, "Export", Some(6)));
+        let mut reg = SnapshotRegistry::new();
+        // With the page of an app before them, their parents are renumbered.
+        reg.install(vec![part(vec![raw(1, Role::Window, "", None)]), part(then)])
+            .unwrap();
+        let all = InvalidationScope::Source(ElementSource::Sim);
+        reg.invalidate(all.clone(), CREATED);
+        let command = ElementToken::new(1, 8);
+        assert!(reg.resolve(command).is_err());
+        let mut now = form();
+        now.insert(0, raw(1, Role::Window, "", None));
+        now[1..].iter_mut().for_each(|e| {
+            e.parent = e.parent.map(|p| p + 1);
+        });
+        let n = reg.changes();
+        assert_eq!(reg.reaffirm(&[part(now.clone())], n), Reaffirmed::Same);
+        assert_eq!(reg.resolve(command).unwrap().element.label, "Export");
+        let snap = reg.current().unwrap();
+        let (all_text, shown) = (snap.to_compact_text(), snap.to_shown_text());
+        assert!(all_text.ends_with("\ns1:7 menu \"File\"\ns1:8 menu_item \"Export\"\n"));
+        assert_eq!(shown, all_text[..all_text.find("s1:6").unwrap()]);
+        assert!(reg.resolve(ElementToken::new(1, 3)).is_ok());
+        // One in a window counts.
+        now.push(raw(40, Role::MenuItem, "Cut", Some(1)));
+        reg.invalidate(all, CREATED);
+        let n = reg.changes();
+        assert_eq!(reg.reaffirm(&[part(now)], n), Reaffirmed::Changed);
+        assert!(reg.resolve(command).is_err());
+    }
+
+    #[test]
     fn a_nameless_element_that_changed_stays_void_alone() {
         let mut now = form();
         now[4].frame.x += 30.0;
@@ -1263,6 +1325,7 @@ mod tests {
         let c = |exact, interactive, enabled| LabelCandidate {
             exact,
             interactive,
+            shown: true,
             enabled,
         };
         // "Name:" caption and the "Name" field it labels: the field.
@@ -1302,6 +1365,15 @@ mod tests {
         );
         assert_eq!(pick_label_match(&[c(false, false, false)]), Some(0));
         assert_eq!(pick_label_match(&[]), None);
+        // The button in the window, and the command in the closed menu.
+        let command = LabelCandidate {
+            shown: false,
+            ..c(true, true, true)
+        };
+        assert_eq!(pick_label_match(&[command, c(true, true, true)]), Some(1));
+        assert_eq!(pick_label_match(&[command, c(true, true, false)]), Some(1));
+        assert_eq!(pick_label_match(&[command, c(true, false, true)]), Some(0));
+        assert_eq!(pick_label_match(&[command, c(false, true, true)]), Some(0));
     }
 
     #[test]

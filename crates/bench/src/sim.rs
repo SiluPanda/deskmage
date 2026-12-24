@@ -26,6 +26,7 @@ use deskmage_core::events::{AxNotification, EventRouter};
 use deskmage_core::frame::LumaView;
 use deskmage_core::geometry::{DisplayInfo, Point, Rect};
 use deskmage_core::keys::{Key, Modifier, NamedKey};
+use deskmage_core::menus::{Command, Menu, MenuBar, add_commands};
 use deskmage_core::platform::{
     AudioConfig, AudioSink, AudioStream, AudioStreamInfo, CaptureConfig, ElementOp, KeyDest,
     LiveElement, MicAccess, MouseEvent, MouseEventKind, ObserveScope, OcrText, OverlayCommand,
@@ -58,6 +59,11 @@ pub const ID_CANCEL: u64 = 10;
 pub const ID_PASSWORD: u64 = 11;
 pub const ID_TERM_WINDOW: u64 = 100;
 pub const ID_SHELL: u64 = 101;
+/// The menu bar of Notes and its menus, with
+/// [`SimConfig::closed_menus`], and the commands in them.
+const ID_MENU_BAR: u64 = 200;
+pub const ID_NEW_NOTE_COMMAND: u64 = 210;
+pub const ID_CLEAR_SEARCH_COMMAND: u64 = 211;
 pub const ROW_BASE: u64 = 1000;
 
 /// Modeled platform costs and app behavior.
@@ -79,6 +85,8 @@ pub struct SimConfig {
     pub fps: u32,
     /// An always-animating banner (ad / ticker) in the corner.
     pub busy_banner: bool,
+    /// Notes has menus at the top of the screen, as apps on macOS do.
+    pub closed_menus: bool,
     pub screen: Rect,
     /// Analysis frame width in pixels (height follows the aspect ratio).
     pub frame_width: u32,
@@ -95,6 +103,7 @@ impl Default for SimConfig {
             animation: Duration::from_millis(120),
             fps: 60,
             busy_banner: false,
+            closed_menus: false,
             screen: Rect::new(0.0, 0.0, 1470.0, 956.0),
             frame_width: 256,
         }
@@ -207,6 +216,38 @@ fn el(id: u64, pid: i32, role: Role, label: &str, frame: Rect, parent: Option<u6
         enabled: true,
         secure: false,
         parent,
+    }
+}
+
+/// The closed menus of Notes.
+fn menus(m: &Model) -> MenuBar {
+    let menu = |n, title: &str| Menu {
+        handle: ID_MENU_BAR + n,
+        identity: ID_MENU_BAR + n,
+        title: title.into(),
+        inner: false,
+    };
+    let command = |id, label: &str, enabled, menu| Command {
+        handle: id,
+        identity: id,
+        label: label.into(),
+        enabled,
+        marked: false,
+        menu,
+    };
+    MenuBar {
+        handle: ID_MENU_BAR,
+        identity: ID_MENU_BAR,
+        menus: vec![menu(1, "File"), menu(2, "Edit")],
+        commands: vec![
+            command(ID_NEW_NOTE_COMMAND, "New Note", true, 0),
+            command(
+                ID_CLEAR_SEARCH_COMMAND,
+                "Clear Search",
+                !m.applied_query.is_empty(),
+                1,
+            ),
+        ],
     }
 }
 
@@ -629,8 +670,28 @@ impl SimDesktop {
         }
     }
 
+    /// The element `id`, also a command in a closed menu, which is nowhere.
+    fn find(w: &World, id: u64) -> Option<El> {
+        let shown = w.els.iter().find(|e| e.id == id).cloned();
+        shown.or_else(|| {
+            let all = menus(&w.model).commands;
+            let c = all.into_iter().find(|c| c.handle == id)?;
+            Some(El {
+                enabled: c.enabled,
+                ..el(
+                    id,
+                    NOTES_PID,
+                    Role::MenuItem,
+                    &c.label,
+                    Rect::default(),
+                    None,
+                )
+            })
+        })
+    }
+
     fn live(w: &World, id: u64) -> Option<LiveElement> {
-        let e = w.els.iter().find(|e| e.id == id)?;
+        let e = Self::find(w, id)?;
         let parent_label = e
             .parent
             .and_then(|p| w.els.iter().find(|x| x.id == p))
@@ -674,12 +735,7 @@ impl SimDesktop {
     }
 
     fn press_locked(&self, w: &mut World, id: u64) -> Result<(), PlatformError> {
-        let e = w
-            .els
-            .iter()
-            .find(|e| e.id == id)
-            .ok_or(PlatformError::ElementGone)?
-            .clone();
+        let e = Self::find(w, id).ok_or(PlatformError::ElementGone)?;
         Self::log_locked(
             w,
             SimLog::Pressed {
@@ -691,7 +747,11 @@ impl SimDesktop {
             return Ok(());
         }
         match id {
-            ID_NEW_NOTE => self.later_locked(w, None, |w| {
+            ID_CLEAR_SEARCH_COMMAND => self.later_locked(w, Some(LIST_RECT), |w| {
+                w.model.query.clear();
+                w.model.applied_query.clear();
+            }),
+            ID_NEW_NOTE | ID_NEW_NOTE_COMMAND => self.later_locked(w, None, |w| {
                 let uid = w.model.next_uid;
                 w.model.next_uid += 1;
                 w.model.notes.insert(
@@ -1192,7 +1252,7 @@ impl PlatformAccessibility for SimDesktop {
             let pid = scope.pid.unwrap_or(w.model.front);
             let els: Vec<&El> = w.els.iter().filter(|e| e.pid == pid).collect();
             let index_of = |id: u64| els.iter().position(|e| e.id == id).map(|i| i as u32);
-            let elements = els
+            let mut elements: Vec<RawElement> = els
                 .iter()
                 .map(|e| RawElement {
                     handle: NativeHandle(e.id),
@@ -1208,12 +1268,20 @@ impl PlatformAccessibility for SimDesktop {
                     parent: e.parent.and_then(index_of),
                 })
                 .collect();
+            if let Some(look) = scope.menus.as_ref().filter(|_| pid == NOTES_PID) {
+                let bar = || self.cfg.closed_menus.then(|| menus(&w.model));
+                add_commands(look, &mut elements, bar);
+            }
             Ok(vec![RawSnapshot {
                 source: ElementSource::Sim,
                 app: Self::app_ctx(&w.model, pid),
                 elements,
             }])
         })
+    }
+
+    fn has_closed_menus(&self) -> bool {
+        self.cfg.closed_menus
     }
 
     fn read_live(&self, handle: NativeHandle) -> PlatformFuture<'_, LiveElement> {
@@ -1229,7 +1297,7 @@ impl PlatformAccessibility for SimDesktop {
             let id = handle.0;
             let notes = {
                 let mut w = self.w();
-                if !w.els.iter().any(|e| e.id == id) {
+                if Self::find(&w, id).is_none() {
                     return Err(PlatformError::ElementGone);
                 }
                 match op {

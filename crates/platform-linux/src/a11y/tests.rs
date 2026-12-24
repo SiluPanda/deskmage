@@ -157,9 +157,8 @@ fn backend_on(
 
 fn visible() -> ObserveScope {
     ObserveScope {
-        pid: None,
-        max_depth: None,
         visible_only: true,
+        ..Default::default()
     }
 }
 
@@ -446,8 +445,7 @@ async fn a_scoped_backend_acts_only_in_its_app() {
     let other = ax
         .snapshot(&ObserveScope {
             pid: Some(OTHER_PID as i32),
-            max_depth: None,
-            visible_only: false,
+            ..Default::default()
         })
         .await
         .unwrap()

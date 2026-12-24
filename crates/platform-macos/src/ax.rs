@@ -6,6 +6,8 @@
 //! * Every app that is snapshotted gets an AX observer, so value, layout,
 //!   window and focus changes reach the [`EventRouter`] (and invalidate
 //!   tokens) as they happen.
+//! * The commands in an app's closed menus are read only where a snapshot
+//!   is to have them, and nothing opens for it.
 //! * AX calls block on IPC with the target app, so they run on tokio's
 //!   blocking pool, never on the async workers.
 
@@ -13,6 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use deskmage_core::events::{AxNotification, EventRouter};
 use deskmage_core::geometry::{Point, Rect};
+use deskmage_core::menus::{MenuBar, add_commands};
 use deskmage_core::platform::{
     ElementOp, LiveElement, ObserveScope, PlatformAccessibility, PlatformError, PlatformFuture,
     PlatformResult, StreamHandle, date_command,
@@ -374,18 +377,33 @@ impl PlatformAccessibility for MacAccessibility {
             .map_or(self.max_depth, |d| i32::try_from(d).unwrap_or(i32::MAX));
         let max = self.max_elements;
         let visible = scope.visible_only;
+        let menus = scope.menus.clone();
         Box::pin(async move {
-            let snap: SnapshotJson =
-                blocking(move || parse(ffi::ax_snapshot(pid, depth, max, visible))).await?;
-            let pid = snap.app.pid;
-            let raw = RawSnapshot {
-                source: ElementSource::Ax,
-                app: snap.app.context(),
-                elements: snap.elements.into_iter().map(ElementJson::raw).collect(),
-            };
-            self.ensure_watch(pid);
+            let raw = blocking(move || {
+                let snap: SnapshotJson = parse(ffi::ax_snapshot(pid, depth, max, visible))?;
+                let pid = snap.app.pid;
+                let mut elements = snap.elements.into_iter().map(ElementJson::raw).collect();
+                if let Some(look) = &menus {
+                    // Without its menus the snapshot is still true.
+                    let read = || parse::<Option<MenuBar>>(ffi::ax_menus(pid)).ok().flatten();
+                    add_commands(look, &mut elements, read);
+                }
+                Ok(RawSnapshot {
+                    source: ElementSource::Ax,
+                    app: snap.app.context(),
+                    elements,
+                })
+            })
+            .await?;
+            if let Some(pid) = raw.app.pid {
+                self.ensure_watch(pid);
+            }
             Ok(vec![raw])
         })
+    }
+
+    fn has_closed_menus(&self) -> bool {
+        true
     }
 
     fn read_live(&self, handle: NativeHandle) -> PlatformFuture<'_, LiveElement> {
