@@ -969,6 +969,52 @@ async fn a_small_model_that_asks_for_a_missing_app_sees_the_ones_there_are() {
     assert!(!prompts[2].contains("Installed:"), "{}", prompts[2]);
 }
 
+/// The desktop may know the app by another name than the one asked for. The
+/// history gives the one that is on the screen.
+#[tokio::test(start_paused = true)]
+async fn a_small_model_reads_an_app_it_opened_by_the_name_it_has_here() {
+    let r = ready().await;
+    let small = Arc::new(ScriptedPlanner::replies(
+        "small",
+        ["open \"Sticky Notes\"", "done Notes is open."],
+    ));
+    let planner = CompactPlanner::new(small.clone());
+    let cfg = config();
+    let secrets = Args::new();
+    let task = Task {
+        planner: Some(&planner),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    let report = task.run("open my sticky notes").await;
+    assert!(report.is_done(), "{report:#?}");
+    let last = last_user_text(small.requests().last().unwrap());
+    assert!(last.contains("Did:\n- open \"Notes Fixture\""), "{last}");
+    assert!(last.contains("\nScreen: \"Notes Fixture\""), "{last}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_small_model_that_repeats_a_step_that_failed_is_stopped() {
+    let r = ready().await;
+    let small = Arc::new(ScriptedPlanner::new("small", |_| {
+        Ok("press 0 \"No such button\"\nkey Return".into())
+    }));
+    let planner = CompactPlanner::new(small.clone());
+    let cfg = config();
+    let secrets = Args::new();
+    let task = Task {
+        planner: Some(&planner),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    let report = task.run("open it").await;
+    assert_eq!(
+        report.outcome,
+        TaskOutcome::Stuck {
+            reason: "it tried the same thing 3 times, and nothing came of it".into()
+        },
+    );
+    assert_eq!(small.requests().len(), 3);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_small_model_hears_why_a_step_failed_and_that_it_was_not_done() {
     let r = ready().await;

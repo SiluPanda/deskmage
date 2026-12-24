@@ -3,6 +3,7 @@
 
 use deskmage_core::playbook::{FORMAT, Param, PlayStep, Stats};
 use deskmage_core::runner::StepError;
+use deskmage_core::token::ElementToken;
 
 use super::*;
 use crate::stream::parse_plan;
@@ -215,6 +216,18 @@ fn the_advisor_never_reads_what_was_typed() {
         attempt_line(3, &press, Some(outcome_text(&StepOutcome::Denied))),
         "turn 3: press “the gear icon”: declined by the user"
     );
+}
+
+#[test]
+fn a_step_on_a_nameless_element_looks_the_same_every_turn() {
+    // Each turn has a new snapshot.
+    let set = |generation| Action::SetValue {
+        target: Target::token(ElementToken::new(generation, 100)),
+        value: "7:30".into(),
+    };
+    let line = attempt_line(0, &set(3), None);
+    assert_eq!(line, attempt_line(0, &set(4), None));
+    assert!(line.contains("“element 100”"), "{line}");
 }
 
 #[test]

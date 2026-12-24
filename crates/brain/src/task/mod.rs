@@ -852,8 +852,9 @@ impl<'a> Task<'a> {
                 {
                     own_terminal = false;
                 }
+                let known = r.and_then(|s| as_called_here(a, s, after.as_deref()));
                 did.push(Did::Step {
-                    action: Box::new(a.clone()),
+                    action: Box::new(known.unwrap_or_else(|| a.clone())),
                     failed,
                     idle: unchanged && changes_screen(std::slice::from_ref(a)),
                 });
@@ -1614,10 +1615,32 @@ fn target_name(a: &Action) -> String {
             .label
             .clone()
             .or_else(|| t.vla_hint.clone())
-            .or_else(|| t.element.as_ref().map(ToString::to_string))
+            // Without the snapshot's number, which is another one each turn:
+            // the same step would never look the same.
+            .or_else(|| t.element.map(|e| format!("element {}", e.index)))
             .unwrap_or_else(|| a.op_name().to_string()),
         None => a.op_name().to_string(),
     }
+}
+
+/// A step that opened an app, by the name that app has here: asked for
+/// "To Do", the desktop may have opened "Endeavour". A small model that
+/// reads one name in the history and another on the screen takes the app
+/// for the wrong one, and opens it again. `None`: as it was asked.
+fn as_called_here(a: &Action, done: &StepReport, screen: Option<&Snapshot>) -> Option<Action> {
+    let Action::OpenApp { .. } = a else {
+        return None;
+    };
+    // The runner reports the app by its id, or else its name.
+    let opened = done.detail.as_deref()?;
+    let app = screen?
+        .apps
+        .iter()
+        .map(|(_, app)| app)
+        .find(|app| app.bundle_id.as_deref().unwrap_or(&app.name) == opened)?;
+    (!app.name.trim().is_empty()).then(|| Action::OpenApp {
+        name: app.name.clone(),
+    })
 }
 
 /// How a step ended, in words.

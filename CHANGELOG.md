@@ -69,7 +69,8 @@ All notable changes to `deskmage` are documented in this file.
 - What the terminal shows is not read to the model when you type a request into it. It is no
   part of the task, and a small model took the results of earlier requests for this one's.
   Once a step opens a terminal, that one is read like any other app.
-- A task ends when the planner tries the same thing three times and nothing comes of it.
+- A task ends when the planner tries the same thing three times and nothing comes of it, also on
+  an element without a name.
 
 **Local models**
 
@@ -83,6 +84,8 @@ All notable changes to `deskmage` are documented in this file.
   screen is too long, the elements that fit the task come first. Behind an open dialog
   nothing is listed. A step after which the screen was the same is marked "nothing changed",
   and after the second one on an icon or in a list, the model is told to double-click.
+- An app is named to small models as this computer names it. Asked for "To Do", the desktop may
+  open "Endeavour", and a small model then opened "To Do" again and again.
 - It understands models that were not trained on its steps better: `click 7`,
   `- press "Send"` or `press Return` count too. A sentence is still no step.
 - `deskmage doctor` lists the local models and what runs them, and the Speech Recognition
