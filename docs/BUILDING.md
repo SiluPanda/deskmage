@@ -94,6 +94,13 @@ is set, as on every hosted runner, the browser form test still fills the form tw
 and checks each, but leaves its 300 ms budget to a real machine: a shared virtual machine
 stalls for hundreds of milliseconds at a time.
 
+[Live](../.github/workflows/live.yml) carries out real requests in real apps with the
+local model, on GitHub's own Macs and Windows machines: start it by hand, or push a branch
+called `live/...`. It is no test that has to pass. Its summary shows which requests ended
+as asked, and its artifacts hold each request's log and pictures of the screen. The scripts
+behind it, `scripts/live-macos.sh` and `scripts/live-windows.ps1`, use the desktop they run
+on, so they refuse to run anywhere but in CI.
+
 `crates/bench/tests/workspace_policy.rs` enforces two project rules:
 
 - **No blind sleeps.** No `sleep(` anywhere outside the simulator. A deadline raced
