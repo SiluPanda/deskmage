@@ -183,6 +183,7 @@ All notable changes to `deskmage` are documented in this file.
   an app that says it is for "Todo"), and closes an open menu that keeps the keyboard, as a click
   elsewhere would.
 - Planners are told which apps are open, as on macOS. Helpers without a window are not listed.
+- GNOME's terminal is called "Terminal", and not "gnome-terminal-server".
 - An app that does not answer is named, not the call it did not answer.
 - A click waits until a tooltip that covers its place has gone. The tooltip belonged to the place
   the mouse came from, and it got the click: in a save dialog "Documents" stayed closed, and the

@@ -264,10 +264,18 @@ impl Installed {
     }
 
     /// What the desktop calls the app that goes by one of `names`: the
-    /// first of them that says which it is.
+    /// first of them that says which it is. GNOME's terminal runs as
+    /// `gnome-terminal-server`.
     pub fn name_of(&self, names: &[&str]) -> Option<String> {
-        names.iter().find_map(|n| {
-            let mut found = self.0.iter().filter(|a| a.goes_by(n)).map(|a| &a.name);
+        let served = names.iter().filter_map(|n| n.strip_suffix("-server"));
+        names.iter().copied().chain(served).find_map(|n| {
+            let of = |hidden| {
+                let goes = move |a: &&DesktopApp| a.hidden == hidden && a.goes_by(n);
+                self.0.iter().filter(goes).map(|a| &a.name)
+            };
+            // What the menus leave out is mostly another door to an app that
+            // they show: "Terminal Preferences" runs the terminal.
+            let mut found = of(false).chain(of(true).filter(|_| of(false).next().is_none()));
             let first = found.next()?;
             // One program may be several apps (an office suite's).
             found.all(|other| other == first).then(|| first.clone())
@@ -524,6 +532,16 @@ mod tests {
                 ),
                 (
                     "d",
+                    "org.gnome.Terminal.Preferences.desktop",
+                    "Name=Terminal Preferences\nExec=gnome-terminal --preferences\nNoDisplay=true",
+                ),
+                (
+                    "d",
+                    "org.gnome.Shell.PortalHelper.desktop",
+                    "Name=Network Login\nExec=gjs /usr/share/gnome-shell/portal\nNoDisplay=true",
+                ),
+                (
+                    "d",
                     "tweaks.desktop",
                     "Name=Tweaks\nExec=env LANG=C /usr/bin/python3 /usr/bin/gnome-tweaks",
                 ),
@@ -543,6 +561,13 @@ mod tests {
             name(&["gnome-terminal-server", "Gnome-terminal"]).as_deref(),
             Some("Terminal")
         );
+        assert_eq!(
+            name(&["gnome-terminal-server"]).as_deref(),
+            Some("Terminal")
+        );
+        // One that no menu shows has a name too.
+        let login = name(&["org.gnome.Shell.PortalHelper"]);
+        assert_eq!(login.as_deref(), Some("Network Login"));
         // An interpreter is no app, and an office suite is several.
         assert_eq!(name(&["python3"]), None);
         assert_eq!(name(&["libreoffice"]), None);
