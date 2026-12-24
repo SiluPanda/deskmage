@@ -212,7 +212,7 @@ fn every_llama_server_build_is_pinned() {
     for b in runtime::BUILDS {
         assert!(hex(b.sha256, 64), "{}", b.archive);
         assert!(b.size > 10_000_000 && b.archive.contains(b.version));
-        assert!(b.folder.contains(b.version));
+        assert_eq!(b.folder.contains(b.version), b.os != "windows");
         assert_eq!(
             b.release().page(),
             format!(
@@ -226,11 +226,25 @@ fn every_llama_server_build_is_pinned() {
         cfg!(any(
             all(target_os = "macos", target_arch = "aarch64"),
             all(
-                target_os = "linux",
+                any(target_os = "linux", windows),
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )
         ))
     );
+}
+
+#[test]
+fn the_cpp_runtime_counts_beside_the_program_or_in_windows() {
+    let (here, system) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let program = here.path().join("llama-server.exe");
+    let lacks = || runtime::lacks_cpp_runtime(&program, system.path());
+    assert!(lacks());
+    for dll in ["msvcp140.dll", "vcruntime140.dll"] {
+        std::fs::write(system.path().join(dll), "").unwrap();
+    }
+    assert!(lacks());
+    std::fs::write(here.path().join("vcruntime140_1.dll"), "").unwrap();
+    assert!(!lacks());
 }
 
 /// An archive as llama.cpp publishes them, with a program that says `says`.

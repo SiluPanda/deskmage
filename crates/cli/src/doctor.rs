@@ -363,7 +363,12 @@ pub fn render(r: &Report) -> String {
     ));
     let any = local.planning.is_some() || !local.grounding.is_empty();
     match &local.llama_server {
-        Some(p) => out.push_str(&format!("  run by    {}\n", p.display())),
+        Some(p) => {
+            out.push_str(&format!("  run by    {}\n", p.display()));
+            if let Some(first) = local.needed_first {
+                out.push_str(&format!("            MISSING: {first}\n"));
+            }
+        }
         None if any => out.push_str("  run by    MISSING: llama-server (`deskmage models`)\n"),
         None => {}
     }
@@ -419,6 +424,7 @@ mod tests {
             planning: Some("tiny"),
             grounding: Vec::new(),
             llama_server: Some("/opt/llama-server".into()),
+            needed_first: Some("it needs the C++ runtime"),
         };
         let r = gather_with(env, keys, local);
         assert_eq!(
@@ -437,7 +443,8 @@ mod tests {
         assert!(json["permissions"].is_array() && json["notes"].is_array());
         assert!(text.contains("gemini    GEMINI_API_KEY"), "{text}");
         assert!(text.contains("planning  tiny\n"), "{text}");
-        assert!(text.contains("run by    /opt/llama-server\n"), "{text}");
+        let run_by = "run by    /opt/llama-server\n            MISSING: it needs the C++ runtime\n";
+        assert!(text.contains(run_by), "{text}");
         assert_eq!(json["local_models"]["planning"], "tiny");
     }
 

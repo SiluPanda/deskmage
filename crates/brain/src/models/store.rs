@@ -591,7 +591,7 @@ impl ModelStore {
     pub fn llama_server(&self, b: Option<&Build>) -> Option<PathBuf> {
         let folder = self.dir.join(RUNTIME);
         let program = |version: &str| {
-            let p = folder.join(version).join(runtime::PROGRAM);
+            let p = folder.join(version).join(runtime::PROGRAM_FILE);
             p.is_file().then_some(p)
         };
         if let Some(p) = b.and_then(|b| program(b.version)) {
@@ -612,7 +612,7 @@ impl ModelStore {
         self.dir
             .join(RUNTIME)
             .join(b.version)
-            .join(runtime::PROGRAM)
+            .join(runtime::PROGRAM_FILE)
             .is_file()
     }
 
@@ -624,7 +624,7 @@ impl ModelStore {
     ) -> Result<PathBuf, StoreError> {
         let folder = self.dir.join(RUNTIME);
         let place = folder.join(b.version);
-        let program = place.join(runtime::PROGRAM);
+        let program = place.join(runtime::PROGRAM_FILE);
         if program.is_file() {
             return Ok(program);
         }
@@ -645,11 +645,14 @@ impl ModelStore {
             .await
             .map_err(|e| StoreError::Io(e.to_string()))?
             .and_then(|()| {
-                let inside = unpacked.join(b.folder);
-                if !inside.join(runtime::PROGRAM).is_file() {
+                let inside = match b.folder {
+                    "" => unpacked.clone(),
+                    folder => unpacked.join(folder),
+                };
+                if !inside.join(runtime::PROGRAM_FILE).is_file() {
                     return Err(StoreError::Io(format!(
                         "there is no {} in {}",
-                        runtime::PROGRAM,
+                        runtime::PROGRAM_FILE,
                         b.archive
                     )));
                 }
@@ -746,7 +749,14 @@ fn have(path: &Path) -> u64 {
 fn unpack(archive: &Path, to: &Path) -> Result<(), StoreError> {
     let _ = std::fs::remove_dir_all(to);
     std::fs::create_dir_all(to).map_err(io(to))?;
-    let tar = find_program("tar")
+    // Windows' own reads zip files too. Another one that is found first,
+    // such as Git's, does not.
+    let tar = if cfg!(windows) {
+        Some(runtime::system_folder().join("tar.exe")).filter(|p| p.is_file())
+    } else {
+        find_program("tar")
+    };
+    let tar = tar
         .ok_or_else(|| StoreError::Io(format!("no tar program to unpack {}", archive.display())))?;
     let out = std::process::Command::new(&tar)
         .arg("-xf")

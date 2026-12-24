@@ -4,6 +4,8 @@
 //! with the first model, and it stays in the models' folder: nothing is
 //! installed in the system.
 
+use std::path::{Path, PathBuf};
+
 use super::catalog::Release;
 
 /// One release of llama.cpp for one kind of computer.
@@ -20,12 +22,20 @@ pub struct Build {
     pub size: u64,
     /// Lowercase hex.
     pub sha256: &'static str,
-    /// The folder in the archive that has the program in it.
+    /// The folder in the archive that has the program in it. Empty if it
+    /// is not in one.
     pub folder: &'static str,
 }
 
-/// The program's file name.
+/// The program's name.
 pub const PROGRAM: &str = "llama-server";
+
+/// Its file name here.
+pub const PROGRAM_FILE: &str = if cfg!(windows) {
+    "llama-server.exe"
+} else {
+    PROGRAM
+};
 
 pub const LICENSE: &str = "MIT";
 
@@ -35,8 +45,9 @@ pub const REPO: &str = "ggml-org/llama.cpp";
 const VERSION: &str = "b13681";
 const FOLDER: &str = "llama-b13681";
 
-/// The builds deskmage gets. On Linux they use the graphics card through
-/// Vulkan where there is one, and the processor where there is not.
+/// The builds deskmage gets. On Linux and Windows they use the graphics
+/// card through Vulkan where there is one, and the processor where there is
+/// not.
 pub const BUILDS: &[Build] = &[
     Build {
         os: "macos",
@@ -65,7 +76,43 @@ pub const BUILDS: &[Build] = &[
         sha256: "fd9401fff95406d1726ddce0e4d459e8551e0851ad27d0ef36853800132a4a9b",
         folder: FOLDER,
     },
+    Build {
+        os: "windows",
+        arch: "x86_64",
+        version: VERSION,
+        archive: "llama-b13681-bin-win-vulkan-x64.zip",
+        size: 31_161_222,
+        sha256: "72d6a5738ddfbd59f6682d13efef675646c78dc7bbb926c0a061e8a4b92b5351",
+        folder: "",
+    },
+    Build {
+        os: "windows",
+        arch: "aarch64",
+        version: VERSION,
+        archive: "llama-b13681-bin-win-vulkan-arm64.zip",
+        size: 20_319_285,
+        sha256: "6b42ddd41e5ab5498271fbc33dafd365de9a3fd16d977949d05b4c67699baa1c",
+        folder: "",
+    },
 ];
+
+/// What these builds need of Windows that not every PC has: Microsoft's
+/// C++ runtime.
+const CPP_RUNTIME: [&str; 3] = ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"];
+
+/// Whether Microsoft's C++ runtime is missing: neither beside `program` nor
+/// in `system`, Windows' own folder for libraries.
+pub fn lacks_cpp_runtime(program: &Path, system: &Path) -> bool {
+    let beside = program.parent().unwrap_or(Path::new(""));
+    let there = |dll: &str| beside.join(dll).is_file() || system.join(dll).is_file();
+    !CPP_RUNTIME.iter().all(|dll| there(dll))
+}
+
+/// Windows' own folder for libraries and programs.
+pub fn system_folder() -> PathBuf {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    Path::new(&root).join("System32")
+}
 
 impl Build {
     /// The one for this computer, if there is one.

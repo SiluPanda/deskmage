@@ -8,7 +8,7 @@
 //! and checked against its pinned SHA-256, or does not start.
 
 use std::io::{BufRead, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use deskmage_brain::grounder::{HttpGrounder, HttpGrounderConfig, PromptStyle};
@@ -97,6 +97,23 @@ pub fn find_llama_server(store: &ModelStore) -> Option<PathBuf> {
         .llama_server(Build::here())
         .or_else(|| find_program(runtime::PROGRAM))
 }
+
+/// What this PC must get before `program`, a llama-server that came with a
+/// model, can start.
+pub fn needed_first(store: &ModelStore, program: &Path) -> Option<&'static str> {
+    let lacks = cfg!(windows)
+        && program.starts_with(store.dir())
+        && runtime::lacks_cpp_runtime(program, &runtime::system_folder());
+    lacks.then_some(CPP_RUNTIME)
+}
+
+const CPP_RUNTIME: &str = if cfg!(target_arch = "aarch64") {
+    "llama-server needs Microsoft's C++ runtime, which is not on this PC: \
+     `winget install Microsoft.VCRedist.2015+.arm64` gets it"
+} else {
+    "llama-server needs Microsoft's C++ runtime, which is not on this PC: \
+     `winget install Microsoft.VCRedist.2015+.x64` gets it"
+};
 
 /// The llama-server build a pull gets: this version's, unless the computer
 /// has a llama-server of its own.
@@ -234,6 +251,10 @@ pub fn pull(store: &ModelStore, id: Option<&str>, yes: bool) -> Result<String, S
         ),
         Job::Point => format!("{} is installed: use it with {}\n", m.id, flags(m)),
     });
+    let first = find_llama_server(store).and_then(|p| needed_first(store, &p));
+    if let Some(first) = first.filter(|_| m.runtime == Runtime::LlamaServer) {
+        out.push_str(&format!("One thing first: {first}\n"));
+    }
     Ok(out)
 }
 
@@ -321,7 +342,10 @@ fn llama_server(
     chosen: Option<&PathBuf>,
 ) -> Result<PathBuf, String> {
     if let Some(p) = chosen.cloned().or_else(|| find_llama_server(store)) {
-        return Ok(p);
+        return match needed_first(store, &p) {
+            Some(first) => Err(first.into()),
+            None => Ok(p),
+        };
     }
     let get = match build_to_get(store) {
         Some(b) => format!(
@@ -342,17 +366,22 @@ pub struct Installed {
     /// The ones that find a control by its description (`--grounder`).
     pub grounding: Vec<&'static str>,
     pub llama_server: Option<PathBuf>,
+    /// What it needs that is not here ([`needed_first`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needed_first: Option<&'static str>,
 }
 
 /// What of the catalog is in `store`.
 pub fn installed(store: &ModelStore) -> Installed {
+    let llama_server = find_llama_server(store);
     Installed {
         planning: installed_planner(store).map(|m| m.id),
         grounding: catalog::for_job(Job::Point)
             .filter(|m| store.installed(m))
             .map(|m| m.id)
             .collect(),
-        llama_server: find_llama_server(store),
+        needed_first: llama_server.as_ref().and_then(|p| needed_first(store, p)),
+        llama_server,
     }
 }
 

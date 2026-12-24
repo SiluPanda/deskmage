@@ -213,10 +213,11 @@ deskmage daemon --grounder deixis-0.8b
   and keeps nothing that does not match. A download that breaks goes on where it
   stopped. Files go to `~/Library/Application Support/Deskmage/models`
   (`$DESKMAGE_MODELS` overrides it).
-- **With what runs it.** On a Mac with Apple silicon, and on Linux, the first model brings
-  llama.cpp's own build of `llama-server` (18 MB on a Mac), pinned the same way and kept
-  in the models' folder. If you have `llama-server` already, that one is used. On Windows
-  you install it: `winget install llama.cpp`.
+- **With what runs it.** On a Mac with Apple silicon, on Linux and on Windows, the first
+  model brings llama.cpp's own build of `llama-server` (18 to 31 MB), pinned the same way
+  and kept in the models' folder. If you have `llama-server` already, that one is used. On
+  Windows it needs Microsoft's C++ runtime, which most PCs have. If yours does not, deskmage
+  says how to get it.
 - **Sessions never download.** A session starts only with a model that is already on
   disk and checked.
 - **On this machine.** `llama-server` runs for the session on a loopback port, answers

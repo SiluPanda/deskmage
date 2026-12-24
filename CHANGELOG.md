@@ -21,8 +21,8 @@ All notable changes to `deskmage` are documented in this file.
   (3.35 GB) and a small file with what we taught it: to read a screen's outline and write the
   next steps. `deskmage task` and the command bar then use it by themselves.
 - `deskmage models pull` also gets `llama-server`, which runs the models, on Macs with Apple
-  silicon and on Linux: llama.cpp's own build, pinned by size and SHA-256. A download that
-  breaks goes on where it stopped, also on the next try.
+  silicon, on Linux and on Windows: llama.cpp's own build, pinned by size and SHA-256. A
+  download that breaks goes on where it stopped, also on the next try.
 - `--planner-prompt compact` understands models that were not trained on its steps better:
   `click 7`, `- press "Send"` or `press Return` count too. A sentence is still no step.
 - `deskmage doctor` lists the local models and what runs them, and the Speech Recognition
