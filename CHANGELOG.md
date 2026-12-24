@@ -25,6 +25,21 @@ All notable changes to `deskmage` are documented in this file.
 - **Safety:** the `llama-server` that deskmage starts answers only to a key made up for that
   run. Before, a web page that found its port could have used it while a session with
   `--grounder` was running.
+- **Linux has run on a live X11 desktop** (Ubuntu 24.04 on a virtual screen, with GTK 3 and
+  GTK 4 apps), and what did not work there does now: clicks land in GTK 4 apps and in open
+  menus, `open_app` brings the app's window to the front or starts it, typing works right
+  after an app opens, and apps that accessibility does not know, such as xterm, can still
+  be opened and typed into.
+- **Safety (Linux):** GTK 4 calls some password fields plain text and hands out what is in
+  them. A field that draws dots, or whose label says password or PIN in one of 18 languages,
+  now counts as a password field: it is not read, it is masked in screenshots, and typing
+  into it asks first.
+- **Safety:** text without a target is judged again if the focus moves to another field just
+  before it is typed.
+- Buttons that show only a symbol (`+`, `=`, `×`) are found by it.
+- `open_app` also takes what an app is ("file manager") on Linux, and works when no app is
+  open.
+- The approval card says in plain words why it asks ("This sends a message.").
 
 ## [0.1.2] — 2026-12-24
 

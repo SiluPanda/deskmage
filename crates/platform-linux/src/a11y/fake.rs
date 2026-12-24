@@ -11,8 +11,8 @@ use zbus::{OwnedObjectPath, fdo};
 
 use super::roles::{States, role, state};
 use super::{
-    ACCESSIBLE, ACTION, COMPONENT, DOCUMENT, EDITABLE_TEXT, NULL_PATH, REGISTRY, ROOT_PATH, TEXT,
-    VALUE,
+    ACCESSIBLE, ACTION, APPLICATION, COMPONENT, COORD_SCREEN, COORD_WINDOW, DOCUMENT,
+    EDITABLE_TEXT, NULL_PATH, REGISTRY, ROOT_PATH, TEXT, VALUE,
 };
 
 /// An AT-SPI relation: its type and the objects it points to.
@@ -25,11 +25,16 @@ pub struct Node {
     pub role: u32,
     pub name: String,
     pub states: Vec<u32>,
+    /// On the screen; in the window for a GTK 4 app.
     pub extents: (i32, i32, i32, i32),
+    /// `ATSPI_COMPONENT_LAYER_…`.
+    pub layer: u32,
     pub interfaces: Vec<&'static str>,
     pub children: Vec<Key>,
     pub parent: Option<Key>,
     pub text: String,
+    /// Drawn in place of each character of the text.
+    pub draws: Option<char>,
     pub actions: Vec<&'static str>,
     pub value: f64,
     pub caret: i32,
@@ -96,6 +101,8 @@ impl Node {
 pub struct Desktop {
     pub nodes: HashMap<Key, Node>,
     pub pids: HashMap<String, u32>,
+    /// The apps (bus names) made with GTK 4.
+    pub gtk4: Vec<String>,
     /// Calls that change something, in order.
     pub log: Vec<String>,
     /// Objects whose text was read.
@@ -117,6 +124,7 @@ impl Desktop {
         Desktop {
             nodes,
             pids: HashMap::new(),
+            gtk4: Vec::new(),
             log: Vec::new(),
             texts_read: Vec::new(),
             registered: Vec::new(),
@@ -129,7 +137,7 @@ impl Desktop {
         self.pids.insert(bus.into(), pid);
         let mut node = Node::new(role::APPLICATION, name);
         node.states.clear();
-        node.interfaces = vec![ACCESSIBLE, "org.a11y.atspi.Application"];
+        node.interfaces = vec![ACCESSIBLE, APPLICATION];
         node.parent = Some((REGISTRY.into(), ROOT_PATH.into()));
         self.nodes.insert((bus.into(), ROOT_PATH.into()), node);
         self.node(REGISTRY, ROOT_PATH)
@@ -267,6 +275,24 @@ impl Accessible {
     }
 }
 
+pub struct Application(pub Shared);
+
+#[zbus::interface(name = "org.a11y.atspi.Application")]
+impl Application {
+    #[zbus(property)]
+    fn toolkit_name(&self, #[zbus(header)] _h: Option<Header<'_>>) -> fdo::Result<String> {
+        Ok("GTK".into())
+    }
+
+    #[zbus(property)]
+    fn version(&self, #[zbus(header)] h: Option<Header<'_>>) -> fdo::Result<String> {
+        on(&self.0, prop_key(h), APPLICATION, |d, k| {
+            let four = d.gtk4.contains(&k.0);
+            Ok(if four { "4.14.5" } else { "3.24.41" }.into())
+        })
+    }
+}
+
 pub struct Component(pub Shared);
 
 #[zbus::interface(name = "org.a11y.atspi.Component")]
@@ -276,10 +302,18 @@ impl Component {
         coord_type: u32,
         #[zbus(header)] h: Header<'_>,
     ) -> fdo::Result<((i32, i32, i32, i32),)> {
-        assert_eq!(coord_type, super::COORD_SCREEN);
         on(&self.0, key(&h), COMPONENT, |d, k| {
-            Ok((d.nodes[k].extents,))
+            let (x, y, w, h) = d.nodes[k].extents;
+            match (d.gtk4.contains(&k.0), coord_type) {
+                (true, COORD_WINDOW) | (false, COORD_SCREEN) => Ok(((x, y, w, h),)),
+                (true, COORD_SCREEN) => Ok(((0, 0, w, h),)),
+                (_, other) => panic!("{} asked for coordinates of type {other}", k.0),
+            }
         })
+    }
+
+    fn get_layer(&self, #[zbus(header)] h: Header<'_>) -> fdo::Result<u32> {
+        on(&self.0, key(&h), COMPONENT, |d, k| Ok(d.nodes[k].layer))
     }
 
     fn get_accessible_at_point(
@@ -383,6 +417,24 @@ impl Text {
             };
             let start = (start_offset.max(0) as usize).min(end);
             Ok(chars[start..end].iter().collect())
+        })
+    }
+
+    /// The whole text, whatever `granularity`: these fields have one line.
+    fn get_string_at_offset(
+        &self,
+        _offset: i32,
+        _granularity: u32,
+        #[zbus(header)] h: Header<'_>,
+    ) -> fdo::Result<(String, i32, i32)> {
+        on(&self.0, key(&h), TEXT, |d, k| {
+            let n = &d.nodes[k];
+            let len = n.text.chars().count();
+            let drawn = match n.draws {
+                Some(c) => c.to_string().repeat(len),
+                None => n.text.clone(),
+            };
+            Ok((drawn, 0, len as i32))
         })
     }
 
@@ -520,6 +572,7 @@ pub fn serve<'a>(
         .serve_at("/org/freedesktop/DBus", Daemon(desktop.clone()))
         .serve_at(super::REGISTRY_PATH, Registry(desktop.clone()))
         .serve_at_fallback(at, Accessible(desktop.clone()))
+        .serve_at_fallback(at, Application(desktop.clone()))
         .serve_at_fallback(at, Component(desktop.clone()))
         .serve_at_fallback(at, Action(desktop.clone()))
         .serve_at_fallback(at, Text(desktop.clone()))

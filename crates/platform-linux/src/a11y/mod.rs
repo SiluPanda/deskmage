@@ -14,7 +14,8 @@
 //!   object across snapshots, so it is its identity too.
 //! * A password field's contents are never read: its value is never
 //!   fetched, and it is `secure`, which the firewall and the capture mask
-//!   key on.
+//!   key on. GTK 4 says so of one kind of password field only, so there a
+//!   field is one too if it draws dots or its label names a password.
 //! * Toolkits send events only once someone registers for them with the
 //!   registry; deskmage does when it is attached, then follows focus
 //!   (for [`focused`](PlatformAccessibility::focused)) and passes the
@@ -23,18 +24,21 @@
 //! What AT-SPI cannot do is reported `Unsupported`, and the engine falls
 //! back to input: scrolling by an amount, and raising a window.
 //!
-//! **Wayland.** Clients do not learn where their windows are, so GTK and
-//! Qt report "screen" extents relative to the window there. Frames are
-//! then right within a window but not on the screen: hit-testing and
-//! pointer actions are unreliable, and a screenshot is refused while a
-//! password field shows (see [`LinuxAccessibility::secure_fields`]).
-//! Semantic actions (press, set value, insert text, focus) are unaffected.
+//! **GTK 4** gives positions in the window only. On X11 the window's own
+//! is added to them ([`layout`]).
+//!
+//! **Wayland.** Clients do not learn where their windows are, so all
+//! positions are relative to the window there. Frames are then right
+//! within a window but not on the screen: hit-testing and pointer actions
+//! are unreliable, and a screenshot is refused while a password field
+//! shows (see [`LinuxAccessibility::secure_fields`]). Semantic actions
+//! (press, set value, insert text, focus) are unaffected.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use deskmage_core::events::{AxNotification, EventRouter};
+use deskmage_core::firewall::names_a_password;
 use deskmage_core::geometry::{Point, Rect};
 use deskmage_core::platform::{
     ElementOp, LiveElement, ObserveScope, PlatformAccessibility, PlatformError, PlatformFuture,
@@ -45,11 +49,15 @@ use tokio::sync::OnceCell;
 use tokio::task::JoinSet;
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant};
 
-use crate::dbus::{BusThread, call, next_message, property};
+use crate::dbus::{BusThread, CALL_TIMEOUT, call, next_message, property};
+use crate::session::{DisplayKind, Session};
+use crate::windows::{Place, Window, Windows, X11Windows};
 use roles::{States, role, state};
 
 pub mod apps;
 pub mod events;
+pub mod layout;
+mod open;
 pub mod roles;
 
 #[cfg(test)]
@@ -71,12 +79,14 @@ pub const EDITABLE_TEXT: &str = "org.a11y.atspi.EditableText";
 pub const TEXT: &str = "org.a11y.atspi.Text";
 pub const VALUE: &str = "org.a11y.atspi.Value";
 pub const DOCUMENT: &str = "org.a11y.atspi.Document";
+pub const APPLICATION: &str = "org.a11y.atspi.Application";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const DBUS: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
 
-/// `ATSPI_COORD_TYPE_SCREEN`.
+/// `ATSPI_COORD_TYPE_SCREEN` and `ATSPI_COORD_TYPE_WINDOW`.
 pub const COORD_SCREEN: u32 = 0;
+pub const COORD_WINDOW: u32 = 1;
 /// `ATSPI_RELATION_LABELLED_BY`.
 pub const RELATION_LABELLED_BY: u32 = 2;
 /// Objects read at once during a walk (each is a handful of calls).
@@ -139,7 +149,7 @@ pub struct NodeInfo {
     /// Its name, or the name of the label it is labelled by.
     pub name: String,
     pub interfaces: Vec<String>,
-    /// Screen extents (`None`: no Component interface, or empty).
+    /// Where it is (`None`: no Component interface, empty, or not known).
     pub extents: Option<Rect>,
     /// Never read for a password field.
     pub value: Option<String>,
@@ -155,9 +165,39 @@ impl NodeInfo {
     }
 }
 
+/// Whether the GTK 4 field `obj` draws something else than its text. GTK
+/// hands out the text all the same, and gives the role of a password field
+/// to `GtkPasswordEntry` only (not to an entry with hidden text, or
+/// libadwaita's password row). So ask for what is drawn, first: a field
+/// that does not say counts as hiding it.
+async fn draws_dots(conn: &Connection, obj: &ObjRef) -> bool {
+    /// `ATSPI_TEXT_GRANULARITY_PARAGRAPH`: all of a one-line field.
+    const PARAGRAPH: u32 = 4;
+    let (b, p) = (obj.bus.as_str(), obj.path.as_str());
+    let (drawn, count) = tokio::join!(
+        call::<_, (String, i32, i32)>(conn, b, p, TEXT, "GetStringAtOffset", &(0i32, PARAGRAPH)),
+        property::<i32>(conn, b, p, TEXT, "CharacterCount"),
+    );
+    match (drawn, count) {
+        (Ok((drawn, _, _)), Ok(count)) => hidden_by(&drawn, count),
+        _ => true,
+    }
+}
+
+/// Whether `drawn` stands for a text of `count` characters without showing
+/// it: one symbol over and over ("•••"), or nothing.
+fn hidden_by(drawn: &str, count: i32) -> bool {
+    let mut chars = drawn.chars();
+    match chars.next() {
+        None => count > 0,
+        Some(first) => !first.is_alphanumeric() && chars.all(|c| c == first),
+    }
+}
+
 /// Read one object: role, states, name, interfaces in parallel, then its
-/// extents, value and (unnamed inputs) label.
-pub async fn read_node(conn: &Connection, obj: &ObjRef) -> PlatformResult<NodeInfo> {
+/// extents (on the screen; in its window with `gtk4`), value and (unnamed
+/// inputs) label.
+pub async fn read_node(conn: &Connection, obj: &ObjRef, gtk4: bool) -> PlatformResult<NodeInfo> {
     let (b, p) = (obj.bus.as_str(), obj.path.as_str());
     let (role, states, name, interfaces) = tokio::join!(
         call::<_, u32>(conn, b, p, ACCESSIBLE, "GetRole", &()),
@@ -175,11 +215,16 @@ pub async fn read_node(conn: &Connection, obj: &ObjRef) -> PlatformResult<NodeIn
     if info.states.has(state::DEFUNCT) {
         return Err(PlatformError::ElementGone);
     }
+    if gtk4 && info.role == role::MENU {
+        // The open menu itself, not the title that opens one.
+        info.role = role::POPUP_MENU;
+    }
+    let coords = if gtk4 { COORD_WINDOW } else { COORD_SCREEN };
     let extents = async {
         if !info.has(COMPONENT) {
             return None;
         }
-        call::<_, (i32, i32, i32, i32)>(conn, b, p, COMPONENT, "GetExtents", &(COORD_SCREEN,))
+        call::<_, (i32, i32, i32, i32)>(conn, b, p, COMPONENT, "GetExtents", &(coords,))
             .await
             .ok()
             .and_then(|(x, y, w, h)| {
@@ -200,11 +245,28 @@ pub async fn read_node(conn: &Connection, obj: &ObjRef) -> PlatformResult<NodeIn
         }
         labelled_by(conn, obj).await
     };
-    let (extents, value, label) = tokio::join!(extents, read_value(conn, obj, &info), label);
+    let may_hide = gtk4
+        && matches!(info.role, role::TEXT | role::ENTRY)
+        && info.has(TEXT)
+        && !info.states.has(state::MULTI_LINE);
+    let dots = async { may_hide && draws_dots(conn, obj).await };
+    let value = async {
+        match may_hide {
+            true => None,
+            false => read_value(conn, obj, &info).await,
+        }
+    };
+    let (extents, label, dots, value) = tokio::join!(extents, label, dots, value);
     info.extents = extents;
     info.value = value;
     if let Some(l) = label {
         info.name = l;
+    }
+    if may_hide {
+        if dots || names_a_password(&info.name) {
+            info.role = role::PASSWORD_TEXT;
+        }
+        info.value = read_value(conn, obj, &info).await;
     }
     Ok(info)
 }
@@ -297,10 +359,16 @@ async fn labelled_by(conn: &Connection, obj: &ObjRef) -> Option<String> {
         .into_iter()
         .map(ObjRef::from_wire)
         .find(|t| !t.is_null())?;
-    property::<String>(conn, &target.bus, &target.path, ACCESSIBLE, "Name")
-        .await
-        .ok()
-        .filter(|n| !n.trim().is_empty())
+    let (bus, path) = (target.bus.as_str(), target.path.as_str());
+    let name = property::<String>(conn, bus, path, ACCESSIBLE, "Name").await;
+    if let Some(n) = name.ok().filter(|n| !n.trim().is_empty()) {
+        return Some(n);
+    }
+    // The labels in GTK 4's menus have no name, only their text.
+    let text = call::<_, String>(conn, bus, path, TEXT, "GetText", &(0i32, 200i32)).await;
+    text.ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
 }
 
 pub async fn children(conn: &Connection, obj: &ObjRef) -> PlatformResult<Vec<ObjRef>> {
@@ -339,21 +407,24 @@ pub struct Walked {
 }
 
 /// Walk from `root` breadth first: `max_depth` levels below it, `max`
-/// objects at most. With `visible_only`, an object that is not on screen
-/// is left out with everything under it (the root is always kept). An
-/// object that goes away mid-walk is skipped; the root going is an error.
+/// objects at most, each read as [`read_node`] does. With `visible_only`,
+/// an object that is not on screen is left out with everything under it
+/// (the root is always kept). An object that goes away mid-walk is skipped;
+/// the root going is an error.
 pub async fn walk(
     conn: &Connection,
     root: ObjRef,
     max_depth: u32,
     max: usize,
     visible_only: bool,
+    gtk4: bool,
 ) -> PlatformResult<Vec<Walked>> {
     let reach = Reach {
         max_depth,
         max,
         visible_only,
         probe_beyond: false,
+        gtk4,
     };
     walk_tree(conn, root, reach).await.map(|w| w.nodes)
 }
@@ -366,12 +437,14 @@ pub async fn walk_whole(
     root: ObjRef,
     max_depth: u32,
     max: usize,
+    gtk4: bool,
 ) -> PlatformResult<Walk> {
     let reach = Reach {
         max_depth,
         max,
         visible_only: true,
         probe_beyond: true,
+        gtk4,
     };
     walk_tree(conn, root, reach).await
 }
@@ -385,6 +458,8 @@ struct Reach {
     /// Ask the objects at `max_depth` for children too, to know whether
     /// any were left out.
     probe_beyond: bool,
+    /// The app is made with GTK 4.
+    gtk4: bool,
 }
 
 /// What a walk saw.
@@ -421,7 +496,7 @@ async fn walk_tree(conn: &Connection, root: ObjRef, reach: Reach) -> PlatformRes
             for (i, (obj, parent)) in chunk.iter().cloned().enumerate() {
                 let conn = conn.clone();
                 set.spawn(async move {
-                    let info = read_node(&conn, &obj).await;
+                    let info = read_node(&conn, &obj, reach.gtk4).await;
                     let showing = info.as_ref().is_ok_and(|n| n.states.on_screen());
                     let open = showing || !reach.visible_only || parent.is_none();
                     let kids = if info.is_ok() && open && (expand || reach.probe_beyond) {
@@ -544,10 +619,18 @@ pub async fn app_for_pid(conn: &Connection, pid: u32) -> PlatformResult<ObjRef> 
             return Ok(app);
         }
     }
-    Err(PlatformError::NotFound(format!(
-        "no app with pid {pid} is on the accessibility bus (Qt apps need \
+    Err(not_on_the_bus(&format!("the app with pid {pid}")))
+}
+
+fn not_on_the_bus(app: &str) -> PlatformError {
+    PlatformError::NotFound(format!(
+        "{app} is not on the accessibility bus (Qt apps need \
          QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1, Chromium --force-renderer-accessibility)"
-    )))
+    ))
+}
+
+fn nothing_active() -> PlatformError {
+    PlatformError::NotFound("no window is active".into())
 }
 
 /// The active window (a top-level with the ACTIVE state) and what it
@@ -570,7 +653,7 @@ pub async fn active_window(conn: &Connection) -> PlatformResult<Option<(ObjRef, 
     while let Some(r) = set.join_next().await {
         if let Ok(Some(w)) = r {
             set.abort_all();
-            let info = read_node(conn, &w).await?;
+            let info = read_node(conn, &w, false).await?;
             return Ok(Some((w, info)));
         }
     }
@@ -606,7 +689,7 @@ fn named_action(names: &[&str], wanted: &[&str]) -> Option<usize> {
 
 /// Do `op` to `obj`.
 pub async fn perform(conn: &Connection, obj: &ObjRef, op: ElementOp) -> PlatformResult<()> {
-    let info = read_node(conn, obj).await?;
+    let info = read_node(conn, obj, false).await?;
     let (b, p) = (obj.bus.as_str(), obj.path.as_str());
     let refused = |what: &str| PlatformError::Backend(format!("the app refused to {what}"));
     match op {
@@ -771,26 +854,49 @@ pub async fn connect_bus() -> PlatformResult<Connection> {
 /// Handles of objects seen, by generation (one per snapshot).
 #[derive(Default)]
 struct Handles {
-    by_id: HashMap<u64, (ObjRef, u64)>,
+    by_id: HashMap<u64, Known>,
     generation: u64,
 }
 
+/// An object seen.
+struct Known {
+    obj: ObjRef,
+    generation: u64,
+    /// The window or popup it is in, where its app gives positions in that.
+    holder: Option<ObjRef>,
+}
+
 impl Handles {
-    fn insert(&mut self, obj: &ObjRef) -> NativeHandle {
+    fn insert(&mut self, obj: &ObjRef, holder: Option<ObjRef>) -> NativeHandle {
         let id = obj.identity();
-        self.by_id.insert(id, (obj.clone(), self.generation));
+        let known = Known {
+            obj: obj.clone(),
+            generation: self.generation,
+            holder,
+        };
+        self.by_id.insert(id, known);
         NativeHandle(id)
     }
 
+    /// `obj` is handed out again, or for the first time.
+    fn keep(&mut self, obj: &ObjRef) {
+        let holder = self.holder(obj);
+        self.insert(obj, holder);
+    }
+
     fn get(&self, h: NativeHandle) -> Option<ObjRef> {
-        self.by_id.get(&h.0).map(|(o, _)| o.clone())
+        self.by_id.get(&h.0).map(|k| k.obj.clone())
+    }
+
+    fn holder(&self, obj: &ObjRef) -> Option<ObjRef> {
+        self.by_id.get(&obj.identity())?.holder.clone()
     }
 
     fn next_generation(&mut self) {
         self.generation += 1;
         if self.by_id.len() > MAX_HANDLES {
             let keep = self.generation.saturating_sub(2);
-            self.by_id.retain(|_, (_, g)| *g >= keep);
+            self.by_id.retain(|_, k| k.generation >= keep);
         }
     }
 }
@@ -800,12 +906,26 @@ impl Handles {
 #[derive(Clone, Debug, Default)]
 struct AppInfo {
     pid: Option<u32>,
+    /// What it calls itself on the bus, often its program's name.
     name: String,
+    /// What the desktop calls it ("Calculator"), if it is installed there.
+    shown: Option<String>,
     identity: Option<String>,
+    /// It is made with GTK 4, which gives positions in the window only.
+    gtk4: bool,
+}
+
+fn is_gtk4(toolkit: &str, version: &str) -> bool {
+    let major = version.split('.').next().and_then(|v| v.parse().ok());
+    toolkit.eq_ignore_ascii_case("gtk") && major.is_some_and(|m: u32| m >= 4)
 }
 
 struct Inner {
     conn: OnceCell<Connection>,
+    /// Whether the toolkits have been asked for their events.
+    registered: OnceCell<()>,
+    /// Where windows are (X11; Wayland does not say).
+    windows: Option<Arc<dyn Windows>>,
     handles: Mutex<Handles>,
     apps: Mutex<HashMap<String, AppInfo>>,
     /// The apps whose changes reach the router (bus names, most recent
@@ -830,16 +950,36 @@ impl Inner {
         if let Some(a) = lock(&self.apps).get(bus) {
             return a.clone();
         }
-        let (pid, name) = tokio::join!(
+        let about = |key| property::<String>(conn, bus, ROOT_PATH, APPLICATION, key);
+        let (pid, name, toolkit, version) = tokio::join!(
             pid_of(conn, bus),
-            property::<String>(conn, bus, ROOT_PATH, ACCESSIBLE, "Name")
+            property::<String>(conn, bus, ROOT_PATH, ACCESSIBLE, "Name"),
+            about("ToolkitName"),
+            about("Version"),
         );
+        // One that is busy starting is asked again.
+        let busy = matches!(toolkit, Err(PlatformError::Timeout(_)));
         let pid = pid.ok();
+        let name = name.unwrap_or_default();
+        let identity = pid.and_then(apps::app_identity);
+        let shown = {
+            let names = [identity.clone(), Some(name.clone())];
+            let look = move || {
+                let names: Vec<&str> = names.iter().flatten().map(String::as_str).collect();
+                apps::Installed::here().name_of(&names)
+            };
+            tokio::task::spawn_blocking(look).await.ok().flatten()
+        };
         let info = AppInfo {
             pid,
-            name: name.unwrap_or_default(),
-            identity: pid.and_then(apps::app_identity),
+            name,
+            shown,
+            identity,
+            gtk4: is_gtk4(&toolkit.unwrap_or_default(), &version.unwrap_or_default()),
         };
+        if busy {
+            return info;
+        }
         let mut apps = lock(&self.apps);
         if apps.len() > 256 {
             apps.clear();
@@ -851,11 +991,11 @@ impl Inner {
     async fn context(&self, conn: &Connection, bus: &str, window: Option<String>) -> AppContext {
         let a = self.app(conn, bus).await;
         AppContext {
-            name: if a.name.is_empty() {
-                a.identity.clone().unwrap_or_default()
-            } else {
-                a.name
-            },
+            name: a
+                .shown
+                .or(Some(a.name).filter(|n| !n.is_empty()))
+                .or(a.identity.clone())
+                .unwrap_or_default(),
             bundle_id: a.identity,
             pid: a.pid.and_then(|p| i32::try_from(p).ok()),
             window_title: window.filter(|w| !w.is_empty()),
@@ -872,16 +1012,138 @@ impl Inner {
         }
     }
 
+    /// The desktop's windows now; none if it does not answer. `None` where
+    /// it does not tell (Wayland).
+    async fn windows(&self) -> Option<Vec<Window>> {
+        let w = self.windows.clone()?;
+        let list = tokio::task::spawn_blocking(move || w.list());
+        let list = tokio::time::timeout(CALL_TIMEOUT, list).await;
+        let list = list.ok().and_then(Result::ok).and_then(Result::ok);
+        Some(list.unwrap_or_default())
+    }
+
+    /// The window in front, as the display server has it.
+    async fn active(&self) -> Option<Window> {
+        self.windows().await?.into_iter().find(|w| w.active)
+    }
+
+    async fn activate(&self, id: u32) -> PlatformResult<()> {
+        let Some(w) = self.windows.clone() else {
+            return Err(PlatformError::unsupported("raising a window on Wayland"));
+        };
+        tokio::task::spawn_blocking(move || w.activate(id))
+            .await
+            .map_err(|e| PlatformError::Backend(format!("raising a window: {e}")))?
+    }
+
+    /// The app of a window, by what the display server says of it: for one
+    /// that is not on the accessibility bus.
+    async fn context_of(&self, w: Window) -> AppContext {
+        let about = tokio::task::spawn_blocking(move || {
+            let program = w.pid.and_then(apps::app_identity);
+            let names: Vec<&str> = w
+                .class
+                .iter()
+                .map(String::as_str)
+                .chain(program.as_deref())
+                .collect();
+            let name = apps::Installed::here()
+                .name_of(&names)
+                .or_else(|| w.class.last().cloned())
+                .or_else(|| program.clone())
+                .unwrap_or_default();
+            AppContext {
+                name,
+                bundle_id: program.or_else(|| w.class.first().cloned()),
+                pid: w.pid.and_then(|p| i32::try_from(p).ok()),
+                window_title: Some(w.title).filter(|t| !t.is_empty()),
+                url: None,
+            }
+        });
+        about.await.unwrap_or_default()
+    }
+
+    /// Puts what a walk of the app `a` saw on the screen, if the app gives
+    /// positions in its windows. Returns which nodes are popups, and the
+    /// window or popup each node is in.
+    async fn place(
+        &self,
+        conn: &Connection,
+        a: &AppInfo,
+        nodes: &mut [Walked],
+    ) -> (HashSet<usize>, Vec<Option<ObjRef>>) {
+        if !a.gtk4 {
+            return Default::default();
+        }
+        let Some(windows) = self.windows().await else {
+            return Default::default();
+        };
+        let popups = layout::popups(conn, nodes, a.pid, &windows).await;
+        let holders = layout::on_screen(nodes, &popups, a.pid, &windows)
+            .into_iter()
+            .map(|h| h.map(|h| nodes[h as usize].obj.clone()))
+            .collect();
+        (popups, holders)
+    }
+
+    /// Where `r`, a position of `obj` in its window, is on the screen.
+    async fn on_screen(
+        &self,
+        conn: &Connection,
+        a: &AppInfo,
+        obj: &ObjRef,
+        r: Rect,
+    ) -> Option<Rect> {
+        let Some(windows) = self.windows().await else {
+            return Some(r);
+        };
+        let known = lock(&self.handles).holder(obj);
+        let mut at = known.unwrap_or_else(|| obj.clone());
+        // One not seen in a walk: its window is above it.
+        for _ in 0..64 {
+            let info = read_node(conn, &at, true).await.ok()?;
+            let up = parent(conn, &at).await;
+            let window = up.as_ref().is_none_or(|p| p.path == ROOT_PATH);
+            let mut here = [Walked {
+                obj: at,
+                info,
+                parent: None,
+            }];
+            let popup = !window
+                && !layout::popups(conn, &here, a.pid, &windows)
+                    .await
+                    .is_empty();
+            if window || popup {
+                let [Walked { info, .. }] = &mut here;
+                let active = info.states.has(state::ACTIVE);
+                let own = info.extents?;
+                return Place::of(&windows, a.pid, &info.name, own, active, popup)
+                    .map(|p| p.put(r));
+            }
+            at = up?;
+        }
+        None
+    }
+
+    /// `obj` as it is now. It can be acted on by the handle it comes with,
+    /// also if no snapshot has seen it.
     async fn live(&self, conn: &Connection, obj: &ObjRef) -> PlatformResult<LiveElement> {
-        let (info, parent_label) = tokio::join!(read_node(conn, obj), async {
+        let a = self.app(conn, &obj.bus).await;
+        let (info, parent_label) = tokio::join!(read_node(conn, obj, a.gtk4), async {
             let p = parent(conn, obj).await?;
             property::<String>(conn, &p.bus, &p.path, ACCESSIBLE, "Name")
                 .await
                 .ok()
                 .filter(|n| !n.is_empty())
         });
-        let info = info?;
+        let mut info = info?;
+        if a.gtk4
+            && let Some(r) = info.extents
+        {
+            info.extents = self.on_screen(conn, &a, obj, r).await;
+        }
         let app = self.context(conn, &obj.bus, None).await;
+        lock(&self.handles).keep(obj);
         Ok(live_element(obj, info, app, parent_label))
     }
 
@@ -898,22 +1160,36 @@ impl Inner {
                     .map_err(|_| PlatformError::NotFound(format!("pid {pid}")))?;
                 (app_for_pid(&conn, pid).await?, None)
             }
-            None => {
-                let (w, info) = active_window(&conn)
-                    .await?
-                    .ok_or_else(|| PlatformError::NotFound("no window is active".into()))?;
-                (w.app_root(), Some(info.name))
-            }
+            None => match active_window(&conn).await? {
+                Some((w, info)) => (w.app_root(), Some(info.name)),
+                None => {
+                    let w = self.active().await.ok_or_else(nothing_active)?;
+                    let title = w.title.clone();
+                    let root = match w.pid {
+                        Some(pid) => app_for_pid(&conn, pid).await.ok(),
+                        None => None,
+                    };
+                    let Some(root) = root else {
+                        return Err(not_on_the_bus(&self.context_of(w).await.name));
+                    };
+                    (root, Some(title))
+                }
+            },
         };
         let depth = scope.max_depth.unwrap_or(self.max_depth);
-        let walked = walk(
+        let a = self.app(&conn, &root.bus).await;
+        let mut walked = walk(
             &conn,
             root.clone(),
             depth,
             self.max_elements,
             scope.visible_only,
+            a.gtk4,
         )
         .await?;
+        let (_, mut holders) = self.place(&conn, &a, &mut walked).await;
+        holders.resize(walked.len(), None);
+        layout::unwrap_buttons(&mut walked);
         let title = active.or_else(|| {
             walked
                 .iter()
@@ -931,8 +1207,9 @@ impl Inner {
         let mut handles = lock(&self.handles);
         let elements = walked
             .iter()
-            .map(|w| RawElement {
-                handle: handles.insert(&w.obj),
+            .zip(holders)
+            .map(|(w, holder)| RawElement {
+                handle: handles.insert(&w.obj, holder),
                 identity: w.obj.identity(),
                 role: roles::role_of(w.info.role, w.info.states),
                 label: w.info.name.clone(),
@@ -955,16 +1232,22 @@ impl Inner {
     async fn focused(&self) -> PlatformResult<Option<LiveElement>> {
         let conn = self.conn().await?;
         let tracked = lock(&self.focus).clone();
-        if let Some(obj) = tracked
-            && let Ok(el) = self.live(&conn, &obj).await
-            && el.focused
+        let (window, tracked) = tokio::join!(active_window(&conn), async {
+            let obj = tracked?;
+            let el = self.live(&conn, &obj).await.ok()?;
+            el.focused.then_some((obj, el))
+        });
+        // A control in an app that is not in front keeps its focus, and
+        // gets no keys.
+        let Some((window, _)) = window? else {
+            return Ok(None);
+        };
+        if let Some((obj, el)) = tracked
+            && obj.bus == window.bus
         {
             return Ok(Some(el));
         }
-        let Some((window, _)) = active_window(&conn).await? else {
-            return Ok(None);
-        };
-        let walked = walk(&conn, window, 64, self.max_elements, true).await?;
+        let walked = walk(&conn, window, 64, self.max_elements, true, false).await?;
         let Some(w) = walked.iter().rev().find(|w| w.info.states.focused()) else {
             return Ok(None);
         };
@@ -977,20 +1260,52 @@ impl Inner {
         let Some((window, info)) = active_window(&conn).await? else {
             return Ok(None);
         };
+        let a = self.app(&conn, &window.bus).await;
+        if a.gtk4 {
+            // It cannot be asked by a point on the screen.
+            let max = self.max_elements;
+            let mut nodes = walk(&conn, window, 64, max, true, true).await?;
+            let (popups, holders) = self.place(&conn, &a, &mut nodes).await;
+            let Some(i) = layout::topmost(&nodes, &popups, at) else {
+                return Ok(None);
+            };
+            let obj = nodes[i].obj.clone();
+            lock(&self.handles).insert(&obj, holders.get(i).cloned().flatten());
+            return self.live(&conn, &obj).await.map(Some);
+        }
         if info.extents.is_some_and(|r| !r.contains(at)) {
             return Ok(None);
         }
         let obj = object_at(&conn, window, at).await;
-        lock(&self.handles).insert(&obj);
         self.live(&conn, &obj).await.map(Some)
     }
 
     async fn frontmost(&self) -> PlatformResult<AppContext> {
         let conn = self.conn().await?;
-        let (window, info) = active_window(&conn)
-            .await?
-            .ok_or_else(|| PlatformError::NotFound("no window is active".into()))?;
-        Ok(self.context(&conn, &window.bus, Some(info.name)).await)
+        if let Some((window, info)) = active_window(&conn).await? {
+            return Ok(self.context(&conn, &window.bus, Some(info.name)).await);
+        }
+        let window = self.active().await.ok_or_else(nothing_active)?;
+        Ok(self.context_of(window).await)
+    }
+
+    /// Ask the toolkits for their events: they send only what someone has
+    /// asked for.
+    async fn register(&self, conn: &Connection) {
+        let ask = async || {
+            for class in events::REGISTERED {
+                let _: PlatformResult<()> = call(
+                    conn,
+                    REGISTRY,
+                    REGISTRY_PATH,
+                    "org.a11y.atspi.Registry",
+                    "RegisterEvent",
+                    &(*class, Vec::<String>::new(), ""),
+                )
+                .await;
+            }
+        };
+        self.registered.get_or_init(ask).await;
     }
 
     /// Follow events: focus always; the watched apps' (or `only`'s)
@@ -1001,17 +1316,7 @@ impl Inner {
         only: Option<u32>,
     ) -> PlatformResult<()> {
         let conn = self.conn().await?;
-        for class in events::REGISTERED {
-            let _: PlatformResult<()> = call(
-                &conn,
-                REGISTRY,
-                REGISTRY_PATH,
-                "org.a11y.atspi.Registry",
-                "RegisterEvent",
-                &(*class, Vec::<String>::new(), ""),
-            )
-            .await;
-        }
+        self.register(&conn).await;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut readers = JoinSet::new();
         for iface in events::INTERFACES {
@@ -1169,9 +1474,16 @@ impl std::fmt::Debug for LinuxAccessibility {
 }
 
 impl LinuxAccessibility {
-    /// The backend for the whole desktop. Nothing connects until first use.
+    /// The backend for the whole desktop. The accessibility bus is
+    /// connected to at first use.
     pub fn new() -> PlatformResult<Self> {
-        Ok(Self::with_bus(BusThread::start("deskmage-atspi")?, None))
+        let windows = match Session::current().display {
+            DisplayKind::X11 => X11Windows::new().ok(),
+            DisplayKind::Wayland | DisplayKind::None => None,
+        };
+        let windows = windows.map(|w| Arc::new(w) as Arc<dyn Windows>);
+        let bus = BusThread::start("deskmage-atspi")?;
+        Ok(Self::with_bus(bus, None, windows))
     }
 
     /// Only ever observes and acts in `pid`.
@@ -1182,11 +1494,17 @@ impl LinuxAccessibility {
     }
 
     /// Over a connection already made on `bus`'s thread (tests).
-    fn with_bus(bus: BusThread, conn: Option<Connection>) -> Self {
+    fn with_bus(
+        bus: BusThread,
+        conn: Option<Connection>,
+        windows: Option<Arc<dyn Windows>>,
+    ) -> Self {
         LinuxAccessibility {
             bus,
             inner: Arc::new(Inner {
                 conn: OnceCell::new_with(conn),
+                registered: OnceCell::new(),
+                windows,
                 handles: Mutex::new(Handles::default()),
                 apps: Mutex::new(HashMap::new()),
                 watched: Mutex::new(Vec::new()),
@@ -1247,10 +1565,15 @@ impl LinuxAccessibility {
                 let conn = inner.conn().await?;
                 let mut set = JoinSet::new();
                 for app in apps(&conn).await? {
-                    let conn = conn.clone();
+                    let (conn, inner) = (conn.clone(), inner.clone());
                     set.spawn(async move {
                         let bus = app.bus.clone();
-                        (bus, walk_whole(&conn, app, depth, max).await)
+                        let a = inner.app(&conn, &bus).await;
+                        let mut walked = walk_whole(&conn, app, depth, max, a.gtk4).await;
+                        if let Ok(w) = &mut walked {
+                            inner.place(&conn, &a, &mut w.nodes).await;
+                        }
+                        (bus, walked)
                     });
                 }
                 let refused = |why: String| {
@@ -1348,6 +1671,7 @@ impl LinuxAccessibility {
                         )));
                     }
                     out.extend(a.identity);
+                    out.extend(a.shown);
                     if !a.name.is_empty() {
                         out.push(a.name);
                     }
@@ -1439,12 +1763,16 @@ impl PlatformAccessibility for LinuxAccessibility {
 
     fn open_app<'a>(&'a self, name: &'a str) -> PlatformFuture<'a, AppContext> {
         let (inner, name) = (self.inner.clone(), name.to_string());
-        Box::pin(self.bus.run(async move { open_app(&inner, &name).await }))
+        Box::pin(
+            self.bus
+                .run(async move { open::open_app(&inner, &name).await }),
+        )
     }
 
     fn navigate<'a>(&'a self, url: &'a str) -> PlatformFuture<'a, Option<AppContext>> {
         let url = url.to_string();
-        Box::pin(async move { open_url(&url).await.map(|()| None) })
+        let opened = self.bus.run(async move { open::open_url(&url).await });
+        Box::pin(async move { opened.await.map(|()| None) })
     }
 
     fn watch(&self, pid: i32, router: Arc<EventRouter>) -> PlatformResult<StreamHandle> {
@@ -1454,126 +1782,4 @@ impl PlatformAccessibility for LinuxAccessibility {
             .spawn(self.inner.clone().follow(Some(router), Some(pid)));
         Ok(StreamHandle::new(move || task.abort()))
     }
-}
-
-/// Start the app named `name` (a desktop id or name) and wait, on the
-/// registry's own events, until it is on the accessibility bus. A running
-/// single-instance app is activated by the launch instead.
-async fn open_app(inner: &Inner, name: &str) -> PlatformResult<AppContext> {
-    let dirs = apps::application_dirs(|k| std::env::var(k).ok());
-    let app = apps::find_desktop_app(&dirs, name).ok_or_else(|| {
-        PlatformError::NotFound(format!("no installed application is called {name:?}"))
-    })?;
-    let conn = inner.conn().await?;
-    let rule = zbus::MatchRule::builder()
-        .msg_type(zbus::message::Type::Signal)
-        .interface("org.a11y.atspi.Event.Object")
-        .member("ChildrenChanged")
-        .path(ROOT_PATH)
-        .build()
-        .map_err(|e| PlatformError::Backend(format!("match rule: {e}")))?;
-    let mut added = zbus::MessageStream::for_match_rule(rule, &conn, None)
-        .await
-        .map_err(|e| crate::dbus::from_zbus(e, "AddMatch"))?;
-    let before: Vec<ObjRef> = apps(&conn).await?;
-    launch(&app).await?;
-    let wanted = |a: &AppInfo| {
-        let id = app.id.to_lowercase();
-        let short = id.rsplit('.').next().unwrap_or(&id).to_string();
-        let candidates = [a.identity.clone().unwrap_or_default(), a.name.clone()];
-        candidates
-            .iter()
-            .map(|c| c.to_lowercase())
-            .any(|c| !c.is_empty() && (c == id || c == short || c == app.name.to_lowercase()))
-    };
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    loop {
-        for root in apps(&conn).await? {
-            let info = inner.app(&conn, &root.bus).await;
-            if wanted(&info)
-                && (!before.contains(&root) || active_app(&conn).await == Some(root.bus.clone()))
-            {
-                return Ok(inner.context(&conn, &root.bus, None).await);
-            }
-        }
-        match tokio::time::timeout_at(deadline, next_message(&mut added)).await {
-            Ok(Some(_)) => continue,
-            Ok(None) => break,
-            Err(_) => break,
-        }
-    }
-    // Already running and not activated in a way AT-SPI shows: report
-    // it rather than waiting on.
-    for root in before {
-        let info = inner.app(&conn, &root.bus).await;
-        if wanted(&info) {
-            return Ok(inner.context(&conn, &root.bus, None).await);
-        }
-    }
-    Err(PlatformError::Timeout(format!(
-        "{} did not appear on the accessibility bus",
-        app.name
-    )))
-}
-
-async fn active_app(conn: &Connection) -> Option<String> {
-    active_window(conn).await.ok().flatten().map(|(w, _)| w.bus)
-}
-
-/// Launch a desktop app as the desktop would: `gio launch`, else
-/// `gtk-launch`.
-async fn launch(app: &apps::DesktopApp) -> PlatformResult<()> {
-    let (path, id) = (app.path.clone(), app.id.clone());
-    tokio::task::spawn_blocking(move || {
-        let tries: [(&str, Vec<std::ffi::OsString>); 2] = [
-            ("gio", vec!["launch".into(), path.into_os_string()]),
-            ("gtk-launch", vec![id.into()]),
-        ];
-        let mut last = String::from("neither gio nor gtk-launch is installed");
-        for (program, args) in tries {
-            match std::process::Command::new(program)
-                .args(&args)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::piped())
-                .output()
-            {
-                Ok(o) if o.status.success() => return Ok(()),
-                Ok(o) => last = format!("{program}: {}", String::from_utf8_lossy(&o.stderr).trim()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => last = format!("{program}: {e}"),
-            }
-        }
-        Err(PlatformError::Backend(format!(
-            "could not launch the app: {last}"
-        )))
-    })
-    .await
-    .map_err(|e| PlatformError::Backend(format!("launch: {e}")))?
-}
-
-/// Open `url` with the desktop's handler for it (`xdg-open`).
-async fn open_url(url: &str) -> PlatformResult<()> {
-    let scheme = url.split(':').next().unwrap_or("").to_ascii_lowercase();
-    if !matches!(scheme.as_str(), "http" | "https" | "mailto" | "file") {
-        return Err(PlatformError::unsupported(format!(
-            "opening {scheme}: addresses (only web, mail and file addresses are opened)"
-        )));
-    }
-    let url = url.to_string();
-    tokio::task::spawn_blocking(move || {
-        let status = std::process::Command::new("xdg-open")
-            .arg(&url)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map_err(|e| PlatformError::Unsupported(format!("xdg-open: {e}")))?;
-        status
-            .success()
-            .then_some(())
-            .ok_or_else(|| PlatformError::Backend(format!("xdg-open {url} failed ({status})")))
-    })
-    .await
-    .map_err(|e| PlatformError::Backend(format!("open: {e}")))?
 }

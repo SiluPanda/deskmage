@@ -13,7 +13,9 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use x11rb::rust_connection::{DefaultStream, RustConnection};
 use x11rb_protocol::protocol::{Request, randr, render, xinput, xkb, xproto, xtest};
-use x11rb_protocol::x11_utils::{ExtInfoProvider, ExtensionInformation, RequestHeader, Serialize};
+use x11rb_protocol::x11_utils::{
+    ExtInfoProvider, ExtensionInformation, RequestHeader, Serialize, TryParse,
+};
 
 pub const ROOT: u32 = 0x100;
 pub const ROOT_VISUAL: u32 = 0x21;
@@ -91,6 +93,8 @@ pub struct State {
     pub group: u8,
     /// Top-level windows: id, x, y, width, height, mapped.
     pub windows: Vec<(u32, i16, i16, u16, u16, bool)>,
+    /// Those of them that the window manager leaves alone.
+    pub override_redirect: Vec<u32>,
     /// The compositing manager's selection owner (0: none runs).
     pub cm_owner: u32,
     /// Images put: x, y, width, height, pixels (B, G, R, A).
@@ -99,6 +103,8 @@ pub struct State {
     pub shapes: HashMap<u8, Vec<(i16, i16, u16, u16)>>,
     /// The client that asked for DAMAGE events, and its request count.
     damage_to: Option<Client>,
+    /// The one that asked for the root window's property changes.
+    properties_to: Option<Client>,
 }
 
 /// A client's end of the socket, for events, and its last request number.
@@ -124,10 +130,12 @@ impl Default for State {
             pixel: |_, _| [0, 0, 0, 0],
             group: 0,
             windows: Vec::new(),
+            override_redirect: Vec::new(),
             cm_owner: 0,
             images: Vec::new(),
             shapes: HashMap::new(),
             damage_to: None,
+            properties_to: None,
         }
     }
 }
@@ -187,6 +195,17 @@ impl State {
     pub fn set_prop(&mut self, window: u32, name: &str, ty: u32, values: Vec<u32>) {
         let a = self.atom(name);
         self.props.insert((window, a), (ty, values));
+    }
+
+    /// A property that is text (padded to whole words with NULs).
+    pub fn set_text(&mut self, window: u32, name: &str, text: &str) {
+        let word = |c: &[u8]| {
+            let mut w = [0u8; 4];
+            w[..c.len()].copy_from_slice(c);
+            u32::from_ne_bytes(w)
+        };
+        let words = text.as_bytes().chunks(4).map(word).collect();
+        self.set_prop(window, name, 31, words);
     }
 }
 
@@ -305,6 +324,30 @@ impl FakeX {
             area,
             geometry: area,
         };
+        send_to(&to, <[u8; 32]>::from(e).to_vec());
+    }
+
+    /// Whether a client asked for the root window's property changes.
+    pub fn properties_watched(&self) -> bool {
+        self.state.lock().unwrap().properties_to.is_some()
+    }
+
+    /// The root window's property `name` changed, to the client that
+    /// asked.
+    pub fn root_property_changed(&self, name: &str) {
+        let (to, atom) = {
+            let mut st = self.state.lock().unwrap();
+            (st.properties_to.clone(), st.atom(name))
+        };
+        let e = xproto::PropertyNotifyEvent {
+            response_type: xproto::PROPERTY_NOTIFY_EVENT,
+            sequence: 0,
+            window: ROOT,
+            atom,
+            time: 0,
+            state: xproto::Property::NEW_VALUE,
+        };
+        let to = to.expect("no client asked for property changes");
         send_to(&to, <[u8; 32]>::from(e).to_vec());
     }
 
@@ -516,6 +559,12 @@ fn serve(
                 if matches!(r, Request::DamageCreate(_)) {
                     st.damage_to = Some((writer.clone(), seq.clone()));
                 }
+                if let Request::ChangeWindowAttributes(c) = &r
+                    && c.window == ROOT
+                    && c.value_list.event_mask == Some(xproto::EventMask::PROPERTY_CHANGE)
+                {
+                    st.properties_to = Some((writer.clone(), seq.clone()));
+                }
                 remapped = matches!(r, Request::ChangeKeyboardMapping(_));
                 answer(&mut st, r, n)
             }
@@ -654,7 +703,20 @@ fn answer(st: &mut State, r: Request<'_>, sequence: u16) -> Option<Vec<u8>> {
             }
             return None;
         }
-        Request::CreateColormap(_)
+        Request::SendEvent(s) => {
+            let (e, _) = xproto::ClientMessageEvent::try_parse(&s.event[..]).unwrap();
+            let to = s.destination;
+            let name = &st.atoms[(e.type_ - FIRST_ATOM) as usize];
+            let line = format!(
+                "{name} {:#x} {} to {to:#x}",
+                e.window,
+                e.data.as_data32()[0]
+            );
+            st.log.push(line);
+            return None;
+        }
+        Request::ChangeWindowAttributes(_)
+        | Request::CreateColormap(_)
         | Request::CreateGC(_)
         | Request::FreeGC(_)
         | Request::FreeColormap(_) => return None,
@@ -818,7 +880,7 @@ fn answer(st: &mut State, r: Request<'_>, sequence: u16) -> Option<Vec<u8>> {
                 } else {
                     xproto::MapState::UNMAPPED
                 },
-                override_redirect: false,
+                override_redirect: st.override_redirect.contains(&g.window),
                 colormap: 0x20,
                 all_event_masks: xproto::EventMask::NO_EVENT,
                 your_event_mask: xproto::EventMask::NO_EVENT,

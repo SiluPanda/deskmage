@@ -11,11 +11,13 @@ use deskmage_core::platform::{ElementOp, ObserveScope, PlatformAccessibility, Pl
 use deskmage_core::snapshot::{RawElement, RawSnapshot, Role, SnapshotRegistry};
 use zbus::Connection;
 
+use super::apps::DesktopApp;
 use super::fake::{self, Desktop, Node, Shared};
 use super::roles::{role, state};
 use super::*;
 use crate::dbus::BusThread;
 use crate::dbus::testing::pair;
+use crate::windows::Windows;
 
 pub(crate) const APP: &str = ":1.7";
 pub(crate) const OTHER: &str = ":1.9";
@@ -134,12 +136,21 @@ pub(crate) fn desktop() -> Shared {
 /// A backend over `desktop`, its connection made on the backend's own bus
 /// thread; and the fake's end, kept open.
 pub(crate) fn backend(desktop: &Shared, scope: Option<i32>) -> (LinuxAccessibility, Connection) {
+    backend_on(desktop, scope, None)
+}
+
+/// As [`backend`], where `windows` says where the apps' windows are.
+fn backend_on(
+    desktop: &Shared,
+    scope: Option<i32>,
+    windows: Option<Arc<dyn Windows>>,
+) -> (LinuxAccessibility, Connection) {
     let bus = BusThread::start("test-atspi").unwrap();
     let d = desktop.clone();
     let (client, server) = bus
         .block(async move { Ok(pair(move |b| fake::serve(b, &d)).await) })
         .unwrap();
-    let mut ax = LinuxAccessibility::with_bus(bus, Some(client));
+    let mut ax = LinuxAccessibility::with_bus(bus, Some(client), windows);
     ax.scope = scope;
     (ax, server)
 }
@@ -298,6 +309,27 @@ async fn presses_values_text_and_focus_reach_the_app() {
             other => panic!("{op:?}: {other:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn the_focused_field_takes_text_before_any_snapshot() {
+    // As when an app was just opened, and typing starts.
+    let desk = desktop();
+    desk.lock()
+        .unwrap()
+        .node(APP, &p(4))
+        .states
+        .push(state::FOCUSED);
+    let (ax, _server) = backend(&desk, None);
+    let field = ax.focused().await.unwrap().expect("a focused element");
+    assert_eq!(field.label, "Email");
+    ax.perform(field.handle, ElementOp::InsertText("XY".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        desk.lock().unwrap().log,
+        [format!("InsertText {} 2 XY", p(4))]
+    );
 }
 
 #[tokio::test]
@@ -679,4 +711,458 @@ fn numbers_read_as_people_write_them() {
     assert_eq!(number(3.0), "3");
     assert_eq!(number(0.5), "0.5");
     assert_eq!(number(-2.0), "-2");
+}
+
+/// The display server's side of a desktop: its windows, and what is done
+/// to them.
+#[derive(Default)]
+struct Screen {
+    windows: Mutex<Vec<Window>>,
+    raised: Mutex<Vec<u32>>,
+    /// What bringing a window to the front does to its app.
+    on_raise: Option<Box<dyn Fn(u32) + Send + Sync>>,
+    watchers: Mutex<Vec<Changed>>,
+}
+
+type Changed = Box<dyn Fn() + Send>;
+
+impl Screen {
+    fn with(windows: Vec<Window>) -> Screen {
+        Screen {
+            windows: Mutex::new(windows),
+            ..Screen::default()
+        }
+    }
+
+    /// Another window is in front now (or none).
+    fn front(&self, id: Option<u32>) {
+        for w in self.windows.lock().unwrap().iter_mut() {
+            w.active = Some(w.id) == id;
+        }
+        self.changed();
+    }
+
+    fn changed(&self) {
+        for w in self.watchers.lock().unwrap().iter() {
+            w();
+        }
+    }
+}
+
+impl Windows for Screen {
+    fn list(&self) -> PlatformResult<Vec<Window>> {
+        Ok(self.windows.lock().unwrap().clone())
+    }
+
+    fn activate(&self, id: u32) -> PlatformResult<()> {
+        self.raised.lock().unwrap().push(id);
+        if let Some(f) = &self.on_raise {
+            f(id);
+        }
+        self.front(Some(id));
+        Ok(())
+    }
+
+    fn watch(&self, changed: Changed) -> PlatformResult<StreamHandle> {
+        self.watchers.lock().unwrap().push(changed);
+        Ok(StreamHandle::new(|| {}))
+    }
+}
+
+const CALCULATOR: &str = ":1.20";
+const CALCULATOR_PID: u32 = 4_000_020;
+
+/// A calculator made with GTK 4, its menu open: positions are within its
+/// window, which is at (800, 64), and the menu is a window of its own at
+/// (1160, 80), wherever its app says it is.
+fn calculator() -> (Desktop, Vec<Window>) {
+    let mut d = Desktop::new();
+    d.app(CALCULATOR, CALCULATOR_PID, "gnome-calculator");
+    d.gtk4.push(CALCULATOR.into());
+    let mut add = |n: u32, parent: u32, node: Node| {
+        let parent = if parent == 0 {
+            ROOT_PATH.into()
+        } else {
+            p(parent)
+        };
+        d.add(CALCULATOR, &p(n), &parent, node);
+    };
+    let frame = Node::new(role::FRAME, "Calculator").at(0, 0, 360, 500);
+    add(1, 0, frame.state(state::ACTIVE));
+    add(2, 1, Node::new(role::PANEL, "").at(0, 0, 360, 500));
+    let seven = Node::new(role::BUTTON, "7").at(10, 300, 80, 40);
+    add(3, 2, seven.actions(&["click"]));
+    add(
+        4,
+        2,
+        Node::new(role::BUTTON, "Main Menu")
+            .at(206, 6, 34, 34)
+            .actions(&[]),
+    );
+    let toggle = Node::new(role::TOGGLE_BUTTON, "Main Menu").at(211, 11, 34, 34);
+    add(5, 4, toggle.actions(&["click"]).state(state::FOCUSABLE));
+    add(6, 5, Node::new(role::PANEL, "").at(214, 14, 16, 16));
+    let mut menu = Node::new(role::MENU, "Main Menu").at(206, 6, 274, 418);
+    menu.layer = layout::LAYER_POPUP;
+    add(7, 4, menu);
+    // Named by the text of a label that has no name.
+    let mut item = Node::new(role::MENU_ITEM, "").at(216, 26, 254, 32);
+    item.labelled_by = Some((CALCULATOR.into(), p(9)));
+    add(8, 7, item.actions(&["click"]));
+    add(
+        9,
+        8,
+        Node::new(0, "").at(226, 30, 90, 20).text("New Window"),
+    );
+    let pin = Node::new(role::PASSWORD_TEXT, "PIN").at(20, 100, 200, 30);
+    add(10, 2, pin.text("1234"));
+    // A layer over it all, that shows and takes nothing.
+    add(11, 2, Node::new(role::PANEL, "").at(0, 0, 360, 500));
+    let field = |name, y| Node::new(role::TEXT, name).at(20, y, 200, 30);
+    let mut code = field("Code", 140).text("0000");
+    code.draws = Some('\u{2022}');
+    add(12, 2, code);
+    add(13, 2, field("Neues Passwort", 180).text(""));
+    add(14, 2, field("Name", 220).text("Ada"));
+    let window = |id, popup, frame| Window {
+        id,
+        popup,
+        frame,
+        pid: Some(CALCULATOR_PID),
+        shown: true,
+        ..Window::default()
+    };
+    let mut main = window(1, false, Rect::new(800.0, 64.0, 360.0, 500.0));
+    main.title = "Calculator".into();
+    main.active = true;
+    let menu = window(2, true, Rect::new(1160.0, 80.0, 274.0, 418.0));
+    (d, vec![main, menu])
+}
+
+#[tokio::test]
+async fn a_gtk4_apps_controls_are_where_its_window_is() {
+    let (desk, windows) = calculator();
+    let screen = Arc::new(Screen::with(windows));
+    let (ax, _server) = backend_on(&desk.shared(), None, Some(screen.clone()));
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let seven = find(s, "7");
+    let at = Rect::new(810.0, 364.0, 80.0, 40.0);
+    assert_eq!(seven.frame, at);
+    assert_eq!(ax.read_live(seven.handle).await.unwrap().frame, at);
+    // In the menu, which is a window of its own.
+    let item = find(s, "New Window");
+    let at = Rect::new(1170.0, 100.0, 254.0, 32.0);
+    assert_eq!(item.frame, at);
+    assert_eq!(ax.read_live(item.handle).await.unwrap().frame, at);
+
+    // A point is looked up on the screen: in the open menu, then in the
+    // window, past the empty layer on top of it.
+    let hit = async |x, y| {
+        let hit = ax.hit_test(Point::new(x, y)).await.unwrap();
+        hit.map(|l| (l.role, l.label))
+    };
+    let named = |r, l: &str| Some((r, l.to_string()));
+    assert_eq!(
+        hit(1200.0, 110.0).await,
+        named(Role::MenuItem, "New Window")
+    );
+    assert_eq!(hit(850.0, 380.0).await, named(Role::Button, "7"));
+    assert_eq!(hit(700.0, 380.0).await, None);
+    // What a hit found has a place too.
+    let el = ax
+        .hit_test(Point::new(850.0, 380.0))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(el.frame, Rect::new(810.0, 364.0, 80.0, 40.0));
+
+    // A window that is not found on the screen has nothing in a place.
+    screen.windows.lock().unwrap().clear();
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    assert_eq!(find(s, "7").frame, Rect::default());
+    let live = ax.read_live(find(s, "7").handle).await.unwrap();
+    assert_eq!(live.frame, Rect::default());
+}
+
+#[tokio::test]
+async fn a_gtk4_menu_button_is_one_button() {
+    let (desk, windows) = calculator();
+    let screen = Arc::new(Screen::with(windows));
+    let (ax, _server) = backend_on(&desk.shared(), None, Some(screen));
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let named: Vec<&Role> = s
+        .elements
+        .iter()
+        .filter(|e| e.label == "Main Menu" && e.role.is_interactive())
+        .map(|e| &e.role)
+        .collect();
+    assert_eq!(named, [&Role::Button]);
+    let hit = ax
+        .hit_test(Point::new(1020.0, 84.0))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(hit.identity, find_button(s, "Main Menu").identity);
+}
+
+fn find_button<'a>(s: &'a RawSnapshot, label: &str) -> &'a RawElement {
+    s.elements
+        .iter()
+        .find(|e| e.label == label && e.role == Role::Button)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_password_field_in_gtk4_is_masked_where_it_is_on_the_screen() {
+    let (desk, windows) = calculator();
+    let screen = Arc::new(Screen::with(windows));
+    let (ax, _server) = backend_on(&desk.shared(), None, Some(screen.clone()));
+    let all = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+    let mut rects = ax.secure_fields(all, true).await.unwrap();
+    rects.sort_by(|a, b| a.y.total_cmp(&b.y));
+    let field = |y| Rect::new(820.0, y, 200.0, 30.0);
+    assert_eq!(rects, [field(164.0), field(204.0), field(244.0)]);
+    // Its window is there, but which one it is cannot be told: no picture
+    // is better than one with the field in it.
+    screen.windows.lock().unwrap().clear();
+    let refused = ax.secure_fields(all, true).await;
+    assert!(matches!(refused, Err(PlatformError::PermissionDenied(_))));
+}
+
+#[tokio::test]
+async fn a_gtk4_field_that_draws_dots_is_a_password_field_and_is_not_read() {
+    let (desk, windows) = calculator();
+    let desk = desk.shared();
+    let screen = Arc::new(Screen::with(windows));
+    let (ax, _server) = backend_on(&desk, None, Some(screen));
+    let snapshot = ax.snapshot(&visible()).await.unwrap();
+    let find = |label: &str| {
+        let mut found = snapshot[0].elements.iter().filter(|e| e.label == label);
+        let e = found.next().unwrap_or_else(|| panic!("no {label}"));
+        (e.role.clone(), e.secure, e.value.clone())
+    };
+    let hidden = (Role::SecureTextField, true, None);
+    assert_eq!(find("PIN"), hidden, "by its role");
+    assert_eq!(find("Code"), hidden, "by what it draws");
+    assert_eq!(find("Neues Passwort"), hidden, "empty, by its label");
+    let name = (Role::TextField, false, Some("Ada".to_string()));
+    assert_eq!(find("Name"), name);
+    let read = &desk.lock().unwrap().texts_read;
+    let fields = [10, 12, 13].map(|n| (CALCULATOR.to_string(), p(n)));
+    assert!(!read.iter().any(|r| fields.contains(r)), "{read:?}");
+    for (drawn, count, hides) in [
+        ("•••", 3, true),
+        ("*", 1, true),
+        ("", 5, true),
+        ("", 0, false),
+        ("1111", 4, false),
+        ("a.b", 3, false),
+    ] {
+        assert_eq!(hidden_by(drawn, count), hides, "{drawn:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_app_that_accessibility_does_not_know_is_still_the_one_in_front() {
+    let desk = desktop();
+    let screen = Arc::new(Screen::with(vec![Window {
+        id: 5,
+        pid: Some(4_000_050),
+        title: "~: zsh".into(),
+        class: vec!["kitty".into(), "Kitty Terminal".into()],
+        shown: true,
+        ..Window::default()
+    }]));
+    let (ax, _server) = backend_on(&desk, None, Some(screen.clone()));
+    let snapshot = ax.snapshot(&visible()).await.unwrap();
+    let email = find_field(&snapshot[0]);
+    ax.perform(email, ElementOp::Focus).await.unwrap();
+    assert!(ax.focused().await.unwrap().is_some());
+
+    // It comes to the front. The field keeps its focus, in a window that no
+    // longer gets the keys.
+    let window = |d: &Shared, active: bool| {
+        let mut d = d.lock().unwrap();
+        let states = &mut d.node(APP, &p(1)).states;
+        states.retain(|s| *s != state::ACTIVE);
+        if active {
+            states.push(state::ACTIVE);
+        }
+    };
+    window(&desk, false);
+    screen.front(Some(5));
+    let front = ax.frontmost().await.unwrap();
+    assert_eq!(front.name, "Kitty Terminal");
+    assert_eq!(front.bundle_id.as_deref(), Some("kitty"));
+    assert_eq!(front.pid, Some(4_000_050));
+    assert_eq!(front.window_title.as_deref(), Some("~: zsh"));
+    assert_eq!(ax.focused().await.unwrap().map(|l| l.label), None);
+    match ax.snapshot(&visible()).await {
+        Err(PlatformError::NotFound(why)) => assert!(why.starts_with("Kitty Terminal is not on")),
+        other => panic!("{other:?}"),
+    }
+
+    // Nothing in front at all.
+    screen.front(None);
+    let nothing = ax.frontmost().await;
+    assert!(
+        matches!(nothing, Err(PlatformError::NotFound(_))),
+        "{nothing:?}"
+    );
+    window(&desk, true);
+    assert_eq!(ax.frontmost().await.unwrap().name, "Login Demo");
+}
+
+fn find_field(s: &RawSnapshot) -> NativeHandle {
+    s.elements
+        .iter()
+        .find(|e| e.label == "Email" && e.role == Role::TextField)
+        .unwrap()
+        .handle
+}
+
+fn installed(id: &str, name: &str, program: &str) -> DesktopApp {
+    DesktopApp {
+        id: id.into(),
+        name: name.into(),
+        program: Some(program.into()),
+        ..DesktopApp::default()
+    }
+}
+
+/// Another app's window is in front on both sides of the desktop.
+fn bring(desk: &Shared, bus: &str, window: &str) {
+    let mut d = desk.lock().unwrap();
+    for n in d.nodes.values_mut() {
+        n.states.retain(|s| *s != state::ACTIVE);
+    }
+    d.node(bus, window).states.push(state::ACTIVE);
+}
+
+async fn open(
+    ax: &LinuxAccessibility,
+    app: DesktopApp,
+    launch: impl FnOnce() + Send + 'static,
+) -> PlatformResult<AppContext> {
+    let inner = ax.inner.clone();
+    let opened = async move {
+        let launch = async || {
+            launch();
+            Ok(())
+        };
+        open::open(&inner, &app, launch).await
+    };
+    ax.bus.run(opened).await
+}
+
+#[tokio::test]
+async fn an_app_that_runs_is_brought_to_the_front_and_not_started_again() {
+    let desk = desktop();
+    let window = |id, class: &str, shown| Window {
+        id,
+        class: vec![class.into()],
+        shown,
+        ..Window::default()
+    };
+    let d = desk.clone();
+    let screen = Arc::new(Screen {
+        windows: Mutex::new(vec![
+            window(1, "login-demo", true),
+            window(2, "demo-terminal", false),
+            window(3, "demo-terminal", true),
+        ]),
+        on_raise: Some(Box::new(move |_| bring(&d, OTHER, &p(1)))),
+        ..Screen::default()
+    });
+    let (ax, _server) = backend_on(&desk, None, Some(screen.clone()));
+    let terminal = installed("org.demo.Terminal", "Demo Terminal", "demo-terminal");
+    let never = || panic!("it was started again");
+    let there = open(&ax, terminal.clone(), never).await.unwrap();
+    assert_eq!(there.pid, Some(OTHER_PID as i32));
+    assert_eq!(*screen.raised.lock().unwrap(), [3], "not the iconified one");
+    // It is in front now: there is nothing to do.
+    open(&ax, terminal, never).await.unwrap();
+    assert_eq!(screen.raised.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_app_is_open_once_its_window_is_in_front_whatever_it_calls_itself() {
+    let desk = desktop();
+    let screen = Arc::new(Screen::default());
+    let (ax, server) = backend_on(&desk, None, Some(screen.clone()));
+    let writer = installed("libreoffice-writer", "LibreOffice Writer", "libreoffice");
+    let (d, bus) = (desk.clone(), server.clone());
+    let there = open(&ax, writer, move || {
+        // It joins the bus, then its window comes to the front. Both are
+        // announced, and nothing else tells.
+        tokio::spawn(async move {
+            const OFFICE: &str = ":1.30";
+            {
+                let mut d = d.lock().unwrap();
+                d.app(OFFICE, 4_000_030, "soffice");
+                let frame = Node::new(role::FRAME, "Untitled 1").at(0, 0, 500, 500);
+                d.add(OFFICE, &p(1), ROOT_PATH, frame);
+            }
+            let say = async |path: String, member: &str, detail: &str| {
+                let none = HashMap::<String, zbus::Variant<'_>>::new();
+                let body = (detail, 1i32, 0i32, zbus::Variant::from(""), none);
+                let iface = "org.a11y.atspi.Event.Object";
+                let said = bus.emit_signal(None::<&str>, path, iface, member, &body);
+                said.await.unwrap();
+            };
+            say(ROOT_PATH.into(), "ChildrenChanged", "add").await;
+            bring(&d, OFFICE, &p(1));
+            say(p(1), "StateChanged", "active").await;
+        });
+    })
+    .await
+    .unwrap();
+    assert_eq!(there.pid, Some(4_000_030));
+    assert_eq!(there.window_title.as_deref(), Some("Untitled 1"));
+}
+
+#[tokio::test]
+async fn an_app_that_keeps_the_keyboard_is_named() {
+    // Its window comes to the front, but the app with the open menu still
+    // has the keys.
+    let desk = desktop();
+    let screen = Arc::new(Screen::with(vec![Window {
+        id: 3,
+        class: vec!["demo-terminal".into()],
+        shown: true,
+        ..Window::default()
+    }]));
+    let (ax, _server) = backend_on(&desk, None, Some(screen.clone()));
+    let terminal = installed("org.demo.Terminal", "Demo Terminal", "demo-terminal");
+    let opened = open(&ax, terminal, || panic!("it runs")).await;
+    match opened {
+        Err(PlatformError::Backend(why)) => {
+            assert!(why.starts_with("Login Demo keeps the keyboard"), "{why}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_app_that_never_joins_the_bus_is_open_when_its_window_is_in_front() {
+    let desk = desktop();
+    bring(&desk, APP, &p(1));
+    desk.lock().unwrap().node(APP, &p(1)).states.clear();
+    let screen = Arc::new(Screen::default());
+    let (ax, _server) = backend_on(&desk, None, Some(screen.clone()));
+    let s = screen.clone();
+    let there = open(&ax, installed("kitty", "kitty", "kitty"), move || {
+        s.windows.lock().unwrap().push(Window {
+            id: 9,
+            pid: Some(4_000_050),
+            class: vec!["kitty".into(), "kitty".into()],
+            shown: true,
+            ..Window::default()
+        });
+        s.front(Some(9));
+    })
+    .await
+    .unwrap();
+    assert_eq!(there.pid, Some(4_000_050));
+    assert_eq!(there.bundle_id.as_deref(), Some("kitty"));
 }

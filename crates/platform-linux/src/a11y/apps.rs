@@ -7,6 +7,9 @@
 
 use std::path::{Path, PathBuf};
 
+use deskmage_core::firewall::normalize::label_key;
+use deskmage_core::snapshot::label_matches;
+
 /// The identity of process `pid`, read from `/proc`.
 pub fn app_identity(pid: u32) -> Option<String> {
     app_identity_in(Path::new("/proc"), pid)
@@ -60,13 +63,166 @@ pub fn ini_value(text: &str, group: &str, key: &str) -> Option<String> {
     None
 }
 
-/// An installed application (a `.desktop` file).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// An installed application, as its `.desktop` file describes it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DesktopApp {
     /// The desktop file id (`org.gnome.TextEditor`).
     pub id: String,
     pub name: String,
+    /// What it is (`Web Browser`), where it says so.
+    pub kind: Option<String>,
     pub path: PathBuf,
+    /// The program it runs (`gnome-text-editor`).
+    pub program: Option<String>,
+    /// The class of its windows, where it says one.
+    pub class: Option<String>,
+    /// Not in the desktop's menus.
+    pub hidden: bool,
+}
+
+impl DesktopApp {
+    fn read(id: &str, path: PathBuf, text: &str) -> DesktopApp {
+        let entry = |k| ini_value(text, "Desktop Entry", k);
+        let says = |k| entry(k).is_some_and(|v| v == "true");
+        DesktopApp {
+            id: id.to_string(),
+            name: entry("Name").unwrap_or_else(|| id.to_string()),
+            kind: entry("GenericName"),
+            path,
+            program: entry("Exec").as_deref().and_then(program_of),
+            class: entry("StartupWMClass"),
+            hidden: says("NoDisplay")
+                || says("Hidden")
+                || entry("Type").is_some_and(|t| t != "Application"),
+        }
+    }
+
+    /// The last part of its id (`TextEditor`).
+    fn short_id(&self) -> &str {
+        self.id.rsplit('.').next().unwrap_or(&self.id)
+    }
+
+    /// Whether what runs under `name` (a program, a Flatpak id, a window's
+    /// class, what an app calls itself) is this app.
+    pub fn goes_by(&self, name: &str) -> bool {
+        let mine = [
+            Some(self.id.as_str()),
+            Some(self.short_id()),
+            Some(self.name.as_str()),
+            self.program.as_deref(),
+            self.class.as_deref(),
+        ];
+        !name.is_empty()
+            && mine
+                .into_iter()
+                .flatten()
+                .any(|m| m.eq_ignore_ascii_case(name))
+    }
+}
+
+/// The program an `Exec` line runs. None if that is something that runs
+/// other programs, which says nothing about the app.
+fn program_of(exec: &str) -> Option<String> {
+    const RUNNERS: &[&str] = &[
+        "bash",
+        "electron",
+        "flatpak",
+        "gjs",
+        "gjs-console",
+        "java",
+        "node",
+        "perl",
+        "pkexec",
+        "python",
+        "python3",
+        "sh",
+        "snap",
+        "sudo",
+        "wine",
+        "xdg-open",
+    ];
+    let mut words = exec.split_whitespace().map(|w| w.trim_matches('"'));
+    let first = words.find(|w| *w != "env" && !w.ends_with("/env") && !w.contains('='))?;
+    let program = Path::new(first).file_name()?.to_str()?;
+    (!RUNNERS.contains(&program)).then(|| program.to_string())
+}
+
+/// The applications installed, the user's own first.
+#[derive(Clone, Debug, Default)]
+pub struct Installed(Vec<DesktopApp>);
+
+impl Installed {
+    /// Those of this desktop.
+    pub fn here() -> Installed {
+        Installed::among(&application_dirs(|k| std::env::var(k).ok()))
+    }
+
+    /// Those with a `.desktop` file in `dirs`. The first of several with
+    /// one id is the one that counts.
+    pub fn among(dirs: &[PathBuf]) -> Installed {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for dir in dirs {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            files.sort();
+            for path in files {
+                let name = path.file_name().and_then(|f| f.to_str());
+                let Some(id) = name.and_then(|f| f.strip_suffix(".desktop")) else {
+                    continue;
+                };
+                let id = id.to_string();
+                if let Ok(text) = std::fs::read_to_string(&path)
+                    && seen.insert(id.clone())
+                {
+                    out.push(DesktopApp::read(&id, path, &text));
+                }
+            }
+        }
+        Installed(out)
+    }
+
+    /// The app the user calls `query`: its id, its name, the last part of
+    /// its id or its program, in any case and in that order; else the only
+    /// one of that kind ("file manager") or with those words in its name
+    /// ("Chrome"). Hidden ones are not found.
+    pub fn find(&self, query: &str) -> Option<&DesktopApp> {
+        let q = query.trim();
+        let q = q.strip_suffix(".desktop").unwrap_or(q);
+        let by = |name: &dyn Fn(&DesktopApp) -> Option<&str>| {
+            self.0.iter().find(|a| {
+                !a.hidden && name(a).is_some_and(|n| !n.is_empty() && n.eq_ignore_ascii_case(q))
+            })
+        };
+        by(&|a| Some(&a.id))
+            .or_else(|| by(&|a| Some(&a.name)))
+            .or_else(|| by(&|a| Some(a.short_id())))
+            .or_else(|| by(&|a| a.program.as_deref()))
+            .or_else(|| self.only(|a| a.kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case(q))))
+            .or_else(|| {
+                let q = label_key(q);
+                self.only(|a| !q.is_empty() && label_matches(&label_key(&a.name), &q, false))
+            })
+    }
+
+    /// The app that `is` holds for, if it is only one.
+    fn only(&self, is: impl Fn(&DesktopApp) -> bool) -> Option<&DesktopApp> {
+        let mut found = self.0.iter().filter(|a| !a.hidden && is(a));
+        found.next().filter(|_| found.next().is_none())
+    }
+
+    /// What the desktop calls the app that goes by one of `names`: the
+    /// first of them that says which it is.
+    pub fn name_of(&self, names: &[&str]) -> Option<String> {
+        names.iter().find_map(|n| {
+            let mut found = self.0.iter().filter(|a| a.goes_by(n)).map(|a| &a.name);
+            let first = found.next()?;
+            // One program may be several apps (an office suite's).
+            found.all(|other| other == first).then(|| first.clone())
+        })
+    }
 }
 
 /// The directories applications are installed in, most specific first:
@@ -97,59 +253,6 @@ pub fn application_dirs(env: impl Fn(&str) -> Option<String>) -> Vec<PathBuf> {
         .map(|d| d.join("applications"))
         .filter(|d| seen.insert(d.clone()))
         .collect()
-}
-
-/// The visible app named `query` (its desktop id, or its `Name`, any
-/// case) among the `.desktop` files in `dirs`. An exact id wins over a
-/// name.
-pub fn find_desktop_app(dirs: &[PathBuf], query: &str) -> Option<DesktopApp> {
-    let q = query.trim().to_lowercase();
-    let q = q.strip_suffix(".desktop").unwrap_or(&q).to_string();
-    if q.is_empty() {
-        return None;
-    }
-    let mut by_name = None;
-    for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        files.sort();
-        for path in files {
-            let Some(id) = path
-                .file_name()
-                .and_then(|f| f.to_str())
-                .and_then(|f| f.strip_suffix(".desktop"))
-                .map(str::to_string)
-            else {
-                continue;
-            };
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let entry = |k| ini_value(&text, "Desktop Entry", k);
-            let hidden = entry("NoDisplay").is_some_and(|v| v == "true")
-                || entry("Hidden").is_some_and(|v| v == "true")
-                || entry("Type").is_some_and(|t| t != "Application");
-            if hidden {
-                continue;
-            }
-            let name = entry("Name").unwrap_or_else(|| id.clone());
-            let app = DesktopApp {
-                id: id.clone(),
-                name: name.clone(),
-                path,
-            };
-            let short = id.rsplit('.').next().unwrap_or(&id).to_lowercase();
-            if id.to_lowercase() == q {
-                return Some(app);
-            }
-            if by_name.is_none() && (name.to_lowercase() == q || short == q) {
-                by_name = Some(app);
-            }
-        }
-    }
-    by_name
 }
 
 #[cfg(test)]
@@ -192,42 +295,135 @@ mod tests {
         let _ = std::fs::remove_dir_all(&proc);
     }
 
+    /// Installed apps from `.desktop` files written to a folder that is
+    /// gone after: (folder, file, text), the folders in order.
+    fn installed(test: &str, files: &[(&str, &str, &str)]) -> Installed {
+        let root = std::env::temp_dir().join(format!("deskmage-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for (dir, file, text) in files {
+            let dir = root.join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let text = format!("[Desktop Entry]\nType=Application\n{text}");
+            std::fs::write(dir.join(file), text).unwrap();
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+        let found = Installed::among(&dirs);
+        let _ = std::fs::remove_dir_all(&root);
+        found
+    }
+
     #[test]
-    fn applications_are_found_by_id_or_name_and_hidden_ones_are_not() {
-        let root = std::env::temp_dir().join(format!("deskmage-apps-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let (user, system) = (root.join("user"), root.join("system"));
-        std::fs::create_dir_all(&user).unwrap();
-        std::fs::create_dir_all(&system).unwrap();
-        let entry = |name: &str, extra: &str| {
-            format!("[Desktop Entry]\nType=Application\nName={name}\nExec=x\n{extra}")
-        };
-        std::fs::write(
-            system.join("org.gnome.TextEditor.desktop"),
-            entry("Text Editor", ""),
-        )
-        .unwrap();
-        std::fs::write(
-            system.join("secret-helper.desktop"),
-            entry("Helper", "NoDisplay=true\n"),
-        )
-        .unwrap();
-        std::fs::write(user.join("firefox.desktop"), entry("Firefox", "")).unwrap();
-        let dirs = [user.clone(), system.clone()];
-        let found = |q| find_desktop_app(&dirs, q).map(|a| a.id);
-        assert_eq!(
-            found("text editor").as_deref(),
-            Some("org.gnome.TextEditor")
+    fn applications_are_found_by_id_name_or_program_and_hidden_ones_are_not() {
+        let apps = installed(
+            "apps",
+            &[
+                ("user", "firefox.desktop", "Name=Firefox\nExec=firefox %u"),
+                ("user", "org.gone.App.desktop", "Name=Gone\nHidden=true"),
+                (
+                    "system",
+                    "org.gnome.TextEditor.desktop",
+                    "Name=Text Editor\nExec=gnome-text-editor %U",
+                ),
+                (
+                    "system",
+                    "secret-helper.desktop",
+                    "Name=Helper\nNoDisplay=true",
+                ),
+                ("system", "org.gone.App.desktop", "Name=Gone\nExec=gone"),
+            ],
         );
-        assert_eq!(found("TextEditor").as_deref(), Some("org.gnome.TextEditor"));
-        assert_eq!(
-            found("org.gnome.TextEditor.desktop").as_deref(),
-            Some("org.gnome.TextEditor")
-        );
-        assert_eq!(found("Firefox").as_deref(), Some("firefox"));
+        let found = |q| apps.find(q).map(|a| a.id.as_str());
+        let editor = Some("org.gnome.TextEditor");
+        assert_eq!(found("text editor"), editor);
+        assert_eq!(found("TextEditor"), editor);
+        assert_eq!(found("org.gnome.TextEditor.desktop"), editor);
+        assert_eq!(found("gnome-text-editor"), editor);
+        assert_eq!(found("Firefox"), Some("firefox"));
         assert_eq!(found("helper"), None);
+        assert_eq!(found("gone"), None, "the user's own entry counts");
         assert_eq!(found(""), None);
-        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_only_app_of_a_kind_or_with_a_word_in_its_name_is_meant() {
+        let apps = installed(
+            "kinds",
+            &[
+                (
+                    "a",
+                    "google-chrome.desktop",
+                    "Name=Google Chrome\nGenericName=Web Browser\nExec=/usr/bin/google-chrome-stable",
+                ),
+                (
+                    "a",
+                    "thunar.desktop",
+                    "Name=Thunar File Manager\nGenericName=File Manager\nExec=thunar %U",
+                ),
+                (
+                    "a",
+                    "libreoffice-writer.desktop",
+                    "Name=LibreOffice Writer\nGenericName=Word Processor",
+                ),
+                (
+                    "a",
+                    "libreoffice-calc.desktop",
+                    "Name=LibreOffice Calc\nGenericName=Spreadsheet",
+                ),
+            ],
+        );
+        let found = |q| apps.find(q).map(|a| a.id.as_str());
+        assert_eq!(found("web browser"), Some("google-chrome"));
+        assert_eq!(found("Chrome"), Some("google-chrome"));
+        assert_eq!(found("file manager"), Some("thunar"));
+        assert_eq!(found("Writer"), Some("libreoffice-writer"));
+        assert_eq!(found("LibreOffice"), None, "which of them?");
+        assert_eq!(found("Chr"), None);
+    }
+
+    #[test]
+    fn a_running_app_is_called_what_the_desktop_calls_it() {
+        let apps = installed(
+            "names",
+            &[
+                (
+                    "d",
+                    "org.gnome.Calculator.desktop",
+                    "Name=Calculator\nExec=gnome-calculator",
+                ),
+                (
+                    "d",
+                    "org.gnome.Terminal.desktop",
+                    "Name=Terminal\nExec=gnome-terminal\nStartupWMClass=Gnome-terminal",
+                ),
+                (
+                    "d",
+                    "tweaks.desktop",
+                    "Name=Tweaks\nExec=env LANG=C /usr/bin/python3 /usr/bin/gnome-tweaks",
+                ),
+                (
+                    "d",
+                    "writer.desktop",
+                    "Name=Writer\nExec=libreoffice --writer",
+                ),
+                ("d", "calc.desktop", "Name=Calc\nExec=libreoffice --calc"),
+            ],
+        );
+        let name = |names: &[&str]| apps.name_of(names);
+        let calculator = Some("Calculator".to_string());
+        assert_eq!(name(&["gnome-calculator"]), calculator);
+        assert_eq!(name(&["org.gnome.Calculator"]), calculator);
+        assert_eq!(
+            name(&["gnome-terminal-server", "Gnome-terminal"]).as_deref(),
+            Some("Terminal")
+        );
+        // An interpreter is no app, and an office suite is several.
+        assert_eq!(name(&["python3"]), None);
+        assert_eq!(name(&["libreoffice"]), None);
+        assert_eq!(name(&["libreoffice", "calc"]).as_deref(), Some("Calc"));
+        assert_eq!(name(&["something-else", ""]), None);
     }
 
     #[test]

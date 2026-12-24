@@ -1,0 +1,521 @@
+//! The windows of an X11 screen: whose they are, where they are, and
+//! bringing one to the front.
+//!
+//! Accessibility alone does not do it. GTK 4 says where a control is in
+//! its window, and never where the window is. And an app that already runs
+//! is to come to the front, not to be started again.
+//!
+//! Wayland tells no app any of this, so there it goes without.
+
+use std::os::fd::AsRawFd;
+use std::sync::Arc;
+
+use deskmage_core::geometry::Rect;
+use deskmage_core::platform::{PlatformError, PlatformResult, StreamHandle};
+use x11rb::connection::Connection as _;
+use x11rb::protocol::Event;
+use x11rb::protocol::xproto::{self, AtomEnum, ConnectionExt as _, EventMask};
+use x11rb::rust_connection::RustConnection;
+
+use crate::capture::{Connect, connect_display, x_err};
+use crate::poll_stop::PollStop;
+
+/// One window.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Window {
+    pub id: u32,
+    /// The process that says it owns it.
+    pub pid: Option<u32>,
+    pub title: String,
+    /// `WM_CLASS`: the instance's name, then the class.
+    pub class: Vec<String>,
+    /// Where it is on the screen, without the shadow its app draws.
+    pub frame: Rect,
+    /// On the screen now (not minimized, nor on another workspace).
+    pub shown: bool,
+    /// The one that takes the keys.
+    pub active: bool,
+    /// A menu or the like: the window manager leaves it alone.
+    pub popup: bool,
+}
+
+/// The desktop's windows, as its display server knows them.
+pub trait Windows: Send + Sync {
+    /// All of them, the topmost last.
+    fn list(&self) -> PlatformResult<Vec<Window>>;
+    /// Ask the window manager to bring `id` to the front.
+    fn activate(&self, id: u32) -> PlatformResult<()>;
+    /// Call `changed` whenever a window opens or closes, or another one
+    /// comes to the front, until the handle is dropped.
+    fn watch(&self, changed: Box<dyn Fn() + Send>) -> PlatformResult<StreamHandle>;
+}
+
+/// What a window's own coordinates need to be the screen's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Place {
+    /// Pixels of the screen to one of the app's (2 on a HiDPI screen).
+    scale: f64,
+    x: f64,
+    y: f64,
+}
+
+impl Place {
+    pub fn put(&self, r: Rect) -> Rect {
+        Rect::new(
+            r.x * self.scale + self.x,
+            r.y * self.scale + self.y,
+            r.w * self.scale,
+            r.h * self.scale,
+        )
+    }
+
+    /// The place of the window (or, with `popup`, the popup) that an app
+    /// calls `title` and gives the frame `own` in its own coordinates.
+    /// `None` when no window fits, or several do and nothing tells them
+    /// apart: a wrong place would be clicked, or left unmasked.
+    pub fn of(
+        windows: &[Window],
+        pid: Option<u32>,
+        title: &str,
+        own: Rect,
+        active: bool,
+        popup: bool,
+    ) -> Option<Place> {
+        // An app in a sandbox has another pid outside of it. It is then
+        // known by its title alone.
+        let known = |w: &&Window| pid.is_some() && w.pid == pid;
+        let by_pid = windows.iter().any(|w| known(&w));
+        let mut found: Vec<(&Window, f64)> = windows
+            .iter()
+            .filter(|w| w.shown && w.popup == popup)
+            .filter(|w| known(w) || (!by_pid && !title.is_empty() && w.title == title))
+            .filter_map(|w| fits(w.frame, own).map(|k| (w, k)))
+            .collect();
+        if popup {
+            // The one opened last is on top.
+            found.drain(..found.len().saturating_sub(1));
+        }
+        for tell in [
+            &(|w: &Window| w.title == title) as &dyn Fn(&Window) -> bool,
+            &|w: &Window| active && w.active,
+        ] {
+            if found.len() > 1 && found.iter().any(|(w, _)| tell(w)) {
+                found.retain(|(w, _)| tell(w));
+            }
+        }
+        let (w, k) = found.first()?;
+        if found.iter().any(|(o, _)| o.frame != w.frame) {
+            return None;
+        }
+        Some(Place {
+            scale: *k,
+            x: w.frame.x - own.x * k,
+            y: w.frame.y - own.y * k,
+        })
+    }
+}
+
+/// Whether a window that its app gives the size of `own` can be the one at
+/// `frame`: how many pixels of the screen one of the app's then is.
+pub fn fits(frame: Rect, own: Rect) -> Option<f64> {
+    [1.0, 2.0, 3.0, 4.0].into_iter().find(|k| {
+        let near = |a: f64, b: f64| (a - b * k).abs() <= *k;
+        own.w > 0.0 && near(frame.w, own.w) && near(frame.h, own.h)
+    })
+}
+
+x11rb::atom_manager! {
+    /// The atoms used here.
+    Atoms: AtomsCookie {
+        _NET_CLIENT_LIST_STACKING,
+        _NET_CLIENT_LIST,
+        _NET_ACTIVE_WINDOW,
+        _NET_WM_PID,
+        _NET_WM_NAME,
+        _GTK_FRAME_EXTENTS,
+    }
+}
+
+/// [`Windows`] of an X server.
+pub struct X11Windows {
+    conn: RustConnection,
+    root: u32,
+    atoms: Atoms,
+    /// For a connection of its own to each watch.
+    connect: Connect,
+}
+
+impl X11Windows {
+    pub fn new() -> PlatformResult<X11Windows> {
+        X11Windows::over(Arc::new(connect_display))
+    }
+
+    pub(crate) fn over(connect: Connect) -> PlatformResult<X11Windows> {
+        let (conn, screen) = connect()?;
+        let root = conn.setup().roots[screen].root;
+        let atoms = Atoms::new(&conn).map_err(x_err)?.reply().map_err(x_err)?;
+        Ok(X11Windows {
+            conn,
+            root,
+            atoms,
+            connect,
+        })
+    }
+}
+
+/// A property's text, up to its first NUL.
+fn first_text(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+impl Windows for X11Windows {
+    fn list(&self) -> PlatformResult<Vec<Window>> {
+        let (c, a, root) = (&self.conn, &self.atoms, self.root);
+        let ask = |w: u32, atom: u32, max: u32| {
+            c.get_property(false, w, atom, AtomEnum::ANY, 0, max)
+                .map_err(x_err)
+        };
+        let stacked = ask(root, a._NET_CLIENT_LIST_STACKING, 65536)?;
+        let listed = ask(root, a._NET_CLIENT_LIST, 65536)?;
+        let active = ask(root, a._NET_ACTIVE_WINDOW, 1)?;
+        let tree = c.query_tree(root).map_err(x_err)?;
+        let ids = |r: &xproto::GetPropertyReply| -> Vec<u32> {
+            r.value32().map(|v| v.collect()).unwrap_or_default()
+        };
+        let mut managed = ids(&stacked.reply().map_err(x_err)?);
+        let listed = ids(&listed.reply().map_err(x_err)?);
+        if managed.is_empty() {
+            managed = listed;
+        }
+        let active = ids(&active.reply().map_err(x_err)?).first().copied();
+        let top = tree.reply().map_err(x_err)?.children;
+        // Without a window manager that keeps a list, the windows are the
+        // root's children.
+        let unlisted = managed.is_empty();
+        let others = top.into_iter().filter(|w| !managed.contains(w));
+        let mut asked = Vec::new();
+        for (w, listed) in managed
+            .iter()
+            .map(|w| (*w, true))
+            .chain(others.map(|w| (w, false)))
+        {
+            asked.push((
+                w,
+                listed,
+                c.get_window_attributes(w).map_err(x_err)?,
+                c.get_geometry(w).map_err(x_err)?,
+                c.translate_coordinates(w, root, 0, 0).map_err(x_err)?,
+                ask(w, a._NET_WM_PID, 1)?,
+                ask(w, a._NET_WM_NAME, 1024)?,
+                ask(w, AtomEnum::WM_NAME.into(), 1024)?,
+                ask(w, AtomEnum::WM_CLASS.into(), 256)?,
+                ask(w, a._GTK_FRAME_EXTENTS, 4)?,
+            ));
+        }
+        let mut out = Vec::new();
+        for (id, listed, attrs, size, at, pid, name, old_name, class, shadow) in asked {
+            // One that went away meanwhile is left out.
+            let (Ok(attrs), Ok(size), Ok(at)) = (attrs.reply(), size.reply(), at.reply()) else {
+                continue;
+            };
+            let pid = pid.reply().ok().and_then(|r| ids(&r).first().copied());
+            // Of those the window manager does not manage, the ones an app
+            // put its name to (and not the frames the manager draws).
+            let popup = !listed && attrs.override_redirect;
+            if !listed && !(unlisted && !popup) && !(popup && pid.is_some()) {
+                continue;
+            }
+            let text = |r: Result<xproto::GetPropertyReply, _>| {
+                r.map(|r: xproto::GetPropertyReply| r.value)
+                    .unwrap_or_default()
+            };
+            let title = Some(first_text(&text(name.reply())))
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| first_text(&text(old_name.reply())));
+            let class = text(class.reply())
+                .split(|b| *b == 0)
+                .map(first_text)
+                .filter(|s| !s.is_empty())
+                .collect();
+            let shadow = shadow.reply().map(|r| ids(&r)).unwrap_or_default();
+            let [left, right, over, under] = <[u32; 4]>::try_from(shadow)
+                .unwrap_or_default()
+                .map(f64::from);
+            out.push(Window {
+                id,
+                pid,
+                title,
+                class,
+                frame: Rect::new(
+                    f64::from(at.dst_x) + left,
+                    f64::from(at.dst_y) + over,
+                    (f64::from(size.width) - left - right).max(0.0),
+                    (f64::from(size.height) - over - under).max(0.0),
+                ),
+                shown: attrs.map_state == xproto::MapState::VIEWABLE,
+                active: active == Some(id),
+                popup,
+            });
+        }
+        Ok(out)
+    }
+
+    fn activate(&self, id: u32) -> PlatformResult<()> {
+        // 2: asked by the user's own tool, which the window manager heeds
+        // where it would ignore an app that pushes itself forward.
+        let ask = xproto::ClientMessageEvent::new(
+            32,
+            id,
+            self.atoms._NET_ACTIVE_WINDOW,
+            [2, x11rb::CURRENT_TIME, 0, 0, 0],
+        );
+        let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+        self.conn
+            .send_event(false, self.root, mask, ask)
+            .map_err(x_err)?
+            .check()
+            .map_err(x_err)
+    }
+
+    fn watch(&self, changed: Box<dyn Fn() + Send>) -> PlatformResult<StreamHandle> {
+        let (conn, _) = (self.connect)()?;
+        let about = [
+            self.atoms._NET_CLIENT_LIST,
+            self.atoms._NET_CLIENT_LIST_STACKING,
+            self.atoms._NET_ACTIVE_WINDOW,
+        ];
+        let events =
+            xproto::ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE);
+        conn.change_window_attributes(self.root, &events)
+            .map_err(x_err)?
+            .check()
+            .map_err(x_err)?;
+        let io = |e: std::io::Error| PlatformError::Backend(format!("window watch: {e}"));
+        let mut poll = mio::Poll::new().map_err(io)?;
+        let stop = PollStop::new(&poll, mio::Token(1)).map_err(io)?;
+        let fd = conn.stream().as_raw_fd();
+        poll.registry()
+            .register(
+                &mut mio::unix::SourceFd(&fd),
+                mio::Token(0),
+                mio::Interest::READABLE,
+            )
+            .map_err(io)?;
+        let stopping = Arc::clone(&stop);
+        std::thread::Builder::new()
+            .name("deskmage-windows".into())
+            .spawn(move || {
+                let mut ready = mio::Events::with_capacity(4);
+                while !stopping.stopped() {
+                    let mut news = false;
+                    loop {
+                        match conn.poll_for_event() {
+                            Ok(Some(Event::PropertyNotify(e))) => news |= about.contains(&e.atom),
+                            Ok(Some(_)) => {}
+                            Ok(None) => break,
+                            Err(_) => return,
+                        }
+                    }
+                    if news {
+                        changed();
+                    }
+                    if let Err(e) = poll.poll(&mut ready, None)
+                        && e.kind() != std::io::ErrorKind::Interrupted
+                    {
+                        return;
+                    }
+                }
+            })
+            .map_err(io)?;
+        Ok(stop.into_handle())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::x11fake::{FakeX, ROOT, State};
+
+    fn window(id: u32, title: &str, frame: Rect) -> Window {
+        Window {
+            id,
+            pid: Some(7),
+            title: title.into(),
+            frame,
+            shown: true,
+            ..Window::default()
+        }
+    }
+
+    /// Where `own` (the app's frame of a window called `title`) comes out.
+    fn put(windows: &[Window], title: &str, own: Rect, active: bool) -> Option<Rect> {
+        Place::of(windows, Some(7), title, own, active, false).map(|p| p.put(own))
+    }
+
+    #[test]
+    fn a_window_is_found_by_its_app_size_and_title_or_not_at_all() {
+        let own = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let (a, b) = (
+            Rect::new(50.0, 60.0, 400.0, 300.0),
+            Rect::new(900.0, 200.0, 400.0, 300.0),
+        );
+        let one = window(1, "One", a);
+        let mut two = window(2, "Two", b);
+        let both = [one.clone(), two.clone()];
+        assert_eq!(put(&both, "Two", own, false), Some(b));
+        // The same title and size, and nothing that tells them apart.
+        two.title = "One".into();
+        let same = [one.clone(), two.clone()];
+        assert_eq!(put(&same, "One", own, true), None);
+        two.active = true;
+        assert_eq!(put(&[one.clone(), two], "One", own, true), Some(b));
+        // Another size, another app, not on screen, a popup.
+        let wide = Rect::new(0.0, 0.0, 500.0, 300.0);
+        assert_eq!(put(&both, "One", wide, false), None);
+        let other = Window {
+            pid: Some(8),
+            ..one.clone()
+        };
+        assert_eq!(put(&[other, both[1].clone()], "One", own, false), Some(b));
+        let hidden = Window {
+            shown: false,
+            ..one.clone()
+        };
+        assert_eq!(put(&[hidden], "One", own, false), None);
+        let popup = Window { popup: true, ..one };
+        assert_eq!(put(&[popup], "One", own, false), None);
+    }
+
+    #[test]
+    fn an_app_in_a_sandbox_is_known_by_its_windows_title() {
+        let at = Rect::new(50.0, 60.0, 400.0, 300.0);
+        let own = Rect::new(0.0, 0.0, 400.0, 300.0);
+        // Its pid outside of the sandbox is not the one it says.
+        let w = Window {
+            pid: Some(2),
+            ..window(1, "Contacts", at)
+        };
+        assert_eq!(
+            put(std::slice::from_ref(&w), "Contacts", own, true),
+            Some(at)
+        );
+        assert_eq!(put(std::slice::from_ref(&w), "Calendar", own, true), None);
+        assert_eq!(put(&[w], "", own, true), None);
+    }
+
+    #[test]
+    fn a_screen_with_two_pixels_to_the_apps_one_is_scaled() {
+        let w = window(1, "One", Rect::new(100.0, 40.0, 800.0, 601.0));
+        let own = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let place = Place::of(&[w], Some(7), "One", own, true, false).unwrap();
+        assert_eq!(
+            place.put(Rect::new(10.0, 20.0, 30.0, 40.0)),
+            Rect::new(120.0, 80.0, 60.0, 80.0)
+        );
+    }
+
+    #[test]
+    fn the_popup_on_top_is_the_one_opened_last() {
+        let size = Rect::new(206.0, 6.0, 274.0, 418.0);
+        let popup = |id, x| Window {
+            popup: true,
+            ..window(id, "", Rect::new(x, 19.0, 274.0, 418.0))
+        };
+        let open = [popup(1, 300.0), popup(2, 1166.0)];
+        let place = Place::of(&open, Some(7), "Main Menu", size, false, true).unwrap();
+        assert_eq!(place.put(size), open[1].frame);
+    }
+
+    /// An editor with a shadow, an iconified window, a menu, the window
+    /// manager's own window.
+    fn screen() -> State {
+        let mut st = State::default();
+        st.windows = vec![
+            (0x60_0001, 74, 40, 452, 352, true),
+            (0x60_0002, 0, 0, 100, 100, false),
+            (0x60_0003, 300, 90, 274, 418, true),
+            (0x20_0001, 0, 0, 1920, 24, true),
+        ];
+        st.override_redirect = vec![0x60_0003, 0x20_0001];
+        st.set_prop(
+            ROOT,
+            "_NET_CLIENT_LIST_STACKING",
+            33,
+            vec![0x60_0002, 0x60_0001],
+        );
+        st.set_prop(ROOT, "_NET_CLIENT_LIST", 33, vec![0x60_0001, 0x60_0002]);
+        st.set_prop(ROOT, "_NET_ACTIVE_WINDOW", 33, vec![0x60_0001]);
+        for w in [0x60_0001, 0x60_0002, 0x60_0003] {
+            st.set_prop(w, "_NET_WM_PID", 6, vec![4711]);
+        }
+        st.set_prop(0x60_0001, "_GTK_FRAME_EXTENTS", 6, vec![26, 26, 23, 29]);
+        st.set_text(0x60_0001, "_NET_WM_NAME", "Käse – Text Editor");
+        st.set_text(
+            0x60_0001,
+            "WM_CLASS",
+            "gnome-text-editor\0Gnome-text-editor\0",
+        );
+        st.set_text(0x60_0002, "WM_NAME", "Old");
+        st
+    }
+
+    fn windows(fake: FakeX) -> (Arc<FakeX>, X11Windows) {
+        let fake = Arc::new(fake);
+        let f = fake.clone();
+        let windows = X11Windows::over(Arc::new(move || Ok((f.connect(), 0)))).unwrap();
+        (fake, windows)
+    }
+
+    #[test]
+    fn the_windows_of_a_screen_are_listed_with_whose_they_are() {
+        let (fake, w) = windows(FakeX::start(screen()).0);
+        let list = w.list().unwrap();
+        let ids: Vec<u32> = list.iter().map(|w| w.id).collect();
+        assert_eq!(ids, [0x60_0002, 0x60_0001, 0x60_0003], "topmost last");
+        let editor = &list[1];
+        assert_eq!(editor.title, "Käse – Text Editor");
+        assert_eq!(editor.class, ["gnome-text-editor", "Gnome-text-editor"]);
+        assert_eq!(editor.pid, Some(4711));
+        assert_eq!(editor.frame, Rect::new(100.0, 63.0, 400.0, 300.0));
+        assert!(editor.shown && editor.active && !editor.popup);
+        assert_eq!(list[0].title, "Old");
+        assert!(!list[0].shown && !list[0].active);
+        assert!(list[2].popup && list[2].shown);
+
+        w.activate(0x60_0002).unwrap();
+        let log = fake.take_log();
+        assert_eq!(log, ["_NET_ACTIVE_WINDOW 0x600002 2 to 0x100"]);
+    }
+
+    #[test]
+    fn without_a_window_manager_the_roots_children_are_the_windows() {
+        let mut st = screen();
+        st.props.retain(|(w, _), _| *w != ROOT);
+        let (_fake, w) = windows(FakeX::start(st).0);
+        let ids: Vec<(u32, bool)> = w.list().unwrap().iter().map(|w| (w.id, w.popup)).collect();
+        assert_eq!(
+            ids,
+            [(0x60_0001, false), (0x60_0002, false), (0x60_0003, true)]
+        );
+    }
+
+    #[test]
+    fn a_watch_rings_when_another_window_comes_to_the_front() {
+        let (fake, w) = windows(FakeX::start(screen()).0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ring = move || {
+            let _ = tx.send(());
+        };
+        let watch = w.watch(Box::new(ring)).unwrap();
+        assert!(fake.properties_watched());
+        fake.root_property_changed("_NET_WORKAREA");
+        fake.root_property_changed("_NET_ACTIVE_WINDOW");
+        let wait = std::time::Duration::from_secs(10);
+        rx.recv_timeout(wait).expect("it did not ring");
+        drop(watch);
+        // The thread has gone, and its end of the channel with it.
+        let gone = Err(std::sync::mpsc::RecvTimeoutError::Disconnected);
+        assert_eq!(rx.recv_timeout(wait), gone, "it rang for something else");
+    }
+}
