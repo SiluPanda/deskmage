@@ -2753,13 +2753,31 @@ impl Engine {
         // Subscribe first: the activation may be announced before
         // `open_app` returns.
         let rx = self.router.bus().subscribe();
-        let opened = match self.primary.open_app(name).await {
+        let opened = match self.open_or_raise(name).await {
             Err(PlatformError::NotFound(_)) => self.open_alike(run.mode, name).await,
             r => r.map_err(StepError::from),
         };
         let app =
             opened.map_err(|error| StepEnd::Stop(BatchStatus::Failed { step: index, error }))?;
         self.until_front(run, index, "open_app", rx, app).await
+    }
+
+    /// Open the app called `name`. On X11 an open menu keeps the keyboard
+    /// when another window comes to the front. A person's click there closes
+    /// it, and here Escape does, once for each menu that opened from another.
+    async fn open_or_raise(&self, name: &str) -> Result<AppContext, PlatformError> {
+        const MENUS: usize = 3;
+        let escape = KeyCombo::named(NamedKey::Escape);
+        let mut opened = self.primary.open_app(name).await;
+        for _ in 0..MENUS {
+            if !matches!(opened, Err(PlatformError::KeyboardHeld(_)))
+                || self.input.tap(&escape, KeyDest::Hid).is_err()
+            {
+                break;
+            }
+            opened = self.primary.open_app(name).await;
+        }
+        opened
     }
 
     /// Open the app that `name` stands for, where none is called that. The
@@ -2784,7 +2802,7 @@ impl Engine {
                 unreachable!("made above")
             };
             if verdict.tier == RiskTier::Green {
-                match self.primary.open_app(other).await {
+                match self.open_or_raise(other).await {
                     Err(PlatformError::NotFound(_)) => {}
                     r => return r.map_err(StepError::from),
                 }
@@ -5975,6 +5993,43 @@ mod page_backend_tests {
     struct Shelf {
         apps: Vec<&'static str>,
         front: Mutex<AppContext>,
+        /// The app in front has so many menus open, each in the one before.
+        menus: usize,
+        input: Arc<RecordingInput>,
+    }
+
+    impl Shelf {
+        fn new(apps: Vec<&'static str>, menus: usize) -> Arc<Self> {
+            Arc::new(Shelf {
+                apps,
+                front: Mutex::new(app("Notes", 99)),
+                menus,
+                input: Arc::default(),
+            })
+        }
+
+        fn escapes(&self) -> usize {
+            let escape = |p: &&Posted| matches!(p, Posted::Key { key, down: true, .. } if *key == Key::Named(NamedKey::Escape));
+            self.input.posted().iter().filter(escape).count()
+        }
+
+        fn engine(self: &Arc<Self>) -> Arc<Engine> {
+            Engine::new(EngineParts {
+                primary: self.clone(),
+                primary_source: ElementSource::Ax,
+                extra: Vec::new(),
+                input: self.input.clone(),
+                overlay: None,
+                audio: None,
+                capture: None,
+                tools: None,
+                grounder: None,
+                decisions: None,
+                gate: Arc::new(DenyAllGate),
+                firewall: Firewall::default(),
+                config: EngineConfig::default(),
+            })
+        }
     }
 
     impl PlatformAccessibility for Shelf {
@@ -6004,6 +6059,9 @@ mod page_backend_tests {
             let pid = self.apps.iter().position(|a| *a == name);
             Box::pin(async move {
                 let pid = pid.ok_or_else(|| PlatformError::NotFound(name.into()))?;
+                if self.escapes() < self.menus {
+                    return Err(PlatformError::KeyboardHeld("Notes".into()));
+                }
                 let opened = app(name, pid as i32);
                 *self.front.lock().unwrap() = opened.clone();
                 Ok(opened)
@@ -6016,30 +6074,14 @@ mod page_backend_tests {
 
     #[tokio::test]
     async fn an_app_opens_by_a_part_of_its_name_or_as_another_system_calls_it() {
-        let desk = Arc::new(Shelf {
-            apps: vec![
-                "Files",
-                "Google Chrome",
-                "Keychain Access",
-                "System Settings",
-            ],
-            front: Mutex::new(app("Notes", 99)),
-        });
-        let e = Engine::new(EngineParts {
-            primary: desk.clone(),
-            primary_source: ElementSource::Ax,
-            extra: Vec::new(),
-            input: Arc::new(RecordingInput::default()),
-            overlay: None,
-            audio: None,
-            capture: None,
-            tools: None,
-            grounder: None,
-            decisions: None,
-            gate: Arc::new(DenyAllGate),
-            firewall: Firewall::default(),
-            config: EngineConfig::default(),
-        });
+        let apps = vec![
+            "Files",
+            "Google Chrome",
+            "Keychain Access",
+            "System Settings",
+        ];
+        let desk = Shelf::new(apps, 0);
+        let e = desk.engine();
         let open = async |name: &str| {
             let batch = Batch {
                 id: None,
@@ -6079,6 +6121,29 @@ mod page_backend_tests {
             "no app is called \"Photoshop\"; installed: Files, Google Chrome, Keychain Access, \
              System Settings"
         );
+        assert_eq!(desk.escapes(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_menu_that_keeps_the_keyboard_is_closed_before_another_app_is_opened() {
+        for (menus, asked, opens) in [(1, "Files", true), (2, "Finder", true), (9, "Files", false)]
+        {
+            let desk = Shelf::new(vec!["Files"], menus);
+            let batch = Batch {
+                id: None,
+                mode: ExecMode::Background,
+                actions: vec![Action::OpenApp { name: asked.into() }],
+            };
+            let res = desk.engine().run_batch(batch, None, None).await;
+            assert_eq!(res.is_completed(), opens, "{asked}: {:?}", res.status);
+            assert_eq!(desk.escapes(), menus.min(3));
+            if !opens {
+                let BatchStatus::Failed { error, .. } = &res.status else {
+                    panic!("{:?}", res.status)
+                };
+                assert!(error.to_string().contains("Notes keeps the keyboard"));
+            }
+        }
     }
 
     #[tokio::test]

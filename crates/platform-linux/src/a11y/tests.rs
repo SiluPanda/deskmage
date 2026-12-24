@@ -1054,6 +1054,82 @@ async fn what_is_selected_or_down_is_told_and_what_a_file_offers() {
     ax.perform(week, ElementOp::Press).await.unwrap();
 }
 
+/// GTK 3 answers nothing while a dialog is open that a press through
+/// accessibility opened. A click opens it without that.
+#[tokio::test]
+async fn what_opens_a_dialog_in_gtk_3_is_left_to_the_pointer() {
+    let desk = desktop();
+    let open = |name| Node::new(role::MENU_ITEM, name).at(100, 100, 80, 20);
+    {
+        let mut d = desk.lock().unwrap();
+        d.add(APP, &p(20), &p(1), open("Open…").actions(&["click"]));
+        d.add(APP, &p(21), &p(1), open("Save As...").actions(&["click"]));
+        d.app(CALCULATOR, 4_000_002, "Calculator");
+        d.gtk4.push(CALCULATOR.into());
+        let window = Node::new(role::FRAME, "Calculator").at(0, 0, 360, 400);
+        d.add(CALCULATOR, &p(1), ROOT_PATH, window);
+        d.add(CALCULATOR, &p(2), &p(1), open("Open…").actions(&["click"]));
+    }
+    let (ax, _server) = backend(&desk, None);
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    for name in ["Open…", "Save As..."] {
+        let item = find(s, name).handle;
+        assert!(!ax.offers(item, &ElementOp::Press).await.unwrap());
+        let err = ax.perform(item, ElementOp::Press).await.unwrap_err();
+        assert!(matches!(&err, PlatformError::Unsupported(m) if m.contains("clicked in auto")));
+    }
+    let sign_in = find(s, "Sign in").handle;
+    assert!(ax.offers(sign_in, &ElementOp::Press).await.unwrap());
+    // GTK 4 opens it and goes on.
+    let of_four = ObserveScope {
+        pid: Some(4_000_002),
+        ..Default::default()
+    };
+    let s = &ax.snapshot(&of_four).await.unwrap()[0];
+    let item = find(s, "Open…").handle;
+    assert!(ax.offers(item, &ElementOp::Press).await.unwrap());
+    ax.perform(item, ElementOp::Press).await.unwrap();
+    let log = desk.lock().unwrap().log.clone();
+    assert_eq!(log, [format!("DoAction {} click", p(2))]);
+}
+
+#[tokio::test]
+async fn an_app_that_does_not_answer_is_named() {
+    let desk = desktop();
+    let (ax, _server) = backend(&desk, None);
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let sign_in = find(s, "Sign in").handle;
+    desk.lock().unwrap().node(APP, &p(7)).broken = true;
+    let hangs = PlatformError::Timeout("Login Demo does not answer".into());
+    assert_eq!(ax.read_live(sign_in).await.unwrap_err(), hangs);
+    let press = ax.offers(sign_in, &ElementOp::Press).await;
+    assert_eq!(press.unwrap_err(), hangs);
+    let press = ax.perform(sign_in, ElementOp::Press).await;
+    assert_eq!(press.unwrap_err(), hangs);
+}
+
+/// The hidden columns of a GTK 3 table say that they are showing.
+#[tokio::test]
+async fn cells_without_a_size_are_not_on_the_screen() {
+    let desk = desktop();
+    {
+        let mut d = desk.lock().unwrap();
+        let cell = |name| Node::new(role::TABLE_CELL, name);
+        d.add(APP, &p(20), &p(1), cell("notes.txt").at(100, 400, 200, 20));
+        d.add(APP, &p(21), &p(1), cell("/home/ada/notes.txt"));
+        d.add(APP, &p(22), &p(1), cell("0").at(300, 400, 0, 20));
+    }
+    let (ax, _server) = backend(&desk, None);
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let cells = |s: &RawSnapshot| {
+        let of = s.elements.iter().filter(|e| e.role == Role::Cell);
+        of.map(|e| e.label.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(cells(s), ["notes.txt"]);
+    let all = &ax.snapshot(&ObserveScope::default()).await.unwrap()[0];
+    assert_eq!(cells(all).len(), 3);
+}
+
 /// A form of three rows, each a caption and its field.
 #[tokio::test]
 async fn a_tree_is_told_as_a_person_reads_it() {
@@ -1522,12 +1598,10 @@ async fn an_app_that_keeps_the_keyboard_is_named() {
     let (ax, _server) = backend_on(&desk, None, Some(screen.clone()));
     let terminal = installed("org.demo.Terminal", "Demo Terminal", "demo-terminal");
     let opened = open(&ax, terminal, || panic!("it runs")).await;
-    match opened {
-        Err(PlatformError::Backend(why)) => {
-            assert!(why.starts_with("Login Demo keeps the keyboard"), "{why}");
-        }
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(
+        opened.unwrap_err(),
+        PlatformError::KeyboardHeld("Login Demo".into())
+    );
 }
 
 #[tokio::test]

@@ -57,7 +57,12 @@ All notable changes to `deskmage` are documented in this file.
   system calls it ("Finder" opens Files on Linux). On Linux it also takes what an app is
   ("file manager"). It works when no app is open. When there is no such app, the error names
   the ones there are. "Settings" means the system's, and not another app's settings.
+- `open_app` closes an open menu that keeps the keyboard (X11), as a click elsewhere would.
 - Linux: planners are told which apps are open, as on macOS.
+- GTK 3 apps: what opens a dialog ("Open…") is clicked in `auto` and `drive` mode, and refused in
+  `background`. Pressed through accessibility, it left the app without an answer to anything
+  until the dialog was closed. The hidden columns of their tables are left out.
+- Linux: an app that does not answer is named, not the call it did not answer.
 - `--planner-prompt compact` shows less and says more. Behind an open dialog nothing is
   listed, nor are buttons that have no name and do nothing. A step after which the screen was
   the same is marked "nothing changed". After the second one on an icon or in a list, the

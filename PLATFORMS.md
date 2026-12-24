@@ -39,8 +39,12 @@ margin is allowed for.
 Opening an app raises the window it has, or starts it from its desktop entry, and is done
 once the window is in front. An app that accessibility does not know (xterm) counts too:
 it can be typed into, but not read. If another app keeps the keyboard, as one with an open
-menu does, the step fails and names it. Escape then closes the menu: an app gets keys while
-its window is the active one, or while its open menu holds the keyboard.
+menu does, deskmage closes the menu with Escape first. An app gets keys while its window is
+the active one, or while its open menu holds the keyboard.
+
+GTK 3 runs a dialog inside the accessibility action that opens it, and answers nothing until
+the dialog is closed. So a button or menu item whose name ends in "…" is clicked there, in
+`auto` and `drive` mode. In `background` the step fails and says so.
 
 Password fields never leave capture, and their text is never read. GTK 4 calls only
 one of its three kinds a password field. For the others it hands out the text like any

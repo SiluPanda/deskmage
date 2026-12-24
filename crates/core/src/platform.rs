@@ -48,6 +48,9 @@ pub enum PlatformError {
     ElementGone,
     #[error("operation timed out: {0}")]
     Timeout(String),
+    /// By this app. Another window can be in front and still get no keys.
+    #[error("{0} keeps the keyboard, as an app with an open menu does: close it first (Escape)")]
+    KeyboardHeld(String),
     #[error("backend error: {0}")]
     Backend(String),
 }

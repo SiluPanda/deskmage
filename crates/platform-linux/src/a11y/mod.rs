@@ -599,6 +599,12 @@ fn view_inside(node: &NodeInfo, outer: Option<Rect>, popups: &[Rect]) -> Option<
     }
 }
 
+/// GTK 3 lists the columns of a table that are hidden, too: as cells that say
+/// they are showing, and have no size.
+fn is_hidden_cell(n: &NodeInfo) -> bool {
+    n.role == role::TABLE_CELL && n.has(COMPONENT) && n.extents.is_none()
+}
+
 /// Each object is visited once: a tree that leads back into itself ends.
 async fn walk_tree(conn: &Connection, root: ObjRef, reach: Reach<'_>) -> PlatformResult<Walk> {
     let mut walk = Walk::default();
@@ -626,6 +632,7 @@ async fn walk_tree(conn: &Connection, root: ObjRef, reach: Reach<'_>) -> Platfor
                     let info = read_node(&conn, &obj, gtk4).await;
                     let shown = |n: &NodeInfo| {
                         n.states.on_screen()
+                            && !is_hidden_cell(n)
                             && n.extents
                                 .filter(|r| !r.is_empty())
                                 .zip(view)
@@ -946,19 +953,39 @@ fn action_for(op: &ElementOp, names: &[String]) -> Option<usize> {
     }
 }
 
+/// Does this open a dialog? By custom its name then ends in "…".
+fn opens_a_dialog(info: &NodeInfo) -> bool {
+    let name = info.name.trim_end();
+    name.ends_with('…') || name.ends_with("...")
+}
+
 /// Whether `obj` offers `op`, as far as can be told without doing it.
-pub async fn offers(conn: &Connection, obj: &ObjRef, op: &ElementOp) -> PlatformResult<bool> {
+/// `gtk3`: its app is made with GTK 3, which runs a dialog inside the
+/// accessibility action that opens it, and answers nothing until the dialog
+/// is closed. A click has no such trouble.
+pub async fn offers(
+    conn: &Connection,
+    obj: &ObjRef,
+    op: &ElementOp,
+    gtk3: bool,
+) -> PlatformResult<bool> {
     if !matches!(op, ElementOp::Press | ElementOp::Open | ElementOp::ShowMenu) {
         return Ok(true);
     }
-    if !read_node(conn, obj, false).await?.has(ACTION) {
+    let info = read_node(conn, obj, false).await?;
+    if !info.has(ACTION) || gtk3 && opens_a_dialog(&info) {
         return Ok(false);
     }
     Ok(action_for(op, &action_names(conn, obj).await?).is_some())
 }
 
-/// Do `op` to `obj`.
-pub async fn perform(conn: &Connection, obj: &ObjRef, op: ElementOp) -> PlatformResult<()> {
+/// Do `op` to `obj`. `gtk3`: as in [`offers`].
+pub async fn perform(
+    conn: &Connection,
+    obj: &ObjRef,
+    op: ElementOp,
+    gtk3: bool,
+) -> PlatformResult<()> {
     let info = read_node(conn, obj, false).await?;
     let (b, p) = (obj.bus.as_str(), obj.path.as_str());
     let refused = |what: &str| PlatformError::Backend(format!("the app refused to {what}"));
@@ -967,6 +994,12 @@ pub async fn perform(conn: &Connection, obj: &ObjRef, op: ElementOp) -> Platform
             if !info.has(ACTION) {
                 return Err(PlatformError::unsupported(
                     "this element has no AT-SPI action; it is clicked in auto or drive mode",
+                ));
+            }
+            if gtk3 && opens_a_dialog(&info) {
+                return Err(PlatformError::unsupported(
+                    "pressed this way it opens a dialog, and the app answers nothing until that \
+                     is closed; it is clicked in auto or drive mode",
                 ));
             }
             let names = action_names(conn, obj).await?;
@@ -1180,16 +1213,19 @@ struct AppInfo {
     /// It is made with GTK 4, which gives positions in the window only.
     /// `None`: it has not said what it is made with.
     gtk4: Option<bool>,
+    gtk3: bool,
 }
 
 impl AppInfo {
     /// Without this answer its positions cannot be told, nor which of its
     /// fields hide what is in them.
     fn gtk4(&self) -> PlatformResult<bool> {
-        self.gtk4.ok_or_else(|| {
-            let name = self.shown.as_ref().unwrap_or(&self.name);
-            PlatformError::Timeout(format!("{name:?} is still starting"))
-        })
+        self.gtk4
+            .ok_or_else(|| PlatformError::Timeout(format!("{} is still starting", self.called())))
+    }
+
+    fn called(&self) -> &str {
+        self.shown.as_ref().unwrap_or(&self.name)
     }
 }
 
@@ -1197,9 +1233,10 @@ impl AppInfo {
 /// never will, and is not a GTK 4 app: those do.
 const SAYS_WITHIN: Duration = Duration::from_secs(10);
 
-fn is_gtk4(toolkit: &str, version: &str) -> bool {
+/// Which GTK an app is made with, if any.
+fn gtk(toolkit: &str, version: &str) -> Option<u32> {
     let major = version.split('.').next().and_then(|v| v.parse().ok());
-    toolkit.eq_ignore_ascii_case("gtk") && major.is_some_and(|m: u32| m >= 4)
+    major.filter(|_| toolkit.eq_ignore_ascii_case("gtk"))
 }
 
 struct Inner {
@@ -1230,6 +1267,17 @@ impl Inner {
         self.conn.get_or_try_init(connect_bus).await.cloned()
     }
 
+    /// A call to the app on `bus` came to `r`. If it did not answer, say
+    /// which app that is, and not which call.
+    fn told<T>(&self, bus: &str, r: PlatformResult<T>) -> PlatformResult<T> {
+        r.map_err(|e| match (e, lock(&self.apps).get(bus)) {
+            (PlatformError::Timeout(_), Some(a)) => {
+                PlatformError::Timeout(format!("{} does not answer", a.called()))
+            }
+            (e, _) => e,
+        })
+    }
+
     async fn app(&self, conn: &Connection, bus: &str) -> AppInfo {
         if let Some(a) = lock(&self.apps).get(bus) {
             return a.clone();
@@ -1253,13 +1301,14 @@ impl Inner {
             };
             tokio::task::spawn_blocking(look).await.ok().flatten()
         };
+        let gtk = gtk(&toolkit.unwrap_or_default(), &version.unwrap_or_default());
         let info = AppInfo {
             pid,
             name,
             shown,
             identity,
-            gtk4: known
-                .then(|| is_gtk4(&toolkit.unwrap_or_default(), &version.unwrap_or_default())),
+            gtk4: known.then_some(gtk >= Some(4)),
+            gtk3: gtk == Some(3),
         };
         // One that is starting is asked again.
         if !known {
@@ -1516,10 +1565,11 @@ impl Inner {
         } else {
             Some(Vec::new())
         };
-        let mut walked = match popups.filter(|_| scope.visible_only) {
-            Some(p) => walk_in_view(&conn, root.clone(), depth, max, gtk4, &p).await?,
-            None => walk(&conn, root.clone(), depth, max, scope.visible_only, gtk4).await?,
+        let walked = match popups.filter(|_| scope.visible_only) {
+            Some(p) => walk_in_view(&conn, root.clone(), depth, max, gtk4, &p).await,
+            None => walk(&conn, root.clone(), depth, max, scope.visible_only, gtk4).await,
         };
+        let mut walked = self.told(&root.bus, walked)?;
         let (_, mut holders) = self.place(&conn, &a, &mut walked).await;
         holders.resize(walked.len(), None);
         layout::unwrap_buttons(&mut walked);
@@ -2090,7 +2140,7 @@ impl PlatformAccessibility for LinuxAccessibility {
             self.bus
                 .run(async move {
                     let conn = inner.conn().await?;
-                    inner.live(&conn, &obj).await
+                    inner.told(&obj.bus, inner.live(&conn, &obj).await)
                 })
                 .await
         })
@@ -2104,7 +2154,8 @@ impl PlatformAccessibility for LinuxAccessibility {
                 .run(async move {
                     let conn = inner.conn().await?;
                     in_scope(&inner, &conn, &obj, scope).await?;
-                    perform(&conn, &obj, op).await
+                    let gtk3 = inner.app(&conn, &obj.bus).await.gtk3;
+                    inner.told(&obj.bus, perform(&conn, &obj, op, gtk3).await)
                 })
                 .await
         })
@@ -2115,7 +2166,11 @@ impl PlatformAccessibility for LinuxAccessibility {
             let obj = self.object(handle)?;
             let (inner, op) = (self.inner.clone(), op.clone());
             self.bus
-                .run(async move { offers(&inner.conn().await?, &obj, &op).await })
+                .run(async move {
+                    let conn = inner.conn().await?;
+                    let gtk3 = inner.app(&conn, &obj.bus).await.gtk3;
+                    inner.told(&obj.bus, offers(&conn, &obj, &op, gtk3).await)
+                })
                 .await
         })
     }

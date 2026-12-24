@@ -97,10 +97,7 @@ pub(super) async fn open(
                 if late || since.elapsed() >= TOLD_WITHIN {
                     return match keyboard {
                         None => Ok(inner.context_of(window).await),
-                        Some(other) => Err(PlatformError::Backend(format!(
-                            "{other} keeps the keyboard, as an app with an open menu does: \
-                             close it first (Escape)"
-                        ))),
+                        Some(other) => Err(PlatformError::KeyboardHeld(other)),
                     };
                 }
                 until = deadline.min(since + TOLD_WITHIN);
