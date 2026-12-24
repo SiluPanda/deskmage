@@ -545,6 +545,27 @@ async fn a_file_changed_on_disk_is_read_again_and_refused() {
     assert!(store.verify(&m).iter().all(|(_, r)| r.is_ok()));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_model_in_a_folder_that_is_only_read_is_ready() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let real = vec![7u8; 64];
+    let m = test_model(&[("model.gguf", &real)]);
+    let store = ModelStore::new(dir.path());
+    let folder = store.path(&m, &m.files[0]);
+    let folder = folder.parent().unwrap();
+    std::fs::create_dir_all(folder).unwrap();
+    std::fs::write(folder.join("model.gguf"), &real).unwrap();
+    let may = |mode| {
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    may(0o555);
+    let paths = store.ready(&m);
+    may(0o755);
+    assert_eq!(paths.unwrap(), [folder.join("model.gguf")]);
+}
+
 #[tokio::test]
 async fn a_pull_needs_the_disk_space_first_and_a_safe_source() {
     let dir = tempfile::tempdir().unwrap();

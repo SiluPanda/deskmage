@@ -246,7 +246,9 @@ impl ModelStore {
             paths.push(self.path(m, f));
         }
         if changed {
-            self.write_seen(m, &seen)?;
+            // In a folder that someone else set up for everyone, it cannot
+            // be written: the files are read again the next time.
+            let _ = self.write_seen(m, &seen);
         }
         Ok(paths)
     }

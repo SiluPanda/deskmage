@@ -1,0 +1,386 @@
+//! A task in words, for the person who asked for it: each step as it is
+//! done, and how it ended. `deskmage task` prints this in a terminal (a
+//! program gets the report as JSON), and the command bar says how it ended
+//! in the same words.
+
+use std::io::{self, Write};
+
+use deskmage_brain::planner::compact;
+use deskmage_brain::task::{Progress, TaskOutcome, TaskReport, is_verdict};
+use deskmage_core::platform::PlatformError;
+use deskmage_core::runner::{BatchEvent, StepError, StepOutcome, StepReport};
+use deskmage_core::snapshot::TokenError;
+
+use crate::demo::Style;
+
+/// The model's own last line, where it says it is done.
+pub fn own_words(report: &TaskReport) -> Option<&str> {
+    match &report.outcome {
+        TaskOutcome::Done { summary } if !replayed(report) => {
+            Some(summary.trim()).filter(|s| !s.is_empty())
+        }
+        _ => None,
+    }
+}
+
+/// Whether a playbook did all of it.
+fn replayed(report: &TaskReport) -> bool {
+    report.playbook.is_some() && report.turns.is_empty()
+}
+
+/// How the task ended. `no_planner` is why there was none, if so.
+pub fn ending(report: &TaskReport, no_planner: Option<&str>) -> String {
+    match &report.outcome {
+        TaskOutcome::Done { .. } => match (&report.playbook, own_words(report)) {
+            (_, Some(said)) => said.to_string(),
+            (Some(p), None) if replayed(report) => format!("done by playbook {}", p.name),
+            _ => "done".into(),
+        },
+        TaskOutcome::Unconfirmed { summary, .. } => format!(
+            "please check. The model says “{}”, but the screen does not show it.",
+            summary.trim()
+        ),
+        TaskOutcome::NeedsUser { question } => question.trim().to_string(),
+        TaskOutcome::Denied { .. } => "stopped where you declined a step".into(),
+        TaskOutcome::Stopped { .. } => "stopped".into(),
+        TaskOutcome::Refused { .. } => "the model declined to do it".into(),
+        TaskOutcome::GaveUp { reason }
+        | TaskOutcome::Stuck { reason }
+        | TaskOutcome::Failed { error: reason } => match no_planner {
+            // Nothing was tried: say what is missing.
+            Some(why) if report.playbook.is_none() => why.to_string(),
+            _ => reason.clone(),
+        },
+    }
+}
+
+/// The longest error shown after a step.
+const ERROR: usize = 200;
+
+/// Why a step failed, in words for a person. A client gets the exact ones.
+fn why(e: &StepError) -> String {
+    match e {
+        StepError::NoSuchApp { .. } => "there is no such app here".into(),
+        StepError::Ambiguous { count, .. } => format!("{count} things here are called that"),
+        StepError::NotFound(_)
+        | StepError::LabelMismatch { .. }
+        | StepError::Token(TokenError::UnknownIndex { .. })
+        | StepError::Platform(PlatformError::NotFound(_)) => "it is not there".into(),
+        StepError::Token(_)
+        | StepError::Shifted(_)
+        | StepError::ChangedDuringConfirmation
+        | StepError::Platform(PlatformError::ElementGone) => "the screen changed".into(),
+        StepError::Disabled => "it is disabled".into(),
+        StepError::Timeout { .. } => "it took too long".into(),
+        e => {
+            let e = e.to_string();
+            match e.char_indices().nth(ERROR) {
+                Some((cut, _)) => format!("{}…", &e[..cut]),
+                None => e,
+            }
+        }
+    }
+}
+
+/// Tells a task to `out` as it goes.
+pub struct Teller<W> {
+    out: W,
+    style: Style,
+    /// "Thinking…" is on the last line, and the next line replaces it.
+    passing: bool,
+    /// The steps done.
+    steps: usize,
+}
+
+impl<W: Write> Teller<W> {
+    pub fn new(out: W, style: Style) -> Self {
+        Teller {
+            out,
+            style,
+            passing: false,
+            steps: 0,
+        }
+    }
+
+    fn line(&mut self, s: &str) -> io::Result<()> {
+        self.clear()?;
+        writeln!(self.out, "{s}")
+    }
+
+    fn clear(&mut self) -> io::Result<()> {
+        if std::mem::take(&mut self.passing) {
+            write!(self.out, "\r\x1b[K")?;
+        }
+        Ok(())
+    }
+
+    /// Something that is over with the next line. Nothing, where a line
+    /// cannot be taken back.
+    fn passing(&mut self, s: &str) -> io::Result<()> {
+        self.clear()?;
+        if self.style.escapes() {
+            write!(self.out, "  {}", self.style.dim(s))?;
+            self.out.flush()?;
+            self.passing = true;
+        }
+        Ok(())
+    }
+
+    /// What the task is doing, besides the steps. `loading`: the planner
+    /// has its model to load first.
+    pub fn progress(&mut self, p: &Progress, loading: bool) -> io::Result<()> {
+        match p {
+            Progress::Playbook { name } => self.line(&format!("  Repeating playbook {name}")),
+            Progress::Planning { .. } if loading => self.passing("Loading the model…"),
+            Progress::Planning { .. } => self.passing("Thinking…"),
+            Progress::Note { text } if compact::aside(text) || is_verdict(text) => Ok(()),
+            Progress::Note { text } => {
+                let said = self.style.dim(text.trim());
+                self.line(&format!("  {said}"))
+            }
+            Progress::Checking => self.passing("Checking that it is done…"),
+            Progress::Advising { why } => self.line(&format!("  Asking for advice: {why}")),
+            Progress::Saved { name, .. } => self.line(&format!(
+                "  Kept as playbook {name}: the next time needs no model"
+            )),
+        }
+    }
+
+    /// A step, or what holds one up.
+    pub fn event(&mut self, e: &BatchEvent) -> io::Result<()> {
+        match e {
+            BatchEvent::Step(s) => self.step(s),
+            BatchEvent::ConfirmPending {
+                summary, reason, ..
+            } => {
+                let ask = self.style.bold(&format!("{summary}?"));
+                self.line(&format!("  ! {ask} ({reason})"))?;
+                self.line("    The red card on your screen waits for your answer.")
+            }
+            BatchEvent::Yielded { .. } => {
+                self.line("  ! You took the mouse. Click the pill on your screen to go on.")
+            }
+            BatchEvent::ConfirmResolved { .. } | BatchEvent::Resumed { .. } => Ok(()),
+        }
+    }
+
+    fn step(&mut self, s: &StepReport) -> io::Result<()> {
+        let quiet = matches!(s.op, "wait_for" | "expect" | "observe" | "highlight");
+        let what = &s.doing;
+        let why = match &s.outcome {
+            StepOutcome::Done | StepOutcome::WouldRun if quiet => return Ok(()),
+            StepOutcome::Done | StepOutcome::WouldRun => {
+                self.steps += 1;
+                let mark = self.style.good("✓");
+                return self.line(&format!("  {mark} {what}"));
+            }
+            StepOutcome::Failed { error } => why(error),
+            StepOutcome::Denied => "you said no".into(),
+            StepOutcome::Aborted => "stopped".into(),
+        };
+        let mark = self.style.bad("✗");
+        self.line(&format!("  {mark} {what}: {why}"))
+    }
+
+    /// How it ended.
+    pub fn ended(&mut self, report: &TaskReport, no_planner: Option<&str>) -> io::Result<()> {
+        let end = ending(report, no_planner);
+        let said = match &report.outcome {
+            TaskOutcome::Done { .. } => self.style.bold(&sentence(&end)),
+            TaskOutcome::NeedsUser { .. } => sentence(&end),
+            TaskOutcome::Unconfirmed { .. }
+            | TaskOutcome::Stopped { .. }
+            | TaskOutcome::Denied { .. } => self.style.bold(&sentence(&end)),
+            _ => format!("{} {end}", self.style.bad("Not done:")),
+        };
+        let took = format!(
+            "({} step{}, {:.1} s)",
+            self.steps,
+            if self.steps == 1 { "" } else { "s" },
+            report.elapsed.as_secs_f64()
+        );
+        let took = self.style.dim(&took);
+        self.line(&format!("{said} {took}"))
+    }
+
+    /// The question is on its way to the user, who will type on the next
+    /// line.
+    pub fn asking(&mut self) -> io::Result<()> {
+        self.clear()
+    }
+}
+
+/// `s` as a sentence of its own.
+fn sentence(s: &str) -> String {
+    let mut chars = s.trim().chars();
+    let mut out: String = match chars.next() {
+        Some(c) => c.to_uppercase().chain(chars).collect(),
+        None => return String::new(),
+    };
+    if !out.ends_with(['.', '!', '?', '…', '”']) {
+        out.push('.');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use deskmage_brain::task::TaskUsage;
+    use deskmage_core::runner::StepError;
+
+    use super::*;
+
+    fn step(op: &'static str, doing: &str, outcome: StepOutcome) -> BatchEvent {
+        BatchEvent::Step(StepReport {
+            index: 0,
+            op,
+            tier: None,
+            reason: String::new(),
+            outcome,
+            elapsed_us: 0,
+            detail: None,
+            aim: None,
+            output: None,
+            risk: None,
+            acted_on: None,
+            dropped_on: None,
+            doing: doing.into(),
+        })
+    }
+
+    fn report(outcome: TaskOutcome) -> TaskReport {
+        TaskReport {
+            request: "add Anna to my contacts".into(),
+            outcome,
+            playbook: None,
+            turns: Vec::new(),
+            checks: Vec::new(),
+            advice: Vec::new(),
+            saved: None,
+            usage: TaskUsage::default(),
+            elapsed: Duration::from_millis(8240),
+        }
+    }
+
+    fn told(style: Style, tell: impl FnOnce(&mut Teller<&mut Vec<u8>>)) -> String {
+        let mut out = Vec::new();
+        tell(&mut Teller::new(&mut out, style));
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn a_person_reads_each_step_and_how_it_ended() {
+        let said = told(Style::plain(), |t| {
+            t.progress(&Progress::Planning { turn: 1 }, true).unwrap();
+            t.event(&step("open_app", "Opening Contacts", StepOutcome::Done))
+                .unwrap();
+            // Waiting is not worth a line, if it went well.
+            t.event(&step("wait_for", "Waiting", StepOutcome::Done))
+                .unwrap();
+            t.progress(&Progress::Planning { turn: 2 }, false).unwrap();
+            let error = StepError::NotFound("Add".into());
+            t.event(&step(
+                "press",
+                "Pressing “Add”",
+                StepOutcome::Failed { error },
+            ))
+            .unwrap();
+            t.event(&BatchEvent::ConfirmPending {
+                request_id: 1,
+                step: 0,
+                summary: "Press “Delete” in Contacts".into(),
+                reason: "it deletes something".into(),
+            })
+            .unwrap();
+            t.event(&step("press", "Pressing “Delete”", StepOutcome::Denied))
+                .unwrap();
+            // What the model says at the end is told once, by the ending.
+            let text = "Done: Anna is in your contacts".into();
+            t.progress(&Progress::Note { text }, false).unwrap();
+            t.ended(
+                &report(TaskOutcome::Done {
+                    summary: "Anna is in your contacts".into(),
+                }),
+                None,
+            )
+            .unwrap();
+        });
+        let lines: Vec<&str> = said.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                "  ✓ Opening Contacts",
+                "  ✗ Pressing “Add”: it is not there",
+                "  ! Press “Delete” in Contacts? (it deletes something)",
+                "    The red card on your screen waits for your answer.",
+                "  ✗ Pressing “Delete”: you said no",
+                "Anna is in your contacts. (1 step, 8.2 s)",
+            ]
+        );
+    }
+
+    #[test]
+    fn thinking_goes_away_when_something_is_done() {
+        let said = told(Style::colored(), |t| {
+            t.progress(&Progress::Planning { turn: 1 }, false).unwrap();
+            t.event(&step("press", "Pressing “OK”", StepOutcome::Done))
+                .unwrap();
+        });
+        assert_eq!(
+            said,
+            "  \x1b[2mThinking…\x1b[0m\r\x1b[K  \x1b[32m✓\x1b[0m Pressing “OK”\n"
+        );
+    }
+
+    #[test]
+    fn what_did_not_go_well_says_why() {
+        let end = |outcome, no_planner| {
+            told(Style::plain(), |t| {
+                t.ended(&report(outcome), no_planner).unwrap();
+            })
+        };
+        let gave_up = || TaskOutcome::GaveUp {
+            reason: "no playbook matches".into(),
+        };
+        assert_eq!(
+            end(gave_up(), None),
+            "Not done: no playbook matches (0 steps, 8.2 s)\n"
+        );
+        // Without a planner nothing was tried: it says how to get one.
+        assert_eq!(
+            end(gave_up(), Some("that needs a planning model.")),
+            "Not done: that needs a planning model. (0 steps, 8.2 s)\n"
+        );
+        let question = "Which Anna do you mean?".into();
+        assert_eq!(
+            end(TaskOutcome::NeedsUser { question }, None),
+            "Which Anna do you mean? (0 steps, 8.2 s)\n"
+        );
+        assert_eq!(
+            end(TaskOutcome::Denied { turn: 1, step: 0 }, None),
+            "Stopped where you declined a step. (0 steps, 8.2 s)\n"
+        );
+        let summary = String::new();
+        assert_eq!(
+            end(TaskOutcome::Done { summary }, None),
+            "Done. (0 steps, 8.2 s)\n"
+        );
+    }
+
+    #[test]
+    fn a_long_error_is_cut() {
+        let error = StepError::Tool("é".repeat(500));
+        let said = told(Style::plain(), |t| {
+            t.event(&step(
+                "tool",
+                "Using the shell tool",
+                StepOutcome::Failed { error },
+            ))
+            .unwrap();
+        });
+        assert!(said.starts_with("  ✗ Using the shell tool: é") && said.ends_with("é…\n"));
+        assert!(said.chars().count() < ERROR + 40, "{said}");
+    }
+}

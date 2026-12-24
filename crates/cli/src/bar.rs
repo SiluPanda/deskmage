@@ -24,6 +24,8 @@ use deskmage_core::playbook::PlaybookStore;
 use deskmage_core::runner::Engine;
 use tokio::sync::mpsc;
 
+use crate::told::{ending, own_words};
+
 /// What the pill says while everything is stopped, until the user resumes.
 pub const STOPPED: &str = "Stopped. Choose Resume in the menu bar to continue.";
 
@@ -339,29 +341,12 @@ impl Bar {
     }
 
     fn ended(&self, typed: &Typed, report: &TaskReport, no_planner: Option<&str>) {
-        let about = |what: &str| about(&typed.text, what);
         let line = match &report.outcome {
-            TaskOutcome::Done { summary } => match &report.playbook {
-                Some(p) if report.turns.is_empty() => {
-                    about(&format!("done by playbook {}", p.name))
-                }
-                _ if summary.trim().is_empty() => about("done"),
-                _ => summary.trim().to_string(),
-            },
-            TaskOutcome::Unconfirmed { summary, .. } => about(&format!(
-                "please check. The model says “{}”, but the screen does not show it.",
-                summary.trim()
-            )),
             TaskOutcome::NeedsUser { question } => return self.ask(typed, question),
-            TaskOutcome::Denied { .. } => about("stopped where you declined a step"),
             TaskOutcome::Stopped { .. } => return self.stopped(),
-            TaskOutcome::Refused { .. } => about("the model declined to do it"),
-            TaskOutcome::GaveUp { reason }
-            | TaskOutcome::Stuck { reason }
-            | TaskOutcome::Failed { error: reason } => match no_planner {
-                // Nothing was tried: say what is missing.
-                Some(why) if report.playbook.is_none() => about(why),
-                _ => about(reason),
+            _ => match own_words(report) {
+                Some(said) => said.to_string(),
+                None => about(&typed.text, &ending(report, no_planner)),
             },
         };
         self.view.pill(PillMode::Idle, &line);

@@ -413,15 +413,10 @@ pub fn local_planner(
     let paths = store.ready(m).map_err(|e| e.to_string())?;
     let weights = path_of(m, &paths, FileRole::Model)?;
     let program = llama_server(store, m, program)?;
-    let mut spec = ServerSpec::llama_text(program.clone(), &weights, CONTEXT).named(m.id);
+    let mut spec = ServerSpec::llama_text(program, &weights, CONTEXT).named(m.id);
     if m.file(FileRole::Adapter).is_some() {
         spec = spec.with_adapter(&path_of(m, &paths, FileRole::Adapter)?);
     }
-    eprintln!(
-        "deskmage: planning with {} on this computer ({})",
-        m.id,
-        program.display()
-    );
     Ok(LocalPlanner::new(m.id, spec))
 }
 

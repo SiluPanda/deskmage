@@ -193,3 +193,5 @@ how we treat each other.
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
 [MIT license](LICENSE-MIT), at your option.
 
+This software is based in part on the work of the Independent JPEG Group: see
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

@@ -35,6 +35,7 @@ mod retry;
 pub mod session;
 pub mod signals;
 pub mod task;
+pub mod told;
 pub mod voice;
 
 use deskmage_core::action::ExecMode;

@@ -369,6 +369,11 @@ pub struct StepReport {
     /// Where a drag dropped.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dropped_on: Option<Box<ActedOn>>,
+    /// The step in words, as the pill says it ("Pressing “Save”"): for a
+    /// person who watches, and not for a client. If its target was not
+    /// found, it goes by what the target was said to be called.
+    #[serde(skip)]
+    pub doing: String,
 }
 
 /// Whether `app` is the one named: its name or bundle id, in any case.
@@ -830,6 +835,8 @@ struct Run {
     /// What the current step acts on, for its report.
     acted_on: Option<Box<ActedOn>>,
     dropped_on: Option<Box<ActedOn>>,
+    /// What the pill says about the current step, for its report.
+    doing: String,
     /// The current step did nothing yet and is to start over: the field it
     /// types into was replaced, or the focus moved.
     again: bool,
@@ -1281,7 +1288,8 @@ impl Engine {
     }
 
     /// Say on the pill what is being done.
-    fn say(&self, run: &Run, action: &Action, target: Option<&LiveElement>) {
+    fn say(&self, run: &mut Run, action: &Action, target: Option<&LiveElement>) {
+        run.doing = doing(action, target);
         self.overlay(
             run,
             OverlayCommand::Pill {
@@ -1290,7 +1298,7 @@ impl Engine {
                 } else {
                     PillMode::Act
                 },
-                text: doing(action, target),
+                text: run.doing.clone(),
             },
         );
     }
@@ -3205,6 +3213,10 @@ impl Engine {
                       reason: String,
                       outcome: StepOutcome,
                       detail: Option<String>| {
+            if run.doing.is_empty() {
+                let asked = action.target().and_then(|t| t.label.as_deref());
+                run.doing = doing_to(action, asked);
+            }
             let rep = StepReport {
                 index,
                 op: action.op_name(),
@@ -3218,6 +3230,7 @@ impl Engine {
                 risk: run.risk.take(),
                 acted_on: run.acted_on.take(),
                 dropped_on: run.dropped_on.take(),
+                doing: std::mem::take(&mut run.doing),
             };
             run.emit(BatchEvent::Step(rep.clone()));
             run.steps.push(rep);
@@ -3255,6 +3268,7 @@ impl Engine {
         run.risk = None;
         run.acted_on = None;
         run.dropped_on = None;
+        run.doing.clear();
         if run.cancel.is_cancelled() {
             let cause = self.abort_cause(run);
             return stop_with(
@@ -3946,6 +3960,7 @@ impl Engine {
             risk: None,
             acted_on: None,
             dropped_on: None,
+            doing: String::new(),
         };
         let _guard = ActiveGuard::new(self);
         self.router
@@ -4205,8 +4220,13 @@ const WORKING: &str = "Working…";
 /// the text typed or set, which can be a secret, nor more of a URL than
 /// its host.
 fn doing(action: &Action, target: Option<&LiveElement>) -> String {
-    let name = target
-        .map(|t| t.label.split_whitespace().collect::<Vec<_>>().join(" "))
+    doing_to(action, target.map(|t| t.label.as_str()))
+}
+
+/// The same, to what is called `name`.
+fn doing_to(action: &Action, name: Option<&str>) -> String {
+    let name = name
+        .map(|n| n.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|l| !l.is_empty())
         .map(|l| format!(" “{}”", truncate(&l, 40)))
         .unwrap_or_default();
@@ -4393,6 +4413,8 @@ mod doing_tests {
         // Without a name there is nothing to quote.
         t.label = "  ".into();
         assert_eq!(doing(&press, Some(&t)), "Pressing");
+        // What was not found goes by the name it was asked for by.
+        assert_eq!(doing_to(&press, Some("Send")), "Pressing “Send”");
     }
 }
 

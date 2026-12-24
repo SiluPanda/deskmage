@@ -12,7 +12,9 @@ All notable changes to `deskmage` are documented in this file.
   Apple's on-device recognition, and runs as if you had typed it. The microphone is on
   only while you hold the keys. It needs the app, which macOS asks for the Microphone and
   Speech Recognition permissions once.
-- `deskmage task` asks its question in the terminal too, and goes on with your answer.
+- `deskmage task` names each step in the terminal, as it is done, and says how it ended. The
+  report as JSON is for scripts now (the output of a pipe), and for `--json`. It asks its
+  question in the terminal too, and goes on with your answer.
 - `--planner local`: a model that deskmage runs itself. It loads when it is needed, and is
   unloaded after ten quiet minutes.
 - **A model of our own, `deskmage-e2b`.** `deskmage models pull` gets Google's Gemma 4 E2B

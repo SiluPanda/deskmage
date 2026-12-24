@@ -143,6 +143,19 @@ the default once it is there), `ollama`, `compat` (any OpenAI-compatible server)
 Small models do better with `--planner-prompt compact`: a short prompt, and one step per
 line.
 
+In a terminal, each step is named as it is done:
+
+```
+$ deskmage task "find my Q4 revenue deck note"
+  ✓ Going to “Search”
+  ✓ Typing
+  ✓ Pressing “Q4 revenue deck”
+Found your Q4 revenue deck note. (3 steps, 2.1 s)
+```
+
+A script gets the whole report as JSON instead, or anyone with `--json`: each step, how
+risky it was, what the planner said, and how the task ended.
+
 If something is missing, `deskmage task` asks in the terminal and goes on with your
 answer.
 

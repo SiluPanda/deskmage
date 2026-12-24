@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -263,6 +263,10 @@ struct TaskArgs {
     /// Send the planner the accessibility outline only, no screenshots.
     #[arg(long)]
     no_screenshots: bool,
+    /// Print the whole report as JSON. So it is, too, when the output is
+    /// not a terminal.
+    #[arg(long)]
+    json: bool,
     #[command(flatten)]
     planner: PlannerArg,
     #[command(flatten)]
@@ -833,7 +837,6 @@ fn main() -> ExitCode {
 fn run(cmd: Cmd) -> Result<ExitCode, String> {
     match cmd {
         Cmd::Demo { acts, no_input } => {
-            use std::io::IsTerminal;
             let asks =
                 !no_input && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
             let human: Arc<dyn demo::Human> = if asks {
@@ -1544,6 +1547,8 @@ fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
     use deskmage_brain::advisor::Advisor;
     use deskmage_brain::task::{Task, TaskConfig, TaskOutcome, with_answer};
     use deskmage_brain::voice::JpegOptions;
+    use deskmage_cli::demo::Style;
+    use deskmage_cli::told::Teller;
 
     let mode = t
         .mode
@@ -1582,6 +1587,10 @@ fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
         record: t.record,
         ..TaskConfig::default()
     };
+    // A person at a terminal reads how it goes. A program gets JSON.
+    let person = !t.json && std::io::stdout().is_terminal();
+    let no_planner = no_planner.map(Arc::<str>::from);
+    let why_none = no_planner.clone();
     let mut request = t.request;
     let work =
         move |engine: Arc<deskmage_core::runner::Engine>, stop: TaskStop| -> SessionFuture<_> {
@@ -1589,9 +1598,29 @@ fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
                 let advisor = advisor.map(|p| Advisor::new(p, &cfg.escalation));
                 loop {
                     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                    let (steps, mut step) = tokio::sync::mpsc::unbounded_channel();
+                    let loads = planner.clone();
                     let printer = tokio::spawn(async move {
-                        while let Some(p) = rx.recv().await {
-                            eprintln!("deskmage: {}", task::progress_line(&p));
+                        let mut teller =
+                            person.then(|| Teller::new(std::io::stdout(), Style::detect()));
+                        loop {
+                            tokio::select! {
+                                // The steps of a turn come before the next turn.
+                                biased;
+                                Some(e) = step.recv() => {
+                                    if let Some(t) = &mut teller {
+                                        let _ = t.event(&e);
+                                    }
+                                }
+                                Some(p) = rx.recv() => match &mut teller {
+                                    Some(t) => {
+                                        let loading = loads.as_ref().is_some_and(|p| !p.ready());
+                                        let _ = t.progress(&p, loading);
+                                    }
+                                    None => eprintln!("deskmage: {}", task::progress_line(&p)),
+                                },
+                                else => return teller,
+                            }
                         }
                     });
                     let report = Task {
@@ -1603,15 +1632,18 @@ fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
                         config: &cfg,
                         secrets: &secrets,
                         progress: Some(tx),
-                        events: None,
+                        events: Some(steps),
                         stop: stop.clone(),
                     }
                     .run(&request)
                     .await;
-                    let _ = printer.await;
+                    let mut teller = printer.await.ok().flatten();
                     // A question is asked here and now, if someone is here.
                     let answer = match &report.outcome {
                         TaskOutcome::NeedsUser { question } if task::can_ask() => {
+                            if let Some(t) = &mut teller {
+                                let _ = t.asking();
+                            }
                             let typed = task::ask(question, &stop).await;
                             typed.map(|a| with_answer(&request, question, &a))
                         }
@@ -1619,7 +1651,12 @@ fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
                     };
                     match answer {
                         Some(next) => request = next,
-                        None => return Ok(report),
+                        None => {
+                            if let Some(t) = &mut teller {
+                                let _ = t.ended(&report, why_none.as_deref());
+                            }
+                            return Ok(report);
+                        }
                     }
                 }
             })
@@ -1629,6 +1666,9 @@ fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
     } else {
         native_session(&t.native, parts, work)?
     };
+    if person {
+        return Ok(ExitCode::from(task::exit_code(&report)));
+    }
     println!(
         "{}",
         serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?

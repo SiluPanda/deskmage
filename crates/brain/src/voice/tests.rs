@@ -134,6 +134,7 @@ fn result(status: BatchStatus) -> BatchResult {
             risk: None,
             acted_on: None,
             dropped_on: None,
+            doing: "Pressing “Send”".into(),
         }],
         generation: 3,
         delta: None,

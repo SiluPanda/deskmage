@@ -39,6 +39,7 @@ fn report(index: usize, a: &Action, on: Option<ActedOn>) -> StepReport {
         risk: None,
         acted_on: on.map(Box::new),
         dropped_on: None,
+        doing: String::new(),
     }
 }
 

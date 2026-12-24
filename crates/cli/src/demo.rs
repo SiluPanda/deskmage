@@ -158,6 +158,17 @@ impl Style {
         Style { color: false }
     }
 
+    /// With colors, whatever the output is.
+    #[cfg(test)]
+    pub(crate) fn colored() -> Self {
+        Style { color: true }
+    }
+
+    /// Whether what it writes to knows escapes, and so can take a line back.
+    pub(crate) fn escapes(self) -> bool {
+        self.color
+    }
+
     fn paint(self, code: &str, s: &str) -> String {
         if self.color {
             format!("\x1b[{code}m{s}\x1b[0m")
@@ -166,19 +177,19 @@ impl Style {
         }
     }
 
-    fn bold(self, s: &str) -> String {
+    pub(crate) fn bold(self, s: &str) -> String {
         self.paint("1", s)
     }
 
-    fn dim(self, s: &str) -> String {
+    pub(crate) fn dim(self, s: &str) -> String {
         self.paint("2", s)
     }
 
-    fn good(self, s: &str) -> String {
+    pub(crate) fn good(self, s: &str) -> String {
         self.paint("32", s)
     }
 
-    fn bad(self, s: &str) -> String {
+    pub(crate) fn bad(self, s: &str) -> String {
         self.paint("31", s)
     }
 
