@@ -136,6 +136,11 @@ impl TaskStop {
         self.batch.clone()
     }
 
+    /// Once it is stopped.
+    pub async fn wait(&self) {
+        Self::stopped(&mut self.tx.subscribe()).await;
+    }
+
     async fn stopped(rx: &mut watch::Receiver<Option<AbortCause>>) {
         let _ = rx.wait_for(Option::is_some).await;
     }

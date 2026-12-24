@@ -1,11 +1,12 @@
 //! `deskmage task`: a request in words, down the cascade (a playbook,
 //! else the planner, its "done" checked, an advisor when it is stuck).
 
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use deskmage_brain::planner::{Planner, anthropic, compact, compat, gemini, ollama, openai};
-use deskmage_brain::task::{Progress, TaskOutcome, TaskReport};
+use deskmage_brain::task::{Progress, TaskOutcome, TaskReport, TaskStop};
 use deskmage_core::playbook::Args;
 use deskmage_core::secret::{Provider, Secret};
 
@@ -200,6 +201,31 @@ pub fn progress_line(p: &Progress) -> String {
         Progress::Advising { why } => format!("asking the advisor: {why}"),
         Progress::Saved { name, version } => format!("kept as playbook {name} (v{version})"),
     }
+}
+
+/// Whether there is someone at a terminal to ask.
+pub fn can_ask() -> bool {
+    std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+}
+
+/// Put `question` to the user in the terminal: what they type, if anything
+/// before `stop`.
+pub async fn ask(question: &str, stop: &TaskStop) -> Option<String> {
+    eprint!("deskmage: {question}\n> ");
+    let (tx, typed) = tokio::sync::oneshot::channel();
+    // A thread of its own: one of the runtime's would keep the process
+    // from ending until something is typed.
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let read = std::io::stdin().read_line(&mut line);
+        let _ = tx.send(read.map(|_| line).unwrap_or_default());
+    });
+    let line = tokio::select! {
+        line = typed => line.unwrap_or_default(),
+        () = stop.wait() => String::new(),
+    };
+    let line = line.trim();
+    (!line.is_empty()).then(|| line.to_string())
 }
 
 /// The exit code for a task: 0 done, 2 the user is needed, 1 otherwise.

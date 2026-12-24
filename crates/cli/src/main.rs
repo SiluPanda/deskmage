@@ -1533,7 +1533,7 @@ fn playbook_cmd(cmd: PlaybookCmd) -> Result<ExitCode, String> {
 
 fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
     use deskmage_brain::advisor::Advisor;
-    use deskmage_brain::task::{Task, TaskConfig, TaskOutcome};
+    use deskmage_brain::task::{Task, TaskConfig, TaskOutcome, with_answer};
     use deskmage_brain::voice::JpegOptions;
 
     let mode = t
@@ -1573,33 +1573,46 @@ fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
         record: t.record,
         ..TaskConfig::default()
     };
-    let request = t.request;
+    let mut request = t.request;
     let work =
         move |engine: Arc<deskmage_core::runner::Engine>, stop: TaskStop| -> SessionFuture<_> {
             Box::pin(async move {
-                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-                let printer = tokio::spawn(async move {
-                    while let Some(p) = rx.recv().await {
-                        eprintln!("deskmage: {}", task::progress_line(&p));
-                    }
-                });
                 let advisor = advisor.map(|p| Advisor::new(p, &cfg.escalation));
-                let report = Task {
-                    engine: &engine,
-                    planner: planner.as_deref(),
-                    gate: gate.as_ref(),
-                    advisor: advisor.as_ref(),
-                    store: store.as_ref(),
-                    config: &cfg,
-                    secrets: &secrets,
-                    progress: Some(tx),
-                    events: None,
-                    stop,
+                loop {
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                    let printer = tokio::spawn(async move {
+                        while let Some(p) = rx.recv().await {
+                            eprintln!("deskmage: {}", task::progress_line(&p));
+                        }
+                    });
+                    let report = Task {
+                        engine: &engine,
+                        planner: planner.as_deref(),
+                        gate: gate.as_ref(),
+                        advisor: advisor.as_ref(),
+                        store: store.as_ref(),
+                        config: &cfg,
+                        secrets: &secrets,
+                        progress: Some(tx),
+                        events: None,
+                        stop: stop.clone(),
+                    }
+                    .run(&request)
+                    .await;
+                    let _ = printer.await;
+                    // A question is asked here and now, if someone is here.
+                    let answer = match &report.outcome {
+                        TaskOutcome::NeedsUser { question } if task::can_ask() => {
+                            let typed = task::ask(question, &stop).await;
+                            typed.map(|a| with_answer(&request, question, &a))
+                        }
+                        _ => None,
+                    };
+                    match answer {
+                        Some(next) => request = next,
+                        None => return Ok(report),
+                    }
                 }
-                .run(&request)
-                .await;
-                let _ = printer.await;
-                Ok(report)
             })
         };
     let report = if t.sim {
@@ -1612,7 +1625,10 @@ fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
         serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
     );
     match &report.outcome {
-        TaskOutcome::NeedsUser { question } => eprintln!("deskmage: {question}"),
+        // (Asked already, where it could be.)
+        TaskOutcome::NeedsUser { question } if !task::can_ask() => {
+            eprintln!("deskmage: {question}");
+        }
         TaskOutcome::Done { summary } if !summary.is_empty() => eprintln!("deskmage: {summary}"),
         TaskOutcome::GaveUp { .. } => {
             if let Some(why) = no_planner {
