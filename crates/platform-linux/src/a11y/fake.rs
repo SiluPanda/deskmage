@@ -37,6 +37,8 @@ pub struct Node {
     pub draws: Option<char>,
     pub actions: Vec<&'static str>,
     pub value: f64,
+    /// The least and the greatest value. The same: it does not say.
+    pub range: (f64, f64),
     pub caret: i32,
     pub labelled_by: Option<Key>,
     pub attributes: HashMap<String, String>,
@@ -507,6 +509,16 @@ impl Value {
     #[zbus(property(emits_changed_signal = "false"))]
     fn current_value(&self, #[zbus(header)] h: Option<Header<'_>>) -> fdo::Result<f64> {
         on(&self.0, prop_key(h), VALUE, |d, k| Ok(d.nodes[k].value))
+    }
+
+    #[zbus(property(emits_changed_signal = "const"))]
+    fn minimum_value(&self, #[zbus(header)] h: Option<Header<'_>>) -> fdo::Result<f64> {
+        on(&self.0, prop_key(h), VALUE, |d, k| Ok(d.nodes[k].range.0))
+    }
+
+    #[zbus(property(emits_changed_signal = "const"))]
+    fn maximum_value(&self, #[zbus(header)] h: Option<Header<'_>>) -> fdo::Result<f64> {
+        on(&self.0, prop_key(h), VALUE, |d, k| Ok(d.nodes[k].range.1))
     }
 
     #[zbus(property)]

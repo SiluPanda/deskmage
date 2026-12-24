@@ -381,6 +381,47 @@ async fn presses_values_text_and_focus_reach_the_app() {
 }
 
 #[tokio::test]
+async fn a_number_box_is_set_by_its_number() {
+    let desk = desktop();
+    let mut minute = Node::new(role::SPIN_BUTTON, "Minute")
+        .at(180, 400, 40, 24)
+        .text("05")
+        .with(EDITABLE_TEXT)
+        .with(VALUE);
+    (minute.value, minute.range) = (5.0, (0.0, 59.0));
+    minute.caret = 0;
+    desk.lock().unwrap().add(APP, &p(40), &p(2), minute);
+    let (ax, _server) = backend(&desk, None);
+    let s = ax.snapshot(&visible()).await.unwrap().remove(0);
+    let minute = find(&s, "Minute").handle;
+    let set = async |v: &str| ax.perform(minute, ElementOp::SetValue(v.into())).await;
+    set("30").await.unwrap();
+    set("07").await.unwrap();
+    // The planner hears what the box takes.
+    for wrong in ["07:30", "60", "-1", "half past"] {
+        let e = set(wrong).await.unwrap_err().to_string();
+        let want = format!("this box takes a number from 0 to 59, not {wrong:?}");
+        assert!(e.ends_with(&want), "{e}");
+    }
+    // Emptied and typed into.
+    set("").await.unwrap();
+    ax.perform(minute, ElementOp::InsertText("45".into()))
+        .await
+        .unwrap();
+    let m = p(40);
+    assert_eq!(
+        desk.lock().unwrap().log,
+        [
+            format!("CurrentValue {m} 30"),
+            format!("CurrentValue {m} 7"),
+            format!("SetTextContents {m} "),
+            format!("InsertText {m} 0 45"),
+            format!("CurrentValue {m} 45"),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn the_focused_field_takes_text_before_any_snapshot() {
     // As when an app was just opened, and typing starts.
     let desk = desktop();

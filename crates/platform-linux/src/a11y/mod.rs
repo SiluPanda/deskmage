@@ -979,6 +979,34 @@ pub async fn offers(
     Ok(action_for(op, &action_names(conn, obj).await?).is_some())
 }
 
+/// Give a number box the number that `text` says. As text it would look
+/// taken, but GTK reads a box's text only when the focus leaves it, and a
+/// button pressed through AT-SPI does not move the focus: the app would go
+/// on with the old number.
+async fn set_number(conn: &Connection, obj: &ObjRef, text: &str) -> PlatformResult<()> {
+    let (b, p) = (obj.bus.as_str(), obj.path.as_str());
+    let bound = async |name| property::<f64>(conn, b, p, VALUE, name).await.ok();
+    let (min, max) = (bound("MinimumValue").await, bound("MaximumValue").await);
+    let range = min.zip(max).filter(|(a, b)| a < b);
+    let n = text.trim().parse::<f64>().ok().filter(|n| n.is_finite());
+    match (n, range) {
+        (Some(n), Some((min, max))) if n < min || n > max => {}
+        (Some(n), _) => {
+            let set = (VALUE, "CurrentValue", Variant::from(n));
+            return call(conn, b, p, PROPERTIES, "Set", &set).await;
+        }
+        (None, _) => {}
+    }
+    Err(PlatformError::Backend(match range {
+        Some((min, max)) => format!(
+            "this box takes a number from {} to {}, not {text:?}",
+            number(min),
+            number(max)
+        ),
+        None => format!("this box takes a number, not {text:?}"),
+    }))
+}
+
 /// Do `op` to `obj`. `gtk3`: as in [`offers`].
 pub async fn perform(
     conn: &Connection,
@@ -989,6 +1017,7 @@ pub async fn perform(
     let info = read_node(conn, obj, false).await?;
     let (b, p) = (obj.bus.as_str(), obj.path.as_str());
     let refused = |what: &str| PlatformError::Backend(format!("the app refused to {what}"));
+    let number_box = info.role == role::SPIN_BUTTON && info.has(VALUE);
     match op {
         ElementOp::Press | ElementOp::Open | ElementOp::ShowMenu => {
             if !info.has(ACTION) {
@@ -1025,6 +1054,10 @@ pub async fn perform(
             done.then_some(()).ok_or_else(|| refused("focus it"))
         }
         ElementOp::SetValue(v) => {
+            // Emptied, it waits for what is typed next.
+            if number_box && !v.trim().is_empty() {
+                return set_number(conn, obj, &v).await;
+            }
             if info.has(EDITABLE_TEXT) {
                 let done: bool =
                     call(conn, b, p, EDITABLE_TEXT, "SetTextContents", &(v.as_str(),)).await?;
@@ -1081,6 +1114,12 @@ pub async fn perform(
                 &(at, t.as_str(), len),
             )
             .await?;
+            if done
+                && number_box
+                && let Some(now) = read_value(conn, obj, &info).await
+            {
+                return set_number(conn, obj, &now).await;
+            }
             done.then_some(()).ok_or_else(|| refused("insert the text"))
         }
         ElementOp::ScrollBy { .. } => Err(PlatformError::unsupported(

@@ -134,6 +134,9 @@ All notable changes to `deskmage` are documented in this file.
 - Pressing something that takes no press says so. It could run another of its actions before:
   "pressing" a file in GTK 4 only scrolled to it. A toggle button in GTK 4 tells whether it is
   down.
+- Number boxes, such as the hour and the minute of an alarm, keep what is filled in. GTK takes a
+  box's text only when the focus leaves it, so the app went on with the old number although the
+  box showed the new one. What is no number, or out of range, is refused with the range.
 - What is scrolled out of its window or list is no longer reported as visible, as on macOS and
   Windows. A calendar listed two thousand elements, most of them far below the screen, and took
   0.8 s to read.
