@@ -27,13 +27,14 @@ use std::time::{Duration, Instant};
 
 use deskmage_core::action::{Action, Batch, ExecMode, MAX_BATCH_LEN, MouseButton, Target};
 use deskmage_core::decide::{Choice, DecisionGate, Question, QuestionKind};
+use deskmage_core::firewall::{is_terminal, names_terminal};
 use deskmage_core::playbook::{
     Args, Drift, Playbook, PlaybookStore, Recorder, Replay, ReplayOutcome, replay, slug_of,
 };
 use deskmage_core::runner::{
     BatchCancel, BatchEvent, BatchResult, BatchStatus, Engine, StepOutcome, StepReport,
 };
-use deskmage_core::snapshot::{Role, Snapshot, diff};
+use deskmage_core::snapshot::{AppContext, Role, Snapshot, diff};
 use deskmage_core::sovereignty::AbortCause;
 use serde::Serialize;
 use tokio::sync::{mpsc, watch};
@@ -81,6 +82,12 @@ pub struct TaskConfig {
     pub record: Option<String>,
     /// Appended to the planner's instructions (a skills index).
     pub instructions: Option<String>,
+    /// The request was typed into a terminal. What that terminal shows is
+    /// then left out of what the models read, until a step opens one: it
+    /// is no part of the task, it holds the request and what earlier ones
+    /// came to (which a small model takes for this one's result), and
+    /// whatever else was on it is nobody's business.
+    pub asked_in_terminal: bool,
 }
 
 impl Default for TaskConfig {
@@ -94,6 +101,7 @@ impl Default for TaskConfig {
             escalation: EscalationPolicy::default(),
             record: None,
             instructions: None,
+            asked_in_terminal: false,
         }
     }
 }
@@ -588,6 +596,8 @@ impl<'a> Task<'a> {
         // The last plan, and how often in a row it came to nothing.
         let mut last_plan: Vec<String> = Vec::new();
         let mut same = 0u32;
+        // Whether a terminal in front is only where the request was typed.
+        let mut own_terminal = cfg.asked_in_terminal;
         if let Some(h) = &heal {
             let kept = h.drift.kept().min(h.base.steps.len());
             did.extend(h.base.steps[..kept].iter().map(|s| Did::Step {
@@ -615,10 +625,14 @@ impl<'a> Task<'a> {
                 Ok(look) => look,
                 Err(cause) => return TaskOutcome::Stopped { cause },
             };
+            let shown = without_terminal(now.as_ref(), own_terminal);
             let mut parts = vec![Part::Text(format!(
                 "{}\n{}",
                 pending.trim_end(),
-                screen_text(now.as_deref())
+                match (&now, &shown) {
+                    (Some(n), Some(s)) if !Arc::ptr_eq(n, s) => OWN_TERMINAL.into(),
+                    _ => screen_text(shown.as_deref()),
+                }
             ))];
             pending.clear();
             if let Some(j) = jpeg {
@@ -638,7 +652,7 @@ impl<'a> Task<'a> {
                     apps: self.engine.open_apps().await,
                     did: did.clone(),
                     hint: hint.take(),
-                    screen: now.clone(),
+                    screen: shown.clone(),
                 }),
             };
             self.tell(Progress::Planning { turn });
@@ -769,7 +783,7 @@ impl<'a> Task<'a> {
                             .judge_done(
                                 request,
                                 &summary,
-                                now.as_deref(),
+                                shown.as_deref(),
                                 &attempts,
                                 &mut esc,
                                 report,
@@ -834,6 +848,10 @@ impl<'a> Task<'a> {
                     // Declined, stopped or not reached: it did not happen.
                     Some(StepOutcome::Denied | StepOutcome::Aborted) | None => continue,
                 };
+                if failed.is_none() && matches!(a, Action::OpenApp { name } if names_terminal(name))
+                {
+                    own_terminal = false;
+                }
                 did.push(Did::Step {
                     action: Box::new(a.clone()),
                     failed,
@@ -843,6 +861,7 @@ impl<'a> Task<'a> {
             if attempts.len() > 12 {
                 attempts.drain(..attempts.len() - 12);
             }
+            let shown = without_terminal(after.as_ref(), own_terminal);
             let signal_target;
             let signal_error;
             let signal = match &result.status {
@@ -937,7 +956,7 @@ impl<'a> Task<'a> {
                             request,
                             &stuck,
                             &attempts,
-                            after.as_deref(),
+                            shown.as_deref(),
                             &mut esc,
                             report,
                         )
@@ -967,7 +986,7 @@ impl<'a> Task<'a> {
                     .judge_done(
                         request,
                         &summary,
-                        after.as_deref(),
+                        shown.as_deref(),
                         &attempts,
                         &mut esc,
                         report,
@@ -1480,6 +1499,29 @@ fn done_question(goal: &str, claim: &str, screen: &Snapshot) -> Question {
 }
 
 /// The screen, as the planner reads it.
+/// Said in place of a screen that is only the terminal of the request.
+const OWN_TERMINAL: &str = "The terminal this was asked from is in front. What it shows is left \
+                            out, because it is no part of the task. Open the app the task needs.";
+
+/// `screen` as the models get it: only the app's name, if it is the
+/// terminal the request was typed into (`own`).
+fn without_terminal(screen: Option<&Arc<Snapshot>>, own: bool) -> Option<Arc<Snapshot>> {
+    let s = screen?;
+    if !own || !s.apps.iter().any(|(_, a)| is_terminal(a)) {
+        return Some(s.clone());
+    }
+    let mut s = Snapshot::clone(s);
+    s.elements.clear();
+    for (_, app) in &mut s.apps {
+        // The title can hold the command, and so the request.
+        *app = AppContext {
+            window_title: None,
+            ..app.clone()
+        };
+    }
+    Some(Arc::new(s))
+}
+
 fn screen_text(screen: Option<&Snapshot>) -> String {
     match screen {
         Some(s) => format!(

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use deskmage_bench::rig::Rig;
-use deskmage_bench::sim::{SimConfig, SimLog};
+use deskmage_bench::sim::{ID_SHELL, SimConfig, SimLog, TERM_PID};
 use deskmage_brain::advisor::{Advisor, EscalationPolicy};
 use deskmage_brain::planner::compact::CompactPlanner;
 use deskmage_brain::planner::mock::ScriptedPlanner;
@@ -19,6 +19,7 @@ use deskmage_core::decide::calibrate::Calibration;
 use deskmage_core::decide::testkit::FnDecider;
 use deskmage_core::decide::{DecideFuture, Decider, DecisionGate, Question};
 use deskmage_core::gate::{ConfirmationGate, DenyAllGate};
+use deskmage_core::platform::{KeyDest, PlatformInput};
 use deskmage_core::playbook::{Args, PlaybookStore, Recorder, ReplayOutcome, replay};
 use deskmage_core::privacy::MaskedFrame;
 use deskmage_core::runner::{BatchCancel, EngineConfig};
@@ -1002,4 +1003,70 @@ async fn a_small_model_hears_why_a_step_failed_and_that_it_was_not_done() {
                - Let me think. -> failed: not a step\n\
                - done -> failed: the screen does not show it\nScreen: ";
     assert!(last.contains(did), "{last}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_terminal_a_request_was_typed_into_is_not_read_to_the_models() {
+    // What it shows is the shell's: here, the end of an earlier request.
+    let old = "user % The file is now called Shopping.txt.";
+    let run = async |asked_in_terminal: bool, first: &str| {
+        let r = ready().await;
+        r.sim.set_front(TERM_PID);
+        r.sim.set_focus(ID_SHELL);
+        r.sim.post_text(old, KeyDest::Pid(TERM_PID)).unwrap();
+        let small = Arc::new(ScriptedPlanner::replies(
+            "small",
+            [first.to_string(), "done It is open.".into()],
+        ));
+        let planner = CompactPlanner::new(small.clone());
+        let cfg = TaskConfig {
+            asked_in_terminal,
+            ..config()
+        };
+        let secrets = Args::new();
+        let task = Task {
+            planner: Some(&planner),
+            ..Task::new(&r.engine, &cfg, &secrets)
+        };
+        let report = task.run("open my notes").await;
+        assert!(report.is_done(), "{report:#?}");
+        let asked: Vec<String> = small.requests().iter().map(last_user_text).collect();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        asked
+    };
+    let notes = r#"open "Notes Fixture""#;
+    let asked = run(true, notes).await;
+    assert!(
+        asked[0].ends_with("Screen: \"Terminal\" \"\""),
+        "{}",
+        asked[0]
+    );
+    assert!(asked[1].contains("\"New Note\""), "{}", asked[1]);
+    assert!(!asked.concat().contains("Shopping"), "{asked:?}");
+    // Asked elsewhere (the command bar), a terminal is an app like others.
+    assert!(run(false, notes).await[0].contains("Shopping"));
+    // And so is one that a step opened.
+    let asked = run(true, r#"open "Terminal""#).await;
+    assert!(!asked[0].contains("Shopping"), "{}", asked[0]);
+    assert!(asked[1].contains("Shopping"), "{}", asked[1]);
+
+    // A larger model is told why it sees nothing.
+    let r = ready().await;
+    r.sim.set_front(TERM_PID);
+    r.sim.set_focus(ID_SHELL);
+    r.sim.post_text(old, KeyDest::Pid(TERM_PID)).unwrap();
+    let planner = ScriptedPlanner::replies("large", ["Question: which note?"]);
+    let cfg = TaskConfig {
+        asked_in_terminal: true,
+        ..config()
+    };
+    let secrets = Args::new();
+    let task = Task {
+        planner: Some(&planner),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    task.run("open my note").await;
+    let said = last_user_text(&planner.requests()[0]);
+    assert!(said.contains("The terminal this was asked from"), "{said}");
+    assert!(!said.contains("Shopping"), "{said}");
 }

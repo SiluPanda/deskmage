@@ -1484,3 +1484,32 @@ fn a_thing_to_buy_on_a_list_is_no_purchase() {
     let c = ctx(&a, &notes, Some(&row), None, &TerminalLine::Unknown);
     assert_eq!(strict.classify(&c).tier, RiskTier::Red);
 }
+
+#[test]
+fn a_terminal_goes_by_many_names() {
+    for name in [
+        "Terminal",
+        "GNOME Terminal",
+        "gnome-terminal",
+        "gnome-terminal-server",
+        "Konsole",
+        "iTerm",
+        "iTerm2",
+        "Windows PowerShell",
+        "Command Prompt",
+        "kgx",
+        "Ghostty",
+    ] {
+        assert!(names_terminal(name), "{name}");
+    }
+    for name in [
+        "Files",
+        "Notes",
+        "Terminus",
+        "Firefox",
+        "Warped Reality",
+        "",
+    ] {
+        assert!(!names_terminal(name), "{name}");
+    }
+}

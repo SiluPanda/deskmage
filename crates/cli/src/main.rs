@@ -1597,6 +1597,9 @@ fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
         max_turns: t.max_turns,
         screenshots: (!t.no_screenshots).then(JpegOptions::default),
         record: t.record,
+        asked_in_terminal: std::io::stdin().is_terminal()
+            || std::io::stdout().is_terminal()
+            || std::io::stderr().is_terminal(),
         ..TaskConfig::default()
     };
     // A person at a terminal reads how it goes. A program gets JSON.

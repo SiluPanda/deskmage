@@ -64,6 +64,9 @@ All notable changes to `deskmage` are documented in this file.
   something.
 - After a step, deskmage waits for what it set off (1.2 s at most) before it shows a planner
   the screen. Before, a dialog that opened a moment later was missed.
+- What the terminal shows is not read to the model when you type a request into it. It is no
+  part of the task, and a small model took the results of earlier requests for this one's.
+  Once a step opens a terminal, that one is read like any other app.
 - A task ends when the planner tries the same thing three times and nothing comes of it.
 
 **Local models**

@@ -40,8 +40,7 @@ use crate::decide::{Choice, DecisionGate, Question, QuestionKind};
 use crate::events::{EventRouter, UiEvent, UiEventKind};
 use crate::firewall::normalize::label_key;
 use crate::firewall::{
-    ActionContext, ElementInfo, Firewall, RiskTier, TERMINAL_APPS, TerminalLine, Verdict,
-    presses_return,
+    ActionContext, ElementInfo, Firewall, RiskTier, TerminalLine, Verdict, presses_return,
 };
 use crate::frame::{BusyConfig, FrameDiffConfig, FramePipeline, TileSet};
 use crate::gate::{
@@ -3573,10 +3572,7 @@ impl Engine {
         } else {
             None
         };
-        let is_terminal = app
-            .bundle_id
-            .as_deref()
-            .is_some_and(|b| TERMINAL_APPS.iter().any(|t| t.eq_ignore_ascii_case(b)));
+        let is_terminal = crate::firewall::is_terminal(&app);
         let line_field = target
             .as_ref()
             .and_then(|t| t.live.as_ref())

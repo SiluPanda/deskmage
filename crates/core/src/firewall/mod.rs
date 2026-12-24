@@ -745,6 +745,37 @@ const FINANCE_PATH_WORDS: &[&str] = &[
     "transfer",
 ];
 
+/// Whether `app` is a terminal.
+pub fn is_terminal(app: &AppContext) -> bool {
+    bundle_in(app, TERMINAL_APPS)
+}
+
+/// Whether `name`, as a person or a plan would write it, means a terminal
+/// ("Terminal", "GNOME Terminal", "PowerShell").
+pub fn names_terminal(name: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "terminal",
+        "console",
+        "konsole",
+        "iterm",
+        "iterm2",
+        "warp",
+        "ghostty",
+        "kitty",
+        "alacritty",
+        "wezterm",
+        "ptyxis",
+        "tilix",
+        "terminator",
+        "xterm",
+        "powershell",
+        "command prompt",
+    ];
+    let n = normalize::normalize_label(name);
+    WORDS.iter().any(|w| contains_phrase(&n, w))
+        || TERMINAL_APPS.iter().any(|t| t.eq_ignore_ascii_case(name))
+}
+
 fn bundle_in(app: &AppContext, list: &[&str]) -> bool {
     app.bundle_id
         .as_deref()
@@ -865,7 +896,7 @@ impl AppCategories {
     pub fn of(app: &AppContext, policy: &Policy) -> Self {
         let mut c = AppCategories {
             messaging: bundle_in(app, MESSAGING_APPS),
-            terminal: bundle_in(app, TERMINAL_APPS),
+            terminal: is_terminal(app),
             system_settings: bundle_in(app, SYSTEM_SETTINGS_APPS),
             security_prompt: bundle_in(app, SECURITY_PROMPT_APPS),
             credential_store: bundle_in(app, CREDENTIAL_STORE_APPS),
@@ -1472,13 +1503,6 @@ impl Firewall {
 fn open_app(name: &str, v: &mut Verdict) {
     let n = normalize::normalize_label(name);
     const SENSITIVE: &[&str] = &[
-        "terminal",
-        "iterm",
-        "warp",
-        "ghostty",
-        "kitty",
-        "alacritty",
-        "wezterm",
         "system settings",
         "system preferences",
         "keychain",
@@ -1490,7 +1514,7 @@ fn open_app(name: &str, v: &mut Verdict) {
         "activity monitor",
         "installer",
     ];
-    if SENSITIVE.iter().any(|s| contains_phrase(&n, s)) {
+    if names_terminal(name) || SENSITIVE.iter().any(|s| contains_phrase(&n, s)) {
         v.add(RiskTier::Yellow, "open_sensitive_app", name.to_string());
     } else {
         v.add(RiskTier::Green, "open_app", name.to_string());
