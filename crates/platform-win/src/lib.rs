@@ -21,8 +21,8 @@
 //!
 //! The logic the Windows code rests on ([`keys`], [`hook`], [`uia`],
 //! [`screen`], [`wave`], [`cred`], [`apps`], [`doctor`]) is tested on every
-//! OS. The Windows API code is cross-compiled and linted, and awaits a
-//! Windows machine for end-to-end validation.
+//! OS. The Windows API code has run live on Windows Server 2025.
+//! `PLATFORMS.md` lists what that showed, and what still waits for a machine.
 
 #![deny(unsafe_code)]
 

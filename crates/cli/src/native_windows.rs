@@ -10,8 +10,8 @@
 //! the pill says so, and a click on it (the user's own, never synthetic
 //! input's) resumes. A browser joins only if the user opts in (`--cdp`).
 //!
-//! The Windows backend is cross-compiled and unit-tested on every OS, and
-//! awaits validation on a real Windows machine.
+//! The Windows backend is unit-tested on every OS and has run live on
+//! Windows Server 2025. `PLATFORMS.md` lists what still waits for a machine.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

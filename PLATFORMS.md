@@ -9,7 +9,7 @@ logic) is the same everywhere. Each OS plugs in behind six traits:
 |---|---|---|
 | macOS 14+ (Apple Silicon) | `deskmage-platform-macos`, a Swift bridge | Tested on a real Mac (Phases 1–3). |
 | Linux (X11, Wayland) | `deskmage-platform-linux`, safe Rust | Unit-tested against protocol fakes, and run live on X11 with GTK 3 and GTK 4 apps ([what was tried](#run-live-on-x11)). GNOME works on X11 too. **Wayland and KDE are awaiting validation.** |
-| Windows 10 1809+ / 11 | `deskmage-platform-win`, the `windows` crate | Cross-compiled, linted and unit-tested. **Awaiting validation on a real Windows machine.** |
+| Windows 10 1809+ / 11 | `deskmage-platform-win`, the `windows` crate | Unit-tested, and run live on Windows Server 2025 ([what was tried](#run-live-on-windows)). **Windows 10 and 11 themselves are awaiting validation.** |
 
 `--sim` (the simulated desktop) works on every OS.
 
@@ -257,19 +257,25 @@ crate is generated from, and no further.
 On Windows itself, `cargo test` also runs the daemon's named pipe and the MCP bridge end
 to end over it. CI's `windows-latest` job runs them.
 
-### Awaiting a real Windows machine
+### Run live on Windows
 
-None of the following has run on Windows yet:
+[`live.yml`](.github/workflows/live.yml) runs the local model on GitHub's hosted Windows
+machine (Windows Server 2025, one virtual display of 1024×768, no graphics card), with
+Notepad, Calculator, File Explorer and a browser. [`live-windows.ps1`](scripts/live-windows.ps1)
+has the requests and how each is checked. That covers UI Automation's trees, events and
+actions in those apps, `SendInput`, the low-level hooks, Desktop Duplication, and the card
+that asks before a file is deleted.
 
-- UI Automation against Win32, WPF, WinUI, Chromium and Firefox apps, including how fast
-  their trees and events come;
-- `SendInput`, and the low-level hooks;
+Still to be tried on a real machine:
+
+- Windows 10 and 11, and WPF, Chromium and Firefox apps in depth;
+- a click on the approval card, which counts only from a real mouse;
 - Desktop Duplication on real GPUs: mip generation, rotated displays, several adapters;
 - the screenshots, and the password fields blacked out in them;
 - Windows OCR;
 - WASAPI streams, the communications category's echo cancellation, and whether Windows
   reports it;
-- the overlay's layering and capture exclusion, and its hardware-click check;
+- the overlay kept out of screen capture;
 - the named pipe refusing another user.
 
 ### Known limits

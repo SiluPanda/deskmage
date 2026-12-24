@@ -182,6 +182,7 @@ All notable changes to `deskmage` are documented in this file.
   - `open_app` waits for the window of an app that was running already. Before, the next step
     could look at the app that had been in front.
   - deskmage took its own clicks for yours, and paused: "You took the mouse".
+  - `deskmage doctor` found no browser. It looked on `PATH` only, where none is.
 - A model's download can start anew when the server asks for that.
 
 ## [0.1.1] — 2026-12-23

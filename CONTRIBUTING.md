@@ -51,7 +51,7 @@ These are enforced automatically in `crates/bench/tests/workspace_policy.rs`:
 ## High-impact areas for contributions
 
 - **Live Linux validation:** testing `deskmage-platform-linux` on GNOME, KDE, Hyprland, and Xorg (see [PLATFORMS.md](PLATFORMS.md)).
-- **Live Windows validation:** testing `deskmage-platform-win` on Windows 10/11 across Win32, WPF, WinUI, and Chromium apps (see [PLATFORMS.md](PLATFORMS.md)).
+- **Live Windows validation:** testing `deskmage-platform-win` on Windows 10/11 across Win32, WPF, WinUI, and Chromium apps. So far it has run on Windows Server 2025 only (see [PLATFORMS.md](PLATFORMS.md)).
 - **Learned VAD & local word-timed ASR plugins:** implementing `SpeechDetector` (e.g., Silero VAD) or local streaming ASR with word timings for `Pause::Quick`.
 - **Native Wayland layer-shell overlay & Windows AppContainer shell sandbox.**
 

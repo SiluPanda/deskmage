@@ -1,5 +1,7 @@
 //! `deskmage doctor`: what this machine can do, and what is missing.
 
+use std::path::PathBuf;
+
 use deskmage_bench::report::Environment;
 use deskmage_core::geometry::DisplayInfo;
 use deskmage_core::secret::{KEYCHAIN_SERVICE, KeySource, Provider, SecretStore, find_key};
@@ -83,7 +85,7 @@ const CHROMIUM_BROWSERS: &[(&str, &str)] = &[
 ];
 
 /// Chromium-family browsers on this machine: apps on macOS, programs on
-/// `PATH` elsewhere.
+/// `PATH` elsewhere, and on Windows where their installers put them.
 fn installed_browsers() -> Vec<&'static str> {
     if cfg!(target_os = "macos") {
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
@@ -109,11 +111,39 @@ fn installed_browsers() -> Vec<&'static str> {
             out.push(name);
         }
     }
+    let folders = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"];
+    let folders = folders.into_iter().filter_map(std::env::var_os);
+    for name in browsers_below(folders.map(PathBuf::from)) {
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
     out
 }
 
+/// The browsers that Windows' installers have put below `folders`: they add
+/// nothing to `PATH`.
+fn browsers_below(folders: impl Iterator<Item = PathBuf>) -> Vec<&'static str> {
+    let folders: Vec<PathBuf> = folders.collect();
+    CHROMIUM_FOLDERS
+        .iter()
+        .filter(|(_, exe)| folders.iter().any(|f| f.join(exe).is_file()))
+        .map(|(name, _)| *name)
+        .collect()
+}
+
+/// Chromium-family browsers below `Program Files`, or for one user below
+/// `LOCALAPPDATA`.
+const CHROMIUM_FOLDERS: &[(&str, &str)] = &[
+    ("Google Chrome", "Google/Chrome/Application/chrome.exe"),
+    ("Chromium", "Chromium/Application/chrome.exe"),
+    ("Microsoft Edge", "Microsoft/Edge/Application/msedge.exe"),
+    ("Brave", "BraveSoftware/Brave-Browser/Application/brave.exe"),
+    ("Vivaldi", "Vivaldi/Application/vivaldi.exe"),
+];
+
 /// Chromium-family browsers by program name, for Linux (and Windows,
-/// where they are on `PATH`).
+/// where one is on `PATH`).
 const CHROMIUM_PROGRAMS: &[(&str, &[&str])] = &[
     (
         "Google Chrome",
@@ -255,8 +285,8 @@ pub fn gather_with(env: Environment, keys: Vec<KeyStatus>, local_models: Install
             notes.push("the sound output is muted: spoken replies will not be heard".into());
         }
         notes.push(
-            "the Windows backend is cross-compiled and unit-tested, and awaits validation on a \
-             real Windows machine"
+            "deskmage has run on Windows Server 2025 so far: please report what goes wrong on \
+             other versions"
                 .into(),
         );
     }
@@ -402,6 +432,23 @@ pub fn render(r: &Report) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browsers_are_found_where_windows_installs_them() {
+        let (all, mine) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let install = |dir: &tempfile::TempDir, exe: &str| {
+            let exe = dir.path().join(exe);
+            std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            std::fs::write(exe, "").unwrap();
+        };
+        let found = || browsers_below([&all, &mine].map(|d| d.path().into()).into_iter());
+        assert!(found().is_empty());
+        install(&all, "Microsoft/Edge/Application/msedge.exe");
+        install(&mine, "Google/Chrome/Application/chrome.exe");
+        // A folder left behind by an uninstaller is no browser.
+        std::fs::create_dir_all(all.path().join("Vivaldi/Application")).unwrap();
+        assert_eq!(found(), ["Google Chrome", "Microsoft Edge"]);
+    }
 
     #[test]
     fn report_reflects_the_machine() {
