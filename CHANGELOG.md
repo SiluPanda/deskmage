@@ -11,7 +11,7 @@ All notable changes to `deskmage` are documented in this file.
   screen's outline and write the next steps.
 - **Ask in your own words**, in the command bar or with `deskmage task`. On a Mac you can
   hold ⌃⌥Space and say it.
-- **Two safety holes are closed.** If you use 0.1.0 or 0.1.1, please update: see Safety below.
+- **Several safety holes are closed.** If you use 0.1.0 or 0.1.1, please update: see Safety below.
 - **The Linux and Windows downloads start now,** and Linux has run on a live X11 desktop.
 
 **Safety**
@@ -24,6 +24,9 @@ All notable changes to `deskmage` are documented in this file.
   is typed.
 - Linux and Windows: Alt and a letter ask first. They press the button that has this letter
   underlined, "Send" too, and the system does not say which one it is.
+- Linux: a press or a click on a text field only puts the cursor in it. In GTK 3 apps it did what
+  Return does there, which in a chat sends the message, and nobody was asked. Windows fields
+  could do the same.
 - A click on a group, a row or a whole page is judged as the control in its middle. Before, a
   click on a group named "Toolbar" could press the "Send" button inside it without asking.
 - The `llama-server` that deskmage starts answers only to a key made up for that run. Before,
@@ -86,6 +89,8 @@ All notable changes to `deskmage` are documented in this file.
   and after the second one on an icon or in a list, the model is told to double-click.
 - An app is named to small models as this computer names it. Asked for "To Do", the desktop may
   open "Endeavour", and a small model then opened "To Do" again and again.
+- A key right after a field was filled in goes to that field. Filling in moves no cursor, so
+  Return could go to the list around the field instead.
 - It understands models that were not trained on its steps better: `click 7`,
   `- press "Send"` or `press Return` count too. A sentence is still no step.
 - `deskmage doctor` lists the local models and what runs them, and the Speech Recognition
@@ -137,6 +142,8 @@ All notable changes to `deskmage` are documented in this file.
 - Pressing something that takes no press says so. It could run another of its actions before:
   "pressing" a file in GTK 4 only scrolled to it. A toggle button in GTK 4 tells whether it is
   down.
+- Typing and keys aimed at a field work in GTK 4 apps: in `auto` and `drive` mode the field is
+  clicked first. GTK 4 focuses nothing when it is asked, so these steps failed.
 - Number boxes, such as the hour and the minute of an alarm, keep what is filled in. GTK takes a
   box's text only when the focus leaves it, so the app went on with the old number although the
   box showed the new one. What is no number, or out of range, is refused with the range.

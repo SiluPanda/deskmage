@@ -2894,6 +2894,72 @@ impl Engine {
         }
     }
 
+    /// Put the focus in `t`, which the keys of `action` are for. An app may
+    /// focus nothing when it is asked (GTK 4 never does). There a text field
+    /// is clicked, if the pointer may be used. Anything else is not: a click
+    /// would press it.
+    async fn focus_in(
+        &self,
+        run: &mut Run,
+        index: usize,
+        action: &Action,
+        t: &Resolved,
+    ) -> Result<(), StepEnd> {
+        let fail = |error| StepEnd::Stop(BatchStatus::Failed { step: index, error });
+        let refused = match self.perform(t, ElementOp::Focus).await {
+            Ok(()) => return Ok(()),
+            Err(e @ StepError::Platform(PlatformError::Unsupported(_))) => e,
+            Err(e) => return Err(fail(e)),
+        };
+        let typed_into = |l: &&LiveElement| l.role.is_text_input() && l.role != Role::ComboBox;
+        let Some(field) = t.live.as_ref().filter(typed_into) else {
+            return Err(fail(refused));
+        };
+        if !may_point(run, t) {
+            return Err(fail(refused));
+        }
+        if !field.enabled {
+            return Err(fail(StepError::Disabled));
+        }
+        let mode = run.mode;
+        self.step_in(run, ExecMode::Drive);
+        let clicked = self.click_in(run, index, t).await;
+        self.step_in(run, mode);
+        clicked?;
+        run.inputs += 1;
+        run.clicked = Some((t.point, field.clone()));
+        let now = self.focus_for(run, t.source, action).await.map_err(fail)?;
+        match now.is_some_and(|l| l.role.is_text_input() && l.frame.contains(t.point)) {
+            true => Ok(()),
+            // The keys would go somewhere else.
+            false => Err(fail(StepError::Shifted(
+                "a click did not put the focus in the field".into(),
+            ))),
+        }
+    }
+
+    /// Click in the text field `t`, if it is what is there.
+    async fn click_in(&self, run: &Run, index: usize, t: &Resolved) -> Result<(), StepEnd> {
+        let fail = |error| StepEnd::Stop(BatchStatus::Failed { step: index, error });
+        self.wait_resumed(run, index).await?;
+        if let Some(e) = self.covered(t).await {
+            return Err(fail(e));
+        }
+        let (_, hit) = self.hit(t.point).await;
+        if let Some(l) = hit.filter(|l| l.role.is_activatable()) {
+            return Err(fail(StepError::Covered(l.label)));
+        }
+        self.input
+            .click(
+                t.point,
+                crate::action::MouseButton::Left,
+                1,
+                &[],
+                KeyDest::Hid,
+            )
+            .map_err(|e| fail(e.into()))
+    }
+
     /// Dispatch one (already approved) action.
     #[allow(clippy::too_many_arguments)]
     async fn dispatch(
@@ -2958,6 +3024,9 @@ impl Engine {
         }
         if let Action::OpenApp { name } = action {
             return self.open_app(run, index, name).await.map(Some);
+        }
+        if let (Action::Type { .. } | Action::Key { .. }, Some(t)) = (action, target) {
+            self.focus_in(run, index, action, t).await?;
         }
         if let Action::Navigate { url } = action {
             return self.navigate(run, index, url).await;
@@ -3074,10 +3143,7 @@ impl Engine {
                     text, clear_first, ..
                 } => {
                     let field = match target {
-                        Some(t) => {
-                            self.perform(t, ElementOp::Focus).await?;
-                            Some(t.clone())
-                        }
+                        Some(t) => Some(t.clone()),
                         None => focused.map(|l| Resolved {
                             source: focus_source,
                             point: l.frame.center(),
@@ -3107,9 +3173,6 @@ impl Engine {
                     Ok(None)
                 }
                 Action::Key { combo, .. } => {
-                    if let Some(t) = target {
-                        self.perform(t, ElementOp::Focus).await?;
-                    }
                     self.key(run, focus_source, target, combo, || self.key_dest(run, app))
                         .await?;
                     Ok(None)

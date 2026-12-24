@@ -953,6 +953,16 @@ fn action_for(op: &ElementOp, names: &[String]) -> Option<usize> {
     }
 }
 
+/// Is this a field to type into? What it calls "activate" is what Return
+/// does there: in a chat it sends the message. A press or a click by a
+/// person only puts the cursor in it.
+fn typed_into(role: u32) -> bool {
+    matches!(
+        role,
+        role::ENTRY | role::PASSWORD_TEXT | role::SPIN_BUTTON | role::TEXT | role::TERMINAL
+    )
+}
+
 /// Does this open a dialog? By custom its name then ends in "…".
 fn opens_a_dialog(info: &NodeInfo) -> bool {
     let name = info.name.trim_end();
@@ -973,6 +983,9 @@ pub async fn offers(
         return Ok(true);
     }
     let info = read_node(conn, obj, false).await?;
+    if typed_into(info.role) {
+        return Ok(*op == ElementOp::Press);
+    }
     if !info.has(ACTION) || gtk3 && opens_a_dialog(&info) {
         return Ok(false);
     }
@@ -1018,6 +1031,15 @@ pub async fn perform(
     let (b, p) = (obj.bus.as_str(), obj.path.as_str());
     let refused = |what: &str| PlatformError::Backend(format!("the app refused to {what}"));
     let number_box = info.role == role::SPIN_BUTTON && info.has(VALUE);
+    let op = match op {
+        ElementOp::Press if typed_into(info.role) => ElementOp::Focus,
+        ElementOp::Open | ElementOp::ShowMenu if typed_into(info.role) => {
+            return Err(PlatformError::unsupported(
+                "a text field offers no such thing; it is clicked in auto or drive mode",
+            ));
+        }
+        op => op,
+    };
     match op {
         ElementOp::Press | ElementOp::Open | ElementOp::ShowMenu => {
             if !info.has(ACTION) {
@@ -1050,7 +1072,16 @@ pub async fn perform(
             if !info.has(COMPONENT) {
                 return Err(PlatformError::unsupported("this element cannot take focus"));
             }
-            let done: bool = call(conn, b, p, COMPONENT, "GrabFocus", &()).await?;
+            // GTK 4 has the call, and never does it.
+            let done: bool = call(conn, b, p, COMPONENT, "GrabFocus", &())
+                .await
+                .map_err(|e| match e {
+                    PlatformError::Unsupported(_) => PlatformError::unsupported(
+                        "this app focuses nothing when asked; a text field is clicked in auto \
+                         or drive mode",
+                    ),
+                    e => e,
+                })?;
             done.then_some(()).ok_or_else(|| refused("focus it"))
         }
         ElementOp::SetValue(v) => {

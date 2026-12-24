@@ -920,11 +920,19 @@ struct Translator {
     said: bool,
     /// `done` or `ask`: nothing after it counts.
     ended: bool,
+    /// The text field that was filled in last. A key that comes next is for
+    /// it: a person's cursor would be there, but filling in through
+    /// accessibility leaves the focus where it was.
+    filled: Option<Target>,
 }
 
 impl Translator {
-    fn new(screen: Option<Arc<Snapshot>>) -> Self {
+    fn new(screen: Option<Arc<Snapshot>>, did: &[Did]) -> Self {
+        let filled = screen
+            .as_ref()
+            .and_then(|s| just_filled(&s.elements, did.last()?));
         Translator {
+            filled,
             screen,
             line: String::new(),
             steps: 0,
@@ -1017,6 +1025,10 @@ impl Translator {
                 ..Target::default()
             },
         };
+        let filled = self.filled.take();
+        if let Step::Set(n, _) = &s {
+            self.filled = find(elements, n).filter(|e| typed_into(e)).map(field);
+        }
         let prose = |lead: &str, s: &str| Err(format!("{lead}{}\n", one_line(s, usize::MAX)));
         let click = |n: &Named, button, count| Action::Click {
             target: target(n),
@@ -1037,11 +1049,15 @@ impl Translator {
                 clear_first: false,
                 target: None,
             },
+            // A modifier makes it a shortcut, which is for the window.
             Step::Key(k) => match k.parse().or_else(|_| k.trim_matches('"').parse()) {
-                Ok(combo) => Action::Key {
-                    combo,
-                    target: None,
-                },
+                Ok(combo) => {
+                    let combo: KeyCombo = combo;
+                    Action::Key {
+                        combo,
+                        target: filled.filter(|_| combo.mods.is_empty()),
+                    }
+                }
                 Err(_) => {
                     self.said = true;
                     return prose(UNREAD, &format!("key {}", cut(&k, 40)));
@@ -1075,6 +1091,37 @@ impl Translator {
             }
         })
     }
+}
+
+/// Does the element take text at a cursor? (A choice from a list may be
+/// written as well, and a click opens the list.)
+fn typed_into(e: &Element) -> bool {
+    e.role.is_text_input() && e.role != Role::ComboBox
+}
+
+fn field(e: &Element) -> Target {
+    Target::token(e.token)
+}
+
+/// The field that the last step of the turn before filled in, if it is still
+/// on the screen as it was left.
+fn just_filled(elements: &[Element], last: &Did) -> Option<Target> {
+    let Did::Step {
+        action,
+        failed: None,
+        ..
+    } = last
+    else {
+        return None;
+    };
+    let Action::SetValue { target, value } = &**action else {
+        return None;
+    };
+    let label = target.label.as_deref().unwrap_or_default();
+    let mut same = elements.iter().filter(|e| {
+        typed_into(e) && e.label == label && e.value.as_deref() == Some(value.as_str())
+    });
+    same.next().filter(|_| same.next().is_none()).map(field)
 }
 
 fn json(a: &Action) -> String {
@@ -1194,7 +1241,7 @@ impl Planner for CompactPlanner {
                 outcome,
                 guard,
             } = self.inner.plan(&ask).await?;
-            let mut steps = Translator::new(view.screen.clone());
+            let mut steps = Translator::new(view.screen.clone(), &view.did);
             let model = self.inner.model().to_string();
             Ok(spawn_reply(
                 started,

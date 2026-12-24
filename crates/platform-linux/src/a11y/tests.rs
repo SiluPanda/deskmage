@@ -380,6 +380,30 @@ async fn presses_values_text_and_focus_reach_the_app() {
     }
 }
 
+/// A field's "activate" is what Return does in it: a chat would send.
+#[tokio::test]
+async fn a_press_on_a_text_field_only_puts_the_focus_in_it() {
+    let desk = desktop();
+    let chat = Node::new(role::ENTRY, "Reply")
+        .at(180, 400, 200, 24)
+        .text("half a mess")
+        .with(EDITABLE_TEXT)
+        .actions(&["activate"]);
+    desk.lock().unwrap().add(APP, &p(41), &p(2), chat);
+    let (ax, _server) = backend(&desk, None);
+    let s = ax.snapshot(&visible()).await.unwrap().remove(0);
+    let reply = find(&s, "Reply").handle;
+    assert!(ax.offers(reply, &ElementOp::Press).await.unwrap());
+    ax.perform(reply, ElementOp::Press).await.unwrap();
+    for op in [ElementOp::Open, ElementOp::ShowMenu] {
+        assert!(!ax.offers(reply, &op).await.unwrap(), "{op:?}");
+        let r = ax.perform(reply, op).await;
+        assert!(matches!(r, Err(PlatformError::Unsupported(_))), "{r:?}");
+    }
+    let log = &desk.lock().unwrap().log;
+    assert_eq!(*log, [format!("GrabFocus {}", p(41))]);
+}
+
 #[tokio::test]
 async fn a_number_box_is_set_by_its_number() {
     let desk = desktop();

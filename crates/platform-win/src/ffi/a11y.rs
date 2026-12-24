@@ -184,6 +184,13 @@ fn pattern_of<T: Interface>(el: &IUIAutomationElement, id: i32) -> Option<T> {
     unsafe { el.GetCurrentPatternAs::<T>(UIA_PATTERN_ID(id)).ok() }
 }
 
+/// Is this a field to type into?
+fn typed_into(el: &IUIAutomationElement) -> bool {
+    // SAFETY: a getter on a live element.
+    let kind = unsafe { el.CurrentControlType() }.map_or(0, |c| c.0);
+    matches!(kind, control::EDIT | control::SPINNER)
+}
+
 /// A cache request for `props` over `scope`. Properties this Windows does
 /// not know (newer ones, on older versions) are left out.
 fn cache_request(
@@ -777,6 +784,12 @@ impl Uia {
 
     fn perform(&mut self, el: &IUIAutomationElement, op: ElementOp) -> PlatformResult<()> {
         match op {
+            // A field's default action can be what Return does in it, which
+            // sends a message in a chat. A press only puts the cursor there.
+            ElementOp::Press if typed_into(el) => {
+                // SAFETY: a call on a live element.
+                unsafe { el.SetFocus() }.map_err(err("focus"))
+            }
             ElementOp::Press => self.press(el),
             ElementOp::Open => self.open(el),
             ElementOp::ShowMenu => self.show_menu(el),

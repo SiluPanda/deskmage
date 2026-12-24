@@ -52,7 +52,7 @@ fn mail() -> Arc<Snapshot> {
 
 /// What the translator makes of a whole reply.
 fn translated(screen: &Arc<Snapshot>, reply: &str) -> String {
-    let mut t = Translator::new(Some(screen.clone()));
+    let mut t = Translator::new(Some(screen.clone()), &[]);
     let mut out = t.push(reply);
     out.push_str(&t.finish(true));
     out
@@ -93,7 +93,7 @@ fn did(line: &str, why: Option<&str>, installed: &[String]) -> Did {
     if line == "done" {
         return Did::NotDone;
     }
-    let mut t = Translator::new(None);
+    let mut t = Translator::new(None, &[]);
     match parse_step(line).map(|s| t.action(s)) {
         Some(Ok(action)) => Did::Step {
             action: Box::new(action),
@@ -244,7 +244,7 @@ fn a_wrong_number_is_put_right_by_the_name_or_refused() {
         json!({"ref": "s7:5", "label": "OK"})
     );
     // With no screen at all, still never by name alone.
-    let mut t = Translator::new(None);
+    let mut t = Translator::new(None, &[]);
     let out = t.push("press 3 \"Send\"\n");
     assert!(out.contains("\"ref\":\"s0:3\""), "{out}");
 }
@@ -256,7 +256,7 @@ fn any_split_of_the_reply_gives_the_same_plan_line_by_line() {
     let whole = translated(&s, reply);
     let chars: Vec<char> = reply.chars().collect();
     for size in 1..chars.len() {
-        let mut t = Translator::new(Some(s.clone()));
+        let mut t = Translator::new(Some(s.clone()), &[]);
         let mut out = String::new();
         for c in chars.chunks(size) {
             out.push_str(&t.push(&c.iter().collect::<String>()));
@@ -265,7 +265,7 @@ fn any_split_of_the_reply_gives_the_same_plan_line_by_line() {
         assert_eq!(out, whole, "in pieces of {size}");
     }
     // A step is handed on when its line ends, not when the reply does.
-    let mut t = Translator::new(Some(s));
+    let mut t = Translator::new(Some(s), &[]);
     assert_eq!(t.push("press 3 \"Send\""), "");
     assert!(t.push("\npress").contains("s7:3"));
 }
@@ -386,7 +386,7 @@ fn done_and_ask_end_the_reply() {
 fn a_reply_that_was_cut_off_loses_its_last_line() {
     let s = mail();
     let cut = |reply: &str| {
-        let mut t = Translator::new(Some(s.clone()));
+        let mut t = Translator::new(Some(s.clone()), &[]);
         let out = t.push(reply);
         out + &t.finish(false)
     };
@@ -396,10 +396,47 @@ fn a_reply_that_was_cut_off_loses_its_last_line() {
     assert_eq!(cut("done The meeting is"), "Done: The meeting is\n");
 }
 
+/// Filling in a field leaves the focus where it was: in an app that has it
+/// on a list, Return would go to the row.
+#[test]
+fn a_key_after_a_filled_field_goes_to_that_field() {
+    let s = mail();
+    let targets = |reply: &str| -> Vec<Value> {
+        let keys = actions(&s, reply).into_iter().filter(|a| a["op"] == "key");
+        keys.map(|a| a["target"]["ref"].clone()).collect()
+    };
+    let to = json!("s7:1");
+    let one = "set 1 \"To:\" = \"Ann\"\nkey Return";
+    assert_eq!(targets(one), std::slice::from_ref(&to));
+    // The key may have moved the focus.
+    let two = "set 1 \"To:\" = \"Ann\"\nkey Tab\nkey Return";
+    assert_eq!(targets(two), [to, Value::Null]);
+    for not_for_it in [
+        "key Return",
+        "set 1 \"To:\" = \"Ann\"\nkey ctrl+s",
+        "set 1 \"To:\" = \"Ann\"\npress 2 \"Message body\"\nkey Return",
+    ] {
+        assert_eq!(targets(not_for_it), [Value::Null], "{not_for_it}");
+    }
+
+    // Also when the model looks at the screen in between.
+    let set = did("set 1 \"To:\" = \"Ann\"", None, &[]);
+    let key = |value: &str, did: &[Did]| {
+        let mut now = Snapshot::clone(&s);
+        now.elements[1].value = Some(value.into());
+        let mut t = Translator::new(Some(Arc::new(now)), did);
+        let plan = parse_plan(&(t.push("key Return\n") + &t.finish(true))).unwrap();
+        serde_json::to_value(&plan[0]).unwrap()["target"]["ref"].clone()
+    };
+    assert_eq!(key("Ann", std::slice::from_ref(&set)), "s7:1");
+    assert_eq!(key("Ann", &[]), Value::Null);
+    assert_eq!(key("Ann Lee", &[set]), Value::Null, "it was changed since");
+}
+
 #[test]
 fn a_model_that_repeats_itself_is_stopped() {
     let s = mail();
-    let mut t = Translator::new(Some(s));
+    let mut t = Translator::new(Some(s), &[]);
     let out = t.push(&"key Down\n".repeat(500));
     assert_eq!(out.lines().count(), MAX_STEPS);
     assert!(t.full());

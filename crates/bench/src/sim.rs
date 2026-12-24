@@ -87,6 +87,9 @@ pub struct SimConfig {
     pub busy_banner: bool,
     /// Notes has menus at the top of the screen, as apps on macOS do.
     pub closed_menus: bool,
+    /// The apps focus nothing when asked, like those made with GTK 4. A
+    /// click does.
+    pub focuses_nothing: bool,
     pub screen: Rect,
     /// Analysis frame width in pixels (height follows the aspect ratio).
     pub frame_width: u32,
@@ -104,6 +107,7 @@ impl Default for SimConfig {
             fps: 60,
             busy_banner: false,
             closed_menus: false,
+            focuses_nothing: false,
             screen: Rect::new(0.0, 0.0, 1470.0, 956.0),
             frame_width: 256,
         }
@@ -1305,6 +1309,9 @@ impl PlatformAccessibility for SimDesktop {
                     ElementOp::Press | ElementOp::Open => self.press_locked(&mut w, id)?,
                     ElementOp::ShowMenu => {
                         return Err(PlatformError::unsupported("context menus in sim"));
+                    }
+                    ElementOp::Focus if self.cfg.focuses_nothing => {
+                        return Err(PlatformError::unsupported("this app focuses nothing"));
                     }
                     ElementOp::Focus => Self::focus_locked(&mut w, id),
                     // Terminal.app's text area is not AX-settable; inserted

@@ -19,7 +19,7 @@ use deskmage_core::gate::{
 };
 use deskmage_core::keys::{Key, KeyCombo, Modifier, NamedKey};
 use deskmage_core::platform::{
-    KeyDest, OverlayCommand, PillMode, PlatformAccessibility, PlatformInput,
+    KeyDest, MouseEventKind, OverlayCommand, PillMode, PlatformAccessibility, PlatformInput,
 };
 use deskmage_core::runner::{
     BatchCancel, BatchEvent, BatchStatus, EngineConfig, StepError, StepOutcome,
@@ -836,6 +836,60 @@ async fn a_stop_beats_a_simultaneous_approval() {
             pressed(&r)
         );
     }
+}
+
+/// GTK 4 focuses nothing when it is asked. A text field is clicked there,
+/// and nothing else is: a click would press it.
+#[tokio::test(start_paused = true)]
+async fn keys_for_a_field_that_takes_no_focus_follow_a_click_into_it() {
+    let sim = SimConfig {
+        focuses_nothing: true,
+        ..SimConfig::default()
+    };
+    let clicks = |r: &Rig| {
+        let down = |l: &&SimLog| matches!(l, SimLog::Mouse(m) if matches!(m.kind, MouseEventKind::Down(_)));
+        r.sim.log().iter().filter(down).count()
+    };
+    let to = |label: &str| Some(Target::label(label));
+    let typed = |label: &str| Action::Type {
+        text: "Groceries".into(),
+        clear_first: false,
+        target: to(label),
+    };
+    for mode in [ExecMode::Auto, ExecMode::Drive] {
+        let mut r = Rig::new(sim.clone(), EngineConfig::default(), Arc::new(DenyAllGate));
+        r.start_frames();
+        r.engine.observe().await.unwrap();
+        let res = r
+            .engine
+            .run_batch(batch(mode, vec![typed("Search")]), None, None)
+            .await;
+        assert_eq!(res.status, BatchStatus::Completed, "{mode:?}");
+        assert_eq!(r.sim.query(), "Groceries", "{mode:?}");
+        assert_eq!(clicks(&r), 1, "{mode:?}");
+
+        let key = Action::Key {
+            combo: KeyCombo::named(NamedKey::Down),
+            target: to("New Note"),
+        };
+        let res = r.engine.run_batch(batch(mode, vec![key]), None, None).await;
+        assert!(matches!(res.status, BatchStatus::Failed { .. }), "{res:?}");
+        assert!(pressed(&r).is_empty() && clicks(&r) == 1, "{mode:?}");
+    }
+    // In the background the pointer is the user's.
+    let mut r = Rig::new(sim, EngineConfig::default(), Arc::new(DenyAllGate));
+    r.start_frames();
+    r.engine.observe().await.unwrap();
+    let res = r
+        .engine
+        .run_batch(
+            batch(ExecMode::Background, vec![typed("Search")]),
+            None,
+            None,
+        )
+        .await;
+    assert!(matches!(res.status, BatchStatus::Failed { .. }), "{res:?}");
+    assert_eq!(clicks(&r), 0);
 }
 
 fn esc(at_ns: u64) -> RawInputEvent {
