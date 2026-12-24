@@ -43,8 +43,8 @@ use crate::advisor::{
 };
 use crate::live::Attachment;
 use crate::planner::{
-    Part, PlanRequest, PlanTurn, Planner, Reply, StopReason, Turn, TurnError, Usage, prompt,
-    stream_plan,
+    Did, Part, PlanRequest, PlanTurn, Planner, Reply, StopReason, TaskView, Turn, TurnError, Usage,
+    prompt, stream_plan,
 };
 use crate::stream::PumpError;
 use crate::voice::JpegOptions;
@@ -55,6 +55,8 @@ mod tests;
 
 /// The answer a "done" check is asked about.
 const DONE: &str = "done";
+/// How much of what happened a [`TaskView`] tells.
+const MAX_DID: usize = 40;
 
 /// How a task runs.
 #[derive(Clone, Debug)]
@@ -570,6 +572,16 @@ impl<'a> Task<'a> {
         let mut clean = true;
         // What was tried, for the advisor (never typed text).
         let mut attempts: Vec<String> = Vec::new();
+        // The same, as data (see [`TaskView`]).
+        let mut did: Vec<Did> = Vec::new();
+        let mut hint: Option<String> = None;
+        if let Some(h) = &heal {
+            let kept = h.drift.kept().min(h.base.steps.len());
+            did.extend(h.base.steps[..kept].iter().map(|s| Did::Step {
+                action: s.action.clone(),
+                failed: None,
+            }));
+        }
         let mut pending = format!("Task: {request}\n");
         if let Some(h) = &heal {
             pending.push('\n');
@@ -593,14 +605,25 @@ impl<'a> Task<'a> {
                 parts.push(Part::Image(Attachment::jpeg(format!("screen-{turn}"), j)));
             }
             turns.push(Turn::User(parts));
+            if did.len() > MAX_DID {
+                did.drain(..did.len() - MAX_DID);
+            }
             let req = PlanRequest {
                 system: system.clone(),
                 turns: turns.clone(),
                 max_tokens: cfg.max_tokens,
+                task: Some(TaskView {
+                    request: request.to_string(),
+                    apps: self.engine.open_apps().await,
+                    did: did.clone(),
+                    hint: hint.take(),
+                    screen: now.clone(),
+                }),
             };
             self.tell(Progress::Planning { turn });
             let turn_started = Instant::now();
             let ran = self.planner_turn(planner, &req, turn).await;
+            did.extend(ran.notes.iter().cloned().map(Did::Said));
             let mut tr = TurnReport {
                 turn,
                 model: None,
@@ -742,7 +765,11 @@ impl<'a> Task<'a> {
                                 );
                                 return TaskOutcome::Done { summary };
                             }
-                            Judged::Again(text) => pending.push_str(&text),
+                            Judged::Again { text, advice } => {
+                                pending.push_str(&text);
+                                did.push(Did::NotDone);
+                                hint = advice;
+                            }
                             Judged::End(o) => return o,
                         }
                         screen = now;
@@ -764,6 +791,16 @@ impl<'a> Task<'a> {
             for (i, a) in ran.actions.iter().enumerate() {
                 let r = result.steps.iter().find(|s| s.index == i);
                 attempts.push(attempt_line(turn, a, r.map(|s| outcome_text(&s.outcome))));
+                let failed = match r.map(|s| &s.outcome) {
+                    Some(StepOutcome::Done | StepOutcome::WouldRun) => None,
+                    Some(StepOutcome::Failed { error }) => Some(error.clone()),
+                    // Declined, stopped or not reached: it did not happen.
+                    Some(StepOutcome::Denied | StepOutcome::Aborted) | None => continue,
+                };
+                did.push(Did::Step {
+                    action: a.clone(),
+                    failed,
+                });
             }
             if attempts.len() > 12 {
                 attempts.drain(..attempts.len() - 12);
@@ -845,7 +882,12 @@ impl<'a> Task<'a> {
                         )
                         .await
                     {
-                        Ok(text) => pending.push_str(&text),
+                        Ok(advice) => {
+                            if let Some(a) = &advice {
+                                pending.push_str(&told(&stuck, a));
+                            }
+                            hint = advice;
+                        }
                         Err(cause) => return TaskOutcome::Stopped { cause },
                     }
                 }
@@ -875,7 +917,11 @@ impl<'a> Task<'a> {
                             self.save(recorder, heal.as_ref(), clean, request, started.elapsed());
                         return TaskOutcome::Done { summary };
                     }
-                    Judged::Again(text) => pending.push_str(&text),
+                    Judged::Again { text, advice } => {
+                        pending.push_str(&text);
+                        did.push(Did::NotDone);
+                        hint = advice;
+                    }
                     Judged::End(o) => return o,
                 }
             }
@@ -1077,6 +1123,7 @@ impl<'a> Task<'a> {
              again: finish what is missing, or say what stops you.\n",
             p * 100.0
         );
+        let mut advice = None;
         match esc.observe(Signal::DoneNotCorroborated) {
             Escalate::No => {}
             Escalate::Ask(stuck) => {
@@ -1084,7 +1131,12 @@ impl<'a> Task<'a> {
                     .advise(request, &stuck, attempts, Some(screen), esc, report)
                     .await
                 {
-                    Ok(advice) => text.push_str(&advice),
+                    Ok(a) => {
+                        if let Some(a) = &a {
+                            text.push_str(&told(&stuck, a));
+                        }
+                        advice = a;
+                    }
                     Err(cause) => return Judged::End(TaskOutcome::Stopped { cause }),
                 }
             }
@@ -1095,11 +1147,11 @@ impl<'a> Task<'a> {
                 });
             }
         }
-        Judged::Again(text)
+        Judged::Again { text, advice }
     }
 
-    /// Ask the advisor, if there is one. The text to give the planner, or
-    /// why the task was stopped while it was asked.
+    /// Ask the advisor, if there is one. What it said, or why the task was
+    /// stopped while it was asked.
     async fn advise(
         &self,
         request: &str,
@@ -1108,9 +1160,9 @@ impl<'a> Task<'a> {
         screen: Option<&Snapshot>,
         esc: &mut Escalation,
         report: &mut TaskReport,
-    ) -> Result<String, AbortCause> {
+    ) -> Result<Option<String>, AbortCause> {
         let Some(advisor) = self.advisor else {
-            return Ok(String::new());
+            return Ok(None);
         };
         self.tell(Progress::Advising {
             why: stuck.to_string(),
@@ -1131,10 +1183,7 @@ impl<'a> Task<'a> {
                 esc.spent(&a.usage);
                 let tokens = tokens_of(&a.usage);
                 report.usage.advisor_tokens += tokens;
-                let text = format!(
-                    "Advice from a second model, because {stuck}: {}\n",
-                    a.text.trim()
-                );
+                let text = a.text.trim().to_string();
                 report.advice.push(AdviceReport {
                     why: stuck.to_string(),
                     model: a.model,
@@ -1143,7 +1192,7 @@ impl<'a> Task<'a> {
                     tokens,
                     elapsed_ms: millis(a.elapsed),
                 });
-                text
+                Some(text)
             }
             Err(e) => {
                 report.advice.push(AdviceReport {
@@ -1154,7 +1203,7 @@ impl<'a> Task<'a> {
                     tokens: 0,
                     elapsed_ms: millis(started.elapsed()),
                 });
-                String::new()
+                None
             }
         })
     }
@@ -1251,9 +1300,18 @@ struct Ran {
 
 enum Judged {
     Done,
-    /// Not done: tell the planner this.
-    Again(String),
+    /// Not done: tell the planner this. `advice` is the advisor's part of
+    /// it, if it was asked.
+    Again {
+        text: String,
+        advice: Option<String>,
+    },
     End(TaskOutcome),
+}
+
+/// The advisor's words, as the conversation gives them to the planner.
+fn told(stuck: &Stuck, advice: &str) -> String {
+    format!("Advice from a second model, because {stuck}: {advice}\n")
 }
 
 /// What a reply in words says.

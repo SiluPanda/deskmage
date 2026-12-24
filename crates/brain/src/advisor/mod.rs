@@ -292,6 +292,7 @@ impl Advisor {
             system: ADVISOR_SYSTEM.into(),
             turns: vec![Turn::user(advice_prompt(req))],
             max_tokens: self.max_tokens,
+            task: None,
         };
         let outcome = self.planner.plan(&plan).await?.finish().await?;
         let text = outcome.reply.text.trim().to_string();

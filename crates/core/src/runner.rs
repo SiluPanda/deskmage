@@ -982,6 +982,11 @@ impl Engine {
         self.observe_as(false).await
     }
 
+    /// The names of the open apps. Empty where the system cannot say.
+    pub async fn open_apps(&self) -> Vec<String> {
+        self.primary.apps().await.unwrap_or_default()
+    }
+
     /// Observe and install for the running batch.
     async fn observe_now(&self) -> Result<Arc<Snapshot>, StepError> {
         self.observe_as(true).await

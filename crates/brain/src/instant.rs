@@ -346,7 +346,7 @@ fn amount_prefix(w: &[Word]) -> bool {
         }
 }
 
-fn looks_like_url(w: &str) -> bool {
+pub(crate) fn looks_like_url(w: &str) -> bool {
     if w.contains('@') {
         return false;
     }
@@ -373,7 +373,7 @@ fn looks_like_url(w: &str) -> bool {
             .is_some_and(|tld| tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic())))
 }
 
-fn to_url(w: &str) -> String {
+pub(crate) fn to_url(w: &str) -> String {
     let lower = w.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
         w.to_string()

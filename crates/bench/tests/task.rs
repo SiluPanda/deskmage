@@ -10,6 +10,7 @@ use std::time::Duration;
 use deskmage_bench::rig::Rig;
 use deskmage_bench::sim::{SimConfig, SimLog};
 use deskmage_brain::advisor::{Advisor, EscalationPolicy};
+use deskmage_brain::planner::compact::CompactPlanner;
 use deskmage_brain::planner::mock::ScriptedPlanner;
 use deskmage_brain::planner::{Part, PlanFuture, PlanRequest, Planner, StopReason, Turn};
 use deskmage_brain::task::{Progress, Saved, Task, TaskConfig, TaskOutcome, TaskStop};
@@ -705,4 +706,116 @@ async fn esc_esc_while_the_planner_writes_ends_the_task() {
         "a latched engine is not planned for"
     );
     assert!(!r.sim.sheet_open());
+}
+
+// ------------------------------------------------- the short prompt
+
+/// The number of the element whose line in a compact prompt starts with
+/// `what` (`row "Groceries"`).
+fn number_of(prompt: &str, what: &str) -> Option<usize> {
+    prompt.lines().find_map(|l| {
+        let (n, rest) = l.split_once(' ')?;
+        rest.starts_with(what).then(|| n.parse().ok())?
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_small_model_works_from_a_short_prompt_and_one_step_per_line() {
+    let (_dir, store) = store();
+    let cfg = TaskConfig {
+        record: Some(String::new()),
+        ..config()
+    };
+    let r = ready().await;
+    // What a small model would do, from nothing but the text it gets.
+    let small = Arc::new(ScriptedPlanner::new("small", |req| {
+        let text = last_user_text(req);
+        assert_eq!(req.turns.len(), 1, "each prompt stands alone");
+        let turn = text.matches("\n- ").count();
+        Ok(match turn {
+            // It counts wrong, but names what it wants.
+            0 => "press 999 \"Trip ideas\"\nnote \"it was there\"".into(),
+            1.. if !text.contains("set \"Search\"") => {
+                let n = number_of(&text, "search_field \"Search\"").expect("a search field");
+                format!("set {n} \"Search\" = \"Groceries\"\nkey Return\n")
+            }
+            _ => match number_of(&text, "row \"Groceries\"") {
+                Some(n) if !text.contains("press \"Groceries\"") => {
+                    format!("press {n} \"Groceries\"")
+                }
+                _ => "done The Groceries note is open.".into(),
+            },
+        })
+    }));
+    let planner = CompactPlanner::new(small.clone());
+    let secrets = Args::new();
+    let task = Task {
+        planner: Some(&planner),
+        store: Some(&store),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    let report = task.run("open my Groceries note").await;
+    let prompts: Vec<String> = small.requests().iter().map(last_user_text).collect();
+    assert_eq!(
+        report.outcome,
+        TaskOutcome::Done {
+            summary: "The Groceries note is open.".into()
+        },
+        "{report:#?}\n{}",
+        prompts.join("\n\n")
+    );
+    assert_eq!(r.sim.selected_title().as_deref(), Some("Groceries"));
+    // The history tells each step in the model's own words.
+    let last = prompts.last().unwrap();
+    for line in [
+        "- note \"it was there\"\n- press \"Trip ideas\"\n",
+        "- set \"Search\" = \"Groceries\"\n- key Return\n",
+        "- press \"Groceries\"\nScreen: ",
+    ] {
+        assert!(last.contains(line), "{line:?} is not in\n{last}");
+    }
+    // It stays small however long the task runs.
+    assert!(last.len() < 3000, "{} bytes", last.len());
+    // What it did is kept like any other planner's work.
+    assert!(
+        matches!(report.saved, Some(Saved::Recorded { .. })),
+        "{:?}",
+        report.saved
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_small_model_hears_why_a_step_failed_and_that_it_was_not_done() {
+    let r = ready().await;
+    let small = Arc::new(ScriptedPlanner::replies(
+        "small",
+        [
+            "press 0 \"No such button\"\nkey Return",
+            "Let me think.",
+            "done All set.",
+            "ask Which note do you mean?",
+        ],
+    ));
+    let planner = CompactPlanner::new(small.clone());
+    let (_judge, doubt) = judge(0.05, 0.05);
+    let cfg = config();
+    let secrets = Args::new();
+    let task = Task {
+        planner: Some(&planner),
+        gate: Some(&doubt),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    let report = task.run("open it").await;
+    assert_eq!(
+        report.outcome,
+        TaskOutcome::NeedsUser {
+            question: "Which note do you mean?".into()
+        },
+        "{report:#?}"
+    );
+    let last = last_user_text(small.requests().last().unwrap());
+    let did = "Did:\n- press \"No such button\" -> failed: it is not there\n\
+               - Let me think. -> failed: not a step\n\
+               - done -> failed: the screen does not show it\nScreen: ";
+    assert!(last.contains(did), "{last}");
 }

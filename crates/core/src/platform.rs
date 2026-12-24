@@ -222,6 +222,17 @@ pub trait PlatformAccessibility: Send + Sync {
         })
     }
 
+    /// The names of the apps that are open, as the user knows them: those
+    /// with windows or a place in the Dock or taskbar, not helpers.
+    fn apps(&self) -> PlatformFuture<'_, Vec<String>> {
+        Box::pin(async move {
+            Err(PlatformError::unsupported(format!(
+                "listing apps on {}",
+                self.name()
+            )))
+        })
+    }
+
     /// Navigate (browser backends) or open a URL with its default handler.
     fn navigate<'a>(&'a self, url: &'a str) -> PlatformFuture<'a, ()> {
         Box::pin(async move {

@@ -13,6 +13,9 @@
 //! * [`compat`]: any OpenAI-compatible Chat Completions server (DeepSeek,
 //!   OpenRouter, vLLM, LM Studio, llama.cpp, …).
 //!
+//! [`compact`] wraps any of them for a small model: a short prompt of its
+//! own instead of the conversation, and one step per line instead of JSON.
+//!
 //! The conversation ([`PlanRequest::turns`]) is neutral and append-only, so
 //! the router can switch providers between turns. A reply keeps its
 //! provider's own record ([`Native`]: thinking blocks, signatures), which
@@ -28,9 +31,12 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use deskmage_core::action::Action;
+use deskmage_core::runner::StepError;
+use deskmage_core::snapshot::Snapshot;
 use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
@@ -40,6 +46,7 @@ use crate::stream::{PumpError, pump};
 pub use crate::live::{Attachment, Usage};
 
 pub mod anthropic;
+pub mod compact;
 pub mod compat;
 pub mod gemini;
 pub mod ollama;
@@ -99,6 +106,38 @@ pub struct PlanRequest {
     /// Claude, the reasoning kept from earlier replies.
     pub turns: Vec<Turn>,
     pub max_tokens: u32,
+    /// The same task as data, for a planner that words its own prompt
+    /// ([`compact`]). The others read `turns`.
+    pub task: Option<TaskView>,
+}
+
+/// A task and where it stands.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TaskView {
+    /// What the user asked for.
+    pub request: String,
+    /// The names of the open apps, where the system can say.
+    pub apps: Vec<String>,
+    /// What happened so far, oldest first.
+    pub did: Vec<Did>,
+    /// The advisor's words, for the turn after it was asked.
+    pub hint: Option<String>,
+    /// The screen now.
+    pub screen: Option<Arc<Snapshot>>,
+}
+
+/// One thing that happened in a task.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Did {
+    /// A step that ran, and why it failed if it did.
+    Step {
+        action: Action,
+        failed: Option<StepError>,
+    },
+    /// A line of prose from the planner.
+    Said(String),
+    /// It said the task was done, and the screen did not show it.
+    NotDone,
 }
 
 /// Why a reply ended.

@@ -1,0 +1,454 @@
+use deskmage_core::action::PointSpec;
+use deskmage_core::geometry::Rect;
+use deskmage_core::snapshot::{AppContext, ElementSource};
+use serde_json::{Value, json};
+
+use super::*;
+use crate::planner::mock::ScriptedPlanner;
+use crate::stream::parse_plan;
+
+fn element(i: usize, role: &str, label: &str) -> Element {
+    Element {
+        token: ElementToken::new(7, u32::try_from(i).unwrap()),
+        source: ElementSource::Ax,
+        role: Role::from_name(role),
+        label: label.into(),
+        value: None,
+        frame: Rect::new(0.0, 0.0, 100.0, 20.0),
+        enabled: true,
+        focused: false,
+        secure: false,
+        parent: None,
+        identity: 0,
+    }
+}
+
+fn screen(app: &str, elements: Vec<Element>) -> Arc<Snapshot> {
+    let app = AppContext {
+        name: app.into(),
+        ..AppContext::default()
+    };
+    Arc::new(Snapshot {
+        generation: 7,
+        apps: vec![(ElementSource::Ax, app)],
+        elements,
+    })
+}
+
+fn mail() -> Arc<Snapshot> {
+    let e = [
+        ("window", "New Message"),
+        ("text_field", "To:"),
+        ("text_area", "Message body"),
+        ("button", "Send"),
+        ("button", "Send this message later today, please"),
+        ("button", ""),
+        ("static_text", "Send"),
+    ];
+    let e = e.iter().enumerate();
+    screen("Mail", e.map(|(i, (r, l))| element(i, r, l)).collect())
+}
+
+/// What the translator makes of a whole reply.
+fn translated(screen: &Arc<Snapshot>, reply: &str) -> String {
+    let mut t = Translator::new(Some(screen.clone()));
+    let mut out = t.push(reply);
+    out.push_str(&t.finish(true));
+    out
+}
+
+fn actions(screen: &Arc<Snapshot>, reply: &str) -> Vec<Value> {
+    let plan = parse_plan(&translated(screen, reply)).unwrap();
+    plan.iter()
+        .map(|a| serde_json::to_value(a).unwrap())
+        .collect()
+}
+
+// ---------------------------------------------------- shared with training
+
+/// Examples written by the training side (see the module's docs).
+fn shared() -> Value {
+    serde_json::from_str(include_str!("../../../tests/data/compact.json")).unwrap()
+}
+
+/// A step the history tells of, with an error that gives `why`.
+fn did(line: &str, why: Option<&str>) -> Did {
+    let failed = why.map(|w| match w {
+        "it is not there" => StepError::NotFound("x".into()),
+        "the screen changed" => StepError::Shifted("x".into()),
+        "it is disabled" => StepError::Disabled,
+        "it timed out" => StepError::Timeout { op: "x", ms: 1 },
+        "it did not work" => StepError::Unsupported("x".into()),
+        "no app has that name" => PlatformError::NotFound("x".into()).into(),
+        "not a step" => StepError::Invalid("x".into()),
+        "the screen does not show it" => return StepError::Invalid("done".into()),
+        other => panic!("{other}"),
+    });
+    if line == "done" {
+        return Did::NotDone;
+    }
+    let mut t = Translator::new(None);
+    match parse_step(line).map(|s| t.action(s)) {
+        Some(Ok(action)) => Did::Step { action, failed },
+        Some(Err(prose)) => Did::Said(prose.trim_end_matches('\n').into()),
+        None => Did::Said(format!("{UNREAD}{}", line.trim())),
+    }
+}
+
+#[test]
+fn the_prompt_is_the_one_the_model_was_trained_on() {
+    let shared = shared();
+    let cases = shared["prompts"].as_array().unwrap();
+    assert!(cases.len() >= 30);
+    for c in cases {
+        let s = |v: &Value| v.as_str().map(str::to_string);
+        let elements = c["elements"].as_array().unwrap().iter().enumerate();
+        let elements = elements.map(|(i, e)| Element {
+            value: s(&e[2]),
+            focused: e[3].as_bool().unwrap(),
+            enabled: e[4].as_bool().unwrap(),
+            secure: e[5].as_bool().unwrap(),
+            ..element(i, e[0].as_str().unwrap(), e[1].as_str().unwrap())
+        });
+        let app = AppContext {
+            name: s(&c["app"]).unwrap(),
+            window_title: s(&c["title"]),
+            url: s(&c["url"]),
+            ..AppContext::default()
+        };
+        let steps = c["did"].as_array().unwrap().iter();
+        let view = TaskView {
+            request: s(&c["task"]).unwrap(),
+            apps: serde_json::from_value(c["apps"].clone()).unwrap(),
+            did: steps
+                .map(|d| did(d[0].as_str().unwrap(), d[1].as_str()))
+                .collect(),
+            hint: s(&c["hint"]),
+            screen: Some(Arc::new(Snapshot {
+                generation: 7,
+                apps: vec![(ElementSource::Ax, app)],
+                elements: elements.collect(),
+            })),
+        };
+        let text = user_text(&view, c["os"].as_str().unwrap());
+        assert_eq!(text, c["text"].as_str().unwrap(), "{}", c["name"]);
+        assert!(!text.contains("never shown"), "a secret: {}", c["name"]);
+    }
+}
+
+#[test]
+fn steps_mean_what_they_meant_in_training() {
+    let shared = shared();
+    let n = |n: &Named| [json!(n.index), json!(n.label)];
+    for c in shared["steps"].as_array().unwrap() {
+        let line = c[0].as_str().unwrap();
+        let read = parse_step(line).map(|s| match s {
+            Step::Press(a) => [vec![json!("press")], n(&a).into()].concat(),
+            Step::Double(a) => [vec![json!("double")], n(&a).into()].concat(),
+            Step::Menu(a) => [vec![json!("menu")], n(&a).into()].concat(),
+            Step::Set(a, v) => [vec![json!("set")], n(&a).into(), vec![json!(v)]].concat(),
+            Step::Drag(a, b) => [vec![json!("drag")], n(&a).into(), n(&b).into()].concat(),
+            Step::Type(t) => vec![json!("type"), json!(t)],
+            Step::Key(k) => vec![json!("key"), json!(k)],
+            Step::Scroll { down } => vec![json!("scroll"), json!(if down { "down" } else { "up" })],
+            Step::Open(a) => vec![json!("open"), json!(a)],
+            Step::Go(a) => vec![json!("go"), json!(a)],
+            Step::Note(a) => vec![json!("note"), json!(a)],
+            Step::Wait => vec![json!("wait")],
+            Step::Done(a) => vec![json!("done"), json!(a)],
+            Step::Ask(a) => vec![json!("ask"), json!(a)],
+        });
+        assert_eq!(json!(read), c[1], "{line:?}");
+    }
+}
+
+// -------------------------------------------------------------- the reply
+
+#[test]
+fn each_line_becomes_an_action_for_the_element_it_names() {
+    let got = actions(
+        &mail(),
+        "set 1 \"To:\" = \"Anna\"\nset 2 \"Message body\" = \"I'm late\\nSorry!\"\npress 4 \
+         \"Send this message later\"\nmenu 3 \"Send\"\ndouble 3 \"Send\"\npress 5 \"\"\nkey \
+         cmd+Return\ntype \"x\"\nopen \"Notes\"\ndrag 1 \"To:\" to 3 \"Send\"",
+    );
+    let long = "Send this message later today, please";
+    assert_eq!(
+        got,
+        [
+            json!({"op": "set_value", "target": {"ref": "s7:1", "label": "To:"}, "value": "Anna"}),
+            json!({"op": "set_value", "target": {"ref": "s7:2", "label": "Message body"}, "value": "I'm late\nSorry!"}),
+            json!({"op": "press", "target": {"ref": "s7:4", "label": long}}),
+            json!({"op": "click", "target": {"ref": "s7:3", "label": "Send"}, "button": "right"}),
+            json!({"op": "click", "target": {"ref": "s7:3", "label": "Send"}, "count": 2}),
+            json!({"op": "press", "target": {"ref": "s7:5"}}),
+            json!({"op": "key", "combo": "cmd+Return"}),
+            json!({"op": "type", "text": "x"}),
+            json!({"op": "open_app", "name": "Notes"}),
+            json!({"op": "drag", "from": {"ref": "s7:1", "label": "To:"}, "to": {"ref": "s7:3", "label": "Send"}, "duration_ms": 300}),
+        ]
+    );
+}
+
+#[test]
+fn a_wrong_number_is_put_right_by_the_name_or_refused() {
+    let s = mail();
+    let press = |line: &str| actions(&s, line)[0]["target"].clone();
+    // The only control with that name (a text with it is not one).
+    let to = json!({"ref": "s7:1", "label": "To:"});
+    assert_eq!(press("press 4 \"To:\""), to);
+    assert_eq!(press("press 99 \"To:\""), to);
+    assert_eq!(
+        press("press 0 \"Send\""),
+        json!({"ref": "s7:3", "label": "Send"})
+    );
+    // Nothing has that name. The number and the name go together, so the
+    // runner refuses the step; a name alone might fit another element.
+    assert_eq!(
+        press("press 3 \"Discard\""),
+        json!({"ref": "s7:3", "label": "Discard"})
+    );
+    assert_eq!(
+        press("press 99 \"Discard\""),
+        json!({"ref": "s7:99", "label": "Discard"})
+    );
+    let nameless = press("press 3 \"\"");
+    assert_eq!(nameless, json!({"ref": "s7:3", "label": NAMELESS}));
+    // Two of them: not guessed at.
+    let twice = screen(
+        "A",
+        vec![element(0, "button", "OK"), element(1, "button", "OK")],
+    );
+    assert_eq!(
+        actions(&twice, "press 5 \"OK\"")[0]["target"],
+        json!({"ref": "s7:5", "label": "OK"})
+    );
+    // With no screen at all, still never by name alone.
+    let mut t = Translator::new(None);
+    let out = t.push("press 3 \"Send\"\n");
+    assert!(out.contains("\"ref\":\"s0:3\""), "{out}");
+}
+
+#[test]
+fn any_split_of_the_reply_gives_the_same_plan_line_by_line() {
+    let s = mail();
+    let reply = "note \"é 你好\"\nset 1 \"To:\" = \"Zoë\"\nthinking…\npress 3 \"Send\"\ndone Sent.";
+    let whole = translated(&s, reply);
+    let chars: Vec<char> = reply.chars().collect();
+    for size in 1..chars.len() {
+        let mut t = Translator::new(Some(s.clone()));
+        let mut out = String::new();
+        for c in chars.chunks(size) {
+            out.push_str(&t.push(&c.iter().collect::<String>()));
+        }
+        out.push_str(&t.finish(true));
+        assert_eq!(out, whole, "in pieces of {size}");
+    }
+    // A step is handed on when its line ends, not when the reply does.
+    let mut t = Translator::new(Some(s));
+    assert_eq!(t.push("press 3 \"Send\""), "");
+    assert!(t.push("\npress").contains("s7:3"));
+}
+
+#[test]
+fn words_that_are_not_steps_never_read_as_an_answer() {
+    let s = mail();
+    for reply in [
+        "I will press Send now",
+        "Done.",
+        "key nonsense",
+        "press Send",
+        "note \"4711\"",
+        "{\"op\": \"press\", \"target\": {\"label\": \"Send\"}}",
+        "Done: everything",
+    ] {
+        let out = translated(&s, reply);
+        let last = out.lines().last().unwrap();
+        assert_eq!(last, r#"{"op":"observe"}"#, "{reply:?} gave {out}");
+        let first = out.lines().next().unwrap();
+        assert!(
+            first.starts_with(UNREAD) || first.starts_with(NOTE),
+            "{reply:?} gave {out}"
+        );
+    }
+    // Between steps, they are only told back to the model.
+    let out = translated(&s, "hm\npress 3 \"Send\"");
+    assert_eq!(out.lines().count(), 2, "{out}");
+    assert_eq!(translated(&s, " \n\n"), "");
+    // A step too long for the engine is not one either.
+    let long = format!("type \"{}\"", "x".repeat(20_000));
+    assert!(translated(&s, &long).starts_with(UNREAD));
+}
+
+#[test]
+fn done_and_ask_end_the_reply() {
+    let s = mail();
+    assert_eq!(
+        translated(&s, "done It costs $5.\npress 3 \"Send\""),
+        "Done: It costs $5.\n"
+    );
+    assert_eq!(
+        translated(&s, "ask Which Anna?\ndone x"),
+        "Question: Which Anna?\n"
+    );
+    let out = translated(&s, "press 3 \"Send\"\ndone Sent.");
+    assert!(out.ends_with("}\nDone: Sent.\n"), "{out}");
+}
+
+#[test]
+fn a_reply_that_was_cut_off_loses_its_last_line() {
+    let s = mail();
+    let cut = |reply: &str| {
+        let mut t = Translator::new(Some(s.clone()));
+        let out = t.push(reply);
+        out + &t.finish(false)
+    };
+    assert_eq!(cut("press 3 \"Send\"\nkey Return").lines().count(), 1);
+    assert_eq!(cut("open \"Notes\""), "");
+    // A summary cut short is still a claim.
+    assert_eq!(cut("done The meeting is"), "Done: The meeting is\n");
+}
+
+#[test]
+fn a_model_that_repeats_itself_is_stopped() {
+    let s = mail();
+    let mut t = Translator::new(Some(s));
+    let out = t.push(&"key Down\n".repeat(500));
+    assert_eq!(out.lines().count(), MAX_STEPS);
+    assert!(t.full());
+}
+
+#[test]
+fn scrolling_moves_the_largest_area_by_most_of_a_page() {
+    let at = |i, role: &str, w, h| Element {
+        frame: Rect::new(0.0, 0.0, w, h),
+        ..element(i, role, "")
+    };
+    let s = screen(
+        "Notes",
+        vec![
+            at(0, "window", 1000.0, 900.0),
+            at(1, "list", 200.0, 900.0),
+            at(2, "scroll_area", 800.0, 500.0),
+        ],
+    );
+    let down = json!({"op": "scroll", "target": {"ref": "s7:2"}, "dx": 0, "dy": 350});
+    assert_eq!(actions(&s, "scroll down"), [down]);
+    let up = json!({"op": "scroll", "target": {"ref": "s7:2"}, "dx": 0, "dy": -350});
+    assert_eq!(actions(&s, "scroll up"), [up]);
+    // Nothing that scrolls: the window.
+    let s = screen("Notes", vec![at(0, "window", 1000.0, 100.0)]);
+    assert_eq!(actions(&s, "scroll down")[0]["target"]["ref"], "s7:0");
+}
+
+#[test]
+fn a_wait_ends_when_what_said_loading_is_gone() {
+    let wait = |e: Vec<Element>| actions(&screen("Safari", e), "wait")[0]["any"].clone();
+    assert_eq!(
+        wait(vec![element(0, "static_text", "Loading your inbox…")]),
+        json!([{"ax_changed": true}, {"element_gone": {"label": "Loading your inbox…", "role": "static_text", "exact": true}}])
+    );
+    assert_eq!(
+        wait(vec![element(0, "progressindicator", "")]),
+        json!([{"ax_changed": true}, {"element_gone": {"role": "progressindicator"}}])
+    );
+    assert_eq!(
+        wait(vec![element(0, "button", "Loading dock")]),
+        json!([{"ax_changed": true}])
+    );
+}
+
+#[test]
+fn addresses_and_searches_come_back_as_they_were_written() {
+    for (said, url) in [
+        ("github.com", "https://github.com"),
+        ("bbc.com/news?x=1#top", "https://bbc.com/news?x=1#top"),
+        ("https://example.com/A", "https://example.com/A"),
+        ("localhost:3000", "http://localhost:3000"),
+        (
+            "cheap flights",
+            "https://www.google.com/search?q=cheap+flights",
+        ),
+        (
+            "c++ & rust?",
+            "https://www.google.com/search?q=c%2B%2B+%26+rust%3F",
+        ),
+        ("weather", "https://www.google.com/search?q=weather"),
+        (
+            "café 你好",
+            "https://www.google.com/search?q=caf%C3%A9+%E4%BD%A0%E5%A5%BD",
+        ),
+        // Never a scheme that runs something.
+        (
+            "javascript:alert(1)",
+            "https://www.google.com/search?q=javascript%3Aalert%281%29",
+        ),
+        (
+            "file:///etc/passwd",
+            "https://www.google.com/search?q=file%3A%2F%2F%2Fetc%2Fpasswd",
+        ),
+    ] {
+        assert_eq!(address(said), url);
+        let back = said.strip_prefix("https://").unwrap_or(said);
+        assert_eq!(spoken(url), back);
+    }
+    assert_eq!(spoken("https://github.com/"), "github.com");
+}
+
+#[test]
+fn steps_of_other_planners_are_told_in_the_same_words() {
+    let point = Target {
+        point: Some(PointSpec::Norm { x: 1, y: 2 }),
+        ..Target::default()
+    };
+    let said = |a: Action| step_line(&a);
+    assert_eq!(
+        said(Action::FocusOrClick {
+            target: Target::label("Search the whole wide web")
+        }),
+        Some("press \"Search the whole wide\"".into())
+    );
+    assert_eq!(
+        said(Action::Press { target: point }),
+        Some("press \"\"".into())
+    );
+    assert_eq!(said(Action::Observe {}), None);
+    assert_eq!(did_line(&Did::Said("Opening Mail".into())), None);
+}
+
+// ------------------------------------------------------------ the planner
+
+#[tokio::test]
+async fn it_asks_with_the_short_prompt_and_answers_with_actions() {
+    let steps = "set 1 \"To:\" = \"Anna\"\npress 3 \"Send\"";
+    let inner = Arc::new(ScriptedPlanner::replies("small", [steps]));
+    let planner = CompactPlanner::new(inner.clone());
+    let req = PlanRequest {
+        system: "the long prompt".into(),
+        turns: vec![Turn::user("the long conversation")],
+        max_tokens: 4096,
+        task: Some(TaskView {
+            request: "tell Anna I'm late".into(),
+            screen: Some(mail()),
+            ..TaskView::default()
+        }),
+    };
+    let out = planner.plan(&req).await.unwrap().finish().await.unwrap();
+    assert_eq!(out.stop, StopReason::Done);
+    let plan = parse_plan(&out.reply.text).unwrap();
+    assert_eq!(plan.len(), 2, "{}", out.reply.text);
+    let asked = inner.requests();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].system, SYSTEM);
+    assert_eq!(asked[0].max_tokens, MAX_REPLY_TOKENS);
+    let Turn::User(parts) = &asked[0].turns[0] else {
+        panic!("{:?}", asked[0].turns)
+    };
+    let text = crate::planner::joined_text(parts);
+    assert!(text.starts_with("Task: tell Anna I'm late\nOS: "), "{text}");
+    assert!(!text.contains("the long"), "{text}");
+    // Without the task as data there is nothing to ask with.
+    let bare = PlanRequest { task: None, ..req };
+    let e = planner.plan(&bare).await.err().unwrap();
+    assert!(matches!(e, PlannerError::Config(_)), "{e}");
+}

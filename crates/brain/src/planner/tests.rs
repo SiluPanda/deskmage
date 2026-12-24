@@ -36,6 +36,7 @@ pub(super) fn request() -> PlanRequest {
             Turn::user("it is in Downloads"),
         ],
         max_tokens: 1024,
+        task: None,
     }
 }
 
