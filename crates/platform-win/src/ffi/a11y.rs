@@ -318,6 +318,10 @@ impl IUIAutomationEventHandler_Impl for Events_Impl {
 }
 
 impl IPropertyChanged_Impl for Events_Impl {
+    /// # Safety
+    ///
+    /// As UI Automation calls it: `sender` is null or an element that lives
+    /// for the duration of the call.
     unsafe fn property_changed(
         &self,
         sender: *mut c_void,
@@ -325,8 +329,7 @@ impl IPropertyChanged_Impl for Events_Impl {
         // Never read: it may be a password field's text.
         _value: ManuallyDrop<VARIANT>,
     ) -> HRESULT {
-        // SAFETY: UI Automation passes null or an element that lives for the
-        // duration of the call.
+        // SAFETY: the caller guarantees it.
         if let Some(el) = unsafe { IUIAutomationElement::from_raw_borrowed(&sender) } {
             let (identity, pid, _) = ids(el);
             self.notify(uia::property_notification(property), identity, pid);
