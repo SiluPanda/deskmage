@@ -257,6 +257,7 @@ async fn session<T>(
         firewall: Firewall::default(),
         config: EngineConfig {
             screen,
+            paused_text: PAUSED.into(),
             ..Default::default()
         },
     });
@@ -538,15 +539,14 @@ impl Shell {
                 PillMode::Stopped,
                 "Stopped by Esc Esc. Choose Resume in the menu bar to continue.",
             ),
-            SovereigntySignal::Yield => pill(
-                &self.overlay,
-                PillMode::Paused,
-                "You took the mouse, so I let go. Choose Resume to continue.",
-            ),
+            SovereigntySignal::Yield => pill(&self.overlay, PillMode::Paused, PAUSED),
             SovereigntySignal::Hush => {}
         }
     }
 }
+
+/// What the pill says while the user has the mouse.
+const PAUSED: &str = "You have the mouse. Choose Resume in the menu bar to continue.";
 
 fn resume(engine: &Engine, overlay: &MacOverlay) {
     if engine.kill_switch().is_latched() {

@@ -201,6 +201,7 @@ async fn session<T>(opts: NativeOptions, work: Work<T>) -> Result<T, String> {
         firewall: Firewall::default(),
         config: EngineConfig {
             screen,
+            paused_text: paused_text(opts.shell),
             ..Default::default()
         },
     });
@@ -269,11 +270,9 @@ async fn session<T>(opts: NativeOptions, work: Work<T>) -> Result<T, String> {
                     PillMode::Stopped,
                     &format!("Stopped by Esc Esc.{how}"),
                 ),
-                SovereigntySignal::Yield => pill(
-                    o.as_ref(),
-                    PillMode::Paused,
-                    &format!("You took the mouse, so I let go.{how}"),
-                ),
+                SovereigntySignal::Yield => {
+                    pill(o.as_ref(), PillMode::Paused, &paused_text(resumes))
+                }
             }
         }
     });
@@ -294,6 +293,16 @@ async fn session<T>(opts: NativeOptions, work: Work<T>) -> Result<T, String> {
     // Nothing the work started outlives it.
     engine.kill_switch().cancel_current(AbortCause::Shutdown);
     out
+}
+
+/// What the pill says while the user has the mouse.
+fn paused_text(resumes: bool) -> String {
+    let how = if resumes {
+        " Click here to resume."
+    } else {
+        ""
+    };
+    format!("You took the mouse, so I let go.{how}")
 }
 
 /// No overlay: what would be shown goes nowhere, and no card can be.

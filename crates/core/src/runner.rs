@@ -91,6 +91,9 @@ pub struct EngineConfig {
     /// launches take seconds).
     pub app_activation_timeout: Duration,
     pub sovereignty: SovereigntyConfig,
+    /// What the pill says while the user has the mouse: also how to go on,
+    /// where there is a control for it.
+    pub paused_text: String,
     /// Frame differencing and busy-region suppression.
     pub frame_diff: FrameDiffConfig,
     pub busy: BusyConfig,
@@ -130,6 +133,7 @@ impl Default for EngineConfig {
             drag_hz: 120,
             app_activation_timeout: Duration::from_secs(5),
             sovereignty: SovereigntyConfig::default(),
+            paused_text: "Paused: you have the mouse".into(),
             frame_diff: FrameDiffConfig::default(),
             busy: BusyConfig::default(),
             ground_region_pt: 480.0,
@@ -2057,21 +2061,27 @@ impl Engine {
     // --------------------------------------------------------------- waiting
 
     async fn wait_resumed(&self, run: &Run, index: usize) -> Result<(), StepEnd> {
-        if !self.yield_ctl.is_yielded() {
+        if self.yield_ctl.is_free() {
             return Ok(());
         }
-        run.emit(BatchEvent::Yielded { step: index });
-        self.overlay(
-            run,
-            OverlayCommand::Pill {
-                mode: PillMode::Paused,
-                text: "Paused — you have the mouse".into(),
-            },
-        );
+        let paused = self.yield_ctl.is_yielded();
+        if paused {
+            run.emit(BatchEvent::Yielded { step: index });
+            self.overlay(
+                run,
+                OverlayCommand::Pill {
+                    mode: PillMode::Paused,
+                    text: self.cfg.paused_text.clone(),
+                },
+            );
+        }
         tokio::select! {
             biased;
             _ = run.cancel.cancelled() => return Err(StepEnd::Stop(BatchStatus::Aborted { cause: self.abort_cause(run) })),
             _ = self.yield_ctl.wait_resumed() => {}
+        }
+        if !paused {
+            return Ok(());
         }
         run.emit(BatchEvent::Resumed { step: index });
         self.overlay(

@@ -12,12 +12,13 @@
 //! * **Physical mouse movement** beyond a displacement threshold within a
 //!   short window, or a physical click, while the agent drives the pointer →
 //!   yield: the runner pauses before its next pointer action. Desk nudges
-//!   (small or back-and-forth jitter) do not trigger it.
+//!   (small or back-and-forth jitter) do not trigger it. When the user says
+//!   to go on, the runner waits for the mouse to come to rest first.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
@@ -306,19 +307,28 @@ impl KillSwitch {
     }
 }
 
+/// After the user says to go on, the mouse has to be left alone for this
+/// long first. The click that said so can be seen after it took effect
+/// (X11), and the hand has yet to leave what it clicked.
+const REST: Duration = Duration::from_millis(300);
+
 /// Pause/resume handshake between the watchdog and the runner.
 #[derive(Debug, Default)]
 pub struct YieldControl {
     yielded: AtomicBool,
     resumed: Notify,
+    /// Since the user said to go on: when the mouse was last used.
+    hand: Mutex<Option<tokio::time::Instant>>,
 }
 
 impl YieldControl {
     pub fn request_yield(&self) {
+        *self.hand() = None;
         self.yielded.store(true, Ordering::SeqCst);
     }
 
     pub fn resume(&self) {
+        *self.hand() = Some(tokio::time::Instant::now());
         self.yielded.store(false, Ordering::SeqCst);
         self.resumed.notify_waiters();
     }
@@ -327,14 +337,42 @@ impl YieldControl {
         self.yielded.load(Ordering::SeqCst)
     }
 
-    /// Resolves once not yielded (immediately if not yielded now).
+    fn hand(&self) -> std::sync::MutexGuard<'_, Option<tokio::time::Instant>> {
+        self.hand.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// When the hand that said to go on will have rested, if not yet.
+    fn rests_at(&self) -> Option<tokio::time::Instant> {
+        let at = (*self.hand())? + REST;
+        (at > tokio::time::Instant::now()).then_some(at)
+    }
+
+    /// The user uses the mouse: is it the hand that just said to go on?
+    /// Then it has yet to rest from now on.
+    fn still_leaving(&self) -> bool {
+        let leaving = self.rests_at().is_some();
+        *self.hand() = leaving.then(tokio::time::Instant::now);
+        leaving
+    }
+
+    /// Whether the mouse is the agent's to use now.
+    pub fn is_free(&self) -> bool {
+        !self.is_yielded() && self.rests_at().is_none()
+    }
+
+    /// Resolves once the mouse is free (immediately if it is now).
     pub async fn wait_resumed(&self) {
         loop {
             let notified = self.resumed.notified();
-            if !self.is_yielded() {
-                return;
+            if self.is_yielded() {
+                notified.await;
+                continue;
             }
-            notified.await;
+            let Some(at) = self.rests_at() else { return };
+            tokio::select! {
+                _ = tokio::time::sleep_until(at) => {}
+                _ = notified => {}
+            }
         }
     }
 }
@@ -401,7 +439,10 @@ impl HumanSovereignty {
             return None;
         }
         let clicked = self.cfg.yield_on_click && matches!(ev.kind, RawInputKind::MouseDown { .. });
-        if (self.mouse.on_event(ev) || clicked) && !self.yield_ctl.is_yielded() {
+        if (self.mouse.on_event(ev) || clicked)
+            && !self.yield_ctl.is_yielded()
+            && !self.yield_ctl.still_leaving()
+        {
             self.yield_ctl.request_yield();
             return Some(SovereigntySignal::Yield);
         }
@@ -808,8 +849,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn yield_only_while_driving_the_pointer() {
+    #[tokio::test(start_paused = true)]
+    async fn yield_only_while_driving_the_pointer() {
         let (_rec, _input, kill, y, p) = rig();
         let mut hs =
             HumanSovereignty::new(SovereigntyConfig::default(), kill, y.clone(), p.clone());
@@ -826,6 +867,7 @@ mod tests {
         assert!(y.is_yielded());
         y.resume();
         assert!(!y.is_yielded());
+        tokio::time::advance(REST).await;
         // A physical click also yields.
         let click = RawInputEvent {
             kind: RawInputKind::MouseDown {
@@ -840,9 +882,10 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn wait_resumed_wakes_on_resume() {
         let y = Arc::new(YieldControl::default());
+        assert!(y.is_free());
         y.request_yield();
         let y2 = y.clone();
         let h = tokio::spawn(async move { y2.wait_resumed().await });
@@ -850,6 +893,43 @@ mod tests {
         assert!(!h.is_finished());
         y.resume();
         h.await.unwrap();
+        assert!(y.is_free());
+    }
+
+    /// The click that says to go on, and the hand's way off the button, are
+    /// no reason to pause again; the agent waits for them to be over.
+    #[tokio::test(start_paused = true)]
+    async fn the_hand_that_says_to_go_on_may_leave_the_mouse() {
+        let (_rec, _input, kill, y, p) = rig();
+        p.store(true, Ordering::SeqCst);
+        let mut hs = HumanSovereignty::new(SovereigntyConfig::default(), kill, y.clone(), p);
+        hs.on_event(&mv(0.0, 0.0, 0));
+        assert!(hs.on_event(&mv(100.0, 0.0, 20)).is_some());
+        let y2 = y.clone();
+        let gone_on = tokio::spawn(async move { y2.wait_resumed().await });
+        y.resume();
+        let click = RawInputEvent {
+            kind: RawInputKind::MouseDown {
+                at: Point::new(100.0, 0.0),
+            },
+            at_ns: 1_000_000_000,
+            synthetic: false,
+        };
+        assert!(hs.on_event(&click).is_none());
+        for i in 1..=8u32 {
+            tokio::time::advance(Duration::from_millis(100)).await;
+            let at = 1_000 + u64::from(i) * 100;
+            assert!(hs.on_event(&mv(f64::from(i) * 60.0, 0.0, at)).is_none());
+            tokio::task::yield_now().await;
+            assert!(!y.is_yielded() && !y.is_free() && !gone_on.is_finished());
+        }
+        tokio::time::advance(REST).await;
+        gone_on.await.unwrap();
+        assert!(y.is_free());
+        // The next time it is the user who wants the mouse.
+        hs.on_event(&mv(0.0, 0.0, 9_000));
+        assert!(hs.on_event(&mv(100.0, 0.0, 9_020)).is_some());
+        assert!(y.is_yielded());
     }
 
     proptest! {
