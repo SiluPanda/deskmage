@@ -154,6 +154,27 @@ pub enum UiEventKind {
     },
 }
 
+impl UiEventKind {
+    /// Whether it says that something came or moved, and not only that it
+    /// went, or that something has another value now.
+    pub fn brings(&self) -> bool {
+        use AxNotification::*;
+        match self {
+            Self::Ax {
+                source,
+                notification: n,
+                identity,
+                ..
+            } => {
+                !matches!(n, TitleChanged | ElementDestroyed | MenuClosed)
+                    && n.invalidation(*source, *identity).is_some()
+            }
+            Self::Cdp { .. } => true,
+            Self::Frame(_) => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct UiEvent {
     /// Strictly increasing per bus.
@@ -169,6 +190,9 @@ pub struct EventBus {
     seq: Arc<AtomicU64>,
     /// Sequence of the latest AX or CDP event (0 = none yet).
     last_semantic: Arc<AtomicU64>,
+    /// The latest event that [brings](UiEventKind::brings) something. Never
+    /// held while one is sent: a waker may read it from inside a send.
+    last_brought: Arc<Mutex<Option<(u64, Instant)>>>,
     order: Arc<Mutex<()>>,
 }
 
@@ -179,6 +203,7 @@ impl EventBus {
             tx,
             seq: Arc::new(AtomicU64::new(0)),
             last_semantic: Arc::new(AtomicU64::new(0)),
+            last_brought: Arc::default(),
             order: Arc::new(Mutex::new(())),
         }
     }
@@ -195,11 +220,11 @@ impl EventBus {
         if matches!(kind, UiEventKind::Ax { .. } | UiEventKind::Cdp { .. }) {
             self.last_semantic.fetch_max(seq, Ordering::SeqCst);
         }
-        let _ = self.tx.send(UiEvent {
-            seq,
-            at: Instant::now(),
-            kind,
-        });
+        let at = Instant::now();
+        if kind.brings() {
+            *self.last_brought.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, at));
+        }
+        let _ = self.tx.send(UiEvent { seq, at, kind });
         seq
     }
 
@@ -219,6 +244,12 @@ impl EventBus {
     /// send.
     pub fn last_semantic_seq(&self) -> u64 {
         self.last_semantic.load(Ordering::SeqCst)
+    }
+
+    /// The latest event that [brings](UiEventKind::brings) something: its
+    /// sequence number, and when it was.
+    pub fn last_brought(&self) -> Option<(u64, Instant)> {
+        *self.last_brought.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 

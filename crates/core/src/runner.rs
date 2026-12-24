@@ -133,6 +133,10 @@ pub struct Rest {
     pub first: Duration,
     /// For the next one, after each.
     pub quiet: Duration,
+    /// For what was there to go, after something comes in its place. An app
+    /// fades the old page out (GTK takes 200 ms for it) and says nothing
+    /// until it is gone. Whoever looks before that sees both.
+    pub fade: Duration,
     /// In all: some apps never rest.
     pub most: Duration,
 }
@@ -142,6 +146,7 @@ impl Default for Rest {
         Self {
             first: Duration::from_millis(300),
             quiet: Duration::from_millis(120),
+            fade: Duration::from_millis(350),
             most: Duration::from_millis(1_200),
         }
     }
@@ -1204,8 +1209,13 @@ impl Engine {
         let since = self.last_input.load(Ordering::SeqCst);
         let start = Instant::now();
         let end = start + r.most;
+        // After a change: until when it is quiet, and what was there is gone.
+        let after = |change: Instant| match bus.last_brought() {
+            Some((seq, at)) if seq > since => (at + r.fade).max(change + r.quiet),
+            _ => change + r.quiet,
+        };
         let mut until = match bus.last_semantic_seq() > since {
-            true => start + r.quiet,
+            true => after(start),
             false => start + r.first,
         };
         while Instant::now() < end {
@@ -1214,9 +1224,9 @@ impl Engine {
                 ev = rx.recv() => match ev {
                     // A frame says nothing about what can be read.
                     Ok(UiEvent { kind: UiEventKind::Frame(_), .. }) => {}
-                    Ok(ev) => until = ev.at + r.quiet,
+                    Ok(ev) => until = after(ev.at),
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        until = Instant::now() + r.quiet;
+                        until = after(Instant::now());
                     }
                     Err(broadcast::error::RecvError::Closed) => return,
                 },
@@ -7192,11 +7202,12 @@ mod page_backend_tests {
 
     #[tokio::test(start_paused = true)]
     async fn resting_lasts_until_the_last_input_has_had_its_effect() {
+        use crate::events::AxNotification as N;
         let e = engine(Fixed::new(vec![browser_ax(7)]), Fixed::new(Vec::new()));
         let ms = Duration::from_millis;
         let r = e.config().rest;
         // Something changes at these times. How long does it rest?
-        let rests = async |changes: &[u64]| {
+        let rests = async |changes: &[(u64, N)]| {
             // What was there before the last input is not what it set off.
             e.last_input
                 .store(e.router().bus().last_seq(), Ordering::SeqCst);
@@ -7206,11 +7217,10 @@ mod page_backend_tests {
                 start.elapsed()
             };
             let happens = async {
-                for at in changes {
+                for (at, n) in changes {
                     tokio::time::sleep_until(start + ms(*at)).await;
-                    let n = crate::events::AxNotification::LayoutChanged;
                     e.router()
-                        .ax_notification(ElementSource::Ax, n, None, Some(7));
+                        .ax_notification(ElementSource::Ax, n.clone(), None, Some(7));
                 }
                 std::future::pending::<Duration>().await
             };
@@ -7220,23 +7230,35 @@ mod page_backend_tests {
         // Nothing comes of it.
         let t = rests(&[]).await;
         assert!(about(t, r.first), "{t:?}");
+        // A digit in a calculator.
+        let t = rests(&[(20, N::ValueChanged), (30, N::ValueChanged)]).await;
+        assert!(about(t, ms(30) + r.quiet), "{t:?}");
         // A dialog comes late, and its buttons a little after it.
-        let t = rests(&[200, 290]).await;
+        let t = rests(&[(200, N::WindowCreated), (290, N::Created)]).await;
+        assert!(about(t, ms(290) + r.fade), "{t:?}");
+        // One page fades out while the next is there already. It says so at
+        // the end, and not a word in between.
+        let page = [
+            (20, N::Created),
+            (30, N::ValueChanged),
+            (290, N::ElementDestroyed),
+        ];
+        let t = rests(&page).await;
         assert!(about(t, ms(290) + r.quiet), "{t:?}");
         // An app that never rests.
-        let restless: Vec<u64> = (1..100).map(|k| k * 50).collect();
+        let restless: Vec<_> = (1..100).map(|k| (k * 50, N::LayoutChanged)).collect();
         let t = rests(&restless).await;
         assert!(about(t, r.most), "{t:?}");
         // The change was there before anyone began to wait for it.
         e.last_input
             .store(e.router().bus().last_seq(), Ordering::SeqCst);
-        let n = crate::events::AxNotification::WindowCreated;
         e.router()
-            .ax_notification(ElementSource::Ax, n, None, Some(7));
+            .ax_notification(ElementSource::Ax, N::WindowCreated, None, Some(7));
+        tokio::time::sleep_until(Instant::now() + ms(200)).await;
         let start = Instant::now();
         e.rest().await;
         let t = start.elapsed();
-        assert!(about(t, r.quiet), "{t:?}");
+        assert!(about(t, r.fade - ms(200)), "{t:?}");
     }
 
     /// It names each step in the terminal it was started from. That line
@@ -7252,14 +7274,15 @@ mod page_backend_tests {
             e.router()
                 .ax_notification(ElementSource::Ax, n, None, Some(pid));
         };
-        let rests = async |by: i32| {
+        let rests = async |by: i32, line: &[N]| {
             e.last_input
                 .store(e.router().bus().last_seq(), Ordering::SeqCst);
             let start = Instant::now();
             // The line, and then the dialog that the step opens.
             let happens = async {
-                told(N::ValueChanged, by);
-                told(N::LayoutChanged, by);
+                for n in line {
+                    told(n.clone(), by);
+                }
                 tokio::time::sleep_until(start + ms(200)).await;
                 told(N::Created, 7);
                 std::future::pending::<()>().await;
@@ -7271,9 +7294,10 @@ mod page_backend_tests {
             }
         };
         let printing = e.prints_in(9);
-        assert!(rests(9).await >= ms(200) + r.quiet);
+        let line = [N::ValueChanged, N::LayoutChanged];
+        assert!(rests(9, &line).await >= ms(200) + r.fade);
         // Another app's text is one.
-        assert!(rests(8).await < ms(200));
+        assert!(rests(8, &line[..1]).await < ms(200));
         // It voids no refs either, but that the terminal comes to the front
         // does.
         e.observe().await.unwrap();
@@ -7284,7 +7308,7 @@ mod page_backend_tests {
         told(N::FocusedWindowChanged, 9);
         assert_eq!(changes(), before + 1);
         drop(printing);
-        assert!(rests(9).await < ms(200));
+        assert!(rests(9, &line[..1]).await < ms(200));
     }
 
     /// The form came while the planner thought. Asked to wait for it then,
