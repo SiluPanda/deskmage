@@ -10,6 +10,7 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand};
 use deskmage_bench::rig::{Rig, RigExtras};
 use deskmage_bench::sim::SimConfig;
+use deskmage_brain::planner::log::PlanLog;
 use deskmage_brain::task::TaskStop;
 #[cfg(any(unix, windows))]
 use deskmage_cli::daemon;
@@ -267,6 +268,11 @@ struct TaskArgs {
     /// not a terminal.
     #[arg(long)]
     json: bool,
+    /// Add to FILE what the planner was shown and what it answered, word for
+    /// word, and each step: for finding out why a task went wrong. It holds
+    /// what was on your screen, so read it before you give it to anyone.
+    #[arg(long, value_name = "FILE")]
+    log: Option<PathBuf>,
     #[command(flatten)]
     planner: PlannerArg,
     #[command(flatten)]
@@ -343,9 +349,10 @@ impl PlannerArg {
     fn planner(
         &self,
         llama_server: Option<&PathBuf>,
+        log: Option<Arc<PlanLog>>,
     ) -> Result<Result<DynPlanner, String>, String> {
         let Some(api) = &self.planner else {
-            return Ok(task::installed_planner(llama_server));
+            return Ok(task::installed_planner(llama_server, log));
         };
         if api.eq_ignore_ascii_case(task::NO_PLANNER) {
             return Ok(Err(
@@ -358,6 +365,7 @@ impl PlannerArg {
             url: self.planner_url.clone(),
             prompt: self.planner_prompt,
             llama_server: llama_server.cloned(),
+            log,
         };
         Self::open(&c, "planner", task::COMPAT_KEY_ENV[0]).map(Ok)
     }
@@ -373,12 +381,12 @@ impl PlannerArg {
             // Looked for when it is needed: it may be installed later.
             Planning::installed(llama_server.cloned())
         } else {
-            match self.planner(llama_server)? {
+            match self.planner(llama_server, None)? {
                 Ok(p) => Planning::with(p),
                 Err(why) => Planning::without(why),
             }
         };
-        Ok(planning.with_advisor(self.advisor()?))
+        Ok(planning.with_advisor(self.advisor(None)?))
     }
 
     /// These flags on a daemon that has no command bar.
@@ -393,7 +401,7 @@ impl PlannerArg {
         )
     }
 
-    fn advisor(&self) -> Result<Option<DynPlanner>, String> {
+    fn advisor(&self, log: Option<Arc<PlanLog>>) -> Result<Option<DynPlanner>, String> {
         let Some(api) = &self.advisor else {
             return Ok(None);
         };
@@ -403,6 +411,7 @@ impl PlannerArg {
             url: self.advisor_url.clone(),
             prompt: Some(task::Prompt::Full),
             llama_server: None,
+            log,
         };
         Self::open(&c, "advisor", task::COMPAT_KEY_ENV[1]).map(Some)
     }
@@ -1556,8 +1565,11 @@ fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
         .map(parse_mode)
         .transpose()?
         .unwrap_or(TaskConfig::default().mode);
-    let planner = t.planner.planner(t.grounder.llama_server.as_ref())?;
-    let advisor = t.planner.advisor()?;
+    let log = t.log.as_deref().map(task::open_log).transpose()?;
+    let planner = t
+        .planner
+        .planner(t.grounder.llama_server.as_ref(), log.clone())?;
+    let advisor = t.planner.advisor(log.clone())?;
     let grounding = t.grounder.open()?;
     // One gate: the engine's risk checks and the task's "done" check.
     let gate = t.decider.open()?;
@@ -1600,6 +1612,7 @@ fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
                     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
                     let (steps, mut step) = tokio::sync::mpsc::unbounded_channel();
                     let loads = planner.clone();
+                    let mut logged = log.clone().map(|log| task::log_steps(log, &request));
                     let printer = tokio::spawn(async move {
                         let mut teller =
                             person.then(|| Teller::new(std::io::stdout(), Style::detect()));
@@ -1611,15 +1624,23 @@ fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
                                     if let Some(t) = &mut teller {
                                         let _ = t.event(&e);
                                     }
-                                }
-                                Some(p) = rx.recv() => match &mut teller {
-                                    Some(t) => {
-                                        let loading = loads.as_ref().is_some_and(|p| !p.ready());
-                                        let _ = t.progress(&p, loading);
+                                    if let Some(l) = &mut logged {
+                                        let _ = l.event(&e);
                                     }
-                                    None => eprintln!("deskmage: {}", task::progress_line(&p)),
-                                },
-                                else => return teller,
+                                }
+                                Some(p) = rx.recv() => {
+                                    let loading = loads.as_ref().is_some_and(|p| !p.ready());
+                                    match &mut teller {
+                                        Some(t) => {
+                                            let _ = t.progress(&p, loading);
+                                        }
+                                        None => eprintln!("deskmage: {}", task::progress_line(&p)),
+                                    }
+                                    if let Some(l) = &mut logged {
+                                        let _ = l.progress(&p, loading);
+                                    }
+                                }
+                                else => return (teller, logged),
                             }
                         }
                     });
@@ -1637,7 +1658,10 @@ fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
                     }
                     .run(&request)
                     .await;
-                    let mut teller = printer.await.ok().flatten();
+                    let (mut teller, logged) = printer.await.unwrap_or_default();
+                    if let Some(mut l) = logged {
+                        let _ = l.ended(&report, why_none.as_deref());
+                    }
                     // A question is asked here and now, if someone is here.
                     let answer = match &report.outcome {
                         TaskOutcome::NeedsUser { question } if task::can_ask() => {

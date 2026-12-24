@@ -34,6 +34,12 @@ body:
     validations:
       required: true
   - type: textarea
+    id: log
+    attributes:
+      label: "If a task went wrong: its log"
+      description: "Run it again with `--log task.log` (`deskmage task \"...\" --log task.log`) and paste the file here. It holds what was on your screen: read it first, and take out what is private."
+      render: text
+  - type: textarea
     id: doctor
     attributes:
       label: Output of `deskmage doctor`

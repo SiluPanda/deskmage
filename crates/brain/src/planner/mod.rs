@@ -16,6 +16,7 @@
 //! [`compact`] wraps any of them for a small model: a short prompt of its
 //! own instead of the conversation, and one step per line instead of JSON.
 //! [`local`] is that with a model deskmage runs itself, on this machine.
+//! [`log`] writes down what one is asked and answers.
 //!
 //! The conversation ([`PlanRequest::turns`]) is neutral and append-only, so
 //! the router can switch providers between turns. A reply keeps its
@@ -51,6 +52,7 @@ pub mod compact;
 pub mod compat;
 pub mod gemini;
 pub mod local;
+pub mod log;
 pub mod ollama;
 pub mod openai;
 pub mod prompt;

@@ -15,6 +15,8 @@ All notable changes to `deskmage` are documented in this file.
 - `deskmage task` names each step in the terminal, as it is done, and says how it ended. The
   report as JSON is for scripts now (the output of a pipe), and for `--json`. It asks its
   question in the terminal too, and goes on with your answer.
+- `deskmage task --log FILE` writes down what the planner was shown and what it answered, word
+  for word, and each step: for bug reports.
 - `--planner local`: a model that deskmage runs itself. It loads when it is needed, and is
   unloaded after ten quiet minutes.
 - **A model of our own, `deskmage-e2b`.** `deskmage models pull` gets Google's Gemma 4 E2B

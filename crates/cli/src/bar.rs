@@ -69,7 +69,7 @@ impl Planning {
     /// The planning model installed on this computer, run by
     /// `llama_server` (or the one found here).
     pub fn installed(llama_server: Option<PathBuf>) -> Self {
-        Self::new(move || crate::task::installed_planner(llama_server.as_ref()))
+        Self::new(move || crate::task::installed_planner(llama_server.as_ref(), None))
     }
 
     pub fn with(planner: Arc<dyn Planner>) -> Self {

@@ -1,17 +1,20 @@
 //! `deskmage task`: a request in words, down the cascade (a playbook,
 //! else the planner, its "done" checked, an advisor when it is stuck).
 
-use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::io::{self, IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use deskmage_brain::planner::log::{LoggedPlanner, PlanLog};
 use deskmage_brain::planner::{Planner, anthropic, compact, compat, gemini, ollama, openai};
 use deskmage_brain::task::{Progress, TaskOutcome, TaskReport, TaskStop};
 use deskmage_core::playbook::Args;
 use deskmage_core::secret::{Provider, Secret};
 
+use crate::demo::Style;
 use crate::models;
 use crate::playbook::SECRET_ENV;
+use crate::told::Teller;
 
 /// What can plan: a model deskmage runs on this computer, or an API.
 pub const PLANNERS: [&str; 6] = ["local", "anthropic", "openai", "gemini", "ollama", "compat"];
@@ -23,7 +26,7 @@ pub const NO_PLANNER: &str = "none";
 pub const COMPAT_KEY_ENV: [&str; 2] = ["DESKMAGE_PLANNER_API_KEY", "DESKMAGE_ADVISOR_API_KEY"];
 
 /// What the command line chose for the planner or the advisor.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct PlannerChoice {
     pub api: String,
     pub model: Option<String>,
@@ -34,6 +37,8 @@ pub struct PlannerChoice {
     /// The llama-server that runs a `local` model (`None`: the one found on
     /// this machine).
     pub llama_server: Option<PathBuf>,
+    /// Where what it is asked and answers is written down.
+    pub log: Option<Arc<PlanLog>>,
 }
 
 /// How a planner is asked.
@@ -64,13 +69,16 @@ const COMPACT_CONTEXT: u32 = 16_384;
 
 /// The planner when the command line named none: the planning model
 /// installed on this computer. Else what the user can do to have one.
-pub fn installed_planner(llama_server: Option<&PathBuf>) -> Result<Arc<dyn Planner>, String> {
+pub fn installed_planner(
+    llama_server: Option<&PathBuf>,
+    log: Option<Arc<PlanLog>>,
+) -> Result<Arc<dyn Planner>, String> {
     let store = models::store()?;
     let Some(m) = models::installed_planner(&store) else {
         return Err(models::no_planner());
     };
     match models::open_local(&store, Some(m.id), llama_server) {
-        Ok(p) => Ok(Arc::new(p)),
+        Ok(p) => Ok(Arc::new(p.with_log(log))),
         Err(e) => Err(format!("{} is installed, but {e}", m.id)),
     }
 }
@@ -97,7 +105,7 @@ fn open_local(c: &PlannerChoice, flag: &str) -> Result<Arc<dyn Planner>, String>
         c.model.as_deref(),
         c.llama_server.as_ref(),
     )?;
-    Ok(Arc::new(p))
+    Ok(Arc::new(p.with_log(c.log.clone())))
 }
 
 /// The model `c` describes, for the role `flag` (`planner`, `advisor`).
@@ -114,7 +122,7 @@ pub fn open_planner(
             .clone()
             .ok_or_else(|| format!("--{flag} {api} needs --{flag}-model"))
     };
-    let p: Arc<dyn Planner> = match c.api.to_ascii_lowercase().as_str() {
+    let mut p: Arc<dyn Planner> = match c.api.to_ascii_lowercase().as_str() {
         // It words its own prompt.
         "local" => return open_local(c, flag),
         "anthropic" => {
@@ -174,11 +182,52 @@ pub fn open_planner(
             ));
         }
     };
+    if let Some(log) = &c.log {
+        p = Arc::new(LoggedPlanner::new(p, log.clone()));
+    }
     Ok(if c.compact() {
         Arc::new(compact::CompactPlanner::new(p))
     } else {
         p
     })
+}
+
+/// The log at `path`, added to if it is there. Only its owner may read it.
+pub fn open_log(path: &Path) -> Result<Arc<PlanLog>, String> {
+    let mut how = std::fs::OpenOptions::new();
+    how.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut how, 0o600);
+    let file = how
+        .open(path)
+        .map_err(|e| format!("--log {}: {e}", path.display()))?;
+    Ok(Arc::new(PlanLog::new(file)))
+}
+
+/// Writes a task's steps to a log, between what was asked and answered.
+pub struct Logged(Arc<PlanLog>);
+
+impl Write for Logged {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.0.write(&String::from_utf8_lossy(b));
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Begin `request` in `log`; its steps follow.
+pub fn log_steps(log: Arc<PlanLog>, request: &str) -> Teller<Logged> {
+    let about = format!(
+        "deskmage {} on {} ({})",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    log.entry(&about, &format!("Request: {request}"));
+    Teller::new(Logged(log), Style::plain())
 }
 
 /// Secret parameters' values, from `DESKMAGE_SECRET_<NAME>` variables.
@@ -352,6 +401,7 @@ mod tests {
                 url: Some("http://127.0.0.1:9/v1".into()),
                 prompt,
                 llama_server: None,
+                log: None,
             };
             open_planner(&c, "planner", none, None).unwrap()
         };

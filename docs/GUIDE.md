@@ -156,6 +156,10 @@ Found your Q4 revenue deck note. (3 steps, 2.1 s)
 A script gets the whole report as JSON instead, or anyone with `--json`: each step, how
 risky it was, what the planner said, and how the task ended.
 
+`--log FILE` adds to a file what the planner was shown and what it answered, word for word,
+and each step. Send it with a bug report, and read it first: it holds what was on your
+screen.
+
 If something is missing, `deskmage task` asks in the terminal and goes on with your
 answer.
 

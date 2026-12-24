@@ -15,6 +15,7 @@ use tokio::time::Instant;
 
 use super::compact::CompactPlanner;
 use super::compat::{CompatConfig, CompatPlanner};
+use super::log::{LoggedPlanner, PlanLog};
 use super::{PlanFuture, PlanReply, PlanRequest, Planner, PlannerError};
 use crate::models::{ModelServer, ServerSpec};
 
@@ -34,6 +35,7 @@ pub struct LocalPlanner {
     model: Arc<str>,
     spec: ServerSpec,
     idle: Duration,
+    log: Option<Arc<PlanLog>>,
     slot: Slot,
 }
 
@@ -55,8 +57,15 @@ impl LocalPlanner {
             model: model.into(),
             spec,
             idle: IDLE,
+            log: None,
             slot: Slot::default(),
         }
+    }
+
+    /// Write down what the model is asked and answers.
+    pub fn with_log(mut self, log: Option<Arc<PlanLog>>) -> Self {
+        self.log = log;
+        self
     }
 
     /// Unload the model this long after the last question.
@@ -81,9 +90,13 @@ impl LocalPlanner {
         let mut cfg = CompatConfig::new(server.url(), &*self.model, key);
         cfg.think = Some(false);
         cfg.temperature = Some(0.0);
+        let mut model: Arc<dyn Planner> = Arc::new(CompatPlanner::new(cfg)?);
+        if let Some(log) = &self.log {
+            model = Arc::new(LoggedPlanner::new(model, log.clone()));
+        }
         let (asked, watched) = watch::channel(Instant::now());
         let loaded = Arc::new(Loaded {
-            planner: CompactPlanner::new(Arc::new(CompatPlanner::new(cfg)?)),
+            planner: CompactPlanner::new(model),
             asked,
             _server: std::sync::Mutex::new(server),
         });

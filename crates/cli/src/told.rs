@@ -104,7 +104,7 @@ impl<W: Write> Teller<W> {
 
     fn line(&mut self, s: &str) -> io::Result<()> {
         self.clear()?;
-        writeln!(self.out, "{s}")
+        self.out.write_all(format!("{s}\n").as_bytes())
     }
 
     fn clear(&mut self) -> io::Result<()> {

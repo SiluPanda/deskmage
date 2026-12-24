@@ -936,10 +936,13 @@ async fn task_sim_plans_keeps_a_playbook_and_the_next_task_needs_no_model() {
     let dir = tempfile::tempdir().unwrap();
     let mut server = MockHttp::start().await;
     let url = server.url("/v1");
+    let log = dir.path().join("task.log").display().to_string();
     let args = [
         "task",
         "--sim",
         "--record",
+        "--log",
+        &log,
         "--no-screenshots",
         "--planner",
         "compat",
@@ -997,6 +1000,26 @@ async fn task_sim_plans_keeps_a_playbook_and_the_next_task_needs_no_model() {
     let err = text(&out.stderr);
     assert!(err.contains("deskmage: planner, turn 1"), "{err}");
     assert!(err.contains("deskmage: “Searching.”"), "{err}");
+    // The log has what was asked, what was answered, and what came of it.
+    let logged = std::fs::read_to_string(&log).unwrap();
+    let mut rest = logged.as_str();
+    for next in [
+        "Request: find my Groceries note",
+        "=== plan-test is asked\n",
+        "search_field",
+        "=== answered after ",
+        "Searching.\n{\"op\": \"focus_or_click\"",
+        "  ✓ Going to “Search”\n",
+        "  ✓ Typing\n",
+        "  ✓ Pressing Return\n",
+        "=== plan-test is asked\n",
+        "Done: the Groceries note is open\n",
+        "The Groceries note is open. (3 steps, ",
+    ] {
+        let at = rest.find(next);
+        rest =
+            &rest[at.unwrap_or_else(|| panic!("no {next:?} in {rest}\n{logged}")) + next.len()..];
+    }
 
     // Next time, the playbook does it with no planner at all.
     let out = deskmage_env(
