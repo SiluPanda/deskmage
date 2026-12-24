@@ -119,7 +119,11 @@ There is deliberately **no `approve` message**:
 live state before acting, and rejects it if:
 
 - **`stale_ref`**: a newer snapshot has been taken;
-- **`invalidated_ref`**: a UI change touched that element;
+- **`invalidated_ref`**: the UI changed since. Before saying so the daemon takes a fresh
+  look (without a new generation), and the ref stays good if every element with a name is
+  still the same one in the same place and no window, dialog or menu came up. So a tooltip
+  or a "clear" button that appears between two steps does not end a batch. A ref into a
+  page that was left is never good again;
 - **`shifted` or `label_mismatch`**: the element moved or changed.
 
 It never clicks remembered coordinates. Each `observe` starts a new generation, so

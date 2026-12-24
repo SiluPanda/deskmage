@@ -45,6 +45,10 @@ All notable changes to `deskmage` are documented in this file.
 - After you take the mouse and click the pill to go on, deskmage waits until the mouse is
   still. Moving it off the pill paused it again before, and on X11 the click itself could.
   The pill keeps saying how to go on.
+- A plan goes on when the screen changes in a way that does not matter to it: a tooltip, a
+  status line or a clock no longer voids its refs. deskmage looks again, and the refs stay
+  good if every element is still the same one, with the same name, in the same place.
+  Another name, another place or a new dialog still stops it.
 - Buttons that show only a symbol (`+`, `=`, `×`) are found by it.
 - `open_app` also takes what an app is ("file manager") on Linux, and works when no app is
   open.

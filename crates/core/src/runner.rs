@@ -61,7 +61,7 @@ use crate::privacy::{MaskedFrame, SecureFieldMask};
 use crate::shadow::ShadowTools;
 use crate::snapshot::{
     AppContext, Element, ElementSource, LabelCandidate, NativeHandle, RawElement, RawSnapshot,
-    Role, Snapshot, SnapshotDelta, SnapshotRegistry, TokenError, diff, label_matches,
+    Reaffirmed, Role, Snapshot, SnapshotDelta, SnapshotRegistry, TokenError, diff, label_matches,
     pick_label_match,
 };
 use crate::sovereignty::{
@@ -145,6 +145,9 @@ impl Default for EngineConfig {
         }
     }
 }
+
+/// How often a ref is looked for afresh while the screen keeps changing.
+const MAX_LOOKS: usize = 3;
 
 /// Everything an engine is built from.
 pub struct EngineParts {
@@ -1175,18 +1178,45 @@ impl Engine {
 
     // ---------------------------------------------------------------- resolve
 
+    /// The element a ref stands for, and its handle. A change on the screen
+    /// voids refs; a fresh look, which installs no new generation, then
+    /// tells whether it touched anything one would act on. So a tooltip
+    /// that comes up between two steps does not cost the planner a turn.
+    async fn element_of(&self, token: ElementToken) -> Result<(Element, NativeHandle), StepError> {
+        let mut looks = 0;
+        loop {
+            let (found, changes) = {
+                let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                (reg.resolve(token), reg.changes())
+            };
+            let void = match found {
+                Ok(r) => return Ok((r.element, r.handle)),
+                Err(e @ TokenError::Invalidated { .. }) if looks < MAX_LOOKS => e,
+                Err(e) => return Err(e.into()),
+            };
+            looks += 1;
+            let Ok(parts) = self.raw_snapshot().await else {
+                return Err(void.into());
+            };
+            let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            match reg.reaffirm(&parts, changes) {
+                Reaffirmed::TooEarly => {}
+                Reaffirmed::Changed => return Err(void.into()),
+                Reaffirmed::Same => {
+                    let r = reg.resolve(token)?;
+                    return Ok((r.element, r.handle));
+                }
+            }
+        }
+    }
+
     async fn read_and_verify(
         &self,
         el: &Element,
         label_assert: Option<&str>,
         role_assert: Option<&str>,
     ) -> Result<LiveElement, StepError> {
-        let handle = self
-            .registry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .resolve(el.token)?
-            .handle;
+        let (_, handle) = self.element_of(el.token).await?;
         self.verify_live(el, handle, label_assert, role_assert)
             .await
     }
@@ -1680,14 +1710,9 @@ impl Engine {
         aimed: Option<Point>,
     ) -> Result<(Resolved, AimHow), StepError> {
         if let Some(tok) = t.element {
-            let el = self
-                .registry
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .resolve(tok)?
-                .element;
+            let (el, handle) = self.element_of(tok).await?;
             let live = self
-                .read_and_verify(&el, t.label.as_deref(), t.role.as_deref())
+                .verify_live(&el, handle, t.label.as_deref(), t.role.as_deref())
                 .await?;
             let r = Resolved {
                 source: el.source,
@@ -4324,6 +4349,134 @@ mod page_backend_tests {
             tabs.pressed.lock().unwrap().is_empty(),
             "acted on the tab the user left"
         );
+    }
+
+    /// A window where pressing the first button makes something new appear
+    /// (`adds`), or gives the second one another name (`renames`).
+    struct Lively {
+        now: Mutex<RawSnapshot>,
+        router: std::sync::OnceLock<Arc<crate::events::EventRouter>>,
+        adds: Option<RawElement>,
+        renames: Option<&'static str>,
+        pressed: Mutex<Vec<u64>>,
+    }
+
+    impl PlatformAccessibility for Lively {
+        fn name(&self) -> &'static str {
+            "lively"
+        }
+        fn snapshot<'a>(&'a self, _: &'a ObserveScope) -> PlatformFuture<'a, Vec<RawSnapshot>> {
+            let now = self.now.lock().unwrap().clone();
+            Box::pin(async move { Ok(vec![now]) })
+        }
+        fn read_live(&self, h: NativeHandle) -> PlatformFuture<'_, LiveElement> {
+            let now = self.now.lock().unwrap();
+            let e = now.elements.iter().find(|e| e.handle == h).unwrap();
+            let live = LiveElement {
+                role: e.role.clone(),
+                label: e.label.clone(),
+                value: None,
+                frame: e.frame,
+                enabled: true,
+                focused: false,
+                secure: false,
+                parent_label: None,
+                autocomplete: None,
+                input_type: None,
+                identity: e.identity,
+                handle: h,
+                app: now.app.clone(),
+            };
+            Box::pin(async move { Ok(live) })
+        }
+        fn perform(&self, h: NativeHandle, _: ElementOp) -> PlatformFuture<'_, ()> {
+            self.pressed.lock().unwrap().push(h.0);
+            let mut now = self.now.lock().unwrap();
+            if let Some(name) = self.renames {
+                now.elements[2].label = name.into();
+            }
+            now.elements.extend(self.adds.clone());
+            let router = self.router.get().unwrap();
+            router.ax_notification(
+                ElementSource::Ax,
+                crate::events::AxNotification::Created,
+                None,
+                now.app.pid,
+            );
+            Box::pin(async { Ok(()) })
+        }
+        fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn hit_test(&self, _: Point) -> PlatformFuture<'_, Option<LiveElement>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn frontmost(&self) -> PlatformFuture<'_, AppContext> {
+            let app = self.now.lock().unwrap().app.clone();
+            Box::pin(async move { Ok(app) })
+        }
+    }
+
+    /// A plan of several steps goes on when a step makes something harmless
+    /// appear, and stops when what it named is not what it was.
+    #[tokio::test]
+    async fn a_tooltip_does_not_stop_a_plan_and_another_name_does() {
+        let tip = el(9, Role::StaticText, "Adds one", Some(0));
+        let menu = el(9, Role::MenuItem, "Two", Some(0));
+        for (adds, renames, pressed) in [
+            (Some(tip), None, vec![2, 3]),
+            (Some(menu), None, vec![2]),
+            (None, Some("Three"), vec![2]),
+        ] {
+            let desk = Arc::new(Lively {
+                now: Mutex::new(RawSnapshot {
+                    source: ElementSource::Ax,
+                    app: app("Counter", 7),
+                    elements: vec![
+                        el(1, Role::Window, "Counter", None),
+                        el(2, Role::Button, "One", Some(0)),
+                        el(3, Role::Button, "Two", Some(0)),
+                    ],
+                }),
+                router: std::sync::OnceLock::new(),
+                adds,
+                renames,
+                pressed: Mutex::default(),
+            });
+            let e = Engine::new(EngineParts {
+                primary: desk.clone(),
+                primary_source: ElementSource::Ax,
+                extra: vec![],
+                input: Arc::new(RecordingInput::default()),
+                overlay: None,
+                audio: None,
+                capture: None,
+                tools: None,
+                grounder: None,
+                decisions: None,
+                gate: Arc::new(DenyAllGate),
+                firewall: Firewall::default(),
+                config: EngineConfig::default(),
+            });
+            let _ = desk.router.set(e.router().clone());
+            let s = e.observe().await.unwrap();
+            let actions = [1, 2]
+                .map(|i| Action::Press {
+                    target: Target::token(s.elements[i].token),
+                })
+                .to_vec();
+            let batch = Batch {
+                id: None,
+                mode: ExecMode::Background,
+                actions,
+            };
+            let res = e.run_batch(batch, None, None).await;
+            assert_eq!(*desk.pressed.lock().unwrap(), pressed, "{:?}", res.status);
+            assert_eq!(
+                matches!(res.status, BatchStatus::Completed),
+                pressed.len() == 2
+            );
+        }
     }
 
     /// An app's own tree whose hit test reports, at every point, an element

@@ -6,7 +6,9 @@
 //!    `previous + 1` (checked arithmetic, never wraps).
 //! 2. A token resolves **only** if `token.generation == current generation`,
 //!    the index exists, and neither the whole snapshot nor that element has
-//!    been invalidated by a UI-change notification since it was taken.
+//!    been invalidated by a UI-change notification since it was taken. A
+//!    fresh look can take that back, if it shows that nothing one would act
+//!    on changed ([`SnapshotRegistry::reaffirm`]).
 //! 3. A token from an older generation is rejected as [`TokenError::Stale`];
 //!    one from a generation that was never issued as
 //!    [`TokenError::FromFuture`] (forged/corrupted).
@@ -17,6 +19,7 @@
 //! the live element through its native handle and rejects the action when the
 //! role or geometry no longer matches the snapshot ("shifted element").
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
@@ -464,9 +467,31 @@ impl Snapshot {
 #[serde(rename_all = "snake_case")]
 pub enum InvalidationCause {
     Ax(AxNotification),
+    /// Nodes of the page were added or removed.
     CdpDocumentUpdated,
+    /// Another page, or a new document in its place.
     CdpNavigated,
     Manual,
+}
+
+impl InvalidationCause {
+    /// Whether a fresh look can show that the change does not matter. Not
+    /// for another page: its elements may look and be numbered the same.
+    fn may_not_matter(&self) -> bool {
+        matches!(self, Self::Ax(_) | Self::CdpDocumentUpdated)
+    }
+}
+
+/// What a fresh look says of the changes since the snapshot
+/// ([`SnapshotRegistry::reaffirm`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reaffirmed {
+    /// They touched nothing one would act on: the tokens are good again.
+    Same,
+    /// The screen is not what it was: the voided tokens stay void.
+    Changed,
+    /// There was another change during the look, so it says nothing.
+    TooEarly,
 }
 
 /// What a UI change invalidates.
@@ -519,6 +544,10 @@ pub struct Resolved {
     pub app: AppContext,
 }
 
+/// How far (in points) an element may be from where it was and count as in
+/// the same place.
+const SAME_PLACE: f64 = 2.0;
+
 /// Hard cap on elements per snapshot (keeps observation and diffing bounded).
 pub const MAX_ELEMENTS: usize = 20_000;
 
@@ -533,6 +562,8 @@ pub struct SnapshotRegistry {
     by_identity: HashMap<(ElementSource, u64), Vec<u32>>,
     invalid_all: Option<InvalidationCause>,
     invalid: HashMap<u32, InvalidationCause>,
+    /// How often something was voided.
+    changes: u64,
 }
 
 impl SnapshotRegistry {
@@ -675,6 +706,7 @@ impl SnapshotRegistry {
         let Some(snap) = self.current.clone() else {
             return 0;
         };
+        self.changes += 1;
         match scope {
             InvalidationScope::All => {
                 let n = snap.elements.len() - self.invalid.len();
@@ -684,13 +716,14 @@ impl SnapshotRegistry {
                 n
             }
             InvalidationScope::Source(source) => {
-                let mut n = 0;
-                for e in snap.elements.iter().filter(|e| e.source == source) {
-                    if self.invalid.insert(e.token.index, cause.clone()).is_none() {
-                        n += 1;
-                    }
-                }
-                n
+                let of = |e: &&Element| e.source == source;
+                let hit: Vec<u32> = snap
+                    .elements
+                    .iter()
+                    .filter(of)
+                    .map(|e| e.token.index)
+                    .collect();
+                hit.into_iter().filter(|i| self.void(*i, &cause)).count()
             }
             InvalidationScope::Identity {
                 source,
@@ -707,7 +740,7 @@ impl SnapshotRegistry {
                     if !seen.insert(i) {
                         continue;
                     }
-                    if self.invalid.insert(i, cause.clone()).is_none() {
+                    if self.void(i, &cause) {
                         n += 1;
                     }
                     if subtree {
@@ -717,6 +750,93 @@ impl SnapshotRegistry {
                 n
             }
         }
+    }
+
+    /// Mark one element invalid; whether it was valid. A cause that no
+    /// look can take back is not replaced by one that can.
+    fn void(&mut self, index: u32, cause: &InvalidationCause) -> bool {
+        match self.invalid.entry(index) {
+            Entry::Vacant(e) => {
+                e.insert(cause.clone());
+                true
+            }
+            Entry::Occupied(mut e) => {
+                if e.get().may_not_matter() {
+                    e.insert(cause.clone());
+                }
+                false
+            }
+        }
+    }
+
+    /// How often something was voided so far, for [`Self::reaffirm`].
+    pub fn changes(&self) -> u64 {
+        self.changes
+    }
+
+    /// Make voided tokens good again if a fresh look (`parts`) shows that
+    /// nothing changed that one would act on. That is so if every element
+    /// with a name is still there (the same object, with the same role and
+    /// name, in the same place) and no window, dialog or menu came up. A
+    /// tooltip or a field's “clear” button that is new, what a field holds,
+    /// and a window's title do not matter. `changes` is [`Self::changes`]
+    /// from before the look.
+    pub fn reaffirm(&mut self, parts: &[RawSnapshot], changes: u64) -> Reaffirmed {
+        if self.changes != changes {
+            return Reaffirmed::TooEarly;
+        }
+        let Some(snap) = self.current.clone().filter(|_| self.invalid_all.is_none()) else {
+            return Reaffirmed::Changed;
+        };
+        // None: several go by this identity, so it says nothing.
+        let mut now: HashMap<(ElementSource, u64), Option<&RawElement>> = HashMap::new();
+        for p in parts {
+            for e in &p.elements {
+                now.entry((p.source, e.identity))
+                    .and_modify(|one| *one = None)
+                    .or_insert(Some(e));
+            }
+        }
+        let comes_up = |e: &RawElement| match &e.role {
+            Role::Window | Role::Dialog | Role::MenuItem => true,
+            Role::Other(o) => matches!(o.as_str(), "menu" | "popover"),
+            _ => false,
+        };
+        let new = |p: &RawSnapshot, e: &RawElement| {
+            !self.by_identity.contains_key(&(p.source, e.identity))
+        };
+        if parts
+            .iter()
+            .any(|p| p.elements.iter().any(|e| comes_up(e) && new(p, e)))
+        {
+            return Reaffirmed::Changed;
+        }
+        let mut good = Vec::new();
+        for e in &snap.elements {
+            let title = matches!(e.role, Role::Window | Role::Application);
+            let same = now.get(&(e.source, e.identity)).is_some_and(|n| {
+                n.is_some_and(|n| {
+                    n.role == e.role
+                        && n.frame.approx_eq(&e.frame, SAME_PLACE)
+                        && (title || label_key(&n.label) == label_key(&e.label))
+                })
+            });
+            if same {
+                good.push(e.token.index);
+            } else if !e.label.trim().is_empty() {
+                return Reaffirmed::Changed;
+            }
+        }
+        for i in good {
+            if self
+                .invalid
+                .get(&i)
+                .is_some_and(InvalidationCause::may_not_matter)
+            {
+                self.invalid.remove(&i);
+            }
+        }
+        Reaffirmed::Same
     }
 
     /// Valid elements of the current snapshot whose normalized label matches
@@ -967,6 +1087,111 @@ mod tests {
             reg.resolve(ElementToken::new(1, 3)),
             Err(TokenError::Invalidated { .. })
         ));
+    }
+
+    /// A form with one field, two buttons and a nameless picture.
+    fn form() -> Vec<RawElement> {
+        vec![
+            raw(10, Role::Window, "New note", None),
+            raw(11, Role::TextField, "Title", Some(0)),
+            raw(12, Role::Button, "Save", Some(0)),
+            raw(13, Role::Button, "Cancel", Some(0)),
+            raw(14, Role::Image, "", Some(0)),
+        ]
+    }
+
+    /// A registry with [`form`], voided by `cause`.
+    fn voided(cause: InvalidationCause) -> SnapshotRegistry {
+        let mut reg = SnapshotRegistry::new();
+        reg.install(vec![part(form())]).unwrap();
+        let all = InvalidationScope::Source(ElementSource::Sim);
+        assert_eq!(reg.invalidate(all, cause), 5);
+        reg
+    }
+
+    const CREATED: InvalidationCause = InvalidationCause::Ax(AxNotification::Created);
+
+    #[test]
+    fn refs_are_good_again_if_nothing_one_would_act_on_changed() {
+        let mut now = form();
+        now[0].label = "New note — edited".into();
+        now[1].value = Some("Groceries".into());
+        now[1].focused = true;
+        now[2].enabled = false;
+        now.push(raw(20, Role::StaticText, "Saves the note", Some(0)));
+        now.push(raw(21, Role::Button, "Clear", Some(1)));
+        let mut reg = voided(CREATED);
+        let at = |i| ElementToken::new(1, i);
+        assert!(reg.resolve(at(2)).is_err());
+        let changes = reg.changes();
+        assert_eq!(reg.reaffirm(&[part(now)], changes), Reaffirmed::Same);
+        for i in 0..5 {
+            assert_eq!(
+                reg.resolve(at(i)).unwrap().element.identity,
+                10 + u64::from(i)
+            );
+        }
+        // What was added has no ref: it was not in the snapshot.
+        assert!(matches!(
+            reg.resolve(at(5)),
+            Err(TokenError::UnknownIndex { .. })
+        ));
+    }
+
+    #[test]
+    fn refs_stay_void_if_the_screen_is_not_what_it_was() {
+        type Change = fn(&mut Vec<RawElement>);
+        let changes: [(&str, Change); 9] = [
+            ("another name", |v| v[2].label = "Delete".into()),
+            ("another role", |v| v[2].role = Role::Link),
+            ("another place", |v| v[2].frame.y += 40.0),
+            ("another object", |v| v[2].identity = 99),
+            ("gone", |v| drop(v.remove(3))),
+            ("something else is gone", |v| drop(v.remove(1))),
+            ("a dialog", |v| v.push(raw(20, Role::Dialog, "", Some(0)))),
+            ("a menu", |v| {
+                v.push(raw(20, Role::MenuItem, "Cut", Some(0)))
+            }),
+            ("two of one identity", |v| {
+                v.push(raw(12, Role::Button, "Save", Some(0)))
+            }),
+        ];
+        for (what, change) in changes {
+            let mut now = form();
+            change(&mut now);
+            let mut reg = voided(CREATED);
+            let n = reg.changes();
+            assert_eq!(reg.reaffirm(&[part(now)], n), Reaffirmed::Changed, "{what}");
+            assert!(reg.resolve(ElementToken::new(1, 2)).is_err(), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_nameless_element_that_changed_stays_void_alone() {
+        let mut now = form();
+        now[4].frame.x += 30.0;
+        let mut reg = voided(CREATED);
+        let n = reg.changes();
+        assert_eq!(reg.reaffirm(&[part(now)], n), Reaffirmed::Same);
+        assert!(reg.resolve(ElementToken::new(1, 3)).is_ok());
+        assert!(reg.resolve(ElementToken::new(1, 4)).is_err());
+    }
+
+    #[test]
+    fn another_page_is_never_the_same_and_an_old_look_says_nothing() {
+        let all = InvalidationScope::Source(ElementSource::Sim);
+        let mut reg = voided(InvalidationCause::CdpNavigated);
+        // A later change does not make up for it.
+        reg.invalidate(all.clone(), CREATED);
+        let n = reg.changes();
+        reg.reaffirm(&[part(form())], n);
+        assert!(reg.resolve(ElementToken::new(1, 2)).is_err());
+
+        let mut reg = voided(CREATED);
+        let n = reg.changes();
+        reg.invalidate(all, CREATED);
+        assert_eq!(reg.reaffirm(&[part(form())], n), Reaffirmed::TooEarly);
+        assert!(reg.resolve(ElementToken::new(1, 2)).is_err());
     }
 
     #[test]

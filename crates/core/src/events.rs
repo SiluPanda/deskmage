@@ -277,13 +277,13 @@ impl EventRouter {
     /// invalidate every CDP-sourced token.
     pub fn cdp_event(&self, method: &str) -> u64 {
         let cause = match method {
-            "Page.frameNavigated" | "Page.navigatedWithinDocument" | ACTIVE_PAGE_CHANGED => {
-                Some(InvalidationCause::CdpNavigated)
+            "Page.frameNavigated"
+            | "Page.navigatedWithinDocument"
+            | "DOM.documentUpdated"
+            | ACTIVE_PAGE_CHANGED => Some(InvalidationCause::CdpNavigated),
+            "DOM.childNodeInserted" | "DOM.childNodeRemoved" | "DOM.setChildNodes" => {
+                Some(InvalidationCause::CdpDocumentUpdated)
             }
-            "DOM.documentUpdated"
-            | "DOM.childNodeInserted"
-            | "DOM.childNodeRemoved"
-            | "DOM.setChildNodes" => Some(InvalidationCause::CdpDocumentUpdated),
             _ => None,
         };
         if let Some(cause) = cause {
