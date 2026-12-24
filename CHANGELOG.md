@@ -129,6 +129,10 @@ All notable changes to `deskmage` are documented in this file.
 - In `auto` mode the next step waits for what a press opened: a folder, a page, a menu. Before,
   a plan that pressed "Documents" and then "Save" was quicker than the dialog, and the file went
   to the folder that was open before.
+- A plan goes on when a step of it changed another part of the screen than the one the next step
+  is about, as with a day in a calendar and then "Add Event", or a folder and then "Save". Before,
+  that depended on how fast the computer was, and a slower one needed another turn each time. A
+  step that you must approve still goes on only if the screen is what it was.
 - A plan goes on when an app makes a text field anew as the cursor comes or goes, and when what was
   filled in pushes the last lines out of the window. Contacts on a Mac does both: a number brings a
   row for the next one.

@@ -528,6 +528,8 @@ pub enum Reaffirmed {
 struct Look<'a> {
     snap: &'a Snapshot,
     seen: Vec<(ElementSource, &'a RawElement)>,
+    /// What each of `seen` is in.
+    parent: Vec<Option<usize>>,
     /// Which of `seen` each element of the snapshot is, if it is there.
     is: Vec<Option<usize>>,
 }
@@ -539,10 +541,13 @@ impl<'a> Look<'a> {
     /// identity. With `typed`, a text or its field may be another object, if
     /// it is the only one of its name that is not accounted for.
     fn of(snap: &'a Snapshot, parts: &'a [RawSnapshot], typed: bool) -> Self {
-        let seen: Vec<(ElementSource, &RawElement)> = parts
-            .iter()
-            .flat_map(|p| p.elements.iter().map(|e| (p.source, e)))
-            .collect();
+        let mut seen: Vec<(ElementSource, &RawElement)> = Vec::new();
+        let mut parent = Vec::new();
+        for p in parts {
+            let first = seen.len();
+            seen.extend(p.elements.iter().map(|e| (p.source, e)));
+            parent.extend(p.elements.iter().map(|e| Some(first + e.parent? as usize)));
+        }
         let only = |its: Vec<usize>| its.first().copied().filter(|_| its.len() == 1);
         let mut at: HashMap<(ElementSource, u64), Vec<usize>> = HashMap::new();
         for (n, (source, e)) in seen.iter().enumerate() {
@@ -576,7 +581,44 @@ impl<'a> Look<'a> {
                 }
             }
         }
-        Self { snap, seen, is }
+        Self {
+            snap,
+            seen,
+            parent,
+            is,
+        }
+    }
+
+    /// Is the element at `i` what it was, where it was, in the same things,
+    /// with the same names beside it? Then it is this one of `seen`.
+    fn untouched(&self, i: usize) -> Option<usize> {
+        let all = &self.snap.elements;
+        let in_place = |k: usize| {
+            let n = self.is[k]?;
+            let now = self.seen[n].1.frame;
+            now.approx_eq(&all[k].frame, SAME_PLACE).then_some(n)
+        };
+        let n = in_place(i)?;
+        let was = Around::of(
+            i,
+            all.len(),
+            |k| Some(all[k].parent? as usize),
+            |k| !all[k].label.trim().is_empty(),
+        )?;
+        let now = Around::of(
+            n,
+            self.seen.len(),
+            |k| self.parent[k],
+            |k| !self.seen[k].1.label.trim().is_empty(),
+        )?;
+        let still = |of: &[usize]| of.iter().map(|k| self.is[*k]).collect::<Option<Vec<_>>>();
+        let mut beside: Vec<usize> = was
+            .beside
+            .iter()
+            .map(|k| in_place(*k))
+            .collect::<Option<_>>()?;
+        beside.sort_unstable();
+        (still(&was.within)? == now.within && beside == now.beside).then_some(n)
     }
 
     /// Did text that grew push the element at `i`, which is gone, out of
@@ -604,6 +646,46 @@ impl<'a> Look<'a> {
                 || around.contains(&k)
                 || k < i && self.seen[n].1.frame.max_y() <= middle
         })
+    }
+}
+
+/// What is around an element.
+struct Around {
+    /// What it is in: the innermost first, and the window last.
+    within: Vec<usize>,
+    /// All that has a name in the innermost of these that has anything with
+    /// a name but the element and what is in it.
+    beside: Vec<usize>,
+}
+
+impl Around {
+    /// Of the element at `i`, one of `len`. `None` if nothing beside it has a
+    /// name. Whatever an element is in comes before it.
+    fn of(
+        i: usize,
+        len: usize,
+        parent: impl Fn(usize) -> Option<usize>,
+        named: impl Fn(usize) -> bool,
+    ) -> Option<Self> {
+        let up = |k: usize| parent(k).filter(|p| *p < k);
+        let within: Vec<usize> = std::iter::successors(up(i), |k| up(*k)).collect();
+        // The innermost of these, or the element, that each one is in.
+        let mut joins: Vec<Option<usize>> = Vec::with_capacity(len);
+        for k in 0..len {
+            let on_the_way = k == i || within.contains(&k);
+            joins.push(if on_the_way {
+                Some(k)
+            } else {
+                up(k).and_then(|p| joins[p])
+            });
+        }
+        let others = || (0..len).filter(|k| joins[*k] != Some(*k) && named(*k));
+        let near = others()
+            .filter_map(|k| joins[k])
+            .filter(|j| *j != i)
+            .max()?;
+        let beside = others().filter(|k| joins[*k] >= Some(near)).collect();
+        Some(Self { within, beside })
     }
 }
 
@@ -883,6 +965,48 @@ impl SnapshotRegistry {
         }
     }
 
+    /// Is there a window, a dialog or a menu that was not there?
+    fn came_up(&self, snap: &Snapshot, parts: &[RawSnapshot]) -> bool {
+        let comes_up = |e: &RawElement| match &e.role {
+            Role::Window | Role::Dialog | Role::MenuItem => true,
+            Role::Other(o) => matches!(o.as_str(), "menu" | "popover"),
+            _ => false,
+        };
+        let new = |p: &RawSnapshot, e: &RawElement| {
+            let was = self.by_identity.get(&(p.source, e.identity));
+            let is_it = |i: &u32| snap.elements[*i as usize].role == e.role;
+            !was.is_some_and(|its| its.iter().any(is_it))
+        };
+        parts.iter().any(|p| {
+            let up = |(i, e)| comes_up(e) && new(p, e) && !in_closed_menu(&p.elements, i);
+            p.elements.iter().enumerate().any(up)
+        })
+    }
+
+    /// One element, with its handle, on a screen that [`Self::reaffirm`]
+    /// says is not what it was, by the same look (`parts`): if it is the same
+    /// object with the same role and name in the same place, and so is all
+    /// that has a name beside it, in the same things, and no window, dialog
+    /// or menu came up. That is good for one step. Its token stays void.
+    pub fn untouched(
+        &self,
+        token: ElementToken,
+        parts: &[RawSnapshot],
+    ) -> Option<(Element, NativeHandle)> {
+        let snap = self.current.as_deref()?;
+        match self.resolve(token) {
+            Err(TokenError::Invalidated { cause, .. }) if cause.may_not_matter() => {}
+            _ => return None,
+        }
+        if self.invalid_all.is_some() || self.came_up(snap, parts) {
+            return None;
+        }
+        let look = Look::of(snap, parts, false);
+        let n = look.untouched(token.index as usize)?;
+        let e = snap.get(token.index)?.clone();
+        Some((e, look.seen[n].1.handle))
+    }
+
     /// How often something was voided so far, for [`Self::reaffirm`].
     pub fn changes(&self) -> u64 {
         self.changes
@@ -910,20 +1034,7 @@ impl SnapshotRegistry {
         let Some(snap) = self.current.clone().filter(|_| self.invalid_all.is_none()) else {
             return Reaffirmed::Changed;
         };
-        let comes_up = |e: &RawElement| match &e.role {
-            Role::Window | Role::Dialog | Role::MenuItem => true,
-            Role::Other(o) => matches!(o.as_str(), "menu" | "popover"),
-            _ => false,
-        };
-        let new = |p: &RawSnapshot, e: &RawElement| {
-            let was = self.by_identity.get(&(p.source, e.identity));
-            let is_it = |i: &u32| snap.elements[*i as usize].role == e.role;
-            !was.is_some_and(|its| its.iter().any(is_it))
-        };
-        if parts.iter().any(|p| {
-            let up = |(i, e)| comes_up(e) && new(p, e) && !in_closed_menu(&p.elements, i);
-            p.elements.iter().enumerate().any(up)
-        }) {
+        if self.came_up(&snap, parts) {
             return Reaffirmed::Changed;
         }
         let look = Look::of(&snap, parts, typed);
@@ -1531,6 +1642,110 @@ mod tests {
             assert_eq!(is, Reaffirmed::Changed, "{what}");
             assert!(reg.resolve(at(1)).is_err(), "{what}");
         }
+    }
+
+    /// A calendar: the events of the day on one side, and on the other a bar
+    /// with buttons and a list of guests, each with a button.
+    fn calendar() -> Vec<RawElement> {
+        let group = || Role::Other("group".into());
+        let row = || Role::Other("row".into());
+        vec![
+            raw(10, Role::Window, "Calendar", None),
+            raw(11, group(), "", Some(0)),
+            raw(12, Role::StaticText, "Today", Some(1)),
+            raw(13, group(), "Week", Some(0)),
+            raw(14, group(), "", Some(3)),
+            raw(15, Role::Button, "Search", Some(4)),
+            raw(16, group(), "", Some(4)),
+            raw(17, Role::Button, "Add Event", Some(6)),
+            raw(18, row(), "", Some(3)),
+            raw(19, Role::StaticText, "Anna", Some(8)),
+            raw(20, Role::Button, "Edit", Some(8)),
+        ]
+    }
+
+    #[test]
+    fn a_button_is_untouched_where_only_something_else_changed() {
+        let voided = |cause: InvalidationCause| {
+            let mut reg = SnapshotRegistry::new();
+            reg.install(vec![part(calendar())]).unwrap();
+            reg.invalidate(InvalidationScope::Source(ElementSource::Sim), cause);
+            reg
+        };
+        let (add, edit) = (ElementToken::new(1, 7), ElementToken::new(1, 10));
+        // Another day is shown: other events, and one more of them.
+        let another_day = || {
+            let mut now = calendar();
+            now[2] = raw(30, Role::StaticText, "Tomorrow", Some(1));
+            now.push(raw(31, Role::StaticText, "Team meeting", Some(1)));
+            now.iter_mut().for_each(|e| e.handle.0 += 100);
+            now
+        };
+        let mut reg = voided(CREATED);
+        let look = [part(another_day())];
+        let n = reg.changes();
+        assert_eq!(reg.reaffirm(&look, n, false), Reaffirmed::Changed);
+        for (token, label, handle) in [(add, "Add Event", 117), (edit, "Edit", 120)] {
+            let (is, at) = reg.untouched(token, &look).unwrap();
+            assert_eq!(
+                (is.token, is.label.as_str(), at),
+                (token, label, NativeHandle(handle))
+            );
+            assert!(reg.resolve(token).is_err(), "good for one step alone");
+        }
+        // What changed is not, nor is the window, or what was never seen.
+        for i in [0, 2, 99] {
+            let token = ElementToken::new(1, i);
+            assert_eq!(reg.untouched(token, &look), None, "{i}");
+        }
+        assert_eq!(reg.untouched(ElementToken::new(2, 7), &look), None);
+        // Another page may look the same.
+        let left = voided(InvalidationCause::CdpNavigated);
+        assert_eq!(left.untouched(add, &look), None);
+
+        type Change = fn(&mut Vec<RawElement>);
+        let changes: [(&str, bool, Change); 12] = [
+            ("it has another name", true, |v| v[7].label = "Add".into()),
+            ("it has another role", true, |v| v[7].role = Role::Link),
+            ("it is another object", true, |v| v[7].identity = 40),
+            ("it moved", true, |v| v[7].frame.x += 9.0),
+            ("there are two of it", true, |v| {
+                v.push(raw(17, Role::Button, "Add Event", Some(6)));
+            }),
+            ("it is in something else", true, |v| v[7].parent = Some(4)),
+            ("what it is in has another name", false, |v| {
+                v[3].label = "Month".into();
+            }),
+            ("the button beside it has another name", true, |v| {
+                v[5].label = "Cancel".into();
+            }),
+            ("the button beside it moved", true, |v| {
+                v[5].frame.x += 9.0;
+            }),
+            ("the button beside it is gone", true, |v| {
+                v[5].label.clear();
+            }),
+            ("there is one more beside it", true, |v| {
+                v.push(raw(41, Role::Button, "Delete", Some(4)));
+            }),
+            ("a dialog came up", false, |v| {
+                v.push(raw(42, Role::Dialog, "", Some(0)));
+            }),
+        ];
+        for (what, may_edit, change) in changes {
+            let mut now = another_day();
+            change(&mut now);
+            let look = [part(now)];
+            assert_eq!(reg.untouched(add, &look), None, "{what}");
+            // What is beside one button is not beside the other.
+            assert_eq!(reg.untouched(edit, &look).is_some(), may_edit, "{what}");
+        }
+        // The same button, in a row that is about another guest now.
+        let mut now = another_day();
+        now[9].label = "Ben".into();
+        let look = [part(now)];
+        assert_eq!(reg.untouched(edit, &look), None);
+        assert!(reg.untouched(add, &look).is_some());
     }
 
     #[test]

@@ -898,9 +898,20 @@ struct Run {
     /// The step before may have opened something, which the app does in its
     /// own time too ([`takes_a_moment`]).
     opening: bool,
+    /// What the last input went to, where that is known.
+    used: Option<(ElementSource, u64)>,
+    /// The screen is not what it was when the current step was planned, but
+    /// what the step is about is: the error that its ref is void.
+    amid: Option<StepError>,
 }
 
 impl Run {
+    /// Has a step before this one done something, and to another element
+    /// than `el`? Then the plan knew that the screen would change.
+    fn goes_on_with(&self, el: &Element) -> bool {
+        self.inputs > 0 && self.used != Some((el.source, el.identity))
+    }
+
     fn emit(&self, e: BatchEvent) {
         if let Some(tx) = &self.events {
             let _ = tx.send(e);
@@ -1396,6 +1407,19 @@ impl Engine {
     /// tells whether it touched anything one would act on. So a tooltip
     /// that comes up between two steps does not cost the planner a turn.
     async fn element_of(&self, token: ElementToken) -> Result<(Element, NativeHandle), StepError> {
+        match self.element_amid(token).await? {
+            (el, handle, None) => Ok((el, handle)),
+            (_, _, Some(void)) => Err(void),
+        }
+    }
+
+    /// [`Self::element_of`], or, on a screen that is not what it was, the
+    /// element if it is untouched ([`SnapshotRegistry::untouched`]), and the
+    /// error that its ref is void.
+    async fn element_amid(
+        &self,
+        token: ElementToken,
+    ) -> Result<(Element, NativeHandle, Option<StepError>), StepError> {
         let typed = self.typed.load(Ordering::SeqCst);
         let mut looks = 0;
         loop {
@@ -1404,7 +1428,7 @@ impl Engine {
                 (reg.resolve(token), reg.changes())
             };
             let void = match found {
-                Ok(r) => return Ok((r.element, r.handle)),
+                Ok(r) => return Ok((r.element, r.handle, None)),
                 Err(e @ TokenError::Invalidated { .. }) if looks < MAX_LOOKS => e,
                 Err(e) => return Err(e.into()),
             };
@@ -1415,10 +1439,15 @@ impl Engine {
             let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
             match reg.reaffirm(&parts, changes, typed) {
                 Reaffirmed::TooEarly => {}
-                Reaffirmed::Changed => return Err(void.into()),
+                Reaffirmed::Changed => {
+                    return match reg.untouched(token, &parts) {
+                        Some((el, handle)) => Ok((el, handle, Some(void.into()))),
+                        None => Err(void.into()),
+                    };
+                }
                 Reaffirmed::Same => {
                     let r = reg.resolve(token)?;
-                    return Ok((r.element, r.handle));
+                    return Ok((r.element, r.handle, None));
                 }
             }
         }
@@ -1706,7 +1735,7 @@ impl Engine {
         // A name (or ref) decides. The model's point only chooses between
         // controls that share the name, and becomes a landmark.
         if t.element.is_some() || t.label.is_some() {
-            match self.resolve_named(t, aimed, menus).await {
+            match self.resolve_named(run, t, aimed, menus).await {
                 Ok((r, how)) => {
                     if let Some(a) = aimed {
                         run.aim = Some(AimReport::found(how, a, r.point));
@@ -1946,15 +1975,27 @@ impl Engine {
     /// A target with a ref or a label, and how it was found.
     async fn resolve_named(
         &self,
+        run: &mut Run,
         t: &Target,
         aimed: Option<Point>,
         menus: bool,
     ) -> Result<(Resolved, AimHow), StepError> {
         if let Some(tok) = t.element {
             let (label, role) = (t.label.as_deref(), t.role.as_deref());
-            let (mut el, mut handle) = self.element_of(tok).await?;
+            let (mut el, mut handle, void) = self.element_amid(tok).await?;
+            if let Some(void) = void {
+                if !run.goes_on_with(&el) {
+                    return Err(void);
+                }
+                run.amid = Some(void);
+            }
             let mut live = self.verify_live(&el, handle, label, role).await;
-            if matches!(live, Err(StepError::Shifted(_))) && self.only_pushed_aside().await {
+            // What was pushed aside may still be on its way.
+            for _ in 0..MAX_LOOKS {
+                let shifted = matches!(live, Err(StepError::Shifted(_)));
+                if !shifted || !self.only_pushed_aside().await {
+                    break;
+                }
                 (el, handle) = self.element_of(tok).await?;
                 live = self.verify_live(&el, handle, label, role).await;
             }
@@ -3784,6 +3825,7 @@ impl Engine {
         run.risk = None;
         run.acted_on = None;
         run.dropped_on = None;
+        run.amid = None;
         run.doing.clear();
         if run.cancel.is_cancelled() {
             let cause = self.abort_cause(run);
@@ -4212,6 +4254,12 @@ impl Engine {
         let tier = Some(verdict.tier);
         let reason = verdict.summary();
 
+        // A person is asked only about a step planned on this very screen.
+        if verdict.requires_confirmation()
+            && let Some(void) = run.amid.take()
+        {
+            return stop_with(run, err_end(void), tier, reason);
+        }
         if verdict.requires_confirmation() {
             // The approval also binds where the step lands, as judged.
             let spec = SceneSpec {
@@ -4313,6 +4361,9 @@ impl Engine {
                     run.since = seq_before;
                     self.last_input.store(seq_before, Ordering::SeqCst);
                     run.inputs += 1;
+                    run.used = target
+                        .as_ref()
+                        .and_then(|t| Some((t.source, t.live.as_ref()?.identity)));
                     run.settled_since = None;
                     run.clicked = clicked_field(action, run.mode, target.as_ref());
                     run.opening = takes_a_moment(action, run.mode, target.as_ref());
@@ -4497,6 +4548,8 @@ impl Engine {
             again: false,
             clicked: None,
             opening: false,
+            used: None,
+            amid: None,
             aim: None,
             output: None,
             risk: None,
@@ -5029,6 +5082,7 @@ mod page_backend_tests {
     use crate::menus::{Command, Menu, MenuBar, add_commands};
     use crate::platform::{LiveElement, PlatformFuture};
     use crate::snapshot::NativeHandle;
+    use std::sync::atomic::AtomicUsize;
 
     /// A backend that serves fixed parts, answering `NotFound` for apps it
     /// does not have (as a page backend does). With `keys`, it takes key
@@ -5305,7 +5359,8 @@ mod page_backend_tests {
 
     /// A window where pressing the first button makes something new appear
     /// (`adds`), gives the second one another name (`renames`), or pushes it
-    /// down (`pushes`). Its app announces the change, or not (`quiet`). The
+    /// down (`pushes`), after which it goes on moving for as many looks as
+    /// `slides` says. Its app announces the change, or not (`quiet`). The
     /// first one may open something a moment later (`opens`): whatever is
     /// pressed before that is `early`.
     struct Lively {
@@ -5314,6 +5369,7 @@ mod page_backend_tests {
         adds: Option<RawElement>,
         renames: Option<&'static str>,
         pushes: f64,
+        slides: AtomicUsize,
         quiet: bool,
         opens: Option<Arc<AtomicBool>>,
         pressed: Mutex<Vec<u64>>,
@@ -5336,6 +5392,7 @@ mod page_backend_tests {
                 adds: None,
                 renames: None,
                 pushes: 0.0,
+                slides: AtomicUsize::new(0),
                 quiet: false,
                 opens: None,
                 pressed: Mutex::default(),
@@ -5373,7 +5430,12 @@ mod page_backend_tests {
             Box::pin(async move { Ok(vec![now]) })
         }
         fn read_live(&self, h: NativeHandle) -> PlatformFuture<'_, LiveElement> {
-            let now = self.now.lock().unwrap();
+            let mut now = self.now.lock().unwrap();
+            let slides = self.slides.load(Ordering::SeqCst);
+            if h.0 == 3 && slides > 0 {
+                self.slides.store(slides - 1, Ordering::SeqCst);
+                now.elements[2].frame.y += 9.0;
+            }
             let e = now.elements.iter().find(|e| e.handle == h).unwrap();
             let live = LiveElement {
                 role: e.role.clone(),
@@ -5526,6 +5588,96 @@ mod page_backend_tests {
             // A new look starts afresh: nothing was typed since.
             e.observe().await.unwrap();
             assert!(!e.typed.load(Ordering::SeqCst));
+        }
+    }
+
+    /// A plan may press a day and then "Add Event", all at once. The list of
+    /// the day's events changes in between, which the plan's author knew. It
+    /// goes on if the button and all beside it are what they were. But no
+    /// person is asked to approve what was planned on another screen.
+    #[tokio::test]
+    async fn a_plan_goes_on_beside_what_it_changed_itself() {
+        let group = || Role::Other("group".into());
+        let day = |name: &str| {
+            vec![
+                el(1, Role::Window, "Calendar", None),
+                el(2, Role::Button, "25", Some(0)),
+                el(3, Role::Button, "Today", Some(0)),
+                el(4, group(), "", Some(0)),
+                el(5, Role::Button, name, Some(3)),
+                el(6, Role::Button, "Search", Some(3)),
+            ]
+        };
+        // Which one is pressed first, what the other is called, whether the
+        // first changes "Today", and what is pressed in the end.
+        for (first, name, renames, done) in [
+            (1, "Add Event", Some("Tomorrow"), vec![2, 5]),
+            (1, "Add Event", None, vec![2, 5]),
+            (1, "Delete Event", Some("Tomorrow"), vec![2]),
+            // Pressed again, it may do something else on what came up.
+            (4, "Next", Some("Tomorrow"), vec![5]),
+        ] {
+            let desk = Arc::new(Lively {
+                renames,
+                ..Lively::of(Role::Button)
+            });
+            desk.now.lock().unwrap().elements = day(name);
+            let e = desk.engine();
+            let s = e.observe().await.unwrap();
+            let press = |i: usize| Action::Press {
+                target: Target::token(s.elements[i].token),
+            };
+            let batch = |actions| Batch {
+                id: None,
+                mode: ExecMode::Background,
+                actions,
+            };
+            let res = e
+                .run_batch(batch(vec![press(first), press(4)]), None, None)
+                .await;
+            let case = format!("{first}, {name}, {renames:?}: {res:?}");
+            assert_eq!(*desk.pressed.lock().unwrap(), done, "{case}");
+            let void = matches!(
+                res.status,
+                BatchStatus::Diverged {
+                    error: StepError::Token(TokenError::Invalidated { .. }),
+                    ..
+                }
+            );
+            assert_eq!(res.is_completed(), done.len() == 2, "{case}");
+            assert_eq!(void, done.len() == 1, "nobody is asked: {case}");
+            // The next plan was made on the old screen altogether.
+            if done.len() == 2 && renames.is_some() {
+                let res = e.run_batch(batch(vec![press(4)]), None, None).await;
+                assert!(!res.is_completed(), "{res:?}");
+            }
+        }
+    }
+
+    /// Contacts on a Mac moves "Last" as "First" is filled in, and once more
+    /// a moment later. A plan follows, but not for ever.
+    #[tokio::test]
+    async fn a_plan_follows_what_is_still_being_pushed_aside() {
+        for (slides, done) in [(1, vec![2, 3]), (3, vec![2, 3]), (9, vec![2])] {
+            let desk = Arc::new(Lively {
+                pushes: 18.0,
+                slides: AtomicUsize::new(slides),
+                ..Lively::of(Role::TextField)
+            });
+            let e = desk.engine();
+            let s = e.observe().await.unwrap();
+            let [field, add] = [1, 2].map(|i| Target::token(s.elements[i].token));
+            let first = Action::SetValue {
+                target: field,
+                value: "Anna".into(),
+            };
+            let batch = Batch {
+                id: None,
+                mode: ExecMode::Background,
+                actions: vec![first, Action::Press { target: add }],
+            };
+            let res = e.run_batch(batch, None, None).await;
+            assert_eq!(*desk.pressed.lock().unwrap(), done, "{slides}: {res:?}");
         }
     }
 
