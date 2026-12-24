@@ -729,7 +729,11 @@ mod tests {
         let delete = "{\"op\": \"press\", \"target\": {\"label\": \"Delete\"}}\n";
         let long = "please ".repeat(30);
         for (reply, text, end) in [
-            (Ok(delete), "delete it", "stopped where you declined a step"),
+            (
+                Ok(delete),
+                "delete it",
+                "stopped at a step you did not approve",
+            ),
             (
                 Err(PlannerError::Protocol("half a reply".into())),
                 &long,

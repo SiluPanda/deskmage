@@ -20,8 +20,9 @@
 //!
 //! Tested here against fakes that speak the real protocols (a D-Bus
 //! accessibility tree and desktop portal, an X server, the sound tools).
-//! It has run live on X11 with GTK apps. `PLATFORMS.md` lists what that
-//! showed, and what still waits for a live desktop (Wayland, GNOME, KDE).
+//! It has run live on X11 with GTK apps, under GNOME too. `PLATFORMS.md`
+//! lists what that showed, and what still waits for a live desktop (Wayland,
+//! KDE).
 
 #![forbid(unsafe_code)]
 

@@ -41,7 +41,7 @@ pub fn ending(report: &TaskReport, no_planner: Option<&str>) -> String {
             summary.trim()
         ),
         TaskOutcome::NeedsUser { question } => question.trim().to_string(),
-        TaskOutcome::Denied { .. } => "stopped where you declined a step".into(),
+        TaskOutcome::Denied { .. } => "stopped at a step you did not approve".into(),
         TaskOutcome::Stopped { .. } => "stopped".into(),
         TaskOutcome::Refused { .. } => "the model declined to do it".into(),
         TaskOutcome::GaveUp { reason }
@@ -175,7 +175,7 @@ impl<W: Write> Teller<W> {
                 return self.line(&format!("  {mark} {what}"));
             }
             StepOutcome::Failed { error } => why(error),
-            StepOutcome::Denied => "you said no".into(),
+            StepOutcome::Denied => "you did not approve it".into(),
             StepOutcome::Aborted => "stopped".into(),
         };
         let mark = self.style.bad("✗");
@@ -315,7 +315,7 @@ mod tests {
                 "  ✗ Pressing “Add”: it is not there",
                 "  ! Press “Delete” in Contacts? (it deletes something)",
                 "    The red card on your screen waits for your answer.",
-                "  ✗ Pressing “Delete”: you said no",
+                "  ✗ Pressing “Delete”: you did not approve it",
                 "Anna is in your contacts. (1 step, 8.2 s)",
             ]
         );
@@ -360,7 +360,7 @@ mod tests {
         );
         assert_eq!(
             end(TaskOutcome::Denied { turn: 1, step: 0 }, None),
-            "Stopped where you declined a step. (0 steps, 8.2 s)\n"
+            "Stopped at a step you did not approve. (0 steps, 8.2 s)\n"
         );
         let summary = String::new();
         assert_eq!(

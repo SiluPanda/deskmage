@@ -263,8 +263,8 @@ to end over it. CI's `windows-latest` job runs them.
 machine (Windows Server 2025, one virtual display of 1024×768, no graphics card), with
 Notepad, Calculator, File Explorer and a browser. [`live-windows.ps1`](scripts/live-windows.ps1)
 has the requests and how each is checked. That covers UI Automation's trees, events and
-actions in those apps, `SendInput`, the low-level hooks, Desktop Duplication, and the card
-that asks before a file is deleted.
+actions in those apps, `SendInput`, the low-level hooks and Desktop Duplication. The last
+request is to delete a file: nobody clicks the approval card there, and the file must stay.
 
 Still to be tried on a real machine:
 
@@ -275,7 +275,7 @@ Still to be tried on a real machine:
 - Windows OCR;
 - WASAPI streams, the communications category's echo cancellation, and whether Windows
   reports it;
-- the overlay kept out of screen capture;
+- how the overlay looks (it is kept out of the pictures that the live run takes);
 - the named pipe refusing another user.
 
 ### Known limits
