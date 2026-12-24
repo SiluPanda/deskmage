@@ -362,6 +362,18 @@ pub fn presses_return(action: &Action) -> bool {
     }
 }
 
+/// In an open menu a letter picks the item that is marked with it, on Linux
+/// and Windows at once, and nothing tells which one that is.
+fn picks_from_menu(focused: Option<&ElementInfo>, v: &mut Verdict) {
+    if focused.is_some_and(|f| matches!(f.role, Role::MenuItem | Role::MenuButton)) {
+        v.add(
+            RiskTier::Red,
+            "menu_letter",
+            "a letter picks an item of an open menu",
+        );
+    }
+}
+
 /// Return with any modifiers, and its control-code twins Ctrl+M (CR) and
 /// Ctrl+J (LF), submit the focused line or field.
 fn submits(combo: &KeyCombo) -> bool {
@@ -1207,6 +1219,9 @@ impl Firewall {
             if returns || text.contains(' ') {
                 self.pressed(field, cats, v);
             }
+            if text.chars().any(char::is_alphanumeric) {
+                picks_from_menu(field, v);
+            }
             if returns {
                 self.pressed(ctx.default_button, cats, v);
             }
@@ -1340,6 +1355,10 @@ impl Firewall {
                 if only(&[Modifier::Command]) =>
             {
                 v.add(RiskTier::Green, "benign_shortcut", combo.to_string())
+            }
+            Key::Char(c) if c.is_alphanumeric() && (m.is_empty() || only(&[Modifier::Shift])) => {
+                picks_from_menu(focused, v);
+                v.add(RiskTier::Yellow, "key", combo.to_string());
             }
             _ => v.add(RiskTier::Yellow, "key", combo.to_string()),
         }

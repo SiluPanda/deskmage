@@ -1083,6 +1083,35 @@ fn text_with_a_space_or_a_newline_presses_the_button_in_focus() {
 }
 
 #[test]
+fn a_letter_in_an_open_menu_may_pick_anything() {
+    let files = app("org.gnome.Nautilus");
+    let on = |role: Role, a: &Action| {
+        let item = ElementInfo::new(role, "Rename…");
+        let c = ctx(a, &files, None, Some(&item), &TerminalLine::Unknown);
+        Firewall::default().classify(&c)
+    };
+    let key = |combo: &str| Action::Key {
+        combo: combo.parse().unwrap(),
+        target: None,
+    };
+    let text = Action::Type {
+        text: "document".into(),
+        clear_first: false,
+        target: None,
+    };
+    for a in [key("d"), key("shift+d"), text.clone()] {
+        let v = on(Role::MenuItem, &a);
+        assert_eq!(v.tier, RiskTier::Red, "{v:?}");
+        assert_eq!(v.explain(), "A letter picks something in an open menu.");
+        assert_eq!(on(Role::TextField, &a).tier, RiskTier::Yellow);
+    }
+    // Moving in the menu, and closing it, are fine.
+    for combo in ["Down", "Escape"] {
+        assert_eq!(on(Role::MenuItem, &key(combo)).tier, RiskTier::Green);
+    }
+}
+
+#[test]
 fn return_is_judged_by_the_default_button_it_presses() {
     let finder = app("com.apple.finder");
     let tier = |button: &str, a: Action| {

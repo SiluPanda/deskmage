@@ -3811,7 +3811,13 @@ pub fn describe(action: &Action, target: Option<&LiveElement>, app: &AppContext)
         Action::Click { .. } | Action::Press { .. } | Action::FocusOrClick { .. } => {
             format!("Click {what}")
         }
-        Action::Type { text, .. } => format!("Type {:?}", truncate(text, 60)),
+        Action::Type { text, .. } => match text.trim_end_matches(['\n', '\r']) {
+            "" if !text.is_empty() => "Press Return".into(),
+            line if line.len() < text.len() => {
+                format!("Type {:?} and press Return", truncate(line, 60))
+            }
+            line => format!("Type {:?}", truncate(line, 60)),
+        },
         Action::SetValue { value, .. } => format!("Set {what} to {:?}", truncate(value, 60)),
         Action::Key { combo, .. } => format!("Press {combo}"),
         Action::Drag { .. } => format!("Drag {what}"),
@@ -4845,6 +4851,25 @@ mod page_backend_tests {
         // A pop-up button finds an item by its name.
         let (status, _) = on(Role::PopUpButton, "California").await;
         assert_eq!(status, BatchStatus::Completed);
+    }
+
+    #[test]
+    fn the_card_says_that_return_is_pressed() {
+        let says = |text: &str| {
+            let action = Action::Type {
+                text: text.into(),
+                clear_first: false,
+                target: None,
+            };
+            describe(&action, None, &app("Mail", 7))
+        };
+        assert_eq!(says("On my way"), "Type \"On my way\" in Mail");
+        assert_eq!(
+            says("On my way\n"),
+            "Type \"On my way\" and press Return in Mail"
+        );
+        assert_eq!(says("\n"), "Press Return in Mail");
+        assert_eq!(says(""), "Type \"\" in Mail");
     }
 
     #[tokio::test]
