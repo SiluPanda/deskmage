@@ -1391,6 +1391,10 @@ impl PlatformAccessibility for WinAccessibility {
         Box::pin(async move { super::shell::open_app(name).await })
     }
 
+    fn today(&self) -> PlatformFuture<'_, Option<String>> {
+        Box::pin(async { Ok(Some(system::today())) })
+    }
+
     fn installed(&self) -> PlatformFuture<'_, Vec<String>> {
         Box::pin(super::shell::installed())
     }

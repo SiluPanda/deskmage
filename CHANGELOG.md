@@ -62,6 +62,12 @@ All notable changes to `deskmage` are documented in this file.
   listed, nor are buttons that have no name and do nothing. A step after which the screen was
   the same is marked "nothing changed". After the second one on an icon or in a list, the
   model is told to double-click.
+- Planners and the live voice are told today's date, so that "tomorrow" and "next Friday" mean
+  something.
+- After a step, deskmage waits for what it set off (1.2 s at most) before it shows a planner the
+  screen. Before, a dialog that opened a moment later was missed.
+- `--planner-prompt compact` shows up to 300 characters of a text there is to read, such as a
+  paragraph or a mail. It was 80.
 - A task ends when the planner tries the same thing three times and nothing comes of it.
 - **A new mode, `auto`** (protocol 1.2), for `deskmage task` and the command bar: steps run in
   the background, and the mouse is used only for what an app offers no other way for, such as

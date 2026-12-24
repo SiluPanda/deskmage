@@ -43,7 +43,7 @@ use deskmage_core::firewall::names_a_password;
 use deskmage_core::geometry::{Point, Rect};
 use deskmage_core::platform::{
     ElementOp, LiveElement, ObserveScope, PlatformAccessibility, PlatformError, PlatformFuture,
-    PlatformResult, StreamHandle,
+    PlatformResult, StreamHandle, date_command,
 };
 use deskmage_core::snapshot::{
     AppContext, ElementSource, NativeHandle, RawElement, RawSnapshot, Role,
@@ -2162,6 +2162,10 @@ impl PlatformAccessibility for LinuxAccessibility {
     fn apps(&self) -> PlatformFuture<'_, Vec<String>> {
         let inner = self.inner.clone();
         Box::pin(self.bus.run(async move { inner.open_apps().await }))
+    }
+
+    fn today(&self) -> PlatformFuture<'_, Option<String>> {
+        Box::pin(date_command())
     }
 
     fn installed(&self) -> PlatformFuture<'_, Vec<String>> {

@@ -267,6 +267,13 @@ pub trait PlatformAccessibility: Send + Sync {
         })
     }
 
+    /// Today's date where the user is, as English writes it out:
+    /// `Thursday, December 24, 2026`. `None` where it cannot say. macOS and
+    /// Linux ask [`date_command`].
+    fn today(&self) -> PlatformFuture<'_, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Navigate (browser backends) or open a URL with its default handler:
     /// then, where it can say, the app that takes it, which is not
     /// necessarily in front yet.
@@ -711,10 +718,48 @@ pub fn terminal_line_candidates(buffer: &str) -> Vec<String> {
     out
 }
 
+/// Today's date from the system's `date`: in the user's time zone, and in
+/// English whatever their language is.
+#[cfg(unix)]
+pub async fn date_command() -> PlatformResult<Option<String>> {
+    let ran = tokio::task::spawn_blocking(|| {
+        std::process::Command::new("date")
+            .arg("+%A, %B %e, %Y")
+            .env("LC_ALL", "C")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+    });
+    let out = ran
+        .await
+        .map_err(|e| PlatformError::Backend(format!("asking for the date: {e}")))?
+        .map_err(|e| PlatformError::Backend(format!("date: {e}")))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    // `%e` puts a space before a day of one digit.
+    let words: Vec<&str> = text.split_whitespace().collect();
+    Ok((out.status.success() && words.len() == 4).then(|| words.join(" ")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_date_is_written_out_in_english() {
+        let date = date_command()
+            .await
+            .unwrap()
+            .expect("this system has a date");
+        let (day, rest) = date.split_once(", ").expect("a weekday and a comma");
+        assert!(day.ends_with("day"), "{date}");
+        let (month_day, year) = rest.split_once(", ").expect("a year after a comma");
+        let (month, number) = month_day.split_once(' ').expect("a month and a day");
+        assert!(month.chars().all(|c| c.is_ascii_alphabetic()), "{date}");
+        assert!((1..=31).contains(&number.parse::<u32>().unwrap()), "{date}");
+        assert!(year.parse::<u32>().unwrap() >= 2026, "{date}");
+    }
 
     /// Poll a future that must already be complete.
     fn ready<T>(mut f: PlatformFuture<'_, T>) -> PlatformResult<T> {

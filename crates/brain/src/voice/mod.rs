@@ -317,8 +317,13 @@ impl VoiceSession {
                 cfg.audio.sample_rate
             )));
         }
+        // A model cannot know what day "tomorrow" is.
+        let mut extra = cfg.instructions.clone().unwrap_or_default();
+        if let Some(d) = parts.engine.today().await {
+            extra = format!("Today is {d}.\n{extra}");
+        }
         let setup = LiveSetup {
-            instructions: live_instructions(cfg.instructions.as_deref()),
+            instructions: live_instructions(Some(&extra)),
             tools: tools::specs(),
             voice: cfg.voice.clone(),
         };

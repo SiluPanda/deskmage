@@ -136,6 +136,7 @@ fn the_prompt_is_the_one_the_model_was_trained_on() {
         let installed: Vec<String> = serde_json::from_value(c["installed"].clone()).unwrap();
         let view = TaskView {
             request: s(&c["task"]).unwrap(),
+            today: s(&c["today"]),
             apps: serde_json::from_value(c["apps"].clone()).unwrap(),
             did: steps
                 .map(|d| did(d[0].as_str().unwrap(), d[1].as_str(), &installed))

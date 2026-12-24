@@ -83,6 +83,8 @@ pub struct EngineConfig {
     /// After the last input action, wait (at most this long) for the UI to
     /// settle to record the `ui_settled` clock. `None` skips it.
     pub final_settle_timeout: Option<Duration>,
+    /// How long [`Engine::rest`] waits.
+    pub rest: Rest,
     /// How long a Red confirmation may stay pending before it is denied.
     pub confirm_timeout: Duration,
     /// Drag motion pacing.
@@ -121,6 +123,27 @@ pub struct EngineConfig {
     pub risk_fail_closed: bool,
 }
 
+/// How long the apps are given to take in the last input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rest {
+    /// For the first change it makes.
+    pub first: Duration,
+    /// For the next one, after each.
+    pub quiet: Duration,
+    /// In all: some apps never rest.
+    pub most: Duration,
+}
+
+impl Default for Rest {
+    fn default() -> Self {
+        Self {
+            first: Duration::from_millis(300),
+            quiet: Duration::from_millis(120),
+            most: Duration::from_millis(1_200),
+        }
+    }
+}
+
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
@@ -129,6 +152,7 @@ impl Default for EngineConfig {
             settle_quiet_after_change: 2,
             settle_quiet_no_change: 6,
             final_settle_timeout: Some(Duration::from_millis(1_500)),
+            rest: Rest::default(),
             confirm_timeout: Duration::from_secs(120),
             drag_hz: 120,
             app_activation_timeout: Duration::from_secs(5),
@@ -598,6 +622,8 @@ pub struct Engine {
     /// so an outside observation is installed wholly before a batch starts
     /// or refused.
     batch_running: AtomicBool,
+    /// Bus sequence just before the last input, of any batch.
+    last_input: AtomicU64,
 }
 
 impl std::fmt::Debug for Engine {
@@ -897,6 +923,7 @@ impl Engine {
             batch_seq: AtomicU64::new(1),
             busy: tokio::sync::Mutex::new(()),
             batch_running: AtomicBool::new(false),
+            last_input: AtomicU64::new(0),
         })
     }
 
@@ -1027,6 +1054,44 @@ impl Engine {
     /// The names of the open apps. Empty where the system cannot say.
     pub async fn open_apps(&self) -> Vec<String> {
         self.primary.apps().await.unwrap_or_default()
+    }
+
+    /// Today's date, written out. `None` where the system cannot say.
+    pub async fn today(&self) -> Option<String> {
+        self.primary.today().await.unwrap_or_default()
+    }
+
+    /// Wait until the apps have taken in the last input ([`Rest`]): until
+    /// it changes something, and then until nothing changes for a moment.
+    /// An app says at once that a button was pressed, but the dialog it
+    /// opens takes a while to be there, and whoever looks before it is sees
+    /// the old screen.
+    pub async fn rest(&self) {
+        let r = self.cfg.rest;
+        let bus = self.router.bus();
+        let mut rx = bus.subscribe();
+        let since = self.last_input.load(Ordering::SeqCst);
+        let start = Instant::now();
+        let end = start + r.most;
+        let mut until = match bus.last_semantic_seq() > since {
+            true => start + r.quiet,
+            false => start + r.first,
+        };
+        while Instant::now() < end {
+            tokio::select! {
+                biased;
+                ev = rx.recv() => match ev {
+                    // A frame says nothing about what can be read.
+                    Ok(UiEvent { kind: UiEventKind::Frame(_), .. }) => {}
+                    Ok(ev) => until = ev.at + r.quiet,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        until = Instant::now() + r.quiet;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return,
+                },
+                () = tokio::time::sleep_until(until.min(end)) => return,
+            }
+        }
     }
 
     /// Observe and install for the running batch.
@@ -3589,6 +3654,7 @@ impl Engine {
             Ok(detail) => {
                 if action.is_input() {
                     run.since = seq_before;
+                    self.last_input.store(seq_before, Ordering::SeqCst);
                     run.inputs += 1;
                     run.settled_since = None;
                     run.clicked = clicked_field(action, run.mode, target.as_ref());
@@ -5404,6 +5470,55 @@ mod page_backend_tests {
             self.asked.notify_one();
             Box::pin(async { Ok(Some(app("Browser", 7))) })
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resting_lasts_until_the_last_input_has_had_its_effect() {
+        let e = engine(Fixed::new(vec![browser_ax(7)]), Fixed::new(Vec::new()));
+        let ms = Duration::from_millis;
+        let r = e.config().rest;
+        // Something changes at these times. How long does it rest?
+        let rests = async |changes: &[u64]| {
+            // What was there before the last input is not what it set off.
+            e.last_input
+                .store(e.router().bus().last_seq(), Ordering::SeqCst);
+            let start = Instant::now();
+            let ends = async {
+                e.rest().await;
+                start.elapsed()
+            };
+            let happens = async {
+                for at in changes {
+                    tokio::time::sleep_until(start + ms(*at)).await;
+                    let n = crate::events::AxNotification::LayoutChanged;
+                    e.router()
+                        .ax_notification(ElementSource::Ax, n, None, Some(7));
+                }
+                std::future::pending::<Duration>().await
+            };
+            tokio::select! { t = ends => t, t = happens => t }
+        };
+        let about = |t: Duration, want: Duration| t >= want && t < want + ms(5);
+        // Nothing comes of it.
+        let t = rests(&[]).await;
+        assert!(about(t, r.first), "{t:?}");
+        // A dialog comes late, and its buttons a little after it.
+        let t = rests(&[200, 290]).await;
+        assert!(about(t, ms(290) + r.quiet), "{t:?}");
+        // An app that never rests.
+        let restless: Vec<u64> = (1..100).map(|k| k * 50).collect();
+        let t = rests(&restless).await;
+        assert!(about(t, r.most), "{t:?}");
+        // The change was there before anyone began to wait for it.
+        e.last_input
+            .store(e.router().bus().last_seq(), Ordering::SeqCst);
+        let n = crate::events::AxNotification::WindowCreated;
+        e.router()
+            .ax_notification(ElementSource::Ax, n, None, Some(7));
+        let start = Instant::now();
+        e.rest().await;
+        let t = start.elapsed();
+        assert!(about(t, r.quiet), "{t:?}");
     }
 
     #[tokio::test(start_paused = true)]

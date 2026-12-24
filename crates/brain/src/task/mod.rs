@@ -31,7 +31,7 @@ use deskmage_core::playbook::{
     Args, Drift, Playbook, PlaybookStore, Recorder, Replay, ReplayOutcome, replay, slug_of,
 };
 use deskmage_core::runner::{
-    BatchCancel, BatchEvent, BatchResult, BatchStatus, Engine, StepOutcome,
+    BatchCancel, BatchEvent, BatchResult, BatchStatus, Engine, StepOutcome, StepReport,
 };
 use deskmage_core::snapshot::{Role, Snapshot, diff};
 use deskmage_core::sovereignty::AbortCause;
@@ -596,6 +596,11 @@ impl<'a> Task<'a> {
             }));
         }
         let mut pending = format!("Task: {request}\n");
+        // A model cannot know what day "tomorrow" is.
+        let today = self.engine.today().await;
+        if let Some(d) = &today {
+            pending.push_str(&format!("Today: {d}\n"));
+        }
         if let Some(h) = &heal {
             pending.push('\n');
             pending.push_str(&heal_brief(h, &args));
@@ -628,6 +633,7 @@ impl<'a> Task<'a> {
                 max_tokens: cfg.max_tokens,
                 task: Some(TaskView {
                     request: request.to_string(),
+                    today: today.clone(),
                     apps: self.engine.open_apps().await,
                     did: did.clone(),
                     hint: hint.take(),
@@ -798,9 +804,22 @@ impl<'a> Task<'a> {
                 mode: cfg.mode,
                 actions: ran.actions.clone(),
             };
-            let after = match result.observation.clone() {
+            // What a step set off may take a moment to be there.
+            let acted = ran.actions.iter().enumerate().any(|(i, a)| {
+                let done = |s: &StepReport| s.index == i && s.outcome == StepOutcome::Done;
+                changes_screen(std::slice::from_ref(a)) && result.steps.iter().any(done)
+            });
+            let looked = result.observation.clone().filter(|_| !acted);
+            let after = match looked {
                 Some(s) => Some(s),
-                None => self.engine.observe().await.ok(),
+                None => {
+                    if acted {
+                        // A stop is seen to at the start of the next turn.
+                        let _ = self.unless_stopped(self.engine.rest()).await;
+                    }
+                    let seen = self.engine.observe().await.ok();
+                    seen.or_else(|| result.observation.clone())
+                }
             };
             let unchanged = result.is_completed()
                 && changes_screen(&ran.actions)

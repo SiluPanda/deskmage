@@ -15,7 +15,7 @@ use deskmage_core::events::{AxNotification, EventRouter};
 use deskmage_core::geometry::{Point, Rect};
 use deskmage_core::platform::{
     ElementOp, LiveElement, ObserveScope, PlatformAccessibility, PlatformError, PlatformFuture,
-    PlatformResult, StreamHandle,
+    PlatformResult, StreamHandle, date_command,
 };
 use deskmage_core::snapshot::{
     AppContext, ElementSource, NativeHandle, RawElement, RawSnapshot, Role,
@@ -499,6 +499,10 @@ impl PlatformAccessibility for MacAccessibility {
             let open: AppsJson = blocking(move || parse(ffi::ax_apps())).await?;
             Ok(open.apps)
         })
+    }
+
+    fn today(&self) -> PlatformFuture<'_, Option<String>> {
+        Box::pin(date_command())
     }
 
     fn installed(&self) -> PlatformFuture<'_, Vec<String>> {

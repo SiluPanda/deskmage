@@ -118,6 +118,8 @@ pub struct PlanRequest {
 pub struct TaskView {
     /// What the user asked for.
     pub request: String,
+    /// Today's date, where the system can say.
+    pub today: Option<String>,
     /// The names of the open apps, where the system can say.
     pub apps: Vec<String>,
     /// What happened so far, oldest first.

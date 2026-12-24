@@ -177,6 +177,8 @@ async fn the_model_gets_act_and_observe_and_the_operating_instructions() {
     assert_eq!(names, [("act", true), ("observe", false)]);
     assert!(l.setup.instructions.contains("Call `act`"));
     assert!(l.setup.instructions.contains("# Targets"));
+    let today = "Today is Thursday, December 24, 2026.";
+    assert!(l.setup.instructions.contains(today));
 }
 
 #[tokio::test(start_paused = true)]

@@ -1327,6 +1327,10 @@ impl PlatformAccessibility for SimDesktop {
         Box::pin(async { Ok(vec!["Notes".into(), "Terminal".into()]) })
     }
 
+    fn today(&self) -> PlatformFuture<'_, Option<String>> {
+        Box::pin(async { Ok(Some("Thursday, December 24, 2026".into())) })
+    }
+
     fn watch(&self, _pid: i32, router: Arc<EventRouter>) -> PlatformResult<StreamHandle> {
         self.attach(router);
         Ok(StreamHandle::noop())

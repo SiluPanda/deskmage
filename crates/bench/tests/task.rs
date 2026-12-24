@@ -823,6 +823,72 @@ async fn a_small_model_is_told_that_nothing_changed_and_stopped_when_it_goes_on(
     assert!(prompts[2].contains(&told), "{}", prompts[2]);
 }
 
+/// An app takes a press at once and shows what came of it later. Whoever
+/// looks in between sees the old screen, and does the same thing again.
+#[tokio::test(start_paused = true)]
+async fn the_next_plan_is_made_for_what_a_slow_app_shows_in_the_end() {
+    let sim = SimConfig {
+        app_reaction: Duration::from_millis(250),
+        ..SimConfig::default()
+    };
+    let mut r = Rig::new(sim, EngineConfig::default(), Arc::new(DenyAllGate));
+    r.start_frames();
+    r.wait_frames(2).await;
+    let small = Arc::new(ScriptedPlanner::new("small", |req| {
+        let text = last_user_text(req);
+        Ok(match number_of(&text, "row \"Trip ideas\"") {
+            Some(n) if !text.contains("Did:") => format!("press {n} \"Trip ideas\""),
+            _ => "done The Trip ideas note is open.".into(),
+        })
+    }));
+    let planner = CompactPlanner::new(small.clone());
+    let cfg = config();
+    let secrets = Args::new();
+    let task = Task {
+        planner: Some(&planner),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    let report = task.run("open my Trip ideas note").await;
+    assert!(report.is_done(), "{report:#?}");
+    let prompts: Vec<String> = small.requests().iter().map(last_user_text).collect();
+    let open = "\"Notes — Trip ideas\"\n";
+    assert!(!prompts[0].contains(open), "{}", prompts[0]);
+    assert!(prompts[1].contains(open), "{}", prompts[1]);
+    assert!(!prompts[1].contains("nothing changed"), "{}", prompts[1]);
+}
+
+/// "Tomorrow" means nothing to a model that does not know the date.
+#[tokio::test(start_paused = true)]
+async fn a_planner_is_told_what_day_it_is() {
+    let r = ready().await;
+    let cfg = config();
+    let secrets = Args::new();
+    let small = Arc::new(ScriptedPlanner::replies("small", ["done Nothing to do."]));
+    let planner = CompactPlanner::new(small.clone());
+    let task = Task {
+        planner: Some(&planner),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    assert!(task.run("what day is it?").await.is_done());
+    let prompt = last_user_text(&small.requests()[0]);
+    assert!(
+        prompt.contains("\nToday: Thursday, December 24, 2026\n"),
+        "{prompt}"
+    );
+
+    let large = ScriptedPlanner::replies("large", ["Done: it is Thursday"]);
+    let task = Task {
+        planner: Some(&large),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    assert!(task.run("what day is it?").await.is_done());
+    let first = last_user_text(&large.requests()[0]);
+    assert!(
+        first.starts_with("Task: what day is it?\nToday: Thursday, December 24, 2026\n"),
+        "{first}"
+    );
+}
+
 /// Which apps there are, a planner learns when it asks for one there is not.
 #[tokio::test(start_paused = true)]
 async fn a_small_model_that_asks_for_a_missing_app_sees_the_ones_there_are() {

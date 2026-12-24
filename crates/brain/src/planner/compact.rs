@@ -4,12 +4,13 @@
 //! that grows with every turn. A frontier model reads that easily; a model
 //! small enough to run beside everything else on a laptop does better with
 //! less. [`CompactPlanner`] wraps any planner and sends one short message
-//! instead: the task, the open apps, what was done, and the screen with a
+//! instead: the task, the date, the open apps, what was done, and the screen with a
 //! number per element ([`user_text`]):
 //!
 //! ```text
 //! Task: tell Anna I'm late
 //! OS: macOS
+//! Today: Thursday, December 24, 2026
 //! Apps: Finder, Safari, Mail
 //! Did:
 //! - open "Mail"
@@ -70,6 +71,8 @@ const MAX_LINES: usize = 160;
 /// Characters of element lines, newlines included.
 const MAX_SCREEN: usize = 12_000;
 const MAX_TEXT: usize = 80;
+/// The same for what is there to be read: a paragraph, a letter.
+const MAX_READ: usize = 300;
 /// Buttons and the like without a name. More of them tell nobody anything.
 const MAX_NAMELESS: usize = 10;
 /// A step's name for an element, and an app's name.
@@ -126,6 +129,14 @@ fn one_line(s: &str, n: usize) -> String {
     let visible: String = s.chars().filter(|c| !hidden(*c)).collect();
     let words: Vec<&str> = visible.split_whitespace().collect();
     cut(&words.join(" "), n).trim_end().to_string()
+}
+
+/// `s`, or its first `n` characters and a mark that it goes on.
+fn some(s: &str, n: usize) -> String {
+    if s.chars().nth(n).is_none() {
+        return s.to_string();
+    }
+    format!("{}…", cut(s, n).trim_end())
 }
 
 /// How a step names an element: the first four words of its label as the
@@ -348,11 +359,21 @@ fn screen_lines(elements: &[Element], task: &str, title: &str) -> Vec<String> {
                 continue;
             }
         }
-        let mut line = format!("{i} {} {}", e.role.as_str(), quote(&label));
+        // Nothing above needs more than the beginning.
+        let to_read = matches!(e.role, Role::StaticText | Role::TextArea);
+        let name = match to_read {
+            true => quote(&some(&one_line(&e.label, usize::MAX), MAX_READ)),
+            false => quote(&label),
+        };
+        let mut line = format!("{i} {} {name}", e.role.as_str());
         if secure {
             line.push_str(" secure");
         } else if let Some(v) = &value {
-            line.push_str(&format!(" ={}", quote(v)));
+            let v = match value_of(e) {
+                Some(all) if to_read => some(&clean(all, MAX_READ + 1), MAX_READ),
+                _ => v.clone(),
+            };
+            line.push_str(&format!(" ={}", quote(&v)));
         }
         if e.focused {
             line.push_str(" focused");
@@ -412,6 +433,9 @@ pub fn user_text(view: &TaskView, os: &str) -> String {
     let task: Vec<&str> = view.request.split_whitespace().collect();
     let task = cut(&task.join(" "), MAX_TASK);
     let mut out = format!("Task: {task}\nOS: {os}\n");
+    if let Some(today) = &view.today {
+        out.push_str(&format!("Today: {}\n", one_line(today, MAX_NAME)));
+    }
     if !view.apps.is_empty() {
         let apps: Vec<String> = view
             .apps
