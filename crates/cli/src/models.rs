@@ -1,4 +1,6 @@
-//! `deskmage models` and the grounding model of a session (`--grounder`).
+//! `deskmage models`, and the local models of a session: the one that
+//! plans its tasks (`--planner local`) and the one that finds what a plan
+//! describes (`--grounder`).
 //!
 //! Models are downloaded only here, by `deskmage models pull`, after the
 //! user says yes. A session finds its model already on disk and checked
@@ -8,11 +10,11 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use deskmage_brain::grounder::catalog::{self, CATALOG, CatalogModel, FileRole, Runtime};
-use deskmage_brain::grounder::store::{FileState, ModelStore, Progress, bytes};
-use deskmage_brain::grounder::{
-    HttpGrounder, HttpGrounderConfig, ModelServer, PromptStyle, ServerSpec, find_program,
-};
+use deskmage_brain::grounder::{HttpGrounder, HttpGrounderConfig, PromptStyle};
+use deskmage_brain::models::catalog::{self, CATALOG, CatalogModel, FileRole, Job, Runtime};
+use deskmage_brain::models::store::{FileState, ModelStore, Progress, bytes};
+use deskmage_brain::models::{ModelServer, ServerSpec, find_program};
+use deskmage_brain::planner::local::{CONTEXT, LocalPlanner};
 use deskmage_core::ground::Grounder;
 
 /// The store in the default folder (`$DESKMAGE_MODELS`, or the user's
@@ -30,40 +32,67 @@ fn model(id: &str) -> Result<&'static CatalogModel, String> {
     })
 }
 
+/// How a session is told to use `m`.
+fn flags(m: &CatalogModel) -> String {
+    match m.job {
+        Job::Plan => format!("--planner local --planner-model {}", m.id),
+        Job::Point => format!("--grounder {}", m.id),
+    }
+}
+
 /// The catalog, and what is installed.
 pub fn list(store: &ModelStore) -> String {
-    let mut out = format!("Grounding models (folder: {})\n\n", store.dir().display());
-    for (i, m) in CATALOG.iter().enumerate() {
-        let state = if store.installed(m) {
-            "installed"
-        } else if m
-            .files
-            .iter()
-            .any(|f| store.state(m, f) != FileState::Missing)
-        {
-            "partly installed"
-        } else {
-            "not installed"
-        };
-        out.push_str(&format!(
-            "{}{:<15} {:<18} {:>9}  {}\n    {}\n    runs on {}; {} from {}\n",
-            if i == 0 { "* " } else { "  " },
-            m.id,
-            m.params,
-            bytes(m.total_size()),
-            state,
-            m.summary,
-            m.runtime.describe(),
-            m.license,
-            m.page(),
-        ));
+    let mut out = format!("Local models (folder: {})\n", store.dir().display());
+    for (job, about) in [
+        (
+            Job::Plan,
+            "Planning models carry out a request in words, step by step. `deskmage task` and\n\
+             the command bar use the first one installed; --planner chooses another planner,\n\
+             or none.",
+        ),
+        (
+            Job::Point,
+            "Grounding models find a control by its description, such as an icon with no\n\
+             name: --grounder <model>, in `daemon`, `run`, `task` and `voice`.",
+        ),
+    ] {
+        out.push_str(&format!("\n{about}\n\n"));
+        for (i, m) in catalog::for_job(job).enumerate() {
+            out.push_str(&entry(store, m, i == 0));
+        }
     }
     out.push_str(
-        "\n* the default. `deskmage models pull <model>` downloads one (it asks first);\n\
-         `--grounder <model>` uses it in `daemon`, `run` and `voice` (needs llama-server:\n\
-         `brew install llama.cpp`).\n",
+        "\n* recommended. `deskmage models pull <model>` downloads one (it asks first).\n\
+         They run in llama.cpp's llama-server: `brew install llama.cpp`, or\n\
+         https://github.com/ggml-org/llama.cpp/releases\n",
     );
     out
+}
+
+fn entry(store: &ModelStore, m: &CatalogModel, first: bool) -> String {
+    let state = if store.installed(m) {
+        "installed"
+    } else if m
+        .files
+        .iter()
+        .any(|f| store.state(m, f) != FileState::Missing)
+    {
+        "partly installed"
+    } else {
+        "not installed"
+    };
+    format!(
+        "{}{:<15} {:<18} {:>9}  {}\n    {}\n    runs on {}; {} from {}\n",
+        if first { "* " } else { "  " },
+        m.id,
+        m.params,
+        bytes(m.total_size()),
+        state,
+        m.summary,
+        m.runtime.describe(),
+        m.license,
+        m.page(),
+    )
 }
 
 /// Download `id` after the user agrees (or with `yes`). Never without a
@@ -81,10 +110,13 @@ pub fn pull(store: &ModelStore, id: &str, yes: bool) -> Result<String, String> {
     }
     let free = store.free_space().map_err(|e| e.to_string())?;
     eprintln!(
-        "{}: {}\n  {} files, {} from {} ({}, commit {})\n  into {} ({} free)",
+        "{}: {}\n  {}, {} from {} ({}, commit {})\n  into {} ({} free)",
         m.id,
         m.summary,
-        m.files.len(),
+        match m.files.len() {
+            1 => "1 file".to_string(),
+            n => format!("{n} files"),
+        },
         bytes(missing.max(1)),
         m.page(),
         m.license,
@@ -140,8 +172,9 @@ pub fn pull(store: &ModelStore, id: &str, yes: bool) -> Result<String, String> {
         out.push_str(&format!("already here and verified: {f}\n"));
     }
     out.push_str(&format!(
-        "{} is installed: use it with --grounder {}\n",
-        m.id, m.id
+        "{} is installed: use it with {}\n",
+        m.id,
+        flags(m)
     ));
     Ok(out)
 }
@@ -181,6 +214,80 @@ pub fn remove(store: &ModelStore, id: &str) -> Result<String, String> {
     })
 }
 
+/// Where the file with `role` is, given the paths of `m`'s files.
+fn path_of(m: &CatalogModel, paths: &[PathBuf], role: FileRole) -> Result<PathBuf, String> {
+    m.files
+        .iter()
+        .position(|f| f.role == role)
+        .and_then(|i| paths.get(i).cloned())
+        .ok_or_else(|| format!("{} has no {role:?} file", m.id))
+}
+
+/// `chosen`, or the llama-server found on this machine.
+fn llama_server(chosen: Option<&PathBuf>) -> Result<PathBuf, String> {
+    chosen
+        .cloned()
+        .or_else(|| find_program("llama-server"))
+        .ok_or_else(|| {
+            "llama-server is not installed: `brew install llama.cpp` (or \
+             https://github.com/ggml-org/llama.cpp/releases), or pass --llama-server <path>"
+                .into()
+        })
+}
+
+/// The planning model a session uses when it is told of none: the first
+/// in the catalog that is installed.
+pub fn installed_planner(store: &ModelStore) -> Option<&'static CatalogModel> {
+    catalog::for_job(Job::Plan).find(|m| store.installed(m))
+}
+
+/// The local planner with the catalog model `id`, or without one with the
+/// planning model that is installed. Nothing is downloaded, and nothing is
+/// started: the model is loaded with the first question.
+pub fn open_local(
+    store: &ModelStore,
+    id: Option<&str>,
+    program: Option<&PathBuf>,
+) -> Result<LocalPlanner, String> {
+    let m = match id {
+        Some(id) => model(id)?,
+        None => installed_planner(store)
+            .or_else(|| catalog::for_job(Job::Plan).next())
+            .ok_or("deskmage knows no planning model")?,
+    };
+    if m.job != Job::Plan {
+        let plans: Vec<&str> = catalog::for_job(Job::Plan).map(|m| m.id).collect();
+        return Err(format!(
+            "{} finds controls on the screen (--grounder {}); it cannot plan. Models that do: {}",
+            m.id,
+            m.id,
+            plans.join(", ")
+        ));
+    }
+    local_planner(store, m, program)
+}
+
+/// The local planner with `m`, a planning model whose files are in
+/// `store`.
+pub fn local_planner(
+    store: &ModelStore,
+    m: &CatalogModel,
+    program: Option<&PathBuf>,
+) -> Result<LocalPlanner, String> {
+    let paths = store.ready(m).map_err(|e| e.to_string())?;
+    let weights = path_of(m, &paths, FileRole::Model)?;
+    let program = llama_server(program)?;
+    eprintln!(
+        "deskmage: planning with {} on this computer ({})",
+        m.id,
+        program.display()
+    );
+    Ok(LocalPlanner::new(
+        m.id,
+        ServerSpec::llama_text(program, &weights, CONTEXT),
+    ))
+}
+
 /// Where a session's grounding model comes from.
 #[derive(Clone, Debug, Default)]
 pub struct GrounderChoice {
@@ -208,6 +315,13 @@ pub struct Grounding {
 pub fn open_grounder(choice: &GrounderChoice) -> Result<Grounding, String> {
     if let Some(id) = &choice.model {
         let m = model(id)?;
+        if m.job != Job::Point {
+            return Err(format!(
+                "{} plans tasks ({}); it cannot be the grounder",
+                m.id,
+                flags(m)
+            ));
+        }
         let Some(style) = m.style.filter(|_| m.runtime == Runtime::LlamaServer) else {
             return Err(format!(
                 "{} runs on {}: it cannot be the grounder",
@@ -217,24 +331,13 @@ pub fn open_grounder(choice: &GrounderChoice) -> Result<Grounding, String> {
         };
         let store = store()?;
         let paths = store.ready(m).map_err(|e| e.to_string())?;
-        let path_of = |role| {
-            m.files
-                .iter()
-                .position(|f| f.role == role)
-                .map(|i| paths[i].clone())
-                .ok_or_else(|| format!("{} has no {role:?} file", m.id))
-        };
-        let (weights, projector) = (path_of(FileRole::Model)?, path_of(FileRole::Projector)?);
-        let program = choice
-            .llama_server
-            .clone()
-            .or_else(|| find_program("llama-server"))
-            .ok_or(
-                "llama-server is not installed: `brew install llama.cpp`, or pass \
-                 --llama-server <path>",
-            )?;
+        let (weights, projector) = (
+            path_of(m, &paths, FileRole::Model)?,
+            path_of(m, &paths, FileRole::Projector)?,
+        );
+        let program = llama_server(choice.llama_server.as_ref())?;
         eprintln!("deskmage: loading {} in {} …", m.id, program.display());
-        let server = ModelServer::start(&ServerSpec::llama_server(program, &weights, &projector))
+        let server = ModelServer::start(&ServerSpec::llama_vision(program, &weights, &projector))
             .map_err(|e| e.to_string())?;
         let g = HttpGrounder::new(HttpGrounderConfig::new(server.url(), m.id, style))
             .map_err(|e| e.to_string())?;

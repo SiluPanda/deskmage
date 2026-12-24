@@ -1,18 +1,19 @@
 //! The model server's life, with this test binary playing the server (it
 //! runs itself again, as `fake_model_server`): ready when its output says
 //! so, its failures explained, and, dropped or timed out, stopped with
-//! everything it started. Each fake process checks in on a socket the
-//! test holds; the socket closing is how the test knows the process is
-//! gone (no waiting by the clock).
+//! everything it started. Then the local planner's use of one. Each fake
+//! process checks in on a socket the test holds; the socket closing is how
+//! the test knows the process is gone (no waiting by the clock).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use deskmage_brain::grounder::{
-    HttpGrounder, HttpGrounderConfig, ModelServer, PASSED_ENV, PromptStyle, ServerError, ServerSpec,
-};
+use deskmage_brain::grounder::{HttpGrounder, HttpGrounderConfig, PromptStyle};
+use deskmage_brain::models::{ModelServer, PASSED_ENV, ServerError, ServerSpec};
+use deskmage_brain::planner::local::LocalPlanner;
+use deskmage_brain::planner::{PlanOutcome, PlanRequest, Planner, PlannerError, TaskView};
 use deskmage_core::geometry::{NormPoint, Rect};
 use deskmage_core::ground::Grounder;
 use deskmage_core::privacy::{MaskedFrame, PixelFormat, RawFrame, SecureFieldMask};
@@ -31,7 +32,7 @@ fn fake_model_server() {
 
 fn fake_main(mode: &str) {
     let watch = std::env::var("DESKMAGE_FAKE_WATCH").expect("a watch address");
-    let _checked_in = TcpStream::connect(&watch).expect("the test listens");
+    let checked_in = TcpStream::connect(&watch).expect("the test listens");
     match mode {
         "fail" => {
             eprintln!("error: failed to open model file 'missing.gguf'");
@@ -60,6 +61,15 @@ fn fake_main(mode: &str) {
                 std::thread::spawn(move || answer(conn));
             }
         }
+        "plan" => {
+            let port = std::env::var("DESKMAGE_FAKE_PORT").unwrap();
+            let listener = TcpListener::bind(format!("127.0.0.1:{port}")).unwrap();
+            println!("main: model loaded");
+            for conn in listener.incoming().flatten() {
+                let go = checked_in.try_clone().unwrap();
+                std::thread::spawn(move || plan(conn, go));
+            }
+        }
         // "silent" (never ready) and "linger" (the helper).
         _ => loop {
             std::thread::park();
@@ -67,15 +77,15 @@ fn fake_main(mode: &str) {
     }
 }
 
-/// One request: a point, for any chat completion.
-fn answer(mut conn: TcpStream) {
+/// A request's first line and body.
+fn request(conn: &TcpStream) -> Option<(String, Vec<u8>)> {
     let mut reader = BufReader::new(conn.try_clone().unwrap());
     let mut len = 0usize;
     let mut first = String::new();
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).unwrap_or(0) == 0 {
-            return;
+            return None;
         }
         if first.is_empty() {
             first = line.clone();
@@ -89,6 +99,14 @@ fn answer(mut conn: TcpStream) {
     }
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body).unwrap();
+    Some((first, body))
+}
+
+/// One request: a point, for any chat completion.
+fn answer(mut conn: TcpStream) {
+    let Some((first, _)) = request(&conn) else {
+        return;
+    };
     let reply = if first.starts_with("POST /v1/chat/completions") {
         r#"{"choices":[{"message":{"role":"assistant","content":"{\"x\": 250, \"y\": 750}"}}]}"#
     } else {
@@ -99,6 +117,41 @@ fn answer(mut conn: TcpStream) {
         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
         reply.len()
     );
+}
+
+/// One planner request, answered as llama-server streams it: a note, then
+/// who answered. A task to do "slowly" gets the rest when the test says
+/// `go`; one to "crash" ends the process instead.
+fn plan(mut conn: TcpStream, mut go: TcpStream) {
+    let Some((first, body)) = request(&conn) else {
+        return;
+    };
+    assert!(first.starts_with("POST /v1/chat/completions"), "{first}");
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["stream"], true);
+    assert_eq!(v["temperature"], 0.0);
+    assert_eq!(v["chat_template_kwargs"]["enable_thinking"], false);
+    let asked = v["messages"][1]["content"].as_str().unwrap().to_string();
+    if asked.contains("crash") {
+        std::process::exit(9);
+    }
+    let _ = write!(
+        conn,
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n"
+    );
+    let mut say = |text: &str, end: Option<&str>| {
+        let e = serde_json::json!({
+            "choices": [{ "delta": { "content": text }, "finish_reason": end }],
+        });
+        let _ = write!(conn, "data: {e}\n\n");
+        let _ = conn.flush();
+    };
+    say("note \"asked\"\n", None);
+    if asked.contains("slowly") {
+        let _ = go.read_exact(&mut [0u8; 1]);
+    }
+    say(&format!("done by {}", std::process::id()), Some("stop"));
+    let _ = write!(conn, "data: [DONE]\n\n");
 }
 
 fn spec(mode: &str, watch: &Watch) -> ServerSpec {
@@ -276,24 +329,143 @@ fn a_program_that_is_not_there_is_named() {
 
 #[test]
 fn llama_servers_arguments_keep_it_on_this_machine() {
-    let s = ServerSpec::llama_server(
-        "/opt/homebrew/bin/llama-server".into(),
+    let program = || "/opt/homebrew/bin/llama-server".into();
+    let sees = ServerSpec::llama_vision(
+        program(),
         std::path::Path::new("/m/Deixis-0.8B-Q4_K_M.gguf"),
         std::path::Path::new("/m/mmproj-Deixis-0.8B-F16.gguf"),
     );
-    let args = s.args.join(" ");
-    assert!(args.contains("--model /m/Deixis-0.8B-Q4_K_M.gguf"));
-    assert!(args.contains("--mmproj /m/mmproj-Deixis-0.8B-F16.gguf"));
-    assert!(args.contains("--host 127.0.0.1 --port {port}"));
-    assert!(s.ready.is_match("srv    operator(): model loaded"));
-    assert!(
-        s.ready.is_match(
+    let reads = ServerSpec::llama_text(program(), std::path::Path::new("/m/plans.gguf"), 16_384);
+    let (vision, text) = (sees.args.join(" "), reads.args.join(" "));
+    assert!(vision.contains("--model /m/Deixis-0.8B-Q4_K_M.gguf"));
+    assert!(vision.contains("--mmproj /m/mmproj-Deixis-0.8B-F16.gguf"));
+    assert!(text.contains("--model /m/plans.gguf") && !text.contains("--mmproj"));
+    assert!(text.contains("--ctx-size 16384") && text.contains("--jinja"));
+    for s in [&sees, &reads] {
+        let args = s.args.join(" ");
+        assert!(args.contains("--host 127.0.0.1 --port {port}"), "{args}");
+        assert!(s.ready.is_match("srv    operator(): model loaded"));
+        assert!(s.ready.is_match(
             "main: server is listening on http://127.0.0.1:8080 - starting the main loop"
-        )
-    );
-    // Before the model is loaded: not ready.
-    assert!(
-        !s.ready
-            .is_match("main: HTTP server is listening, hostname: 127.0.0.1, port: 8080")
-    );
+        ));
+        // Before the model is loaded: not ready.
+        assert!(
+            !s.ready
+                .is_match("main: HTTP server is listening, hostname: 127.0.0.1, port: 8080")
+        );
+    }
+}
+
+/// A request to plan `task`.
+fn to_plan(task: &str) -> PlanRequest {
+    PlanRequest {
+        system: String::new(),
+        turns: Vec::new(),
+        max_tokens: 1024,
+        task: Some(TaskView {
+            request: task.into(),
+            ..TaskView::default()
+        }),
+    }
+}
+
+/// Which process answered `task`.
+async fn answered(p: &LocalPlanner, task: &str) -> Result<String, PlannerError> {
+    let out: PlanOutcome = p.plan(&to_plan(task)).await?.finish().await?;
+    let said = out.reply.text;
+    Ok(said
+        .split_once("Done: by ")
+        .unwrap_or_else(|| panic!("{said}"))
+        .1
+        .trim()
+        .to_string())
+}
+
+/// On its own thread, off the runtime's: whether every process ended.
+async fn all_gone(mut watch: Watch) -> (Watch, bool) {
+    tokio::task::spawn_blocking(move || {
+        let gone = watch.all_gone();
+        (watch, gone)
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_local_planner_loads_its_model_once_and_when_first_asked() {
+    let mut watch = Watch::new();
+    let p = LocalPlanner::new("tiny", spec("plan", &watch));
+    assert_eq!((p.name(), p.model(), p.sees()), ("local", "tiny", false));
+    assert!(watch.arrivals.try_recv().is_err(), "nothing is started yet");
+    let first = answered(&p, "open the notes").await.unwrap();
+    let second = answered(&p, "close them").await.unwrap();
+    assert_eq!(first, second, "one server answered both");
+    watch.arrived(1);
+    assert!(watch.arrivals.try_recv().is_err(), "only one was started");
+    drop(p);
+    assert!(all_gone(watch).await.1, "it stops with its planner");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idle_local_model_is_unloaded_and_loads_again_when_asked() {
+    let mut watch = Watch::new();
+    let p = LocalPlanner::new("tiny", spec("plan", &watch)).with_idle(Duration::from_millis(300));
+    let first = answered(&p, "open the notes").await.unwrap();
+    watch.arrived(1);
+    let (mut watch, gone) = all_gone(watch).await;
+    assert!(gone, "unloaded when idle");
+    let second = answered(&p, "close them").await.unwrap();
+    assert_ne!(first, second, "a new server");
+    watch.arrived(1);
+    drop(p);
+    assert!(all_gone(watch).await.1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_being_written_keeps_its_model_loaded() {
+    let mut watch = Watch::new();
+    let p = LocalPlanner::new("tiny", spec("plan", &watch)).with_idle(Duration::from_millis(100));
+    let mut reply = p.plan(&to_plan("do it slowly")).await.unwrap();
+    watch.arrived(1);
+    assert_eq!(reply.text.recv().await.as_deref(), Some("Note: asked\n"));
+    // Idle for long: it is let go of, but the reply still holds it.
+    let started = tokio::time::Instant::now();
+    tokio::select! {
+        t = reply.text.recv() => panic!("it was cut off: {t:?}"),
+        () = tokio::time::sleep_until(started + Duration::from_millis(600)) => {}
+    }
+    watch.conns[0].write_all(b"g").unwrap();
+    let out = reply.finish().await.unwrap();
+    assert!(out.reply.text.contains("Done: by "), "{}", out.reply.text);
+    // The reply has ended, and nothing else holds the model.
+    assert!(all_gone(watch).await.1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_model_whose_server_died_gets_one_fresh_start() {
+    let mut watch = Watch::new();
+    let p = LocalPlanner::new("tiny", spec("plan", &watch));
+    let first = answered(&p, "open the notes").await.unwrap();
+    // It takes every server down: the one that was running, and the fresh
+    // start; then the error is told.
+    let e = answered(&p, "crash").await.unwrap_err();
+    assert!(matches!(e, PlannerError::Connect(_)), "{e}");
+    watch.arrived(2);
+    // The next question starts another.
+    let third = answered(&p, "close them").await.unwrap();
+    assert_ne!(first, third);
+    watch.arrived(1);
+    drop(p);
+    assert!(all_gone(watch).await.1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_model_that_does_not_load_says_why() {
+    let watch = Watch::new();
+    let p = LocalPlanner::new("tiny", spec("fail", &watch));
+    let e = answered(&p, "open the notes")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("failed to open model file"), "{e}");
 }

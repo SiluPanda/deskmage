@@ -179,9 +179,10 @@ enum Cmd {
         #[command(flatten)]
         native: NativeArgs,
     },
-    /// The local grounding models that find what a plan describes on the
-    /// screen ("the gear icon"): list them, download one (it asks first),
-    /// verify or remove them.
+    /// The local models: the ones that carry out a request in words, and
+    /// the ones that find what a plan describes on the screen ("the gear
+    /// icon"). List them, download one (it asks first), verify or remove
+    /// them.
     Models {
         #[command(subcommand)]
         cmd: Option<ModelsCmd>,
@@ -270,14 +271,17 @@ type DynPlanner = Arc<dyn deskmage_brain::planner::Planner>;
 /// The turn-based planner, and the advisor it gets when stuck.
 #[derive(clap::Args, Default, Clone, Debug)]
 struct PlannerArg {
-    /// The planner's API: anthropic (Claude), openai (the Responses API),
-    /// gemini, ollama (a local server) or compat (any OpenAI-compatible
-    /// Chat Completions server; its key, if it needs one, in
-    /// $DESKMAGE_PLANNER_API_KEY). Cloud keys come from the environment or
-    /// the keychain, as `deskmage doctor` lists them.
+    /// What plans: local (a model from `deskmage models`, run on this
+    /// computer), anthropic (Claude), openai (the Responses API), gemini,
+    /// ollama (a local server), compat (any OpenAI-compatible Chat
+    /// Completions server; its key, if it needs one, in
+    /// $DESKMAGE_PLANNER_API_KEY) or none. Default: local if a planning
+    /// model is installed, else none. Cloud keys come from the environment
+    /// or the keychain, as `deskmage doctor` lists them.
     #[arg(long, value_name = "API")]
     planner: Option<String>,
-    /// The model (default for anthropic: claude-opus-5-5).
+    /// The model (default for local: the one installed; for anthropic:
+    /// claude-opus-5-5).
     #[arg(long, value_name = "NAME", requires = "planner")]
     planner_model: Option<String>,
     /// The API root (needed for compat; for the others, a gateway).
@@ -302,27 +306,12 @@ struct PlannerArg {
 }
 
 impl PlannerArg {
-    fn open(
-        api: Option<&String>,
-        model: Option<&String>,
-        url: Option<&String>,
-        prompt: Option<task::Prompt>,
-        flag: &str,
-        key_env: &str,
-    ) -> Result<Option<DynPlanner>, String> {
-        let Some(api) = api else {
-            return Ok(None);
-        };
+    fn open(c: &task::PlannerChoice, flag: &str, key_env: &str) -> Result<DynPlanner, String> {
         let compat_key = std::env::var(key_env)
             .ok()
             .and_then(deskmage_core::secret::Secret::new);
         task::open_planner(
-            &task::PlannerChoice {
-                api: api.clone(),
-                model: model.cloned(),
-                url: url.cloned(),
-                prompt,
-            },
+            c,
             flag,
             |p| {
                 decider::cloud_key(
@@ -333,29 +322,38 @@ impl PlannerArg {
             },
             compat_key,
         )
-        .map(Some)
     }
 
-    fn planner(&self) -> Result<Option<DynPlanner>, String> {
-        Self::open(
-            self.planner.as_ref(),
-            self.planner_model.as_ref(),
-            self.planner_url.as_ref(),
-            self.planner_prompt,
-            "planner",
-            task::COMPAT_KEY_ENV[0],
-        )
+    /// The planner; a local one is run by `llama_server`.
+    fn planner(&self, llama_server: Option<&PathBuf>) -> Result<Option<DynPlanner>, String> {
+        let Some(api) = &self.planner else {
+            return Ok(task::installed_planner(llama_server));
+        };
+        if api.eq_ignore_ascii_case(task::NO_PLANNER) {
+            return Ok(None);
+        }
+        let c = task::PlannerChoice {
+            api: api.clone(),
+            model: self.planner_model.clone(),
+            url: self.planner_url.clone(),
+            prompt: self.planner_prompt,
+            llama_server: llama_server.cloned(),
+        };
+        Self::open(&c, "planner", task::COMPAT_KEY_ENV[0]).map(Some)
     }
 
     fn advisor(&self) -> Result<Option<DynPlanner>, String> {
-        Self::open(
-            self.advisor.as_ref(),
-            self.advisor_model.as_ref(),
-            self.advisor_url.as_ref(),
-            Some(task::Prompt::Full),
-            "advisor",
-            task::COMPAT_KEY_ENV[1],
-        )
+        let Some(api) = &self.advisor else {
+            return Ok(None);
+        };
+        let c = task::PlannerChoice {
+            api: api.clone(),
+            model: self.advisor_model.clone(),
+            url: self.advisor_url.clone(),
+            prompt: Some(task::Prompt::Full),
+            llama_server: None,
+        };
+        Self::open(&c, "advisor", task::COMPAT_KEY_ENV[1]).map(Some)
     }
 }
 
@@ -477,8 +475,9 @@ struct GrounderArg {
     /// screen.
     #[arg(long, requires = "grounder_url")]
     grounder_remote: bool,
-    /// The llama-server program (default: on PATH, or Homebrew's).
-    #[arg(long, value_name = "PATH", requires = "grounder")]
+    /// The llama-server program that runs local models (default: on PATH,
+    /// or Homebrew's).
+    #[arg(long, value_name = "PATH")]
     llama_server: Option<PathBuf>,
 }
 
@@ -1486,7 +1485,7 @@ fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
         .map(parse_mode)
         .transpose()?
         .unwrap_or_default();
-    let planner = t.planner.planner()?;
+    let planner = t.planner.planner(t.grounder.llama_server.as_ref())?;
     let advisor = t.planner.advisor()?;
     let grounding = t.grounder.open()?;
     // One gate: the engine's risk checks and the task's "done" check.
@@ -1503,7 +1502,9 @@ fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
     };
     if planner.is_none() && store.is_none() {
         return Err(
-            "with --no-playbooks, pass --planner: there is nothing else to do it with".into(),
+            "with --no-playbooks, pass --planner or install a planning model (`deskmage \
+             models`): there is nothing else to do it with"
+                .into(),
         );
     }
     let secrets = task::secrets_from(std::env::vars());

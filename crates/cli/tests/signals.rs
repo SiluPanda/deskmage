@@ -19,7 +19,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use deskmage_brain::grounder::{ModelServer, ServerSpec};
+use deskmage_brain::models::{ModelServer, ServerSpec};
 
 /// Runs only the role, and lets it print.
 const ROLE_ARGS: [&str; 3] = ["role", "--exact", "--nocapture"];
@@ -52,7 +52,7 @@ fn server() {
 /// llama-server's spec, with this binary as the server.
 fn spec(ready: bool) -> ServerSpec {
     let watch = std::env::var("DESKMAGE_SIGNALS_WATCH").expect("a watch address");
-    let mut s = ServerSpec::llama_server(
+    let mut s = ServerSpec::llama_vision(
         std::env::current_exe().unwrap(),
         Path::new("model.gguf"),
         Path::new("projector.gguf"),

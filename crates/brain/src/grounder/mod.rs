@@ -8,24 +8,17 @@
 //!   the model's 0–1000 grid. It only ever gets a
 //!   [`MaskedFrame`](deskmage_core::privacy::MaskedFrame): secure fields
 //!   are black before a model sees a pixel.
-//! * [`ModelServer`] runs such a server for a model on disk, on a free
-//!   loopback port, until it is dropped.
-//! * [`catalog`] lists the models deskmage knows, every file pinned by
-//!   size and SHA-256; [`store::ModelStore`] downloads (only when asked:
-//!   `deskmage models pull`), verifies and removes them.
+//! * The models themselves, and the server that runs them, are in
+//!   [`crate::models`].
 //!
 //! The engine verifies what a model says ([`deskmage_core::ground`]): a
 //! control under the point is acted on at its centre, and the firewall
 //! judges the description as it judges a label.
 
 mod answer;
-pub mod catalog;
 mod http;
-mod server;
-pub mod store;
 #[cfg(test)]
 mod tests;
 
 pub use answer::{Answer, PromptStyle, parse_answer};
 pub use http::{HttpGrounder, HttpGrounderConfig};
-pub use server::{ModelServer, PASSED_ENV, ServerError, ServerSpec, find_program, stop_all};

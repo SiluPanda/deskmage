@@ -15,6 +15,7 @@
 //!
 //! [`compact`] wraps any of them for a small model: a short prompt of its
 //! own instead of the conversation, and one step per line instead of JSON.
+//! [`local`] is that with a model deskmage runs itself, on this machine.
 //!
 //! The conversation ([`PlanRequest::turns`]) is neutral and append-only, so
 //! the router can switch providers between turns. A reply keeps its
@@ -49,6 +50,7 @@ pub mod anthropic;
 pub mod compact;
 pub mod compat;
 pub mod gemini;
+pub mod local;
 pub mod ollama;
 pub mod openai;
 pub mod prompt;
@@ -201,11 +203,24 @@ pub struct PlanReply {
 }
 
 /// Aborts the task streaming a reply (and so its request) when dropped.
-pub struct Cancel(tokio::task::JoinHandle<()>);
+pub struct Cancel {
+    task: tokio::task::JoinHandle<()>,
+    /// What the reply needs until it has ended.
+    keep: Option<Box<dyn std::any::Any + Send + Sync>>,
+}
+
+impl Cancel {
+    /// Keep `what` for as long as this.
+    pub(crate) fn keeping(mut self, what: impl std::any::Any + Send + Sync) -> Self {
+        debug_assert!(self.keep.is_none(), "one thing is kept");
+        self.keep = Some(Box::new(what));
+        self
+    }
+}
 
 impl Drop for Cancel {
     fn drop(&mut self) {
-        self.0.abort();
+        self.task.abort();
     }
 }
 
@@ -329,7 +344,7 @@ where
     PlanReply {
         text,
         outcome,
-        guard: Cancel(task),
+        guard: Cancel { task, keep: None },
     }
 }
 

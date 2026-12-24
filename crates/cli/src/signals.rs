@@ -106,7 +106,7 @@ fn now(code: i32) -> ! {
     {
         hook();
     }
-    deskmage_brain::grounder::stop_all();
+    deskmage_brain::models::stop_all();
     std::process::exit(code)
 }
 

@@ -32,8 +32,10 @@
 //!   not bear out), within a strict per-task budget.
 //! * [`grounder`] is Tier 2's local grounding models: a described
 //!   target found on the masked screen by a small vision model (Deixis,
-//!   Holo) behind llama.cpp's server, with a catalog of pinned models
-//!   that are downloaded only on request.
+//!   Holo) behind llama.cpp's server.
+//! * [`models`] is the local models themselves: a catalog of pinned files,
+//!   downloaded only on request, and the llama.cpp server that runs them,
+//!   for the grounder and for the local planner ([`planner::local`]).
 //! * [`task`] carries out a request in words down the cascade: a
 //!   playbook that matches replays with no model; otherwise (or where it
 //!   drifted) a planner streams micro-batches turn by turn, its "done" is
@@ -57,6 +59,7 @@ pub mod decider;
 pub mod grounder;
 pub mod instant;
 pub mod live;
+pub mod models;
 pub mod planner;
 pub mod skills;
 pub mod stream;

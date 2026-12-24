@@ -19,6 +19,9 @@ const PLAN: &str = r#"[
 /// and `task` would drive its real desktop.
 const NATIVE: bool = cfg!(any(target_os = "macos", target_os = "linux", windows));
 
+/// A models folder with nothing in it.
+const NO_MODELS: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/no-models");
+
 fn assert_contained(args: &[&str]) {
     let drives = matches!(args.first(), Some(&"daemon" | &"run" | &"voice" | &"task"))
         || args.starts_with(&["playbook", "run"]);
@@ -41,6 +44,8 @@ fn deskmage_env(args: &[&str], stdin: &str, env: &[(&str, &Path)]) -> Output {
     }
     let mut child = Command::new(env!("CARGO_BIN_EXE_deskmage"))
         .args(args)
+        // Never a model installed on this machine.
+        .env("DESKMAGE_MODELS", NO_MODELS)
         .envs(env.iter().map(|(k, v)| (*k, *v)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -253,6 +258,9 @@ fn models_lists_the_catalog_and_downloads_nothing_without_a_yes() {
     assert!(out.status.success(), "{}", both(&out));
     let list = text(&out.stdout);
     for want in [
+        "Planning models",
+        "gemma-4-e2b",
+        "Grounding models",
         "deixis-0.8b",
         "holo-3.1-0.8b",
         "deixis-4b",
@@ -270,7 +278,11 @@ fn models_lists_the_catalog_and_downloads_nothing_without_a_yes() {
     assert!(err.contains("--yes") && err.contains("739.7 MB"), "{err}");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     let out = run(&["models", "pull", "gpt-5"]);
-    assert!(text(&out.stderr).contains("deskmage knows deixis-0.8b"));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("deskmage knows gemma-4-e2b, deixis-0.8b"),
+        "{err}"
+    );
     let out = run(&["models", "verify"]);
     assert!(text(&out.stdout).contains("no models are installed"));
     let out = run(&["models", "verify", "deixis-0.8b"]);
@@ -280,6 +292,45 @@ fn models_lists_the_catalog_and_downloads_nothing_without_a_yes() {
     assert!(text(&out.stdout).contains("was not installed"));
     let out = run(&["models", "dir"]);
     assert_eq!(text(&out.stdout).trim(), dir.path().display().to_string());
+}
+
+#[test]
+fn a_local_planner_must_be_installed_first_and_be_a_planning_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = [("DESKMAGE_MODELS", dir.path())];
+    let task = |more: &[&str]| {
+        let args = [&["task", "--sim", "--no-playbooks", "open my notes"], more].concat();
+        deskmage_env(&args, "", &env)
+    };
+    let out = task(&["--planner", "local"]);
+    assert_eq!(out.status.code(), Some(2), "{}", both(&out));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("gemma-4-e2b is not installed")
+            && err.contains("deskmage models pull gemma-4-e2b"),
+        "{err}"
+    );
+    let out = task(&["--planner", "local", "--planner-model", "deixis-0.8b"]);
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("it cannot plan") && err.contains("gemma-4-e2b"),
+        "{err}"
+    );
+    // Nor can a planning model find controls.
+    let out = deskmage_env(&["run", "--sim", "--grounder", "gemma-4-e2b"], PLAN, &env);
+    let err = text(&out.stderr);
+    assert!(err.contains("it cannot be the grounder"), "{err}");
+    // With none installed and none asked for, there is no planner.
+    for more in [&[][..], &["--planner", "none"]] {
+        let out = task(more);
+        assert_eq!(out.status.code(), Some(2), "{}", both(&out));
+        let err = text(&out.stderr);
+        assert!(
+            err.contains("pass --planner") && err.contains("deskmage models"),
+            "{err}"
+        );
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
 #[test]

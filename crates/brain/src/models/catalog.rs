@@ -1,16 +1,27 @@
-//! The grounding models deskmage knows. Every file is pinned: the
+//! The local models deskmage knows. Every file is pinned: the
 //! repository's commit, the file's size and its SHA-256. A download that
 //! does not match is thrown away, so what runs is exactly what is listed
 //! here.
 
-use super::answer::PromptStyle;
+use crate::grounder::PromptStyle;
+
+/// What a model does here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Job {
+    /// Plans a task's next steps from the request and the screen's
+    /// outline (`--planner local`), asked with the short prompt
+    /// ([`crate::planner::compact`]).
+    Plan,
+    /// Points at a described control on a screenshot (`--grounder`).
+    Point,
+}
 
 /// What runs a model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Runtime {
     /// llama.cpp's `llama-server` (Homebrew: `brew install llama.cpp`),
-    /// with the model and its vision projector. deskmage starts it on a
-    /// loopback port for the session.
+    /// with the model and, if it has one, its vision projector. deskmage
+    /// starts it on a loopback port and stops it when it is done with it.
     LlamaServer,
     /// Dexter's own server (Python: `uv run dexter-server serve`). It
     /// answers with cursor actions over a websocket, a protocol deskmage
@@ -56,8 +67,9 @@ impl CatalogFile {
 
 #[derive(Clone, Copy, Debug)]
 pub struct CatalogModel {
-    /// What `deskmage models` and `--grounder` call it.
+    /// What `deskmage models`, `--planner-model` and `--grounder` call it.
     pub id: &'static str,
+    pub job: Job,
     /// A Hugging Face repository.
     pub repo: &'static str,
     /// The repository's commit the files are taken from.
@@ -86,10 +98,28 @@ impl CatalogModel {
     }
 }
 
-/// The recommended model comes first.
+/// The recommended model for each [`Job`] comes before the others.
 pub const CATALOG: &[CatalogModel] = &[
     CatalogModel {
+        id: "gemma-4-e2b",
+        job: Job::Plan,
+        repo: "google/gemma-4-E2B-it-qat-q4_0-gguf",
+        revision: "675cff42a74c774d6cb76f76d8eacb49b48c9b93",
+        license: "Apache-2.0",
+        params: "E2B (Q4_0)",
+        runtime: Runtime::LlamaServer,
+        style: None,
+        files: &[CatalogFile {
+            path: "gemma-4-E2B_q4_0-it.gguf",
+            size: 3_349_516_256,
+            sha256: "fa401b55b07ee70a54c6dae3903c783a6e65064312529ea57175cb5f8dec6634",
+            role: FileRole::Model,
+        }],
+        summary: "Google's Gemma 4 E2B, as published: plans simple tasks. The default.",
+    },
+    CatalogModel {
         id: "deixis-0.8b",
+        job: Job::Point,
         repo: "eschatialabs/Deixis-0.8B-GGUF",
         revision: "135d12134a9e1d3a0f4449a2efdd7b07b7c9fa57",
         license: "Apache-2.0",
@@ -115,6 +145,7 @@ pub const CATALOG: &[CatalogModel] = &[
     },
     CatalogModel {
         id: "holo-3.1-0.8b",
+        job: Job::Point,
         repo: "mradermacher/Holo-3.1-0.8B-GGUF",
         revision: "a78bdf3064781ab564fcc7e189bd49765809820b",
         license: "Apache-2.0",
@@ -139,6 +170,7 @@ pub const CATALOG: &[CatalogModel] = &[
     },
     CatalogModel {
         id: "deixis-4b",
+        job: Job::Point,
         repo: "eschatialabs/Deixis-4B-GGUF",
         revision: "7ff2c34ef4182b46b0f5a598fd6ae8bdfc090db1",
         license: "Apache-2.0",
@@ -163,6 +195,7 @@ pub const CATALOG: &[CatalogModel] = &[
     },
     CatalogModel {
         id: "dexter-1-0.8b",
+        job: Job::Point,
         repo: "OsaurusAI/Dexter-1-0.8B-MXFP8",
         revision: "5fc06cd0a8b463a02b5b20e84f9e911200102f69",
         license: "Apache-2.0",
@@ -179,6 +212,11 @@ pub const CATALOG: &[CatalogModel] = &[
                   its verified weights; deskmage cannot use it as the grounder yet.",
     },
 ];
+
+/// The models that do `job`, the recommended one first.
+pub fn for_job(job: Job) -> impl Iterator<Item = &'static CatalogModel> {
+    CATALOG.iter().filter(move |m| m.job == job)
+}
 
 pub fn find(id: &str) -> Option<&'static CatalogModel> {
     CATALOG

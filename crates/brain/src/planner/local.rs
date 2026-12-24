@@ -1,0 +1,172 @@
+//! A model on this machine as the planner: a planning model from
+//! [`crate::models`], run by llama.cpp's `llama-server` on a loopback port
+//! and asked with the short prompt ([`super::compact`]).
+//!
+//! The model is loaded with the first question, so a task that a playbook
+//! does loads nothing, and unloaded once nothing has been asked for a
+//! while: an app that runs all day does not hold gigabytes all day.
+
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use tokio::sync::{Mutex, watch};
+use tokio::time::Instant;
+
+use super::compact::CompactPlanner;
+use super::compat::{CompatConfig, CompatPlanner};
+use super::{PlanFuture, PlanReply, PlanRequest, Planner, PlannerError};
+use crate::models::{ModelServer, ServerSpec};
+
+pub const NAME: &str = "local";
+
+/// Tokens the model reads and writes at once: room for the longest short
+/// prompt, in any script, and its answer.
+pub const CONTEXT: u32 = 16_384;
+
+/// How long the model stays loaded after the last question.
+pub const IDLE: Duration = Duration::from_secs(10 * 60);
+
+/// A local planning model. Its server runs only while it is needed, and
+/// is stopped when this is dropped.
+pub struct LocalPlanner {
+    model: String,
+    spec: ServerSpec,
+    idle: Duration,
+    slot: Slot,
+}
+
+type Slot = Arc<Mutex<Option<Arc<Loaded>>>>;
+
+/// The model, loaded. Its server stops when the last user of this is done.
+struct Loaded {
+    planner: CompactPlanner,
+    /// When it was last asked something.
+    asked: watch::Sender<Instant>,
+    _server: std::sync::Mutex<ModelServer>,
+}
+
+impl LocalPlanner {
+    /// `model` (its name, for reports), run as `spec` says. Nothing is
+    /// started yet.
+    pub fn new(model: impl Into<String>, spec: ServerSpec) -> Self {
+        LocalPlanner {
+            model: model.into(),
+            spec,
+            idle: IDLE,
+            slot: Slot::default(),
+        }
+    }
+
+    /// Unload the model this long after the last question.
+    pub fn with_idle(mut self, idle: Duration) -> Self {
+        self.idle = idle;
+        self
+    }
+
+    /// The model, loaded now if it is not.
+    async fn loaded(&self) -> Result<Arc<Loaded>, PlannerError> {
+        let mut slot = self.slot.lock().await;
+        if let Some(l) = &*slot {
+            l.asked.send_replace(Instant::now());
+            return Ok(l.clone());
+        }
+        let spec = self.spec.clone();
+        let server = tokio::task::spawn_blocking(move || ModelServer::start(&spec))
+            .await
+            .map_err(|e| PlannerError::Connect(format!("the model server's start: {e}")))?
+            .map_err(|e| PlannerError::Connect(e.to_string()))?;
+        let mut cfg = CompatConfig::new(server.url(), self.model.as_str(), None);
+        cfg.think = Some(false);
+        cfg.temperature = Some(0.0);
+        let (asked, watched) = watch::channel(Instant::now());
+        let loaded = Arc::new(Loaded {
+            planner: CompactPlanner::new(Arc::new(CompatPlanner::new(cfg)?)),
+            asked,
+            _server: std::sync::Mutex::new(server),
+        });
+        tokio::spawn(unload_when_idle(
+            Arc::downgrade(&self.slot),
+            watched,
+            self.idle,
+        ));
+        *slot = Some(loaded.clone());
+        Ok(loaded)
+    }
+
+    /// Let go of `gone`, unless another took its place already.
+    async fn forget(&self, gone: &Arc<Loaded>) {
+        let mut slot = self.slot.lock().await;
+        if slot.as_ref().is_some_and(|l| Arc::ptr_eq(l, gone)) {
+            *slot = None;
+        }
+    }
+}
+
+/// Unload the model once nothing has been asked for `idle`. A reply still
+/// being written keeps its server until it ends.
+async fn unload_when_idle(
+    slot: Weak<Mutex<Option<Arc<Loaded>>>>,
+    mut asked: watch::Receiver<Instant>,
+    idle: Duration,
+) {
+    loop {
+        let until = *asked.borrow_and_update() + idle;
+        tokio::select! {
+            biased;
+            // Asked again; or unloaded some other way, and its sender gone.
+            r = asked.changed() => if r.is_err() { return },
+            () = tokio::time::sleep_until(until) => {
+                let Some(slot) = slot.upgrade() else { return };
+                let mut slot = slot.lock().await;
+                match asked.has_changed() {
+                    // Asked while this waited for the lock.
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let loaded = slot.take();
+                        drop(slot);
+                        // Stopping a server waits for it to end.
+                        let _ = tokio::task::spawn_blocking(move || drop(loaded)).await;
+                        return;
+                    }
+                    Err(_) => return,
+                }
+            }
+        }
+    }
+}
+
+impl Planner for LocalPlanner {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// The short prompt has no picture in it.
+    fn sees(&self) -> bool {
+        false
+    }
+
+    fn plan<'a>(&'a self, req: &'a PlanRequest) -> PlanFuture<'a> {
+        Box::pin(async move {
+            let mut loaded = self.loaded().await?;
+            let reply = match loaded.planner.plan(req).await {
+                // Its server is gone: it crashed, or something stopped it.
+                // Once more, from a fresh start.
+                Err(PlannerError::Connect(_)) => {
+                    self.forget(&loaded).await;
+                    loaded = self.loaded().await?;
+                    loaded.planner.plan(req).await?
+                }
+                r => r?,
+            };
+            Ok(PlanReply {
+                guard: reply.guard.keeping(loaded),
+                text: reply.text,
+                outcome: reply.outcome,
+            })
+        })
+    }
+}

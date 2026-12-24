@@ -43,30 +43,44 @@ pub struct ServerSpec {
 }
 
 impl ServerSpec {
-    /// llama.cpp's server, for a vision model and its projector, on this
+    /// llama.cpp's server for a vision model and its projector, on this
     /// machine only.
-    pub fn llama_server(program: PathBuf, model: &Path, projector: &Path) -> Self {
-        let path = |p: &Path| p.to_string_lossy().into_owned();
+    pub fn llama_vision(program: PathBuf, model: &Path, projector: &Path) -> Self {
+        // A screenshot is about a thousand tokens: room for it, without the
+        // model's whole (huge) context in memory.
+        let mut s = Self::llama(program, model, 8192);
+        s.args
+            .extend(["--mmproj".into(), projector.to_string_lossy().into_owned()]);
+        s
+    }
+
+    /// llama.cpp's server for a text model that is sent `context` tokens
+    /// at most (its answer included), on this machine only.
+    pub fn llama_text(program: PathBuf, model: &Path, context: u32) -> Self {
+        let mut s = Self::llama(program, model, context);
+        // The model's own chat template, which is what turns thinking off.
+        // The default in current builds; older ones need the flag.
+        s.args.push("--jinja".into());
+        s
+    }
+
+    fn llama(program: PathBuf, model: &Path, context: u32) -> Self {
         let args = [
-            "--model".to_string(),
-            path(model),
-            "--mmproj".into(),
-            path(projector),
-            "--host".into(),
-            "127.0.0.1".into(),
-            "--port".into(),
-            "{port}".into(),
-            // A screenshot is about a thousand tokens: room for it, without
-            // the model's whole (huge) context in memory.
-            "--ctx-size".into(),
-            "8192".into(),
-            "--parallel".into(),
-            "1".into(),
-            "--no-webui".into(),
+            "--model",
+            &model.to_string_lossy(),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "{port}",
+            "--ctx-size",
+            &context.to_string(),
+            "--parallel",
+            "1",
+            "--no-webui",
         ];
         ServerSpec {
             program,
-            args: args.into(),
+            args: args.map(String::from).into(),
             env: Vec::new(),
             // Printed once the model is loaded (not "HTTP server is
             // listening", which comes before it).

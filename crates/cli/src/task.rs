@@ -1,6 +1,7 @@
 //! `deskmage task`: a request in words, down the cascade (a playbook,
 //! else the planner, its "done" checked, an advisor when it is stuck).
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use deskmage_brain::planner::{Planner, anthropic, compact, compat, gemini, ollama, openai};
@@ -8,10 +9,14 @@ use deskmage_brain::task::{Progress, TaskOutcome, TaskReport};
 use deskmage_core::playbook::Args;
 use deskmage_core::secret::{Provider, Secret};
 
+use crate::models;
 use crate::playbook::SECRET_ENV;
 
-/// The planner APIs.
-pub const PLANNERS: [&str; 5] = ["anthropic", "openai", "gemini", "ollama", "compat"];
+/// What can plan: a model deskmage runs on this computer, or an API.
+pub const PLANNERS: [&str; 6] = ["local", "anthropic", "openai", "gemini", "ollama", "compat"];
+
+/// What `--planner` says to have no planner, even with a model installed.
+pub const NO_PLANNER: &str = "none";
 
 /// An OpenAI-compatible server's key, for the planner and the advisor.
 pub const COMPAT_KEY_ENV: [&str; 2] = ["DESKMAGE_PLANNER_API_KEY", "DESKMAGE_ADVISOR_API_KEY"];
@@ -25,6 +30,9 @@ pub struct PlannerChoice {
     /// How it is asked (`None`: [`Prompt::Compact`] for Deskmage's own
     /// model, else [`Prompt::Full`]).
     pub prompt: Option<Prompt>,
+    /// The llama-server that runs a `local` model (`None`: the one found on
+    /// this machine).
+    pub llama_server: Option<PathBuf>,
 }
 
 /// How a planner is asked.
@@ -53,6 +61,46 @@ impl PlannerChoice {
 /// short for a full screen.
 const COMPACT_CONTEXT: u32 = 16_384;
 
+/// A session's planner when the command line named none: the planning
+/// model installed on this computer, if there is one. If it cannot run, the
+/// session goes on without it, and says why.
+pub fn installed_planner(llama_server: Option<&PathBuf>) -> Option<Arc<dyn Planner>> {
+    let store = models::store().ok()?;
+    let m = models::installed_planner(&store)?;
+    match models::open_local(&store, Some(m.id), llama_server) {
+        Ok(p) => Some(Arc::new(p)),
+        Err(e) => {
+            eprintln!("deskmage: {} is installed, but {e}", m.id);
+            None
+        }
+    }
+}
+
+fn open_local(c: &PlannerChoice, flag: &str) -> Result<Arc<dyn Planner>, String> {
+    if flag != "planner" {
+        return Err(format!(
+            "--{flag} local: the {flag} is a stronger model, asked for help (one of {})",
+            PLANNERS[1..].join(", ")
+        ));
+    }
+    if c.url.is_some() {
+        return Err(
+            "--planner local runs its own server; for one that is already running, use \
+             --planner compat --planner-url <url>"
+                .into(),
+        );
+    }
+    if c.prompt == Some(Prompt::Full) {
+        return Err("--planner local is asked with the compact prompt only".into());
+    }
+    let p = models::open_local(
+        &models::store()?,
+        c.model.as_deref(),
+        c.llama_server.as_ref(),
+    )?;
+    Ok(Arc::new(p))
+}
+
 /// The model `c` describes, for the role `flag` (`planner`, `advisor`).
 /// `key` finds a cloud provider's key; `compat_key` is an
 /// OpenAI-compatible server's.
@@ -68,6 +116,8 @@ pub fn open_planner(
             .ok_or_else(|| format!("--{flag} {api} needs --{flag}-model"))
     };
     let p: Arc<dyn Planner> = match c.api.to_ascii_lowercase().as_str() {
+        // It words its own prompt.
+        "local" => return open_local(c, flag),
         "anthropic" => {
             let mut cfg = anthropic::AnthropicConfig::default();
             if let Some(m) = &c.model {
@@ -189,7 +239,7 @@ mod tests {
             api: api.into(),
             model: model.map(Into::into),
             url: url.map(Into::into),
-            prompt: None,
+            ..PlannerChoice::default()
         };
         let e = open_planner(&c("compat", Some("m"), None), "advisor", none, None)
             .err()
@@ -207,7 +257,7 @@ mod tests {
             .err()
             .unwrap();
         assert!(
-            e.contains("one of anthropic, openai, gemini, ollama, compat"),
+            e.contains("one of local, anthropic, openai, gemini, ollama, compat"),
             "{e}"
         );
         // Plain http only to this machine.
@@ -231,6 +281,44 @@ mod tests {
     }
 
     #[test]
+    fn a_local_planner_is_for_planning_and_runs_its_own_server() {
+        let none = |_: Provider| Err::<Secret, String>("no key".into());
+        let local = PlannerChoice {
+            api: "local".into(),
+            ..PlannerChoice::default()
+        };
+        let refused = |c: PlannerChoice, flag: &str| {
+            open_planner(&c, flag, none, None).err().expect("refused")
+        };
+        let e = refused(local.clone(), "advisor");
+        assert!(e.contains("one of anthropic, openai"), "{e}");
+        let e = refused(
+            PlannerChoice {
+                url: Some("http://127.0.0.1:9/v1".into()),
+                ..local.clone()
+            },
+            "planner",
+        );
+        assert!(e.contains("--planner compat --planner-url"), "{e}");
+        let e = refused(
+            PlannerChoice {
+                prompt: Some(Prompt::Full),
+                ..local.clone()
+            },
+            "planner",
+        );
+        assert!(e.contains("compact prompt only"), "{e}");
+        let e = refused(
+            PlannerChoice {
+                model: Some("deixis-0.8b".into()),
+                ..local
+            },
+            "planner",
+        );
+        assert!(e.contains("it cannot plan"), "{e}");
+    }
+
+    #[test]
     fn deskmages_own_model_gets_the_short_prompt_unless_told_otherwise() {
         let none = |_: Provider| Err::<Secret, String>("no key".into());
         let open = |api: &str, model: &str, prompt| {
@@ -239,6 +327,7 @@ mod tests {
                 model: Some(model.into()),
                 url: Some("http://127.0.0.1:9/v1".into()),
                 prompt,
+                llama_server: None,
             };
             open_planner(&c, "planner", none, None).unwrap()
         };
