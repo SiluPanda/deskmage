@@ -71,6 +71,8 @@ pub struct DesktopApp {
     pub name: String,
     /// What it is (`Web Browser`), where it says so.
     pub kind: Option<String>,
+    /// What else people look for it by (`notepad`).
+    pub keywords: Vec<String>,
     pub path: PathBuf,
     /// The program it runs (`gnome-text-editor`).
     pub program: Option<String>,
@@ -88,6 +90,12 @@ impl DesktopApp {
             id: id.to_string(),
             name: entry("Name").unwrap_or_else(|| id.to_string()),
             kind: entry("GenericName"),
+            keywords: entry("Keywords")
+                .iter()
+                .flat_map(|k| k.split(';'))
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty())
+                .collect(),
             path,
             program: entry("Exec").as_deref().and_then(program_of),
             class: entry("StartupWMClass"),
@@ -186,8 +194,9 @@ impl Installed {
 
     /// The app the user calls `query`: its id, its name, the last part of
     /// its id or its program, in any case and in that order; else the only
-    /// one of that kind ("file manager") or with those words in its name
-    /// ("Chrome"). Hidden ones are not found.
+    /// one of that kind ("file manager"), with those words in its name
+    /// ("Chrome") or among its keywords ("address book"). Hidden ones are
+    /// not found.
     pub fn find(&self, query: &str) -> Option<&DesktopApp> {
         let q = query.trim();
         let q = q.strip_suffix(".desktop").unwrap_or(q);
@@ -205,6 +214,16 @@ impl Installed {
                 let q = label_key(q);
                 self.only(|a| !q.is_empty() && label_matches(&label_key(&a.name), &q, false))
             })
+            .or_else(|| self.only(|a| a.keywords.iter().any(|k| k.eq_ignore_ascii_case(q))))
+    }
+
+    /// The names of those in the desktop's menus, in alphabetical order.
+    pub fn names(&self) -> Vec<String> {
+        let shown = self.0.iter().filter(|a| !a.hidden);
+        let mut out: Vec<String> = shown.map(|a| a.name.clone()).collect();
+        out.sort_by_key(|n| n.to_lowercase());
+        out.dedup();
+        out
     }
 
     /// The app that `is` holds for, if it is only one.
@@ -381,6 +400,37 @@ mod tests {
         assert_eq!(found("Writer"), Some("libreoffice-writer"));
         assert_eq!(found("LibreOffice"), None, "which of them?");
         assert_eq!(found("Chr"), None);
+    }
+
+    #[test]
+    fn an_app_is_found_by_what_people_look_for_it_by() {
+        let apps = installed(
+            "keywords",
+            &[
+                (
+                    "a",
+                    "org.gnome.TextEditor.desktop",
+                    "Name=Text Editor\nKeywords=write;notepad;",
+                ),
+                (
+                    "a",
+                    "org.gnome.Contacts.desktop",
+                    "Name=Contacts\nKeywords=friends;address book;",
+                ),
+                (
+                    "a",
+                    "vim.desktop",
+                    "Name=Vim\nKeywords=Text;editor;write;\nNoDisplay=true",
+                ),
+                ("a", "gedit.desktop", "Name=gedit\nKeywords=write;edit;"),
+            ],
+        );
+        let found = |q| apps.find(q).map(|a| a.name.as_str());
+        assert_eq!(found("Notepad"), Some("Text Editor"));
+        assert_eq!(found("address book"), Some("Contacts"));
+        assert_eq!(found("write"), None, "which of them?");
+        assert_eq!(found("book"), None);
+        assert_eq!(apps.names(), ["Contacts", "gedit", "Text Editor"]);
     }
 
     #[test]

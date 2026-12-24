@@ -770,7 +770,8 @@ async fn a_small_model_works_from_a_short_prompt_and_one_step_per_line() {
     for line in [
         "- note \"it was there\"\n- press \"Trip ideas\"\n",
         "- set \"Search\" = \"Groceries\"\n- key Return\n",
-        "- press \"Groceries\"\nScreen: ",
+        // The search had opened it.
+        "- press \"Groceries\" -> nothing changed\nScreen: ",
     ] {
         assert!(last.contains(line), "{line:?} is not in\n{last}");
     }
@@ -782,6 +783,69 @@ async fn a_small_model_works_from_a_short_prompt_and_one_step_per_line() {
         "{:?}",
         report.saved
     );
+}
+
+/// A small model does what it did before when it sees what it saw before.
+/// So it is told that nothing changed, and what to try where that is plain.
+#[tokio::test(start_paused = true)]
+async fn a_small_model_is_told_that_nothing_changed_and_stopped_when_it_goes_on() {
+    let r = ready().await;
+    let small = Arc::new(ScriptedPlanner::new("small", |req| {
+        let n = number_of(&last_user_text(req), "row \"Groceries\"").expect("a row");
+        Ok(format!("press {n} \"Groceries\""))
+    }));
+    let planner = CompactPlanner::new(small.clone());
+    let cfg = config();
+    let secrets = Args::new();
+    let task = Task {
+        planner: Some(&planner),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    let report = task.run("open my Groceries note").await;
+    let TaskOutcome::Stuck { reason } = &report.outcome else {
+        panic!("{report:#?}")
+    };
+    assert_eq!(
+        reason,
+        "it tried the same thing 3 times, and nothing came of it"
+    );
+    // The note was selected before. After one press it may be what was
+    // wanted, after two something else is.
+    let prompts: Vec<String> = small.requests().iter().map(last_user_text).collect();
+    assert_eq!(prompts.len(), 3);
+    let line = "- press \"Groceries\" -> nothing changed\n";
+    assert!(
+        prompts[1].contains(&format!("Did:\n{line}Screen: ")),
+        "{}",
+        prompts[1]
+    );
+    let told = format!("Did:\n{line}{line}Hint: Double-click “Groceries”.\nScreen: ");
+    assert!(prompts[2].contains(&told), "{}", prompts[2]);
+}
+
+/// Which apps there are, a planner learns when it asks for one there is not.
+#[tokio::test(start_paused = true)]
+async fn a_small_model_that_asks_for_a_missing_app_sees_the_ones_there_are() {
+    let r = ready().await;
+    let small = Arc::new(ScriptedPlanner::replies(
+        "small",
+        ["open \"Evernote\"", "open \"Notes\"", "done Notes is open."],
+    ));
+    let planner = CompactPlanner::new(small.clone());
+    let cfg = config();
+    let secrets = Args::new();
+    let task = Task {
+        planner: Some(&planner),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    let report = task.run("open my notes").await;
+    assert!(report.is_done(), "{report:#?}");
+    let prompts: Vec<String> = small.requests().iter().map(last_user_text).collect();
+    let told = "Installed: Notes, Terminal\nDid:\n- open \"Evernote\" -> failed: no app has \
+                that name\n";
+    assert!(prompts[1].contains(told), "{}", prompts[1]);
+    assert!(!prompts[0].contains("Installed:"), "{}", prompts[0]);
+    assert!(!prompts[2].contains("Installed:"), "{}", prompts[2]);
 }
 
 #[tokio::test(start_paused = true)]

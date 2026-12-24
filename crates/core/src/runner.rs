@@ -224,9 +224,22 @@ pub enum StepError {
     /// app's window covers the target's point.
     #[error("{0} covers the target: a click there would land in it")]
     Covered(String),
+    /// No app goes by that name. The error names some that there are.
+    #[error("no app is called {name:?}{}", there_are(.installed))]
+    NoSuchApp {
+        name: String,
+        installed: Vec<String>,
+    },
     /// Words were to be typed into a control that is only pressed.
     #[error("the {role} {label:?} takes no text: put the focus in a text field first")]
     NoTextField { role: String, label: String },
+}
+
+fn there_are(apps: &[String]) -> String {
+    if apps.is_empty() {
+        return String::new();
+    }
+    format!("; installed: {}", apps.join(", "))
 }
 
 impl StepError {
@@ -238,7 +251,7 @@ impl StepError {
             StepError::Token(TokenError::UnknownIndex { .. }) => "unknown_ref",
             StepError::Token(TokenError::Invalidated { .. }) => "invalidated_ref",
             StepError::Token(TokenError::NoSnapshot) => "no_snapshot",
-            StepError::NotFound(_) => "not_found",
+            StepError::NotFound(_) | StepError::NoSuchApp { .. } => "not_found",
             StepError::Ambiguous { .. } => "ambiguous",
             StepError::LabelMismatch { .. } => "label_mismatch",
             StepError::Shifted(_) => "shifted",
@@ -2562,13 +2575,47 @@ impl Engine {
         // Subscribe first: the activation may be announced before
         // `open_app` returns.
         let rx = self.router.bus().subscribe();
-        let app = self.primary.open_app(name).await.map_err(|e| {
-            StepEnd::Stop(BatchStatus::Failed {
-                step: index,
-                error: e.into(),
-            })
-        })?;
+        let opened = match self.primary.open_app(name).await {
+            Err(PlatformError::NotFound(_)) => self.open_alike(run.mode, name).await,
+            r => r.map_err(StepError::from),
+        };
+        let app =
+            opened.map_err(|error| StepEnd::Stop(BatchStatus::Failed { step: index, error }))?;
         self.until_front(run, index, "open_app", rx, app).await
+    }
+
+    /// Open the app that `name` stands for, where none is called that. The
+    /// step was judged by the name it gives, so the name found is judged
+    /// too. One that calls for a question is not opened: the error tells the
+    /// planner its name, and it can ask for that.
+    async fn open_alike(&self, mode: ExecMode, name: &str) -> Result<AppContext, StepError> {
+        let installed = self.primary.installed().await.unwrap_or_default();
+        for other in crate::apps::other_names(name, &installed) {
+            let action = Action::OpenApp { name: other };
+            let verdict = self.firewall.classify(&ActionContext {
+                action: &action,
+                mode,
+                app: &AppContext::default(),
+                target: None,
+                drop_target: None,
+                focused: None,
+                terminal_line: &TerminalLine::Unknown,
+                default_button: None,
+            });
+            let Action::OpenApp { name: other } = &action else {
+                unreachable!("made above")
+            };
+            if verdict.tier == RiskTier::Green {
+                match self.primary.open_app(other).await {
+                    Err(PlatformError::NotFound(_)) => {}
+                    r => return r.map_err(StepError::from),
+                }
+            }
+        }
+        Err(StepError::NoSuchApp {
+            name: name.to_string(),
+            installed: crate::apps::nearest(name, installed),
+        })
     }
 
     /// Open a page: in the browser that is worked in, else with the
@@ -5164,6 +5211,116 @@ mod page_backend_tests {
             ),
             "{:?}",
             res.status
+        );
+    }
+
+    /// A computer with these apps, each opened by its whole name only.
+    struct Shelf {
+        apps: Vec<&'static str>,
+        front: Mutex<AppContext>,
+    }
+
+    impl PlatformAccessibility for Shelf {
+        fn name(&self) -> &'static str {
+            "shelf"
+        }
+        fn snapshot<'a>(&'a self, _: &'a ObserveScope) -> PlatformFuture<'a, Vec<RawSnapshot>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn read_live(&self, _: NativeHandle) -> PlatformFuture<'_, LiveElement> {
+            Box::pin(async { Err(PlatformError::ElementGone) })
+        }
+        fn perform(&self, _: NativeHandle, _: ElementOp) -> PlatformFuture<'_, ()> {
+            Box::pin(async { Err(PlatformError::ElementGone) })
+        }
+        fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn hit_test(&self, _: Point) -> PlatformFuture<'_, Option<LiveElement>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn frontmost(&self) -> PlatformFuture<'_, AppContext> {
+            let app = self.front.lock().unwrap().clone();
+            Box::pin(async move { Ok(app) })
+        }
+        fn open_app<'a>(&'a self, name: &'a str) -> PlatformFuture<'a, AppContext> {
+            let pid = self.apps.iter().position(|a| *a == name);
+            Box::pin(async move {
+                let pid = pid.ok_or_else(|| PlatformError::NotFound(name.into()))?;
+                let opened = app(name, pid as i32);
+                *self.front.lock().unwrap() = opened.clone();
+                Ok(opened)
+            })
+        }
+        fn installed(&self) -> PlatformFuture<'_, Vec<String>> {
+            Box::pin(async { Ok(self.apps.iter().map(|a| a.to_string()).collect()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_app_opens_by_a_part_of_its_name_or_as_another_system_calls_it() {
+        let desk = Arc::new(Shelf {
+            apps: vec![
+                "Files",
+                "Google Chrome",
+                "Keychain Access",
+                "System Settings",
+            ],
+            front: Mutex::new(app("Notes", 99)),
+        });
+        let e = Engine::new(EngineParts {
+            primary: desk.clone(),
+            primary_source: ElementSource::Ax,
+            extra: Vec::new(),
+            input: Arc::new(RecordingInput::default()),
+            overlay: None,
+            audio: None,
+            capture: None,
+            tools: None,
+            grounder: None,
+            decisions: None,
+            gate: Arc::new(DenyAllGate),
+            firewall: Firewall::default(),
+            config: EngineConfig::default(),
+        });
+        let open = async |name: &str| {
+            let batch = Batch {
+                id: None,
+                mode: ExecMode::Background,
+                actions: vec![Action::OpenApp { name: name.into() }],
+            };
+            e.run_batch(batch, None, None).await
+        };
+        for (asked, there) in [("Chrome", "Google Chrome"), ("Finder", "Files")] {
+            let res = open(asked).await;
+            assert!(res.is_completed(), "{asked}: {:?}", res.status);
+            assert_eq!(res.steps[0].detail.as_deref(), Some(there));
+        }
+        // One that would ask first if it were named is not opened under
+        // another name. It can be asked for by its own.
+        for (asked, there) in [
+            ("Settings", "System Settings"),
+            ("Access", "Keychain Access"),
+        ] {
+            let res = open(asked).await;
+            let BatchStatus::Failed { error, .. } = &res.status else {
+                panic!("{asked}: {:?}", res.status)
+            };
+            let StepError::NoSuchApp { installed, .. } = error else {
+                panic!("{asked}: {error:?}")
+            };
+            assert_eq!(installed[0], there);
+            assert_eq!(desk.front.lock().unwrap().name, "Files", "{asked}");
+        }
+        let res = open("Photoshop").await;
+        let BatchStatus::Failed { error, .. } = &res.status else {
+            panic!("{:?}", res.status)
+        };
+        assert_eq!(error.kind(), "not_found");
+        assert_eq!(
+            error.to_string(),
+            "no app is called \"Photoshop\"; installed: Files, Google Chrome, Keychain Access, \
+             System Settings"
         );
     }
 

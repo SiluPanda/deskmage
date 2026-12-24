@@ -122,7 +122,7 @@ pub struct TaskView {
     pub apps: Vec<String>,
     /// What happened so far, oldest first.
     pub did: Vec<Did>,
-    /// The advisor's words, for the turn after it was asked.
+    /// What to try next, from the advisor or by rule, for one turn.
     pub hint: Option<String>,
     /// The screen now.
     pub screen: Option<Arc<Snapshot>>,
@@ -135,6 +135,8 @@ pub enum Did {
     Step {
         action: Box<Action>,
         failed: Option<StepError>,
+        /// The screen was the same after the steps it was sent with.
+        idle: bool,
     },
     /// A line of prose from the planner.
     Said(String),

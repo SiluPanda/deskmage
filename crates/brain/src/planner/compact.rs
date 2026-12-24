@@ -27,7 +27,7 @@
 //! with the element's name as the app reports it, not as the model wrote it.
 //!
 //! The training scripts of Deskmage's own small model write the same text;
-//! `testdata/compact.json` holds examples both sides are tested against.
+//! `tests/data/compact.json` holds examples both sides are tested against.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -39,7 +39,7 @@ use deskmage_core::firewall::normalize::is_invisible;
 use deskmage_core::keys::KeyCombo;
 use deskmage_core::platform::PlatformError;
 use deskmage_core::runner::StepError;
-use deskmage_core::snapshot::{Element, Role, Snapshot, TokenError};
+use deskmage_core::snapshot::{Element, ElementSource, Role, Snapshot, TokenError};
 use deskmage_core::token::ElementToken;
 
 use super::{
@@ -70,6 +70,8 @@ const MAX_LINES: usize = 160;
 /// Characters of element lines, newlines included.
 const MAX_SCREEN: usize = 12_000;
 const MAX_TEXT: usize = 80;
+/// Buttons and the like without a name. More of them tell nobody anything.
+const MAX_NAMELESS: usize = 10;
 /// A step's name for an element, and an app's name.
 const MAX_NAME: usize = 40;
 const MAX_NOTE: usize = 160;
@@ -77,6 +79,7 @@ const MAX_HINT: usize = 300;
 const MAX_URL: usize = 120;
 const MAX_TASK: usize = 4000;
 const MAX_APPS: usize = 20;
+const MAX_INSTALLED: usize = 100;
 const MAX_DID: usize = 20;
 /// Steps taken from one reply. A model that repeats itself is cut off.
 const MAX_STEPS: usize = 24;
@@ -177,16 +180,81 @@ fn quiet(r: &Role) -> bool {
     matches!(r, Role::StaticText | Role::Image | Role::Cell | Role::Group)
 }
 
+/// `i` and the elements around it, from the inside out.
+fn upward(elements: &[Element], i: usize) -> impl Iterator<Item = usize> + '_ {
+    std::iter::successors(Some(i), |&i| {
+        let parent = elements[i].parent? as usize;
+        // Parents come first, so this ends.
+        (parent < i).then_some(parent)
+    })
+}
+
+/// The dialog open inside the window in front, which `title` names: it
+/// takes every click until it is closed, so nothing around it can be used.
+/// A web page's is not one: many of those only lie beside the text.
+fn open_dialog(elements: &[Element], title: &str) -> Option<usize> {
+    let native = |i: usize| elements[i].source == ElementSource::Ax;
+    let outermost = |i| {
+        upward(elements, i)
+            .filter(|&a| elements[a].role != Role::Application)
+            .last()
+    };
+    let window = |i: usize| {
+        native(i)
+            && matches!(elements[i].role, Role::Window | Role::Dialog)
+            && outermost(i) == Some(i)
+    };
+    let mut windows = (0..elements.len()).filter(|&i| window(i));
+    let first = windows.next()?;
+    let front = std::iter::once(first)
+        .chain(windows)
+        .find(|&i| !title.is_empty() && elements[i].label == title)
+        .unwrap_or(first);
+    let in_page = |i| upward(elements, i).any(|a| elements[a].role == Role::WebArea);
+    let usable = |d: usize| {
+        (d + 1..elements.len()).any(|i| {
+            let e = &elements[i];
+            interactive(&e.role) && e.enabled && upward(elements, i).any(|a| a == d)
+        })
+    };
+    (0..elements.len()).rev().find(|&i| {
+        elements[i].role == Role::Dialog
+            && i != front
+            && native(i)
+            && outermost(i) == Some(front)
+            && !in_page(i)
+            && usable(i)
+    })
+}
+
 /// The elements, one per line under their index. Elements that say nothing
-/// are left out; past the limits, those least likely to matter for `task`
-/// are too, and a last line says how many.
-fn screen_lines(elements: &[Element], task: &str) -> Vec<String> {
+/// or lie behind a dialog are left out; past the limits, those least likely
+/// to matter for `task` are too, and a last line says how many. `title` is
+/// that of the window in front.
+fn screen_lines(elements: &[Element], task: &str, title: &str) -> Vec<String> {
     let want = words(task);
+    let dialog = open_dialog(elements, title);
+    let around: HashSet<usize> = dialog
+        .into_iter()
+        .flat_map(|d| upward(elements, d))
+        .collect();
+    let behind = |i: usize| {
+        dialog.is_some_and(|d| !around.contains(&i) && !upward(elements, i).any(|a| a == d))
+    };
+    let labels: Vec<String> = elements
+        .iter()
+        .map(|e| one_line(&e.label, MAX_TEXT))
+        .collect();
     let mut last: Option<String> = None;
+    let mut nameless = 0usize;
     // (score, index, line)
     let mut shown: Vec<(usize, usize, String)> = Vec::new();
     for (i, e) in elements.iter().enumerate() {
-        let label = one_line(&e.label, MAX_TEXT);
+        // The line above the elements says which app it is.
+        if e.role == Role::Application || behind(i) {
+            continue;
+        }
+        let label = labels[i].clone();
         let secure = e.is_secure();
         let act = interactive(&e.role);
         let value = e
@@ -197,12 +265,24 @@ fn screen_lines(elements: &[Element], task: &str) -> Vec<String> {
             .filter(|v| e.role != Role::StaticText || one_line(v, MAX_TEXT) != label)
             .map(|v| clean(v, MAX_TEXT));
         let blank = value.as_deref().is_none_or(|v| v.trim().is_empty());
-        if !act && label.is_empty() && blank {
+        if label.is_empty() && blank && !(act && (e.enabled || e.focused)) {
             continue;
         }
         let flags = e.focused || !e.enabled || secure;
-        if quiet(&e.role) && value.is_none() && !flags && last.as_ref() == Some(&label) {
-            continue;
+        if label.is_empty() && blank && !e.focused && !e.role.is_text_input() {
+            nameless += 1;
+            if nameless > MAX_NAMELESS {
+                continue;
+            }
+        }
+        if quiet(&e.role) && value.is_none() && !flags {
+            // The text of a button, where that is an element of its own.
+            let said_around = upward(elements, i)
+                .skip(1)
+                .any(|a| interactive(&elements[a].role) && labels[a] == label);
+            if last.as_ref() == Some(&label) || said_around {
+                continue;
+            }
         }
         let mut line = format!("{i} {} {}", e.role.as_str(), quote(&label));
         if secure {
@@ -217,8 +297,10 @@ fn screen_lines(elements: &[Element], task: &str) -> Vec<String> {
             line.push_str(" disabled");
         }
         // Controls before the rows and links of a long list or page, and
-        // what the task names before both.
+        // what the task names before both. Nobody can tell what a button
+        // without a name is for; a field says it by being there.
         let kind = match &e.role {
+            r if label.is_empty() && !r.is_text_input() => 0,
             Role::Row | Role::Cell | Role::Link => 2,
             _ if act => 3,
             _ => 0,
@@ -229,7 +311,7 @@ fn screen_lines(elements: &[Element], task: &str) -> Vec<String> {
         shown.push((score, i, line));
         last = Some(label);
     }
-    let total = shown.len();
+    let total = shown.len() + nameless.saturating_sub(MAX_NAMELESS);
     shown.sort_by_key(|(score, i, _)| (std::cmp::Reverse(*score), *i));
     let mut used = 0;
     let mut kept = 0;
@@ -272,6 +354,19 @@ pub fn user_text(view: &TaskView, os: &str) -> String {
             .collect();
         out.push_str(&format!("Apps: {}\n", apps.join(", ")));
     }
+    if let Some(Did::Step {
+        failed: Some(StepError::NoSuchApp { installed, .. }),
+        ..
+    }) = view.did.last()
+        && !installed.is_empty()
+    {
+        let apps: Vec<String> = installed
+            .iter()
+            .take(MAX_INSTALLED)
+            .map(|a| one_line(a, MAX_NAME))
+            .collect();
+        out.push_str(&format!("Installed: {}\n", apps.join(", ")));
+    }
     let did: Vec<String> = view.did.iter().filter_map(did_line).collect();
     if !did.is_empty() {
         out.push_str("Did:\n");
@@ -303,7 +398,7 @@ pub fn user_text(view: &TaskView, os: &str) -> String {
         out.push_str(&cut(u, MAX_URL));
     }
     if let Some(s) = &view.screen {
-        for l in screen_lines(&s.elements, &task) {
+        for l in screen_lines(&s.elements, &task, title) {
             out.push('\n');
             out.push_str(&l);
         }
@@ -315,10 +410,15 @@ pub fn user_text(view: &TaskView, os: &str) -> String {
 /// which belonged to an older screen.
 fn did_line(d: &Did) -> Option<String> {
     match d {
-        Did::Step { action, failed } => {
+        Did::Step {
+            action,
+            failed,
+            idle,
+        } => {
             let line = step_line(action)?;
             Some(match failed {
                 Some(e) => format!("{line} -> failed: {}", reason(action, e)),
+                None if *idle => format!("{line} -> nothing changed"),
                 None => line,
             })
         }
@@ -375,6 +475,7 @@ fn step_line(a: &Action) -> Option<String> {
 /// Why a step failed, in the few words the model knows.
 fn reason(a: &Action, e: &StepError) -> &'static str {
     match e {
+        StepError::NoSuchApp { .. } => "no app has that name",
         StepError::Platform(PlatformError::NotFound(_)) if matches!(a, Action::OpenApp { .. }) => {
             "no app has that name"
         }

@@ -57,6 +57,7 @@ unsafe extern "C" {
     fn od_ax_open_app(name: *const c_char, len: *mut isize) -> *mut u8;
     fn od_ax_open_url(url: *const c_char, len: *mut isize) -> *mut u8;
     fn od_ax_apps(len: *mut isize) -> *mut u8;
+    fn od_ax_installed(len: *mut isize) -> *mut u8;
     fn od_ax_secure_rects(
         x: f64,
         y: f64,
@@ -345,6 +346,11 @@ pub(crate) fn ax_open_url(url: &str) -> Option<Vec<u8>> {
 pub(crate) fn ax_apps() -> Option<Vec<u8>> {
     // SAFETY: a valid out-pointer.
     json(|len| unsafe { od_ax_apps(len) })
+}
+
+pub(crate) fn ax_installed() -> Option<Vec<u8>> {
+    // SAFETY: a valid out-pointer.
+    json(|len| unsafe { od_ax_installed(len) })
 }
 
 /// Why the secure fields could not be listed.

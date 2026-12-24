@@ -213,7 +213,7 @@ until a human re-arms the daemon.
 | `wait_for` | *`any`*, *`all`*, `timeout_ms` |
 | `expect` | *`any`*, *`all`*, *`timeout_ms`* (default 250) |
 | `navigate` | `url`: in the tab worked in over DevTools, else in the browser in front, else in the default browser. On macOS it finishes once that browser is frontmost |
-| `open_app` | `name`: finishes once the app is frontmost, waiting on accessibility events |
+| `open_app` | `name`: finishes once the app is frontmost, waiting on accessibility events. A part of the name will do if only one app has it ("Chrome"), and so will what another system calls it ("Finder" for Files). If there is none, the error (`not_found`) names up to 40 apps that are installed |
 | `mute` | `muted`: mutes (`true`) or unmutes (`false`) the default sound output; idempotent, Green, never input |
 | `observe` | (none) |
 | `highlight` | `target`, *`label`*: a Guide-mode annotation, never input |

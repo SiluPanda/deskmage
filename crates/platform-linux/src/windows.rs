@@ -37,6 +37,8 @@ pub struct Window {
     pub active: bool,
     /// A menu or the like: the window manager leaves it alone.
     pub popup: bool,
+    /// A part of the desktop itself: a panel, or the wallpaper.
+    pub fixture: bool,
 }
 
 /// The desktop's windows, as its display server knows them.
@@ -132,6 +134,9 @@ x11rb::atom_manager! {
         _NET_ACTIVE_WINDOW,
         _NET_WM_PID,
         _NET_WM_NAME,
+        _NET_WM_WINDOW_TYPE,
+        _NET_WM_WINDOW_TYPE_DESKTOP,
+        _NET_WM_WINDOW_TYPE_DOCK,
         _GTK_FRAME_EXTENTS,
     }
 }
@@ -211,10 +216,11 @@ impl Windows for X11Windows {
                 ask(w, AtomEnum::WM_NAME.into(), 1024)?,
                 ask(w, AtomEnum::WM_CLASS.into(), 256)?,
                 ask(w, a._GTK_FRAME_EXTENTS, 4)?,
+                ask(w, a._NET_WM_WINDOW_TYPE, 32)?,
             ));
         }
         let mut out = Vec::new();
-        for (id, listed, attrs, size, at, pid, name, old_name, class, shadow) in asked {
+        for (id, listed, attrs, size, at, pid, name, old_name, class, shadow, kind) in asked {
             // One that went away meanwhile is left out.
             let (Ok(attrs), Ok(size), Ok(at)) = (attrs.reply(), size.reply(), at.reply()) else {
                 continue;
@@ -238,6 +244,9 @@ impl Windows for X11Windows {
                 .map(first_text)
                 .filter(|s| !s.is_empty())
                 .collect();
+            let kind = kind.reply().map(|r| ids(&r)).unwrap_or_default();
+            let fixture = kind.contains(&a._NET_WM_WINDOW_TYPE_DESKTOP)
+                || kind.contains(&a._NET_WM_WINDOW_TYPE_DOCK);
             let shadow = shadow.reply().map(|r| ids(&r)).unwrap_or_default();
             let [left, right, over, under] = <[u32; 4]>::try_from(shadow)
                 .unwrap_or_default()
@@ -256,6 +265,7 @@ impl Windows for X11Windows {
                 shown: attrs.map_state == xproto::MapState::VIEWABLE,
                 active: active == Some(id),
                 popup,
+                fixture,
             });
         }
         Ok(out)

@@ -68,6 +68,14 @@ pub fn shortcuts(dirs: &[PathBuf]) -> Vec<(String, PathBuf)> {
     out
 }
 
+/// The names of the apps with a shortcut, in alphabetical order.
+pub fn names(shortcuts: &[(String, PathBuf)]) -> Vec<String> {
+    let mut out: Vec<String> = shortcuts.iter().map(|(stem, _)| stem.clone()).collect();
+    out.sort_by_key(|n| n.to_lowercase());
+    out.dedup();
+    out
+}
+
 /// The shortcut `name` means: one named exactly that (any case), else the
 /// shortest that starts with it, else the shortest with it as a word.
 pub fn best_shortcut<'a>(name: &str, shortcuts: &'a [(String, PathBuf)]) -> Option<&'a Path> {

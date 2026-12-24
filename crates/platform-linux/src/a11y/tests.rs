@@ -933,6 +933,80 @@ async fn a_gtk4_apps_controls_are_where_its_window_is() {
     assert_eq!(live.frame, Rect::default());
 }
 
+/// A form of three rows, each a caption and its field.
+#[tokio::test]
+async fn a_tree_is_told_as_a_person_reads_it() {
+    let (mut d, windows) = calculator();
+    let mut add = |n: u32, parent: u32, node: Node| {
+        d.add(CALCULATOR, &p(n), &p(parent), node);
+    };
+    for (i, name) in (0..).zip(["Title", "Place", "Time"]) {
+        let (row, y) = (40 + 10 * i, 60 + 40 * i as i32);
+        let at = |n: Node, x, w| n.at(x, y, w, 30);
+        add(row, 2, at(Node::new(role::PANEL, ""), 0, 360));
+        let caption = Node::new(role::LABEL, name);
+        add(row + 1, row, at(caption, 0, 100));
+        let field = Node::new(role::ENTRY, "").text("");
+        add(row + 2, row, at(field, 100, 260));
+    }
+    let screen = Arc::new(Screen::with(windows));
+    let (ax, _server) = backend_on(&d.shared(), None, Some(screen));
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let form = s
+        .elements
+        .iter()
+        .skip_while(|e| e.label != "Title")
+        .filter(|e| e.role != Role::Group)
+        .map(|e| (e.role.as_str(), e.label.as_str()));
+    assert_eq!(
+        form.take(6).collect::<Vec<_>>(),
+        [
+            ("static_text", "Title"),
+            ("text_field", ""),
+            ("static_text", "Place"),
+            ("text_field", ""),
+            ("static_text", "Time"),
+            ("text_field", ""),
+        ]
+    );
+    // Whatever the order, parents come first, and are the right ones.
+    for (i, e) in s.elements.iter().enumerate() {
+        assert!(e.parent.is_none_or(|p| (p as usize) < i), "{e:?}");
+    }
+    let item = find(s, "New Window");
+    assert_eq!(
+        s.elements[item.parent.unwrap() as usize].role,
+        Role::Other("menu".into())
+    );
+}
+
+#[tokio::test]
+async fn the_open_apps_are_those_with_a_window() {
+    let (desk, mut windows) = calculator();
+    let window = |id, class: &str| Window {
+        id,
+        class: vec![class.to_lowercase(), class.into()],
+        shown: true,
+        ..Window::default()
+    };
+    windows[0].class = vec!["gnome-calculator".into(), "Calculator".into()];
+    windows.extend([
+        Window {
+            fixture: true,
+            ..window(5, "Panel")
+        },
+        window(6, "Notes"),
+        window(7, "Mail"),
+        window(8, "Notes"),
+    ]);
+    let screen = Arc::new(Screen::with(windows));
+    let (ax, _server) = backend_on(&desk.shared(), None, Some(screen));
+    assert_eq!(ax.apps().await.unwrap(), ["Notes", "Mail", "Calculator"]);
+    // On Wayland, those that show a window on the accessibility bus.
+    let (ax, _server) = backend(&desktop(), None);
+    assert_eq!(ax.apps().await.unwrap(), ["Login Demo", "Terminal"]);
+}
+
 /// GTK says of a calendar's next year that it is on the screen. It is
 /// scrolled out of the window, and reading it all takes a second.
 #[tokio::test]

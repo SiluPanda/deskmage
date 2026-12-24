@@ -498,6 +498,13 @@ impl PlatformAccessibility for MacAccessibility {
         })
     }
 
+    fn installed(&self) -> PlatformFuture<'_, Vec<String>> {
+        Box::pin(async move {
+            let there: AppsJson = blocking(move || parse(ffi::ax_installed())).await?;
+            Ok(there.apps)
+        })
+    }
+
     fn watch(&self, pid: i32, router: Arc<EventRouter>) -> PlatformResult<StreamHandle> {
         watch_app(pid, router)
     }

@@ -71,15 +71,20 @@ fn shared() -> Value {
     serde_json::from_str(include_str!("../../../tests/data/compact.json")).unwrap()
 }
 
-/// A step the history tells of, with an error that gives `why`.
-fn did(line: &str, why: Option<&str>) -> Did {
-    let failed = why.map(|w| match w {
+/// A step the history tells of, with an error that gives `why`, and the
+/// apps that an error may name.
+fn did(line: &str, why: Option<&str>, installed: &[String]) -> Did {
+    let idle = why == Some("nothing changed");
+    let failed = why.filter(|_| !idle).map(|w| match w {
         "it is not there" => StepError::NotFound("x".into()),
         "the screen changed" => StepError::Shifted("x".into()),
         "it is disabled" => StepError::Disabled,
         "it timed out" => StepError::Timeout { op: "x", ms: 1 },
         "it did not work" => StepError::Unsupported("x".into()),
-        "no app has that name" => PlatformError::NotFound("x".into()).into(),
+        "no app has that name" => StepError::NoSuchApp {
+            name: "x".into(),
+            installed: installed.to_vec(),
+        },
         "not a step" => StepError::Invalid("x".into()),
         "the screen does not show it" => StepError::Invalid("done".into()),
         other => panic!("{other}"),
@@ -92,6 +97,7 @@ fn did(line: &str, why: Option<&str>) -> Did {
         Some(Ok(action)) => Did::Step {
             action: Box::new(action),
             failed,
+            idle,
         },
         Some(Err(prose)) => Did::Said(prose.trim_end_matches('\n').into()),
         None => Did::Said(format!("{UNREAD}{}", line.trim())),
@@ -111,6 +117,7 @@ fn the_prompt_is_the_one_the_model_was_trained_on() {
             focused: e[3].as_bool().unwrap(),
             enabled: e[4].as_bool().unwrap(),
             secure: e[5].as_bool().unwrap(),
+            parent: e[6].as_u64().map(|p| u32::try_from(p).unwrap()),
             ..element(i, e[0].as_str().unwrap(), e[1].as_str().unwrap())
         });
         let app = AppContext {
@@ -120,11 +127,12 @@ fn the_prompt_is_the_one_the_model_was_trained_on() {
             ..AppContext::default()
         };
         let steps = c["did"].as_array().unwrap().iter();
+        let installed: Vec<String> = serde_json::from_value(c["installed"].clone()).unwrap();
         let view = TaskView {
             request: s(&c["task"]).unwrap(),
             apps: serde_json::from_value(c["apps"].clone()).unwrap(),
             did: steps
-                .map(|d| did(d[0].as_str().unwrap(), d[1].as_str()))
+                .map(|d| did(d[0].as_str().unwrap(), d[1].as_str(), &installed))
                 .collect(),
             hint: s(&c["hint"]),
             screen: Some(Arc::new(Snapshot {

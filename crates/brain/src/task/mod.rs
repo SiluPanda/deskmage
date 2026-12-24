@@ -25,7 +25,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use deskmage_core::action::{Action, Batch, ExecMode, MAX_BATCH_LEN, Target};
+use deskmage_core::action::{Action, Batch, ExecMode, MAX_BATCH_LEN, MouseButton, Target};
 use deskmage_core::decide::{Choice, DecisionGate, Question, QuestionKind};
 use deskmage_core::playbook::{
     Args, Drift, Playbook, PlaybookStore, Recorder, Replay, ReplayOutcome, replay, slug_of,
@@ -33,7 +33,7 @@ use deskmage_core::playbook::{
 use deskmage_core::runner::{
     BatchCancel, BatchEvent, BatchResult, BatchStatus, Engine, StepOutcome,
 };
-use deskmage_core::snapshot::{Snapshot, diff};
+use deskmage_core::snapshot::{Role, Snapshot, diff};
 use deskmage_core::sovereignty::AbortCause;
 use serde::Serialize;
 use tokio::sync::{mpsc, watch};
@@ -57,6 +57,9 @@ mod tests;
 const DONE: &str = "done";
 /// How much of what happened a [`TaskView`] tells.
 const MAX_DID: usize = 40;
+/// A plan that comes to nothing this many times in a row ends the task: a
+/// small model would go on with it until its turns run out.
+const SAME_PLAN: u32 = 3;
 
 /// How a task runs.
 #[derive(Clone, Debug)]
@@ -580,11 +583,15 @@ impl<'a> Task<'a> {
         // The same, as data (see [`TaskView`]).
         let mut did: Vec<Did> = Vec::new();
         let mut hint: Option<String> = None;
+        // The last plan, and how often in a row it came to nothing.
+        let mut last_plan: Vec<String> = Vec::new();
+        let mut same = 0u32;
         if let Some(h) = &heal {
             let kept = h.drift.kept().min(h.base.steps.len());
             did.extend(h.base.steps[..kept].iter().map(|s| Did::Step {
                 action: Box::new(s.action.clone()),
                 failed: None,
+                idle: false,
             }));
         }
         let mut pending = format!("Task: {request}\n");
@@ -794,6 +801,9 @@ impl<'a> Task<'a> {
                 Some(s) => Some(s),
                 None => self.engine.observe().await.ok(),
             };
+            let unchanged = result.is_completed()
+                && changes_screen(&ran.actions)
+                && matches!((&now, &after), (Some(b), Some(a)) if diff(b, a).is_empty());
             for (i, a) in ran.actions.iter().enumerate() {
                 let r = result.steps.iter().find(|s| s.index == i);
                 attempts.push(attempt_line(turn, a, r.map(|s| outcome_text(&s.outcome))));
@@ -806,6 +816,7 @@ impl<'a> Task<'a> {
                 did.push(Did::Step {
                     action: Box::new(a.clone()),
                     failed,
+                    idle: unchanged && changes_screen(std::slice::from_ref(a)),
                 });
             }
             if attempts.len() > 12 {
@@ -830,8 +841,6 @@ impl<'a> Task<'a> {
                 }
                 BatchStatus::Completed => {
                     recorder.batch(&batch, &result, now.clone(), after.clone());
-                    let unchanged = changes_screen(&ran.actions)
-                        && matches!((&now, &after), (Some(b), Some(a)) if diff(b, a).is_empty());
                     if unchanged {
                         Signal::NoChange
                     } else {
@@ -866,14 +875,39 @@ impl<'a> Task<'a> {
                 }
             };
             let completed = result.is_completed();
+            let dead_end = !matches!(signal, Signal::Progress);
             let escalate = esc.observe(signal);
             pending.push_str(&format!(
                 "The batch ended: {}\n",
                 serde_json::to_string(&batch_response(&result, None, None)).unwrap_or_default()
             ));
+            let plan: Vec<String> = ran
+                .actions
+                .iter()
+                .map(|a| attempt_line(0, a, None))
+                .collect();
+            same = match dead_end {
+                true if last_plan == plan => same + 1,
+                true => 1,
+                false => 0,
+            };
+            last_plan = plan;
+            // Some dead ends have a plain way out. No model is asked for it.
+            if unchanged
+                && same == 2
+                && let Some(h) = way_out(&ran.actions, now.as_deref())
+            {
+                pending.push_str(&format!("Twice, nothing changed on the screen. {h}\n"));
+                hint = Some(h);
+            }
             tr.elapsed_ms = millis(turn_started.elapsed());
             tr.batch = Some(strip_batch(result));
             report.turns.push(tr);
+            if same >= SAME_PLAN {
+                return TaskOutcome::Stuck {
+                    reason: format!("it tried the same thing {same} times, and nothing came of it"),
+                };
+            }
             match escalate {
                 Escalate::No => {}
                 Escalate::Ask(stuck) => {
@@ -891,8 +925,9 @@ impl<'a> Task<'a> {
                         Ok(advice) => {
                             if let Some(a) = &advice {
                                 pending.push_str(&told(&stuck, a));
+                                same = 0;
                             }
-                            hint = advice;
+                            hint = advice.or(hint);
                         }
                         Err(cause) => return TaskOutcome::Stopped { cause },
                     }
@@ -1554,6 +1589,37 @@ fn attempt_line(turn: u32, a: &Action, outcome: Option<String>) -> String {
         "turn {turn}: {what}: {}",
         outcome.as_deref().unwrap_or("not reached")
     )
+}
+
+/// What to try after steps that twice changed nothing, where the reason is
+/// plain: among icons and in lists, one press only selects. (After the first
+/// time, the thing may well be open already.)
+fn way_out(actions: &[Action], screen: Option<&Snapshot>) -> Option<String> {
+    let target = match actions.last()? {
+        Action::Click {
+            target,
+            button: MouseButton::Left,
+            count: 0..=1,
+            ..
+        }
+        | Action::Press { target }
+        | Action::FocusOrClick { target } => target,
+        _ => return None,
+    };
+    let screen = screen?;
+    let pressed = match (target.element, &target.label) {
+        (Some(t), _) => screen.get(t.index)?,
+        (None, Some(l)) => screen.elements.iter().find(|e| e.label == *l)?,
+        _ => return None,
+    };
+    let opens = match &pressed.role {
+        Role::Row | Role::Cell | Role::Image => true,
+        Role::Other(r) => matches!(r.as_str(), "icon" | "list_item" | "tree_item"),
+        _ => false,
+    };
+    let name: Vec<&str> = pressed.label.split_whitespace().take(8).collect();
+    (opens && !name.is_empty())
+        .then(|| format!("Double-click “{}”.", truncate(&name.join(" "), 80)))
 }
 
 /// Whether a batch was meant to change the screen.

@@ -618,7 +618,36 @@ async fn walk_tree(conn: &Connection, root: ObjRef, reach: Reach<'_>) -> Platfor
         level = next;
         depth += 1;
     }
+    walk.nodes = as_read(walk.nodes);
     Ok(walk)
+}
+
+/// The objects of a walk as a person reads them: each one, then what is in
+/// it. (The walk itself goes level by level, which is faster.) Without
+/// this, a button's text or a field's caption is far away from it.
+fn as_read(nodes: Vec<Walked>) -> Vec<Walked> {
+    let mut inside: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    let mut to_do: Vec<usize> = Vec::new();
+    for (i, n) in nodes.iter().enumerate() {
+        match n.parent {
+            Some(p) => inside[p as usize].push(i),
+            None => to_do.push(i),
+        }
+    }
+    to_do.reverse();
+    let mut place = vec![0u32; nodes.len()];
+    let mut nodes: Vec<Option<Walked>> = nodes.into_iter().map(Some).collect();
+    let mut out = Vec::with_capacity(nodes.len());
+    while let Some(i) = to_do.pop() {
+        let Some(mut n) = nodes[i].take() else {
+            continue;
+        };
+        place[i] = out.len() as u32;
+        n.parent = n.parent.map(|p| place[p as usize]);
+        out.push(n);
+        to_do.extend(inside[i].iter().rev());
+    }
+    out
 }
 
 /// Whether `app` shows a window: `Some(true)` if it does, `Some(false)`
@@ -643,6 +672,24 @@ async fn app_shown(conn: &Connection, app: &ObjRef) -> Option<bool> {
         }
     }
     unknown.then_some(false)
+}
+
+/// What the desktop calls the app of `w` (or the app calls itself), and the
+/// program it runs.
+fn name_of(installed: &apps::Installed, w: &Window) -> (String, Option<String>) {
+    let program = w.pid.and_then(apps::app_identity);
+    let names: Vec<&str> = w
+        .class
+        .iter()
+        .map(String::as_str)
+        .chain(program.as_deref())
+        .collect();
+    let name = installed
+        .name_of(&names)
+        .or_else(|| w.class.last().cloned())
+        .or_else(|| program.clone())
+        .unwrap_or_default();
+    (name, program)
 }
 
 /// Every app on the registry (their roots).
@@ -1168,6 +1215,31 @@ impl Inner {
         active_window(conn, apps?, front.and_then(|w| w.pid)).await
     }
 
+    /// The apps with a window, by the names the desktop has for them, the
+    /// topmost first.
+    async fn open_apps(&self) -> PlatformResult<Vec<String>> {
+        let mut names: Vec<String> = Vec::new();
+        if let Some(windows) = self.windows().await {
+            let look = move || {
+                let installed = apps::Installed::here();
+                let windows = windows.iter().rev().filter(|w| !w.popup && !w.fixture);
+                windows.map(|w| name_of(&installed, w).0).collect()
+            };
+            names = tokio::task::spawn_blocking(look).await.unwrap_or_default();
+        } else {
+            let conn = self.conn().await?;
+            for app in apps(&conn).await? {
+                if app_shown(&conn, &app).await == Some(true) {
+                    let a = self.app(&conn, &app.bus).await;
+                    names.push(a.shown.unwrap_or(a.name));
+                }
+            }
+        }
+        let mut seen = HashSet::new();
+        names.retain(|n| !n.is_empty() && seen.insert(n.clone()));
+        Ok(names)
+    }
+
     async fn activate(&self, id: u32) -> PlatformResult<()> {
         let Some(w) = self.windows.clone() else {
             return Err(PlatformError::unsupported("raising a window on Wayland"));
@@ -1181,18 +1253,7 @@ impl Inner {
     /// that is not on the accessibility bus.
     async fn context_of(&self, w: Window) -> AppContext {
         let about = tokio::task::spawn_blocking(move || {
-            let program = w.pid.and_then(apps::app_identity);
-            let names: Vec<&str> = w
-                .class
-                .iter()
-                .map(String::as_str)
-                .chain(program.as_deref())
-                .collect();
-            let name = apps::Installed::here()
-                .name_of(&names)
-                .or_else(|| w.class.last().cloned())
-                .or_else(|| program.clone())
-                .unwrap_or_default();
+            let (name, program) = name_of(&apps::Installed::here(), &w);
             AppContext {
                 name,
                 bundle_id: program.or_else(|| w.class.first().cloned()),
@@ -1944,11 +2005,31 @@ impl PlatformAccessibility for LinuxAccessibility {
     }
 
     fn open_app<'a>(&'a self, name: &'a str) -> PlatformFuture<'a, AppContext> {
+        if let Some(pid) = self.scope {
+            return Box::pin(async move {
+                Err(PlatformError::PermissionDenied(format!(
+                    "deskmage is scoped to process {pid} and opens no other app"
+                )))
+            });
+        }
         let (inner, name) = (self.inner.clone(), name.to_string());
         Box::pin(
             self.bus
                 .run(async move { open::open_app(&inner, &name).await }),
         )
+    }
+
+    fn apps(&self) -> PlatformFuture<'_, Vec<String>> {
+        let inner = self.inner.clone();
+        Box::pin(self.bus.run(async move { inner.open_apps().await }))
+    }
+
+    fn installed(&self) -> PlatformFuture<'_, Vec<String>> {
+        Box::pin(async {
+            tokio::task::spawn_blocking(|| apps::Installed::here().names())
+                .await
+                .map_err(|e| PlatformError::Backend(format!("looking for the apps: {e}")))
+        })
     }
 
     fn navigate<'a>(&'a self, url: &'a str) -> PlatformFuture<'a, Option<AppContext>> {

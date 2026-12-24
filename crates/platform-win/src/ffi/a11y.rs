@@ -1388,6 +1388,10 @@ impl PlatformAccessibility for WinAccessibility {
         Box::pin(async move { super::shell::open_app(name).await })
     }
 
+    fn installed(&self) -> PlatformFuture<'_, Vec<String>> {
+        Box::pin(super::shell::installed())
+    }
+
     fn navigate<'a>(&'a self, url: &'a str) -> PlatformFuture<'a, Option<AppContext>> {
         if let Some(pid) = self.scope {
             return Box::pin(async move {

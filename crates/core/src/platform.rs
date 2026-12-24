@@ -249,6 +249,17 @@ pub trait PlatformAccessibility: Send + Sync {
         })
     }
 
+    /// The names of the apps that [`Self::open_app`] could open, whether
+    /// they are open or not, in alphabetical order.
+    fn installed(&self) -> PlatformFuture<'_, Vec<String>> {
+        Box::pin(async move {
+            Err(PlatformError::unsupported(format!(
+                "listing installed apps on {}",
+                self.name()
+            )))
+        })
+    }
+
     /// Navigate (browser backends) or open a URL with its default handler:
     /// then, where it can say, the app that takes it, which is not
     /// necessarily in front yet.

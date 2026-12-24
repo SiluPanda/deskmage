@@ -53,8 +53,16 @@ All notable changes to `deskmage` are documented in this file.
   macOS and Windows. A calendar listed two thousand elements, most of them far below the
   screen, and took 0.8 s to read.
 - Buttons that show only a symbol (`+`, `=`, `×`) are found by it.
-- `open_app` also takes what an app is ("file manager") on Linux, and works when no app is
-  open.
+- `open_app` finds an app by a part of its name ("Chrome") on macOS too, and by what another
+  system calls it ("Finder" opens Files on Linux). On Linux it also takes what an app is
+  ("file manager"). It works when no app is open. When there is no such app, the error names
+  the ones there are.
+- Linux: planners are told which apps are open, as on macOS.
+- `--planner-prompt compact` shows less and says more. Behind an open dialog nothing is
+  listed, nor are buttons that have no name and do nothing. A step after which the screen was
+  the same is marked "nothing changed". After the second one on an icon or in a list, the
+  model is told to double-click.
+- A task ends when the planner tries the same thing three times and nothing comes of it.
 - The approval card says in plain words why it asks ("This sends a message."), and always
   shows which app it is about, also when the text to be typed is long. Its letters are as
   large on Linux and Windows as on a Mac; they were a quarter smaller.

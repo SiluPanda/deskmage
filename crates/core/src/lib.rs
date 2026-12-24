@@ -33,6 +33,7 @@
 
 pub mod action;
 pub mod aim;
+pub mod apps;
 pub mod audio;
 pub mod decide;
 pub mod dirs;

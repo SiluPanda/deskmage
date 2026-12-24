@@ -896,6 +896,28 @@ private let appDirectories = [
     "/System/Applications/Utilities", NSHomeDirectory() + "/Applications",
 ]
 
+/// The apps in those folders, and in the folders inside them that are not
+/// apps themselves (Adobe's are in one each).
+private func installedApps() -> [URL] {
+    func items(_ dir: URL) -> [URL] {
+        (try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: [.isDirectoryKey], options: .skipsHiddenFiles)) ?? []
+    }
+    func isFolder(_ url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
+    }
+    var top: [URL] = []
+    var deeper: [URL] = []
+    for item in appDirectories.flatMap({ items(URL(fileURLWithPath: $0)) }) {
+        if item.pathExtension.lowercased() == "app" {
+            top.append(item)
+        } else if isFolder(item) {
+            deeper += items(item).filter { $0.pathExtension.lowercased() == "app" }
+        }
+    }
+    return top + deeper
+}
+
 private func findApp(_ name: String) -> URL? {
     if name.hasPrefix("/") && name.hasSuffix(".app") {
         return FileManager.default.fileExists(atPath: name) ? URL(fileURLWithPath: name) : nil
@@ -904,13 +926,7 @@ private func findApp(_ name: String) -> URL? {
         return url
     }
     let wanted = name.lowercased().hasSuffix(".app") ? name.lowercased() : name.lowercased() + ".app"
-    for dir in appDirectories {
-        guard let items = try? FileManager.default.contentsOfDirectory(atPath: dir) else { continue }
-        if let hit = items.first(where: { $0.lowercased() == wanted }) {
-            return URL(fileURLWithPath: dir).appendingPathComponent(hit)
-        }
-    }
-    return nil
+    return installedApps().first { $0.lastPathComponent.lowercased() == wanted }
 }
 
 /// Launch or activate an app by name, bundle id or absolute `.app` path.
@@ -1010,6 +1026,21 @@ public func od_ax_apps(_ len: UnsafeMutablePointer<Int>?) -> UnsafeMutablePointe
         else { continue }
         w.value(name)
     }
+    w.endArray()
+    w.endObject()
+    return odBuffer(w.out, len)
+}
+
+/// The names of the installed apps, in alphabetical order:
+/// `{"apps":["Calculator",…]}`.
+@_cdecl("od_ax_installed")
+public func od_ax_installed(_ len: UnsafeMutablePointer<Int>?) -> UnsafeMutablePointer<UInt8>? {
+    // The Finder is no app of those folders, and always runs.
+    let names = Set(installedApps().map { $0.deletingPathExtension().lastPathComponent } + ["Finder"])
+    var w = JSONWriter()
+    w.beginObject()
+    w.beginArray("apps")
+    for name in names.sorted(by: { $0.localizedStandardCompare($1) == .orderedAscending }) { w.value(name) }
     w.endArray()
     w.endObject()
     return odBuffer(w.out, len)

@@ -27,6 +27,19 @@ pub async fn open_app(name: String) -> PlatformResult<AppContext> {
     on_shell_thread(move || launch_app(&name)).await
 }
 
+/// The names of the apps in the Start menu.
+pub async fn installed() -> PlatformResult<Vec<String>> {
+    on_shell_thread(|| Ok(apps::names(&start_menu()))).await
+}
+
+/// Every shortcut in the Start menu, by name.
+fn start_menu() -> Vec<(String, std::path::PathBuf)> {
+    apps::shortcuts(&apps::start_menu_dirs(
+        std::env::var_os("APPDATA").map(Into::into),
+        std::env::var_os("ProgramData").map(Into::into),
+    ))
+}
+
 /// Open a web page in the default browser.
 pub async fn open_url(url: String) -> PlatformResult<()> {
     on_shell_thread(move || {
@@ -67,12 +80,7 @@ fn launch_app(name: &str) -> PlatformResult<AppContext> {
             "{name:?} is not an app's name: deskmage opens apps by name only"
         )));
     }
-    let dirs = apps::start_menu_dirs(
-        std::env::var_os("APPDATA").map(Into::into),
-        std::env::var_os("ProgramData").map(Into::into),
-    );
-    let shortcuts = apps::shortcuts(&dirs);
-    let target = apps::best_shortcut(name, &shortcuts)
+    let target = apps::best_shortcut(name, &start_menu())
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| name.to_string());
     let launched = shell_execute(&target).map_err(|e| match e {
@@ -95,7 +103,7 @@ fn launch_app(name: &str) -> PlatformResult<AppContext> {
     let pid = pid
         .filter(|p| system::has_visible_window(*p))
         .or_else(system::foreground_pid)
-        .ok_or_else(|| PlatformError::NotFound(format!("{name:?} opened no window")))?;
+        .ok_or_else(|| PlatformError::Backend(format!("{name:?} opened no window")))?;
     let title = (system::foreground_pid() == Some(pid))
         .then(system::foreground_title)
         .flatten();
