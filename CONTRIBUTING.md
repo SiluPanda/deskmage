@@ -19,6 +19,9 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace
 ```
 
+[docs/INTERNALS.md](docs/INTERNALS.md) says what each crate does, and
+[docs/BUILDING.md](docs/BUILDING.md) how to package.
+
 On macOS, you can skip real-desktop tests (Accessibility, Screen Recording, speaker) on headless machines:
 
 ```sh

@@ -253,7 +253,8 @@ deskmage firewall '{"op":"key","combo":"Return"}' --app com.apple.Terminal --ter
 # Pipe a JSON action batch directly into the engine
 echo '[{"op":"press","target":{"label":"New Note"}}]' | deskmage run --sim
 
-# Run an end-to-end cascading task (Playbook → Streaming Planner → Done Gate → Budgeted Advisor)
+# Run an end-to-end cascading task (Playbook → Streaming Planner → Done Gate → Budgeted Advisor).
+# Without --planner, the local model from `deskmage models` plans it.
 deskmage task "find my Q4 revenue deck note" --record --planner anthropic
 ```
 

@@ -8,7 +8,7 @@ logic) is the same everywhere. Each OS plugs in behind six traits:
 | OS | backend | state |
 |---|---|---|
 | macOS 14+ (Apple Silicon) | `deskmage-platform-macos`, a Swift bridge | Tested on a real Mac (Phases 1–3). |
-| Linux (X11, Wayland) | `deskmage-platform-linux`, safe Rust | Unit-tested against protocol fakes, and run live on X11 with GTK 3 and GTK 4 apps ([what was tried](#run-live-on-x11)). **Wayland, GNOME and KDE are awaiting validation.** |
+| Linux (X11, Wayland) | `deskmage-platform-linux`, safe Rust | Unit-tested against protocol fakes, and run live on X11 with GTK 3 and GTK 4 apps ([what was tried](#run-live-on-x11)). GNOME works on X11 too. **Wayland and KDE are awaiting validation.** |
 | Windows 10 1809+ / 11 | `deskmage-platform-win`, the `windows` crate | Cross-compiled, linted and unit-tested. **Awaiting validation on a real Windows machine.** |
 
 `--sim` (the simulated desktop) works on every OS.

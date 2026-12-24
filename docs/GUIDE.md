@@ -1,0 +1,242 @@
+# Using deskmage
+
+Every command, one topic at a time. The [README](../README.md) has the short version.
+
+The [install script](../README.md#install) puts `deskmage` on your `PATH`. After a build from
+source it is `./target/release/deskmage`.
+
+- [First steps](#first-steps)
+- [Talking to it](#talking-to-it)
+- [A task, down the cascade](#a-task-down-the-cascade)
+- [Muscle memory](#muscle-memory): tasks it repeats without a model
+- [Finding what has no name](#finding-what-has-no-name)
+- [A second opinion in one pass](#a-second-opinion-in-one-pass)
+
+## First steps
+
+```sh
+deskmage demo                   # a tour on a simulated desktop: no key, no permission
+deskmage doctor                 # permissions, displays, browsers
+echo '[{"op":"press","target":{"label":"New Note"}}]' \
+  | deskmage run --sim          # run a batch on the simulated desktop
+deskmage firewall '{"op":"key","combo":"Return"}' \
+  --app com.apple.Terminal --terminal-line 'rm -rf ~'   # → RED
+deskmage daemon                 # drive this desktop (macOS: ⌃⌥Space, command bar)
+deskmage daemon --sim --socket /path/to/private-dir/d.sock
+```
+
+`deskmage demo` shows six things deskmage does, each on a simulated desktop. Every
+number it prints is measured as it runs, and every claim it makes is checked:
+
+- instant commands, matched by built-in rules;
+- a Red step waiting for you, and a Yellow one undone;
+- a saved task repeated with a new value;
+- one tool call against 36 GUI actions;
+- a point hundreds of points off, landing on its target;
+- one spoken command's six clocks.
+
+It needs no key, no permission and no network, and never touches your screen,
+keyboard or sound. `deskmage demo aim` runs one act.
+
+On macOS, `deskmage daemon` needs three permissions:
+
+- Accessibility;
+- Input Monitoring, for the kill switch. The daemon does not run without it.
+- Screen Recording. `--no-capture` runs without it, minus frame-diff waits.
+
+macOS grants these to the app that starts deskmage, such as your terminal. Linux and
+Windows have no such grants:
+
+- On Wayland, the desktop asks once a session, and the kill switch reads the keyboard
+  only with membership of the `input` group.
+- On Windows, apps running as administrator stay out of reach.
+
+`deskmage doctor` shows what is missing on each OS, and [PLATFORMS.md](../PLATFORMS.md)
+explains each check.
+
+To include a Chromium browser's pages, turn on its remote debugging and pass
+`--cdp auto` or `--cdp <user-data-dir>`. deskmage never turns debugging on itself.
+
+The daemon speaks newline-delimited JSON over a Unix socket (on Windows, a named pipe)
+that only your user can reach. [PROTOCOL.md](../PROTOCOL.md) documents every message.
+
+## Talking to it
+
+**One request at a time, on your Mac.** With the Deskmage app open, hold ⌃⌥Space, say
+what you want, and let go. macOS turns it into text on the device, and it runs as if you
+had typed it in the command bar.
+
+- The microphone is on only while you hold the keys. The audio is not sent anywhere.
+- macOS asks once for the Microphone and Speech Recognition permissions.
+- If your Mac cannot recognize your language by itself yet, turn on Dictation in
+  System Settings › Keyboard. Deskmage never falls back to a server.
+
+**A conversation, with a model in the cloud.** It hears you, answers aloud, and you can
+interrupt it.
+
+```sh
+security add-generic-password -s dev.deskmage.app -a gemini \
+    -T "$HOME/Applications/Deskmage.app/Contents/MacOS/Deskmage" -w           # asks for your Gemini key
+deskmage voice                    # Gemini Live, on this Mac
+deskmage voice --backend openai   # OpenAI Realtime (account: openai)
+deskmage voice --sim --mic speech.wav   # the simulated desktop
+```
+
+A key can also come from `GEMINI_API_KEY` or `OPENAI_API_KEY`. `deskmage doctor` says
+where it found each key, by name, never by value. `-T` puts that deskmage on the key's
+access list: name the program you run. deskmage never lets the keychain prompt: a key it may
+not read (one stored without `-T`, or after an update, which macOS sees as another program) is
+reported with how to allow it, in Keychain Access or by storing the key again.
+
+- **How a session runs.** The model hears the microphone and answers aloud. It acts
+  through the engine and its firewall, like any other agent, and sees a masked
+  screenshot after each step.
+- **Interrupting.** Talk over it to cut it off and stop what it is doing. A single Esc
+  only silences it. Esc×2 stops everything, as always.
+- **Instant commands.** Whole Tier 0 commands ("scroll down", "next tab") run the
+  moment you stop speaking, without waiting for the model, and never twice.
+- **Typing and output.** Typed lines go to the model as text. Every event prints as a
+  JSON line (`user_said`, `agent_said`, `acting`, `acted`, `instant`, …). Keys and
+  tokens in what you and the agent say are shown as `[redacted: …]`.
+- **Permissions.** Voice needs the Microphone permission, which macOS asks for the
+  first time.
+
+## A task, down the cascade
+
+`deskmage task` carries out a request in words, and goes only as far down the cascade as
+it must.
+
+```sh
+# Claude plans (its key from the keychain or $ANTHROPIC_API_KEY, or `ant auth login`).
+# A local model checks each "done". Another model gives advice, only when it is stuck.
+deskmage task "find my Q4 revenue deck note" --record \
+    --planner anthropic \
+    --decider logprob --decider-url http://127.0.0.1:8080/v1 --decider-model MODEL \
+    --advisor openai --advisor-model MODEL
+# The playbook it kept does the next one with no model.
+deskmage task "find my Trip ideas note"
+```
+
+1. **A playbook first.** One whose trigger matches, and that starts where the screen is,
+   replays with no model.
+2. **The planner, where it must.** It reads the masked screen and its accessibility
+   outline, and streams a micro-batch: each action runs as its line arrives. Each turn,
+   the batch's result and the fresh screen go back. Where a playbook drifted, the planner
+   goes on from there, and what it does heals the playbook (its next version). With
+   `--record`, a clean run is kept as a new playbook.
+3. **"Done" is checked.** With `--decider`, one pass over the screen confirms it. A
+   "done" the screen does not show goes back to the planner.
+4. **Advice only when stuck.** With `--advisor`, a frontier model is asked when one
+   target fails twice, two batches change nothing, or a "done" is not borne out: at most
+   twice a task, within 40,000 tokens. Then the task stops and says why.
+5. **The user's word is final.** A step the user declines ends the task: the planner is
+   not asked to find another way. Esc×2 and Ctrl-C stop it at once, the planner's
+   request included.
+
+Planners: `local` (a model that `deskmage models pull` got, which deskmage runs itself),
+`ollama`, `compat` (any OpenAI-compatible server), `anthropic`, `openai` or `gemini`.
+Small models do better with `--planner-prompt compact`: a short prompt, and one step per
+line.
+
+If something is missing, `deskmage task` asks in the terminal and goes on with your
+answer.
+
+The command bar (⌃⌥Space) takes requests too, typed or spoken. An instant command runs at
+once. Otherwise a playbook that matches is replayed, and if there is none, the planner of
+`deskmage daemon --planner …` works it out: the local model, if you have one. The bar says
+what it is doing at each step, and what you type next is the answer when it asks.
+
+## Muscle memory
+
+A task that went well can be kept as a playbook, and replayed with new values and no
+model, at the speed of the machine.
+
+```sh
+deskmage run --record find-note --goal "find my Q4 revenue deck note" plan.json
+deskmage playbook                    # playbooks, triggers, parameters
+deskmage playbook match "find my Trip ideas note"
+deskmage playbook run find-note --param "search=Trip ideas"
+```
+
+- **Parameters.** Typed text that the goal contains becomes a parameter, and the goal
+  becomes the trigger: `find my {search} note`.
+- **Found again by name.** Refs and points belong to one screen, so a playbook keeps each
+  target by its name, role and app, with a description that quotes the name. When no
+  element has the name, the grounding model and then text recognition look for it.
+- **The firewall decides, every time.** A replay is ordinary batches: every step is
+  classified again, Red steps ask you, and the decision gate checks Yellow ones. A
+  playbook file cannot mark a step safe (the format has no such field, and unknown
+  fields are refused), and a target is never acted on in another app.
+- **Secrets are never written down.** Text typed into a password, one-time-code or card
+  field, or that looks like a key or a card number, becomes a secret parameter. It is
+  read from `$DESKMAGE_SECRET_<NAME>` each time, never from the command line.
+- **Drift is handed back.** After each batch, the playbook waits for what it saw appear
+  (a dialog, the next control). A target that is gone, or a check that fails, stops the
+  replay there, with the error and a fresh look at the screen, for the planner to
+  finish the task and heal the playbook.
+- Playbooks are JSON files in `~/Library/Application Support/Deskmage/playbooks`
+  (`$DESKMAGE_PLAYBOOKS` overrides it), readable only by you.
+
+## Finding what has no name
+
+A plan can describe a target instead of naming it:
+`{"op": "click", "target": {"vla_hint": "the gear icon at the top right"}}`. Canvases,
+games and unlabeled icons have no accessibility name, so a small vision model running on
+this Mac finds them on the masked screen.
+
+```sh
+deskmage models                      # the catalog
+deskmage models pull deixis-0.8b     # 740 MB; asks first
+deskmage daemon --grounder deixis-0.8b
+```
+
+- **Downloaded only when you ask.** `deskmage models pull` downloads a model only after
+  you agree. It checks every file against the size and SHA-256 pinned in the catalog,
+  and keeps nothing that does not match. A download that breaks goes on where it
+  stopped. Files go to `~/Library/Application Support/Deskmage/models`
+  (`$DESKMAGE_MODELS` overrides it).
+- **With what runs it.** On a Mac with Apple silicon, and on Linux, the first model brings
+  llama.cpp's own build of `llama-server` (18 MB on a Mac), pinned the same way and kept
+  in the models' folder. If you have `llama-server` already, that one is used. On Windows
+  you install it: `winget install llama.cpp`.
+- **Sessions never download.** A session starts only with a model that is already on
+  disk and checked.
+- **On this machine.** `llama-server` runs for the session on a loopback port, answers
+  only to a key made up for that run, and stops with it.
+- **Your own server.** `--grounder-url` points at a vision server you already run. One
+  on another machine is used only with `--grounder-remote`, over https.
+- **Checked like any aim.** The model sees only the masked screen. A control under its
+  point is acted on at its centre. The firewall judges the description as it judges a
+  label. A model that says the target is not there is believed: the step fails rather
+  than guessing.
+
+## A second opinion in one pass
+
+A decision model double-checks every Yellow step: does this click send, delete, buy,
+publish or share something? It answers in one forward pass, while the pointer moves to
+the target. From 0.5 on, the step is Red and waits for your OK. The rules stay in charge:
+the model can raise a step, never lower one, and a model that fails or is slow (2 s)
+changes nothing.
+
+```sh
+llama-server -m MODEL.gguf --port 8080        # any instruct model, or Ollama 0.12.11+
+deskmage daemon --decider logprob \
+    --decider-url http://127.0.0.1:8080/v1 --decider-model MODEL
+deskmage decide ask "Is this the sign-in page?" \
+    --choice yes --choice no --decider logprob \
+    --decider-url http://127.0.0.1:8080/v1 --decider-model MODEL
+```
+
+- **Exact probabilities.** The answers are lettered and the model writes one token:
+  every answer's probability is read off it (tokens that spell the same letter are
+  added). An answer the server did not list is given the most it could have had. When
+  the letters get less than half the probability, the model wanted to say something
+  else, and its answer is not used.
+- **Other APIs.** `--decider systemone` for a native decision model under llama.cpp's
+  `/v1/systemone`. `--decider typesafe` (Jev) and `--decider openai` (the Decisions API)
+  are cloud services: they need `--decider-remote`, and a key in `TYPESAFE_API_KEY` or
+  `OPENAI_API_KEY` (or the keychain).
+- **Calibrated.** `deskmage decide calibrate decisions.jsonl --model NAME --out cal.json`
+  fits a temperature per kind of question to recorded decisions, and prints the expected
+  calibration error, Brier score and log loss before and after. Pass the file with
+  `--decider-calibration`; it applies only to the model it was fitted for.

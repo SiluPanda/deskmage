@@ -1,6 +1,6 @@
 # CLAUDE.md — Engineering Guide for `deskmage`
 
-Read `README.md`, `PLAN.md`, `PROTOCOL.md`, and `PLATFORMS.md` before designing or modifying core behavior.
+Read `README.md`, `docs/INTERNALS.md`, `PLAN.md`, `PROTOCOL.md`, and `PLATFORMS.md` before designing or modifying core behavior.
 
 ## Architecture Overview
 - **Single Rust workspace + thin macOS Swift 6.3 bridge:** 9 crates (`deskmage-core`, `deskmage-brain`, `deskmage-cdp`, `deskmage-mcp`, `deskmage-bench`, `deskmage-cli`, `deskmage-platform-macos`, `deskmage-platform-linux`, `deskmage-platform-win`). Dual-licensed `MIT OR Apache-2.0`. No Python, no Electron.
