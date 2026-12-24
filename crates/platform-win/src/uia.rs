@@ -365,10 +365,12 @@ pub fn has_default_action(framework: &str) -> bool {
     !matches!(framework, "XAML" | "DirectUI")
 }
 
-/// The class of the folder tree beside a list of files, in File Explorer and
-/// in Open and Save dialogs. "Select" only marks a folder there; it opens on
-/// a click.
-pub const FOLDER_TREE: &str = "NamespaceTreeControl";
+/// Is this the class of the folder tree beside a list of files, in File
+/// Explorer and in Open and Save dialogs, or of what holds it? "Select" only
+/// marks a folder there; it opens on a click.
+pub fn is_a_folder_tree(class: &str) -> bool {
+    matches!(class, "NamespaceTreeControl" | "ProperTreeHost")
+}
 
 /// Windows of the desktop itself: none of them is an app that was opened.
 pub fn is_the_shells(class: &str) -> bool {
@@ -654,5 +656,15 @@ mod tests {
         assert!(!has_default_action("XAML"));
         assert!(has_default_action("Win32") && has_default_action(""));
         assert!(is_the_shells("Shell_TrayWnd") && !is_the_shells("CabinetWClass"));
+        // The folders at the side, in Explorer and in the dialogs that open
+        // and save files; not the tree of any other app.
+        for (class, is) in [
+            ("ProperTreeHost", true),
+            ("NamespaceTreeControl", true),
+            ("SysTreeView32", false),
+            ("CabinetWClass", false),
+        ] {
+            assert_eq!(is_a_folder_tree(class), is, "{class}");
+        }
     }
 }

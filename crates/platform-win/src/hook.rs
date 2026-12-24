@@ -18,13 +18,9 @@ use deskmage_core::sovereignty::{RawInputEvent, RawInputKind};
 
 use crate::keys::vk_key;
 
-/// `dwExtraInfo` of every event deskmage sends: "deskmage" in ASCII (on
-/// 32-bit Windows, "mage").
-pub const SYNTHETIC_TAG: usize = if usize::BITS == 64 {
-    0x6465_736B_6D61_6765_u64 as usize
-} else {
-    0x6D61_6765
-};
+/// `dwExtraInfo` of every event deskmage sends: "mage" in ASCII. It has 32
+/// bits because a hook gets no more of it, on 64-bit Windows too.
+pub const SYNTHETIC_TAG: usize = 0x6D61_6765;
 
 /// Hook messages (`winuser.h`).
 pub mod msg {
@@ -52,7 +48,7 @@ pub const LLMHF_INJECTED: u32 = 0x01;
 
 /// Is this event deskmage's own?
 pub fn is_ours(injected: bool, extra_info: usize) -> bool {
-    injected && extra_info == SYNTHETIC_TAG
+    injected && extra_info as u32 == SYNTHETIC_TAG as u32
 }
 
 /// The keyboard hook's state: which keys are down.
@@ -128,11 +124,11 @@ mod tests {
     use crate::keys::vk;
 
     #[test]
-    fn the_tag_spells_deskmage() {
-        if usize::BITS == 64 {
-            assert_eq!(&(SYNTHETIC_TAG as u64).to_be_bytes(), b"deskmage");
-        }
+    fn the_tag_is_known_by_the_half_that_a_hook_gets() {
+        assert_eq!(&(SYNTHETIC_TAG as u32).to_be_bytes(), b"mage");
         assert!(is_ours(true, SYNTHETIC_TAG));
+        // Whatever the other half says.
+        assert!(is_ours(true, SYNTHETIC_TAG | usize::MAX << 16 << 16));
         // Injected by someone else (an on-screen keyboard): the user's.
         assert!(!is_ours(true, 0));
         // Not injected: hardware, whatever the extra info says.

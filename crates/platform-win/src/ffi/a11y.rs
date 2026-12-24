@@ -713,7 +713,7 @@ impl Uia {
             unsafe {
                 if at
                     .CurrentClassName()
-                    .is_ok_and(|c| text(&c) == uia::FOLDER_TREE)
+                    .is_ok_and(|c| uia::is_a_folder_tree(&text(&c)))
                 {
                     return true;
                 }
