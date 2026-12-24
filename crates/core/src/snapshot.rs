@@ -356,6 +356,8 @@ pub struct RawElement {
     pub frame: Rect,
     pub enabled: bool,
     pub focused: bool,
+    /// The row, the item or the tab that is selected, among others.
+    pub selected: bool,
     pub secure: bool,
     /// Index of the parent within the same [`RawSnapshot`].
     pub parent: Option<u32>,
@@ -383,6 +385,8 @@ pub struct Element {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub focused: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub selected: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub secure: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -449,6 +453,9 @@ impl Snapshot {
             }
             if e.focused {
                 out.push_str(" focused");
+            }
+            if e.selected {
+                out.push_str(" selected");
             }
             if !e.enabled {
                 out.push_str(" disabled");
@@ -626,6 +633,7 @@ impl SnapshotRegistry {
                     frame: raw.frame,
                     enabled: raw.enabled,
                     focused: raw.focused,
+                    selected: raw.selected,
                     secure,
                     parent,
                     identity: raw.identity,
@@ -893,6 +901,7 @@ impl ChangedFields {
     pub const FRAME: u8 = 8;
     pub const ENABLED: u8 = 16;
     pub const FOCUSED: u8 = 32;
+    pub const SELECTED: u8 = 64;
 
     pub fn is_empty(self) -> bool {
         self.0 == 0
@@ -967,6 +976,9 @@ pub fn diff(from: &Snapshot, to: &Snapshot) -> SnapshotDelta {
                 if p.focused != e.focused {
                     f |= ChangedFields::FOCUSED;
                 }
+                if p.selected != e.selected {
+                    f |= ChangedFields::SELECTED;
+                }
                 if f != 0 {
                     delta.changed.push(ElementChange {
                         index: e.token.index,
@@ -998,6 +1010,7 @@ mod tests {
             frame: Rect::new(id as f64 * 10.0, 0.0, 10.0, 10.0),
             enabled: true,
             focused: false,
+            selected: false,
             secure: false,
             parent,
         }
@@ -1339,6 +1352,27 @@ mod tests {
         );
     }
 
+    /// Selecting a file changes nothing else on the screen.
+    #[test]
+    fn what_is_selected_is_told_and_counts_as_a_change() {
+        let mut reg = SnapshotRegistry::new();
+        let file = raw(1, Role::Row, "Trip.txt", None);
+        let selected = RawElement {
+            selected: true,
+            ..file.clone()
+        };
+        let a = reg.install(vec![part(vec![file])]).unwrap();
+        let b = reg.install(vec![part(vec![selected])]).unwrap();
+        let d = diff(&a, &b);
+        assert_eq!(d.changed.len(), 1);
+        assert_eq!(d.changed[0].fields.0, ChangedFields::SELECTED);
+        assert!(!a.to_compact_text().contains("selected"));
+        assert!(b.to_compact_text().trim_end().ends_with(" selected"));
+        let json = |s: &Snapshot| serde_json::to_value(&s.elements[0]).unwrap();
+        assert_eq!(json(&a).get("selected"), None);
+        assert_eq!(json(&b)["selected"], true);
+    }
+
     /// Text for a model: a secure field shows as one, never its value,
     /// even in a snapshot built by hand rather than installed.
     #[test]
@@ -1352,6 +1386,7 @@ mod tests {
             frame: Rect::new(0.0, 0.0, 10.0, 10.0),
             enabled: true,
             focused: false,
+            selected: false,
             secure,
             parent: None,
             identity: u64::from(index),

@@ -30,6 +30,9 @@ pub enum ExecMode {
     Background,
     /// Full foreground control with the companion pointer.
     Drive,
+    /// As in `Background`, and with the pointer, as in `Drive`, only for
+    /// the steps that an app offers no other way for (since 1.2).
+    Auto,
     /// Overlay annotations only; input actions are rejected.
     Guide,
     /// Resolve and classify everything, dispatch nothing.
@@ -334,7 +337,7 @@ impl Action {
         }
     }
 
-    /// Does it need the physical pointer (only allowed in Drive mode)?
+    /// Does it need the physical pointer (not allowed in Background mode)?
     /// Not a click, a double-click or a right-click: elements can be
     /// pressed, opened and asked for their menu without it.
     pub fn needs_pointer(&self) -> bool {
@@ -353,6 +356,19 @@ impl Action {
                     )
             }
             _ => false,
+        }
+    }
+
+    /// This with the pointer: a press as a click in the middle.
+    pub fn with_pointer(self) -> Action {
+        match self {
+            Action::Press { target } | Action::FocusOrClick { target } => Action::Click {
+                target,
+                button: MouseButton::Left,
+                count: 1,
+                modifiers: Vec::new(),
+            },
+            a => a,
         }
     }
 

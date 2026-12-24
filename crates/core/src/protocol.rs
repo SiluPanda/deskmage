@@ -26,13 +26,14 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
-use crate::action::{Action, Batch};
+use crate::action::{Action, Batch, ExecMode};
 use crate::runner::{BatchCancel, BatchEvent, BatchResult, Engine, StepError};
 use crate::snapshot::Snapshot;
 
 pub const PROTOCOL_MAJOR: u16 = 1;
-/// 1.1 added the `tool` op (workspace shadow tools) and step `output`.
-pub const PROTOCOL_MINOR: u16 = 1;
+/// 1.1 added the `tool` op (workspace shadow tools) and step `output`;
+/// 1.2 the `auto` mode and which elements are `selected`.
+pub const PROTOCOL_MINOR: u16 = 2;
 /// Longest accepted line (bytes, including the newline).
 pub const MAX_LINE: usize = 1 << 20;
 
@@ -332,6 +333,13 @@ impl Session {
                         "the `tool` op needs protocol 1.1; this session runs 1.0",
                     ));
                 }
+                if minor < 2 && batch.mode == ExecMode::Auto {
+                    return Handled::Reply(ServerEnvelope::error(
+                        Some(id),
+                        ErrorCode::BadRequest,
+                        format!("the `auto` mode needs protocol 1.2; this session runs 1.{minor}"),
+                    ));
+                }
                 Handled::Request(Request::RunBatch { id, batch })
             }
             (SessionState::Ready, ClientBody::Abort {}) => Handled::Request(Request::Abort { id }),
@@ -538,7 +546,7 @@ mod tests {
         };
         assert_eq!(
             protocol,
-            ProtocolVersion { major: 1, minor: 1 },
+            ProtocolVersion { major: 1, minor: 2 },
             "the lower minor"
         );
         assert_eq!(session, 7);
@@ -623,6 +631,25 @@ mod tests {
             new.handle_line(batch),
             Handled::Request(Request::RunBatch { id: 2, .. })
         ));
+    }
+
+    #[test]
+    fn the_auto_mode_needs_a_1_2_session() {
+        let batch = r#"{"v":1,"id":2,"type":"run_batch","batch":{"mode":"auto","actions":[{"op":"observe"}]}}"#;
+        for (minor, runs) in [(1, false), (2, true)] {
+            let mut s = Session::new(1);
+            s.handle_line(&format!(
+                r#"{{"v":1,"id":1,"type":"hello","client":"t","protocol":{{"major":1,"minor":{minor}}}}}"#
+            ));
+            let h = s.handle_line(batch);
+            match runs {
+                true => assert!(
+                    matches!(h, Handled::Request(Request::RunBatch { .. })),
+                    "{h:?}"
+                ),
+                false => assert_eq!(reply_code(&h), Some(ErrorCode::BadRequest)),
+            }
+        }
     }
 
     #[test]

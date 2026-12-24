@@ -201,11 +201,7 @@ impl Recorder {
                 params.push(p);
             }
         }
-        let mode = if base.mode == ExecMode::Drive || made.mode == ExecMode::Drive {
-            ExecMode::Drive
-        } else {
-            ExecMode::Background
-        };
+        let mode = most([base.mode, made.mode]);
         let mut stats = base.stats.clone();
         stats.healed += 1;
         let p = Playbook {
@@ -336,11 +332,7 @@ impl Recorder {
             None => None,
         }
         .filter(|s| !s.app.trim().is_empty());
-        let mode = if self.batches.iter().any(|b| b.mode == ExecMode::Drive) {
-            ExecMode::Drive
-        } else {
-            ExecMode::Background
-        };
+        let mode = most(self.batches.iter().map(|b| b.mode));
         let secrets = secrets.iter().map(|s| (*s).to_string()).collect();
         Ok(Made {
             secrets,
@@ -556,6 +548,17 @@ pub(super) fn url_secrets(url: &str) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+/// The mode for steps that ran in `modes`: the one that may do the most.
+fn most(modes: impl IntoIterator<Item = ExecMode>) -> ExecMode {
+    let may = |m: &ExecMode| match m {
+        ExecMode::Drive => 2,
+        ExecMode::Auto => 1,
+        _ => 0,
+    };
+    let most = modes.into_iter().max_by_key(may);
+    most.unwrap_or_default()
 }
 
 fn now_unix() -> u64 {

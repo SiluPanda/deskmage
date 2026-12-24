@@ -354,6 +354,7 @@ mod tests {
                 frame: Rect::new(0.0, 0.0, 10.0, 10.0),
                 enabled: true,
                 focused: false,
+                selected: false,
                 secure: false,
                 parent: None,
             }],

@@ -17,6 +17,7 @@ fn element(i: usize, role: &str, label: &str) -> Element {
         frame: Rect::new(0.0, 0.0, 100.0, 20.0),
         enabled: true,
         focused: false,
+        selected: false,
         secure: false,
         parent: None,
         identity: 0,
@@ -118,6 +119,7 @@ fn the_prompt_is_the_one_the_model_was_trained_on() {
             enabled: e[4].as_bool().unwrap(),
             secure: e[5].as_bool().unwrap(),
             parent: e[6].as_u64().map(|p| u32::try_from(p).unwrap()),
+            selected: e[7].as_bool().unwrap(),
             ..element(i, e[0].as_str().unwrap(), e[1].as_str().unwrap())
         });
         let app = AppContext {

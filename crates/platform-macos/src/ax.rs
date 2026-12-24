@@ -67,6 +67,8 @@ struct ElementJson {
     h: f64,
     enabled: bool,
     focused: bool,
+    #[serde(default)]
+    selected: bool,
     secure: bool,
     parent: i64,
     #[serde(default)]
@@ -98,6 +100,7 @@ impl ElementJson {
             frame: self.frame(),
             enabled: self.enabled,
             focused: self.focused,
+            selected: self.selected,
             secure: self.secure,
             parent: u32::try_from(self.parent).ok(),
         }

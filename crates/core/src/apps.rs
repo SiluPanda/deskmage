@@ -32,30 +32,38 @@ const SAME: &[&[&str]] = &[
     &["System Monitor", "Task Manager", "Activity Monitor"],
 ];
 
-/// The names that `name` may stand for, likeliest first: the only app of
-/// `installed` with those words in its name ("Chrome"), then what other
-/// systems call it ("Finder").
+/// All the names of what comes with every system and is called `name` on
+/// one of them.
+fn all_names(name: &str) -> Option<&'static [&'static str]> {
+    let key = label_key(name);
+    let row = SAME
+        .iter()
+        .find(|names| names.iter().any(|n| label_key(n) == key));
+    row.copied()
+}
+
+/// Whether `name` is what some system calls an app that every system has.
+/// Another app with that word in its name is not the one: "Settings" is
+/// not "File Manager Settings".
+pub fn is_everywhere(name: &str) -> bool {
+    all_names(name).is_some()
+}
+
+/// The names that `name` may stand for, likeliest first: what other systems
+/// call it ("Finder"), or else the only app of `installed` with those words
+/// in its name ("Chrome").
 pub fn other_names(name: &str, installed: &[String]) -> Vec<String> {
     let key = label_key(name);
     if key.is_empty() {
         return Vec::new();
     }
-    let mut with_it = installed.iter().filter(|a| in_name(a, &key));
-    let only = with_it.next().filter(|_| with_it.next().is_none()).cloned();
-    let same = SAME
-        .iter()
-        .find(|names| names.iter().any(|n| label_key(n) == key))
-        .into_iter()
-        .flat_map(|names| names.iter())
-        .filter(|n| label_key(n) != key)
-        .map(|n| n.to_string());
-    let mut out: Vec<String> = Vec::new();
-    for n in only.into_iter().chain(same) {
-        if !out.contains(&n) {
-            out.push(n);
-        }
+    if let Some(names) = all_names(name) {
+        let others = names.iter().filter(|n| label_key(n) != key);
+        return others.map(|n| n.to_string()).collect();
     }
-    out
+    let mut with_it = installed.iter().filter(|a| in_name(a, &key));
+    let only = with_it.next().filter(|_| with_it.next().is_none());
+    only.cloned().into_iter().collect()
 }
 
 /// At most [`MAX_NAMED`] of `installed`: those that share a word with
@@ -104,9 +112,13 @@ mod tests {
         assert_eq!(other_names("notepad", &gnome)[0], "Text Editor");
         assert_eq!(other_names("TextEdit", &gnome)[0], "Text Editor");
         assert!(!other_names("Finder", &gnome).contains(&"Finder".to_string()));
-        // An app with the word in its name comes before.
         let kde = apps(&["Dolphin", "System Settings"]);
         assert_eq!(other_names("Settings", &kde)[0], "System Settings");
+        // An app that only has the word in its name is something else.
+        let xfce = apps(&["File Manager Settings", "Text Editor"]);
+        let names = other_names("Settings", &xfce);
+        assert!(!names.iter().any(|n| xfce.contains(n)), "{names:?}");
+        assert!(is_everywhere("settings") && !is_everywhere("File Manager Settings"));
         assert_eq!(other_names("Notes", &gnome), [""; 0], "no two names");
     }
 

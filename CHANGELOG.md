@@ -56,13 +56,23 @@ All notable changes to `deskmage` are documented in this file.
 - `open_app` finds an app by a part of its name ("Chrome") on macOS too, and by what another
   system calls it ("Finder" opens Files on Linux). On Linux it also takes what an app is
   ("file manager"). It works when no app is open. When there is no such app, the error names
-  the ones there are.
+  the ones there are. "Settings" means the system's, and not another app's settings.
 - Linux: planners are told which apps are open, as on macOS.
 - `--planner-prompt compact` shows less and says more. Behind an open dialog nothing is
   listed, nor are buttons that have no name and do nothing. A step after which the screen was
   the same is marked "nothing changed". After the second one on an icon or in a list, the
   model is told to double-click.
 - A task ends when the planner tries the same thing three times and nothing comes of it.
+- **A new mode, `auto`** (protocol 1.2), for `deskmage task` and the command bar: steps run in
+  the background, and the mouse is used only for what an app offers no other way for, such as
+  a drag, or opening a file in GNOME's file manager. deskmage waits until your hand has left
+  the mouse before it takes it, and gives it back after the step. A step that asks for your
+  approval is judged by what the click would land on.
+- Which row, file or tab is selected is told (`selected`), and selecting one counts as a
+  change on the screen.
+- Linux: pressing something that takes no press says so. It could run another of its actions
+  before: "pressing" a file in GTK 4 only scrolled to it. A toggle button in GTK 4 tells
+  whether it is down, and helpers without a window are not listed as open apps.
 - The approval card says in plain words why it asks ("This sends a message."), and always
   shows which app it is about, also when the text to be typed is long. Its letters are as
   large on Linux and Windows as on a Mac; they were a quarter smaller.

@@ -75,6 +75,7 @@ fn el(i: u32, role: Role, label: &str) -> Element {
         frame: Rect::new(0.0, f64::from(i) * 30.0, 100.0, 28.0),
         enabled: true,
         focused: false,
+        selected: false,
         secure: false,
         parent: None,
         identity: u64::from(i),
@@ -204,6 +205,34 @@ fn a_recorded_task_becomes_a_parameterized_playbook() {
     assert_eq!(p.stats.recorded_ms, Some(4_200));
     assert_eq!(p.version, 1);
     assert_eq!(p.steps[0].summary(), "click “Search” (search field)");
+}
+
+#[test]
+fn a_playbook_may_do_what_was_needed_to_record_it() {
+    use ExecMode::{Auto, Background, Drive};
+    for (modes, want) in [
+        (vec![Background, Background], Background),
+        (vec![Auto, Background], Auto),
+        (vec![Background, Drive, Auto], Drive),
+    ] {
+        let mut r = Recorder::new("open the list");
+        let before = screen(vec![el(0, Role::Button, "Open")]);
+        let after = screen(vec![
+            el(0, Role::Button, "Open"),
+            el(1, Role::Heading, "The list"),
+        ]);
+        for mode in modes {
+            let open = Action::Press {
+                target: Target::label("Open"),
+            };
+            let (mut b, res) = ran(vec![(open, Some(acted("button", "Open")))]);
+            b.mode = mode;
+            r.batch(&b, &res, Some(before.clone()), Some(after.clone()));
+        }
+        let p = r.finish("open-list").unwrap();
+        assert_eq!(p.mode, want);
+        p.validate().unwrap();
+    }
 }
 
 #[test]

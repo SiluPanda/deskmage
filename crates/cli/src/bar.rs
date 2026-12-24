@@ -258,7 +258,7 @@ impl Bar {
     async fn instant(&self, text: &str, rule: &str, actions: &[Action], stop: &TaskStop) {
         let batch = Batch {
             id: Some(format!("bar-{rule}")),
-            mode: ExecMode::Background,
+            mode: ExecMode::Auto,
             actions: actions.to_vec(),
         };
         let result = self

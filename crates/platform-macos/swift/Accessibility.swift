@@ -147,8 +147,10 @@ private func nonEmpty(_ s: String?) -> String? {
 
 private let batchAttrs = [
     "AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXPosition", "AXSize",
-    "AXEnabled", "AXFocused", "AXHelp", "AXPlaceholderValue", "AXChildren",
+    "AXEnabled", "AXFocused", "AXHelp", "AXPlaceholderValue", "AXChildren", "AXSelected",
 ]
+
+private let menuRoles: Set<String> = ["AXMenu", "AXMenuItem", "AXMenuBar", "AXMenuBarItem"]
 
 /// Roles whose AXValue is worth reading (and is not a secret).
 private let valueRoles: Set<String> = [
@@ -198,6 +200,7 @@ private struct Info {
     var frame = CGRect.zero
     var enabled = true
     var focused = false
+    var selected = false
     var children: [AXUIElement] = []
 
     var secure: Bool { role == "AXSecureTextField" || subrole == "AXSecureTextField" }
@@ -216,6 +219,8 @@ private func readInfo(_ el: AXUIElement) -> (Info?, AXError) {
     i.enabled = asBool(v[6]) ?? true
     i.focused = asBool(v[7]) ?? false
     i.children = asElements(v[10])
+    // In a menu it is only the item under the pointer.
+    i.selected = !menuRoles.contains(i.role) && asBool(v[11]) ?? false
     // Secure fields: never ask for the value.
     if !i.secure, valueRoles.contains(i.role), let raw = asString(copyAttr(el, "AXValue")) {
         i.value = clip(raw, maxValueChars)
@@ -248,6 +253,7 @@ private func writeElement(
     w.field("h", Double(i.frame.height))
     w.field("enabled", i.enabled)
     w.field("focused", i.focused)
+    if i.selected { w.field("selected", true) }
     w.field("secure", i.secure)
     w.field("parent", Int64(parent ?? -1))
 }

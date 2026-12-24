@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
+use deskmage_core::apps::is_everywhere;
 use deskmage_core::firewall::normalize::label_key;
 use deskmage_core::snapshot::label_matches;
 
@@ -211,10 +212,19 @@ impl Installed {
             .or_else(|| by(&|a| a.program.as_deref()))
             .or_else(|| self.only(|a| a.kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case(q))))
             .or_else(|| {
-                let q = label_key(q);
-                self.only(|a| !q.is_empty() && label_matches(&label_key(&a.name), &q, false))
+                let key = label_key(q);
+                let part = |a: &DesktopApp| {
+                    !key.is_empty() && label_matches(&label_key(&a.name), &key, false)
+                };
+                // Of what every system has, "File Manager Settings" is no
+                // "Settings".
+                let other = is_everywhere(q);
+                self.only(|a| part(a) && !other).or_else(|| {
+                    let known_by =
+                        |a: &DesktopApp| a.keywords.iter().any(|k| k.eq_ignore_ascii_case(q));
+                    self.only(|a| known_by(a) && !(part(a) && other))
+                })
             })
-            .or_else(|| self.only(|a| a.keywords.iter().any(|k| k.eq_ignore_ascii_case(q))))
     }
 
     /// The names of those in the desktop's menus, in alphabetical order.
@@ -431,6 +441,19 @@ mod tests {
         assert_eq!(found("write"), None, "which of them?");
         assert_eq!(found("book"), None);
         assert_eq!(apps.names(), ["Contacts", "gedit", "Text Editor"]);
+    }
+
+    #[test]
+    fn an_apps_own_settings_are_not_the_settings() {
+        let thunar = (
+            "a",
+            "thunar-settings.desktop",
+            "Name=File Manager Settings\nKeywords=settings;thunar;",
+        );
+        let apps = installed("settings", &[thunar]);
+        assert!(apps.find("Settings").is_none());
+        assert!(apps.find("File Manager Settings").is_some());
+        assert!(apps.find("Manager Settings").is_some());
     }
 
     #[test]

@@ -648,6 +648,7 @@ impl CdpAccessibility {
                 frame: vp.to_global(rect),
                 enabled: !node.prop_true("disabled"),
                 focused: node.prop_true("focused"),
+                selected: node.prop_true("selected"),
                 secure,
                 parent: parent_index,
             });
@@ -1276,6 +1277,13 @@ mod tests {
         }));
         assert_eq!(value_of(&cb, false).as_deref(), Some("false"));
         assert_eq!(role_of(&cb, false), Role::CheckBox);
+        let tab = node(json!({
+            "nodeId": "6", "role": {"value": "tab"}, "name": {"value": "Month"},
+            "properties": [{"name": "selected", "value": {"type": "booleanOrUndefined", "value": true}}],
+            "backendDOMNodeId": 6
+        }));
+        assert_eq!(role_of(&tab, false), Role::Tab);
+        assert!(tab.prop_true("selected") && !cb.prop_true("selected"));
         assert!(
             node(json!({"nodeId": "7", "role": {"value": "generic"}, "name": {"value": ""}}))
                 .is_noise()

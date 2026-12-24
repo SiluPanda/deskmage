@@ -207,6 +207,13 @@ pub trait PlatformAccessibility: Send + Sync {
     /// Perform a semantic operation on an element.
     fn perform(&self, handle: NativeHandle, op: ElementOp) -> PlatformFuture<'_, ()>;
 
+    /// Whether the element offers `op`: asked before a step that could also
+    /// be done with the pointer. A backend that cannot say so beforehand
+    /// says yes, and [`Self::perform`] is `Unsupported` then.
+    fn offers<'a>(&'a self, _handle: NativeHandle, _op: &'a ElementOp) -> PlatformFuture<'a, bool> {
+        Box::pin(async { Ok(true) })
+    }
+
     /// The focused element of the frontmost app, if any.
     fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>>;
 

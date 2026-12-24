@@ -131,13 +131,14 @@ pub const NO_SCROLL: f64 = -1.0;
 
 /// The properties a snapshot caches for every element, in one round trip.
 /// No value among them: see the module's header.
-pub const WALKED: [i32; 16] = [
+pub const WALKED: [i32; 17] = [
     property::RUNTIME_ID,
     property::BOUNDING_RECTANGLE,
     property::PROCESS_ID,
     property::CONTROL_TYPE,
     property::NAME,
     property::HAS_KEYBOARD_FOCUS,
+    property::SELECTION_ITEM_IS_SELECTED,
     property::IS_ENABLED,
     property::IS_PASSWORD,
     property::IS_OFFSCREEN,

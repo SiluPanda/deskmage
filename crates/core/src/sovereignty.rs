@@ -317,7 +317,8 @@ const REST: Duration = Duration::from_millis(300);
 pub struct YieldControl {
     yielded: AtomicBool,
     resumed: Notify,
-    /// Since the user said to go on: when the mouse was last used.
+    /// When the user last used the mouse: before the agent took it, or
+    /// since they said to go on.
     hand: Mutex<Option<tokio::time::Instant>>,
 }
 
@@ -341,14 +342,20 @@ impl YieldControl {
         self.hand.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// When the hand that said to go on will have rested, if not yet.
+    /// The user uses the mouse, which is not the agent's now.
+    fn used(&self) {
+        *self.hand() = Some(tokio::time::Instant::now());
+    }
+
+    /// When the user's hand will have rested, if not yet.
     fn rests_at(&self) -> Option<tokio::time::Instant> {
         let at = (*self.hand())? + REST;
         (at > tokio::time::Instant::now()).then_some(at)
     }
 
-    /// The user uses the mouse: is it the hand that just said to go on?
-    /// Then it has yet to rest from now on.
+    /// The user uses the mouse, which the agent is about to use: is it a
+    /// hand that had it before, or that just said to go on? Then it has yet
+    /// to rest from now on.
     fn still_leaving(&self) -> bool {
         let leaving = self.rests_at().is_some();
         *self.hand() = leaving.then(tokio::time::Instant::now);
@@ -436,6 +443,15 @@ impl HumanSovereignty {
             // Keep the detector warm but never yield when we are not driving
             // the pointer (background mode needs no handover).
             self.mouse.on_event(ev);
+            let key = matches!(
+                ev.kind,
+                RawInputKind::KeyDown { .. }
+                    | RawInputKind::KeyUp { .. }
+                    | RawInputKind::FlagsChanged
+            );
+            if !ev.synthetic && !key {
+                self.yield_ctl.used();
+            }
             return None;
         }
         let clicked = self.cfg.yield_on_click && matches!(ev.kind, RawInputKind::MouseDown { .. });
@@ -858,6 +874,7 @@ mod tests {
         hs.on_event(&mv(0.0, 0.0, 0));
         assert!(hs.on_event(&mv(100.0, 0.0, 20)).is_none());
         assert!(!y.is_yielded());
+        tokio::time::advance(REST).await;
         p.store(true, Ordering::SeqCst);
         hs.on_event(&mv(0.0, 0.0, 1000));
         assert!(matches!(
@@ -930,6 +947,35 @@ mod tests {
         hs.on_event(&mv(0.0, 0.0, 9_000));
         assert!(hs.on_event(&mv(100.0, 0.0, 9_020)).is_some());
         assert!(y.is_yielded());
+    }
+
+    /// The agent does not take the mouse out of a moving hand: it waits
+    /// until the mouse has been left alone.
+    #[tokio::test(start_paused = true)]
+    async fn the_mouse_is_taken_only_once_it_rests() {
+        let (_rec, _input, kill, y, p) = rig();
+        p.store(false, Ordering::SeqCst);
+        let mut hs =
+            HumanSovereignty::new(SovereigntyConfig::default(), kill, y.clone(), p.clone());
+        // Keys are not the mouse.
+        hs.on_event(&key(Key::Char('a'), 0, false));
+        assert!(y.is_free());
+        hs.on_event(&mv(0.0, 0.0, 0));
+        assert!(!y.is_free());
+        // The agent needs it now, and the user goes on.
+        p.store(true, Ordering::SeqCst);
+        let y2 = y.clone();
+        let taken = tokio::spawn(async move { y2.wait_resumed().await });
+        for i in 1..=5u32 {
+            tokio::time::advance(Duration::from_millis(100)).await;
+            let at = u64::from(i) * 100;
+            assert!(hs.on_event(&mv(f64::from(i) * 60.0, 0.0, at)).is_none());
+            tokio::task::yield_now().await;
+            assert!(!y.is_yielded() && !taken.is_finished());
+        }
+        tokio::time::advance(REST).await;
+        taken.await.unwrap();
+        assert!(y.is_free());
     }
 
     proptest! {

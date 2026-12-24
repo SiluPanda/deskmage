@@ -289,6 +289,14 @@ fn names_from_text(r: u32) -> bool {
     )
 }
 
+/// What a menu is made of: selected there is what the pointer is on.
+fn in_menu(r: u32) -> bool {
+    matches!(
+        r,
+        role::MENU | role::MENU_ITEM | role::CHECK_MENU_ITEM | role::RADIO_MENU_ITEM
+    )
+}
+
 /// Roles whose text is their value.
 fn text_valued(r: u32) -> bool {
     matches!(
@@ -318,7 +326,8 @@ async fn read_value(conn: &Connection, obj: &ObjRef, info: &NodeInfo) -> Option<
             | role::RADIO_MENU_ITEM
     ) {
         return Some(
-            if info.states.has(state::CHECKED) {
+            // GTK 4 calls a toggle button that is down pressed.
+            if info.states.has(state::CHECKED) || info.states.has(state::PRESSED) {
                 "1"
             } else {
                 "0"
@@ -805,15 +814,39 @@ async fn active_window(
     Ok(Some((w, info)))
 }
 
-/// The best action to press with among an object's action names.
+/// The best action to press with among an object's action names. `None`:
+/// it offers other things only, as GTK 4's widgets do: a file in a list
+/// scrolls to itself, and a label copies its text.
 pub fn press_action(names: &[&str]) -> Option<usize> {
     const PREFERRED: &[&str] = &[
-        "click", "press", "activate", "toggle", "jump", "open", "invoke", "select",
+        "click", "press", "activate", "toggle", "jump", "open", "invoke", "select", "switch",
+        "check", "uncheck", "expand", "collapse",
     ];
+    const OTHER: &[&str] = &[
+        "decrease",
+        "decrement",
+        "edit",
+        "expand or contract",
+        "increase",
+        "increment",
+        "menu",
+        "nextpage",
+        "popup",
+        "previouspage",
+        "release",
+        "scrolldown",
+        "scrollleft",
+        "scrollright",
+        "scrollup",
+        "setfocus",
+        "show menu",
+        "showmenu",
+    ];
+    let other = |n: &str| n.contains('.') || OTHER.iter().any(|o| n.eq_ignore_ascii_case(o));
     PREFERRED
         .iter()
         .find_map(|want| names.iter().position(|n| n.eq_ignore_ascii_case(want)))
-        .or((!names.is_empty()).then_some(0))
+        .or_else(|| names.iter().position(|n| !other(n)))
 }
 
 /// The action that opens an object as a double-click does, if it names one.
@@ -832,6 +865,34 @@ fn named_action(names: &[&str], wanted: &[&str]) -> Option<usize> {
         .find_map(|w| names.iter().position(|n| n.eq_ignore_ascii_case(w)))
 }
 
+/// The names of the actions an object offers.
+async fn action_names(conn: &Connection, obj: &ObjRef) -> PlatformResult<Vec<String>> {
+    let actions: Vec<(String, String, String)> =
+        call(conn, &obj.bus, &obj.path, ACTION, "GetActions", &()).await?;
+    Ok(actions.into_iter().map(|a| a.0).collect())
+}
+
+/// Which of the actions `names` does `op`.
+fn action_for(op: &ElementOp, names: &[String]) -> Option<usize> {
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    match op {
+        ElementOp::Open => open_action(&names),
+        ElementOp::ShowMenu => menu_action(&names),
+        _ => press_action(&names),
+    }
+}
+
+/// Whether `obj` offers `op`, as far as can be told without doing it.
+pub async fn offers(conn: &Connection, obj: &ObjRef, op: &ElementOp) -> PlatformResult<bool> {
+    if !matches!(op, ElementOp::Press | ElementOp::Open | ElementOp::ShowMenu) {
+        return Ok(true);
+    }
+    if !read_node(conn, obj, false).await?.has(ACTION) {
+        return Ok(false);
+    }
+    Ok(action_for(op, &action_names(conn, obj).await?).is_some())
+}
+
 /// Do `op` to `obj`.
 pub async fn perform(conn: &Connection, obj: &ObjRef, op: ElementOp) -> PlatformResult<()> {
     let info = read_node(conn, obj, false).await?;
@@ -841,24 +902,20 @@ pub async fn perform(conn: &Connection, obj: &ObjRef, op: ElementOp) -> Platform
         ElementOp::Press | ElementOp::Open | ElementOp::ShowMenu => {
             if !info.has(ACTION) {
                 return Err(PlatformError::unsupported(
-                    "this element has no AT-SPI action; it is clicked with the pointer",
+                    "this element has no AT-SPI action; it is clicked in auto or drive mode",
                 ));
             }
-            let actions: Vec<(String, String, String)> =
-                call(conn, b, p, ACTION, "GetActions", &()).await?;
-            let names: Vec<&str> = actions.iter().map(|a| a.0.as_str()).collect();
-            let (i, none) = match op {
-                ElementOp::Open => (
-                    open_action(&names),
-                    "this element cannot be opened; it is double-clicked in drive mode",
-                ),
-                ElementOp::ShowMenu => (
-                    menu_action(&names),
-                    "this element shows no menu; it is right-clicked in drive mode",
-                ),
-                _ => (press_action(&names), "this element offers no actions"),
+            let names = action_names(conn, obj).await?;
+            let none = match op {
+                ElementOp::Open => {
+                    "this element cannot be opened; it is double-clicked in auto or drive mode"
+                }
+                ElementOp::ShowMenu => {
+                    "this element shows no menu; it is right-clicked in auto or drive mode"
+                }
+                _ => "this element cannot be pressed; it is clicked in auto or drive mode",
             };
-            let i = i.ok_or_else(|| PlatformError::unsupported(none))?;
+            let i = action_for(&op, &names).ok_or_else(|| PlatformError::unsupported(none))?;
             let done: bool = call(conn, b, p, ACTION, "DoAction", &(i as i32,)).await?;
             done.then_some(())
                 .ok_or_else(|| refused(&format!("do {:?}", names[i])))
@@ -1422,6 +1479,7 @@ impl Inner {
                 frame: w.info.extents.unwrap_or_default(),
                 enabled: w.info.states.enabled(),
                 focused: w.info.states.focused(),
+                selected: w.info.states.selected() && !in_menu(w.info.role),
                 secure: w.info.secure(),
                 parent: w.parent,
             })
@@ -1976,6 +2034,16 @@ impl PlatformAccessibility for LinuxAccessibility {
                     in_scope(&inner, &conn, &obj, scope).await?;
                     perform(&conn, &obj, op).await
                 })
+                .await
+        })
+    }
+
+    fn offers<'a>(&'a self, handle: NativeHandle, op: &'a ElementOp) -> PlatformFuture<'a, bool> {
+        Box::pin(async move {
+            let obj = self.object(handle)?;
+            let (inner, op) = (self.inner.clone(), op.clone());
+            self.bus
+                .run(async move { offers(&inner.conn().await?, &obj, &op).await })
                 .await
         })
     }

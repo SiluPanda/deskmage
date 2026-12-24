@@ -59,7 +59,8 @@ enum Cmd {
     /// Validate a batch or planner output (file, or stdin) without running it.
     Check {
         file: Option<PathBuf>,
-        /// Override the batch's mode: background, drive, guide or dry-run.
+        /// Override the batch's mode: background, auto, drive, guide or
+        /// dry-run.
         #[arg(long)]
         mode: Option<String>,
     },
@@ -97,7 +98,7 @@ enum Cmd {
         /// The dialog's default button, which Return presses.
         #[arg(long, value_name = "LABEL")]
         default_button: Option<String>,
-        /// Execution mode: background, drive, guide or dry-run.
+        /// Execution mode: background, auto, drive, guide or dry-run.
         #[arg(long, default_value = "background")]
         mode: String,
         /// For a `tool` action: the workspace folder its paths are in
@@ -157,7 +158,7 @@ enum Cmd {
         /// A voice the service offers, for the agent.
         #[arg(long)]
         voice: Option<String>,
-        /// How the agent acts: drive, background, guide or dry-run.
+        /// How the agent acts: drive, auto, background, guide or dry-run.
         #[arg(long, default_value = "drive")]
         mode: String,
         /// Also stream the screen to the model, about a frame a second.
@@ -244,7 +245,9 @@ struct TaskArgs {
     /// Run against the built-in simulated desktop.
     #[arg(long)]
     sim: bool,
-    /// How the planner's batches run: background (the default) or drive.
+    /// How the planner's batches run: auto (the default: in the background,
+    /// with the pointer only where an app offers no other way), background
+    /// (never with the pointer) or drive (always).
     #[arg(long)]
     mode: Option<String>,
     /// Keep a clean planner run as a playbook, named NAME or after the
@@ -1546,7 +1549,7 @@ fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
         .as_deref()
         .map(parse_mode)
         .transpose()?
-        .unwrap_or_default();
+        .unwrap_or(TaskConfig::default().mode);
     let planner = t.planner.planner(t.grounder.llama_server.as_ref())?;
     let advisor = t.planner.advisor()?;
     let grounding = t.grounder.open()?;

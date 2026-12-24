@@ -180,6 +180,28 @@ fn quiet(r: &Role) -> bool {
     matches!(r, Role::StaticText | Role::Image | Role::Cell | Role::Group)
 }
 
+/// Whether `e` is the chosen one among its like. macOS gives that as the
+/// value of a tab.
+fn chosen(e: &Element) -> bool {
+    e.selected || (e.role == Role::Tab && matches!(e.value.as_deref(), Some("1" | "true")))
+}
+
+/// The value of `e` in the words of the prompt: a page says "true" where an
+/// app says "1", and of a tab it is told whether it is chosen.
+fn value_of(e: &Element) -> Option<&str> {
+    let value = e.value.as_deref()?;
+    let on = match value {
+        "1" | "true" => "1",
+        "0" | "false" => "0",
+        _ => return Some(value),
+    };
+    match e.role {
+        Role::Tab => None,
+        Role::CheckBox | Role::RadioButton | Role::MenuItem => Some(on),
+        _ => Some(value),
+    }
+}
+
 /// `i` and the elements around it, from the inside out.
 fn upward(elements: &[Element], i: usize) -> impl Iterator<Item = usize> + '_ {
     std::iter::successors(Some(i), |&i| {
@@ -257,9 +279,7 @@ fn screen_lines(elements: &[Element], task: &str, title: &str) -> Vec<String> {
         let label = labels[i].clone();
         let secure = e.is_secure();
         let act = interactive(&e.role);
-        let value = e
-            .value
-            .as_deref()
+        let value = value_of(e)
             .filter(|_| !secure)
             // A text whose value is what its label already says.
             .filter(|v| e.role != Role::StaticText || one_line(v, MAX_TEXT) != label)
@@ -268,7 +288,13 @@ fn screen_lines(elements: &[Element], task: &str, title: &str) -> Vec<String> {
         if label.is_empty() && blank && !(act && (e.enabled || e.focused)) {
             continue;
         }
-        let flags = e.focused || !e.enabled || secure;
+        // A chosen file is often one element in another.
+        let is_chosen = chosen(e);
+        let chosen_here = is_chosen
+            && !upward(elements, i)
+                .skip(1)
+                .any(|a| chosen(&elements[a]) && labels[a] == label);
+        let flags = e.focused || !e.enabled || secure || chosen_here;
         if label.is_empty() && blank && !e.focused && !e.role.is_text_input() {
             nameless += 1;
             if nameless > MAX_NAMELESS {
@@ -292,6 +318,9 @@ fn screen_lines(elements: &[Element], task: &str, title: &str) -> Vec<String> {
         }
         if e.focused {
             line.push_str(" focused");
+        }
+        if is_chosen {
+            line.push_str(" selected");
         }
         if !e.enabled {
             line.push_str(" disabled");

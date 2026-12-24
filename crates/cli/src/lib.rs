@@ -71,17 +71,19 @@ pub fn store_key_command(account: &str) -> String {
     format!("(no keychain here; {KEYCHAIN_SERVICE} / {account} cannot be stored)")
 }
 
-/// Parse an execution mode name (`background`, `drive`, `guide`, `dry_run`
-/// or `dry-run`).
+/// Parse an execution mode name (`background`, `auto`, `drive`, `guide`,
+/// `dry_run` or `dry-run`).
 pub fn parse_mode(s: &str) -> Result<ExecMode, String> {
-    serde_json::from_value(serde_json::Value::String(s.replace('-', "_")))
-        .map_err(|_| format!("unknown mode {s:?} (expected background, drive, guide or dry-run)"))
+    serde_json::from_value(serde_json::Value::String(s.replace('-', "_"))).map_err(|_| {
+        format!("unknown mode {s:?} (expected background, auto, drive, guide or dry-run)")
+    })
 }
 
 pub fn mode_name(m: ExecMode) -> &'static str {
     match m {
         ExecMode::Background => "background",
         ExecMode::Drive => "drive",
+        ExecMode::Auto => "auto",
         ExecMode::Guide => "guide",
         ExecMode::DryRun => "dry-run",
     }

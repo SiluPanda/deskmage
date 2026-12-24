@@ -69,7 +69,7 @@ deskmage demo
 > **Highlighted Guidelines for Driving `deskmage` Well** *(full copy-paste guide + troubleshooting in [docs/AGENTS.md](docs/AGENTS.md))*:
 > - **Observe first, act by `ref` (`s12:4`):** Never guess coordinates or reuse stale refs after UI changes.
 > - **Stream micro-batches (1–64 steps) with event-driven `wait_for` / `expect`:** Zero blind sleeps, 10–28 ms per batch instead of 600+ ms per LLM click.
-> - **Keep `mode: "background"` by default & use Shadow Tools (`--workspace`):** Semantic AX/DevTools control leaves your mouse free; workspace-jailed file/CSV/JSON tools run 9× faster with atomic undo.
+> - **Keep `mode: "background"` by default & use Shadow Tools (`--workspace`):** Semantic AX/DevTools control leaves your mouse free (`auto` borrows it only for the steps an app offers no other way for); workspace-jailed file/CSV/JSON tools run 9× faster with atomic undo.
 > - **Respect `Red` blocks & human sovereignty:** `Red` steps pause for a physical human click; moving the physical mouse pauses `drive` mode; `Esc×2` aborts immediately (`0.29 ms p90` modifier release).
 
 👉 **See [docs/AGENTS.md](docs/AGENTS.md)** for complete per-client config snippets, MCP tool schemas (`observe`, `run_batch`, `guide_highlight`), raw socket examples, and troubleshooting.

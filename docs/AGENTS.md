@@ -195,7 +195,7 @@ Any client speaking MCP stdio (`2026-07-28`, `2025-11-25`, `2025-06-18`, or `202
 | Tool | Purpose | Key Guarantees |
 |---|---|---|
 | `observe` | Returns a compact semantic snapshot of the frontmost app (and attached Chrome tab) with snapshot-bound refs like `s12:4`, roles, labels, values, and frames. | Secure/password/OTP/card field values are **never** returned. Each `observe` bumps the snapshot generation; stale refs from prior screens are refused rather than guessed. |
-| `run_batch` | Executes **1–64 UI or Shadow Tool actions** in a single round trip with per-step progress notifications (`background`, `drive`, `guide`, or `dry_run` modes). | Every step passes the Rust Risk Firewall before running. Cancelling the MCP call immediately aborts the active batch on the daemon. |
+| `run_batch` | Executes **1–64 UI or Shadow Tool actions** in a single round trip with per-step progress notifications (`background`, `auto`, `drive`, `guide`, or `dry_run` modes). | Every step passes the Rust Risk Firewall before running. Cancelling the MCP call immediately aborts the active batch on the daemon. |
 | `guide_highlight` | Draws a non-intrusive visual ring + optional label over a target element without clicking, typing, or mutating anything. | Strictly read-only guidance for human-in-the-loop walkthroughs. |
 
 ---
@@ -209,7 +209,7 @@ Copy or adapt these guidelines into your agent's system prompt, `CLAUDE.md`, `AG
 > 1. **Observe first, target by `ref` (`s<gen>:<idx>`), never guess coordinates.** Every `observe` returns fresh snapshot-bound tokens. If the UI changes, call `observe` again rather than reusing stale refs or clicking remembered screen points.
 > 2. **Stream micro-batches, not single-click ping-pong.** Chain deterministic UI steps (`set_value` → `press` → `wait_for` / `expect`) into a single `run_batch` (1–64 actions). One batch takes ~13–28 ms instead of 600+ ms per LLM round trip.
 > 3. **Use event-driven `wait_for` / `expect` — never blind sleeps.** Wait on `{"ax_changed": true}`, `{"title_contains": "..."}`, `{"element_exists": {"label": "..."}}`, or `{"frame_diff_pct": 1.5}` with bounded `timeout_ms`.
-> 4. **Keep `mode: "background"` (the default) whenever possible.** Background mode uses native Accessibility (`AXPress` / `AXSetValue`) and Chrome DevTools without hijacking the user's mouse cursor. Double-clicks (`count: 2`) and right-clicks work there too. Escalate to `mode: "drive"` only for unlabeled canvases, custom toolkits, or drag-and-drop.
+> 4. **Keep `mode: "background"` (the default) whenever possible.** Background mode uses native Accessibility (`AXPress` / `AXSetValue`) and Chrome DevTools without hijacking the user's mouse cursor. Double-clicks (`count: 2`) and right-clicks work there too. Where an app offers no other way (a drag, or files in GTK 4 apps), use `mode: "auto"`: it borrows the mouse for that step only. Escalate to `mode: "drive"` only for unlabeled canvases and custom toolkits.
 > 5. **Use Shadow Tools for workspace files & data (`op: "tool"`).** When the daemon is started with `--workspace <dir>`, batch file edits (`replace_text`, `write_file`, `csv_query`, `json_query`, `rename_batch`, `undo`) execute 9× faster than GUI clicks, stay confined to the workspace, and support crash-safe atomic undo.
 > 6. **Never attempt to work around a `Red` denial.** `Red` actions (sending messages/emails, deleting files, paying, running shell commands, typing into terminals or credential fields) wait for a physical human click on the review card. If the human declines, stop and ask the user how to proceed.
 
@@ -223,7 +223,7 @@ Copy or adapt these guidelines into your agent's system prompt, `CLAUDE.md`, `AG
 
 > [!CAUTION]
 > **Human Sovereignty Always Wins:**
-> - **Move the physical mouse** while an agent is in `drive` mode → `deskmage` immediately yields and pauses.
+> - **Move the physical mouse** while an agent has the pointer (`drive` mode, or a step in `auto` mode that needs it) → `deskmage` immediately yields and pauses.
 > - **Press `Esc` twice (`Esc×2`)** → synchronous hardware kill switch aborts any running batch (including active `shell` subprocess trees and grounder calls) and releases every held key/modifier in `< 0.3 ms` (`p90` on Apple M4). Input stays fused until a human explicitly re-arms.
 
 ---
@@ -235,7 +235,7 @@ Copy or adapt these guidelines into your agent's system prompt, `CLAUDE.md`, `AG
 Connect directly to the user-private Unix domain socket (`$XDG_RUNTIME_DIR/deskmage/daemon.sock`, fallback `$TMPDIR/deskmage-<uid>/daemon.sock` or `/tmp/deskmage-<uid>/daemon.sock`) or Windows Named Pipe (`\\.\pipe\deskmage-<SID>`) and exchange UTF-8 newline-delimited JSON:
 
 ```json
-{"v":1,"id":1,"type":"hello","client":"my-custom-agent","protocol":{"major":1,"minor":1}}
+{"v":1,"id":1,"type":"hello","client":"my-custom-agent","protocol":{"major":1,"minor":2}}
 {"v":1,"id":2,"type":"observe"}
 {"v":1,"id":3,"type":"run_batch","mode":"background","actions":[{"op":"press","target":{"ref":"s1:4","label":"New Note"}},{"op":"wait_for","any":[{"ax_changed":true}],"timeout_ms":1500}]}
 ```

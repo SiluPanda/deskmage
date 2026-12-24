@@ -733,6 +733,19 @@ fn the_press_action_is_the_toolkits_click() {
 }
 
 #[test]
+fn what_a_widget_does_to_itself_is_no_press() {
+    // A file and a label in GTK 4.
+    assert_eq!(press_action(&["listitem.scroll-to"]), None);
+    assert_eq!(
+        press_action(&["clipboard.copy", "selection.delete", "menu.popup"]),
+        None
+    );
+    // A list in Qt.
+    assert_eq!(press_action(&["SetFocus", "ShowMenu", "ScrollDown"]), None);
+    assert_eq!(press_action(&["SetFocus", "Custom"]), Some(1));
+}
+
+#[test]
 fn opening_and_menus_use_only_actions_that_say_so() {
     assert_eq!(open_action(&["click", "Activate"]), Some(1));
     assert_eq!(open_action(&["click", "custom"]), None);
@@ -931,6 +944,46 @@ async fn a_gtk4_apps_controls_are_where_its_window_is() {
     assert_eq!(find(s, "7").frame, Rect::default());
     let live = ax.read_live(find(s, "7").handle).await.unwrap();
     assert_eq!(live.frame, Rect::default());
+}
+
+/// What GTK 4 says of a calendar's views, a file and a button that is down.
+#[tokio::test]
+async fn what_is_selected_or_down_is_told_and_what_a_file_offers() {
+    let (mut d, windows) = calculator();
+    let mut add = |n: u32, node: Node| {
+        let y = 60 + 40 * (n - 40) as i32;
+        d.add(CALCULATOR, &p(n), &p(2), node.at(0, y, 360, 30));
+    };
+    add(40, Node::new(role::PAGE_TAB, "Week").actions(&["click"]));
+    let month = Node::new(role::PAGE_TAB, "Month").actions(&["click"]);
+    add(41, month.state(state::PRESSED).state(state::SELECTED));
+    let file = Node::new(role::TABLE_CELL, "Trip.txt").actions(&["listitem.scroll-to"]);
+    add(42, file.state(state::SELECTED));
+    let bold = Node::new(role::TOGGLE_BUTTON, "Bold").actions(&["click"]);
+    add(43, bold.state(state::PRESSED));
+    let screen = Arc::new(Screen::with(windows));
+    let (ax, _server) = backend_on(&d.shared(), None, Some(screen));
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let told = |label| {
+        let e = find(s, label);
+        (e.selected, e.value.as_deref())
+    };
+    assert_eq!(told("Week"), (false, None));
+    assert_eq!(told("Month"), (true, None));
+    assert_eq!(told("Trip.txt"), (true, None));
+    assert_eq!(told("Bold"), (false, Some("1")));
+
+    // The file is clicked: pressing it does nothing, and it says so.
+    let file = find(s, "Trip.txt").handle;
+    for op in [ElementOp::Press, ElementOp::Open, ElementOp::ShowMenu] {
+        assert!(!ax.offers(file, &op).await.unwrap(), "{op:?}");
+        let err = ax.perform(file, op).await.unwrap_err();
+        assert!(matches!(err, PlatformError::Unsupported(_)), "{err:?}");
+    }
+    let week = find(s, "Week").handle;
+    assert!(ax.offers(week, &ElementOp::Press).await.unwrap());
+    assert!(!ax.offers(week, &ElementOp::Open).await.unwrap());
+    ax.perform(week, ElementOp::Press).await.unwrap();
 }
 
 /// A form of three rows, each a caption and its field.

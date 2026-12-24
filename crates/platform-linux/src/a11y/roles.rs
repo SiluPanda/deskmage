@@ -108,6 +108,7 @@ pub mod state {
     pub const ICONIFIED: u32 = 15;
     pub const MODAL: u32 = 16;
     pub const MULTI_LINE: u32 = 17;
+    pub const PRESSED: u32 = 20;
     pub const SELECTED: u32 = 23;
     pub const SENSITIVE: u32 = 24;
     pub const SHOWING: u32 = 25;
@@ -156,6 +157,11 @@ impl States {
 
     pub fn focused(self) -> bool {
         self.has(state::FOCUSED)
+    }
+
+    /// The one that is selected, of several in a list, say.
+    pub fn selected(self) -> bool {
+        self.has(state::SELECTED)
     }
 }
 

@@ -64,7 +64,8 @@ const SAME_PLAN: u32 = 3;
 /// How a task runs.
 #[derive(Clone, Debug)]
 pub struct TaskConfig {
-    /// How the planner's batches run.
+    /// How the planner's batches run: in the background, with the pointer
+    /// only where an app offers no other way, unless told otherwise.
     pub mode: ExecMode,
     /// Planner turns before the task is given up.
     pub max_turns: u32,
@@ -85,7 +86,7 @@ pub struct TaskConfig {
 impl Default for TaskConfig {
     fn default() -> Self {
         TaskConfig {
-            mode: ExecMode::Background,
+            mode: ExecMode::Auto,
             max_turns: 12,
             max_tokens: 4096,
             screenshots: Some(JpegOptions::default()),

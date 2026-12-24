@@ -749,7 +749,14 @@ impl BatchCancel {
 /// Per-batch state.
 struct Run {
     id: String,
+    /// How the current step runs.
     mode: ExecMode,
+    /// The batch is in Auto mode: each step in the background, or else with
+    /// the pointer.
+    auto: bool,
+    /// The current step did nothing yet and is to start over with the
+    /// pointer.
+    by_pointer: bool,
     /// Cancelled by this batch's [`BatchCancel`] or by the kill switch.
     cancel: CancellationToken,
     abort: BatchCancel,
@@ -2821,7 +2828,8 @@ impl Engine {
                 Action::Press { .. } => {
                     let t = target.expect("press has a target");
                     activatable_check(t)?;
-                    self.perform(t, ElementOp::Press).await?;
+                    let op = asks_for(action, run.mode, t).expect("a press asks for one");
+                    self.perform(t, op).await?;
                     Ok(None)
                 }
                 Action::Focus { .. } => {
@@ -2832,7 +2840,6 @@ impl Engine {
                 Action::FocusOrClick { .. } => {
                     let t = target.expect("focus_or_click has a target");
                     activatable_check(t)?;
-                    let text = t.live.as_ref().is_some_and(|l| l.role.is_text_input());
                     if drive && t.live.is_none() {
                         self.input.click(
                             t.point,
@@ -2842,15 +2849,8 @@ impl Engine {
                             KeyDest::Hid,
                         )?;
                     } else {
-                        self.perform(
-                            t,
-                            if text {
-                                ElementOp::Focus
-                            } else {
-                                ElementOp::Press
-                            },
-                        )
-                        .await?;
+                        let op = asks_for(action, run.mode, t).expect("it asks for one");
+                        self.perform(t, op).await?;
                     }
                     Ok(None)
                 }
@@ -2862,18 +2862,12 @@ impl Engine {
                 } => {
                     let t = target.expect("click has a target");
                     activatable_check(t)?;
-                    if drive {
-                        self.input
-                            .click(t.point, *button, *count, modifiers, KeyDest::Hid)?;
-                    } else {
-                        // Background: what the click means to the element
-                        // (`needs_pointer` let no other click through).
-                        let op = match (button, count) {
-                            (crate::action::MouseButton::Right, _) => ElementOp::ShowMenu,
-                            (_, 2..) => ElementOp::Open,
-                            _ => ElementOp::Press,
-                        };
-                        self.perform(t, op).await?;
+                    match asks_for(action, run.mode, t) {
+                        Some(op) => self.perform(t, op).await?,
+                        None => {
+                            self.input
+                                .click(t.point, *button, *count, modifiers, KeyDest::Hid)?
+                        }
                     }
                     Ok(None)
                 }
@@ -2970,14 +2964,49 @@ impl Engine {
         /// How often a step may start over ([`Run::again`]).
         const RESTARTS: usize = 2;
         let started = Instant::now();
+        let mut action = action;
+        if run.auto {
+            self.step_in(
+                run,
+                match action.needs_pointer() {
+                    true => ExecMode::Drive,
+                    false => ExecMode::Background,
+                },
+            );
+        }
         for left in (0..=RESTARTS).rev() {
             run.again = false;
+            run.by_pointer = false;
             let end = self.step_once(run, index, &action, started, left > 0).await;
             if !run.again {
                 return end;
             }
+            if run.by_pointer {
+                action = action.with_pointer();
+                self.step_in(run, ExecMode::Drive);
+            }
         }
         unreachable!("the last try does not ask for another")
+    }
+
+    /// Run the step in `mode`. The pointer is the agent's while it drives,
+    /// and no longer.
+    fn step_in(&self, run: &mut Run, mode: ExecMode) {
+        run.mode = mode;
+        self.pointer_active
+            .store(mode == ExecMode::Drive, Ordering::SeqCst);
+    }
+
+    /// Whether only the pointer can do the step, which may be done so: what
+    /// it asks of `t`, the element does not offer.
+    async fn only_by_pointer(&self, run: &Run, action: &Action, t: &Resolved) -> bool {
+        let Some(op) = asks_for(action, run.mode, t).filter(|_| may_point(run)) else {
+            return false;
+        };
+        let (Some(handle), Some(b)) = (t.backend_handle(), self.backend(t.source)) else {
+            return false;
+        };
+        matches!(b.offers(handle, &op).await, Ok(false))
     }
 
     async fn step_once(
@@ -3269,6 +3298,16 @@ impl Engine {
             },
             None => None,
         };
+        // Known before anyone is asked about the step: the pointer goes to
+        // what is in the middle, which may be something else.
+        if may_restart
+            && let Some(t) = &target
+            && self.only_by_pointer(run, action, t).await
+        {
+            run.by_pointer = true;
+            run.again = true;
+            return StepEnd::Continue;
+        }
         // From here on, a click is what it lands on.
         let target = match target {
             Some(t) if lands_in_the_middle(action, run.mode, t.source) => {
@@ -3584,6 +3623,20 @@ impl Engine {
                 )
             }
             Err(_) if run.again && may_restart => StepEnd::Continue,
+            // The element does not offer it after all.
+            Err(StepEnd::Stop(BatchStatus::Failed {
+                error: StepError::Platform(PlatformError::Unsupported(_)),
+                ..
+            })) if may_restart
+                && may_point(run)
+                && target
+                    .as_ref()
+                    .is_some_and(|t| asks_for(action, run.mode, t).is_some()) =>
+            {
+                run.by_pointer = true;
+                run.again = true;
+                StepEnd::Continue
+            }
             Err(end) => {
                 run.again = false;
                 stop_with(run, end, tier, reason)
@@ -3686,7 +3739,12 @@ impl Engine {
         abort.bind(cancel.clone());
         let mut run = Run {
             id: id.clone(),
-            mode,
+            mode: match mode {
+                ExecMode::Auto => ExecMode::Background,
+                m => m,
+            },
+            auto: mode == ExecMode::Auto,
+            by_pointer: false,
             cancel,
             abort,
             rx: self.router.bus().subscribe(),
@@ -3837,6 +3895,32 @@ fn verify_proof(proof: &ApprovalProof, req: &ConfirmationRequest) -> bool {
 /// Does a click on something of this role go to it, whatever it is made of?
 fn takes_clicks(role: &Role) -> bool {
     role.is_activatable() || role.is_text_input() || *role == Role::Slider
+}
+
+/// May the current step be done with the pointer, although it would first
+/// ask the element? A press in Drive mode is, too, where nothing else is
+/// left.
+fn may_point(run: &Run) -> bool {
+    run.auto || run.mode == ExecMode::Drive
+}
+
+/// What a press, or a click, asks the element to do. `None` for a click
+/// with the pointer, and for all other actions.
+fn asks_for(action: &Action, mode: ExecMode, t: &Resolved) -> Option<ElementOp> {
+    let text = || t.live.as_ref().is_some_and(|l| l.role.is_text_input());
+    Some(match action {
+        Action::Press { .. } => ElementOp::Press,
+        Action::FocusOrClick { .. } if text() => ElementOp::Focus,
+        Action::FocusOrClick { .. } => ElementOp::Press,
+        // In the background, what the click means to the element
+        // (`needs_pointer` let no other click through).
+        Action::Click { button, count, .. } if mode != ExecMode::Drive => match (button, count) {
+            (crate::action::MouseButton::Right, _) => ElementOp::ShowMenu,
+            (_, 2..) => ElementOp::Open,
+            _ => ElementOp::Press,
+        },
+        _ => return None,
+    })
 }
 
 /// Is the action a click with a pointer, in the middle of its target? A
@@ -4206,6 +4290,7 @@ mod page_backend_tests {
             frame: Rect::new(0.0, 0.0, 10.0, 10.0),
             enabled: true,
             focused: false,
+            selected: false,
             secure: false,
             parent,
         }
@@ -4536,6 +4621,9 @@ mod page_backend_tests {
         /// The element that has the focus.
         focus: Mutex<Option<u64>>,
         done: Mutex<Vec<(u64, ElementOp)>>,
+        /// What an element says it does not do, and what turns out so.
+        lacks: Mutex<Vec<(u64, ElementOp)>>,
+        refuses: Mutex<Vec<(u64, ElementOp)>>,
     }
 
     impl Covering {
@@ -4546,6 +4634,8 @@ mod page_backend_tests {
                 shows: Mutex::default(),
                 focus: Mutex::default(),
                 done: Mutex::default(),
+                lacks: Mutex::default(),
+                refuses: Mutex::default(),
             })
         }
     }
@@ -4581,9 +4671,19 @@ mod page_backend_tests {
                 });
             Box::pin(async move { found.ok_or(PlatformError::ElementGone) })
         }
+        fn offers<'a>(&'a self, h: NativeHandle, op: &'a ElementOp) -> PlatformFuture<'a, bool> {
+            let lacks = self.lacks.lock().unwrap().contains(&(h.0, op.clone()));
+            Box::pin(async move { Ok(!lacks) })
+        }
         fn perform(&self, h: NativeHandle, op: ElementOp) -> PlatformFuture<'_, ()> {
+            let refuses = self.refuses.lock().unwrap().contains(&(h.0, op.clone()));
             self.done.lock().unwrap().push((h.0, op));
-            Box::pin(async { Ok(()) })
+            Box::pin(async move {
+                match refuses {
+                    true => Err(PlatformError::unsupported("it does not do that")),
+                    false => Ok(()),
+                }
+            })
         }
         fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {
             let on = *self.focus.lock().unwrap();
@@ -4724,6 +4824,157 @@ mod page_backend_tests {
             ]
         );
         assert!(input.posted().is_empty(), "{:?}", input.posted());
+    }
+
+    /// A file manager's window, and what the engine sent to the system.
+    fn files() -> (Arc<Covering>, Arc<RecordingInput>) {
+        let files = RawSnapshot {
+            source: ElementSource::Ax,
+            app: app("Files", 7),
+            elements: vec![
+                el(1, Role::Window, "Home", None),
+                el(2, Role::Cell, "Documents", Some(0)),
+                el(3, Role::Button, "Back", Some(0)),
+                el(4, Role::Group, "Toolbar", Some(0)),
+                el(5, Role::Button, "Delete", Some(3)),
+            ],
+        };
+        let desk = Covering::new(vec![files], 7);
+        *desk.lacks.lock().unwrap() = [ElementOp::Press, ElementOp::Open, ElementOp::ShowMenu]
+            .into_iter()
+            .flat_map(|op| [(2, op.clone()), (4, op.clone()), (5, op)])
+            .collect();
+        *desk.refuses.lock().unwrap() = vec![(3, ElementOp::ShowMenu)];
+        (desk, Arc::new(RecordingInput::default()))
+    }
+
+    fn engine_of(
+        desk: &Arc<Covering>,
+        input: &Arc<RecordingInput>,
+        gate: Arc<dyn ConfirmationGate>,
+    ) -> Arc<Engine> {
+        Engine::new(EngineParts {
+            primary: desk.clone(),
+            primary_source: ElementSource::Ax,
+            extra: Vec::new(),
+            input: input.clone(),
+            overlay: None,
+            audio: None,
+            capture: None,
+            tools: None,
+            grounder: None,
+            decisions: None,
+            gate,
+            firewall: Firewall::default(),
+            config: EngineConfig::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn auto_mode_takes_the_pointer_only_where_an_app_offers_no_other_way() {
+        use crate::action::MouseButton::{Left, Right};
+        use crate::platform::MouseEventKind;
+        let (desk, input) = files();
+        let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+        let press = |label: &str| Action::Press {
+            target: Target::label(label),
+        };
+        let click = |label: &str, button, count| Action::Click {
+            target: Target::label(label),
+            button,
+            count,
+            modifiers: Vec::new(),
+        };
+        let run = async |mode, shown, action: &Action| {
+            *desk.shows.lock().unwrap() = Some(shown);
+            e.observe().await.unwrap();
+            let had = input.posted().len();
+            let batch = Batch {
+                id: None,
+                mode,
+                actions: vec![action.clone()],
+            };
+            let res = e.run_batch(batch, None, None).await;
+            assert!(!e.pointer_active.load(Ordering::SeqCst));
+            let downs = input.posted()[had..]
+                .iter()
+                .filter_map(|p| match p {
+                    Posted::Mouse(m) => match m.kind {
+                        MouseEventKind::Down(b) => Some((b, m.click_count)),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            (res.is_completed(), downs, input.posted().len() > had)
+        };
+        let auto = ExecMode::Auto;
+        // The button is pressed, and the pointer stays where it is.
+        assert_eq!(run(auto, 3, &press("Back")).await, (true, vec![], false));
+        assert_eq!(*desk.done.lock().unwrap(), [(3, ElementOp::Press)]);
+        // The file can only be clicked.
+        let once = vec![(Left, 1)];
+        assert_eq!(run(auto, 2, &press("Documents")).await, (true, once, true));
+        let twice = vec![(Left, 1), (Left, 2)];
+        let open = click("Documents", Left, 2);
+        assert_eq!(run(auto, 2, &open).await, (true, twice, true));
+        // This button says that it has a menu, and has none.
+        let menu = click("Back", Right, 1);
+        assert_eq!(run(auto, 3, &menu).await, (true, vec![(Right, 1)], true));
+        assert_eq!(
+            desk.done.lock().unwrap()[1..],
+            [(3, ElementOp::ShowMenu)],
+            "asked once, and nothing else was"
+        );
+        // In the background there is no other way, and that is said.
+        for a in [&press("Documents"), &open, &menu] {
+            desk.refuses
+                .lock()
+                .unwrap()
+                .extend([(2, ElementOp::Press), (2, ElementOp::Open)]);
+            let (done, _, sent) = run(ExecMode::Background, 2, a).await;
+            assert!(!done && !sent, "{a:?}");
+        }
+        // Where the pointer drives anyway, a press does not fail either.
+        let once = vec![(Left, 1)];
+        let drive = ExecMode::Drive;
+        assert_eq!(run(drive, 2, &press("Documents")).await, (true, once, true));
+    }
+
+    #[tokio::test]
+    async fn a_press_with_the_pointer_is_judged_by_where_it_lands() {
+        use crate::gate::{Scripted, ScriptedGate};
+        let (desk, input) = files();
+        // A person says yes to one of these.
+        let gate = Arc::new(ScriptedGate::new([Scripted::Deny, Scripted::Approve]));
+        let e = engine_of(&desk, &input, gate.clone());
+        let press = |label: &str| Batch {
+            id: None,
+            mode: ExecMode::Auto,
+            actions: vec![Action::Press {
+                target: Target::label(label),
+            }],
+        };
+        // “Delete” is in the middle of the toolbar.
+        *desk.shows.lock().unwrap() = Some(5);
+        e.observe().await.unwrap();
+        let res = e.run_batch(press("Toolbar"), None, None).await;
+        assert!(
+            matches!(res.status, BatchStatus::Denied { step: 0 }),
+            "{:?}",
+            res.status
+        );
+        assert!(input.posted().is_empty(), "{:?}", input.posted());
+        assert_eq!(gate.requests().len(), 1);
+        // And one is asked about once, as the click that it becomes.
+        e.observe().await.unwrap();
+        let res = e.run_batch(press("Delete"), None, None).await;
+        assert!(res.is_completed(), "{:?}", res.status);
+        assert!(!input.posted().is_empty());
+        let asked = gate.requests();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(matches!(asked[1].action, Action::Click { count: 1, .. }));
+        assert_eq!(res.steps.len(), 1, "{:?}", res.steps);
     }
 
     #[tokio::test]

@@ -62,7 +62,8 @@ const RUN_BATCH_DESCRIPTION: &str = "Run 1-64 UI actions in order, each as soon 
 ready. Target elements by ref from the latest observe (best), or by label plus role. Every action \
 passes deskmage's risk firewall. Red actions (sending, deleting, paying, …) stop for a human to \
 approve them on screen; this tool cannot approve them. Modes: background (default) uses semantic \
-actions and never moves the pointer; drive uses the real pointer and keyboard; dry_run only \
+actions and never moves the pointer; auto does too, but uses the real pointer for a step that an \
+app offers no other way for; drive uses the real pointer and keyboard; dry_run only \
 classifies. Ops: click, focus_or_click, press, focus, set_value, type, key (combo like \
 \"cmd+shift+t\"), scroll (dy > 0 is down), drag, wait_for / expect (any/all conditions such as \
 {\"title_contains\": \"Inbox\"}, {\"element_exists\": {\"label\": \"Save\"}}, {\"ax_changed\": true}), \
@@ -145,7 +146,7 @@ fn run_batch_schema() -> Value {
                     }
                 }
             },
-            "mode": {"type": "string", "enum": ["background", "drive", "guide", "dry_run"]},
+            "mode": {"type": "string", "enum": ["background", "auto", "drive", "guide", "dry_run"]},
             "id": {"type": "string", "description": "Echoed in the result."}
         },
         "required": ["actions"],

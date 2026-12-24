@@ -1,4 +1,4 @@
-# deskmage daemon protocol, v1.1
+# deskmage daemon protocol, v1.2
 
 The daemon is controlled over a local socket by an agent: a planner, an MCP bridge, a
 script. The agent observes the screen as a snapshot of elements, then sends micro-batches
@@ -61,8 +61,8 @@ The first message must be `hello`. Anything else gets `hello_required`, and the
 connection stays open so the client can retry.
 
 ```json
-→ {"v":1,"id":2,"type":"hello","client":"my-agent","protocol":{"major":1,"minor":1}}
-← {"v":1,"id":2,"type":"welcome","server":"deskmage","version":"0.1.0","protocol":{"major":1,"minor":1},"session":1}
+→ {"v":1,"id":2,"type":"hello","client":"my-agent","protocol":{"major":1,"minor":2}}
+← {"v":1,"id":2,"type":"welcome","server":"deskmage","version":"0.1.0","protocol":{"major":1,"minor":2},"session":1}
 ```
 
 - **Majors must match.** Otherwise the reply is `unsupported_version` and the daemon
@@ -107,6 +107,7 @@ There is deliberately **no `approve` message**:
   - `frame`, in global screen points
   - `enabled`
   - `focused` (optional)
+  - `selected` (optional, since 1.2): the row, file or tab that is chosen among others
   - `secure` (optional)
   - `parent` (optional, an index into `elements`)
 - **Secure fields carry no `value`.** Password and other secure text fields have it
@@ -162,12 +163,13 @@ until a human re-arms the daemon.
 | field | type | |
 |---|---|---|
 | `id` | string, optional | echoed in the result; generated as `b1`, `b2`, … if absent |
-| `mode` | `background` (default), `drive`, `guide`, `dry_run` | see below |
+| `mode` | `background` (default), `auto`, `drive`, `guide`, `dry_run` | see below |
 | `actions` | array, 1–64 | |
 
 | mode | meaning |
 |---|---|
 | `background` | Semantic actions first (AXPress / AXSetValue / CDP). What offers none gets a click that only its own app receives (macOS). Never moves the user's pointer or steals focus. |
+| `auto` | Since 1.2. As `background`, step by step, and as `drive` only for the steps that an app offers no other way for: a drag, or a press on a control that takes only clicks, as files do in GTK 4. Such a step waits until the user's own mouse has been still for a moment. |
 | `drive` | Full foreground control with the companion pointer. |
 | `guide` | Overlay annotations only. Input actions are rejected. |
 | `dry_run` | Resolve and classify every step, dispatch nothing. Steps report `would_run`. |
@@ -201,9 +203,9 @@ until a human re-arms the daemon.
 
 | `op` | fields (optional in *italics*) |
 |---|---|
-| `click` | `target`, *`button`* (`left`, `right`, `middle`), *`count`* (default 1), *`modifiers`*. In `background`, a left click presses the element or selects the row, `count: 2` opens it as a double-click does, and `right` shows its context menu. Other clicks need `drive` |
+| `click` | `target`, *`button`* (`left`, `right`, `middle`), *`count`* (default 1), *`modifiers`*. In `background`, a left click presses the element or selects the row, `count: 2` opens it as a double-click does, and `right` shows its context menu. Other clicks need `auto` or `drive`, as does an element that offers none of this |
 | `focus_or_click` | `target` |
-| `press` | `target`: semantic activation (AXPress / DOM click), no pointer movement. A row in a list is selected |
+| `press` | `target`: semantic activation (AXPress / DOM click), no pointer movement. In `auto` and `drive`, an element that cannot be pressed is clicked instead, and the step report says `click`. A row in a list is selected |
 | `focus` | `target` |
 | `set_value` | `target`, `value`. A slider takes a number or a share of its range (`"40"`, `"50%"`), a check box `on` or `off` (macOS) |
 | `type` | `text`, *`clear_first`*, *`target`* (default: the focused element) |
@@ -332,7 +334,7 @@ no frames are arriving. They never wait out the timeout.
 | `step` | a step report (below), sent as each step finishes |
 | `confirm_pending` | `request_id`, `step`, `summary`, `reason`: a Red step is waiting for the human |
 | `confirm_resolved` | `request_id`, `approved` |
-| `yielded` | `step`: in `drive` mode the human moved or clicked the physical mouse, so the agent let go of the pointer and paused |
+| `yielded` | `step`: while the agent had the pointer (`drive`, or such a step in `auto`) the human moved or clicked the physical mouse, so the agent let go of the pointer and paused |
 | `resumed` | `step`: the human left the pointer alone and the agent continued |
 
 A **step report** has these fields:
@@ -505,7 +507,7 @@ On `failed` and `diverged` the daemon observes again before replying:
 
 ## Versioning
 
-The protocol version is `major.minor`, currently `1.1`. Within a major version the
+The protocol version is `major.minor`, currently `1.2`. Within a major version the
 daemon only *adds*:
 
 - optional fields in its messages;
@@ -514,9 +516,10 @@ daemon only *adds*:
 
 Clients should ignore fields and event kinds they do not recognise. The daemon stays
 strict about what it receives, so a client must not send anything newer than the
-negotiated minor: a `tool` step in a 1.0 session gets `bad_request`. Breaking changes
-bump the major, and with it the envelope `v`.
+negotiated minor: a `tool` step in a 1.0 session, or the `auto` mode in a 1.1 session, gets
+`bad_request`. Breaking changes bump the major, and with it the envelope `v`.
 
 | minor | added |
 |---|---|
 | 1.1 | the `tool` op (shadow tools), the step report's `output`, the `tool` error kind |
+| 1.2 | the `auto` mode, which elements are `selected` |

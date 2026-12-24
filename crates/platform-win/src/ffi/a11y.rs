@@ -95,6 +95,7 @@ struct Node {
     frame: Rect,
     enabled: bool,
     focused: bool,
+    selected: bool,
     secure: bool,
     offscreen: bool,
     pid: i32,
@@ -158,6 +159,7 @@ fn read_cached(el: &IUIAutomationElement) -> Node {
                 .unwrap_or_default(),
             enabled: el.CachedIsEnabled().map_or(true, |b| b.as_bool()),
             focused: flag(el.CachedHasKeyboardFocus()),
+            selected: prop_bool(property::SELECTION_ITEM_IS_SELECTED).unwrap_or(false),
             secure,
             offscreen: flag(el.CachedIsOffscreen()),
             pid: pid.unwrap_or(0),
@@ -542,6 +544,7 @@ impl Uia {
                 frame: n.frame,
                 enabled: n.enabled,
                 focused: n.focused,
+                selected: n.selected,
                 secure: n.secure,
                 parent,
             });

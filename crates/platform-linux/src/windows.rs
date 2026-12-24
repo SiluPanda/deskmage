@@ -188,16 +188,18 @@ impl Windows for X11Windows {
         let ids = |r: &xproto::GetPropertyReply| -> Vec<u32> {
             r.value32().map(|v| v.collect()).unwrap_or_default()
         };
-        let mut managed = ids(&stacked.reply().map_err(x_err)?);
-        let listed = ids(&listed.reply().map_err(x_err)?);
+        let stacked = stacked.reply().map_err(x_err)?;
+        let listed = listed.reply().map_err(x_err)?;
+        let mut managed = ids(&stacked);
         if managed.is_empty() {
-            managed = listed;
+            managed = ids(&listed);
         }
         let active = ids(&active.reply().map_err(x_err)?).first().copied();
         let top = tree.reply().map_err(x_err)?.children;
         // Without a window manager that keeps a list, the windows are the
-        // root's children.
-        let unlisted = managed.is_empty();
+        // root's children. (An empty list is one: no window is open.)
+        let none: u32 = AtomEnum::NONE.into();
+        let unlisted = stacked.type_ == none && listed.type_ == none;
         let others = top.into_iter().filter(|w| !managed.contains(w));
         let mut asked = Vec::new();
         for (w, listed) in managed
@@ -508,6 +510,18 @@ mod tests {
             ids,
             [(0x60_0001, false), (0x60_0002, false), (0x60_0003, true)]
         );
+    }
+
+    #[test]
+    fn an_empty_list_of_windows_means_that_none_is_open() {
+        let mut st = screen();
+        for list in ["_NET_CLIENT_LIST_STACKING", "_NET_CLIENT_LIST"] {
+            st.set_prop(ROOT, list, 33, Vec::new());
+        }
+        let (_fake, w) = windows(FakeX::start(st).0);
+        // What is there besides are helpers' windows, which nobody sees.
+        let ids: Vec<(u32, bool)> = w.list().unwrap().iter().map(|w| (w.id, w.popup)).collect();
+        assert_eq!(ids, [(0x60_0003, true)]);
     }
 
     #[test]

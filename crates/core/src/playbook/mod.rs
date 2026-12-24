@@ -398,8 +398,11 @@ impl Playbook {
         if self.version == 0 {
             return bad("version starts at 1".into());
         }
-        if !matches!(self.mode, ExecMode::Background | ExecMode::Drive) {
-            return bad("a playbook runs in background or drive mode".into());
+        if !matches!(
+            self.mode,
+            ExecMode::Background | ExecMode::Drive | ExecMode::Auto
+        ) {
+            return bad("a playbook runs in background, drive or auto mode".into());
         }
         if self.params.len() > MAX_PARAMS {
             return bad(format!("more than {MAX_PARAMS} parameters"));

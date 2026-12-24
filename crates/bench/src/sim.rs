@@ -1203,6 +1203,7 @@ impl PlatformAccessibility for SimDesktop {
                     frame: e.frame,
                     enabled: e.enabled,
                     focused: w.focus == Some(e.id),
+                    selected: false,
                     secure: e.secure,
                     parent: e.parent.and_then(index_of),
                 })
