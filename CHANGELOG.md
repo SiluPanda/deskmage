@@ -43,7 +43,9 @@ All notable changes to `deskmage` are documented in this file.
 - Buttons that show only a symbol (`+`, `=`, `×`) are found by it.
 - `open_app` also takes what an app is ("file manager") on Linux, and works when no app is
   open.
-- The approval card says in plain words why it asks ("This sends a message.").
+- The approval card says in plain words why it asks ("This sends a message."), and always
+  shows which app it is about, also when the text to be typed is long. Its letters are as
+  large on Linux and Windows as on a Mac; they were a quarter smaller.
 
 ## [0.1.2] — 2026-12-24
 

@@ -388,7 +388,7 @@ final class KeyablePanel: NSPanel {
 
 @MainActor final class ReviewCard {
     let panel: NSPanel
-    let title = NSTextField(labelWithString: "")
+    let title = NSTextField(wrappingLabelWithString: "")
     let detail = NSTextField(wrappingLabelWithString: "")
     let proceed = DecisionButton(title: "Continue", decision: .reviewContinue, primary: true)
     let cancel = DecisionButton(title: "Cancel", decision: .reviewCancel, primary: false)
@@ -426,18 +426,30 @@ final class KeyablePanel: NSPanel {
         panel.contentView = fx
         title.font = NSFont.systemFont(ofSize: 15, weight: .bold)
         title.textColor = .white
-        title.lineBreakMode = .byTruncatingTail
+        title.isSelectable = false
+        title.maximumNumberOfLines = 2
+        title.cell?.truncatesLastVisibleLine = true
         detail.font = NSFont.systemFont(ofSize: 12)
         detail.textColor = NSColor(white: 1, alpha: 0.78)
         detail.maximumNumberOfLines = 3
-        let w = Self.size.width, h = Self.size.height
-        title.frame = NSRect(x: 18, y: h - 42, width: w - 36, height: 22)
-        detail.frame = NSRect(x: 18, y: 62, width: w - 36, height: h - 42 - 66)
+        detail.cell?.truncatesLastVisibleLine = true
+        let w = Self.size.width
+        layoutText()
         cancel.frame = NSRect(x: w - 18 - 2 * 104 - 10, y: 16, width: 104, height: 34)
         proceed.frame = NSRect(x: w - 18 - 104, y: 16, width: 104, height: 34)
         for v in [title, detail, cancel, proceed] as [NSView] { fx.addSubview(v) }
         proceed.card = self
         cancel.card = self
+    }
+
+    /// The title takes a second line when it needs one, and the text below
+    /// it moves down.
+    private func layoutText() {
+        let w = Self.size.width - 36, h = Self.size.height
+        let room = NSRect(x: 0, y: 0, width: w, height: 1000)
+        let long = (title.cell?.cellSize(forBounds: room).height ?? 0) > 24
+        title.frame = NSRect(x: 18, y: h - (long ? 53 : 42), width: w, height: long ? 40 : 22)
+        detail.frame = NSRect(x: 18, y: long ? 56 : 62, width: w, height: long ? 54 : 60)
     }
 
     func acceptsPhysical(_ e: NSEvent) -> Bool {
@@ -463,6 +475,7 @@ final class KeyablePanel: NSPanel {
         armed = false
         title.stringValue = titleText
         detail.stringValue = detailText
+        layoutText()
         self.target = target
         place(canvases: canvases)
         notify(.reviewShown, id)

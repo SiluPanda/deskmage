@@ -226,15 +226,15 @@ fn text_is_cut_to_fit_and_wrapped_to_its_lines() {
     assert_eq!(fit(&Fixed, "hello world", 13.0, false, 50.0), "hello…");
     let words = "one two three four five six seven eight nine ten";
     assert_eq!(
-        wrap(&Fixed, words, 13.0, 70.0, 3),
+        wrap(&Fixed, words, 13.0, false, 70.0, 3),
         ["one two", "three four", "five six …"]
     );
     assert_eq!(
-        wrap(&Fixed, "abcdefghijklmnopqrstuvwxyz", 13.0, 70.0, 3),
+        wrap(&Fixed, "abcdefghijklmnopqrstuvwxyz", 13.0, false, 70.0, 3),
         ["abcdefghij", "klmnopqrst", "uvwxyz"]
     );
-    assert_eq!(wrap(&Fixed, "short", 13.0, 70.0, 3), ["short"]);
-    assert!(wrap(&Fixed, "  ", 13.0, 70.0, 3).is_empty());
+    assert_eq!(wrap(&Fixed, "short", 13.0, false, 70.0, 3), ["short"]);
+    assert!(wrap(&Fixed, "  ", 13.0, false, 70.0, 3).is_empty());
 }
 
 #[test]
@@ -387,4 +387,23 @@ fn the_card_dims_all_but_its_target_and_shows_its_choice() {
         ),
         [48, 209, 88, 255]
     );
+}
+
+/// A font size is the height of its em, as everywhere else: a capital H is
+/// about 0.7 of it high.
+#[test]
+fn text_is_as_large_as_its_size_says() {
+    let Some(f) = Font::system() else { return };
+    let mut pm = Pixmap::new(200, 60).unwrap();
+    let mut p = Painter {
+        pm: &mut pm,
+        t: Transform::identity(),
+        origin: (0.0, 0.0),
+        scale: 1.0,
+        font: &f,
+    };
+    p.text("H", 10.0, 5.0, 40.0, false, WHITE);
+    let inked = |y: u32| (0..200).any(|x| pm.pixel(x, y).unwrap().alpha() > 128);
+    let height = (0..60).filter(|y| inked(*y)).count();
+    assert!((27..=31).contains(&height), "{height}");
 }

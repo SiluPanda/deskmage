@@ -174,9 +174,19 @@ impl Font {
     }
 }
 
+/// The scale that makes `face`'s em `size` high, which is what a font size
+/// means. `PxScale` itself is the height of a whole line.
+fn em(face: &FontVec, size: f64) -> PxScale {
+    let line = face
+        .units_per_em()
+        .map_or(1.0, |em| face.height_unscaled() / em);
+    PxScale::from(size as f32 * line)
+}
+
 impl Measure for Font {
     fn width(&self, text: &str, size: f64, bold: bool) -> f64 {
-        let face = self.face(bold).as_scaled(PxScale::from(size as f32));
+        let face = self.face(bold);
+        let face = face.as_scaled(em(face, size));
         let mut w = 0.0;
         let mut prev = None;
         for c in text.chars() {
@@ -210,8 +220,15 @@ pub fn fit(m: &dyn Measure, text: &str, size: f64, bold: bool, max: f64) -> Stri
 
 /// `text` in lines of at most `max` points, at most `lines` of them; the
 /// last ends with an ellipsis if text is left over.
-pub fn wrap(m: &dyn Measure, text: &str, size: f64, max: f64, lines: usize) -> Vec<String> {
-    let width = |s: &str| m.width(s, size, false);
+pub fn wrap(
+    m: &dyn Measure,
+    text: &str,
+    size: f64,
+    bold: bool,
+    max: f64,
+    lines: usize,
+) -> Vec<String> {
+    let width = |s: &str| m.width(s, size, bold);
     let mut out: Vec<String> = Vec::new();
     let mut line = String::new();
     let mut overflow = false;
@@ -256,7 +273,7 @@ pub fn wrap(m: &dyn Measure, text: &str, size: f64, max: f64, lines: usize) -> V
         }
     }
     if overflow && let Some(last) = out.last_mut() {
-        *last = fit(m, &format!("{last} …"), size, false, max);
+        *last = fit(m, &format!("{last} …"), size, bold, max);
     }
     out
 }
@@ -765,18 +782,17 @@ impl Scene {
             let f = c.frame;
             p.fill_rounded(f, 14.0, [28, 28, 32, 245]);
             p.stroke_rounded(f.outset(-0.5), 14.0, [255, 255, 255, 40], 1.0);
-            let title = fit(font, &c.card.title, 15.0, true, f.w - 36.0);
-            p.text(&title, f.x + 18.0, f.y + 20.0, 15.0, true, WHITE);
-            let lines = wrap(font, &c.card.detail, 12.0, f.w - 36.0, 3);
-            for (i, line) in lines.iter().enumerate() {
-                p.text(
-                    line,
-                    f.x + 18.0,
-                    f.y + 48.0 + 16.0 * i as f64,
-                    12.0,
-                    false,
-                    [255, 255, 255, 199],
-                );
+            let (x, w) = (f.x + 18.0, f.w - 36.0);
+            let title = wrap(font, &c.card.title, 15.0, true, w, 2);
+            let mut y = f.y + if title.len() > 1 { 15.0 } else { 20.0 };
+            for line in &title {
+                p.text(line, x, y, 15.0, true, WHITE);
+                y += 19.0;
+            }
+            y += 7.0;
+            for line in wrap(font, &c.card.detail, 12.0, false, w, 3) {
+                p.text(&line, x, y, 12.0, false, [255, 255, 255, 199]);
+                y += 16.0;
             }
             p.fill_rounded(c.cancel, 8.0, [255, 255, 255, 36]);
             p.text_centered("Cancel", c.cancel, 13.0, true, WHITE);
@@ -909,8 +925,8 @@ impl Painter<'_> {
     /// `text` with its line box's top-left at `(x, top)` (global points).
     fn text(&mut self, text: &str, x: f64, top: f64, size: f64, bold: bool, c: Rgba) {
         let s = self.scale;
-        let scale = PxScale::from((size * s) as f32);
         let face = self.font.face(bold);
+        let scale = em(face, size * s);
         let sf = face.as_scaled(scale);
         let line = f64::from(sf.ascent() - sf.descent());
         // Centre the face's own line in the 1.2em box.

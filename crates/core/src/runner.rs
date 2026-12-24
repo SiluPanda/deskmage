@@ -3800,7 +3800,10 @@ fn or_clicked(run: &Run, focused: Option<LiveElement>) -> Option<LiveElement> {
 /// One-line human description of an action for the review card.
 pub fn describe(action: &Action, target: Option<&LiveElement>, app: &AppContext) -> String {
     let what = target
-        .map(|t| format!("{} “{}”", t.role, t.label))
+        .map(|t| {
+            let role = t.role.as_str().replace('_', " ");
+            format!("{role} “{}”", truncate(&t.label, 60))
+        })
         .unwrap_or_default();
     let app_name = if app.name.is_empty() {
         app.bundle_id.clone().unwrap_or_default()
@@ -3814,7 +3817,8 @@ pub fn describe(action: &Action, target: Option<&LiveElement>, app: &AppContext)
         Action::Type { text, .. } => match text.trim_end_matches(['\n', '\r']) {
             "" if !text.is_empty() => "Press Return".into(),
             line if line.len() < text.len() => {
-                format!("Type {:?} and press Return", truncate(line, 60))
+                // Short enough for the card to show the rest of it too.
+                format!("Type {:?} and press Return", truncate(line, 44))
             }
             line => format!("Type {:?}", truncate(line, 60)),
         },
@@ -4870,6 +4874,10 @@ mod page_backend_tests {
         );
         assert_eq!(says("\n"), "Press Return in Mail");
         assert_eq!(says(""), "Type \"\" in Mail");
+        // A long text leaves room for what the answer depends on.
+        let long = says(&format!("{}\n", "Thanks, see you there. ".repeat(9)));
+        assert!(long.ends_with("…\" and press Return in Mail"), "{long}");
+        assert!(long.chars().count() <= 80, "{long}");
     }
 
     #[tokio::test]
