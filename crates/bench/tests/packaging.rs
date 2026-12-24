@@ -204,3 +204,32 @@ fn a_given_binary_is_checked_for_build_paths_before_it_is_packaged() {
         }
     }
 }
+
+/// A release says the oldest glibc it runs on, so a binary that cannot
+/// show what it needs is not packaged as one.
+#[test]
+fn a_glibc_limit_refuses_a_binary_that_cannot_be_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let script = linux_checkout(&repo);
+    let bin = fake_deskmage(
+        tmp.path(),
+        &tmp.path().join("ran"),
+        "a script, not a program",
+    );
+    let limit = PathBuf::from("2.35");
+    let out = run(
+        &script,
+        &[],
+        &[
+            ("HOME", &home),
+            ("DESKMAGE_BIN", &bin),
+            ("DESKMAGE_MAX_GLIBC", &limit),
+        ],
+    );
+    assert!(!out.status.success(), "{}", said(&out));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("could not read which glibc"), "{}", said(&out));
+}

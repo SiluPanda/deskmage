@@ -97,9 +97,9 @@ doctor="$("$BIN" doctor --json)" || die "deskmage doctor failed"
 grep -qF "\"$VERSION\"" <<<"$doctor" || die "the doctor does not report version $VERSION"
 echo "$said"
 
-if command -v objdump >/dev/null; then
+if symbols="$(objdump -T "$BIN" 2>/dev/null)"; then
 	# (None at all for a static binary: 0.)
-	glibc="$(objdump -T "$BIN" | { grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' || echo GLIBC_0; } | sort -uV | tail -n 1)"
+	glibc="$({ grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' || echo GLIBC_0; } <<<"$symbols" | sort -uV | tail -n 1)"
 	glibc="${glibc#GLIBC_}"
 	echo "needs glibc $glibc or newer"
 	max="${DESKMAGE_MAX_GLIBC:-$glibc}"
@@ -107,7 +107,7 @@ if command -v objdump >/dev/null; then
 		die "the binary needs glibc $glibc; a release may need $max at most. Build it on an older system"
 	fi
 elif [[ -n "${DESKMAGE_MAX_GLIBC:-}" ]]; then
-	die "objdump (binutils) is needed to check DESKMAGE_MAX_GLIBC"
+	die "could not read which glibc the binary needs (objdump, from binutils, reads it)"
 fi
 
 # ---------------------------------------------------------------- tree
