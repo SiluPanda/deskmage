@@ -19,8 +19,11 @@
 # commands that print and exit, like the doctor, are left to a terminal of
 # one's own.)
 #
-#   DESKMAGE_BIN   Package this binary instead of building one. It must be
-#                  this version's deskmage, built for Linux.
+#   DESKMAGE_BIN        Package this binary instead of building one. It must be
+#                       this version's deskmage, built for Linux.
+#   DESKMAGE_MAX_GLIBC  Refuse a binary that needs a newer glibc than this one
+#                       (such as 2.35). A binary needs the glibc of the machine
+#                       that linked it: releases are built on an old one.
 #
 # The build is reproducible in the same way as the macOS one:
 # - its dependencies are --locked;
@@ -93,6 +96,19 @@ grep -qF "deskmage $VERSION " <<<"$said" || die "the binary is not deskmage $VER
 doctor="$("$BIN" doctor --json)" || die "deskmage doctor failed"
 grep -qF "\"$VERSION\"" <<<"$doctor" || die "the doctor does not report version $VERSION"
 echo "$said"
+
+if command -v objdump >/dev/null; then
+	# (None at all for a static binary: 0.)
+	glibc="$(objdump -T "$BIN" | { grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' || echo GLIBC_0; } | sort -uV | tail -n 1)"
+	glibc="${glibc#GLIBC_}"
+	echo "needs glibc $glibc or newer"
+	max="${DESKMAGE_MAX_GLIBC:-$glibc}"
+	if [[ "$(printf '%s\n' "$glibc" "$max" | sort -V | tail -n 1)" != "$max" ]]; then
+		die "the binary needs glibc $glibc; a release may need $max at most. Build it on an older system"
+	fi
+elif [[ -n "${DESKMAGE_MAX_GLIBC:-}" ]]; then
+	die "objdump (binutils) is needed to check DESKMAGE_MAX_GLIBC"
+fi
 
 # ---------------------------------------------------------------- tree
 # One tree for both packages, laid out like a prefix (bin/, share/).

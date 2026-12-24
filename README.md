@@ -159,7 +159,8 @@ curl -fsSL https://raw.githubusercontent.com/SiluPanda/deskmage/main/scripts/ins
 
 The [script](scripts/install.sh) checks the download against the release's `SHA256SUMS`
 and needs no sudo. On macOS it puts `Deskmage.app` in `~/Applications`; on Linux it
-installs under `~/.local`. Both add a `deskmage` command in `~/.local/bin`.
+installs under `~/.local`. Both add a `deskmage` command in `~/.local/bin`. The Linux
+build needs glibc 2.35 or newer: Ubuntu 22.04, Debian 12, Fedora 36 and later.
 
 **Windows (preview):** download the zip from the
 [latest release](https://github.com/SiluPanda/deskmage/releases/latest), unzip it, and put

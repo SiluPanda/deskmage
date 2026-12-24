@@ -7,7 +7,7 @@
 # and installs nothing unless the checksum matches.
 #
 #   macOS (Apple Silicon)  Deskmage.app in ~/Applications, and a `deskmage` link
-#   Linux (x86_64)         the tarball's files under ~/.local
+#   Linux (x86_64)         the tarball's files under ~/.local (needs glibc 2.35)
 #
 # Environment:
 #   DESKMAGE_VERSION   a release to install, such as v0.1.1 (default: the latest)
@@ -89,7 +89,8 @@ else
 	say "installed under $PREFIX"
 fi
 
-"$PREFIX/bin/deskmage" --version
+"$PREFIX/bin/deskmage" --version || die "it is installed, but does not run here. On Linux it needs glibc 2.35 or
+newer (Ubuntu 22.04, Debian 12, Fedora 36); otherwise see 'Build from source' in the README"
 case ":$PATH:" in
 *":$PREFIX/bin:"*) RUN=deskmage ;;
 *)

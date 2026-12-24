@@ -185,7 +185,9 @@ jobs:
           - os: macos-latest
             files: |
               target/package/Deskmage-*.dmg
-          - os: ubuntu-latest
+          # The oldest Ubuntu there is: a program runs only on the glibc it was
+          # linked with, or a newer one.
+          - os: ubuntu-22.04
             files: |
               target/package/deskmage-*-linux-*.tar.gz
           - os: windows-latest
@@ -217,6 +219,8 @@ jobs:
 
       - name: The tarball
         if: runner.os == 'Linux'
+        env:
+          DESKMAGE_MAX_GLIBC: "2.35"
         run: scripts/package-linux.sh
 
       # cl, unlike gcc and clang, cannot rewrite the paths C code records

@@ -13,6 +13,8 @@ All notable changes to `deskmage` are documented in this file.
 - A new icon, which the macOS app now carries too.
 - Releases now carry ready-to-run packages for macOS (Apple Silicon), Linux (x86_64) and
   Windows (x86_64), with a `SHA256SUMS` file. A pushed `v*` tag builds and publishes them.
+  The Linux one runs on glibc 2.35 or newer (Ubuntu 22.04, Debian 12), and the Windows one
+  needs no Visual C++ runtime. Packaging refuses a build that asks for more.
 - `scripts/install.sh`: a one-line install for macOS and Linux that checks the download
   against `SHA256SUMS` first and needs no sudo.
 - The Risk Firewall reads button labels in 17 more languages, so "Acheter maintenant",

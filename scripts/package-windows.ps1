@@ -106,9 +106,11 @@ if ($Bin) {
     $env:CARGO_TARGET_DIR = Join-Path $Out 'cargo'
     # aws-lc-sys (under rustls) links its prebuilt assembly, so NASM is not needed.
     if (-not $env:AWS_LC_SYS_PREBUILT_NASM) { $env:AWS_LC_SYS_PREBUILT_NASM = '1' }
+    # The C runtime is linked in: VCRUNTIME140.dll is not part of Windows.
     # Paths in panic messages are rewritten (the last matching prefix wins). With
     # no debug information there is no PDB, and so no PDB path in the binary.
     $env:CARGO_ENCODED_RUSTFLAGS = @(
+        '-Ctarget-feature=+crt-static',
         "--remap-path-prefix=$HOME=/home",
         "--remap-path-prefix=$cargoHome=/cargo",
         "--remap-path-prefix=$rustupHome=/rustup",
@@ -144,6 +146,12 @@ foreach ($path in @($HOME, $Root)) {
         }
         Die "the binary holds a build-machine path, $path (above); it would publish it"
     }
+}
+
+# A Windows without the Visual C++ runtime must run it too. Import tables name
+# their libraries as plain text.
+if ($text -match '(?i)(vcruntime|msvcp)\d+(_\d)?\.dll') {
+    Die "the binary needs $($Matches[0]), which Windows does not come with (build it with +crt-static)"
 }
 
 Step 'checking that the binary runs'
