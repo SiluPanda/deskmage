@@ -2211,9 +2211,20 @@ impl Engine {
     ) -> Result<Answer, StepEnd> {
         let id = self.confirm_seq.fetch_add(1, Ordering::SeqCst);
         let opener = target.and_then(|t| self.opener_of(t));
+        let along = match self.selected_with(opener.as_ref()).await {
+            Ok(along) => along,
+            Err(error) => {
+                return Err(StepEnd::Stop(BatchStatus::Failed { step: index, error }));
+            }
+        };
         let summary = summary.unwrap_or_else(|| {
             let about = opener.as_ref().and_then(Opener::about);
-            describe_about(action, target.and_then(|t| t.live.as_ref()), about, app)
+            let about = about.map(|a| match along.len() {
+                0 => format!("“{}”", truncate(a, 40)),
+                n => format!("“{}” and {n} more", truncate(a, 40)),
+            });
+            let live = target.and_then(|t| t.live.as_ref());
+            describe_about(action, live, about.as_deref(), app)
         });
         let fingerprint = Fingerprint::of(
             action,
@@ -2340,6 +2351,9 @@ impl Engine {
                         let Some(live) = again.live.as_ref() else {
                             return changed();
                         };
+                        if self.selected_with(Some(o)).await.ok() != Some(along) {
+                            return changed();
+                        }
                         let Ok(scene) = self.read_scene(run, &spec, Some(live)).await else {
                             return changed();
                         };
@@ -2372,10 +2386,28 @@ impl Engine {
                 &scene_now,
             ),
         };
-        if !ApprovalProof::for_request(&req).matches_fingerprint(&fp) {
+        if !ApprovalProof::for_request(&req).matches_fingerprint(&fp)
+            || self.selected_with(opener.as_ref()).await.ok() != Some(along)
+        {
             return changed();
         }
         Ok(Answer::Yes)
+    }
+
+    /// What is selected together with the thing that `opener`'s menu is
+    /// about: the menu's commands are for all of it.
+    async fn selected_with(&self, opener: Option<&Opener>) -> Result<Vec<u64>, StepError> {
+        let about = opener.filter(|o| o.about().is_some());
+        let Some((o, thing)) = about.and_then(|o| Some((o, o.target.live.as_ref()?))) else {
+            return Ok(Vec::new());
+        };
+        let parts = self.raw_snapshot().await?;
+        let its = parts
+            .iter()
+            .filter(|p| p.source == o.target.source && p.app.pid == thing.app.pid);
+        Ok(its
+            .flat_map(|p| selected_along(&p.elements, thing.identity))
+            .collect())
     }
 
     /// Keep a step that was done, if it may have opened a menu, until the
@@ -4682,14 +4714,33 @@ pub fn describe(action: &Action, target: Option<&LiveElement>, app: &AppContext)
     describe_about(action, target, None, app)
 }
 
-/// The same, of an item in the menu of the thing called `about`.
+/// What is selected in `all` besides `thing`, in the same list. Nothing, if
+/// `thing` is not selected itself: a menu is for it alone then. The row that
+/// it is a part of may be what is selected.
+fn selected_along(all: &[RawElement], thing: u64) -> Vec<u64> {
+    /// A name, in a cell, in a row.
+    const DEEP: usize = 4;
+    let itself = all.iter().find(|e| e.identity == thing && thing != 0);
+    let within = |e: &&RawElement| e.parent.and_then(|p| all.get(p as usize));
+    let mut up = std::iter::successors(itself, within).take(DEEP);
+    let Some(row) = up.find(|e| e.selected) else {
+        return Vec::new();
+    };
+    all.iter()
+        .filter(|e| e.selected && e.parent == row.parent && e.role == row.role)
+        .filter(|e| e.identity != row.identity)
+        .map(|e| e.identity)
+        .collect()
+}
+
+/// The same, of an item in the menu of `about`.
 fn describe_about(
     action: &Action,
     target: Option<&LiveElement>,
     about: Option<&str>,
     app: &AppContext,
 ) -> String {
-    let about = about.map(|a| format!(" for “{}”", truncate(a, 40)));
+    let about = about.map(|a| format!(" for {a}"));
     let what = target
         .map(|t| {
             let role = t.role.as_str().replace('_', " ");
@@ -6138,6 +6189,8 @@ mod page_backend_tests {
         file: Mutex<&'static str>,
         /// What the first menu to open calls its item, and what others do.
         items: [&'static str; 2],
+        /// How many other files are selected with it.
+        others: Mutex<u64>,
         /// The menu that is open: the how-manieth.
         open: Mutex<Option<u64>>,
         did: Mutex<Vec<String>>,
@@ -6153,6 +6206,7 @@ mod page_backend_tests {
             Arc::new(Folder {
                 file: Mutex::new("Old notes.txt"),
                 items,
+                others: Mutex::default(),
                 open: Mutex::default(),
                 did: Mutex::default(),
                 input: Arc::default(),
@@ -6194,6 +6248,12 @@ mod page_backend_tests {
                 all.push(el(n * 100, Role::MenuItem, name, Some(0)));
                 all[4].frame = ITEM;
             }
+            let others = *self.others.lock().unwrap();
+            all[1].selected = others > 0;
+            all.extend((0..others).map(|i| RawElement {
+                selected: true,
+                ..el(50 + i, Role::Cell, "Thesis.txt", Some(0))
+            }));
             all
         }
 
@@ -6376,6 +6436,72 @@ mod page_backend_tests {
             );
             assert!(void, "{status:?}");
             assert_eq!(desk.did(), vec!["menu of the file"; opened]);
+        }
+    }
+
+    /// A menu's command is for all the files that are selected.
+    #[tokio::test(start_paused = true)]
+    async fn the_card_counts_the_files_a_menu_is_for_and_an_approval_is_for_those_alone() {
+        use crate::gate::{Scripted, ScriptedGate};
+        let steps = || vec![right_click("Old notes.txt"), press("Move to Trash")];
+        for (others, about) in [(0, ""), (1, " and 1 more"), (2, " and 2 more")] {
+            let desk = Folder::new(["Move to Trash"; 2]);
+            *desk.others.lock().unwrap() = others;
+            let gate = Arc::new(ScriptedGate::new([Scripted::Approve]));
+            let status = all_of(&desk.engine(gate.clone()), steps()).await;
+            assert!(matches!(status, BatchStatus::Completed), "{status:?}");
+            let summary =
+                format!("Click menu item “Move to Trash” for “Old notes.txt”{about} in Files");
+            assert_eq!(gate.requests()[0].summary, summary);
+        }
+        // Another one is selected while the person decides, or no longer.
+        for (before, after) in [(0, 1), (2, 3), (2, 0)] {
+            let desk = Folder::new(["Move to Trash"; 2]);
+            *desk.others.lock().unwrap() = before;
+            let there = desk.clone();
+            let gate = Meanwhile(
+                move || *there.others.lock().unwrap() = after,
+                ScriptedGate::new([Scripted::Approve]),
+            );
+            let status = all_of(&desk.engine(Arc::new(gate)), steps()).await;
+            let void = matches!(
+                status,
+                BatchStatus::Diverged {
+                    step: 1,
+                    error: StepError::ChangedDuringConfirmation
+                }
+            );
+            assert!(void, "{before} -> {after}: {status:?}");
+            assert!(desk.did().iter().all(|d| d.starts_with("menu")));
+        }
+    }
+
+    #[test]
+    fn what_is_selected_with_a_file_is_found_by_its_row() {
+        let sel = |id, role, parent| RawElement {
+            selected: true,
+            ..el(id, role, "", Some(parent))
+        };
+        let all = vec![
+            el(1, Role::Window, "Documents", None),
+            el(2, Role::List, "", Some(0)),
+            sel(3, Role::Row, 1),
+            el(4, Role::Cell, "a.txt", Some(2)),
+            el(5, Role::StaticText, "a.txt", Some(3)),
+            sel(6, Role::Row, 1),
+            el(7, Role::Row, "c.txt", Some(1)),
+            // The folder at the side that is open, and the view's tab.
+            el(8, Role::List, "", Some(0)),
+            sel(9, Role::Row, 7),
+            sel(10, Role::Tab, 0),
+        ];
+        // By the row, a cell in it, or the name in that.
+        for thing in [3, 4, 5] {
+            assert_eq!(selected_along(&all, thing), [6], "{thing}");
+        }
+        // Not selected itself, the only one there, or not told apart.
+        for thing in [7, 9, 10, 0, 99] {
+            assert!(selected_along(&all, thing).is_empty(), "{thing}");
         }
     }
 

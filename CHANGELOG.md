@@ -43,6 +43,9 @@ All notable changes to `deskmage` are documented in this file.
   closes the menu before it asks, and the card names what the menu was about ("Move to Trash"
   for "Old notes.txt"). After your yes it opens the menu again and presses the command, if both
   are still the same.
+- When other files are selected too, a menu's command is for all of them, and the card says so:
+  "Move to Trash" for "Old notes.txt" and 2 more. If the selection changes while you decide, the
+  approval is void.
 - A row called "Buy milk" or "Pay rent" in a to-do list, notes, a calendar, a text editor or
   a file manager is no purchase, and is not asked about any more. Buttons there are judged
   as before, and so is everything on web pages and in other apps.
