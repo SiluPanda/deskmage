@@ -294,7 +294,7 @@ async fn sliders_and_check_boxes_take_values_in_words() {
         assert!(now.contains(state), "{value}: {now}");
     }
     let odd = ax.perform(volume, ElementOp::SetValue("loud".into())).await;
-    assert!(matches!(odd, Err(PlatformError::Unsupported(_))), "{odd:?}");
+    assert!(matches!(odd, Err(PlatformError::NotTaken(_))), "{odd:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

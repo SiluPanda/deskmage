@@ -816,7 +816,8 @@ impl SnapshotRegistry {
     /// `typed`: deskmage has put text in a field since the snapshot, and a
     /// field that grows pushes aside what is next to it. Then places may be
     /// other ones too, if all that has a name is still in the same order.
-    /// The snapshot takes on the new places.
+    /// A text field may also be another object: some apps make a field anew
+    /// when the cursor comes or goes. The snapshot takes on what is new.
     pub fn reaffirm(&mut self, parts: &[RawSnapshot], changes: u64, typed: bool) -> Reaffirmed {
         if self.changes != changes {
             return Reaffirmed::TooEarly;
@@ -827,11 +828,12 @@ impl SnapshotRegistry {
         // Each with its number in the look. None: several go by this
         // identity, so it says nothing.
         let mut now: HashMap<(ElementSource, u64), Option<(usize, &RawElement)>> = HashMap::new();
-        let seen = parts
+        let seen: Vec<(ElementSource, &RawElement)> = parts
             .iter()
-            .flat_map(|p| p.elements.iter().map(|e| (p.source, e)));
-        for (n, (source, e)) in seen.enumerate() {
-            now.entry((source, e.identity))
+            .flat_map(|p| p.elements.iter().map(|e| (p.source, e)))
+            .collect();
+        for (n, (source, e)) in seen.iter().enumerate() {
+            now.entry((*source, e.identity))
                 .and_modify(|one| *one = None)
                 .or_insert(Some((n, e)));
         }
@@ -849,8 +851,23 @@ impl SnapshotRegistry {
         }) {
             return Reaffirmed::Changed;
         }
+        // The only field that is new and goes by the name of `e`.
+        let made_anew = |e: &Element| {
+            if !typed || !e.role.is_text_input() || e.label.trim().is_empty() {
+                return None;
+            }
+            let mut its = seen.iter().enumerate().filter(|(_, (source, n))| {
+                *source == e.source
+                    && n.role == e.role
+                    && label_key(&n.label) == label_key(&e.label)
+                    && !self.by_identity.contains_key(&(*source, n.identity))
+            });
+            let one = its.next().filter(|_| its.next().is_none());
+            one.map(|(i, (_, n))| (i, *n))
+        };
         let mut good = Vec::new();
         let mut moved = Vec::new();
+        let mut fresh = Vec::new();
         let mut last: HashMap<ElementSource, usize> = HashMap::new();
         for (i, e) in snap.elements.iter().enumerate() {
             if in_closed_menu(&snap.elements, i) {
@@ -859,10 +876,12 @@ impl SnapshotRegistry {
             }
             let title = matches!(e.role, Role::Window | Role::Application);
             let named = !e.label.trim().is_empty();
-            let same = now.get(&(e.source, e.identity)).copied().flatten();
-            let same = same.filter(|(_, n)| {
-                n.role == e.role && (title || label_key(&n.label) == label_key(&e.label))
-            });
+            let same = match now.get(&(e.source, e.identity)) {
+                Some(one) => one.filter(|(_, n)| {
+                    n.role == e.role && (title || label_key(&n.label) == label_key(&e.label))
+                }),
+                None => made_anew(e),
+            };
             match same {
                 Some((_, n)) if n.frame.approx_eq(&e.frame, SAME_PLACE) => {}
                 Some((_, n)) if typed => moved.push((i, n.frame)),
@@ -876,13 +895,30 @@ impl SnapshotRegistry {
                 return Reaffirmed::Changed;
             }
             good.push(e.token.index);
+            if let Some((_, n)) = same {
+                fresh.push((i, n));
+            }
         }
-        if !moved.is_empty()
+        // A look may end the handles of those before it.
+        for (i, n) in &fresh {
+            self.handles[*i] = n.handle;
+        }
+        fresh.retain(|(i, n)| snap.elements[*i].identity != n.identity);
+        if !(moved.is_empty() && fresh.is_empty())
             && let Some(current) = &mut self.current
         {
             let current = Arc::make_mut(current);
             for (i, frame) in moved {
                 current.elements[i].frame = frame;
+            }
+            for (i, n) in fresh {
+                let e = &mut current.elements[i];
+                let was = std::mem::replace(&mut e.identity, n.identity);
+                if let Some(its) = self.by_identity.get_mut(&(e.source, was)) {
+                    its.retain(|at| *at != i as u32);
+                }
+                let its = self.by_identity.entry((e.source, n.identity)).or_default();
+                its.push(i as u32);
             }
         }
         for i in good {
@@ -1273,6 +1309,78 @@ mod tests {
             let is = reg.reaffirm(&[part(now)], n, true);
             assert_eq!(is, Reaffirmed::Changed, "{what}");
             assert!(reg.resolve(ElementToken::new(1, 2)).is_err(), "{what}");
+        }
+    }
+
+    /// Contacts on a Mac does that: "First" is another object once the cursor
+    /// is in it, and yet another when it leaves.
+    #[test]
+    fn a_field_that_is_made_anew_when_the_cursor_comes_or_goes_is_still_the_same() {
+        let mut now = form();
+        now[1] = RawElement {
+            handle: NativeHandle(70),
+            identity: 71,
+            value: Some("Groceries".into()),
+            ..now[1].clone()
+        };
+        let mut reg = voided(CREATED);
+        let n = reg.changes();
+        let look = |now: &[RawElement]| vec![part(now.to_vec())];
+        assert_eq!(
+            reg.reaffirm(&look(&now), n, false),
+            Reaffirmed::Changed,
+            "nothing was typed"
+        );
+        assert_eq!(reg.reaffirm(&look(&now), n, true), Reaffirmed::Same);
+        let field = ElementToken::new(1, 1);
+        let is = reg.resolve(field).unwrap();
+        assert_eq!((is.handle, is.element.identity), (NativeHandle(70), 71));
+        // What happens to the new one is known, and it may be made anew again.
+        let its = |identity| InvalidationScope::Identity {
+            source: ElementSource::Sim,
+            identity,
+            subtree: false,
+        };
+        assert_eq!(reg.invalidate(its(11), CREATED), 0);
+        assert_eq!(reg.invalidate(its(71), CREATED), 1);
+        now[1].identity = 72;
+        let n = reg.changes();
+        assert_eq!(reg.reaffirm(&look(&now), n, true), Reaffirmed::Same);
+        assert_eq!(reg.resolve(field).unwrap().element.identity, 72);
+        // Not where two go by its name, another one does, or it is a button.
+        type Change = fn(&mut Vec<RawElement>);
+        let changes: [(&str, Change); 4] = [
+            ("two", |v| {
+                v.push(raw(80, v[1].role.clone(), &v[1].label.clone(), Some(0)))
+            }),
+            ("another name", |v| v[1].label = "Search".into()),
+            ("another role", |v| v[1].role = Role::StaticText),
+            ("a button", |v| v[2].identity = 81),
+        ];
+        for (what, change) in changes {
+            let mut now = now.clone();
+            now[1].identity = 73;
+            change(&mut now);
+            let mut reg = voided(CREATED);
+            let n = reg.changes();
+            assert_eq!(
+                reg.reaffirm(&look(&now), n, true),
+                Reaffirmed::Changed,
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_ref_takes_on_the_handle_of_the_look_that_reaffirms_it() {
+        let mut now = form();
+        now.iter_mut().for_each(|e| e.handle.0 += 100);
+        let mut reg = voided(CREATED);
+        let n = reg.changes();
+        assert_eq!(reg.reaffirm(&[part(now)], n, false), Reaffirmed::Same);
+        for i in 0..5 {
+            let is = reg.resolve(ElementToken::new(1, i)).unwrap();
+            assert_eq!(is.handle, NativeHandle(110 + u64::from(i)));
         }
     }
 

@@ -566,9 +566,12 @@ fn step_line(a: &Action) -> Option<String> {
     })
 }
 
-/// Why a step failed, in the few words the model knows.
-fn reason(a: &Action, e: &StepError) -> &'static str {
+/// Why a step failed, in the few words the model knows. What a field takes
+/// is worth more words: told only that "7:30" did not work in the box for the
+/// hours, it tried again; told that it takes a number, it wrote "7" there.
+fn reason<'a>(a: &Action, e: &'a StepError) -> &'a str {
     match e {
+        StepError::Platform(PlatformError::NotTaken(takes)) => takes,
         StepError::NoSuchApp { .. } => "no app has that name",
         StepError::Platform(PlatformError::NotFound(_)) if matches!(a, Action::OpenApp { .. }) => {
             "no app has that name"

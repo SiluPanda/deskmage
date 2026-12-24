@@ -22,6 +22,10 @@ let maxValueChars = 2000
 
 // MARK: - Handle table
 
+/// Most handles kept; past it, those go that are older than the last two
+/// snapshots of their app.
+private let maxHandles = 20_000
+
 private struct HandleEntry {
     let element: AXUIElement
     let pid: pid_t
@@ -49,13 +53,17 @@ private func lookup(_ handle: UInt64) -> HandleEntry? {
     handleTable.with { $0.entries[handle] }
 }
 
-/// Start a new snapshot epoch for `pid` and retire handles older than the
-/// previous one.
+/// Start a new snapshot epoch for `pid`. The handles of earlier ones stay
+/// good: a plan of several steps is made for one snapshot, and the screen is
+/// looked at again between them.
 private func beginEpoch(pid: pid_t) -> UInt64 {
     handleTable.with { s in
         let e = (s.epochs[pid] ?? 0) + 1
         s.epochs[pid] = e
-        s.entries = s.entries.filter { $0.value.pid != pid || $0.value.epoch + 1 >= e }
+        if s.entries.count > maxHandles {
+            let epochs = s.epochs
+            s.entries = s.entries.filter { $0.value.epoch + 1 >= epochs[$0.value.pid] ?? 0 }
+        }
         return e
     }
 }
@@ -820,6 +828,9 @@ private let delivered: Int32 = 1
 private let covered: Int32 = -3
 private let occupied: Int32 = -4
 
+/// `od_ax_perform` result: this element takes a number, and that is none.
+private let noNumber: Int32 = -5
+
 /// Operation codes for `od_ax_perform`.
 private enum Op: Int32 {
     case press = 0, focus = 1, setValue = 2, insertText = 3, scrollBy = 4, raise = 5, open = 6, showMenu = 7
@@ -960,11 +971,58 @@ private func number(_ text: String, for el: AXUIElement) -> Double? {
     return nil
 }
 
+/// Roles that text is typed into.
+private let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox"]
+
+/// How long the field that takes the place of another may need to be there,
+/// and how often it is looked for, unless its app tells of a change sooner.
+private let fieldWait = DispatchTimeInterval.milliseconds(500)
+private let fieldLook = DispatchTimeInterval.milliseconds(25)
+
+/// Put the focus on the element of `handle`.
+///
+/// Some apps put another element in its place when the cursor comes:
+/// Contacts does, in every field of a card. The handle then stands for that
+/// one, if it has the focus, and the same role and name.
+private func focus(_ handle: UInt64, _ entry: HandleEntry) -> Int32 {
+    let was = readInfo(entry.element).0
+    let err = AXUIElementSetAttributeValue(entry.element, "AXFocused" as CFString, kCFBooleanTrue)
+    guard err == .success, let was else { return err.rawValue }
+    let deadline = DispatchTime.now() + fieldWait
+    var changes: Changes?
+    while copyMany(entry.element, ["AXRole"]).1 == .invalidUIElement {
+        if let now = asElement(copyAttr(appElement(entry.pid), "AXFocusedUIElement")),
+            let info = readInfo(now).0, info.role == was.role, info.label == was.label
+        {
+            let its = HandleEntry(element: now, pid: entry.pid, epoch: entry.epoch)
+            handleTable.with { $0.entries[handle] = its }
+            break
+        }
+        guard DispatchTime.now() < deadline else { return AXError.invalidUIElement.rawValue }
+        if changes == nil { changes = Changes(in: entry.pid) }
+        changes?.wait(until: min(deadline, .now() + fieldLook))
+    }
+    return 0
+}
+
+/// Fill in what `handle` stands for: a text field with the focus in it, as a
+/// person does. Contacts shows what is put in its other fields too, but saves
+/// only the one that has the cursor, or had it.
+private func fillIn(_ handle: UInt64, _ entry: HandleEntry, _ text: String) -> Int32 {
+    let (v, _) = copyMany(entry.element, ["AXRole", "AXFocused"])
+    if textRoles.contains(asString(v[0]) ?? ""), asBool(v[1]) == false, settable(entry.element, "AXFocused"),
+        focus(handle, entry) == AXError.invalidUIElement.rawValue
+    {
+        return AXError.invalidUIElement.rawValue
+    }
+    return setValue(lookup(handle)?.element ?? entry.element, text)
+}
+
 private func setValue(_ el: AXUIElement, _ text: String) -> Int32 {
     guard let role = asString(copyAttr(el, "AXRole")), numberRoles.contains(role) else {
         return AXUIElementSetAttributeValue(el, "AXValue" as CFString, text as CFString).rawValue
     }
-    guard let n = number(text, for: el) else { return AXError.illegalArgument.rawValue }
+    guard let n = number(text, for: el) else { return noNumber }
     if !settable(el, "AXValue"), let now = copyAttr(el, "AXValue") as? NSNumber, n == 0 || n == 1 {
         // A check box: pressed if it is not that way yet.
         return now.doubleValue == n ? 0 : act(el, "AXPress")
@@ -974,7 +1032,8 @@ private func setValue(_ el: AXUIElement, _ text: String) -> Int32 {
 
 /// Returns 0 on success, 1 when an action was delivered but not yet
 /// acknowledged, an AXError raw value, -1 for an unknown handle, -3 when
-/// the element is covered, or -4 when another control is in its middle.
+/// the element is covered, -4 when another control is in its middle, or -5
+/// for a value that is no number where one is needed.
 @_cdecl("od_ax_perform")
 public func od_ax_perform(
     _ handle: UInt64, _ op: Int32, _ text: UnsafePointer<CChar>?, _ dx: Int32, _ dy: Int32
@@ -994,9 +1053,9 @@ public func od_ax_perform(
         }
         return click(el, pid: entry.pid, right: true)
     case .focus:
-        return AXUIElementSetAttributeValue(el, "AXFocused" as CFString, kCFBooleanTrue).rawValue
+        return focus(handle, entry)
     case .setValue:
-        return setValue(el, odString(text))
+        return fillIn(handle, entry, odString(text))
     case .insertText:
         return AXUIElementSetAttributeValue(el, "AXSelectedText" as CFString, odString(text) as CFString).rawValue
     case .scrollBy:

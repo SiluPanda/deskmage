@@ -423,9 +423,9 @@ async fn a_number_box_is_set_by_its_number() {
     set("07").await.unwrap();
     // The planner hears what the box takes.
     for wrong in ["07:30", "60", "-1", "half past"] {
-        let e = set(wrong).await.unwrap_err().to_string();
-        let want = format!("this box takes a number from 0 to 59, not {wrong:?}");
-        assert!(e.ends_with(&want), "{e}");
+        let e = set(wrong).await.unwrap_err();
+        let want = PlatformError::NotTaken("this box takes a number from 0 to 59".into());
+        assert_eq!(e, want, "{wrong}");
     }
     // Emptied and typed into.
     set("").await.unwrap();
@@ -1247,7 +1247,7 @@ async fn a_tree_is_told_as_a_person_reads_it() {
 #[tokio::test]
 async fn a_lists_headings_are_told_above_their_rows() {
     let (mut d, windows) = calculator();
-    let mut list = |n: u32, kind: u32, items: [(u32, &str, i32, i32); 4]| {
+    let mut list = |n: u32, kind: u32, items: [(u32, &str, i32, i32, i32); 4]| {
         let y = 60 + 10 * (n as i32 - 40);
         d.add(
             CALCULATOR,
@@ -1255,23 +1255,25 @@ async fn a_lists_headings_are_told_above_their_rows() {
             &p(2),
             Node::new(kind, "").at(0, y, 360, 200),
         );
-        for (k, (role, name, x, y)) in (1..).zip(items) {
-            let item = Node::new(role, name).at(x, y, 90, 30);
+        for (k, (role, name, x, y, high)) in (1..).zip(items) {
+            let item = Node::new(role, name).at(x, y, 90, high);
             d.add(CALCULATOR, &p(n + k), &p(n), item);
         }
     };
+    // The places are GNOME Calendar's: a row begins a little above the end of
+    // its heading.
     let agenda = [
-        (role::LIST_ITEM, "No events", 0, 100),
-        (role::LIST_ITEM, "Team meeting", 0, 180),
-        (role::LABEL, "Today", 0, 70),
-        (role::LABEL, "Tomorrow", 0, 150),
+        (role::LIST_ITEM, "No events", 0, 129, 21),
+        (role::LIST_ITEM, "Team meeting", 0, 177, 30),
+        (role::LABEL, "Today", 0, 106, 27),
+        (role::LABEL, "Tomorrow", 0, 154, 27),
     ];
     list(40, role::LIST, agenda);
     let icons = [
-        (role::LIST_ITEM, "Trips", 100, 300),
-        (role::LIST_ITEM, "Music", 0, 300),
-        (role::LIST_ITEM, "Work", 100, 270),
-        (role::LIST_ITEM, "Home", 0, 270),
+        (role::LIST_ITEM, "Trips", 100, 300, 30),
+        (role::LIST_ITEM, "Music", 0, 300, 30),
+        (role::LIST_ITEM, "Work", 100, 270, 30),
+        (role::LIST_ITEM, "Home", 0, 270, 30),
     ];
     list(50, role::LIST_BOX, icons);
     let screen = Arc::new(Screen::with(windows));

@@ -105,6 +105,25 @@ fn did(line: &str, why: Option<&str>, installed: &[String]) -> Did {
     }
 }
 
+/// "It did not work" says nothing about a box for the hours: the model wrote
+/// "7:30" there again.
+#[test]
+fn the_model_is_told_what_a_field_takes() {
+    let takes = "this box takes a number from 0 to 23";
+    let mut t = Translator::new(None, &[]);
+    let set = parse_step(r#"set 100 "" = "7:30""#).unwrap();
+    let step = |failed| Did::Step {
+        action: Box::new(t.action(set).unwrap()),
+        failed: Some(failed),
+        idle: false,
+    };
+    let told = did_line(&step(StepError::Platform(PlatformError::NotTaken(
+        takes.into(),
+    ))));
+    let want = format!(r#"set "" = "7:30" -> failed: {takes}"#);
+    assert_eq!(told.as_deref(), Some(&*want));
+}
+
 #[test]
 fn the_prompt_is_the_one_the_model_was_trained_on() {
     let shared = shared();

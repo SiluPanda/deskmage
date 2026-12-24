@@ -51,6 +51,10 @@ pub enum PlatformError {
     /// By this app. Another window can be in front and still get no keys.
     #[error("{0} keeps the keyboard, as an app with an open menu does: close it first (Escape)")]
     KeyboardHeld(String),
+    /// A field takes no such value: what it does take. Small models are told
+    /// it word for word, so nothing that an app says belongs in it.
+    #[error("{0}")]
+    NotTaken(String),
     #[error("backend error: {0}")]
     Backend(String),
 }

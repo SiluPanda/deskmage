@@ -738,13 +738,17 @@ fn as_read(nodes: Vec<Walked>) -> Vec<Walked> {
 /// Puts what is in a list, `kids`, in the order it has on the screen, if
 /// one is below the other there. GTK 4 gives a list's headings after all of
 /// its rows, and a calendar's "Tomorrow" is then no heading of anything.
+/// They may overlap a little, as they do there.
 fn from_the_top(nodes: &[Walked], kids: &mut [usize]) {
     let mut placed: Vec<(Rect, usize)> = kids
         .iter()
         .filter_map(|k| Some((nodes[*k].info.extents.filter(|r| !r.is_empty())?, *k)))
         .collect();
     placed.sort_by(|(a, _), (b, _)| a.y.total_cmp(&b.y));
-    let below = |w: &[(Rect, usize)]| w[1].0.y > w[0].0.max_y() - 1.0;
+    let below = |w: &[(Rect, usize)]| {
+        let (upper, lower) = (w[0].0, w[1].0);
+        lower.y >= upper.center().y && upper.max_y() <= lower.center().y
+    };
     if placed.len() == kids.len() && placed.windows(2).all(below) {
         for (kid, (_, k)) in kids.iter_mut().zip(placed) {
             *kid = k;
@@ -1032,13 +1036,13 @@ async fn set_number(conn: &Connection, obj: &ObjRef, text: &str) -> PlatformResu
         }
         (None, _) => {}
     }
-    Err(PlatformError::Backend(match range {
+    Err(PlatformError::NotTaken(match range {
         Some((min, max)) => format!(
-            "this box takes a number from {} to {}, not {text:?}",
+            "this box takes a number from {} to {}",
             number(min),
             number(max)
         ),
-        None => format!("this box takes a number, not {text:?}"),
+        None => "this box takes a number".into(),
     }))
 }
 

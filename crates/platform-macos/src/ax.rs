@@ -194,6 +194,7 @@ fn perform_error(code: i32) -> PlatformError {
         -4 => PlatformError::Backend(
             "there is another control in the middle of it: use that one".into(),
         ),
+        -5 => PlatformError::NotTaken("it takes a number, a percentage, or on or off".into()),
         -25201 => PlatformError::Unsupported("the element takes no such value".into()),
         -25211 => PlatformError::PermissionDenied("Accessibility".into()),
         -25204 => PlatformError::Timeout("the app did not complete the AX request".into()),

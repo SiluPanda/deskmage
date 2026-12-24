@@ -123,6 +123,10 @@ All notable changes to `deskmage` are documented in this file.
 - In `auto` mode the next step waits for what a press opened: a folder, a page, a menu. Before,
   a plan that pressed "Documents" and then "Save" was quicker than the dialog, and the file went
   to the folder that was open before.
+- A plan goes on when an app makes a text field anew as the cursor comes or goes. Contacts on a
+  Mac does so with every field of a card.
+- A small model hears what a number box takes ("a number from 0 to 23"). Told only that it did not
+  work, it put "7:30" into the box for the hours again.
 - `open_app` waits until the app's window can be read (3 s at most). An app that was starting
   looked empty to the next step.
 - Which row, file or tab is selected is told (`selected`), and selecting one counts as a change
@@ -137,6 +141,10 @@ All notable changes to `deskmage` are documented in this file.
 - `navigate` opens the default browser when no browser is in front, and sliders and check boxes
   can be set by value ("40", "50%", "on").
 - Opening an app that is running without a window gives it one, as a click in the Dock does.
+- A text field is filled in with the cursor in it, as you would. Contacts showed what it was given
+  in its other fields, and saved only the first name.
+- A plan of more than two steps no longer loses its elements. deskmage forgot them after it had
+  looked at the screen twice, and the planner was asked again.
 - Commands in an app's menus: "Export as PDF…" or "Sort By Name" is pressed by its name, and no
   menu opens for it. Planners are shown the commands that share a word with the task. Tried
   only against stand-ins so far, not on a live Mac desktop.

@@ -314,8 +314,8 @@ pub(crate) enum AxOp<'a> {
 
 /// 0 on success, 1 for an action that was delivered but not acknowledged,
 /// -1 for an unknown handle, -2 for text with a NUL byte, -3 for an element
-/// that is covered, -4 for one with another control in its middle, otherwise
-/// an AXError code.
+/// that is covered, -4 for one with another control in its middle, -5 for a
+/// value that is no number where one is needed, otherwise an AXError code.
 pub(crate) fn ax_perform(handle: u64, op: AxOp<'_>) -> i32 {
     let (code, text, dx, dy) = match op {
         AxOp::Press => (0, None, 0, 0),
