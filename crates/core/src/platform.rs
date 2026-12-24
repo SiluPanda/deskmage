@@ -328,6 +328,16 @@ pub trait PlatformAccessibility: Send + Sync {
     }
 }
 
+/// Is what is under the pointer a tooltip, which shows for a place the
+/// pointer has left and goes by itself?
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TooltipHere {
+    No,
+    /// A pop-up of a kind that tooltips are too.
+    Perhaps,
+    Yes,
+}
+
 /// Handler for raw physical-input events. Called on the tap thread; must not
 /// block.
 pub type RawEventHandler = Box<dyn FnMut(&RawInputEvent) + Send>;
@@ -340,6 +350,12 @@ pub trait PlatformInput: Send + Sync {
     fn post_mouse(&self, ev: MouseEvent) -> PlatformResult<()>;
     fn post_scroll(&self, at: Point, dx: i32, dy: i32) -> PlatformResult<()>;
     fn cursor_position(&self) -> PlatformResult<Point>;
+
+    /// Would a click right where the pointer is now go to a tooltip? Never
+    /// so where tooltips let clicks through, or where nothing tells.
+    fn tooltip_here(&self) -> PlatformResult<TooltipHere> {
+        Ok(TooltipHere::No)
+    }
 
     /// Install the physical-input tap; every raw event is passed to
     /// `handler` (tagged synthetic or not).

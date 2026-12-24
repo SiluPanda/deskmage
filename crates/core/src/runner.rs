@@ -55,7 +55,7 @@ use crate::menus::{MenuLook, in_closed_menu};
 use crate::platform::{
     ElementOp, KeyDest, LiveElement, ObserveScope, OcrText, OverlayCommand, PillMode,
     PlatformAccessibility, PlatformAudio, PlatformCapture, PlatformError, PlatformInput,
-    PlatformOverlay, PlatformResult, ReviewCard, StreamHandle,
+    PlatformOverlay, PlatformResult, ReviewCard, StreamHandle, TooltipHere,
 };
 use crate::privacy::{MaskedFrame, SecureFieldMask};
 use crate::shadow::ShadowTools;
@@ -3301,6 +3301,7 @@ impl Engine {
         if let Some(l) = hit.filter(|l| l.role.is_activatable()) {
             return Err(fail(StepError::Covered(l.label)));
         }
+        self.point_at(run, index, t).await?;
         self.input
             .click(
                 t.point,
@@ -3310,6 +3311,42 @@ impl Engine {
                 KeyDest::Hid,
             )
             .map_err(|e| fail(e.into()))
+    }
+
+    /// Bring the pointer to `t`, and wait for a tooltip of the place it
+    /// comes from to go: if it covers `t`, it would get the click.
+    async fn point_at(&self, run: &Run, index: usize, t: &Resolved) -> Result<(), StepEnd> {
+        let fail = |error| StepEnd::Stop(BatchStatus::Failed { step: index, error });
+        let mut rx = self.router.bus().subscribe();
+        self.input.mouse_move(t.point).map_err(|e| fail(e.into()))?;
+        let since = Instant::now();
+        let mut waited = false;
+        loop {
+            let most = match self.input.backend().tooltip_here() {
+                Ok(TooltipHere::Yes) => TOOLTIP_GOES_WITHIN,
+                Ok(TooltipHere::Perhaps) => POPUP_GOES_WITHIN,
+                Ok(TooltipHere::No) | Err(_) => break,
+            };
+            let end = since + most;
+            if Instant::now() >= end {
+                break;
+            }
+            waited = true;
+            tokio::select! {
+                biased;
+                _ = run.cancel.cancelled() => return Err(StepEnd::Stop(BatchStatus::Aborted { cause: self.abort_cause(run) })),
+                _ = rx.recv() => {}
+                _ = tokio::time::sleep_until(end.min(Instant::now() + TOOLTIP_LOOK)) => {}
+            }
+        }
+        if waited {
+            // Meanwhile a person may have taken the mouse, or a window come.
+            self.wait_resumed(run, index).await?;
+            if let Some(e) = self.covered(t).await {
+                return Err(fail(e));
+            }
+        }
+        Ok(())
     }
 
     /// Dispatch one (already approved) action.
@@ -3353,13 +3390,21 @@ impl Engine {
         if drive {
             let landing: Vec<&Resolved> = match action {
                 Action::Click { .. } | Action::Scroll { .. } => target.into_iter().collect(),
+                // An element is asked to act.
+                Action::FocusOrClick { .. } => {
+                    target.into_iter().filter(|t| t.live.is_none()).collect()
+                }
                 Action::Drag { .. } => target.into_iter().chain(drop_target).collect(),
                 _ => Vec::new(),
             };
-            for t in landing.into_iter().filter(|t| t.place().is_some()) {
+            let landing = landing.into_iter().filter(|t| t.place().is_some());
+            for t in landing.clone() {
                 if let Some(e) = self.covered(t).await {
                     return Err(fail(e));
                 }
+            }
+            if let Some(first) = landing.into_iter().next() {
+                self.point_at(run, index, first).await?;
             }
         }
         if let Action::Drag {
@@ -4598,6 +4643,13 @@ fn lands_in_the_middle(action: &Action, mode: ExecMode, source: ElementSource) -
 /// that it has come.
 const LOOK_AGAIN: Duration = Duration::from_millis(100);
 
+/// How long a tooltip may stay once the pointer has left its place (Qt's
+/// stay 300 ms), and how long a pop-up that may be one (GTK 4's go as soon
+/// as the app sees the pointer elsewhere). How often to look.
+const TOOLTIP_GOES_WITHIN: Duration = Duration::from_millis(600);
+const POPUP_GOES_WITHIN: Duration = Duration::from_millis(150);
+const TOOLTIP_LOOK: Duration = Duration::from_millis(10);
+
 /// How long the focus may take to move after a click.
 const FOCUS_MOVES_WITHIN: Duration = Duration::from_millis(400);
 
@@ -5790,6 +5842,47 @@ mod page_backend_tests {
         let once = vec![(Left, 1)];
         let drive = ExecMode::Drive;
         assert_eq!(run(drive, 2, &press("Documents")).await, (true, once, true));
+    }
+
+    /// The pointer comes from a place whose tooltip covers the target. The
+    /// click waits until it is gone, but not for something that stays.
+    #[tokio::test(start_paused = true)]
+    async fn a_click_waits_for_a_tooltip_to_go() {
+        use crate::platform::MouseEventKind::{Down, Move, Up};
+        use TooltipHere::{No, Perhaps, Yes};
+        let left = crate::action::MouseButton::Left;
+        let press = || Action::Press {
+            target: Target::label("Documents"),
+        };
+        // What the looks find, how many there are, and how much longer than
+        // without a tooltip the step takes.
+        let mut without = None;
+        for (finds, looks, ms) in [
+            (vec![No], 1, 0..5),
+            (vec![Yes, Yes, No], 3, 20..30),
+            (vec![Perhaps, Perhaps, No], 3, 20..30),
+            (vec![Yes; 100], 61, 600..620),
+            (vec![Perhaps; 100], 16, 150..170),
+        ] {
+            let (desk, input) = files();
+            let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+            *desk.shows.lock().unwrap() = Some(2);
+            e.observe().await.unwrap();
+            *input.tooltips.lock().unwrap() = finds.iter().rev().copied().collect();
+            let start = Instant::now();
+            let res = e.run_batch(one(ExecMode::Auto, press()), None, None).await;
+            assert!(res.is_completed(), "{finds:?}: {:?}", res.status);
+            let took = start.elapsed();
+            let more = (took - *without.get_or_insert(took)).as_millis();
+            assert!(ms.contains(&more), "{finds:?}: {more} ms");
+            assert_eq!(finds.len() - input.tooltips.lock().unwrap().len(), looks);
+            let sent = input.posted().into_iter().map(|p| match p {
+                Posted::Mouse(m) => m.kind,
+                other => panic!("{other:?}"),
+            });
+            let sent = sent.collect::<Vec<_>>();
+            assert_eq!(sent, [Move, Move, Down(left), Up(left)], "{finds:?}");
+        }
     }
 
     /// What the engine shows.

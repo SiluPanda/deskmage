@@ -21,7 +21,7 @@ use deskmage_core::geometry::Point;
 use deskmage_core::keys::{Key, Modifiers};
 use deskmage_core::platform::{
     KeyDest, MouseEvent, MouseEventKind, PlatformError, PlatformInput, PlatformResult,
-    RawEventHandler, StreamHandle,
+    RawEventHandler, StreamHandle, TooltipHere,
 };
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xkb::ConnectionExt as _;
@@ -412,6 +412,42 @@ impl X11 {
             .and_then(|p| i32::try_from(p).ok()))
     }
 
+    /// What kind of window the pointer is over. A tooltip is one that the
+    /// window manager leaves alone. GTK 4 says of all its pop-ups that they
+    /// are menus; some toolkits say nothing.
+    fn tooltip_here(&self) -> PlatformResult<TooltipHere> {
+        let under = self.conn.query_pointer(self.root).map_err(x_err)?;
+        let window = under.reply().map_err(x_err)?.child;
+        if window == x11rb::NONE {
+            return Ok(TooltipHere::No);
+        }
+        let about = self.conn.get_window_attributes(window).map_err(x_err)?;
+        // One that went away meanwhile is not there.
+        let Ok(about) = about.reply() else {
+            return Ok(TooltipHere::No);
+        };
+        let ours = i32::try_from(std::process::id()).ok();
+        if !about.override_redirect || self.owner(window)? == ours {
+            return Ok(TooltipHere::No);
+        }
+        let kind = self.atom("_NET_WM_WINDOW_TYPE")?;
+        let kinds = self
+            .conn
+            .get_property(false, window, kind, AtomEnum::ATOM, 0, 8)
+            .map_err(x_err)?
+            .reply()
+            .map_err(x_err)?;
+        let kinds: Vec<u32> = kinds.value32().map_or(Vec::new(), Iterator::collect);
+        let is = |name: &str| Ok::<_, PlatformError>(kinds.contains(&self.atom(name)?));
+        Ok(if is("_NET_WM_WINDOW_TYPE_TOOLTIP")? {
+            TooltipHere::Yes
+        } else if kinds.is_empty() || is("_NET_WM_WINDOW_TYPE_MENU")? {
+            TooltipHere::Perhaps
+        } else {
+            TooltipHere::No
+        })
+    }
+
     fn pointer(&self) -> PlatformResult<Point> {
         let r = self
             .conn
@@ -532,6 +568,10 @@ impl PlatformInput for X11Input {
 
     fn cursor_position(&self) -> PlatformResult<Point> {
         self.x().pointer()
+    }
+
+    fn tooltip_here(&self) -> PlatformResult<TooltipHere> {
+        self.x().tooltip_here()
     }
 
     fn watch_physical_input(&self, handler: RawEventHandler) -> PlatformResult<StreamHandle> {
@@ -733,6 +773,57 @@ mod tests {
         assert!(scoped.post_text("a", KeyDest::Hid).is_err());
         assert!(scoped.post_scroll(Point::new(1.0, 1.0), 0, 50).is_err());
         assert!(!fake.take_log().iter().any(|l| l.starts_with("Key")));
+    }
+
+    #[test]
+    fn a_tooltip_under_the_pointer_is_told_from_windows_and_menus() {
+        const ATOM: u32 = 4;
+        let (fake, input) = display(0);
+        let window = (0x50_0001, 0, 0, 800, 600, true);
+        let above = |shown: bool, bare: bool, pid: u32, kinds: &[&str]| {
+            let mut st = fake.state.lock().unwrap();
+            st.windows = vec![window, (0x60_0003, 252, 326, 323, 31, shown)];
+            st.override_redirect = if bare { vec![0x60_0003] } else { Vec::new() };
+            st.set_prop(0x60_0003, "_NET_WM_PID", 6, vec![pid]);
+            let kinds = kinds
+                .iter()
+                .map(|k| st.atom(&format!("_NET_WM_WINDOW_TYPE_{k}")))
+                .collect();
+            st.set_prop(0x60_0003, "_NET_WM_WINDOW_TYPE", ATOM, kinds);
+        };
+        let at = |x: f64, y: f64| {
+            input
+                .post_mouse(MouseEvent {
+                    kind: MouseEventKind::Move,
+                    at: Point::new(x, y),
+                    click_count: 1,
+                    modifiers: Modifiers::NONE,
+                })
+                .unwrap();
+            input.tooltip_here().unwrap()
+        };
+        use TooltipHere::{No, Perhaps, Yes};
+        for (kinds, want) in [
+            (&["TOOLTIP"][..], Yes),
+            (&["TOOLTIP", "NORMAL"], Yes),
+            (&["MENU"], Perhaps),
+            (&[], Perhaps),
+            (&["POPUP_MENU"], No),
+            (&["COMBO"], No),
+        ] {
+            above(true, true, 4242, kinds);
+            assert_eq!(at(413.0, 342.0), want, "{kinds:?}");
+            // Beside it, over the window or over nothing.
+            assert_eq!(at(413.0, 304.0), No, "{kinds:?}");
+            assert_eq!(at(1000.0, 342.0), No, "{kinds:?}");
+        }
+        let tooltip = &["TOOLTIP"][..];
+        above(false, true, 4242, tooltip);
+        assert_eq!(at(413.0, 342.0), No, "it is gone");
+        above(true, false, 4242, tooltip);
+        assert_eq!(at(413.0, 342.0), No, "it is a window like others");
+        above(true, true, std::process::id(), tooltip);
+        assert_eq!(at(413.0, 342.0), No, "it is ours");
     }
 
     /// An app was brought to the front while another one had a menu open:

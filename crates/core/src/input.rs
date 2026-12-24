@@ -336,7 +336,7 @@ impl SafeInput {
 #[cfg(any(test, feature = "testkit"))]
 pub mod recording {
     use super::*;
-    use crate::platform::{RawEventHandler, StreamHandle};
+    use crate::platform::{RawEventHandler, StreamHandle, TooltipHere};
     use crate::sovereignty::RawInputEvent;
     use std::sync::atomic::AtomicU64;
 
@@ -367,6 +367,9 @@ pub mod recording {
         pub os_keys: Mutex<Vec<Key>>,
         pub os_buttons: Mutex<Vec<MouseButton>>,
         pub tap: TapSlot,
+        /// What the next looks for a tooltip under the pointer find, the
+        /// last one first. Then there is none.
+        pub tooltips: Mutex<Vec<TooltipHere>>,
     }
 
     impl RecordingInput {
@@ -445,6 +448,10 @@ pub mod recording {
         }
         fn cursor_position(&self) -> Result<Point, PlatformError> {
             Ok(Point::default())
+        }
+        fn tooltip_here(&self) -> Result<TooltipHere, PlatformError> {
+            let next = self.tooltips.lock().unwrap().pop();
+            Ok(next.unwrap_or(TooltipHere::No))
         }
         fn watch_physical_input(
             &self,

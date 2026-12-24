@@ -169,6 +169,11 @@ All notable changes to `deskmage` are documented in this file.
   elsewhere would.
 - Planners are told which apps are open, as on macOS. Helpers without a window are not listed.
 - An app that does not answer is named, not the call it did not answer.
+- A click waits until a tooltip that covers its place has gone. The tooltip belonged to the place
+  the mouse came from, and it got the click: in a save dialog "Documents" stayed closed, and the
+  file went to another folder.
+- A list's headings are told above their rows. GTK 4 names them after all the rows, so nothing said
+  which events in a calendar are for today.
 
 **Windows**
 
@@ -182,6 +187,10 @@ All notable changes to `deskmage` are documented in this file.
   - `open_app` waits for the window of an app that was running already. Before, the next step
     could look at the app that had been in front.
   - deskmage took its own clicks for yours, and paused: "You took the mouse".
+  - The commands of a file's right-click menu can be read and pressed. Its pop-up says that it is
+    off the screen, so what is in it was left out.
+  - A file is selected alone before its menu opens, as with a right-click. File Explorer added it
+    to the files that were selected, so "Delete" would have been for all of them.
   - `deskmage doctor` found no browser. It looked on `PATH` only, where none is.
 - A model's download can start anew when the server asks for that.
 

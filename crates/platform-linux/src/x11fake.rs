@@ -167,6 +167,18 @@ impl State {
         })
     }
 
+    /// The top-level window shown at a place (0: none). The last of
+    /// `windows` is the topmost.
+    fn window_at(&self, (x, y): (i16, i16)) -> u32 {
+        let within = |v: i16, from: i16, size: u16| {
+            (0..i32::from(size)).contains(&(i32::from(v) - i32::from(from)))
+        };
+        let mut from_the_top = self.windows.iter().rev();
+        from_the_top
+            .find(|w| w.5 && within(x, w.1, w.3) && within(y, w.2, w.4))
+            .map_or(0, |w| w.0)
+    }
+
     /// Keycode `kc` produces `syms` (unshifted, shifted).
     pub fn map_key(&mut self, kc: u8, syms: [u32; 2]) {
         let i = usize::from(kc - MIN_KEYCODE) * usize::from(PER);
@@ -688,7 +700,7 @@ fn answer(st: &mut State, r: Request<'_>, sequence: u16) -> Option<Vec<u8>> {
             sequence,
             length: 0,
             root: ROOT,
-            child: 0,
+            child: st.window_at(st.pointer),
             root_x: st.pointer.0,
             root_y: st.pointer.1,
             win_x: st.pointer.0,
