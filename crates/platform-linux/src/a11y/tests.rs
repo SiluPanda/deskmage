@@ -333,6 +333,23 @@ async fn the_focused_field_takes_text_before_any_snapshot() {
 }
 
 #[tokio::test]
+async fn the_default_button_of_the_active_window_is_told() {
+    let desk = desktop();
+    let (ax, _server) = backend(&desk, None);
+    let default = async || {
+        let b = ax.default_button(None, None).await.unwrap();
+        b.map(|b| b.label)
+    };
+    assert_eq!(default().await, None);
+    desk.lock()
+        .unwrap()
+        .node(APP, &p(7))
+        .states
+        .push(state::IS_DEFAULT);
+    assert_eq!(default().await.as_deref(), Some("Sign in"));
+}
+
+#[tokio::test]
 async fn hit_testing_descends_to_the_deepest_object_in_the_active_window() {
     let desk = desktop();
     let (ax, _server) = backend(&desk, None);

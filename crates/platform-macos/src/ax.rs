@@ -426,6 +426,20 @@ impl PlatformAccessibility for MacAccessibility {
         })
     }
 
+    fn default_button(
+        &self,
+        near: Option<NativeHandle>,
+        pid: Option<i32>,
+    ) -> PlatformFuture<'_, Option<LiveElement>> {
+        let near = near.map_or(0, |h| h.0);
+        let pid = pid.unwrap_or_else(|| self.target_pid());
+        Box::pin(async move {
+            let el: Option<ElementJson> =
+                blocking(move || parse(ffi::ax_default_button(near, pid))).await?;
+            el.map(ElementJson::live).transpose()
+        })
+    }
+
     fn hit_test(&self, at: Point) -> PlatformFuture<'_, Option<LiveElement>> {
         Box::pin(async move {
             let el: Option<ElementJson> =

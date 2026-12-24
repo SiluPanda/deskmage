@@ -35,6 +35,7 @@ fn ctx<'a>(
         drop_target: None,
         focused,
         terminal_line: line,
+        default_button: None,
     }
 }
 
@@ -1052,6 +1053,63 @@ fn secrets_are_found_inside_any_punctuation() {
 }
 
 #[test]
+fn text_with_a_space_or_a_newline_presses_the_button_in_focus() {
+    let mail = app("com.example.notes");
+    let into = |label: &str, text: &str| {
+        let button = ElementInfo::new(Role::Button, label);
+        type_into(&mail, button, text, TerminalLine::Unknown)
+    };
+    for text in ["hello there", "hi\n", "\r"] {
+        let v = into("Send", text);
+        assert_eq!(v.tier, RiskTier::Red, "{text:?}: {v:?}");
+        assert_eq!(
+            v.explain(),
+            "This sends a message. It presses \"Send\" here."
+        );
+        assert_eq!(into("Bold", text).tier, RiskTier::Yellow, "{text:?}");
+    }
+    assert_eq!(into("Send", "hello").tier, RiskTier::Yellow);
+    // In a field, they are text.
+    let field = ElementInfo::new(Role::TextField, "Send to");
+    let v = type_into(&mail, field, "Ada Lovelace", TerminalLine::Unknown);
+    assert_eq!(v.tier, RiskTier::Yellow);
+    // On a payment page, a newline submits as the Return key does.
+    let pay = web("https://www.paypal.com/checkout");
+    let note = ElementInfo::new(Role::TextField, "Note");
+    let v = type_into(&pay, note.clone(), "thanks\n", TerminalLine::Unknown);
+    assert_eq!(v.tier, RiskTier::Red, "{v:?}");
+    let v = type_into(&pay, note, "thanks", TerminalLine::Unknown);
+    assert_eq!(v.tier, RiskTier::Yellow, "{v:?}");
+}
+
+#[test]
+fn return_is_judged_by_the_default_button_it_presses() {
+    let finder = app("com.apple.finder");
+    let tier = |button: &str, a: Action| {
+        let button = ElementInfo::new(Role::Button, button);
+        let mut c = ctx(&a, &finder, None, None, &TerminalLine::Unknown);
+        c.default_button = Some(&button);
+        Firewall::default().classify(&c).tier
+    };
+    let key = |combo: &str| Action::Key {
+        combo: combo.parse().unwrap(),
+        target: None,
+    };
+    let text = |text: &str| Action::Type {
+        text: text.into(),
+        clear_first: false,
+        target: None,
+    };
+    assert_eq!(tier("Empty Trash", key("Return")), RiskTier::Red);
+    assert_eq!(tier("Empty Trash", text("yes\n")), RiskTier::Red);
+    assert_eq!(tier("Open", key("Return")), RiskTier::Yellow);
+    // Only Return presses it.
+    assert_eq!(tier("Empty Trash", key("Space")), RiskTier::Yellow);
+    assert_eq!(tier("Empty Trash", text("yes")), RiskTier::Yellow);
+    assert!(presses_return(&key("ctrl+m")) && !presses_return(&key("cmd+m")));
+}
+
+#[test]
 fn drag_to_trash_is_red() {
     let a = Action::Drag {
         from: Target::label("a"),
@@ -1070,6 +1128,7 @@ fn drag_to_trash_is_red() {
         drop_target: Some(&to),
         focused: None,
         terminal_line: &TerminalLine::Unknown,
+        default_button: None,
     };
     assert_eq!(Firewall::default().classify(&c).tier, RiskTier::Red);
 }

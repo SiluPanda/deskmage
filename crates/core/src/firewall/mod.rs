@@ -348,6 +348,25 @@ pub struct ActionContext<'a> {
     pub focused: Option<&'a ElementInfo>,
     /// Terminal apps only: the line a Return would execute.
     pub terminal_line: &'a TerminalLine,
+    /// For a step that [presses Return](presses_return): the button that
+    /// the window has for it, wherever the focus is.
+    pub default_button: Option<&'a ElementInfo>,
+}
+
+/// Does this step press Return, by itself or in the text that it types?
+pub fn presses_return(action: &Action) -> bool {
+    match action {
+        Action::Key { combo, .. } => submits(combo),
+        Action::Type { text, .. } => text.contains(['\n', '\r']),
+        _ => false,
+    }
+}
+
+/// Return with any modifiers, and its control-code twins Ctrl+M (CR) and
+/// Ctrl+J (LF), submit the focused line or field.
+fn submits(combo: &KeyCombo) -> bool {
+    combo.key == Key::Named(NamedKey::Return)
+        || (combo.mods.contains(Modifier::Control) && matches!(combo.key, Key::Char('m' | 'j')))
 }
 
 /// Coarse app categories that change what an action means.
@@ -1182,21 +1201,49 @@ impl Firewall {
                 None => v.add(RiskTier::Yellow, "terminal_typing", "text without newline"),
             }
         }
-        if cats.messaging
-            && matches!(ctx.action, Action::Type { .. })
-            && text.contains(['\n', '\r'])
-        {
-            v.add(
-                RiskTier::Red,
-                "send_message",
-                "newline sends in a messaging app",
-            );
+        if matches!(ctx.action, Action::Type { .. }) {
+            // The control that has the focus gets these as keys.
+            let returns = presses_return(ctx.action);
+            if returns || text.contains(' ') {
+                self.pressed(field, cats, v);
+            }
+            if returns {
+                self.pressed(ctx.default_button, cats, v);
+            }
+            if returns && cats.messaging {
+                v.add(
+                    RiskTier::Red,
+                    "send_message",
+                    "newline sends in a messaging app",
+                );
+            }
+            if returns && cats.finance {
+                v.add(RiskTier::Red, "financial", "submit on a payment page");
+            }
         }
         v.add(
             RiskTier::Yellow,
             "typing",
             format!("{} chars", text.chars().count()),
         );
+    }
+
+    /// A key that presses `control` is judged by what that says, as a
+    /// click on it is.
+    fn pressed(&self, control: Option<&ElementInfo>, cats: &AppCategories, v: &mut Verdict) {
+        let Some(c) = control.filter(|c| c.role.is_activatable()) else {
+            return;
+        };
+        let known = v.reasons.len();
+        for l in c.labels() {
+            self.red_label(l, cats, v);
+        }
+        // Nothing else about the step names the control.
+        if v.reasons.len() > known
+            && let Some(l) = c.labels().into_iter().find(|l| !l.is_empty())
+        {
+            v.add(RiskTier::Red, "pressed_by_key", format!("{l:?}"));
+        }
     }
 
     fn shell_line(&self, line: &str, v: &mut Verdict) {
@@ -1224,10 +1271,7 @@ impl Firewall {
         let m = combo.mods;
         let only = |mods: &[Modifier]| m == Modifiers::from_list(mods);
         let ctrl = m.contains(Modifier::Control);
-        // Return with any modifiers, and its control-code twins Ctrl+M (CR)
-        // and Ctrl+J (LF), submit the focused line or field.
-        let submits = combo.key == Key::Named(NamedKey::Return)
-            || (ctrl && matches!(combo.key, Key::Char('m' | 'j')));
+        let submits = submits(combo);
         // A shell runs the line on every one of those, and on Ctrl+O too
         // (bash `operate-and-get-next`, zsh `accept-line-and-down-history`).
         if cats.terminal && (submits || (ctrl && combo.key == Key::Char('o'))) {
@@ -1252,13 +1296,8 @@ impl Firewall {
         }
         match combo.key {
             _ if submits => {
-                if let Some(f) = focused
-                    && f.role.is_activatable()
-                {
-                    for l in f.labels() {
-                        self.red_label(l, cats, v);
-                    }
-                }
+                self.pressed(focused, cats, v);
+                self.pressed(ctx.default_button, cats, v);
                 if cats.messaging
                     && (focused.is_some_and(|f| f.role.is_text_input()) || !m.is_empty())
                 {
@@ -1274,13 +1313,7 @@ impl Firewall {
                 v.add(RiskTier::Yellow, "key", combo.to_string());
             }
             Key::Named(NamedKey::Space) if m.is_empty() => {
-                if let Some(f) = focused
-                    && f.role.is_activatable()
-                {
-                    for l in f.labels() {
-                        self.red_label(l, cats, v);
-                    }
-                }
+                self.pressed(focused, cats, v);
                 v.add(RiskTier::Yellow, "key", combo.to_string());
             }
             Key::Named(NamedKey::Delete | NamedKey::ForwardDelete)

@@ -51,6 +51,7 @@ unsafe extern "C" {
     ) -> *mut u8;
     fn od_ax_read(handle: u64, len: *mut isize) -> *mut u8;
     fn od_ax_focused(pid: i32, len: *mut isize) -> *mut u8;
+    fn od_ax_default_button(near: u64, pid: i32, len: *mut isize) -> *mut u8;
     fn od_ax_hit_test(x: f64, y: f64, len: *mut isize) -> *mut u8;
     fn od_ax_perform(handle: u64, op: i32, text: *const c_char, dx: i32, dy: i32) -> i32;
     fn od_ax_open_app(name: *const c_char, len: *mut isize) -> *mut u8;
@@ -280,6 +281,11 @@ pub(crate) fn ax_read(handle: u64) -> Option<Vec<u8>> {
 pub(crate) fn ax_focused(pid: i32) -> Option<Vec<u8>> {
     // SAFETY: scalar argument and a valid out-pointer.
     json(|len| unsafe { od_ax_focused(pid, len) })
+}
+
+pub(crate) fn ax_default_button(near: u64, pid: i32) -> Option<Vec<u8>> {
+    // SAFETY: scalar arguments and a valid out-pointer.
+    json(|len| unsafe { od_ax_default_button(near, pid, len) })
 }
 
 pub(crate) fn ax_hit_test(x: f64, y: f64) -> Option<Vec<u8>> {

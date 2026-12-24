@@ -444,6 +444,8 @@ breaks.
   - the target element;
   - the app;
   - the URL;
+  - the button that a key would press: Return in a dialog or a form whose default button
+    says "Send" counts as sending;
   - for terminals, the command line a Return would execute.
 - **Red steps need a human.** They wait for approval through the daemon's own
   confirmation gate.
@@ -459,6 +461,9 @@ breaks.
 
 - **Targets must still be what the agent saw.** An element token from an old snapshot,
   or an element that moved or changed, is rejected.
+- **Text goes to the field it was judged for.** If the focus moves just before the keys,
+  the step is judged again. Words are never typed into a button, where a space would press
+  it.
 - **No clicking from memory.** deskmage never clicks a coordinate it remembered.
 
 **Privacy**

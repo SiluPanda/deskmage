@@ -586,6 +586,63 @@ async fn pressing_a_group_is_judged_as_the_button_in_its_middle() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn return_in_a_form_is_judged_as_its_button() {
+    const PAGE: &str = "<title>Compose</title> \
+        <form onsubmit=\"document.title='Sent'; return false\"> \
+        <button type=button>Emoji</button> \
+        <label>Subject <input id=subject></label> \
+        <label>Text <textarea></textarea></label> \
+        <button>Send message</button></form> \
+        <form onsubmit=\"document.title='Found'; return false\"> \
+        <label>Search <input></label><button>Go</button></form> \
+        <label>Alone <input></label>";
+    let Some(s) = session(PAGE).await else { return };
+    let (engine, input) = engine_for(&s.cdp);
+    let _watch = s.cdp.attach(engine.router().clone()).await.unwrap();
+    let snap = &s.cdp.snapshot(&Default::default()).await.unwrap()[0];
+    for (field, button) in [
+        ("Subject", Some("Send message")),
+        ("Search", Some("Go")),
+        // Several lines: Return is a new one.
+        ("Text", None),
+        ("Alone", None),
+    ] {
+        let near = Some(find(snap, field, Role::TextField).handle);
+        let b = s.cdp.default_button(near, None).await.unwrap();
+        assert_eq!(b.map(|b| b.label).as_deref(), button, "{field}");
+    }
+
+    engine.observe().await.unwrap();
+    let batch = |actions| Batch {
+        id: None,
+        mode: ExecMode::Background,
+        actions,
+    };
+    // With the text's newline or with the key, sending asks first.
+    let focus = Action::Focus {
+        target: Target::label("Subject"),
+    };
+    for (step, actions) in [
+        (0, vec![type_into("Subject", "Hi\n")]),
+        (0, vec![key("Return", Some("Subject"))]),
+        (1, vec![focus, key("Return", None)]),
+    ] {
+        let res = engine.run_batch(batch(actions), None, None).await;
+        assert_eq!(res.status, BatchStatus::Denied { step }, "{:?}", res.steps);
+        let reason = &res.steps[step].reason;
+        assert!(reason.contains("Send message"), "{reason}");
+    }
+    let title = async || s.page.evaluate("document.title").await.unwrap();
+    assert_eq!(title().await, "Compose");
+    run(
+        &engine,
+        vec![type_into("Search", "cats\n"), title_has("Found")],
+    )
+    .await;
+    assert!(input.posted().is_empty(), "{:?}", input.posted());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_background_double_click_and_right_click_reach_the_page() {
     const PAGE: &str = r#"<!doctype html><title>Files</title>
 <button id="b" style="width:160px;height:40px">Report.pdf</button>

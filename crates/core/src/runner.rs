@@ -41,6 +41,7 @@ use crate::events::{EventRouter, UiEvent, UiEventKind};
 use crate::firewall::normalize::label_key;
 use crate::firewall::{
     ActionContext, ElementInfo, Firewall, RiskTier, TERMINAL_APPS, TerminalLine, Verdict,
+    presses_return,
 };
 use crate::frame::{BusyConfig, FrameDiffConfig, FramePipeline, TileSet};
 use crate::gate::{
@@ -216,6 +217,9 @@ pub enum StepError {
     /// app's window covers the target's point.
     #[error("{0} covers the target: a click there would land in it")]
     Covered(String),
+    /// Words were to be typed into a control that is only pressed.
+    #[error("the {role} {label:?} takes no text: put the focus in a text field first")]
+    NoTextField { role: String, label: String },
 }
 
 impl StepError {
@@ -244,6 +248,7 @@ impl StepError {
             StepError::Busy => "busy",
             StepError::NotFrontmost { .. } => "not_frontmost",
             StepError::Covered(_) => "covered",
+            StepError::NoTextField { .. } => "no_text_field",
         }
     }
 
@@ -257,6 +262,7 @@ impl StepError {
                 | StepError::ChangedDuringConfirmation
                 | StepError::NotFrontmost { .. }
                 | StepError::Covered(_)
+                | StepError::NoTextField { .. }
                 | StepError::Platform(PlatformError::ElementGone)
         )
     }
@@ -533,6 +539,9 @@ struct SceneSpec<'a> {
     terminal: bool,
     /// A drag's drop target.
     drop: Option<&'a Resolved>,
+    /// Return presses a default button: this source is asked for it, with
+    /// the element in focus and the app that gets the keys.
+    button: Option<(ElementSource, Option<NativeHandle>, Option<i32>)>,
 }
 
 fn live_identity(source: ElementSource, l: &LiveElement) -> TargetIdentity {
@@ -747,6 +756,9 @@ struct Run {
     /// The current step did nothing yet and is to start over: the field it
     /// types into was replaced, or the focus moved.
     again: bool,
+    /// The step before clicked this text field, here: the app moves the
+    /// focus to it in its own time.
+    clicked: Option<(Point, LiveElement)>,
 }
 
 impl Run {
@@ -1074,6 +1086,58 @@ impl Engine {
     async fn focused(&self, source: ElementSource) -> Result<Option<LiveElement>, StepError> {
         let b = self.backend(source).ok_or(StepError::NoBackend(source))?;
         Ok(b.focused().await?)
+    }
+
+    /// The element that gets the keys of `action`. The step before may
+    /// still be moving the focus, so this waits a little, on events, for it
+    /// to reach the field that was clicked, or to leave a button if there
+    /// are words to type. The field that was clicked stands in where the
+    /// app does not tell the focus.
+    async fn focus_for(
+        &self,
+        run: &Run,
+        source: ElementSource,
+        action: &Action,
+    ) -> Result<Option<LiveElement>, StepError> {
+        use tokio::sync::broadcast::error::RecvError;
+        let arrived = |f: Option<&LiveElement>| match &run.clicked {
+            Some((at, _)) => f.is_some_and(|l| l.role.is_text_input() && l.frame.contains(*at)),
+            None => !f.is_some_and(|l| loses_words(action, l)),
+        };
+        // Subscribe before looking: a move between the two is seen.
+        let mut rx = self.router.bus().subscribe();
+        let deadline = Instant::now() + FOCUS_MOVES_WITHIN;
+        loop {
+            let last = run.inputs == 0 || Instant::now() >= deadline;
+            let focused = self.focused(source).await?;
+            if last || arrived(focused.as_ref()) || run.cancel.is_cancelled() {
+                return Ok(or_clicked(run, focused));
+            }
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = run.cancel.cancelled() => break,
+                    ev = rx.recv() => match ev {
+                        Ok(UiEvent { kind: UiEventKind::Ax { .. }, .. }) | Err(RecvError::Lagged(_)) => break,
+                        Ok(_) => {}
+                        Err(RecvError::Closed) => return Ok(or_clicked(run, focused)),
+                    },
+                    _ = tokio::time::sleep_until(deadline) => break,
+                }
+            }
+        }
+    }
+
+    /// The button that Return presses in the window that gets the keys, if
+    /// it has one that can be pressed and its app tells.
+    async fn default_button(
+        &self,
+        source: ElementSource,
+        near: Option<NativeHandle>,
+        pid: Option<i32>,
+    ) -> Option<LiveElement> {
+        let button = self.backend(source)?.default_button(near, pid).await;
+        button.ok().flatten().filter(|b| b.enabled)
     }
 
     /// Say on the pill what is being done.
@@ -1785,6 +1849,7 @@ impl Engine {
     /// the target as just read again, if it has an element.
     async fn read_scene(
         &self,
+        run: &Run,
         spec: &SceneSpec<'_>,
         target_live: Option<&LiveElement>,
     ) -> Result<Scene, StepError> {
@@ -1794,7 +1859,7 @@ impl Engine {
             None
         };
         let focused = match spec.focus {
-            Some(src) => self.focused(src).await?.map(|l| (src, l)),
+            Some(src) => or_clicked(run, self.focused(src).await?).map(|l| (src, l)),
             None => None,
         };
         let drop = match spec.drop.and_then(|d| d.live.as_ref().map(|l| (d, l))) {
@@ -1814,11 +1879,19 @@ impl Engine {
         } else {
             None
         };
+        let button = match spec.button {
+            Some((src, near, pid)) => self
+                .default_button(src, near, pid)
+                .await
+                .map(|b| live_identity(src, &b)),
+            None => None,
+        };
         Ok(Scene {
             front,
             focused: focused.map(|(src, l)| live_identity(src, &l)),
             drop,
             terminal,
+            button,
         })
     }
 
@@ -1948,7 +2021,10 @@ impl Engine {
             }
             None => None,
         };
-        let Ok(scene_now) = self.read_scene(&spec, now.as_ref().map(|(_, n)| n)).await else {
+        let Ok(scene_now) = self
+            .read_scene(run, &spec, now.as_ref().map(|(_, n)| n))
+            .await
+        else {
             return changed();
         };
         let fp = match &now {
@@ -2444,7 +2520,6 @@ impl Engine {
         }
     }
 
-    /// Dispatch one (already approved) action.
     /// Open (or switch to) an app, then wait — on accessibility events,
     /// never a timer — until it is frontmost, so the next step's lookups see
     /// its window rather than the previous app's.
@@ -2533,6 +2608,7 @@ impl Engine {
         }
     }
 
+    /// Dispatch one (already approved) action.
     #[allow(clippy::too_many_arguments)]
     async fn dispatch(
         &self,
@@ -3165,7 +3241,7 @@ impl Engine {
             Action::Type { .. } | Action::Key { .. } | Action::SetValue { .. }
         );
         let focused = if needs_focus && target.is_none() {
-            match self.focused(focus_source).await {
+            match self.focus_for(run, focus_source, action).await {
                 Ok(f) => f,
                 Err(e) => return stop_with(run, err_end(e), None, String::new()),
             }
@@ -3180,10 +3256,27 @@ impl Engine {
             .as_ref()
             .and_then(|t| t.live.as_ref())
             .or(focused.as_ref());
+        if let Some(l) = line_field.filter(|l| loses_words(action, l)) {
+            let e = StepError::NoTextField {
+                role: l.role.as_str().replace('_', " "),
+                label: l.label.clone(),
+            };
+            return stop_with(run, err_end(e), None, String::new());
+        }
         let terminal_line = if is_terminal {
             self.terminal_line(line_field).await
         } else {
             TerminalLine::Unknown
+        };
+        // Wherever the focus is, but for text of several lines, Return
+        // presses the default button.
+        let returns = presses_return(action)
+            && !is_terminal
+            && line_field.is_none_or(|l| l.role != Role::TextArea);
+        let near = line_field.map(|l| l.handle);
+        let default_button = match returns {
+            true => self.default_button(focus_source, near, app.pid).await,
+            false => None,
         };
         run.acted_on = match (&target, &focused) {
             (Some(t), _) => Some(ActedOn::resolved(t, &app)),
@@ -3215,6 +3308,7 @@ impl Engine {
         let t_info: Option<ElementInfo> = target.as_ref().and_then(Resolved::firewall_info);
         let d_info: Option<ElementInfo> = drop_target.as_ref().and_then(Resolved::firewall_info);
         let f_info: Option<ElementInfo> = focused.as_ref().map(LiveElement::firewall_info);
+        let b_info: Option<ElementInfo> = default_button.as_ref().map(LiveElement::firewall_info);
         let mut verdict = self.firewall.classify(&ActionContext {
             action,
             mode: run.mode,
@@ -3223,6 +3317,7 @@ impl Engine {
             drop_target: d_info.as_ref(),
             focused: f_info.as_ref(),
             terminal_line: &terminal_line,
+            default_button: b_info.as_ref(),
         });
         if run.mode == ExecMode::DryRun {
             finish(
@@ -3282,6 +3377,7 @@ impl Engine {
                 focus: (needs_focus && target.is_none()).then_some(focus_source),
                 terminal: is_terminal,
                 drop: drop_target.as_ref(),
+                button: returns.then_some((focus_source, near, app.pid)),
             };
             let scene = Scene {
                 front: spec.front.then(|| Scene::app(&front)),
@@ -3291,6 +3387,9 @@ impl Engine {
                     .map(|l| live_identity(focus_source, l)),
                 drop: drop_target.as_ref().and_then(Resolved::identity),
                 terminal: is_terminal.then(|| terminal_line.clone()),
+                button: default_button
+                    .as_ref()
+                    .map(|b| live_identity(focus_source, b)),
             };
             match self
                 .confirm(
@@ -3323,7 +3422,7 @@ impl Engine {
         // focus has moved meanwhile, the step is judged again.
         let focused = if needs_focus && target.is_none() {
             let now = match self.focused(focus_source).await {
-                Ok(f) => f,
+                Ok(f) => or_clicked(run, f),
                 Err(e) => return stop_with(run, err_end(e), tier, reason),
             };
             if now.as_ref().map(LiveElement::firewall_info) != f_info {
@@ -3371,6 +3470,7 @@ impl Engine {
                     run.since = seq_before;
                     run.inputs += 1;
                     run.settled_since = None;
+                    run.clicked = clicked_field(action, run.mode, target.as_ref());
                     // A settle seen before this input is not the one after
                     // the last action.
                     run.clear(Clock::UiSettled);
@@ -3518,6 +3618,7 @@ impl Engine {
             observation: None,
             highlight_id: 0,
             again: false,
+            clicked: None,
             aim: None,
             output: None,
             risk: None,
@@ -3667,6 +3768,33 @@ fn lands_in_the_middle(action: &Action, mode: ExecMode, source: ElementSource) -
         }
         _ => false,
     }
+}
+
+/// How long the focus may take to move after a click.
+const FOCUS_MOVES_WITHIN: Duration = Duration::from_millis(400);
+
+/// Words typed into a control that is only pressed: they are lost, and may
+/// press it. Digits and signs may be for its window (a calculator).
+fn loses_words(action: &Action, control: &LiveElement) -> bool {
+    let words = |t: &str| t.chars().any(|c| c.is_alphabetic() || c.is_whitespace());
+    control.role.takes_no_text() && matches!(action, Action::Type { text, .. } if words(text))
+}
+
+/// The text field that a click with the pointer goes to, and where.
+fn clicked_field(
+    action: &Action,
+    mode: ExecMode,
+    target: Option<&Resolved>,
+) -> Option<(Point, LiveElement)> {
+    let left = matches!(action, Action::Click { button, .. } if *button == crate::action::MouseButton::Left);
+    let t = target.filter(|_| left && mode == ExecMode::Drive)?;
+    let field = t.live.clone().filter(|l| l.role.is_text_input())?;
+    Some((t.point, field))
+}
+
+/// What has the focus, or else the text field that was just clicked.
+fn or_clicked(run: &Run, focused: Option<LiveElement>) -> Option<LiveElement> {
+    focused.or_else(|| run.clicked.as_ref().map(|(_, field)| field.clone()))
 }
 
 /// One-line human description of an action for the review card.
@@ -3902,7 +4030,7 @@ mod doing_tests {
 mod page_backend_tests {
     use super::*;
     use crate::gate::DenyAllGate;
-    use crate::input::recording::RecordingInput;
+    use crate::input::recording::{Posted, RecordingInput};
     use crate::platform::{LiveElement, PlatformFuture};
     use crate::snapshot::NativeHandle;
 
@@ -4185,6 +4313,8 @@ mod page_backend_tests {
         on_top: Mutex<i32>,
         /// Or one of its own elements, by handle.
         shows: Mutex<Option<u64>>,
+        /// The element that has the focus.
+        focus: Mutex<Option<u64>>,
         done: Mutex<Vec<(u64, ElementOp)>>,
     }
 
@@ -4194,6 +4324,7 @@ mod page_backend_tests {
                 parts,
                 on_top: Mutex::new(on_top),
                 shows: Mutex::default(),
+                focus: Mutex::default(),
                 done: Mutex::default(),
             })
         }
@@ -4235,7 +4366,13 @@ mod page_backend_tests {
             Box::pin(async { Ok(()) })
         }
         fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {
-            Box::pin(async { Ok(None) })
+            let on = *self.focus.lock().unwrap();
+            Box::pin(async move {
+                match on {
+                    Some(h) => self.read_live(NativeHandle(h)).await.map(Some),
+                    None => Ok(None),
+                }
+            })
         }
         fn hit_test(&self, at: Point) -> PlatformFuture<'_, Option<LiveElement>> {
             if let Some(h) = *self.shows.lock().unwrap() {
@@ -4431,10 +4568,94 @@ mod page_backend_tests {
         assert!(!input.posted().is_empty());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn text_after_a_click_waits_for_the_focus_to_arrive() {
+        let sign_in = RawSnapshot {
+            source: ElementSource::Ax,
+            app: app("Notes", 7),
+            elements: vec![
+                el(1, Role::Window, "Sign in", None),
+                el(2, Role::Button, "Cancel", Some(0)),
+                el(3, Role::TextField, "Name", Some(0)),
+                el(4, Role::SecureTextField, "Password", Some(0)),
+            ],
+        };
+        // Clicks `label` with the pointer, and types. The app moves the
+        // focus from the button to `then` only after that.
+        let run = async |label: &str, shown: u64, then: Option<u64>| {
+            let desk = Covering::new(vec![sign_in.clone()], 7);
+            *desk.shows.lock().unwrap() = Some(shown);
+            *desk.focus.lock().unwrap() = Some(2);
+            let input = Arc::new(RecordingInput::default());
+            let e = Engine::new(EngineParts {
+                primary: desk.clone(),
+                primary_source: ElementSource::Ax,
+                extra: Vec::new(),
+                input: input.clone(),
+                overlay: None,
+                audio: None,
+                capture: None,
+                tools: None,
+                grounder: None,
+                decisions: None,
+                gate: Arc::new(DenyAllGate),
+                firewall: Firewall::default(),
+                config: EngineConfig::default(),
+            });
+            e.observe().await.unwrap();
+            let batch = Batch {
+                id: None,
+                mode: ExecMode::Drive,
+                actions: vec![
+                    Action::Click {
+                        target: Target::label(label),
+                        button: crate::action::MouseButton::Left,
+                        count: 1,
+                        modifiers: Vec::new(),
+                    },
+                    Action::Type {
+                        text: "Ada L".into(),
+                        clear_first: false,
+                        target: None,
+                    },
+                ],
+            };
+            let running = tokio::spawn({
+                let e = e.clone();
+                async move { e.run_batch(batch, None, None).await }
+            });
+            while input.posted().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            *desk.focus.lock().unwrap() = then;
+            e.router().ax_notification(
+                ElementSource::Ax,
+                crate::events::AxNotification::FocusedElementChanged,
+                None,
+                Some(7),
+            );
+            let res = running.await.unwrap();
+            let typed = input.posted().iter().any(|p| matches!(p, Posted::Text(_)));
+            (res.status, typed)
+        };
+        assert_eq!(
+            run("Name", 3, Some(3)).await,
+            (BatchStatus::Completed, true)
+        );
+        let denied = BatchStatus::Denied { step: 1 };
+        assert_eq!(run("Password", 4, Some(4)).await, (denied.clone(), false));
+        // An app that does not tell the focus: the field that was clicked
+        // counts.
+        assert_eq!(run("Password", 4, None).await, (denied, false));
+        assert_eq!(run("Name", 3, None).await, (BatchStatus::Completed, true));
+    }
+
     /// An app where each question for the focus finds it on the next of
     /// `focus`, and in the end on the last. The field 1 is gone.
     struct Refocusing {
         focus: Mutex<std::collections::VecDeque<LiveElement>>,
+        /// The window's default button.
+        button: Option<LiveElement>,
         done: Mutex<Vec<(u64, ElementOp)>>,
     }
 
@@ -4466,6 +4687,13 @@ mod page_backend_tests {
             };
             Box::pin(async { Ok(next) })
         }
+        fn default_button(
+            &self,
+            _: Option<NativeHandle>,
+            _: Option<i32>,
+        ) -> PlatformFuture<'_, Option<LiveElement>> {
+            Box::pin(async { Ok(self.button.clone()) })
+        }
         fn hit_test(&self, _: Point) -> PlatformFuture<'_, Option<LiveElement>> {
             Box::pin(async { Ok(None) })
         }
@@ -4477,6 +4705,24 @@ mod page_backend_tests {
     /// Types "hi" while the focus is on each of `focus` in turn: what came
     /// of it, and the fields that were written to.
     async fn type_while_focus_moves(focus: Vec<(u64, Role)>) -> (BatchResult, Vec<u64>) {
+        let hi = Action::Type {
+            text: "hi".into(),
+            clear_first: false,
+            target: None,
+        };
+        let (res, done, posted) = act_while_focus_moves(focus, None, hi).await;
+        assert!(posted.is_empty(), "{posted:?}");
+        (res, done)
+    }
+
+    /// Does `action` while the focus is on each of `focus` in turn, in a
+    /// window with the default button `button`: what came of it, the fields
+    /// that were written to, and the input that was sent.
+    async fn act_while_focus_moves(
+        focus: Vec<(u64, Role)>,
+        button: Option<&str>,
+        action: Action,
+    ) -> (BatchResult, Vec<u64>, Vec<Posted>) {
         let field = |(id, role): (u64, Role)| LiveElement {
             secure: role == Role::SecureTextField,
             label: role.as_str().into(),
@@ -4492,8 +4738,13 @@ mod page_backend_tests {
             handle: NativeHandle(id),
             app: app("Notes", 7),
         };
+        let button = button.map(|label| LiveElement {
+            label: label.into(),
+            ..field((9, Role::Button))
+        });
         let desk = Arc::new(Refocusing {
             focus: Mutex::new(focus.into_iter().map(field).collect()),
+            button,
             done: Mutex::default(),
         });
         let input = Arc::new(RecordingInput::default());
@@ -4515,17 +4766,12 @@ mod page_backend_tests {
         let batch = Batch {
             id: None,
             mode: ExecMode::Background,
-            actions: vec![Action::Type {
-                text: "hi".into(),
-                clear_first: false,
-                target: None,
-            }],
+            actions: vec![action],
         };
         let res = e.run_batch(batch, None, None).await;
         assert_eq!(res.steps.len(), 1, "{:?}", res.steps);
-        assert!(input.posted().is_empty(), "{:?}", input.posted());
         let done = desk.done.lock().unwrap().iter().map(|d| d.0).collect();
-        (res, done)
+        (res, done, input.posted())
     }
 
     #[tokio::test]
@@ -4570,6 +4816,64 @@ mod page_backend_tests {
             res.status
         );
         assert!(typed.is_empty(), "{typed:?}");
+    }
+
+    #[tokio::test]
+    async fn words_are_not_typed_into_a_button() {
+        let text = |text: &str| Action::Type {
+            text: text.into(),
+            clear_first: false,
+            target: None,
+        };
+        let on = async |role: Role, t: &str| {
+            let (res, _, posted) = act_while_focus_moves(vec![(3, role)], None, text(t)).await;
+            (res.status, posted.len())
+        };
+        // A space would press it: "No", in a dialog that nobody expected.
+        let (status, sent) = on(Role::Button, "Buy milk").await;
+        let BatchStatus::Diverged { step: 0, error } = status else {
+            panic!("{status:?}")
+        };
+        assert_eq!(error.kind(), "no_text_field");
+        assert_eq!(
+            error.to_string(),
+            "the button \"button\" takes no text: put the focus in a text field first"
+        );
+        assert_eq!(sent, 0);
+        // Digits may be for the window: a calculator's.
+        assert_eq!(on(Role::Button, "7*6=").await.0, BatchStatus::Completed);
+        // A pop-up button finds an item by its name.
+        let (status, _) = on(Role::PopUpButton, "California").await;
+        assert_eq!(status, BatchStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn return_that_would_press_a_risky_default_button_asks() {
+        let press = |button, role: Role| {
+            let key = Action::Key {
+                combo: KeyCombo::named(NamedKey::Return),
+                target: None,
+            };
+            act_while_focus_moves(vec![(3, role)], button, key)
+        };
+        let (res, _, posted) = press(Some("Empty Trash"), Role::TextField).await;
+        assert_eq!(res.status, BatchStatus::Denied { step: 0 });
+        assert!(
+            res.steps[0].reason.contains("Empty Trash"),
+            "{:?}",
+            res.steps[0]
+        );
+        assert!(posted.is_empty(), "{posted:?}");
+        // In text of several lines, it is a new line.
+        for (button, role) in [
+            (Some("Empty Trash"), Role::TextArea),
+            (Some("Open"), Role::TextField),
+            (None, Role::TextField),
+        ] {
+            let (res, _, posted) = press(button, role).await;
+            assert!(res.is_completed(), "{:?}", res.status);
+            assert!(!posted.is_empty());
+        }
     }
 
     /// A desktop where opening a page hands it to a browser, which comes

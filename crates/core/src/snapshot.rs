@@ -251,6 +251,21 @@ impl Role {
         )
     }
 
+    /// Controls that words typed into them are lost on: they are pressed,
+    /// by a space or a letter too. (A pop-up button and a menu find an item
+    /// by its first letters.)
+    pub fn takes_no_text(&self) -> bool {
+        matches!(
+            self,
+            Role::Button
+                | Role::CheckBox
+                | Role::RadioButton
+                | Role::MenuButton
+                | Role::Link
+                | Role::Tab
+        )
+    }
+
     /// Roles a person acts on (rather than reads): activatable controls,
     /// text inputs, sliders, and the rows and cells of lists and tables.
     pub fn is_interactive(&self) -> bool {

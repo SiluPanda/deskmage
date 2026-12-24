@@ -113,6 +113,7 @@ pub mod state {
     pub const SHOWING: u32 = 25;
     pub const SINGLE_LINE: u32 = 26;
     pub const VISIBLE: u32 = 30;
+    pub const IS_DEFAULT: u32 = 39;
     pub const READ_ONLY: u32 = 43;
 }
 

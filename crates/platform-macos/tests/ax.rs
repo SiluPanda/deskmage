@@ -151,6 +151,28 @@ async fn focus_set_value_and_insert_text_edit_the_real_field() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_default_button_is_told_wherever_the_focus_is() {
+    if skip_desktop_test() {
+        return;
+    }
+    let mut f = Fixture::launch(0.0, 30.0, &["--no-banner"]).unwrap();
+    let ax = MacAccessibility::scoped_to(f.pid);
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let name = find(s, "Name", Role::TextField);
+    assert_eq!(
+        ax.default_button(Some(name.handle), None).await.unwrap(),
+        None
+    );
+    f.send("default-button Delete");
+    assert!(f.expect(|l| l == "event default Delete", WAIT).is_some());
+    for near in [Some(name.handle), Some(s.elements[0].handle)] {
+        let b = ax.default_button(near, None).await.unwrap();
+        let b = b.expect("a default button");
+        assert_eq!((b.role, b.label.as_str()), (Role::Button, "Delete"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn rows_are_selected_opened_and_show_their_menu_in_the_background() {
     if skip_desktop_test() {
         return;

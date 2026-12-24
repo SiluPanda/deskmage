@@ -412,6 +412,11 @@ final class Fixture: NSObject, NSApplicationDelegate, NSTableViewDataSource, NST
             over.setAccessibilityLabel("Cover")
             window.contentView?.addSubview(over)
             emit("event covered")
+        case "default-button":
+            // `NSWindow` takes the button that Return presses for its own.
+            let buttons = window.contentView?.subviews.compactMap { $0 as? NSButton } ?? []
+            for b in buttons { b.keyEquivalent = b.title == arg ? "\r" : "" }
+            emit("event default \(arg)")
         case "close-menu":
             table.menu?.cancelTracking()
             emit("event menu closed")

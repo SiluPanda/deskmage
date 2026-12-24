@@ -210,6 +210,18 @@ pub trait PlatformAccessibility: Send + Sync {
     /// The focused element of the frontmost app, if any.
     fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>>;
 
+    /// The button that Return presses although the focus is elsewhere, on
+    /// `near`: the default button of its dialog, or of its form on a page.
+    /// With nothing in focus, that of the focused window of the app `pid`.
+    /// `None` also where the app does not tell.
+    fn default_button(
+        &self,
+        _near: Option<NativeHandle>,
+        _pid: Option<i32>,
+    ) -> PlatformFuture<'_, Option<LiveElement>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// The element under a global point.
     fn hit_test(&self, at: Point) -> PlatformFuture<'_, Option<LiveElement>>;
 

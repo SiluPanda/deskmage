@@ -44,7 +44,9 @@ use deskmage_core::platform::{
     ElementOp, LiveElement, ObserveScope, PlatformAccessibility, PlatformError, PlatformFuture,
     PlatformResult, StreamHandle,
 };
-use deskmage_core::snapshot::{AppContext, ElementSource, NativeHandle, RawElement, RawSnapshot};
+use deskmage_core::snapshot::{
+    AppContext, ElementSource, NativeHandle, RawElement, RawSnapshot, Role,
+};
 use tokio::sync::OnceCell;
 use tokio::task::JoinSet;
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant};
@@ -1255,6 +1257,27 @@ impl Inner {
         self.live(&conn, &w.obj).await.map(Some)
     }
 
+    /// The active window's default button. GTK 4 does not tell which one
+    /// it is: its dialogs start with the focus on it.
+    async fn default_button(&self) -> PlatformResult<Option<LiveElement>> {
+        let conn = self.conn().await?;
+        let Some((window, _)) = active_window(&conn).await? else {
+            return Ok(None);
+        };
+        if self.app(&conn, &window.bus).await.gtk4 {
+            return Ok(None);
+        }
+        let walked = walk(&conn, window, 64, self.max_elements, true, false).await?;
+        let button = walked.iter().find(|w| {
+            w.info.states.has(state::IS_DEFAULT)
+                && roles::role_of(w.info.role, w.info.states) == Role::Button
+        });
+        match button {
+            Some(b) => self.live(&conn, &b.obj).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
     async fn hit_test(&self, at: Point) -> PlatformResult<Option<LiveElement>> {
         let conn = self.conn().await?;
         let Some((window, info)) = active_window(&conn).await? else {
@@ -1749,6 +1772,15 @@ impl PlatformAccessibility for LinuxAccessibility {
     fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {
         let inner = self.inner.clone();
         Box::pin(self.bus.run(async move { inner.focused().await }))
+    }
+
+    fn default_button(
+        &self,
+        _near: Option<NativeHandle>,
+        _pid: Option<i32>,
+    ) -> PlatformFuture<'_, Option<LiveElement>> {
+        let inner = self.inner.clone();
+        Box::pin(self.bus.run(async move { inner.default_button().await }))
     }
 
     fn hit_test(&self, at: Point) -> PlatformFuture<'_, Option<LiveElement>> {

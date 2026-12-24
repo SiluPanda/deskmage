@@ -642,6 +642,31 @@ public func od_ax_focused(_ pid: Int32, _ len: UnsafeMutablePointer<Int>?) -> Un
     return liveRecord(el, len)
 }
 
+/// The button that Return presses with the focus on the element `near`, or
+/// (`near == 0`) in the focused window of `pid` (`pid <= 0`: of the focused
+/// application): the default button of its sheet or window. Returns the JSON
+/// `null` when there is none.
+@_cdecl("od_ax_default_button")
+public func od_ax_default_button(
+    _ near: UInt64, _ pid: Int32, _ len: UnsafeMutablePointer<Int>?
+) -> UnsafeMutablePointer<UInt8>? {
+    _ = setupOnce
+    var windows: [AXUIElement] = []
+    if near != 0 {
+        guard let element = lookup(near)?.element else { return odError("gone", "unknown handle \(near)", len) }
+        // The sheet, where it is in one: `AXWindow` is the window under it.
+        // The window itself has the focus where none of its controls does.
+        windows = ["AXTopLevelUIElement", "AXWindow"].compactMap { asElement(copyAttr(element, $0)) } + [element]
+    } else if let window = asElement(copyAttr(appElement(pid > 0 ? pid : frontmostPid()), "AXFocusedWindow")) {
+        let sheets = asElements(copyAttr(window, "AXChildren")).filter { asString(copyAttr($0, "AXRole")) == "AXSheet" }
+        windows = sheets + [window]
+    }
+    guard let first = windows.first, let button = asElement(copyAttr(first, "AXDefaultButton")) else {
+        return odBuffer("null", len)
+    }
+    return liveRecord(button, len)
+}
+
 @_cdecl("od_ax_hit_test")
 public func od_ax_hit_test(_ x: Double, _ y: Double, _ len: UnsafeMutablePointer<Int>?) -> UnsafeMutablePointer<UInt8>? {
     _ = setupOnce

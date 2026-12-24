@@ -94,6 +94,9 @@ enum Cmd {
         /// Terminals: the current input line.
         #[arg(long)]
         terminal_line: Option<String>,
+        /// The dialog's default button, which Return presses.
+        #[arg(long, value_name = "LABEL")]
+        default_button: Option<String>,
         /// Execution mode: background, drive, guide or dry-run.
         #[arg(long, default_value = "background")]
         mode: String,
@@ -897,6 +900,7 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             autocomplete,
             input_type,
             terminal_line,
+            default_button,
             mode,
             workspace,
             json,
@@ -911,6 +915,7 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
                 autocomplete,
                 input_type,
                 terminal_line,
+                default_button,
                 mode: parse_mode(&mode)?,
                 workspace,
             };

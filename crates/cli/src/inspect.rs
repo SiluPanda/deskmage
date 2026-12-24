@@ -25,6 +25,8 @@ pub struct Situation {
     pub input_type: Option<String>,
     /// Terminals: the current input line (prompt included or not).
     pub terminal_line: Option<String>,
+    /// The dialog's default button, by its label.
+    pub default_button: Option<String>,
     pub mode: ExecMode,
     /// A `tool` action's workspace folder (default: the current folder).
     pub workspace: Option<PathBuf>,
@@ -76,6 +78,8 @@ pub fn classify(action_json: &str, s: &Situation) -> Result<Verdict, String> {
         .terminal_line
         .as_deref()
         .map_or(TerminalLine::Unknown, TerminalLine::read);
+    let button = s.default_button.as_deref();
+    let button = button.map(|label| ElementInfo::new(Role::Button, label));
     let ctx = ActionContext {
         action: &action,
         mode: s.mode,
@@ -84,6 +88,7 @@ pub fn classify(action_json: &str, s: &Situation) -> Result<Verdict, String> {
         drop_target: None,
         focused: element.as_ref(),
         terminal_line: &terminal,
+        default_button: button.as_ref(),
     };
     Ok(Firewall::default().classify(&ctx))
 }
@@ -131,6 +136,14 @@ mod tests {
             RiskTier::Green
         );
         let enter = r#"{"op":"key","combo":"Return"}"#;
+        let dialog = |button: &str| Situation {
+            default_button: Some(button.into()),
+            ..Default::default()
+        };
+        let red = classify(enter, &dialog("Empty Trash")).unwrap();
+        assert_eq!(red.tier, RiskTier::Red);
+        let yellow = classify(enter, &dialog("Open")).unwrap();
+        assert_eq!(yellow.tier, RiskTier::Yellow);
         assert_eq!(
             classify(enter, &terminal(Some("user@mac ~ % rm -rf ~")))
                 .unwrap()

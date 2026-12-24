@@ -70,6 +70,8 @@ pub struct Scene {
     pub drop: Option<TargetIdentity>,
     /// A terminal: the line a Return runs.
     pub terminal: Option<TerminalLine>,
+    /// Return: the window's default button, which it presses.
+    pub button: Option<TargetIdentity>,
 }
 
 impl Scene {

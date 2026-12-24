@@ -447,6 +447,21 @@ impl PlatformAccessibility for BrowserTabs {
         })
     }
 
+    fn default_button(
+        &self,
+        near: Option<NativeHandle>,
+        pid: Option<i32>,
+    ) -> PlatformFuture<'_, Option<LiveElement>> {
+        Box::pin(async move {
+            let Some(h) = near else { return Ok(None) };
+            let (slot, page, raw) = self.tab_of(h)?;
+            page.default_button(Some(raw), pid)
+                .await?
+                .map(|e| tag_live(slot, e))
+                .transpose()
+        })
+    }
+
     fn press_key(&self, near: Option<NativeHandle>, combo: KeyCombo) -> PlatformFuture<'_, ()> {
         Box::pin(async move {
             match near {

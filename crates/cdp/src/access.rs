@@ -106,6 +106,16 @@ const FOCUSED_JS: &str = "(() => { if (!document.hasFocus()) return null; \
      while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement; \
      return a && a !== document.body && a !== document.documentElement ? a : null; })()";
 
+/// The button that Return in this field presses: its form's default
+/// button, which is the first one that submits it. (In text of several
+/// lines, Return is a new line.)
+const DEFAULT_BUTTON_JS: &str = "function () { \
+     const el = this.nodeType === 1 ? this : this.parentElement; \
+     if (!el || el.tagName !== 'INPUT' || !el.form) return null; \
+     const b = [...el.form.getRootNode().querySelectorAll('button, input')] \
+       .find(b => b.form === el.form && (b.type === 'submit' || b.type === 'image')); \
+     return b && !b.disabled ? b : null; }";
+
 /// Bring the node into view and check that a click at its centre would
 /// reach it (or its label). Returns `{ok, x, y, reason}` in viewport CSS px.
 /// Arms a one-shot look at the next keydown, which says whether the page
@@ -1042,7 +1052,29 @@ impl CdpAccessibility {
             )
             .await
             .map_err(map_err)?;
-        let Some(object) = r["result"]["objectId"].as_str().map(str::to_string) else {
+        self.element_in(&r).await
+    }
+
+    async fn default_button_for(&self, near: u64) -> PlatformResult<Option<LiveElement>> {
+        let object = self.resolve(near).await?;
+        let r = self
+            .page
+            .call(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": object,
+                    "functionDeclaration": DEFAULT_BUTTON_JS,
+                    "objectGroup": OBJECT_GROUP,
+                }),
+            )
+            .await;
+        self.release(object);
+        self.element_in(&r.map_err(map_err)?).await
+    }
+
+    /// The element that a script in the page returned, if it did.
+    async fn element_in(&self, reply: &Value) -> PlatformResult<Option<LiveElement>> {
+        let Some(object) = reply["result"]["objectId"].as_str().map(str::to_string) else {
             return Ok(None);
         };
         let d = self
@@ -1149,6 +1181,19 @@ impl PlatformAccessibility for CdpAccessibility {
 
     fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {
         Box::pin(self.focused_element())
+    }
+
+    fn default_button(
+        &self,
+        near: Option<NativeHandle>,
+        _pid: Option<i32>,
+    ) -> PlatformFuture<'_, Option<LiveElement>> {
+        Box::pin(async move {
+            match near {
+                Some(h) => self.default_button_for(h.0).await,
+                None => Ok(None),
+            }
+        })
     }
 
     fn press_key(&self, near: Option<NativeHandle>, combo: KeyCombo) -> PlatformFuture<'_, ()> {

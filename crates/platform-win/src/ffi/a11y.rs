@@ -34,7 +34,7 @@ use deskmage_core::snapshot::{
     AppContext, ElementSource, NativeHandle, RawElement, RawSnapshot, Role,
 };
 use tokio::sync::oneshot;
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, SAFEARRAY};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
@@ -52,8 +52,8 @@ use windows::Win32::UI::Accessibility::{
     UIA_PATTERN_ID, UIA_PROPERTY_ID,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, GetForegroundWindow, IsIconic, SW_RESTORE, SetForegroundWindow,
-    ShowWindow,
+    DC_HASDEFID, DM_GETDEFID, GA_ROOT, GetAncestor, GetClassNameW, GetDlgItem, GetForegroundWindow,
+    IsIconic, SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageTimeoutW, SetForegroundWindow, ShowWindow,
 };
 use windows::core::{BSTR, Interface};
 use windows_core::{ComObject, Ref};
@@ -801,6 +801,42 @@ impl Uia {
         in_scope(live, scope)
     }
 
+    /// The default button of the dialog in front. Only classic dialogs
+    /// (`#32770`) can be asked: to other windows the message means
+    /// something else.
+    fn default_button(&mut self, scope: Option<i32>) -> Option<LiveElement> {
+        // SAFETY: queries on windows that may be gone by now (they fail
+        // then); the answer is written before the call returns, which it
+        // does in time also for a window that hangs.
+        let button = unsafe {
+            let dialog = GetForegroundWindow();
+            let mut class = [0u16; 16];
+            let n = GetClassNameW(dialog, &mut class);
+            if String::from_utf16_lossy(&class[..n.max(0) as usize]) != "#32770" {
+                return None;
+            }
+            let mut found = 0usize;
+            SendMessageTimeoutW(
+                dialog,
+                DM_GETDEFID,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                100,
+                Some(&mut found),
+            );
+            let (id, has) = (found & 0xffff, (found >> 16) & 0xffff);
+            if has != DC_HASDEFID as usize {
+                return None;
+            }
+            GetDlgItem(Some(dialog), id as i32).ok()?
+        };
+        // SAFETY: a lookup by window handle; a window already gone fails.
+        let el = unsafe { self.auto.ElementFromHandleBuildCache(button, &self.one) }.ok()?;
+        let live = self.live_from(&el);
+        in_scope(live, scope)
+    }
+
     fn hit_test(&mut self, at: Point, scope: Option<i32>) -> Option<LiveElement> {
         let pt = POINT {
             x: at.x.round() as i32,
@@ -1316,6 +1352,15 @@ impl PlatformAccessibility for WinAccessibility {
     fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {
         let scope = self.scope;
         self.worker.call(move |u| Ok(u.focused(scope)))
+    }
+
+    fn default_button(
+        &self,
+        _near: Option<NativeHandle>,
+        _pid: Option<i32>,
+    ) -> PlatformFuture<'_, Option<LiveElement>> {
+        let scope = self.scope;
+        self.worker.call(move |u| Ok(u.default_button(scope)))
     }
 
     fn hit_test(&self, at: Point) -> PlatformFuture<'_, Option<LiveElement>> {

@@ -34,8 +34,11 @@ All notable changes to `deskmage` are documented in this file.
   them. A field that draws dots, or whose label says password or PIN in one of 18 languages,
   now counts as a password field: it is not read, it is masked in screenshots, and typing
   into it asks first.
-- **Safety:** text without a target is judged again if the focus moves to another field just
-  before it is typed.
+- **Safety:** keys and text are judged by the button they press. Return in a dialog or a web
+  form whose default button says "Send" or "Empty Trash" asks first, and so does text with a
+  space or a new line while such a button has the focus. Before, only the Return and Space
+  keys on a button in focus did. Words are not typed into a button at all now, and text is
+  judged again if the focus moves to another field just before it is typed.
 - Buttons that show only a symbol (`+`, `=`, `×`) are found by it.
 - `open_app` also takes what an app is ("file manager") on Linux, and works when no app is
   open.
