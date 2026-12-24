@@ -1242,6 +1242,52 @@ async fn a_tree_is_told_as_a_person_reads_it() {
     );
 }
 
+/// GTK 4 gives the rows of a list first and the headings between them last.
+/// A grid, whose items stand side by side, is told as its app gives it.
+#[tokio::test]
+async fn a_lists_headings_are_told_above_their_rows() {
+    let (mut d, windows) = calculator();
+    let mut list = |n: u32, kind: u32, items: [(u32, &str, i32, i32); 4]| {
+        let y = 60 + 10 * (n as i32 - 40);
+        d.add(
+            CALCULATOR,
+            &p(n),
+            &p(2),
+            Node::new(kind, "").at(0, y, 360, 200),
+        );
+        for (k, (role, name, x, y)) in (1..).zip(items) {
+            let item = Node::new(role, name).at(x, y, 90, 30);
+            d.add(CALCULATOR, &p(n + k), &p(n), item);
+        }
+    };
+    let agenda = [
+        (role::LIST_ITEM, "No events", 0, 100),
+        (role::LIST_ITEM, "Team meeting", 0, 180),
+        (role::LABEL, "Today", 0, 70),
+        (role::LABEL, "Tomorrow", 0, 150),
+    ];
+    list(40, role::LIST, agenda);
+    let icons = [
+        (role::LIST_ITEM, "Trips", 100, 300),
+        (role::LIST_ITEM, "Music", 0, 300),
+        (role::LIST_ITEM, "Work", 100, 270),
+        (role::LIST_ITEM, "Home", 0, 270),
+    ];
+    list(50, role::LIST_BOX, icons);
+    let screen = Arc::new(Screen::with(windows));
+    let (ax, _server) = backend_on(&d.shared(), None, Some(screen));
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let told = |names: [&str; 4]| -> Vec<String> {
+        let labels = s.elements.iter().map(|e| e.label.clone());
+        labels.filter(|l| names.contains(&l.as_str())).collect()
+    };
+    assert_eq!(
+        told(agenda.map(|i| i.1)),
+        ["Today", "No events", "Tomorrow", "Team meeting"]
+    );
+    assert_eq!(told(icons.map(|i| i.1)), ["Trips", "Music", "Work", "Home"]);
+}
+
 #[tokio::test]
 async fn the_open_apps_are_those_with_a_window() {
     let (desk, mut windows) = calculator();

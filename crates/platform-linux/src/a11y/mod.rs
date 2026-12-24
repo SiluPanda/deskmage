@@ -714,6 +714,11 @@ fn as_read(nodes: Vec<Walked>) -> Vec<Walked> {
             None => to_do.push(i),
         }
     }
+    for (n, kids) in nodes.iter().zip(&mut inside) {
+        if matches!(n.info.role, role::LIST | role::LIST_BOX) {
+            from_the_top(&nodes, kids);
+        }
+    }
     to_do.reverse();
     let mut place = vec![0u32; nodes.len()];
     let mut nodes: Vec<Option<Walked>> = nodes.into_iter().map(Some).collect();
@@ -728,6 +733,23 @@ fn as_read(nodes: Vec<Walked>) -> Vec<Walked> {
         to_do.extend(inside[i].iter().rev());
     }
     out
+}
+
+/// Puts what is in a list, `kids`, in the order it has on the screen, if
+/// one is below the other there. GTK 4 gives a list's headings after all of
+/// its rows, and a calendar's "Tomorrow" is then no heading of anything.
+fn from_the_top(nodes: &[Walked], kids: &mut [usize]) {
+    let mut placed: Vec<(Rect, usize)> = kids
+        .iter()
+        .filter_map(|k| Some((nodes[*k].info.extents.filter(|r| !r.is_empty())?, *k)))
+        .collect();
+    placed.sort_by(|(a, _), (b, _)| a.y.total_cmp(&b.y));
+    let below = |w: &[(Rect, usize)]| w[1].0.y > w[0].0.max_y() - 1.0;
+    if placed.len() == kids.len() && placed.windows(2).all(below) {
+        for (kid, (_, k)) in kids.iter_mut().zip(placed) {
+            *kid = k;
+        }
+    }
 }
 
 /// Whether `app` shows a window: `Some(true)` if it does, `Some(false)`

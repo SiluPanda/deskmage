@@ -53,6 +53,38 @@ function Step([string]$Message) {
     Write-Host "==> $Message"
 }
 
+# The libraries that a program (its bytes) needs to start: the names in its
+# import table. Names elsewhere in it mean nothing: deskmage itself looks for
+# the C++ runtime, which llama.cpp needs.
+function Get-Import([byte[]]$Bytes) {
+    $u16 = { param($At) [BitConverter]::ToUInt16($Bytes, $At) }
+    $u32 = { param($At) [BitConverter]::ToUInt32($Bytes, $At) }
+    $pe = & $u32 0x3C
+    $optional = $pe + 24
+    $sections = $optional + (& $u16 ($pe + 20))
+    $afterSections = $sections + 40 * (& $u16 ($pe + 6))
+    # The import table is the second of the data directories.
+    $directories = $optional + $(if ((& $u16 $optional) -eq 0x20B) { 112 } else { 96 })
+    # Where an address in the running program is in its file.
+    $inFile = {
+        param($Address)
+        for ($s = $sections; $s -lt $afterSections; $s += 40) {
+            $start = & $u32 ($s + 12)
+            if ($Address -ge $start -and $Address -lt $start + (& $u32 ($s + 16))) {
+                return $Address - $start + (& $u32 ($s + 20))
+            }
+        }
+        throw "no section holds the address $Address"
+    }
+    $entry = & $inFile (& $u32 ($directories + 8))
+    while ($name = & $u32 ($entry + 12)) {
+        $at = & $inFile $name
+        $end = [Array]::IndexOf($Bytes, [byte]0, $at)
+        [System.Text.Encoding]::ASCII.GetString($Bytes, $at, $end - $at)
+        $entry += 20
+    }
+}
+
 # PowerShell 5.1 runs only on Windows; 6 and later say where they run.
 if ($PSVersionTable.PSVersion.Major -ge 6 -and -not $IsWindows) {
     Die 'this builds for Windows; run it on Windows'
@@ -148,10 +180,12 @@ foreach ($path in @($HOME, $Root)) {
     }
 }
 
-# A Windows without the Visual C++ runtime must run it too. Import tables name
-# their libraries as plain text.
-if ($text -match '(?i)(vcruntime|msvcp)\d+(_\d)?\.dll') {
-    Die "the binary needs $($Matches[0]), which Windows does not come with (build it with +crt-static)"
+# A Windows without the Visual C++ runtime must run it too.
+$needs = @(Get-Import $bytes)
+if ($needs -notcontains 'kernel32.dll') { Die "cannot read which libraries $Bin needs" }
+$missing = @($needs -match '^(vcruntime|msvcp)\d')
+if ($missing) {
+    Die "the binary needs $($missing -join ' and '), which Windows does not come with (build it with +crt-static)"
 }
 
 Step 'checking that the binary runs'
