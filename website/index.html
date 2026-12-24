@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>deskmage: open-source alternative to OpenAI Skydive</title>
-  <meta name="description" content="An open-source alternative to OpenAI Skydive that runs on your own computer. Use a local model, a cloud model, or just the built-in rules. It cannot approve its own risky clicks." />
-  <meta property="og:title" content="deskmage: open-source alternative to OpenAI Skydive" />
+  <title>Deskmage: open-source alternative to OpenAI Skydive</title>
+  <meta name="description" content="An open-source alternative to OpenAI Skydive that runs on your own computer. Use our small local model, a cloud model, or just the built-in rules. It asks you before anything risky." />
+  <meta property="og:title" content="Deskmage: open-source alternative to OpenAI Skydive" />
   <meta property="og:description" content="Runs on your own computer, with a local model, a cloud model, or just the built-in rules." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://silupanda.github.io/deskmage/" />
@@ -24,552 +24,233 @@
         <span>deskmage</span>
       </a>
       <nav class="nav-links" aria-label="Primary">
-        <a href="#agents">Agent Setup</a>
-        <a href="#architecture">5-Tier Cascade</a>
+        <a href="#brain">Choose the brain</a>
         <a href="#safety">Safety</a>
-        <a href="#benchmarks">Benchmarks</a>
         <a href="#install">Install</a>
+        <a href="#agents">Connect your agent</a>
       </nav>
       <div class="nav-actions">
         <button id="theme-toggle" class="icon-btn" type="button" title="Toggle theme" aria-label="Switch to light theme">☀</button>
-        <a class="btn btn-primary btn-sm" href="https://github.com/SiluPanda/deskmage" target="_blank" rel="noopener">
-          GitHub ↗
-        </a>
+        <a class="btn btn-primary btn-sm" href="https://github.com/SiluPanda/deskmage">GitHub</a>
       </div>
     </div>
   </header>
 
   <main>
-    <!-- Hero -->
     <section class="hero">
       <div class="container">
-        <div class="hero-badge">
-          <span class="pulse-dot" aria-hidden="true"></span>
-          <span>Open source · MIT or Apache-2.0 · macOS, with Linux and Windows in preview</span>
-        </div>
-        <h1>
-          Tell your computer what to do.<br />
-          <span class="gradient-text">It does the clicking.</span>
-        </h1>
+        <h1>Tell your computer what to do.<br />It does the clicking.</h1>
         <p class="hero-sub">
-          deskmage is an open-source alternative to OpenAI Skydive that runs on your own computer.
-          Use a local model, a cloud model, or just the built-in rules. It cannot approve its own
-          risky clicks.
+          Deskmage is an open-source alternative to OpenAI Skydive that runs on your own computer.
+          Use our small local model, a cloud model, or just the built-in rules. It asks you before
+          anything risky.
         </p>
         <div class="hero-ctas">
           <a class="btn btn-primary" href="#install">Install</a>
-          <a class="btn btn-secondary" href="#agents">Connect your agent</a>
-          <a class="btn btn-secondary" href="https://github.com/SiluPanda/deskmage" target="_blank" rel="noopener">Star on GitHub</a>
+          <a class="btn btn-secondary" href="https://github.com/SiluPanda/deskmage">See it on GitHub</a>
         </div>
 
         <div class="terminal-frame">
-          <div class="terminal-bar">
-            <span class="traffic-lights" aria-hidden="true">
-              <span class="tl-red"></span>
-              <span class="tl-yellow"></span>
-              <span class="tl-green"></span>
-            </span>
-            <span>deskmage demo — zero API key · zero permissions · 100% real Rust engine</span>
-          </div>
-          <img src="assets/demo.gif" alt="Real output of deskmage demo: instant commands, the risk firewall, a saved task repeated with new values, and aim checks" loading="eager" />
+          <img src="assets/demo.gif" alt="Real output of deskmage demo: instant commands, the risk firewall, a saved task repeated with new values, and aim checks" />
         </div>
         <p class="terminal-caption">
-          Real terminal output of <code>deskmage demo</code> on a simulated desktop — never touches your real screen, keyboard, or microphone.
+          Real output of <code>deskmage demo</code>, slowed down for reading. It runs on a simulated
+          desktop, so it needs no key and no permission.
         </p>
       </div>
     </section>
 
-    <!-- Metrics Strip -->
-    <section class="metrics-strip" aria-label="Verified Apple M4 Benchmarks">
+    <section id="use" class="band">
       <div class="container">
-        <div class="metrics-grid">
-          <div class="metric-card">
-            <div class="metric-val">10.9<span>ms</span></div>
-            <div class="metric-label">Semantic AX click batch (p50, Apple M4)</div>
+        <div class="section-head">
+          <h2>Ask in your own words</h2>
+          <p>Deskmage names each step as it does it, and asks when something is missing.</p>
+        </div>
+        <div class="cards three">
+          <div class="card">
+            <h3>Type it</h3>
+            <p>On a Mac, press <kbd>⌃⌥Space</kbd> in any app and type what you want.</p>
           </div>
-          <div class="metric-card">
-            <div class="metric-val">22.8<span>ms</span></div>
-            <div class="metric-label">2-step Chrome form (6 actions + expect)</div>
+          <div class="card">
+            <h3>Say it</h3>
+            <p>Hold the same keys and speak. Your Mac turns it into text by itself, and no audio leaves it.</p>
           </div>
-          <div class="metric-card">
-            <div class="metric-val">0.29<span>ms</span></div>
-            <div class="metric-label">Esc×2 kill switch → all modifiers released (p90)</div>
-          </div>
-          <div class="metric-card">
-            <div class="metric-val">19.7<span>ms</span></div>
-            <div class="metric-label">Voice barge-in flush to speaker silence (p95)</div>
-          </div>
-          <div class="metric-card">
-            <div class="metric-val">0.12<span>ms</span></div>
-            <div class="metric-label">Overlay work/frame (0 dropped, 0.04% idle)</div>
-          </div>
-          <div class="metric-card">
-            <div class="metric-val">9<span>×</span></div>
-            <div class="metric-label">Faster bulk edits via Shadow Tools vs GUI</div>
+          <div class="card">
+            <h3>Ask in the terminal</h3>
+            <p>On any system: <code>deskmage task "add Anna Silva to my contacts, her number is 555 0142"</code></p>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- Agent Onboarding -->
-    <section id="agents" class="band">
+    <section id="brain" class="band">
       <div class="container">
         <div class="section-head">
-          <span class="section-kicker">Simple Agent Onboarding</span>
-          <h2>Plug into Antigravity, Claude, Codex, or any MCP agent in 30 seconds.</h2>
+          <h2>Choose the brain</h2>
           <p>
-            <code>deskmage daemon</code> holds the OS permissions, Risk Firewall, review card, and
-            <code>Esc×2</code> kill switch. Any agent connects over <code>deskmage mcp</code> (stdio)
-            or the local user-private socket — and can never approve its own <code>Red</code> steps.
+            You can mix them. Rules go first, and a model is asked only for what they can't do. A task
+            that went well can be saved, and the next time it needs no model at all.
           </p>
         </div>
-
-        <div class="onboarding-steps">
-          <div class="step-pill">
-            <h3><span class="step-num">1</span>Test safely first</h3>
-            <p>Run <code>deskmage demo</code>, then start <code>deskmage daemon --sim</code> to test your agent against a simulated desktop with zero risk.</p>
-          </div>
-          <div class="step-pill">
-            <h3><span class="step-num">2</span>Start the local daemon</h3>
-            <p>Run <code>deskmage doctor</code> then <code>deskmage daemon</code> (add <code>--cdp auto --workspace ./dir</code> for Chrome &amp; Shadow Tools).</p>
-          </div>
-          <div class="step-pill">
-            <h3><span class="step-num">3</span>Register <code>deskmage mcp</code></h3>
-            <p>Exposes <code>observe</code>, <code>run_batch</code> (1–64 steps + progress), and read-only <code>guide_highlight</code> across MCP 2026-07-28 &amp; 2025-*.</p>
-          </div>
-        </div>
-
-        <div class="tab-box" data-tabs>
-          <div class="tab-list" role="tablist" aria-label="Agent clients">
-            <button class="tab-btn active" role="tab" aria-selected="true" data-tab="agy">Antigravity</button>
-            <button class="tab-btn" role="tab" aria-selected="false" data-tab="claude">Claude Code &amp; Desktop</button>
-            <button class="tab-btn" role="tab" aria-selected="false" data-tab="codex">Codex CLI</button>
-            <button class="tab-btn" role="tab" aria-selected="false" data-tab="ide">Cursor / Windsurf / Zed</button>
-            <button class="tab-btn" role="tab" aria-selected="false" data-tab="protocol">Raw Protocol v1.1</button>
-          </div>
-
-          <div class="tab-panel active" data-panel="agy">
-            <p class="tab-panel-note">Register via the <code>agy</code> CLI or add directly to <code>~/.gemini/antigravity/mcp_config.json</code>.</p>
-            <div class="code-block">
-              <div class="code-head"><span>Antigravity CLI</span><button class="copy-btn" data-copy>Copy</button></div>
-              <pre>agy mcp add deskmage -- deskmage mcp</pre>
-            </div>
-            <div class="code-block">
-              <div class="code-head"><span>~/.gemini/antigravity/mcp_config.json</span><button class="copy-btn" data-copy>Copy</button></div>
-              <pre>{
-  "mcpServers": {
-    "deskmage": {
-      "command": "/path/to/deskmage",
-      "args": ["mcp"]
-    }
-  }
-}</pre>
-            </div>
-          </div>
-
-          <div class="tab-panel" data-panel="claude">
-            <p class="tab-panel-note">Works with both Claude Code CLI and Claude Desktop (<code>~/Library/Application Support/Claude/claude_desktop_config.json</code>).</p>
-            <div class="code-block">
-              <div class="code-head"><span>Claude Code CLI</span><button class="copy-btn" data-copy>Copy</button></div>
-              <pre>claude mcp add --scope user deskmage -- /path/to/deskmage mcp</pre>
-            </div>
-            <div class="code-block">
-              <div class="code-head"><span>claude_desktop_config.json</span><button class="copy-btn" data-copy>Copy</button></div>
-              <pre>{
-  "mcpServers": {
-    "deskmage": {
-      "command": "/path/to/deskmage",
-      "args": ["mcp"]
-    }
-  }
-}</pre>
-            </div>
-          </div>
-
-          <div class="tab-panel" data-panel="codex">
-            <p class="tab-panel-note">Register in one line via <code>codex mcp add</code> or edit <code>~/.codex/config.toml</code>.</p>
-            <div class="code-block">
-              <div class="code-head"><span>OpenAI Codex CLI</span><button class="copy-btn" data-copy>Copy</button></div>
-              <pre>codex mcp add deskmage -- deskmage mcp</pre>
-            </div>
-            <div class="code-block">
-              <div class="code-head"><span>~/.codex/config.toml</span><button class="copy-btn" data-copy>Copy</button></div>
-              <pre>[mcp_servers.deskmage]
-command = "/path/to/deskmage"
-args = ["mcp"]</pre>
-            </div>
-          </div>
-
-          <div class="tab-panel" data-panel="ide">
-            <p class="tab-panel-note">Drop into Cursor (<code>.cursor/mcp.json</code>), Windsurf (<code>mcp_config.json</code>), VS Code (<code>.vscode/mcp.json</code>), or Zed.</p>
-            <div class="code-block">
-              <div class="code-head"><span>Cursor / Windsurf / Cline / Generic MCP</span><button class="copy-btn" data-copy>Copy</button></div>
-              <pre>{
-  "mcpServers": {
-    "deskmage": {
-      "command": "/path/to/deskmage",
-      "args": ["mcp"]
-    }
-  }
-}</pre>
-            </div>
-            <div class="code-block">
-              <div class="code-head"><span>Zed (~/.config/zed/settings.json)</span><button class="copy-btn" data-copy>Copy</button></div>
-              <pre>{
-  "context_servers": {
-    "deskmage": {
-      "command": { "path": "/path/to/deskmage", "args": ["mcp"] }
-    }
-  }
-}</pre>
-            </div>
-          </div>
-
-          <div class="tab-panel" data-panel="protocol">
-            <p class="tab-panel-note">Build custom agents in any language over user-only Unix sockets (<code>$XDG_RUNTIME_DIR/deskmage/daemon.sock</code>) or Windows Named Pipes (<code>\\.\pipe\deskmage-&lt;SID&gt;</code>).</p>
-            <div class="code-block">
-              <div class="code-head"><span>NDJSON over Local Socket (PROTOCOL.md v1.1)</span><button class="copy-btn" data-copy>Copy</button></div>
-              <pre>{"v":1,"id":1,"type":"hello","client":"my-agent","protocol":{"major":1,"minor":1}}
-{"v":1,"id":2,"type":"observe"}
-{"v":1,"id":3,"type":"run_batch","mode":"background","actions":[
-  {"op":"press","target":{"ref":"s1:4","label":"New Note"}},
-  {"op":"wait_for","any":[{"ax_changed":true}],"timeout_ms":1500}
-]}</pre>
-            </div>
-          </div>
-        </div>
-
-        <div class="callout" aria-label="Agent Best Practices">
-          <div class="callout-item">
-            <strong>Always target snapshot-bound refs (<code>s12:4</code>)</strong>
-            <p>Never guess coordinates or reuse stale refs after UI changes. Call <code>observe</code> again whenever the screen shifts.</p>
-          </div>
-          <div class="callout-item">
-            <strong>Batch 1–64 actions with event-driven waits</strong>
-            <p>Chain <code>set_value → press → wait_for</code> in one round trip instead of paying an LLM call per click.</p>
-          </div>
-          <div class="callout-item">
-            <strong>Default to <code>background</code> mode + Shadow Tools</strong>
-            <p>Semantic AX/DevTools control leaves the user's cursor free; workspace-jailed file tools run 9× faster with atomic undo.</p>
-          </div>
-          <div class="callout-item">
-            <strong>Full guidelines in <code>docs/AGENTS.md</code></strong>
-            <p><a href="https://github.com/SiluPanda/deskmage/blob/main/docs/AGENTS.md" target="_blank" rel="noopener" style="color: var(--cyan); text-decoration: underline;">Read the complete agent onboarding &amp; troubleshooting guide →</a></p>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- 5-Tier Cascade -->
-    <section id="architecture" class="band">
-      <div class="container">
-        <div class="section-head">
-          <span class="section-kicker">Architecture</span>
-          <h2>5-tier cascading execution: only pay for intelligence when the screen demands it.</h2>
-          <p>
-            Screenshot-loop agents burn hundreds of milliseconds and thousands of tokens per click.
-            <code>deskmage</code> resolves every command at the fastest deterministic layer available.
-          </p>
-        </div>
-
-        <div class="cascade-list">
-          <div class="tier-row">
-            <div class="tier-tag">TIER 0 · INSTANT</div>
-            <div class="tier-body">
-              <h3>Deterministic Local Command Grammar</h3>
-              <p>33 command families (<code>scroll down a lot</code>, <code>new tab</code>, <code>open github.com</code>, <code>press cmd+shift+t</code>) carried out by built-in rules on your machine, with voice deduplication.</p>
-            </div>
-            <div class="tier-speed">0.5 µs parse<br />built-in rules</div>
-          </div>
-          <div class="tier-row">
-            <div class="tier-tag">TIER 1 · MEMORY</div>
-            <div class="tier-body">
-              <h3>Compiled Playbooks &amp; Sandboxed Shadow Tools</h3>
-              <p>Repeat tasks you have saved, with new values (they heal themselves when the UI drifts), or execute bulk file/CSV/JSON/sandboxed-shell ops directly inside the workspace with atomic undo.</p>
-            </div>
-            <div class="tier-speed">6.8×–9× faster<br />saved tasks</div>
-          </div>
-          <div class="tier-row">
-            <div class="tier-tag">TIER 2 · SEMANTIC</div>
-            <div class="tier-body">
-              <h3>OS Accessibility + Chromium DevTools (<code>deskmage-cdp</code>)</h3>
-              <p>Native AX / AT-SPI2 / UIA semantic controls plus wire-ordered CDP snapshots, hit-tested clicks, and tab-tracking — no OS input required for browser workflows.</p>
-            </div>
-            <div class="tier-speed">10.9 ms AX<br />22.8 ms Chrome</div>
-          </div>
-          <div class="tier-row">
-            <div class="tier-tag">TIER 3 · PERCEPTION</div>
-            <div class="tier-body">
-              <h3>Local System-1 VLA Grounders &amp; On-Device OCR</h3>
-              <p>Finds unlabeled icons and canvas targets on masked pixels via Apple Vision / Windows OCR or local pinned <code>Deixis</code> / <code>Holo-3.1</code> models behind <code>llama-server</code> (SHA-256 verified).</p>
-            </div>
-            <div class="tier-speed">6.9 ms Fast OCR<br />20/20 aim snap</div>
-          </div>
-          <div class="tier-row">
-            <div class="tier-tag">TIER 4 · REASONING</div>
-            <div class="tier-body">
-              <h3>1-Pass Calibrated Gate, Streaming Planners &amp; Full-Duplex Voice</h3>
-              <p>Calibrated logprob / System One risk &amp; completion gate, streaming NDJSON planners (Anthropic, OpenAI, Gemini, Ollama, compat), hardware-AEC voice (<code>gemini-4-live</code> / <code>gpt-realtime-2.1</code>), and budgeted frontier advisor.</p>
-            </div>
-            <div class="tier-speed">19.7 ms barge-in<br />strict budgets</div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Safety -->
-    <section id="safety" class="band">
-      <div class="container">
-        <div class="section-head">
-          <span class="section-kicker">Zero-Trust Safety</span>
-          <h2>Safety is compiled Rust, never a prompt suggestion.</h2>
-          <p>
-            Every UI click, keystroke, URL navigation, playbook replay, and tool call passes the
-            same deterministic Rust Risk Firewall and type-system privacy boundary — hardened across
-            3 full rounds of automated security &amp; concurrency review (52 defects found &amp; fixed with 908 tests).
-          </p>
-        </div>
-
-        <div class="safety-grid">
-          <div class="firewall-examples">
-            <h3>Deterministic Risk Firewall Verdicts</h3>
-            <div class="verdict-row">
-              <div>
-                <div class="verdict-cmd">press {"label": "New Note", "role": "button"}</div>
-                <span class="verdict-reason">Benign semantic control — runs immediately</span>
-              </div>
-              <span class="pill pill-green">GREEN</span>
-            </div>
-            <div class="verdict-row">
-              <div>
-                <div class="verdict-cmd">tool: replace_text (workspace/*.md)</div>
-                <span class="verdict-reason">Workspace-confined write with atomic undo; optional 1-pass decider can escalate to Red</span>
-              </div>
-              <span class="pill pill-yellow">YELLOW</span>
-            </div>
-            <div class="verdict-row">
-              <div>
-                <div class="verdict-cmd">press {"label": "Sénd"} <span style="opacity:.65">(NFKD spoof)</span></div>
-                <span class="verdict-reason">Unicode NFKD normalization catches look-alike Send/Delete/Pay buttons</span>
-              </div>
-              <span class="pill pill-red">RED · HUMAN</span>
-            </div>
-            <div class="verdict-row">
-              <div>
-                <div class="verdict-cmd">Terminal: r\<br />m -rf ~ &nbsp; / &nbsp; git -c core.fsmonitor=id status</div>
-                <span class="verdict-reason">Full POSIX shell lexer catches continuations, stdin redirects, pipes, wrappers &amp; git exec flags</span>
-              </div>
-              <span class="pill pill-red">RED · HUMAN</span>
-            </div>
-            <div class="verdict-row">
-              <div>
-                <div class="verdict-cmd">navigate "java\tscript:..." &nbsp; / &nbsp; type card #</div>
-                <span class="verdict-reason">WHATWG URL parsing, Luhn sliding-window card check &amp; API-key secret detection</span>
-              </div>
-              <span class="pill pill-red">RED · HUMAN</span>
-            </div>
-          </div>
-
-          <div class="guarantees-stack">
-            <div class="guarantee-card">
-              <h4>No Agent Self-Approval</h4>
-              <p><code>PROTOCOL.md</code> and <code>deskmage mcp</code> intentionally have zero <code>approve</code> command. Red steps wait for a physical human click on the review card (synthetic clicks are rejected) and re-verify target/app/terminal state post-approval.</p>
-            </div>
-            <div class="guarantee-card">
-              <h4>Type-System Pixel Masking (<code>SecureFieldMask</code>)</h4>
-              <p>Password, 2FA/OTP (<code>one-time-code</code>), and payment (<code>cc-*</code>) fields are omitted from snapshots and blacked out before pixels leave capture — failing closed on unreadable or elevated windows.</p>
-            </div>
-            <div class="guarantee-card">
-              <h4>Closed-by-Default OS Sandboxes</h4>
-              <p>Workspace shell tools run inside a deny-by-default macOS Seatbelt profile (blocking LaunchServices, Keychain, and <code>.deskmage</code>) or Linux <code>bubblewrap</code> with live CI enforcement.</p>
-            </div>
-            <div class="guarantee-card">
-              <h4>Hardware Kill Switch &amp; Mouse Yield</h4>
-              <p><code>Esc×2</code> aborts active batches (including shell child trees &amp; grounders) and releases held modifiers in <code>0.29 ms p90</code>. Moving the physical mouse immediately pauses drive mode.</p>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Benchmarks & Platforms -->
-    <section id="benchmarks" class="band">
-      <div class="container">
-        <div class="section-head">
-          <span class="section-kicker">Reproducible Benchmarks</span>
-          <h2>Measured on real Apple M4 hardware, checked against real app state.</h2>
-          <p>
-            Every row below is generated by <code>cargo run --release -p deskmage-bench -- --device</code>
-            on Apple M4 (macOS 26.7.3, 60 Hz display, Chrome 159 headless) and confirmed against the target app's own state.
-          </p>
-        </div>
-
         <div class="table-wrap">
           <table>
-            <thead>
-              <tr>
-                <th>Benchmark (Real Device — Apple M4)</th>
-                <th class="num">p50</th>
-                <th class="num">p90 / p95</th>
-                <th class="num">Gate</th>
-              </tr>
-            </thead>
+            <thead><tr><th>Brain</th><th>You need</th><th>Good for</th></tr></thead>
             <tbody>
-              <tr>
-                <td>Semantic click (<code>AXPress</code>, whole batch + firewall + ref check)</td>
-                <td class="num">10.9 ms</td>
-                <td class="num">13.2 ms (p90)</td>
-                <td class="num pass-badge">&lt; 40 ms ✓</td>
-              </tr>
-              <tr>
-                <td>Semantic <code>AXSetValue</code> (whole batch)</td>
-                <td class="num">0.51 ms</td>
-                <td class="num">0.62 ms (p90)</td>
-                <td class="num pass-badge">verified ✓</td>
-              </tr>
-              <tr>
-                <td>Two-step Chrome form over DevTools (6 actions + <code>expect</code>, 1 batch)</td>
-                <td class="num">22.8 ms</td>
-                <td class="num">27.5 ms (p90)</td>
-                <td class="num pass-badge">&lt; 300 ms ✓</td>
-              </tr>
-              <tr>
-                <td>Kill switch on real event tap (second <code>Esc</code> → 4 modifiers up)</td>
-                <td class="num">185.8 µs</td>
-                <td class="num">287.2 µs (p90)</td>
-                <td class="num pass-badge">&lt; 5 ms ✓</td>
-              </tr>
-              <tr>
-                <td>Voice barge-in flush → silence at speaker (hardware AEC)</td>
-                <td class="num">18.6 ms</td>
-                <td class="num">19.7 ms (p95)</td>
-                <td class="num pass-badge">&lt; 30 ms ✓</td>
-              </tr>
-              <tr>
-                <td>Apple Vision Fast OCR (whole 1040×936 window)</td>
-                <td class="num">6.90 ms</td>
-                <td class="num">9.60 ms (p90)</td>
-                <td class="num pass-badge">verified ✓</td>
-              </tr>
-              <tr>
-                <td>Overlay frame pacing (0/373 dropped frames, 0.04% idle CPU)</td>
-                <td class="num">0.09 ms</td>
-                <td class="num">0.12 ms (p95)</td>
-                <td class="num pass-badge">&lt; 4 ms ✓</td>
-              </tr>
-              <tr>
-                <td>Bulk edit 12 notes: 1 Shadow Tool call vs 36 GUI actions</td>
-                <td class="num">70.5 ms</td>
-                <td class="num">75.2 ms (p90)</td>
-                <td class="num pass-badge">9× faster ✓</td>
-              </tr>
+              <tr><td><strong>Built-in rules</strong></td><td>nothing</td><td>Everyday commands, at once: “new tab”, “scroll down”, “open github.com”. Tasks you have saved, with new values.</td></tr>
+              <tr><td><strong>Our local model</strong></td><td><code>deskmage models pull</code></td><td>Short requests in plain words, worked out on your computer, also offline.</td></tr>
+              <tr><td><strong>Another local model</strong></td><td>Ollama, or a server that speaks OpenAI's API</td><td>Trying what a bigger model can do on your computer.</td></tr>
+              <tr><td><strong>A cloud model</strong></td><td>a key from Anthropic, OpenAI or Google</td><td>Long tasks with many steps.</td></tr>
+              <tr><td><strong>Your AI agent</strong></td><td>Claude Code, Codex, Cursor or another MCP client</td><td>Letting an agent you already use work your computer, under your rules.</td></tr>
             </tbody>
           </table>
         </div>
+      </div>
+    </section>
 
-        <div class="platform-grid">
-          <div class="platform-card">
-            <h3>macOS 14+ (Apple Silicon) <span class="pill pill-green">HARDWARE TESTED</span></h3>
-            <p>Full Swift 6.3 bridge: AX, CGEventTap kill switch, ScreenCaptureKit masking, Vision OCR, VoiceProcessingIO AEC, Keychain, and <code>Deskmage.app</code> menu-bar app.</p>
+    <section id="safety" class="band">
+      <div class="container">
+        <div class="section-head">
+          <h2>Safety is code, not a prompt</h2>
+          <p>
+            An agent that can click can also click the wrong thing. So every step is sorted before it
+            runs, by rules in Rust and not by instructions to a model. Green only looks, Yellow
+            changes something, and Red waits for you.
+          </p>
+        </div>
+        <div class="safety-grid">
+          <div class="firewall-examples">
+            <div class="verdict-row"><span>Scroll down, or look at the screen</span><span class="pill pill-green">Green: runs</span></div>
+            <div class="verdict-row"><span>Press “New Note”, or type into it</span><span class="pill pill-yellow">Yellow: runs</span></div>
+            <div class="verdict-row"><span>Press “Send”, “Delete” or “Buy”, in 18 languages, also spelled “Sénd”</span><span class="pill pill-red">Red: asks you</span></div>
+            <div class="verdict-row"><span>Press Return when that would press “Send”</span><span class="pill pill-red">Red: asks you</span></div>
+            <div class="verdict-row"><span>Run <code>rm -rf</code> in a terminal, however it is written</span><span class="pill pill-red">Red: asks you</span></div>
           </div>
-          <div class="platform-card">
-            <h3>Linux (X11 &amp; Wayland) <span class="pill pill-yellow">RUN LIVE ON X11</span></h3>
-            <p>100% safe Rust (zero C libraries): AT-SPI2, XTEST/RemoteDesktop portal, evdev/XInput2 kill switch, live <code>bubblewrap</code> sandbox in CI, Secret Service, tarball/AppImage.</p>
+          <div class="cards">
+            <div class="card">
+              <h3>An agent cannot approve itself</h3>
+              <p>The protocol has no message for it, and a click made by software on the red card counts for nothing.</p>
+            </div>
+            <div class="card">
+              <h3>Passwords stay private</h3>
+              <p>What is in a password field is left out of what a model reads, and blacked out in every screenshot.</p>
+            </div>
+            <div class="card">
+              <h3>You always win</h3>
+              <p>Press <kbd>Esc</kbd> twice and everything stops. Move your mouse, and Deskmage lets go of it.</p>
+            </div>
           </div>
-          <div class="platform-card">
-            <h3>Windows 10 1809+ <span class="pill pill-yellow">CI + UNIT TESTED</span></h3>
-            <p>UI Automation, <code>SendInput</code> synthetic tagging, low-level hooks, DXGI Desktop Duplication, Windows OCR, WASAPI voice, user-SID Named Pipe daemon, and zip packaging.</p>
+        </div>
+        <p class="more"><a href="https://github.com/SiluPanda/deskmage/blob/main/docs/SAFETY.md">Everything the rules cover</a></p>
+      </div>
+    </section>
+
+    <section id="install" class="band">
+      <div class="container">
+        <div class="section-head">
+          <h2>Install</h2>
+          <p>Start with <code>deskmage demo</code>: a short tour on a simulated desktop.</p>
+        </div>
+        <div class="tab-box" data-tabs>
+          <div class="tab-list" role="tablist" aria-label="Systems">
+            <button class="tab-btn active" type="button" role="tab" aria-selected="true" data-tab="macos">macOS</button>
+            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="linux">Linux</button>
+            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="windows">Windows</button>
           </div>
+          <div class="tab-panel active" data-panel="macos">
+            <p class="tab-panel-note">macOS 14 or later on Apple silicon. Tested on a real Mac. The download is about 9 MB, is checked against the release's checksums, and needs no sudo.</p>
+            <div class="code-block">
+              <div class="code-head"><span>Terminal</span><button class="copy-btn" type="button" data-copy>Copy</button></div>
+              <pre>curl -fsSL https://raw.githubusercontent.com/SiluPanda/deskmage/main/scripts/install.sh | sh
+deskmage demo</pre>
+            </div>
+          </div>
+          <div class="tab-panel" data-panel="linux">
+            <p class="tab-panel-note">x86_64 with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36). Works with real GTK apps on X11, under GNOME too, on a virtual screen. KDE, Wayland and Qt apps are untried.</p>
+            <div class="code-block">
+              <div class="code-head"><span>Terminal</span><button class="copy-btn" type="button" data-copy>Copy</button></div>
+              <pre>curl -fsSL https://raw.githubusercontent.com/SiluPanda/deskmage/main/scripts/install.sh | sh
+deskmage demo</pre>
+            </div>
+          </div>
+          <div class="tab-panel" data-panel="windows">
+            <p class="tab-panel-note">Preview: it passes its tests, but has not run on a real desktop yet. Unzip the file from the <a href="https://github.com/SiluPanda/deskmage/releases/latest">latest release</a> and put its folder on your <code>PATH</code>.</p>
+            <div class="code-block">
+              <div class="code-head"><span>PowerShell</span><button class="copy-btn" type="button" data-copy>Copy</button></div>
+              <pre>deskmage demo</pre>
+            </div>
+          </div>
+        </div>
+        <div class="then">
+          <p class="tab-panel-note">Then get the model that runs on your computer. It is 3.4 GB, and it asks before it downloads.</p>
+            <div class="code-block">
+              <div class="code-head"><span>Terminal</span><button class="copy-btn" type="button" data-copy>Copy</button></div>
+              <pre>deskmage models pull</pre>
+            </div>
         </div>
       </div>
     </section>
 
-    <!-- Install -->
-    <section id="install" class="band">
+    <section id="agents" class="band">
       <div class="container">
         <div class="section-head">
-          <span class="section-kicker">Get Started</span>
-          <h2>Install it with one line.</h2>
-          <p>Start with <code>deskmage demo</code>. It runs on a simulated desktop, so it needs no key and no permission.</p>
+          <h2>Or let your AI agent use it</h2>
+          <p>
+            Start <code>deskmage daemon</code> (the Mac app runs it for you) and add Deskmage to your
+            agent as an MCP server. The daemon holds the permissions, the safety checks and the red card.
+            Try <code>deskmage daemon --sim</code> first: the agent then works on a simulated desktop.
+          </p>
         </div>
-
         <div class="tab-box" data-tabs>
-          <div class="tab-list" role="tablist" aria-label="Install platforms">
-            <button class="tab-btn active" role="tab" aria-selected="true" data-tab="macos">macOS</button>
-            <button class="tab-btn" role="tab" aria-selected="false" data-tab="linux">Linux</button>
-            <button class="tab-btn" role="tab" aria-selected="false" data-tab="windows">Windows</button>
-            <button class="tab-btn" role="tab" aria-selected="false" data-tab="voice">Voice &amp; Tasks</button>
+          <div class="tab-list" role="tablist" aria-label="Agents">
+            <button class="tab-btn active" type="button" role="tab" aria-selected="true" data-tab="claude">Claude Code</button>
+            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="codex">Codex</button>
+            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="agy">Antigravity</button>
+            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="other">Cursor, Claude Desktop and others</button>
           </div>
-
-          <div class="tab-panel active" data-panel="macos">
-            <p class="tab-panel-note">macOS 14 or later on Apple Silicon. Checks the download against <code>SHA256SUMS</code>; no sudo.</p>
+          <div class="tab-panel active" data-panel="claude">
             <div class="code-block">
-              <div class="code-head"><span>Install (macOS)</span><button class="copy-btn" data-copy>Copy</button></div>
-              <pre>curl -fsSL https://raw.githubusercontent.com/SiluPanda/deskmage/main/scripts/install.sh | sh
-deskmage demo
-deskmage doctor</pre>
-            </div>
-            <div class="code-block">
-              <div class="code-head"><span>Or build from source (Rust 1.94.1+, Swift 6.3)</span><button class="copy-btn" data-copy>Copy</button></div>
-              <pre>git clone https://github.com/SiluPanda/deskmage.git
-cd deskmage
-cargo build --release</pre>
+              <div class="code-head"><span>Terminal</span><button class="copy-btn" type="button" data-copy>Copy</button></div>
+              <pre>claude mcp add --scope user deskmage -- deskmage mcp</pre>
             </div>
           </div>
-
-          <div class="tab-panel" data-panel="linux">
-            <p class="tab-panel-note">Preview: tested in CI, not yet on a real desktop. x86_64. Add <code>bubblewrap</code> for sandboxed Shadow Tools.</p>
+          <div class="tab-panel" data-panel="codex">
             <div class="code-block">
-              <div class="code-head"><span>Install (Linux)</span><button class="copy-btn" data-copy>Copy</button></div>
-              <pre>curl -fsSL https://raw.githubusercontent.com/SiluPanda/deskmage/main/scripts/install.sh | sh
-deskmage demo
-deskmage doctor</pre>
+              <div class="code-head"><span>Terminal</span><button class="copy-btn" type="button" data-copy>Copy</button></div>
+              <pre>codex mcp add deskmage -- deskmage mcp</pre>
             </div>
           </div>
-
-          <div class="tab-panel" data-panel="windows">
-            <p class="tab-panel-note">Preview: tested in CI, not yet on a real desktop. Download the zip from the <a href="https://github.com/SiluPanda/deskmage/releases/latest">latest release</a> and unzip it anywhere.</p>
+          <div class="tab-panel" data-panel="agy">
             <div class="code-block">
-              <div class="code-head"><span>Run it (PowerShell)</span><button class="copy-btn" data-copy>Copy</button></div>
-              <pre># in the unzipped folder
-.\deskmage.exe demo
-.\deskmage.exe doctor</pre>
+              <div class="code-head"><span>Terminal</span><button class="copy-btn" type="button" data-copy>Copy</button></div>
+              <pre>agy mcp add deskmage -- deskmage mcp</pre>
             </div>
           </div>
-
-          <div class="tab-panel" data-panel="voice">
-            <p class="tab-panel-note">Store API keys in your OS keychain (never logged or written to playbooks) and launch full-duplex voice or cascading tasks.</p>
+          <div class="tab-panel" data-panel="other">
             <div class="code-block">
-              <div class="code-head"><span>Full-Duplex Voice &amp; Cascading Tasks</span><button class="copy-btn" data-copy>Copy</button></div>
-              <pre># Store key in macOS Keychain with explicit binary ACL (-T)
-security add-generic-password -s dev.deskmage.app -a gemini \
-  -T "$(command -v deskmage)" -w
-
-# Full-duplex voice with hardware echo cancellation &amp; barge-in
-deskmage voice
-
-# Run a cascading task and record a zero-token muscle-memory playbook
-deskmage task "find my Q4 revenue deck note" --record --planner anthropic</pre>
+              <div class="code-head"><span>MCP settings</span><button class="copy-btn" type="button" data-copy>Copy</button></div>
+              <pre>{
+  "mcpServers": {
+    "deskmage": { "command": "deskmage", "args": ["mcp"] }
+  }
+}</pre>
             </div>
           </div>
         </div>
+        <p class="more"><a href="https://github.com/SiluPanda/deskmage/blob/main/docs/AGENTS.md">Setup for each agent, and tips for good results</a></p>
       </div>
     </section>
   </main>
 
   <footer>
     <div class="container footer-inner">
-      <div>
-        <strong>deskmage</strong> · Dual-licensed under MIT OR Apache-2.0. Built in Rust &amp; Swift 6.3.
-      </div>
+      <div>Free and open source, under MIT or Apache-2.0.</div>
       <div class="footer-links">
-        <a href="https://github.com/SiluPanda/deskmage" target="_blank" rel="noopener">GitHub</a>
-        <a href="https://github.com/SiluPanda/deskmage/blob/main/docs/AGENTS.md" target="_blank" rel="noopener">Agent Guide</a>
-        <a href="https://github.com/SiluPanda/deskmage/blob/main/BENCHMARKS.md" target="_blank" rel="noopener">Benchmarks</a>
-        <a href="https://github.com/SiluPanda/deskmage/blob/main/PROTOCOL.md" target="_blank" rel="noopener">Protocol v1.1</a>
-        <a href="https://github.com/SiluPanda/deskmage/blob/main/PLATFORMS.md" target="_blank" rel="noopener">Platforms</a>
-        <a href="https://github.com/SiluPanda/deskmage/blob/main/SECURITY.md" target="_blank" rel="noopener">Security</a>
-        <a href="https://github.com/SiluPanda/deskmage/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener">Contributing</a>
+        <a href="https://github.com/SiluPanda/deskmage">GitHub</a>
+        <a href="https://github.com/SiluPanda/deskmage/blob/main/docs/GUIDE.md">Guide</a>
+        <a href="https://github.com/SiluPanda/deskmage/blob/main/BENCHMARKS.md">Benchmarks</a>
+        <a href="https://github.com/SiluPanda/deskmage/blob/main/PROTOCOL.md">Protocol</a>
+        <a href="https://github.com/SiluPanda/deskmage/blob/main/SECURITY.md">Security</a>
+        <a href="https://github.com/SiluPanda/deskmage/blob/main/CONTRIBUTING.md">Contributing</a>
       </div>
     </div>
   </footer>

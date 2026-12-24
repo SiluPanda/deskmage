@@ -6,7 +6,7 @@ What each part does, and how fast. [PLAN.md](../PLAN.md) has the design, [BENCHM
 
 | crate | state |
 |---|---|
-| `deskmage-core` | **Phases 0–3.** Everything that decides or acts on the screen: the protocol v1.1 state machine, the micro-batch runner and the safety layer. See [Inside deskmage-core](#inside-deskmage-core). |
+| `deskmage-core` | **Phases 0–3.** Everything that decides or acts on the screen: the protocol v1.2 state machine, the micro-batch runner and the safety layer. See [Inside deskmage-core](#inside-deskmage-core). |
 | `deskmage-bench` | **Phases 0–3.** A deterministic simulated desktop and synthetic audio. It runs the 6-clock benchmark, the endpointing sweeps and the Phase 3 scenarios that write [BENCHMARKS.md](../BENCHMARKS.md), and, with `--device`, measures the real backends on this Mac. |
 | `deskmage-cli` | **Working.** The `deskmage` binary: `demo`, `doctor`, `check`, `firewall`, `run`, `task`, `daemon`, `voice`, `models`, `decide`, `playbook`, and `mcp`, an MCP server in front of the daemon. `daemon`, `run`, `task` and `voice` drive this Mac, Linux or Windows desktop (or, with `--sim`, the simulated desktop). |
 | `deskmage-brain` | **Phases 2–3.** The Tier 0 grammar turns 33 kinds of command ("scroll down a lot", "new tab", "open github.com", "press command shift t") into actions in microseconds, with no model call. It also tells a partial transcript whether to keep listening. A streaming plan parser runs each action the moment its JSON object closes, and is chunking-invariant (property-tested). Streaming turn-based planners: OpenAI, Anthropic, Gemini, Ollama, and any OpenAI-compatible server. Live model clients: `gemini-4-live` (BidiGenerateContent, with session resumption, GoAway handling and context compression) and `gpt-realtime-2.1`. The voice session joins a live model to the engine: barge-in, tool calls with masked screenshots, and instant commands that run once. A [SKILL.md](https://agentskills.io/specification) loader with progressive disclosure, which never reads outside a skill's directory. Phase 3: local grounding models (Deixis, Holo) that find described targets on the masked screen, behind llama.cpp's server, from a catalog of pinned models that are downloaded only on request. A 1-pass decision gate: bounded questions answered by one forward pass, with exact probabilities from log-probabilities (llama.cpp, Ollama, LM Studio, vLLM), the System One API (TypeSafe's Jev, llama.cpp's decision models) or OpenAI's Decisions API, and per-question temperature calibration (ECE, Brier, log loss). Advisor escalation to a frontier model, only when a task is stuck, within a strict budget. Tasks run down the cascade: a playbook, else the planner, with each "done" checked. A transcript with word timings earns the quick pause. |
@@ -20,7 +20,7 @@ What each part does, and how fast. [PLAN.md](../PLAN.md) has the design, [BENCHM
 
 **Protocol and execution**
 
-- The protocol v1.1 state machine.
+- The protocol v1.2 state machine.
 - Snapshot-bound element tokens (`s<gen>:<idx>`) with staleness rejection.
 - The micro-batch runner.
 - Event-driven `wait_for` / `expect`, with no blind sleeps.

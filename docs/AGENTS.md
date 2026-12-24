@@ -1,6 +1,6 @@
 # Agent Onboarding & Integration Guide
 
-`deskmage` exposes one deterministic, code-enforced computer-use runtime to **any** AI agent — over [MCP](https://modelcontextprotocol.io) (`2026-07-28` and `2025-*` revisions), raw NDJSON local sockets ([PROTOCOL.md](../PROTOCOL.md) v1.1), CLI commands, or progressive-disclosure `SKILL.md` playbooks.
+`deskmage` exposes one deterministic, code-enforced computer-use runtime to **any** AI agent — over [MCP](https://modelcontextprotocol.io) (`2026-07-28` and `2025-*` revisions), raw NDJSON local sockets ([PROTOCOL.md](../PROTOCOL.md) v1.2), CLI commands, or progressive-disclosure `SKILL.md` playbooks.
 
 > [!IMPORTANT]
 > **How the architecture works:** `deskmage daemon` owns the desktop engine, the deterministic Rust Risk Firewall, the click-through overlay, the physical-only Red review card, and the `Esc×2` kill switch. Your AI agent connects via `deskmage mcp` (stdio) or the local user-only socket, so **every agent shares the exact same safety boundaries and OS permission grants** — and no agent can ever approve its own `Red` actions.
@@ -36,7 +36,7 @@ deskmage daemon --cdp auto --workspace ~/Projects/my-workspace
 ```
 
 > [!TIP]
-> **Start with `deskmage daemon --sim` first** when testing a new agent client! Your agent will connect over real MCP / Protocol v1.1, call `observe` and `run_batch`, hit real `Green`/`Yellow`/`Red` firewall rules, and never touch a single window on your actual desktop.
+> **Start with `deskmage daemon --sim` first** when testing a new agent client! Your agent will connect over real MCP / Protocol v1.2, call `observe` and `run_batch`, hit real `Green`/`Yellow`/`Red` firewall rules, and never touch a single window on your actual desktop.
 
 ---
 
@@ -230,7 +230,7 @@ Copy or adapt these guidelines into your agent's system prompt, `CLAUDE.md`, `AG
 
 ## Custom / Non-MCP Agents
 
-### Option A: Raw Local Socket (`PROTOCOL.md` v1.1)
+### Option A: Raw Local Socket (`PROTOCOL.md` v1.2)
 
 Connect directly to the user-private Unix domain socket (`$XDG_RUNTIME_DIR/deskmage/daemon.sock`, fallback `$TMPDIR/deskmage-<uid>/daemon.sock` or `/tmp/deskmage-<uid>/daemon.sock`) or Windows Named Pipe (`\\.\pipe\deskmage-<SID>`) and exchange UTF-8 newline-delimited JSON:
 
