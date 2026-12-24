@@ -588,13 +588,29 @@ pub fn press_action(names: &[&str]) -> Option<usize> {
         .or((!names.is_empty()).then_some(0))
 }
 
+/// The action that opens an object as a double-click does, if it names one.
+pub fn open_action(names: &[&str]) -> Option<usize> {
+    named_action(names, &["open", "activate", "doubleclick", "double click"])
+}
+
+/// The action that shows an object's context menu, if it names one.
+pub fn menu_action(names: &[&str]) -> Option<usize> {
+    named_action(names, &["showmenu", "show menu", "menu", "popup"])
+}
+
+fn named_action(names: &[&str], wanted: &[&str]) -> Option<usize> {
+    wanted
+        .iter()
+        .find_map(|w| names.iter().position(|n| n.eq_ignore_ascii_case(w)))
+}
+
 /// Do `op` to `obj`.
 pub async fn perform(conn: &Connection, obj: &ObjRef, op: ElementOp) -> PlatformResult<()> {
     let info = read_node(conn, obj).await?;
     let (b, p) = (obj.bus.as_str(), obj.path.as_str());
     let refused = |what: &str| PlatformError::Backend(format!("the app refused to {what}"));
     match op {
-        ElementOp::Press => {
+        ElementOp::Press | ElementOp::Open | ElementOp::ShowMenu => {
             if !info.has(ACTION) {
                 return Err(PlatformError::unsupported(
                     "this element has no AT-SPI action; it is clicked with the pointer",
@@ -603,8 +619,18 @@ pub async fn perform(conn: &Connection, obj: &ObjRef, op: ElementOp) -> Platform
             let actions: Vec<(String, String, String)> =
                 call(conn, b, p, ACTION, "GetActions", &()).await?;
             let names: Vec<&str> = actions.iter().map(|a| a.0.as_str()).collect();
-            let i = press_action(&names)
-                .ok_or_else(|| PlatformError::unsupported("this element offers no actions"))?;
+            let (i, none) = match op {
+                ElementOp::Open => (
+                    open_action(&names),
+                    "this element cannot be opened; it is double-clicked in drive mode",
+                ),
+                ElementOp::ShowMenu => (
+                    menu_action(&names),
+                    "this element shows no menu; it is right-clicked in drive mode",
+                ),
+                _ => (press_action(&names), "this element offers no actions"),
+            };
+            let i = i.ok_or_else(|| PlatformError::unsupported(none))?;
             let done: bool = call(conn, b, p, ACTION, "DoAction", &(i as i32,)).await?;
             done.then_some(())
                 .ok_or_else(|| refused(&format!("do {:?}", names[i])))
@@ -1416,9 +1442,9 @@ impl PlatformAccessibility for LinuxAccessibility {
         Box::pin(self.bus.run(async move { open_app(&inner, &name).await }))
     }
 
-    fn navigate<'a>(&'a self, url: &'a str) -> PlatformFuture<'a, ()> {
+    fn navigate<'a>(&'a self, url: &'a str) -> PlatformFuture<'a, Option<AppContext>> {
         let url = url.to_string();
-        Box::pin(async move { open_url(&url).await })
+        Box::pin(async move { open_url(&url).await.map(|()| None) })
     }
 
     fn watch(&self, pid: i32, router: Arc<EventRouter>) -> PlatformResult<StreamHandle> {

@@ -2,6 +2,22 @@
 
 All notable changes to `deskmage` are documented in this file.
 
+## [Unreleased]
+
+- **Safety:** a click on a group, a row or a whole page is now judged as the control in
+  its middle. Before, a click on a group named "Toolbar" could press the "Send" button
+  inside it without asking.
+- A short prompt for small local models (`--planner-prompt compact`): one step per turn,
+  and only the elements that matter for the task.
+- The default background mode does more: double-clicks open, right-clicks show the
+  context menu, and pressing a row in a list selects it (macOS and web pages; on Linux and
+  Windows where the element offers it).
+- macOS: pages in Chrome and in Electron apps such as VS Code and Slack can be read and
+  used without DevTools, and the page's address is known, so sites that send messages or
+  handle money are recognized there too.
+- macOS: `navigate` opens the default browser when no browser is in front, and sliders and
+  check boxes can be set by value ("40", "50%", "on").
+
 ## [0.1.1] — 2026-12-23
 
 - **opendive is now Deskmage.** The command, the app, the crates and the environment

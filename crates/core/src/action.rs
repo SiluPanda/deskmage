@@ -335,6 +335,8 @@ impl Action {
     }
 
     /// Does it need the physical pointer (only allowed in Drive mode)?
+    /// Not a click, a double-click or a right-click: elements can be
+    /// pressed, opened and asked for their menu without it.
     pub fn needs_pointer(&self) -> bool {
         match self {
             Action::Drag { .. } => true,
@@ -343,7 +345,13 @@ impl Action {
                 count,
                 modifiers,
                 ..
-            } => *button != MouseButton::Left || *count != 1 || !modifiers.is_empty(),
+            } => {
+                !modifiers.is_empty()
+                    || !matches!(
+                        (button, count),
+                        (MouseButton::Left, 1 | 2) | (MouseButton::Right, 1)
+                    )
+            }
             _ => false,
         }
     }
@@ -754,6 +762,34 @@ mod tests {
             drag.validate(),
             Err(BatchError::NeedsDriveMode { .. })
         ));
+        // Clicks an element can be asked for need no pointer; others do.
+        let click = |rest: &str| Batch {
+            id: None,
+            mode: ExecMode::Background,
+            actions: vec![
+                parse(&format!(
+                    r#"{{"op":"click","target":{{"ref":"s1:0"}}{rest}}}"#
+                ))
+                .unwrap(),
+            ],
+        };
+        for fine in ["", r#","count":2"#, r#","button":"right""#] {
+            assert_eq!(click(fine).validate(), Ok(()), "{fine}");
+        }
+        for drive in [
+            r#","count":3"#,
+            r#","button":"middle""#,
+            r#","button":"right","count":2"#,
+            r#","modifiers":["cmd"]"#,
+        ] {
+            assert!(
+                matches!(
+                    click(drive).validate(),
+                    Err(BatchError::NeedsDriveMode { .. })
+                ),
+                "{drive}"
+            );
+        }
         let guide = Batch {
             id: None,
             mode: ExecMode::Guide,

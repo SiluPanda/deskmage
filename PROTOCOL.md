@@ -163,7 +163,7 @@ until a human re-arms the daemon.
 
 | mode | meaning |
 |---|---|
-| `background` | Semantic actions only (AXPress / AXSetValue / CDP). Never moves the user's pointer or steals focus. |
+| `background` | Semantic actions first (AXPress / AXSetValue / CDP). What offers none gets a click that only its own app receives (macOS). Never moves the user's pointer or steals focus. |
 | `drive` | Full foreground control with the companion pointer. |
 | `guide` | Overlay annotations only. Input actions are rejected. |
 | `dry_run` | Resolve and classify every step, dispatch nothing. Steps report `would_run`. |
@@ -197,18 +197,18 @@ until a human re-arms the daemon.
 
 | `op` | fields (optional in *italics*) |
 |---|---|
-| `click` | `target`, *`button`* (`left`, `right`, `middle`), *`count`* (default 1), *`modifiers`* |
+| `click` | `target`, *`button`* (`left`, `right`, `middle`), *`count`* (default 1), *`modifiers`*. In `background`, a left click presses the element or selects the row, `count: 2` opens it as a double-click does, and `right` shows its context menu. Other clicks need `drive` |
 | `focus_or_click` | `target` |
-| `press` | `target`: semantic activation (AXPress / DOM click), no pointer movement |
+| `press` | `target`: semantic activation (AXPress / DOM click), no pointer movement. A row in a list is selected |
 | `focus` | `target` |
-| `set_value` | `target`, `value` |
+| `set_value` | `target`, `value`. A slider takes a number or a share of its range (`"40"`, `"50%"`), a check box `on` or `off` (macOS) |
 | `type` | `text`, *`clear_first`*, *`target`* (default: the focused element) |
 | `key` | `combo` (`"Return"`, `"cmd+shift+t"`, …), *`target`*. Outside `drive`, a key for a browser tab over DevTools goes to that tab as a trusted key event, never OS input, even when the tab is headless or behind other tabs. So do the newlines in `type`. The browser's own shortcuts (new tab, close tab, address bar) use OS input |
 | `scroll` | *`target`*, *`dx`*, *`dy`*: points, as in the DOM: `dy > 0` scrolls down (towards the end), `dx > 0` scrolls right |
 | `drag` | `from`, `to`, *`modifiers`*, *`duration_ms`* (default 300) |
 | `wait_for` | *`any`*, *`all`*, `timeout_ms` |
 | `expect` | *`any`*, *`all`*, *`timeout_ms`* (default 250) |
-| `navigate` | `url` |
+| `navigate` | `url`: in the tab worked in over DevTools, else in the browser in front, else in the default browser. On macOS it finishes once that browser is frontmost |
 | `open_app` | `name`: finishes once the app is frontmost, waiting on accessibility events |
 | `mute` | `muted`: mutes (`true`) or unmutes (`false`) the default sound output; idempotent, Green, never input |
 | `observe` | (none) |

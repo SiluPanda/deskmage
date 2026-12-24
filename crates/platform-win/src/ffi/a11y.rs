@@ -40,15 +40,16 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     AutomationElementMode_Full, CUIAutomation, ExpandCollapseState_Collapsed, IUIAutomation,
     IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationCondition, IUIAutomationElement,
-    IUIAutomationEventHandler, IUIAutomationEventHandler_Impl, IUIAutomationExpandCollapsePattern,
-    IUIAutomationFocusChangedEventHandler, IUIAutomationFocusChangedEventHandler_Impl,
-    IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
-    IUIAutomationPropertyChangedEventHandler, IUIAutomationPropertyChangedEventHandler_Impl,
-    IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern,
-    IUIAutomationStructureChangedEventHandler, IUIAutomationStructureChangedEventHandler_Impl,
-    IUIAutomationTogglePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
-    StructureChangeType, TreeScope, TreeScope_Children, TreeScope_Descendants, TreeScope_Element,
-    TreeScope_Subtree, UIA_EVENT_ID, UIA_PATTERN_ID, UIA_PROPERTY_ID,
+    IUIAutomationElement3, IUIAutomationEventHandler, IUIAutomationEventHandler_Impl,
+    IUIAutomationExpandCollapsePattern, IUIAutomationFocusChangedEventHandler,
+    IUIAutomationFocusChangedEventHandler_Impl, IUIAutomationInvokePattern,
+    IUIAutomationLegacyIAccessiblePattern, IUIAutomationPropertyChangedEventHandler,
+    IUIAutomationPropertyChangedEventHandler_Impl, IUIAutomationScrollPattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationStructureChangedEventHandler,
+    IUIAutomationStructureChangedEventHandler_Impl, IUIAutomationTogglePattern,
+    IUIAutomationTreeWalker, IUIAutomationValuePattern, StructureChangeType, TreeScope,
+    TreeScope_Children, TreeScope_Descendants, TreeScope_Element, TreeScope_Subtree, UIA_EVENT_ID,
+    UIA_PATTERN_ID, UIA_PROPERTY_ID,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GetAncestor, GetForegroundWindow, IsIconic, SW_RESTORE, SetForegroundWindow,
@@ -642,6 +643,37 @@ impl Uia {
         ))
     }
 
+    /// Open it, as a double-click does: what invoking a list's item does,
+    /// or else its default action when that is one.
+    fn open(&self, el: &IUIAutomationElement) -> PlatformResult<()> {
+        let e = err("open");
+        // SAFETY: pattern calls on a live element's patterns.
+        unsafe {
+            if let Some(p) = pattern_of::<IUIAutomationInvokePattern>(el, pattern::INVOKE) {
+                return p.Invoke().map_err(e);
+            }
+            if let Some(p) =
+                pattern_of::<IUIAutomationLegacyIAccessiblePattern>(el, pattern::LEGACY_IACCESSIBLE)
+                && p.CurrentDefaultAction().is_ok_and(|a| !a.is_empty())
+            {
+                return p.DoDefaultAction().map_err(e);
+            }
+        }
+        Err(PlatformError::unsupported(
+            "open: the element cannot be opened; it is double-clicked in drive mode",
+        ))
+    }
+
+    fn show_menu(&self, el: &IUIAutomationElement) -> PlatformResult<()> {
+        let el: IUIAutomationElement3 = el.cast().map_err(|_| {
+            PlatformError::unsupported(
+                "menu: this Windows shows no element's menu; it is right-clicked in drive mode",
+            )
+        })?;
+        // SAFETY: a call on a live element.
+        unsafe { el.ShowContextMenu() }.map_err(err("menu"))
+    }
+
     fn scroll(&self, el: &IUIAutomationElement, dx: i32, dy: i32) -> PlatformResult<()> {
         let mut at = Some(el.clone());
         for _ in 0..8 {
@@ -743,6 +775,8 @@ impl Uia {
     fn perform(&mut self, el: &IUIAutomationElement, op: ElementOp) -> PlatformResult<()> {
         match op {
             ElementOp::Press => self.press(el),
+            ElementOp::Open => self.open(el),
+            ElementOp::ShowMenu => self.show_menu(el),
             // SAFETY: a call on a live element.
             ElementOp::Focus => unsafe { el.SetFocus() }.map_err(err("focus")),
             ElementOp::SetValue(v) => {
@@ -1309,7 +1343,7 @@ impl PlatformAccessibility for WinAccessibility {
         Box::pin(async move { super::shell::open_app(name).await })
     }
 
-    fn navigate<'a>(&'a self, url: &'a str) -> PlatformFuture<'a, ()> {
+    fn navigate<'a>(&'a self, url: &'a str) -> PlatformFuture<'a, Option<AppContext>> {
         if let Some(pid) = self.scope {
             return Box::pin(async move {
                 Err(PlatformError::PermissionDenied(format!(
@@ -1318,7 +1352,7 @@ impl PlatformAccessibility for WinAccessibility {
             });
         }
         let url = url.to_string();
-        Box::pin(async move { super::shell::open_url(url).await })
+        Box::pin(async move { super::shell::open_url(url).await.map(|()| None) })
     }
 
     fn watch(&self, pid: i32, router: Arc<EventRouter>) -> PlatformResult<StreamHandle> {

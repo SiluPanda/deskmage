@@ -1231,7 +1231,11 @@ impl PlatformAccessibility for SimDesktop {
                     return Err(PlatformError::ElementGone);
                 }
                 match op {
-                    ElementOp::Press => self.press_locked(&mut w, id)?,
+                    // Opening a note is selecting it.
+                    ElementOp::Press | ElementOp::Open => self.press_locked(&mut w, id)?,
+                    ElementOp::ShowMenu => {
+                        return Err(PlatformError::unsupported("context menus in sim"));
+                    }
                     ElementOp::Focus => Self::focus_locked(&mut w, id),
                     // Terminal.app's text area is not AX-settable; inserted
                     // text reaches the line editor like typing.

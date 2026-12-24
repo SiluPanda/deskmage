@@ -151,6 +151,120 @@ async fn focus_set_value_and_insert_text_edit_the_real_field() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn rows_are_selected_opened_and_show_their_menu_in_the_background() {
+    if skip_desktop_test() {
+        return;
+    }
+    let mut f = Fixture::launch(0.0, 30.0, &["--no-banner"]).unwrap();
+    let ax = MacAccessibility::scoped_to(f.pid);
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    // A row has no press action; pressing it, or the text in it, selects it.
+    for (label, role) in [
+        ("Trip ideas", Role::Row),
+        ("Q4 deck", Role::StaticText),
+        ("Groceries", Role::Row),
+    ] {
+        let row = find(s, label, role);
+        ax.perform(row.handle, ElementOp::Press).await.unwrap();
+        let selected = format!("event selected {label}");
+        assert!(f.expect(|l| l == selected, WAIT).is_some(), "{label}");
+    }
+    let clicked = f.sync();
+    assert!(
+        clicked.iter().all(|l| !l.starts_with("event mouse")),
+        "selecting is no click: {clicked:?}"
+    );
+    let trip = find(s, "Trip ideas", Role::Row).handle;
+    ax.perform(trip, ElementOp::Open).await.unwrap();
+    assert!(
+        f.expect(|l| l == "event opened Trip ideas", WAIT).is_some(),
+        "the row it was asked about opens, not the selected one"
+    );
+    let deck = find(s, "Q4 deck", Role::Row).handle;
+    ax.perform(deck, ElementOp::ShowMenu).await.unwrap();
+    assert!(f.expect(|l| l == "event menu Q4 deck", WAIT).is_some());
+    f.send("close-menu");
+    assert!(f.expect(|l| l == "event menu closed", WAIT).is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sliders_and_check_boxes_take_values_in_words() {
+    if skip_desktop_test() {
+        return;
+    }
+    let mut f = Fixture::launch(0.0, 30.0, &["--no-banner"]).unwrap();
+    let ax = MacAccessibility::scoped_to(f.pid);
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let volume = find(s, "Volume", Role::Slider).handle;
+    let sync = find(s, "Sync", Role::CheckBox).handle;
+    for (control, value, state) in [
+        (volume, "40", " volume=40 "),
+        (volume, "50%", " volume=100 "),
+        (sync, "on", " sync=1 "),
+        (sync, "on", " sync=1 "),
+        (sync, "off", " sync=0 "),
+    ] {
+        ax.perform(control, ElementOp::SetValue(value.into()))
+            .await
+            .unwrap();
+        f.send("dump");
+        let now = f.expect(|l| l.starts_with("state "), WAIT).unwrap();
+        assert!(now.contains(state), "{value}: {now}");
+    }
+    let odd = ax.perform(volume, ElementOp::SetValue("loud".into())).await;
+    assert!(matches!(odd, Err(PlatformError::Unsupported(_))), "{odd:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_has_no_action_is_clicked_in_its_own_app_unless_covered() {
+    if skip_desktop_test() {
+        return;
+    }
+    let mut f = Fixture::launch(0.0, 30.0, &["--no-banner"]).unwrap();
+    let ax = MacAccessibility::scoped_to(f.pid);
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let banner = find(s, "Promo banner", Role::Group);
+    let at = banner.frame.center();
+    ax.perform(banner.handle, ElementOp::Press).await.unwrap();
+    for kind in ["down", "up"] {
+        let want = format!("event mouse {kind} at={:.0},{:.0} synthetic=1", at.x, at.y);
+        assert!(f.expect(|l| l == want, WAIT).is_some(), "{want}");
+    }
+    f.send("cover");
+    assert!(f.expect(|l| l == "event covered", WAIT).is_some());
+    let covered = ax.perform(banner.handle, ElementOp::Press).await;
+    assert!(
+        matches!(&covered, Err(PlatformError::Backend(m)) if m.contains("on top of it")),
+        "{covered:?}"
+    );
+    let rest = f.sync();
+    assert!(
+        rest.iter().all(|l| !l.starts_with("event mouse")),
+        "{rest:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_page_gives_its_address() {
+    if skip_desktop_test() {
+        return;
+    }
+    let f = Fixture::launch(0.0, 30.0, &["--no-banner", "--page"]).unwrap();
+    assert!(f.expect(|l| l == "event loaded", WAIT).is_some());
+    let ax = MacAccessibility::scoped_to(f.pid);
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let page = Some("https://fixture.example/inbox");
+    assert_eq!(s.app.url.as_deref(), page);
+    let reply = find(s, "Reply", Role::Button);
+    let live = ax.read_live(reply.handle).await.unwrap();
+    assert_eq!(live.app.url.as_deref(), page);
+    // The window's own button is not in the page.
+    let save = find(s, "Save", Role::Button);
+    let live = ax.read_live(save.handle).await.unwrap();
+    assert_eq!(live.app.url, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_destroyed_element_reads_as_gone() {
     if skip_desktop_test() {
         return;

@@ -479,7 +479,7 @@ impl PlatformAccessibility for BrowserTabs {
         })
     }
 
-    fn navigate<'a>(&'a self, url: &'a str) -> PlatformFuture<'a, ()> {
+    fn navigate<'a>(&'a self, url: &'a str) -> PlatformFuture<'a, Option<AppContext>> {
         Box::pin(async move {
             let (_, page) = self.front().await?;
             page.navigate(url).await

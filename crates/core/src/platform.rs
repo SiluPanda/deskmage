@@ -163,8 +163,12 @@ impl LiveElement {
 /// Semantic element operations (no pointer, no focus stealing).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ElementOp {
-    /// `AXPress` / DOM click.
+    /// `AXPress` / DOM click. In a list: select.
     Press,
+    /// Open it, as a double-click does.
+    Open,
+    /// Show its context menu, as a right-click does.
+    ShowMenu,
     /// Give keyboard focus to the element.
     Focus,
     /// Replace the value (`AXValue` / DOM value + input events).
@@ -233,8 +237,10 @@ pub trait PlatformAccessibility: Send + Sync {
         })
     }
 
-    /// Navigate (browser backends) or open a URL with its default handler.
-    fn navigate<'a>(&'a self, url: &'a str) -> PlatformFuture<'a, ()> {
+    /// Navigate (browser backends) or open a URL with its default handler:
+    /// then, where it can say, the app that takes it, which is not
+    /// necessarily in front yet.
+    fn navigate<'a>(&'a self, url: &'a str) -> PlatformFuture<'a, Option<AppContext>> {
         Box::pin(async move {
             Err(PlatformError::unsupported(format!(
                 "navigate({url}) on {}",
@@ -558,7 +564,7 @@ impl PlatformAccessibility for UnsupportedPlatform {
     fn open_app<'a>(&'a self, _name: &'a str) -> PlatformFuture<'a, AppContext> {
         Box::pin(async move { Err(self.err("opening apps")) })
     }
-    fn navigate<'a>(&'a self, _url: &'a str) -> PlatformFuture<'a, ()> {
+    fn navigate<'a>(&'a self, _url: &'a str) -> PlatformFuture<'a, Option<AppContext>> {
         Box::pin(async move { Err(self.err("navigation")) })
     }
     fn watch(&self, _pid: i32, _router: Arc<EventRouter>) -> PlatformResult<StreamHandle> {
@@ -736,7 +742,10 @@ mod tests {
         );
         check(ready(p.frontmost()).map(drop), "frontmost");
         check(ready(p.open_app("Notes")).map(drop), "open_app");
-        check(ready(p.navigate("https://example.com")), "navigate");
+        check(
+            ready(p.navigate("https://example.com")).map(drop),
+            "navigate",
+        );
         check(
             ready(p.press_key(None, "Return".parse().unwrap())),
             "press_key",

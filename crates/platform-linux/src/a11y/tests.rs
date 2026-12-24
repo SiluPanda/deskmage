@@ -652,6 +652,14 @@ fn the_press_action_is_the_toolkits_click() {
 }
 
 #[test]
+fn opening_and_menus_use_only_actions_that_say_so() {
+    assert_eq!(open_action(&["click", "Activate"]), Some(1));
+    assert_eq!(open_action(&["click", "custom"]), None);
+    assert_eq!(menu_action(&["click", "ShowMenu"]), Some(1));
+    assert_eq!(menu_action(&["click"]), None);
+}
+
+#[test]
 fn identities_differ_by_app_and_by_path() {
     let a = ObjRef::new(":1.7", "/org/a11y/atspi/accessible/1");
     assert_eq!(a.identity(), a.clone().identity());

@@ -54,6 +54,8 @@ unsafe extern "C" {
     fn od_ax_hit_test(x: f64, y: f64, len: *mut isize) -> *mut u8;
     fn od_ax_perform(handle: u64, op: i32, text: *const c_char, dx: i32, dy: i32) -> i32;
     fn od_ax_open_app(name: *const c_char, len: *mut isize) -> *mut u8;
+    fn od_ax_open_url(url: *const c_char, len: *mut isize) -> *mut u8;
+    fn od_ax_apps(len: *mut isize) -> *mut u8;
     fn od_ax_secure_rects(
         x: f64,
         y: f64,
@@ -289,10 +291,14 @@ pub(crate) enum AxOp<'a> {
     InsertText(&'a str),
     ScrollBy(i32, i32),
     Raise,
+    Open,
+    ShowMenu,
 }
 
-/// 0 on success, -1 for an unknown handle, -2 for text with a NUL byte,
-/// otherwise an AXError code.
+/// 0 on success, 1 for an action that was delivered but not acknowledged,
+/// -1 for an unknown handle, -2 for text with a NUL byte, -3 for an element
+/// that is covered, -4 for one with another control in its middle, otherwise
+/// an AXError code.
 pub(crate) fn ax_perform(handle: u64, op: AxOp<'_>) -> i32 {
     let (code, text, dx, dy) = match op {
         AxOp::Press => (0, None, 0, 0),
@@ -301,6 +307,8 @@ pub(crate) fn ax_perform(handle: u64, op: AxOp<'_>) -> i32 {
         AxOp::InsertText(t) => (3, Some(t), 0, 0),
         AxOp::ScrollBy(dx, dy) => (4, None, dx, dy),
         AxOp::Raise => (5, None, 0, 0),
+        AxOp::Open => (6, None, 0, 0),
+        AxOp::ShowMenu => (7, None, 0, 0),
     };
     let text = match text.map(c_string) {
         Some(None) => return -2,
@@ -316,6 +324,17 @@ pub(crate) fn ax_open_app(name: &str) -> Option<Vec<u8>> {
     let name = c_string(name)?;
     // SAFETY: `name` is NUL-terminated and outlives the call.
     json(|len| unsafe { od_ax_open_app(name.as_ptr(), len) })
+}
+
+pub(crate) fn ax_open_url(url: &str) -> Option<Vec<u8>> {
+    let url = c_string(url)?;
+    // SAFETY: `url` is NUL-terminated and outlives the call.
+    json(|len| unsafe { od_ax_open_url(url.as_ptr(), len) })
+}
+
+pub(crate) fn ax_apps() -> Option<Vec<u8>> {
+    // SAFETY: a valid out-pointer.
+    json(|len| unsafe { od_ax_apps(len) })
 }
 
 /// Why the secure fields could not be listed.

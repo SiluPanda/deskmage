@@ -1257,6 +1257,68 @@ impl Engine {
         (self.primary_source, None)
     }
 
+    /// What a click in the middle of `t` lands on: `t`, or a control inside
+    /// it (a button in a group, a link in a row). The step is judged, shown
+    /// for approval and done as that one. Judged by the group's name, a
+    /// click on “Toolbar” could press the “Send” in it unasked.
+    async fn landing(&self, t: Resolved) -> Resolved {
+        let Some(live) = t.live.as_ref().filter(|l| !takes_clicks(&l.role)) else {
+            return t;
+        };
+        let (source, Some(hit)) = self.hit(t.point).await else {
+            return t;
+        };
+        if hit.app.pid != live.app.pid || (source == t.source && hit.identity == live.identity) {
+            return t;
+        }
+        let inner = if takes_clicks(&hit.role) {
+            Some(hit)
+        } else {
+            self.control_around(source, hit, live.identity).await
+        };
+        match inner {
+            Some(l) => Resolved {
+                source,
+                live: Some(l),
+                ..t
+            },
+            None => t,
+        }
+    }
+
+    /// The control that `hit` (text, a picture) belongs to, by the last
+    /// snapshot, looking no further up than the element `within`. Something
+    /// the snapshot does not know stands for itself.
+    async fn control_around(
+        &self,
+        source: ElementSource,
+        hit: LiveElement,
+        within: u64,
+    ) -> Option<LiveElement> {
+        let snap = self.current_snapshot();
+        let find = |s: &Snapshot| {
+            let known = |e: &&Element| e.source == source && e.identity == hit.identity;
+            s.elements.iter().find(known).cloned()
+        };
+        let Some((snap, mut at)) = snap.and_then(|s| find(&s).map(|e| (s, e))) else {
+            return Some(hit);
+        };
+        while let Some(up) = at.parent.and_then(|p| snap.get(p)) {
+            if up.identity == within {
+                return None;
+            }
+            if takes_clicks(&up.role) {
+                // One that cannot be read any more is judged by its text.
+                return match self.read_and_verify(up, None, None).await {
+                    Ok(control) => Some(control),
+                    Err(_) => Some(hit),
+                };
+            }
+            at = up.clone();
+        }
+        None
+    }
+
     /// [`Self::resolve`], or `None` once the batch is stopped (the wait for
     /// a grounding model's answer is dropped with it).
     async fn resolve_until_stopped(
@@ -2319,21 +2381,60 @@ impl Engine {
     /// never a timer — until it is frontmost, so the next step's lookups see
     /// its window rather than the previous app's.
     async fn open_app(&self, run: &Run, index: usize, name: &str) -> Result<String, StepEnd> {
-        use tokio::sync::broadcast::error::RecvError;
-        let fail = |e: StepError| {
-            StepEnd::Stop(BatchStatus::Failed {
-                step: index,
-                error: e,
-            })
-        };
         // Subscribe first: the activation may be announced before
         // `open_app` returns.
-        let mut rx = self.router.bus().subscribe();
-        let app = self
-            .primary
-            .open_app(name)
-            .await
-            .map_err(|e| fail(e.into()))?;
+        let rx = self.router.bus().subscribe();
+        let app = self.primary.open_app(name).await.map_err(|e| {
+            StepEnd::Stop(BatchStatus::Failed {
+                step: index,
+                error: e.into(),
+            })
+        })?;
+        self.until_front(run, index, "open_app", rx, app).await
+    }
+
+    /// Open a page: in the browser that is worked in, else with the
+    /// system's handler, then waiting until that app is in front as
+    /// [`Self::open_app`] does.
+    async fn navigate(
+        &self,
+        run: &Run,
+        index: usize,
+        url: &str,
+    ) -> Result<Option<String>, StepEnd> {
+        let fail = |error: StepError| StepEnd::Stop(BatchStatus::Failed { step: index, error });
+        let rx = self.router.bus().subscribe();
+        let (_, src) = self.frontmost().await.map_err(fail)?;
+        let b = self
+            .backend(src)
+            .ok_or_else(|| fail(StepError::NoBackend(src)))?;
+        let taken_by = match b.navigate(url).await {
+            Err(PlatformError::Unsupported(_)) if src != self.primary_source => {
+                self.primary.navigate(url).await
+            }
+            r => r,
+        }
+        .map_err(|e| fail(e.into()))?;
+        match taken_by {
+            Some(app) => self
+                .until_front(run, index, "navigate", rx, app)
+                .await
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Wait until `app` is frontmost; its bundle id or name.
+    async fn until_front(
+        &self,
+        run: &Run,
+        index: usize,
+        op: &'static str,
+        mut rx: broadcast::Receiver<UiEvent>,
+        app: AppContext,
+    ) -> Result<String, StepEnd> {
+        use tokio::sync::broadcast::error::RecvError;
+        let fail = |error: StepError| StepEnd::Stop(BatchStatus::Failed { step: index, error });
         let opened = app.bundle_id.clone().unwrap_or_else(|| app.name.clone());
         let timeout = self.cfg.app_activation_timeout;
         let deadline = Instant::now() + timeout;
@@ -2357,7 +2458,7 @@ impl Engine {
                         Err(RecvError::Closed) => return Err(fail(StepError::Platform(PlatformError::Backend("event bus closed".into())))),
                     },
                     _ = tokio::time::sleep_until(deadline) => {
-                        return Err(fail(StepError::Timeout { op: "open_app", ms: timeout.as_millis().min(u128::from(u32::MAX)) as u32 }));
+                        return Err(fail(StepError::Timeout { op, ms: timeout.as_millis().min(u128::from(u32::MAX)) as u32 }));
                     }
                 }
             }
@@ -2433,6 +2534,9 @@ impl Engine {
         if let Action::OpenApp { name } = action {
             return self.open_app(run, index, name).await.map(Some);
         }
+        if let Action::Navigate { url } = action {
+            return self.navigate(run, index, url).await;
+        }
         let activatable_check = |t: &Resolved| -> Result<(), StepError> {
             match &t.live {
                 Some(l) if !l.enabled => Err(StepError::Disabled),
@@ -2471,18 +2575,9 @@ impl Engine {
                     );
                     Ok(None)
                 }
-                Action::Navigate { url } => {
-                    let (_, src) = self.frontmost().await?;
-                    let b = self.backend(src).ok_or(StepError::NoBackend(src))?;
-                    match b.navigate(url).await {
-                        Err(PlatformError::Unsupported(_)) if src != self.primary_source => {
-                            self.primary.navigate(url).await?
-                        }
-                        r => r?,
-                    }
-                    Ok(None)
+                Action::OpenApp { .. } | Action::Navigate { .. } => {
+                    unreachable!("handled above")
                 }
-                Action::OpenApp { .. } => unreachable!("handled above"),
                 Action::Mute { muted } => {
                     let audio = self
                         .audio
@@ -2544,8 +2639,14 @@ impl Engine {
                         self.input
                             .click(t.point, *button, *count, modifiers, KeyDest::Hid)?;
                     } else {
-                        // Background: semantic activation of the element.
-                        self.perform(t, ElementOp::Press).await?;
+                        // Background: what the click means to the element
+                        // (`needs_pointer` let no other click through).
+                        let op = match (button, count) {
+                            (crate::action::MouseButton::Right, _) => ElementOp::ShowMenu,
+                            (_, 2..) => ElementOp::Open,
+                            _ => ElementOp::Press,
+                        };
+                        self.perform(t, op).await?;
                     }
                     Ok(None)
                 }
@@ -2917,6 +3018,13 @@ impl Engine {
                 }
             },
             None => None,
+        };
+        // From here on, a click is what it lands on.
+        let target = match target {
+            Some(t) if lands_in_the_middle(&action, run.mode, t.source) => {
+                Some(self.landing(t).await)
+            }
+            t => t,
         };
         let drop_target = match &action {
             Action::Drag { to, .. } => match self.resolve_until_stopped(run, to).await {
@@ -3424,6 +3532,24 @@ fn verify_proof(proof: &ApprovalProof, req: &ConfirmationRequest) -> bool {
     proof.matches(req)
 }
 
+/// Does a click on something of this role go to it, whatever it is made of?
+fn takes_clicks(role: &Role) -> bool {
+    role.is_activatable() || role.is_text_input() || *role == Role::Slider
+}
+
+/// Is the action a click with a pointer, in the middle of its target? A
+/// page's elements are always clicked so; an app's are asked to act, except
+/// in Drive mode.
+fn lands_in_the_middle(action: &Action, mode: ExecMode, source: ElementSource) -> bool {
+    match action {
+        Action::Press { .. } => source == ElementSource::Cdp,
+        Action::Click { .. } | Action::FocusOrClick { .. } => {
+            source == ElementSource::Cdp || mode == ExecMode::Drive
+        }
+        _ => false,
+    }
+}
+
 /// One-line human description of an action for the review card.
 pub fn describe(action: &Action, target: Option<&LiveElement>, app: &AppContext) -> String {
     let what = target
@@ -3860,6 +3986,20 @@ mod page_backend_tests {
     struct Covering {
         parts: Vec<RawSnapshot>,
         on_top: Mutex<i32>,
+        /// Or one of its own elements, by handle.
+        shows: Mutex<Option<u64>>,
+        done: Mutex<Vec<(u64, ElementOp)>>,
+    }
+
+    impl Covering {
+        fn new(parts: Vec<RawSnapshot>, on_top: i32) -> Arc<Self> {
+            Arc::new(Self {
+                parts,
+                on_top: Mutex::new(on_top),
+                shows: Mutex::default(),
+                done: Mutex::default(),
+            })
+        }
     }
 
     impl PlatformAccessibility for Covering {
@@ -3893,13 +4033,17 @@ mod page_backend_tests {
                 });
             Box::pin(async move { found.ok_or(PlatformError::ElementGone) })
         }
-        fn perform(&self, _: NativeHandle, _: ElementOp) -> PlatformFuture<'_, ()> {
+        fn perform(&self, h: NativeHandle, op: ElementOp) -> PlatformFuture<'_, ()> {
+            self.done.lock().unwrap().push((h.0, op));
             Box::pin(async { Ok(()) })
         }
         fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {
             Box::pin(async { Ok(None) })
         }
         fn hit_test(&self, at: Point) -> PlatformFuture<'_, Option<LiveElement>> {
+            if let Some(h) = *self.shows.lock().unwrap() {
+                return Box::pin(async move { self.read_live(NativeHandle(h)).await.map(Some) });
+            }
             let pid = *self.on_top.lock().unwrap();
             let hit = LiveElement {
                 role: Role::Window,
@@ -3926,10 +4070,7 @@ mod page_backend_tests {
 
     #[tokio::test]
     async fn a_drive_click_is_not_sent_to_a_window_covering_the_target() {
-        let primary = Arc::new(Covering {
-            parts: vec![browser_ax(7)],
-            on_top: Mutex::new(9),
-        });
+        let primary = Covering::new(vec![browser_ax(7)], 9);
         let input = Arc::new(RecordingInput::default());
         let e = Engine::new(EngineParts {
             primary: primary.clone(),
@@ -3984,6 +4125,208 @@ mod page_backend_tests {
         let res = e.run_batch(click(back), None, None).await;
         assert!(res.is_completed(), "{:?}", res.status);
         assert!(!input.posted().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_background_click_asks_the_element_for_what_the_click_means() {
+        let primary = Covering::new(vec![browser_ax(7)], 7);
+        let input = Arc::new(RecordingInput::default());
+        let e = Engine::new(EngineParts {
+            primary: primary.clone(),
+            primary_source: ElementSource::Ax,
+            extra: Vec::new(),
+            input: input.clone(),
+            overlay: None,
+            audio: None,
+            capture: None,
+            tools: None,
+            grounder: None,
+            decisions: None,
+            gate: Arc::new(DenyAllGate),
+            firewall: Firewall::default(),
+            config: EngineConfig::default(),
+        });
+        e.observe().await.unwrap();
+        let click = |button, count| Action::Click {
+            target: Target::label("Back"),
+            button,
+            count,
+            modifiers: Vec::new(),
+        };
+        use crate::action::MouseButton::{Left, Right};
+        let batch = Batch {
+            id: None,
+            mode: ExecMode::Background,
+            actions: vec![click(Left, 1), click(Left, 2), click(Right, 1)],
+        };
+        let res = e.run_batch(batch, None, None).await;
+        assert!(res.is_completed(), "{:?}", res.status);
+        assert_eq!(
+            *primary.done.lock().unwrap(),
+            [
+                (2, ElementOp::Press),
+                (2, ElementOp::Open),
+                (2, ElementOp::ShowMenu)
+            ]
+        );
+        assert!(input.posted().is_empty(), "{:?}", input.posted());
+    }
+
+    #[tokio::test]
+    async fn a_click_on_a_group_is_judged_as_the_button_in_its_middle() {
+        let mail = RawSnapshot {
+            source: ElementSource::Ax,
+            app: app("Mail", 7),
+            elements: vec![
+                el(1, Role::Window, "New message", None),
+                el(2, Role::Group, "Toolbar", Some(0)),
+                el(3, Role::Button, "Send", Some(1)),
+                el(4, Role::StaticText, "Now", Some(2)),
+                el(5, Role::StaticText, "Draft", Some(1)),
+            ],
+        };
+        let primary = Covering::new(vec![mail], 7);
+        let input = Arc::new(RecordingInput::default());
+        let e = Engine::new(EngineParts {
+            primary: primary.clone(),
+            primary_source: ElementSource::Ax,
+            extra: Vec::new(),
+            input: input.clone(),
+            overlay: None,
+            audio: None,
+            capture: None,
+            tools: None,
+            grounder: None,
+            decisions: None,
+            gate: Arc::new(DenyAllGate),
+            firewall: Firewall::default(),
+            config: EngineConfig::default(),
+        });
+        let click = || Batch {
+            id: None,
+            mode: ExecMode::Drive,
+            actions: vec![Action::Click {
+                target: Target::label("Toolbar"),
+                button: crate::action::MouseButton::Left,
+                count: 1,
+                modifiers: Vec::new(),
+            }],
+        };
+        e.observe().await.unwrap();
+        // The button itself, or the text on it, is in the middle.
+        for shown in [3, 4] {
+            *primary.shows.lock().unwrap() = Some(shown);
+            let res = e.run_batch(click(), None, None).await;
+            assert!(
+                matches!(res.status, BatchStatus::Denied { step: 0 }),
+                "{shown}: {:?}",
+                res.status
+            );
+            assert!(res.steps[0].reason.contains("Send"), "{:?}", res.steps[0]);
+        }
+        assert!(input.posted().is_empty(), "{:?}", input.posted());
+        // Nothing but the group and its text there: an ordinary click.
+        for shown in [2, 5] {
+            *primary.shows.lock().unwrap() = Some(shown);
+            let res = e.run_batch(click(), None, None).await;
+            assert!(res.is_completed(), "{shown}: {:?}", res.status);
+        }
+        assert!(!input.posted().is_empty());
+    }
+
+    /// A desktop where opening a page hands it to a browser, which comes
+    /// to the front only once it is told to.
+    struct HandsOver {
+        front: Mutex<AppContext>,
+        asked: tokio::sync::Notify,
+    }
+
+    impl PlatformAccessibility for HandsOver {
+        fn name(&self) -> &'static str {
+            "hands-over"
+        }
+        fn snapshot<'a>(&'a self, _: &'a ObserveScope) -> PlatformFuture<'a, Vec<RawSnapshot>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn read_live(&self, _: NativeHandle) -> PlatformFuture<'_, LiveElement> {
+            Box::pin(async { Err(PlatformError::ElementGone) })
+        }
+        fn perform(&self, _: NativeHandle, _: ElementOp) -> PlatformFuture<'_, ()> {
+            Box::pin(async { Err(PlatformError::ElementGone) })
+        }
+        fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn hit_test(&self, _: Point) -> PlatformFuture<'_, Option<LiveElement>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn frontmost(&self) -> PlatformFuture<'_, AppContext> {
+            let app = self.front.lock().unwrap().clone();
+            Box::pin(async move { Ok(app) })
+        }
+        fn navigate<'a>(&'a self, _: &'a str) -> PlatformFuture<'a, Option<AppContext>> {
+            self.asked.notify_one();
+            Box::pin(async { Ok(Some(app("Browser", 7))) })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn opening_a_page_ends_once_the_browser_is_in_front() {
+        let desk = Arc::new(HandsOver {
+            front: Mutex::new(app("Notes", 3)),
+            asked: tokio::sync::Notify::new(),
+        });
+        let e = Engine::new(EngineParts {
+            primary: desk.clone(),
+            primary_source: ElementSource::Ax,
+            extra: Vec::new(),
+            input: Arc::new(RecordingInput::default()),
+            overlay: None,
+            audio: None,
+            capture: None,
+            tools: None,
+            grounder: None,
+            decisions: None,
+            gate: Arc::new(DenyAllGate),
+            firewall: Firewall::default(),
+            config: EngineConfig::default(),
+        });
+        let open = || Batch {
+            id: None,
+            mode: ExecMode::Background,
+            actions: vec![Action::Navigate {
+                url: "https://example.com".into(),
+            }],
+        };
+        let run = tokio::spawn({
+            let (e, b) = (e.clone(), open());
+            async move { e.run_batch(b, None, None).await }
+        });
+        desk.asked.notified().await;
+        *desk.front.lock().unwrap() = app("Browser", 7);
+        e.router().ax_notification(
+            ElementSource::Ax,
+            crate::events::AxNotification::ApplicationActivated,
+            None,
+            Some(7),
+        );
+        let res = run.await.unwrap();
+        assert!(res.is_completed(), "{:?}", res.status);
+        assert_eq!(res.steps[0].detail.as_deref(), Some("Browser"));
+        // It never comes: said, not waited for without end.
+        *desk.front.lock().unwrap() = app("Notes", 3);
+        let res = e.run_batch(open(), None, None).await;
+        assert!(
+            matches!(
+                &res.status,
+                BatchStatus::Failed {
+                    error: StepError::Timeout { op: "navigate", .. },
+                    ..
+                }
+            ),
+            "{:?}",
+            res.status
+        );
     }
 
     #[tokio::test]

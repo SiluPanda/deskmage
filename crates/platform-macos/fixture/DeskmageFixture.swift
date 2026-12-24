@@ -2,13 +2,16 @@
 // tests and real-device benchmarks drive instead of the user's own apps.
 //
 // It shows a window with a text field ("Name"), a secure field ("Password"),
-// buttons ("Save", "Delete", "Add Row"), a table, a large OCR caption and an
-// animated banner, and it reports everything that happens to it on stdout,
-// one event per line, so tests can verify effects without trusting the
-// accessibility API they are testing:
+// buttons ("Save", "Delete", "Add Row"), a slider ("Volume"), a check box
+// ("Sync"), a table whose rows open and have a menu, a large OCR caption and
+// an animated banner, and it reports everything that happens to it on
+// stdout, one event per line, so tests can verify effects without trusting
+// the accessibility API they are testing:
 //
 //   ready pid=<pid> window=<id> frame=<x>,<y>,<w>,<h> banner=<x>,<y>,<w>,<h> …
 //   event pressed Save
+//   event selected <row>    event opened <row>    event menu <row>
+//   event loaded            (--page: the web page is there)
 //   event value Name=<text>
 //   event value Password len=<n>        (never the password itself)
 //   event key down code=<kc> synthetic=<0|1>
@@ -19,18 +22,22 @@
 // Frames are in global points with a top-left origin (CoreGraphics space).
 // Commands arrive on stdin, one per line: `quit`, `move <x> <y>`,
 // `add-row <text>`, `set-status <text>`, `set-password <text>`,
-// `banner on|off`, `activate`, `close-row`, `ping` (→ `pong`), and `dump`
-// (→ `state name=… password_len=… status=… rows=… selected=…`, read from
-// the controls themselves). The app exits when stdin closes,
-// so a crashed test never leaves a fixture behind.
+// `banner on|off`, `cover` (put something over the banner), `close-menu`,
+// `activate`, `close-row`, `ping` (→ `pong`), and `dump`
+// (→ `state name=… password_len=… status=… rows=… volume=… sync=…
+// selected=…`, read from the controls themselves). The app exits when stdin
+// closes, so a crashed test never leaves a fixture behind.
 //
 // Options: --x <pt> --y <pt> (top-left of the window), --no-banner,
 // --regular (Dock icon; default is an accessory app that never takes focus),
 // --crowd <n> (a strip with n bare accessibility elements, after every
-// other control, so a depth-first walk reaches them first).
+// other control, so a depth-first walk reaches them first), --page (a web
+// page that says it is https://fixture.example/inbox; nothing is loaded
+// from the network).
 
 import AppKit
 import QuartzCore
+import WebKit
 
 /// Tag carried by deskmage's synthetic events (eventSourceUserData). Must
 /// match `OD_SYNTHETIC_TAG` in the bridge.
@@ -62,6 +69,7 @@ struct Options {
     var banner = true
     var regular = false
     var crowd = 0
+    var page = false
 
     init(_ args: [String]) {
         var it = args.dropFirst().makeIterator()
@@ -72,6 +80,7 @@ struct Options {
             case "--no-banner": banner = false
             case "--regular": regular = true
             case "--crowd": crowd = max(0, Int(it.next() ?? "") ?? 0)
+            case "--page": page = true
             default: break
             }
         }
@@ -105,7 +114,7 @@ final class Crowd: NSView {
 
 @MainActor
 final class Fixture: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate,
-    NSTextFieldDelegate, NSWindowDelegate
+    NSTextFieldDelegate, NSWindowDelegate, NSMenuDelegate, WKNavigationDelegate
 {
     let opts: Options
     var window: NSWindow!
@@ -114,6 +123,8 @@ final class Fixture: NSObject, NSApplicationDelegate, NSTableViewDataSource, NST
     let status = NSTextField(labelWithString: "Ready")
     let caption = NSTextField(labelWithString: "Quarterly Report 2026")
     let table = NSTableView()
+    let volume = NSSlider(value: 20, minValue: 0, maxValue: 200, target: nil, action: nil)
+    let sync = NSButton(checkboxWithTitle: "Sync", target: nil, action: nil)
     let banner = NSView()
     let stripe = CALayer()
     var rows = ["Groceries", "Trip ideas", "Q4 deck"]
@@ -183,6 +194,12 @@ final class Fixture: NSObject, NSApplicationDelegate, NSTableViewDataSource, NST
         add.frame = NSRect(x: 380, y: h - 196, width: 110, height: 28)
         root.addSubview(add)
 
+        volume.frame = NSRect(x: 380, y: h - 228, width: 110, height: 24)
+        volume.setAccessibilityLabel("Volume")
+        root.addSubview(volume)
+        sync.frame = NSRect(x: 380, y: h - 256, width: 110, height: 22)
+        root.addSubview(sync)
+
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("item"))
         column.title = "Item"
         column.width = 320
@@ -191,6 +208,12 @@ final class Fixture: NSObject, NSApplicationDelegate, NSTableViewDataSource, NST
         table.dataSource = self
         table.delegate = self
         table.setAccessibilityLabel("Items")
+        table.target = self
+        table.doubleAction = #selector(rowOpened(_:))
+        let menu = NSMenu()
+        menu.addItem(withTitle: "Rename", action: nil, keyEquivalent: "")
+        menu.delegate = self
+        table.menu = menu
         let scroll = NSScrollView(frame: NSRect(x: 20, y: 50, width: 340, height: 180))
         scroll.documentView = table
         scroll.hasVerticalScroller = true
@@ -202,6 +225,14 @@ final class Fixture: NSObject, NSApplicationDelegate, NSTableViewDataSource, NST
 
         if opts.crowd > 0 {
             root.addSubview(Crowd(frame: NSRect(x: 380, y: 60, width: 110, height: 20), count: opts.crowd))
+        }
+
+        if opts.page {
+            let page = WKWebView(frame: NSRect(x: 380, y: 90, width: 120, height: 80))
+            page.navigationDelegate = self
+            root.addSubview(page)
+            page.loadHTMLString(
+                "<title>Inbox</title><button>Reply</button>", baseURL: URL(string: "https://fixture.example/inbox"))
         }
 
         monitors.append(
@@ -310,6 +341,20 @@ final class Fixture: NSObject, NSApplicationDelegate, NSTableViewDataSource, NST
         emit("event rows \(rows.count)")
     }
 
+    @objc func rowOpened(_ sender: NSTableView) {
+        emit("event opened \(row(sender.clickedRow))")
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        emit("event menu \(row(table.clickedRow))")
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        emit("event loaded")
+    }
+
+    func row(_ i: Int) -> String { rows.indices.contains(i) ? rows[i] : "-" }
+
     func controlTextDidChange(_ note: Notification) {
         guard let field = note.object as? NSTextField else { return }
         if field === password {
@@ -332,8 +377,7 @@ final class Fixture: NSObject, NSApplicationDelegate, NSTableViewDataSource, NST
     }
 
     func tableViewSelectionDidChange(_ note: Notification) {
-        let r = table.selectedRow
-        emit("event selected \(r >= 0 && r < rows.count ? rows[r] : "-")")
+        emit("event selected \(row(table.selectedRow))")
     }
 
     func handle(_ line: String) {
@@ -361,6 +405,16 @@ final class Fixture: NSObject, NSApplicationDelegate, NSTableViewDataSource, NST
         case "banner":
             setBanner(arg == "on")
             emit("event banner \(arg)")
+        case "cover":
+            let over = NSView(frame: banner.frame)
+            over.setAccessibilityElement(true)
+            over.setAccessibilityRole(.group)
+            over.setAccessibilityLabel("Cover")
+            window.contentView?.addSubview(over)
+            emit("event covered")
+        case "close-menu":
+            table.menu?.cancelTracking()
+            emit("event menu closed")
         case "activate":
             NSApp.activate()
             window.makeKeyAndOrderFront(nil)
@@ -369,8 +423,7 @@ final class Fixture: NSObject, NSApplicationDelegate, NSTableViewDataSource, NST
             emit("pong")
         case "dump":
             // Ground truth from the controls themselves (never the password).
-            let sel = table.selectedRow
-            emit("state name=\(name.stringValue) password_len=\(password.stringValue.count) status=\(status.stringValue) rows=\(rows.count) selected=\(sel >= 0 && sel < rows.count ? rows[sel] : "-")")
+            emit("state name=\(name.stringValue) password_len=\(password.stringValue.count) status=\(status.stringValue) rows=\(rows.count) volume=\(volume.intValue) sync=\(sync.state.rawValue) selected=\(row(table.selectedRow))")
         default:
             emit("error unknown command \(cmd)")
         }

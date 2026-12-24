@@ -560,6 +560,55 @@ async fn a_covered_button_is_refused_and_hit_testing_finds_the_cover() {
     ));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn pressing_a_group_is_judged_as_the_button_in_its_middle() {
+    const PAGE: &str = r#"<!doctype html><title>Mail</title>
+<style>div { width: 300px; height: 90px; display: flex; align-items: center; justify-content: center }</style>
+<div role="group" aria-label="Toolbar"><button onclick="did.push('send')"><b>Send</b></button></div>
+<div role="group" aria-label="Pages"><button onclick="did.push('next')">Next</button></div>
+<script>window.did = [];</script>"#;
+    let Some(s) = session(PAGE).await else { return };
+    let (engine, _) = engine_for(&s.cdp);
+    engine.observe().await.unwrap();
+    let press = |label: &str| Batch {
+        id: None,
+        mode: ExecMode::Background,
+        actions: vec![Action::Press {
+            target: Target::label(label),
+        }],
+    };
+    let r = engine.run_batch(press("Toolbar"), None, None).await;
+    assert_eq!(r.status, BatchStatus::Denied { step: 0 }, "{:#?}", r.steps);
+    assert!(r.steps[0].reason.contains("Send"), "{:#?}", r.steps);
+    let r = engine.run_batch(press("Pages"), None, None).await;
+    assert_eq!(r.status, BatchStatus::Completed, "{:#?}", r.steps);
+    assert_eq!(s.page.evaluate("did.join(' ')").await.unwrap(), "next");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_background_double_click_and_right_click_reach_the_page() {
+    const PAGE: &str = r#"<!doctype html><title>Files</title>
+<button id="b" style="width:160px;height:40px">Report.pdf</button>
+<script>
+  window.got = [];
+  for (const t of ['click', 'dblclick', 'contextmenu'])
+    document.getElementById('b').addEventListener(t, (e) => { e.preventDefault(); got.push(t + e.button); });
+</script>"#;
+    let Some(s) = session(PAGE).await else { return };
+    let scope = ObserveScope {
+        visible_only: true,
+        ..Default::default()
+    };
+    let snap = &s.cdp.snapshot(&scope).await.unwrap()[0];
+    let file = find(snap, "Report.pdf", Role::Button).handle;
+    s.cdp.perform(file, ElementOp::Open).await.unwrap();
+    s.cdp.perform(file, ElementOp::ShowMenu).await.unwrap();
+    assert_eq!(
+        s.page.evaluate("got.join(' ')").await.unwrap(),
+        "click0 click0 dblclick0 contextmenu2"
+    );
+}
+
 /// Two tabs and a tab follower over the browser; the follower is the
 /// engine's backend.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

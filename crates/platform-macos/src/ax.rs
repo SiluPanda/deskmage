@@ -36,6 +36,9 @@ struct AppJson {
     bundle_id: Option<String>,
     #[serde(default)]
     window_title: Option<String>,
+    /// The page, in an app that shows one.
+    #[serde(default)]
+    url: Option<String>,
 }
 
 impl AppJson {
@@ -45,7 +48,7 @@ impl AppJson {
             name: self.name,
             pid: Some(self.pid),
             window_title: self.window_title,
-            url: None,
+            url: self.url,
         }
     }
 }
@@ -139,6 +142,11 @@ struct AppOnly {
 }
 
 #[derive(Debug, Deserialize)]
+struct AppsJson {
+    apps: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct BridgeError {
     code: String,
     message: String,
@@ -176,6 +184,11 @@ fn perform_error(code: i32) -> PlatformError {
     match code {
         -1 | -25202 => PlatformError::ElementGone,
         -2 => PlatformError::Backend("text contains a NUL byte".into()),
+        -3 => PlatformError::Backend("something else in the app is on top of it".into()),
+        -4 => PlatformError::Backend(
+            "there is another control in the middle of it: use that one".into(),
+        ),
+        -25201 => PlatformError::Unsupported("the element takes no such value".into()),
         -25211 => PlatformError::PermissionDenied("Accessibility".into()),
         -25204 => PlatformError::Timeout("the app did not complete the AX request".into()),
         -25205 | -25206 | -25208 => {
@@ -384,6 +397,8 @@ impl PlatformAccessibility for MacAccessibility {
             blocking(move || {
                 let code = match &op {
                     ElementOp::Press => ffi::ax_perform(handle.0, ffi::AxOp::Press),
+                    ElementOp::Open => ffi::ax_perform(handle.0, ffi::AxOp::Open),
+                    ElementOp::ShowMenu => ffi::ax_perform(handle.0, ffi::AxOp::ShowMenu),
                     ElementOp::Focus => ffi::ax_perform(handle.0, ffi::AxOp::Focus),
                     ElementOp::SetValue(v) => ffi::ax_perform(handle.0, ffi::AxOp::SetValue(v)),
                     ElementOp::InsertText(t) => ffi::ax_perform(handle.0, ffi::AxOp::InsertText(t)),
@@ -392,8 +407,8 @@ impl PlatformAccessibility for MacAccessibility {
                     }
                     ElementOp::Raise => ffi::ax_perform(handle.0, ffi::AxOp::Raise),
                 };
-                // 1: a press was delivered and the app is handling it.
-                if code == 0 || (code == 1 && matches!(op, ElementOp::Press)) {
+                // 1: it was delivered and the app is handling it.
+                if code == 0 || code == 1 {
                     Ok(())
                 } else {
                     Err(perform_error(code))
@@ -439,6 +454,33 @@ impl PlatformAccessibility for MacAccessibility {
             // Watch before returning, so the activation is never missed.
             self.ensure_watch(app.app.pid);
             Ok(app.app.context())
+        })
+    }
+
+    fn navigate<'a>(&'a self, url: &'a str) -> PlatformFuture<'a, Option<AppContext>> {
+        let url = url.to_string();
+        Box::pin(async move {
+            if self.scope.is_some() {
+                return Err(PlatformError::Unsupported(
+                    "opening a page on a backend scoped to one process".into(),
+                ));
+            }
+            let app: AppOnly = blocking(move || parse(ffi::ax_open_url(&url))).await?;
+            // Watch before returning, so the activation is never missed.
+            self.ensure_watch(app.app.pid);
+            Ok(Some(app.app.context()))
+        })
+    }
+
+    fn apps(&self) -> PlatformFuture<'_, Vec<String>> {
+        Box::pin(async move {
+            if self.scope.is_some() {
+                return Err(PlatformError::Unsupported(
+                    "listing apps on a backend scoped to one process".into(),
+                ));
+            }
+            let open: AppsJson = blocking(move || parse(ffi::ax_apps())).await?;
+            Ok(open.apps)
         })
     }
 

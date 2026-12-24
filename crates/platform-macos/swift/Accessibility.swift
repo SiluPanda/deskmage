@@ -133,6 +133,11 @@ private func clip(_ s: String, _ n: Int) -> String {
     s.count <= n ? s : String(s.prefix(n))
 }
 
+private func settable(_ el: AXUIElement, _ name: String) -> Bool {
+    var yes: DarwinBoolean = false
+    return AXUIElementIsAttributeSettable(el, name as CFString, &yes) == .success && yes.boolValue
+}
+
 private func nonEmpty(_ s: String?) -> String? {
     guard let s else { return nil }
     return s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : s
@@ -287,15 +292,8 @@ private func appIdentity(_ pid: pid_t) -> (name: String, bundleId: String?) {
     {
         return (name, running.bundleIdentifier)
     }
-    var buf = [CChar](repeating: 0, count: 4096)
-    guard proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 else { return ("pid \(pid)", nil) }
-    let path = String(decoding: buf.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, as: UTF8.self)
-    let exe = URL(fileURLWithPath: path)
-    var dir = exe.deletingLastPathComponent()
-    while dir.path != "/" && dir.pathExtension != "app" {
-        dir = dir.deletingLastPathComponent()
-    }
-    if dir.pathExtension == "app", let bundle = Bundle(url: dir) {
+    guard let exe = executable(pid) else { return ("pid \(pid)", nil) }
+    if let dir = appBundle(pid), let bundle = Bundle(url: dir) {
         let info = bundle.infoDictionary ?? [:]
         let name = (info["CFBundleDisplayName"] as? String) ?? (info["CFBundleName"] as? String)
             ?? dir.deletingPathExtension().lastPathComponent
@@ -304,12 +302,29 @@ private func appIdentity(_ pid: pid_t) -> (name: String, bundleId: String?) {
     return (exe.lastPathComponent, nil)
 }
 
-private func writeApp(_ w: inout JSONWriter, pid: pid_t, windowTitle: Bool) {
+private func executable(_ pid: pid_t) -> URL? {
+    var buf = [CChar](repeating: 0, count: 4096)
+    guard proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 else { return nil }
+    let path = String(decoding: buf.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    return URL(fileURLWithPath: path)
+}
+
+/// The app bundle around `pid`'s executable.
+private func appBundle(_ pid: pid_t) -> URL? {
+    guard var dir = executable(pid)?.deletingLastPathComponent() else { return nil }
+    while dir.path != "/" && dir.pathExtension != "app" {
+        dir = dir.deletingLastPathComponent()
+    }
+    return dir.pathExtension == "app" ? dir : nil
+}
+
+private func writeApp(_ w: inout JSONWriter, pid: pid_t, windowTitle: Bool, page: String? = nil) {
     let id = appIdentity(pid)
     w.beginObject("app")
     w.field("pid", Int64(pid))
     w.field("name", id.name)
     w.field("bundle_id", id.bundleId)
+    w.field("url", page)
     if windowTitle {
         let app = appElement(pid)
         let win = asElement(copyAttr(app, "AXFocusedWindow")) ?? asElement(copyAttr(app, "AXMainWindow"))
@@ -342,11 +357,95 @@ public func od_ax_app_info(_ pid: Int32, _ len: UnsafeMutablePointer<Int>?) -> U
     guard isAlive(pid) else {
         return odError("not_found", "no running process with pid \(pid)", len)
     }
+    // The page that has the keyboard, not one that merely shows: keys sent
+    // while the address bar has it do not go to the page.
+    let focused = showsPages(pid) ? asElement(copyAttr(appElement(pid), "AXFocusedUIElement")) : nil
     var w = JSONWriter()
     w.beginObject()
-    writeApp(&w, pid: pid, windowTitle: true)
+    writeApp(&w, pid: pid, windowTitle: true, page: focused.flatMap(pageAround))
     w.endObject()
     return odBuffer(w.out, len)
+}
+
+// MARK: - Web pages
+
+/// Apps whose last snapshot had a web page in it.
+private let pagePids = Locked<Set<pid_t>>([])
+
+private func showsPages(_ pid: pid_t) -> Bool {
+    pagePids.with { $0.contains(pid) }
+}
+
+/// The address of a page, if it is one on the web.
+private func pageAddress(_ webArea: AXUIElement) -> String? {
+    guard let url = copyAttr(webArea, "AXURL") as? URL, let scheme = url.scheme?.lowercased(),
+        scheme == "http" || scheme == "https"
+    else { return nil }
+    return clip(url.absoluteString, maxValueChars)
+}
+
+/// The address of the page `el` is in: the outermost one, for an element
+/// in a frame.
+private func pageAround(_ el: AXUIElement) -> String? {
+    var at = el
+    var page: AXUIElement?
+    for _ in 0..<96 {
+        let (v, err) = copyMany(at, ["AXRole", "AXParent"])
+        guard err == .success else { break }
+        if asString(v[0]) == "AXWebArea" { page = at }
+        guard let parent = asElement(v[1]) else { break }
+        at = parent
+    }
+    return page.flatMap(pageAddress)
+}
+
+/// Is the app built on Chromium (a browser, an Electron app)? Such an app
+/// brings a "… Helper (Renderer)" along.
+private func isChromium(_ pid: pid_t) -> Bool {
+    guard let app = appBundle(pid) else { return false }
+    let frameworks = app.appendingPathComponent("Contents/Frameworks")
+    func items(_ dir: URL) -> [String] {
+        (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+    }
+    func hasRenderer(_ names: [String]) -> Bool { names.contains { $0.hasSuffix("Helper (Renderer).app") } }
+    let top = items(frameworks)
+    return hasRenderer(top)
+        || top.contains {
+            $0.hasSuffix(".framework") && hasRenderer(items(frameworks.appendingPathComponent($0 + "/Helpers")))
+        }
+}
+
+/// Apps that have shown a window: a Chromium one's page was waited for then.
+private let metPids = Locked<Set<pid_t>>([])
+
+/// How long the first look at a Chromium app's windows waits for its page.
+private let pageWait = DispatchTimeInterval.milliseconds(1500)
+/// How often it looks for it, unless told sooner: Chromium announces pages
+/// it loads, but not the tree it makes for one that was there already.
+private let pageLook = DispatchTimeInterval.milliseconds(100)
+
+/// Tells a waiting thread that something changed in an app.
+private final class Changes {
+    private let happened = DispatchSemaphore(value: 0)
+    private var watch: UInt64 = 0
+
+    init(in pid: pid_t) {
+        watch = od_ax_watch(pid, { context, _, _, _ in
+            guard let context else { return }
+            Unmanaged<DispatchSemaphore>.fromOpaque(context).takeUnretainedValue().signal()
+        }, Unmanaged.passUnretained(happened).toOpaque())
+    }
+
+    /// Returns at the next change, or at `deadline`.
+    func wait(until deadline: DispatchTime) {
+        guard happened.wait(timeout: deadline) == .success else { return }
+        while happened.wait(timeout: .now()) == .success {}
+    }
+
+    deinit {
+        // No callback runs once this returns, so `happened` may go.
+        if watch != 0 { od_ax_unwatch(watch) }
+    }
 }
 
 // MARK: - Snapshot
@@ -363,55 +462,102 @@ public func od_ax_snapshot(
     let pid = pid > 0 ? pid : frontmostPid()
     guard pid > 0 else { return odError("not_found", "no frontmost application", len) }
     let app = appElement(pid)
-    var windowsRef: CFTypeRef?
-    let windowsErr = AXUIElementCopyAttributeValue(app, "AXWindows" as CFString, &windowsRef)
-    if windowsErr != .success && windowsErr != .noValue && windowsErr != .attributeUnsupported {
-        return odError(axErrorCode(windowsErr), "reading windows of pid \(pid): AXError \(windowsErr.rawValue)", len)
-    }
-    let windows = asElements(windowsRef as AnyObject?)
+    // Chromium makes no tree of its pages until a client asks the app for
+    // its role: what Apple recommends as the sign that one is there, and
+    // without what a screen reader's own switch changes in the app.
+    _ = copyAttr(app, "AXRole")
     let epoch = beginEpoch(pid: pid)
-    let screens = screensUnion()
-    let depthLimit = maxDepth > 0 ? Int(maxDepth) : 64
-    let limit = maxElements > 0 ? Int(maxElements) : 5000
+    let scope = WalkScope(
+        screens: screensUnion(), depth: maxDepth > 0 ? Int(maxDepth) : 64,
+        elements: maxElements > 0 ? Int(maxElements) : 5000, visibleOnly: visibleOnly)
+    func look() -> (Walk?, AXError) {
+        var windows: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(app, "AXWindows" as CFString, &windows)
+        if err != .success && err != .noValue && err != .attributeUnsupported { return (nil, err) }
+        return (walk(asElements(windows as AnyObject?), scope), err)
+    }
+    var (found, err) = look()
+    if let first = found, !first.records.isEmpty, metPids.with({ $0.insert(pid).inserted }),
+        !first.pageIsThere, isChromium(pid)
+    {
+        // It has only just been asked: its page comes in a moment.
+        let changes = Changes(in: pid)
+        let deadline = DispatchTime.now() + pageWait
+        while found?.pageIsThere != true, DispatchTime.now() < deadline {
+            changes.wait(until: min(deadline, .now() + pageLook))
+            (found, err) = look()
+        }
+    }
+    guard let found else {
+        return odError(axErrorCode(err), "reading windows of pid \(pid): AXError \(err.rawValue)", len)
+    }
+    pagePids.with { pids in
+        if found.page == nil { pids.remove(pid) } else { pids.insert(pid) }
+    }
+    var w = JSONWriter()
+    w.beginObject()
+    writeApp(&w, pid: pid, windowTitle: true, page: found.page.flatMap(pageAddress))
+    w.beginArray("elements")
+    for r in found.records {
+        let handle = register(r.element, pid: pid, epoch: epoch)
+        writeElement(&w, handle: handle, element: r.element, info: r.info, parent: r.parent)
+        w.endObject()
+    }
+    w.endArray()
+    w.field("truncated", found.truncated)
+    w.endObject()
+    return odBuffer(w.out, len)
+}
 
+private struct WalkScope {
+    let screens: CGRect
+    let depth: Int
+    let elements: Int
+    let visibleOnly: Bool
+}
+
+/// What a walk through an app's windows found, parents before children.
+private struct Walk {
+    var records: [(element: AXUIElement, info: Info, parent: Int?)] = []
+    var truncated = false
+    /// The first web page.
+    var page: AXUIElement?
+    /// Whether it has anything in it yet.
+    var pageIsThere = false
+}
+
+private func walk(_ windows: [AXUIElement], _ scope: WalkScope) -> Walk {
     struct Pending {
         let element: AXUIElement
         let parent: Int?
         let depth: Int
         let clip: CGRect
     }
-    var stack = windows.reversed().map { Pending(element: $0, parent: nil, depth: 0, clip: screens) }
-    var w = JSONWriter()
-    w.beginObject()
-    writeApp(&w, pid: pid, windowTitle: true)
-    w.beginArray("elements")
-    var count = 0
+    var stack = windows.reversed().map { Pending(element: $0, parent: nil, depth: 0, clip: scope.screens) }
+    var out = Walk()
     var depths: [Int] = []
-    var labels: [String] = []
-    var roles: [String] = []
-    var truncated = false
     // Elements whose label is filled in from their first text descendant.
     var unlabeled: [Int] = []
-    var records: [(UInt64, AXUIElement, Info, Int?)] = []
+    let visibleOnly = scope.visibleOnly
     while let item = stack.popLast() {
-        if count >= limit {
-            truncated = true
+        if out.records.count >= scope.elements {
+            out.truncated = true
             break
         }
         guard let info = readInfo(item.element).0 else { continue }
         let visible = info.frame.width <= 0 || info.frame.height <= 0 || info.frame.intersects(item.clip)
         if visibleOnly && !visible { continue }
-        let index = count
-        count += 1
-        let handle = register(item.element, pid: pid, epoch: epoch)
-        records.append((handle, item.element, info, item.parent))
+        let index = out.records.count
+        out.records.append((item.element, info, item.parent))
         depths.append(item.depth)
-        labels.append(info.label)
-        roles.append(info.role)
         if info.label.isEmpty, inheritsTextLabel.contains(info.role) {
             unlabeled.append(index)
         }
-        guard item.depth < depthLimit else { continue }
+        if info.role == "AXWebArea" {
+            if out.page == nil { out.page = item.element }
+            if !info.children.isEmpty { out.pageIsThere = true }
+        }
+        guard item.depth < scope.depth else { continue }
         var kids = info.children
         if visibleOnly, info.role == "AXTable" || info.role == "AXOutline" {
             // Only the rows on screen: off-screen rows are skipped without a
@@ -431,24 +577,16 @@ public func od_ax_snapshot(
     // of their first static-text descendant (DFS order: descendants follow).
     for i in unlabeled {
         var j = i + 1
-        while j < count && depths[j] > depths[i] {
-            if roles[j] == "AXStaticText", !labels[j].isEmpty {
-                labels[i] = labels[j]
+        while j < depths.count && depths[j] > depths[i] {
+            let below = out.records[j].info
+            if below.role == "AXStaticText", !below.label.isEmpty {
+                out.records[i].info.label = below.label
                 break
             }
             j += 1
         }
     }
-    for (i, r) in records.enumerated() {
-        var info = r.2
-        info.label = labels[i]
-        writeElement(&w, handle: r.0, element: r.1, info: info, parent: r.3)
-        w.endObject()
-    }
-    w.endArray()
-    w.field("truncated", truncated)
-    w.endObject()
-    return odBuffer(w.out, len)
+    return out
 }
 
 // MARK: - Live reads
@@ -467,7 +605,7 @@ private func writeLive(
             ?? nonEmpty(asString(copyAttr(parent, "AXDescription")))
     }
     w.field("parent_label", parentLabel)
-    writeApp(&w, pid: pid, windowTitle: false)
+    writeApp(&w, pid: pid, windowTitle: false, page: showsPages(pid) ? pageAround(element) : nil)
     w.endObject()
 }
 
@@ -517,20 +655,174 @@ public func od_ax_hit_test(_ x: Double, _ y: Double, _ len: UnsafeMutablePointer
 
 // MARK: - Actions
 
-/// How long a press waits for the app's reply (see `.press` below).
-private let pressReplyWait: Float = 0.010
+/// How long an action waits for the app's reply (see `act`).
+private let replyWait: Float = 0.010
 
-/// `od_ax_perform` result: the press was delivered; the app had not
-/// replied within `pressReplyWait`.
-private let pressDelivered: Int32 = 1
+/// `od_ax_perform` result: the action was delivered; the app had not
+/// replied within `replyWait`.
+private let delivered: Int32 = 1
+
+/// `od_ax_perform` results for an element that a click would not go to:
+/// something else of the app is on top of it, or there is another control
+/// in its middle.
+private let covered: Int32 = -3
+private let occupied: Int32 = -4
 
 /// Operation codes for `od_ax_perform`.
 private enum Op: Int32 {
-    case press = 0, focus = 1, setValue = 2, insertText = 3, scrollBy = 4, raise = 5
+    case press = 0, focus = 1, setValue = 2, insertText = 3, scrollBy = 4, raise = 5, open = 6, showMenu = 7
 }
 
-/// Returns 0 on success, 1 when a press was delivered but not yet
-/// acknowledged, an AXError raw value, or -1 for an unknown handle.
+private func offers(_ el: AXUIElement, _ action: String) -> Bool {
+    var names: CFArray?
+    guard AXUIElementCopyActionNames(el, &names) == .success else { return false }
+    return (names as? [String])?.contains(action) ?? false
+}
+
+/// Have `el` do one of its actions.
+///
+/// AppKit acts on AXPress at once but holds the reply while it flashes the
+/// button (~100 ms), and an action that opens a menu does not reply until
+/// the menu closes. Wait briefly: a reply carries any real error; a timeout
+/// means the request was delivered and the app is handling it, exactly as a
+/// hardware click would be.
+private func act(_ el: AXUIElement, _ action: String) -> Int32 {
+    AXUIElementSetMessagingTimeout(el, replyWait)
+    let err = AXUIElementPerformAction(el, action as CFString)
+    AXUIElementSetMessagingTimeout(el, 0)  // back to the global timeout
+    return err == .cannotComplete ? delivered : err.rawValue
+}
+
+/// What holds rows and items: a step up from one leads out of the item.
+private let listRoles: Set<String> = [
+    "AXTable", "AXOutline", "AXList", "AXGrid", "AXBrowser", "AXScrollArea", "AXWebArea", "AXSheet",
+    "AXWindow", "AXApplication",
+]
+
+/// `el` and what is around it, up to the row or item of a list it is in.
+private func upToItem(_ el: AXUIElement) -> [(element: AXUIElement, role: String, parent: AXUIElement?)] {
+    var out: [(element: AXUIElement, role: String, parent: AXUIElement?)] = []
+    var at: AXUIElement? = el
+    while let e = at, out.count < 6 {
+        let (v, err) = copyMany(e, ["AXRole", "AXParent"])
+        guard err == .success, let role = asString(v[0]), !listRoles.contains(role) else { break }
+        at = asElement(v[1])
+        out.append((e, role, at))
+        if role == "AXRow" { break }
+    }
+    return out
+}
+
+/// Roles that only show something: pressing one means the row it is in.
+private let passiveRoles: Set<String> = ["AXStaticText", "AXCell", "AXGroup", "AXUnknown"]
+
+/// Select the row or item that is `el`, or that `el` is part of. Rows have
+/// no press action. Nil: there is none.
+private func select(_ el: AXUIElement) -> Int32? {
+    for (i, at) in upToItem(el).enumerated() {
+        if settable(at.element, "AXSelected") {
+            // Through the list, where that can be: it then drops what was
+            // selected before, as a click does.
+            for name in ["AXSelectedRows", "AXSelectedChildren"] {
+                if let list = at.parent, settable(list, name),
+                    AXUIElementSetAttributeValue(list, name as CFString, [at.element] as CFArray) == .success
+                {
+                    return 0
+                }
+            }
+            return AXUIElementSetAttributeValue(at.element, "AXSelected" as CFString, kCFBooleanTrue).rawValue
+        }
+        if i == 0, at.role != "AXRow", !passiveRoles.contains(at.role) { return nil }
+    }
+    return nil
+}
+
+/// Roles that take a click for themselves, wherever they are.
+private let controlRoles: Set<String> = [
+    "AXButton", "AXMenuButton", "AXPopUpButton", "AXCheckBox", "AXRadioButton", "AXLink", "AXMenuItem",
+    "AXMenuBarItem", "AXDisclosureTriangle", "AXTextField", "AXSecureTextField", "AXTextArea", "AXComboBox",
+    "AXSlider", "AXIncrementor",
+]
+
+/// Whether `outer` is around `el` (or is `el`), and whether a control is on
+/// the way there.
+private func isIn(_ el: AXUIElement, _ outer: AXUIElement) -> (yes: Bool, throughControl: Bool) {
+    var at: AXUIElement? = el
+    var control = false
+    for _ in 0..<96 {
+        guard let e = at else { break }
+        if CFEqual(e, outer) { return (true, control) }
+        let (v, err) = copyMany(e, ["AXRole", "AXParent"])
+        guard err == .success else { break }
+        control = control || controlRoles.contains(asString(v[0]) ?? "")
+        at = asElement(v[1])
+    }
+    return (false, false)
+}
+
+/// Click `el` with mouse events sent to its app alone: the pointer stays
+/// where it is and no window comes forward. For what accessibility has no
+/// action for, and only if the app itself says that `el` is what is there:
+/// not a sheet or a popover over it, and not a button inside it, which
+/// nobody was asked about.
+private func click(_ el: AXUIElement, pid: pid_t, right: Bool = false, clicks: Int32 = 1) -> Int32 {
+    guard let p = asPoint(copyAttr(el, "AXPosition")), let s = asSize(copyAttr(el, "AXSize")),
+        s.width > 0, s.height > 0
+    else { return AXError.actionUnsupported.rawValue }
+    let (x, y) = (p.x + s.width / 2, p.y + s.height / 2)
+    var hit: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(appElement(pid), Float(x), Float(y), &hit) == .success, let hit
+    else { return covered }
+    let inside = isIn(hit, el)
+    if inside.throughControl { return occupied }
+    // A hit test may stop at what holds the element.
+    guard inside.yes || isIn(el, hit).yes else { return covered }
+    for n in 1...clicks {
+        for kind: Int32 in [1, 2] {  // down, up
+            guard od_input_post_mouse(kind, right ? 1 : 0, x, y, n, 0, pid) == 0 else {
+                return AXError.actionUnsupported.rawValue
+            }
+        }
+    }
+    return 0
+}
+
+/// Roles whose value is a number.
+private let numberRoles: Set<String> = [
+    "AXSlider", "AXIncrementor", "AXValueIndicator", "AXLevelIndicator", "AXCheckBox", "AXRadioButton",
+    "AXDisclosureTriangle", "AXScrollBar", "AXSplitter",
+]
+
+/// `text` as the number it means to `el`: itself, a share of its range
+/// ("50%"), or on and off.
+private func number(_ text: String, for el: AXUIElement) -> Double? {
+    let t = text.trimmingCharacters(in: .whitespaces).lowercased()
+    if let n = Double(t) { return n }
+    if t.hasSuffix("%"), let n = Double(t.dropLast().trimmingCharacters(in: .whitespaces)) {
+        let low = (copyAttr(el, "AXMinValue") as? NSNumber)?.doubleValue ?? 0
+        let high = (copyAttr(el, "AXMaxValue") as? NSNumber)?.doubleValue ?? 1
+        return low + (high - low) * n / 100
+    }
+    if ["on", "true", "yes", "checked"].contains(t) { return 1 }
+    if ["off", "false", "no", "unchecked"].contains(t) { return 0 }
+    return nil
+}
+
+private func setValue(_ el: AXUIElement, _ text: String) -> Int32 {
+    guard let role = asString(copyAttr(el, "AXRole")), numberRoles.contains(role) else {
+        return AXUIElementSetAttributeValue(el, "AXValue" as CFString, text as CFString).rawValue
+    }
+    guard let n = number(text, for: el) else { return AXError.illegalArgument.rawValue }
+    if !settable(el, "AXValue"), let now = copyAttr(el, "AXValue") as? NSNumber, n == 0 || n == 1 {
+        // A check box: pressed if it is not that way yet.
+        return now.doubleValue == n ? 0 : act(el, "AXPress")
+    }
+    return AXUIElementSetAttributeValue(el, "AXValue" as CFString, n as CFNumber).rawValue
+}
+
+/// Returns 0 on success, 1 when an action was delivered but not yet
+/// acknowledged, an AXError raw value, -1 for an unknown handle, -3 when
+/// the element is covered, or -4 when another control is in its middle.
 @_cdecl("od_ax_perform")
 public func od_ax_perform(
     _ handle: UInt64, _ op: Int32, _ text: UnsafePointer<CChar>?, _ dx: Int32, _ dy: Int32
@@ -539,19 +831,20 @@ public func od_ax_perform(
     let el = entry.element
     switch Op(rawValue: op) {
     case .press:
-        // AppKit acts on AXPress at once but holds the reply while it
-        // flashes the button (~100 ms), and a press that opens a menu does
-        // not reply until the menu closes. Wait briefly: a reply carries any
-        // real error; a timeout means the request was delivered and the app
-        // is handling it, exactly as a hardware click would be.
-        AXUIElementSetMessagingTimeout(el, pressReplyWait)
-        let err = AXUIElementPerformAction(el, "AXPress" as CFString)
-        AXUIElementSetMessagingTimeout(el, 0)  // back to the global timeout
-        return err == .cannotComplete ? pressDelivered : err.rawValue
+        if offers(el, "AXPress") { return act(el, "AXPress") }
+        return select(el) ?? click(el, pid: entry.pid)
+    case .open:
+        if let at = upToItem(el).first(where: { offers($0.element, "AXOpen") }) { return act(at.element, "AXOpen") }
+        return click(el, pid: entry.pid, clicks: 2)
+    case .showMenu:
+        if let at = upToItem(el).first(where: { offers($0.element, "AXShowMenu") }) {
+            return act(at.element, "AXShowMenu")
+        }
+        return click(el, pid: entry.pid, right: true)
     case .focus:
         return AXUIElementSetAttributeValue(el, "AXFocused" as CFString, kCFBooleanTrue).rawValue
     case .setValue:
-        return AXUIElementSetAttributeValue(el, "AXValue" as CFString, odString(text) as CFString).rawValue
+        return setValue(el, odString(text))
     case .insertText:
         return AXUIElementSetAttributeValue(el, "AXSelectedText" as CFString, odString(text) as CFString).rawValue
     case .scrollBy:
@@ -630,6 +923,69 @@ public func od_ax_open_app(_ name: UnsafePointer<CChar>?, _ len: UnsafeMutablePo
     var w = JSONWriter()
     w.beginObject()
     writeApp(&w, pid: pid, windowTitle: false)
+    w.endObject()
+    return odBuffer(w.out, len)
+}
+
+/// Does the app at `url` open web pages?
+private func isBrowser(_ app: URL) -> Bool {
+    let types = Bundle(url: app)?.infoDictionary?["CFBundleURLTypes"] as? [[String: Any]] ?? []
+    return types.contains { ($0["CFBundleURLSchemes"] as? [String])?.contains { $0.lowercased() == "https" } ?? false }
+}
+
+/// Open a web page: in the frontmost app if it is a browser, else in the
+/// default one. Returns the browser's record once it has the page
+/// (activation is reported by AX notifications; the engine waits for it).
+@_cdecl("od_ax_open_url")
+public func od_ax_open_url(_ url: UnsafePointer<CChar>?, _ len: UnsafeMutablePointer<Int>?) -> UnsafeMutablePointer<UInt8>? {
+    guard let url = URL(string: odString(url)), let scheme = url.scheme?.lowercased(),
+        scheme == "http" || scheme == "https", url.host != nil
+    else { return odError("unsupported", "only web pages (http, https) are opened", len) }
+    let front = appBundle(frontmostPid()).flatMap { isBrowser($0) ? $0 : nil }
+    guard let browser = front ?? NSWorkspace.shared.urlForApplication(toOpen: url) else {
+        return odError("not_found", "no web browser is installed", len)
+    }
+    let config = NSWorkspace.OpenConfiguration()
+    config.activates = true
+    let done = DispatchSemaphore(value: 0)
+    let result = Locked<(pid_t, String?)>((0, nil))
+    NSWorkspace.shared.open([url], withApplicationAt: browser, configuration: config) { app, error in
+        result.with { $0 = (app?.processIdentifier ?? 0, error?.localizedDescription) }
+        done.signal()
+    }
+    guard done.wait(timeout: .now() + 15) == .success else {
+        return odError("timeout", "opening the page took longer than 15 s", len)
+    }
+    let (pid, error) = result.with { $0 }
+    guard pid > 0 else { return odError("backend", error ?? "could not open the page", len) }
+    var w = JSONWriter()
+    w.beginObject()
+    writeApp(&w, pid: pid, windowTitle: false)
+    w.endObject()
+    return odBuffer(w.out, len)
+}
+
+/// The names of the open apps the user knows about (those in the Dock),
+/// the frontmost first: `{"apps":["Notes",…]}`.
+@_cdecl("od_ax_apps")
+public func od_ax_apps(_ len: UnsafeMutablePointer<Int>?) -> UnsafeMutablePointer<UInt8>? {
+    let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+        as? [[String: AnyObject]] ?? []
+    var pids = windows.compactMap { ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value }
+    // Those with no window on screen. Without a main run loop this list may
+    // be old, so each is looked up again below.
+    pids += NSWorkspace.shared.runningApplications.map(\.processIdentifier)
+    var seen: Set<pid_t> = [getpid()]
+    var w = JSONWriter()
+    w.beginObject()
+    w.beginArray("apps")
+    for pid in pids where seen.insert(pid).inserted {
+        guard let app = NSRunningApplication(processIdentifier: pid), app.activationPolicy == .regular,
+            !app.isTerminated, let name = app.localizedName
+        else { continue }
+        w.value(name)
+    }
+    w.endArray()
     w.endObject()
     return odBuffer(w.out, len)
 }
@@ -901,7 +1257,7 @@ private let watchedNotifications = [
     "AXMoved", "AXResized", "AXSelectedChildrenChanged", "AXSelectedTextChanged",
     "AXSelectedRowsChanged", "AXRowCountChanged", "AXMenuOpened", "AXMenuClosed",
     "AXApplicationActivated", "AXApplicationDeactivated", "AXApplicationHidden",
-    "AXApplicationShown",
+    "AXApplicationShown", "AXLoadComplete", "AXLayoutComplete",
 ]
 
 private let observerCallback: AXObserverCallback = { _, element, notification, refcon in

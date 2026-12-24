@@ -819,7 +819,8 @@ impl CdpAccessibility {
             .map_err(map_err)
     }
 
-    async fn press(&self, backend: u64) -> PlatformResult<()> {
+    /// Click the element, `clicks` times in a row.
+    async fn click(&self, backend: u64, button: &str, clicks: u32) -> PlatformResult<()> {
         let object = self.resolve(backend).await?;
         let r = self.call_on(&object, PRESS_JS, Vec::new()).await;
         self.release(object);
@@ -834,12 +835,15 @@ impl CdpAccessibility {
             r["x"].as_f64().unwrap_or(0.0),
             r["y"].as_f64().unwrap_or(0.0),
         );
-        self.mouse(&[
-            json!({ "type": "mouseMoved", "x": x, "y": y }),
-            json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1 }),
-            json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1 }),
-        ])
-        .await
+        let held = if button == "right" { 2 } else { 1 };
+        let mut events = vec![json!({ "type": "mouseMoved", "x": x, "y": y })];
+        for n in 1..=clicks {
+            for (kind, buttons) in [("mousePressed", held), ("mouseReleased", 0)] {
+                events.push(json!({ "type": kind, "x": x, "y": y, "button": button,
+                                    "buttons": buttons, "clickCount": n }));
+            }
+        }
+        self.mouse(&events).await
     }
 
     async fn insert_text(&self, text: &str) -> PlatformResult<()> {
@@ -987,7 +991,9 @@ impl CdpAccessibility {
 
     async fn op(&self, backend: u64, op: ElementOp) -> PlatformResult<()> {
         match op {
-            ElementOp::Press => self.press(backend).await,
+            ElementOp::Press => self.click(backend, "left", 1).await,
+            ElementOp::Open => self.click(backend, "left", 2).await,
+            ElementOp::ShowMenu => self.click(backend, "right", 1).await,
             ElementOp::Focus => self
                 .page
                 .call("DOM.focus", json!({ "backendNodeId": backend }))
@@ -1160,7 +1166,7 @@ impl PlatformAccessibility for CdpAccessibility {
         })
     }
 
-    fn navigate<'a>(&'a self, url: &'a str) -> PlatformFuture<'a, ()> {
+    fn navigate<'a>(&'a self, url: &'a str) -> PlatformFuture<'a, Option<AppContext>> {
         Box::pin(async move {
             self.page
                 .navigate(url, Duration::from_secs(30))
@@ -1168,7 +1174,7 @@ impl PlatformAccessibility for CdpAccessibility {
                 .map_err(map_err)?;
             // A new document: positions and the viewport are recomputed.
             self.forget_viewport();
-            Ok(())
+            Ok(None)
         })
     }
 
