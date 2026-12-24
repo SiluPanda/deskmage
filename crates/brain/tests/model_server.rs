@@ -365,8 +365,10 @@ fn llama_servers_arguments_keep_it_on_this_machine() {
     let reads = ServerSpec::llama_text(program(), std::path::Path::new("/m/plans.gguf"), 16_384);
     let trained = reads
         .clone()
+        .named("desk")
         .with_adapter(std::path::Path::new("/m/desk.gguf"));
-    assert!(trained.args.join(" ").ends_with("--lora /m/desk.gguf"));
+    let args = trained.args.join(" ");
+    assert!(args.ends_with("--alias desk --lora /m/desk.gguf"), "{args}");
     let (vision, text) = (sees.args.join(" "), reads.args.join(" "));
     assert!(vision.contains("--model /m/Deixis-0.8B-Q4_K_M.gguf"));
     assert!(vision.contains("--mmproj /m/mmproj-Deixis-0.8B-F16.gguf"));

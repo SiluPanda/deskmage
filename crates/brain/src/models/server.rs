@@ -71,6 +71,13 @@ impl ServerSpec {
         s
     }
 
+    /// What the server calls its model: without a name of its own, reports
+    /// would show the file's path.
+    pub fn named(mut self, name: &str) -> Self {
+        self.args.extend(["--alias".into(), name.into()]);
+        self
+    }
+
     /// The model with what more training added to it, from a file made for
     /// exactly these weights.
     pub fn with_adapter(mut self, adapter: &Path) -> Self {

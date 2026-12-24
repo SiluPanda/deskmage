@@ -407,7 +407,7 @@ pub fn local_planner(
     let paths = store.ready(m).map_err(|e| e.to_string())?;
     let weights = path_of(m, &paths, FileRole::Model)?;
     let program = llama_server(store, m, program)?;
-    let mut spec = ServerSpec::llama_text(program.clone(), &weights, CONTEXT);
+    let mut spec = ServerSpec::llama_text(program.clone(), &weights, CONTEXT).named(m.id);
     if m.file(FileRole::Adapter).is_some() {
         spec = spec.with_adapter(&path_of(m, &paths, FileRole::Adapter)?);
     }
