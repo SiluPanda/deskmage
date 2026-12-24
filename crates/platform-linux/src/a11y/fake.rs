@@ -103,6 +103,8 @@ pub struct Desktop {
     pub pids: HashMap<String, u32>,
     /// The apps (bus names) made with GTK 4.
     pub gtk4: Vec<String>,
+    /// Those too early in their start to say so.
+    pub starting: Vec<String>,
     /// Calls that change something, in order.
     pub log: Vec<String>,
     /// Objects whose text was read.
@@ -125,6 +127,7 @@ impl Desktop {
             nodes,
             pids: HashMap::new(),
             gtk4: Vec::new(),
+            starting: Vec::new(),
             log: Vec::new(),
             texts_read: Vec::new(),
             registered: Vec::new(),
@@ -280,8 +283,14 @@ pub struct Application(pub Shared);
 #[zbus::interface(name = "org.a11y.atspi.Application")]
 impl Application {
     #[zbus(property)]
-    fn toolkit_name(&self, #[zbus(header)] _h: Option<Header<'_>>) -> fdo::Result<String> {
-        Ok("GTK".into())
+    fn toolkit_name(&self, #[zbus(header)] h: Option<Header<'_>>) -> fdo::Result<String> {
+        on(&self.0, prop_key(h), APPLICATION, |d, k| {
+            if d.starting.contains(&k.0) {
+                // What GLib answers for an object that is not there yet.
+                return Err(fdo::Error::UnknownMethod("no such object".into()));
+            }
+            Ok("GTK".into())
+        })
     }
 
     #[zbus(property)]

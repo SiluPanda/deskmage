@@ -36,6 +36,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use deskmage_core::events::{AxNotification, EventRouter};
 use deskmage_core::firewall::names_a_password;
@@ -914,8 +915,24 @@ struct AppInfo {
     shown: Option<String>,
     identity: Option<String>,
     /// It is made with GTK 4, which gives positions in the window only.
-    gtk4: bool,
+    /// `None`: it has not said what it is made with.
+    gtk4: Option<bool>,
 }
+
+impl AppInfo {
+    /// Without this answer its positions cannot be told, nor which of its
+    /// fields hide what is in them.
+    fn gtk4(&self) -> PlatformResult<bool> {
+        self.gtk4.ok_or_else(|| {
+            let name = self.shown.as_ref().unwrap_or(&self.name);
+            PlatformError::Timeout(format!("{name:?} is still starting"))
+        })
+    }
+}
+
+/// How long an app gets to say what it is. One that still has not then
+/// never will, and is not a GTK 4 app: those do.
+const SAYS_WITHIN: Duration = Duration::from_secs(10);
 
 fn is_gtk4(toolkit: &str, version: &str) -> bool {
     let major = version.split('.').next().and_then(|v| v.parse().ok());
@@ -930,8 +947,10 @@ struct Inner {
     windows: Option<Arc<dyn Windows>>,
     handles: Mutex<Handles>,
     apps: Mutex<HashMap<String, AppInfo>>,
+    /// The apps that have not said what they are, and since when.
+    silent: Mutex<HashMap<String, Instant>>,
     /// The apps whose changes reach the router (bus names, most recent
-    /// last).
+    /// last): those that were in front or in a snapshot.
     watched: Mutex<Vec<String>>,
     /// The object that last gained focus, from events.
     focus: Mutex<Option<ObjRef>>,
@@ -959,8 +978,7 @@ impl Inner {
             about("ToolkitName"),
             about("Version"),
         );
-        // One that is busy starting is asked again.
-        let busy = matches!(toolkit, Err(PlatformError::Timeout(_)));
+        let known = self.has_said(bus, &[&name, &toolkit, &version]);
         let pid = pid.ok();
         let name = name.unwrap_or_default();
         let identity = pid.and_then(apps::app_identity);
@@ -977,9 +995,11 @@ impl Inner {
             name,
             shown,
             identity,
-            gtk4: is_gtk4(&toolkit.unwrap_or_default(), &version.unwrap_or_default()),
+            gtk4: known
+                .then(|| is_gtk4(&toolkit.unwrap_or_default(), &version.unwrap_or_default())),
         };
-        if busy {
+        // One that is starting is asked again.
+        if !known {
             return info;
         }
         let mut apps = lock(&self.apps);
@@ -988,6 +1008,23 @@ impl Inner {
         }
         apps.insert(bus.to_string(), info.clone());
         info
+    }
+
+    /// Whether these answers of an app are all there will be. An app is on
+    /// the bus before it answers there.
+    fn has_said(&self, bus: &str, answers: &[&PlatformResult<String>]) -> bool {
+        let mut silent = lock(&self.silent);
+        let missing: Vec<_> = answers.iter().filter_map(|a| a.as_ref().err()).collect();
+        if missing.is_empty() {
+            silent.remove(bus);
+            return true;
+        }
+        if silent.len() > 256 {
+            silent.clear();
+        }
+        let since = *silent.entry(bus.to_string()).or_insert_with(Instant::now);
+        let hangs = |e: &&PlatformError| matches!(e, PlatformError::Timeout(_));
+        !missing.iter().any(hangs) && since.elapsed() > SAYS_WITHIN
     }
 
     async fn context(&self, conn: &Connection, bus: &str, window: Option<String>) -> AppContext {
@@ -1074,7 +1111,7 @@ impl Inner {
         a: &AppInfo,
         nodes: &mut [Walked],
     ) -> (HashSet<usize>, Vec<Option<ObjRef>>) {
-        if !a.gtk4 {
+        if a.gtk4 != Some(true) {
             return Default::default();
         }
         let Some(windows) = self.windows().await else {
@@ -1131,7 +1168,8 @@ impl Inner {
     /// also if no snapshot has seen it.
     async fn live(&self, conn: &Connection, obj: &ObjRef) -> PlatformResult<LiveElement> {
         let a = self.app(conn, &obj.bus).await;
-        let (info, parent_label) = tokio::join!(read_node(conn, obj, a.gtk4), async {
+        let gtk4 = a.gtk4()?;
+        let (info, parent_label) = tokio::join!(read_node(conn, obj, gtk4), async {
             let p = parent(conn, obj).await?;
             property::<String>(conn, &p.bus, &p.path, ACCESSIBLE, "Name")
                 .await
@@ -1139,9 +1177,7 @@ impl Inner {
                 .filter(|n| !n.is_empty())
         });
         let mut info = info?;
-        if a.gtk4
-            && let Some(r) = info.extents
-        {
+        if gtk4 && let Some(r) = info.extents {
             info.extents = self.on_screen(conn, &a, obj, r).await;
         }
         let app = self.context(conn, &obj.bus, None).await;
@@ -1186,7 +1222,7 @@ impl Inner {
             depth,
             self.max_elements,
             scope.visible_only,
-            a.gtk4,
+            a.gtk4()?,
         )
         .await?;
         let (_, mut holders) = self.place(&conn, &a, &mut walked).await;
@@ -1264,7 +1300,7 @@ impl Inner {
         let Some((window, _)) = active_window(&conn).await? else {
             return Ok(None);
         };
-        if self.app(&conn, &window.bus).await.gtk4 {
+        if self.app(&conn, &window.bus).await.gtk4()? {
             return Ok(None);
         }
         let walked = walk(&conn, window, 64, self.max_elements, true, false).await?;
@@ -1284,7 +1320,7 @@ impl Inner {
             return Ok(None);
         };
         let a = self.app(&conn, &window.bus).await;
-        if a.gtk4 {
+        if a.gtk4()? {
             // It cannot be asked by a point on the screen.
             let max = self.max_elements;
             let mut nodes = walk(&conn, window, 64, max, true, true).await?;
@@ -1306,6 +1342,7 @@ impl Inner {
     async fn frontmost(&self) -> PlatformResult<AppContext> {
         let conn = self.conn().await?;
         if let Some((window, info)) = active_window(&conn).await? {
+            self.watch_app(&window.bus);
             return Ok(self.context(&conn, &window.bus, Some(info.name)).await);
         }
         let window = self.active().await.ok_or_else(nothing_active)?;
@@ -1408,6 +1445,10 @@ impl Inner {
         }
         let router = router?;
         let n = events::notification(&s.iface, &s.member, &s.detail, s.detail1)?;
+        // An app that comes to the front is the one worked in next.
+        if n == AxNotification::FocusedWindowChanged {
+            self.watch_app(&s.obj.bus);
+        }
         let pid = match only {
             Some(pid) => {
                 if self.app(conn, &s.obj.bus).await.pid != Some(pid) {
@@ -1530,6 +1571,7 @@ impl LinuxAccessibility {
                 windows,
                 handles: Mutex::new(Handles::default()),
                 apps: Mutex::new(HashMap::new()),
+                silent: Mutex::new(HashMap::new()),
                 watched: Mutex::new(Vec::new()),
                 focus: Mutex::new(None),
                 max_depth: 64,
@@ -1592,11 +1634,13 @@ impl LinuxAccessibility {
                     set.spawn(async move {
                         let bus = app.bus.clone();
                         let a = inner.app(&conn, &bus).await;
-                        let mut walked = walk_whole(&conn, app, depth, max, a.gtk4).await;
+                        let gtk4 = a.gtk4();
+                        let hides = *gtk4.as_ref().unwrap_or(&true);
+                        let mut walked = walk_whole(&conn, app, depth, max, hides).await;
                         if let Ok(w) = &mut walked {
                             inner.place(&conn, &a, &mut w.nodes).await;
                         }
-                        (bus, walked)
+                        (bus, walked.and_then(|w| gtk4.map(|_| w)))
                     });
                 }
                 let refused = |why: String| {

@@ -28,8 +28,8 @@ All notable changes to `deskmage` are documented in this file.
 - **Linux has run on a live X11 desktop** (Ubuntu 24.04 on a virtual screen, with GTK 3 and
   GTK 4 apps), and what did not work there does now: clicks land in GTK 4 apps and in open
   menus, `open_app` brings the app's window to the front or starts it, typing works right
-  after an app opens, and apps that accessibility does not know, such as xterm, can still
-  be opened and typed into.
+  after an app opens, waits for a change on the screen see it, and apps that accessibility
+  does not know, such as xterm, can still be opened and typed into.
 - **Safety (Linux):** GTK 4 calls some password fields plain text and hands out what is in
   them. A field that draws dots, or whose label says password or PIN in one of 18 languages,
   now counts as a password field: it is not read, it is masked in screenshots, and typing
@@ -37,8 +37,9 @@ All notable changes to `deskmage` are documented in this file.
 - **Safety:** keys and text are judged by the button they press. Return in a dialog or a web
   form whose default button says "Send" or "Empty Trash" asks first, and so does text with a
   space or a new line while such a button has the focus. Before, only the Return and Space
-  keys on a button in focus did. Words are not typed into a button at all now, and text is
-  judged again if the focus moves to another field just before it is typed.
+  keys on a button in focus did. Words are not typed into a button at all now, letters while
+  a menu is open ask first, and text is judged again if the focus moves to another field just
+  before it is typed.
 - Buttons that show only a symbol (`+`, `=`, `×`) are found by it.
 - `open_app` also takes what an app is ("file manager") on Linux, and works when no app is
   open.

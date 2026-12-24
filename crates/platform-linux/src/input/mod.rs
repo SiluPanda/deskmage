@@ -32,24 +32,25 @@ pub type ActivePid = Arc<dyn Fn() -> PlatformResult<Option<i32>> + Send + Sync>;
 
 /// Keys for `dest` may go out now. `Hid` goes to whatever is focused,
 /// unless the backend is scoped to one process; a process gets keys only
-/// while it owns the active window. Nothing is typed into another app.
+/// while the keys go to it (`goes_to`): it owns the active window, or its
+/// open menu holds the keyboard. Nothing is typed into another app.
 pub fn keys_allowed(
     dest: KeyDest,
     scope: Option<i32>,
-    active: impl FnOnce() -> PlatformResult<Option<i32>>,
+    goes_to: impl FnOnce(i32) -> PlatformResult<bool>,
 ) -> PlatformResult<()> {
     let want = match (dest, scope) {
         (KeyDest::Pid(p), _) => p,
         (KeyDest::Hid, Some(s)) => s,
         (KeyDest::Hid, None) => return Ok(()),
     };
-    match active()? {
-        Some(p) if p == want => Ok(()),
-        _ => Err(PlatformError::Unsupported(format!(
-            "Linux sends keys to the active window, and process {want} does not own it; \
-             deskmage types only into the app it means to"
-        ))),
+    if goes_to(want)? {
+        return Ok(());
     }
+    Err(PlatformError::Unsupported(format!(
+        "Linux sends keys to the active window, and process {want} does not own it; \
+         deskmage types only into the app it means to"
+    )))
 }
 
 /// [`keys_allowed`] for one key event. A release always goes out: core
@@ -60,10 +61,10 @@ pub fn key_event_allowed(
     down: bool,
     dest: KeyDest,
     scope: Option<i32>,
-    active: impl FnOnce() -> PlatformResult<Option<i32>>,
+    goes_to: impl FnOnce(i32) -> PlatformResult<bool>,
 ) -> PlatformResult<()> {
     if down {
-        keys_allowed(dest, scope, active)
+        keys_allowed(dest, scope, goes_to)
     } else {
         Ok(())
     }
@@ -160,14 +161,18 @@ impl PortalInput {
         })
     }
 
+    fn goes_to(&self, pid: i32) -> PlatformResult<bool> {
+        Ok((self.active)()? == Some(pid))
+    }
+
     fn check_keys(&self, dest: KeyDest) -> PlatformResult<()> {
-        keys_allowed(dest, self.scope, || (self.active)())
+        keys_allowed(dest, self.scope, |p| self.goes_to(p))
     }
 }
 
 impl PlatformInput for PortalInput {
     fn post_key(&self, key: Key, down: bool, dest: KeyDest) -> PlatformResult<()> {
-        key_event_allowed(down, dest, self.scope, || (self.active)())?;
+        key_event_allowed(down, dest, self.scope, |p| self.goes_to(p))?;
         let sym = key_keysym(key)
             .ok_or_else(|| PlatformError::unsupported(format!("{key:?} has no Linux key")))?;
         self.keys(vec![(sym, down)])
@@ -282,10 +287,11 @@ mod tests {
 
     #[test]
     fn keys_go_only_where_they_are_meant() {
-        let none = || -> PlatformResult<Option<i32>> { panic!("no need to ask") };
+        let none = |_| -> PlatformResult<bool> { panic!("no need to ask") };
+        let to = |pid: Option<i32>| move |want| Ok(pid == Some(want));
         assert!(keys_allowed(KeyDest::Hid, None, none).is_ok());
-        assert!(keys_allowed(KeyDest::Pid(7), None, || Ok(Some(7))).is_ok());
-        assert!(keys_allowed(KeyDest::Hid, Some(7), || Ok(Some(7))).is_ok());
+        assert!(keys_allowed(KeyDest::Pid(7), None, to(Some(7))).is_ok());
+        assert!(keys_allowed(KeyDest::Hid, Some(7), to(Some(7))).is_ok());
         for (dest, scope, active) in [
             (KeyDest::Pid(7), None, Some(8)),
             (KeyDest::Pid(7), None, None),
@@ -294,14 +300,14 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    keys_allowed(dest, scope, || Ok(active)),
+                    keys_allowed(dest, scope, to(active)),
                     Err(PlatformError::Unsupported(_))
                 ),
                 "{dest:?} {scope:?} {active:?}"
             );
         }
         assert!(matches!(
-            keys_allowed(KeyDest::Pid(7), None, || Err(PlatformError::Timeout(
+            keys_allowed(KeyDest::Pid(7), None, |_| Err(PlatformError::Timeout(
                 "bus".into()
             ))),
             Err(PlatformError::Timeout(_))
@@ -309,7 +315,7 @@ mod tests {
         assert!(pointer_allowed(None).is_ok());
         assert!(pointer_allowed(Some(7)).is_err());
         // A press is checked; a release never is (nor asks).
-        assert!(key_event_allowed(true, KeyDest::Pid(7), None, || Ok(Some(8))).is_err());
+        assert!(key_event_allowed(true, KeyDest::Pid(7), None, to(Some(8))).is_err());
         for (dest, scope) in [(KeyDest::Pid(7), None), (KeyDest::Hid, Some(7))] {
             assert!(key_event_allowed(false, dest, scope, none).is_ok());
         }

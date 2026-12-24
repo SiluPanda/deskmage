@@ -8,7 +8,7 @@ logic) is the same everywhere. Each OS plugs in behind six traits:
 | OS | backend | state |
 |---|---|---|
 | macOS 14+ (Apple Silicon) | `deskmage-platform-macos`, a Swift bridge | Tested on a real Mac (Phases 1–3). |
-| Linux (X11, Wayland) | `deskmage-platform-linux`, safe Rust | Cross-compiled and unit-tested against protocol fakes. **Awaiting validation on a live Linux desktop.** |
+| Linux (X11, Wayland) | `deskmage-platform-linux`, safe Rust | Unit-tested against protocol fakes, and run live on X11 with GTK 3 and GTK 4 apps ([what was tried](#run-live-on-x11)). **Wayland, GNOME and KDE are awaiting validation.** |
 | Windows 10 1809+ / 11 | `deskmage-platform-win`, the `windows` crate | Cross-compiled, linted and unit-tested. **Awaiting validation on a real Windows machine.** |
 
 `--sim` (the simulated desktop) works on every OS.
@@ -31,7 +31,20 @@ through `zbus`, X11 through `x11rb`. Building needs no `cmake` and no `-dev` pac
 | API keys | the Secret Service (GNOME Keyring, KWallet, KeePassXC), read only | same |
 | shell sandbox | bubblewrap (`bwrap`), when it works on the kernel | same |
 
-Password fields never leave capture, and their text is never read:
+GTK 4 tells where a control is in its window, but not on the screen (it answers 0, 0).
+On X11 deskmage takes the window's place from the X server, and that of an open menu,
+which is a window of its own there. GTK draws its shadows inside its windows, and that
+margin is allowed for.
+
+Opening an app raises the window it has, or starts it from its desktop entry, and is done
+once the window is in front. An app that accessibility does not know (xterm) counts too:
+it can be typed into, but not read. If another app keeps the keyboard, as one with an open
+menu does, the step fails and names it. Escape then closes the menu: an app gets keys while
+its window is the active one, or while its open menu holds the keyboard.
+
+Password fields never leave capture, and their text is never read. GTK 4 calls only
+one of its three kinds a password field. For the others it hands out the text like any
+other: a field that draws dots, or whose label says password, counts as one too.
 
 - On X11, every screenshot has them blacked out, and password managers' windows too. An
   app whose accessibility tree cannot be read in full has its windows blacked out whole.
@@ -89,17 +102,36 @@ backend against a fake that speaks the real protocol:
 tests included, for Linux. It runs `cargo check` and `cargo clippy -D warnings` with
 stand-in C tools.
 
+### Run live on X11
+
+On Ubuntu 24.04 with openbox and the picom compositor, on a virtual screen (Xvfb), in
+December 2026:
+
+- AT-SPI2 with GTK 3 apps (gedit, Mousepad, Thunar) and GTK 4 ones (Calculator, Text
+  Editor, Contacts, Calendar). Windows of 31 to 99 elements were read in 15 to 46 ms, and
+  Calendar's 1,922 in 0.8 s. Positions match what is on the screen, in open menus and in
+  maximized windows too.
+- XTEST clicks on buttons and menus in these apps, keys and text in most of them, and text
+  in xterm.
+- Opening apps, also from an empty desktop: 130 to 450 ms to start one, 10 to 30 ms to raise
+  one.
+- DAMAGE under the compositor: a change was noticed 2 to 13 ms after the input, and the
+  screen was seen to settle after 100 to 370 ms.
+- Password fields: all three kinds of GTK 4 are blacked out in the screenshot a model gets,
+  exactly where they are.
+- The overlay above other windows, with its review card. Nobody could click it there: a
+  virtual screen has no mouse of its own, and deskmage's clicks do not count.
+
 ### Awaiting a live Linux desktop
 
 None of the following has run on a real Linux desktop yet:
 
-- AT-SPI2 against real GTK, Qt and Chromium apps, including how fast their trees and
-  events come;
+- AT-SPI2 against Qt and Chromium apps and Firefox;
 - the portal dialogs of GNOME and KDE, and what they allow;
-- XTEST and XInput2 on Xorg;
-- whether DAMAGE reports changes under a compositing window manager;
-- the overlay stacking above other windows, on Xorg and through XWayland (GNOME Shell,
-  KWin);
+- XInput2 with a real keyboard and mouse: the kill switch, mouse yield, and the user's
+  click on a review card;
+- the overlay stacking above other windows under GNOME Shell and KWin, and through
+  XWayland;
 - whether a given PipeWire or PulseAudio install ships `module-echo-cancel`, and how
   well it cancels;
 - the Secret Service of GNOME Keyring and KWallet.
@@ -117,6 +149,9 @@ None of the following has run on a real Linux desktop yet:
     it cannot be armed, the session does not start.
   - The overlay needs XWayland. There is no native layer-shell overlay yet.
 - **Both**:
+  - GTK 4 does not say which button of a dialog Return presses. Its dialogs start with the
+    focus on that button, which is judged then. With the focus in a text field, Return
+    counts as a key like any other. GTK 3 and web pages do say.
   - There is no on-device text recognition. Aim verification uses accessibility and
     DevTools only.
   - The overlay's own pixels are in screenshots. (On macOS, capture excludes the

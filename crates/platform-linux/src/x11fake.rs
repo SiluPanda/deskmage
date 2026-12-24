@@ -95,6 +95,8 @@ pub struct State {
     pub windows: Vec<(u32, i16, i16, u16, u16, bool)>,
     /// Those of them that the window manager leaves alone.
     pub override_redirect: Vec<u32>,
+    /// An app (one with an open menu) keeps the keyboard to itself.
+    pub keyboard_held: bool,
     /// The compositing manager's selection owner (0: none runs).
     pub cm_owner: u32,
     /// Images put: x, y, width, height, pixels (B, G, R, A).
@@ -131,6 +133,7 @@ impl Default for State {
             group: 0,
             windows: Vec::new(),
             override_redirect: Vec::new(),
+            keyboard_held: false,
             cm_owner: 0,
             images: Vec::new(),
             shapes: HashMap::new(),
@@ -928,6 +931,25 @@ fn answer(st: &mut State, r: Request<'_>, sequence: u16) -> Option<Vec<u8>> {
             children: st.windows.iter().map(|w| w.0).collect(),
         }
         .serialize(),
+        Request::GrabKeyboard(_) => {
+            let status = if st.keyboard_held {
+                xproto::GrabStatus::ALREADY_GRABBED
+            } else {
+                st.log.push("GrabKeyboard".into());
+                xproto::GrabStatus::SUCCESS
+            };
+            xproto::GrabKeyboardReply {
+                status,
+                sequence,
+                length: 0,
+            }
+            .serialize()
+            .to_vec()
+        }
+        Request::UngrabKeyboard(_) => {
+            st.log.push("UngrabKeyboard".into());
+            return None;
+        }
         Request::CreatePixmap(c) => {
             st.log
                 .push(format!("CreatePixmap {}x{}", c.width, c.height));

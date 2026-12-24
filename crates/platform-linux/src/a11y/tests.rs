@@ -674,6 +674,38 @@ async fn focus_events_move_the_focus_and_watched_apps_changes_are_routed() {
 }
 
 #[tokio::test]
+async fn an_app_in_front_is_followed_before_any_snapshot() {
+    let desk = desktop();
+    let (ax, _server) = backend(&desk, None);
+    let router = router();
+    let send = |bus: &str, iface: &str, member: &str| {
+        let s = Signal {
+            obj: ObjRef::new(bus, p(4)),
+            iface: format!("org.a11y.atspi.Event.{iface}"),
+            member: member.into(),
+            detail: "insert".into(),
+            detail1: 1,
+        };
+        let (inner, router) = (ax.inner.clone(), router.clone());
+        ax.bus.run(async move {
+            let conn = inner.conn().await?;
+            Ok(inner.on_signal(&conn, &s, Some(&router), None).await)
+        })
+    };
+    let typed = ("Object", "TextChanged");
+    assert_eq!(send(APP, typed.0, typed.1).await.unwrap(), None);
+    ax.frontmost().await.unwrap();
+    assert!(send(APP, typed.0, typed.1).await.unwrap().is_some());
+    // Another one comes to the front, which is told too.
+    assert_eq!(send(OTHER, typed.0, typed.1).await.unwrap(), None);
+    assert_eq!(
+        send(OTHER, "Window", "Activate").await.unwrap(),
+        Some(AxNotification::FocusedWindowChanged)
+    );
+    assert!(send(OTHER, typed.0, typed.1).await.unwrap().is_some());
+}
+
+#[tokio::test]
 async fn attaching_registers_for_every_event_class() {
     let desk = desktop();
     let (ax, _server) = backend(&desk, None);
@@ -899,6 +931,30 @@ async fn a_gtk4_apps_controls_are_where_its_window_is() {
     assert_eq!(find(s, "7").frame, Rect::default());
     let live = ax.read_live(find(s, "7").handle).await.unwrap();
     assert_eq!(live.frame, Rect::default());
+}
+
+/// An app is on the bus before it says that it is made with GTK 4. Taken
+/// for another until then, its controls would be clicked, and its
+/// passwords masked, in the wrong place, for as long as deskmage runs.
+#[tokio::test]
+async fn an_app_that_is_starting_is_asked_again_what_it_is() {
+    let (desk, windows) = calculator();
+    let shared = desk.shared();
+    shared.lock().unwrap().starting.push(CALCULATOR.into());
+    let screen = Arc::new(Screen::with(windows));
+    let (ax, _server) = backend_on(&shared, None, Some(screen));
+    let all = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+    ax.frontmost().await.unwrap();
+    let early = ax.snapshot(&visible()).await;
+    assert!(matches!(early, Err(PlatformError::Timeout(_))), "{early:?}");
+    let refused = ax.secure_fields(all, true).await;
+    assert!(matches!(refused, Err(PlatformError::PermissionDenied(_))));
+
+    shared.lock().unwrap().starting.clear();
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let at = Rect::new(810.0, 364.0, 80.0, 40.0);
+    assert_eq!(find(s, "7").frame, at);
+    assert_eq!(ax.secure_fields(all, true).await.unwrap().len(), 3);
 }
 
 #[tokio::test]

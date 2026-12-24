@@ -11,8 +11,8 @@
 //!
 //! X11 delivers keys to the focused window. Keys for a process go out
 //! only while that process owns the active window (`_NET_ACTIVE_WINDOW`'s
-//! `_NET_WM_PID`); otherwise they are refused, never typed elsewhere
-//! ([`super::keys_allowed`]).
+//! `_NET_WM_PID`), or holds the keyboard with an open menu; otherwise they
+//! are refused, never typed elsewhere ([`super::keys_allowed`]).
 
 use std::sync::Mutex;
 
@@ -332,10 +332,58 @@ impl X11 {
             .atom)
     }
 
+    /// Whether process `pid` gets the keys. A menu of its holds the
+    /// keyboard for as long as it is open, also once another window was made
+    /// the active one.
+    fn goes_to(&self, pid: i32) -> PlatformResult<bool> {
+        Ok(self.active_pid()? == Some(pid) || (self.has_popup(pid)? && self.keyboard_is_held()?))
+    }
+
+    /// Whether `pid` shows a menu, a tooltip or the like.
+    fn has_popup(&self, pid: i32) -> PlatformResult<bool> {
+        let tree = self.conn.query_tree(self.root).map_err(x_err)?;
+        for w in tree.reply().map_err(x_err)?.children.into_iter().rev() {
+            // One that went away meanwhile shows nothing.
+            let Ok(a) = self.conn.get_window_attributes(w).map_err(x_err)?.reply() else {
+                continue;
+            };
+            if a.override_redirect
+                && a.map_state == xproto::MapState::VIEWABLE
+                && self.owner(w)? == Some(pid)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether some app keeps the keyboard to itself. X tells it only by
+    /// giving it to nobody else; if it is given, it goes back at once.
+    fn keyboard_is_held(&self) -> PlatformResult<bool> {
+        let mode = xproto::GrabMode::ASYNC;
+        let status = self
+            .conn
+            .grab_keyboard(true, self.root, x11rb::CURRENT_TIME, mode, mode)
+            .map_err(x_err)?
+            .reply()
+            .map_err(x_err)?
+            .status;
+        if status == xproto::GrabStatus::SUCCESS {
+            self.conn
+                .ungrab_keyboard(x11rb::CURRENT_TIME)
+                .map_err(x_err)?
+                .check()
+                .map_err(x_err)?;
+        }
+        Ok(matches!(
+            status,
+            xproto::GrabStatus::ALREADY_GRABBED | xproto::GrabStatus::FROZEN
+        ))
+    }
+
     /// The process owning the active window (EWMH).
     fn active_pid(&self) -> PlatformResult<Option<i32>> {
         let active = self.atom("_NET_ACTIVE_WINDOW")?;
-        let pid = self.atom("_NET_WM_PID")?;
         let window = self
             .conn
             .get_property(false, self.root, active, AtomEnum::WINDOW, 0, 1)
@@ -344,9 +392,15 @@ impl X11 {
             .map_err(x_err)?
             .value32()
             .and_then(|mut v| v.next());
-        let Some(window) = window.filter(|w| *w != 0) else {
-            return Ok(None);
-        };
+        match window.filter(|w| *w != 0) {
+            Some(window) => self.owner(window),
+            None => Ok(None),
+        }
+    }
+
+    /// The process that says it owns `window`.
+    fn owner(&self, window: u32) -> PlatformResult<Option<i32>> {
+        let pid = self.atom("_NET_WM_PID")?;
         Ok(self
             .conn
             .get_property(false, window, pid, AtomEnum::CARDINAL, 0, 1)
@@ -409,7 +463,7 @@ impl X11Input {
     }
 
     fn check_keys(&self, x: &X11, dest: KeyDest) -> PlatformResult<()> {
-        super::keys_allowed(dest, self.scope, || x.active_pid())
+        super::keys_allowed(dest, self.scope, |p| x.goes_to(p))
     }
 
     fn modifiers(&self, x: &mut X11, mods: Modifiers, down: bool) -> PlatformResult<()> {
@@ -423,7 +477,7 @@ impl X11Input {
 impl PlatformInput for X11Input {
     fn post_key(&self, key: Key, down: bool, dest: KeyDest) -> PlatformResult<()> {
         let mut x = self.x();
-        super::key_event_allowed(down, dest, self.scope, || x.active_pid())?;
+        super::key_event_allowed(down, dest, self.scope, |p| x.goes_to(p))?;
         let sym = key_keysym(key)
             .ok_or_else(|| PlatformError::unsupported(format!("{key:?} has no X11 key")))?;
         x.refresh()?;
@@ -679,6 +733,33 @@ mod tests {
         assert!(scoped.post_text("a", KeyDest::Hid).is_err());
         assert!(scoped.post_scroll(Point::new(1.0, 1.0), 0, 50).is_err());
         assert!(!fake.take_log().iter().any(|l| l.starts_with("Key")));
+    }
+
+    /// An app was brought to the front while another one had a menu open:
+    /// the menu still gets the keys, and Escape closes it.
+    #[test]
+    fn an_open_menu_gets_keys_and_a_tooltip_does_not() {
+        let (fake, input) = display(0);
+        let esc = Key::Named(NamedKey::Escape);
+        let press = || input.post_key(esc, true, KeyDest::Pid(4711)).is_ok();
+        let set = |shown: bool, held: bool| {
+            let mut st = fake.state.lock().unwrap();
+            st.windows = vec![(0x60_0003, 300, 90, 274, 418, shown)];
+            st.override_redirect = vec![0x60_0003];
+            st.set_prop(0x60_0003, "_NET_WM_PID", 6, vec![4711]);
+            st.keyboard_held = held;
+        };
+        set(true, true);
+        assert!(press());
+        assert_eq!(fake.take_log(), ["KeyPress 9"]);
+        // Nothing holds the keyboard: it is a tooltip.
+        set(true, false);
+        assert!(!press());
+        assert_eq!(fake.take_log(), ["GrabKeyboard", "UngrabKeyboard"]);
+        // Someone does, but not this app.
+        set(false, true);
+        assert!(!press());
+        assert!(fake.take_log().is_empty());
     }
 
     /// The kill switch releases a held key after the user has clicked into
