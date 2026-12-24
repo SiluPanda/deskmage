@@ -47,6 +47,9 @@ All notable changes to `deskmage` are documented in this file.
   keys on a button in focus did. Words are not typed into a button at all now, letters while
   a menu is open ask first, and text is judged again if the focus moves to another field just
   before it is typed.
+- A row called "Buy milk" or "Pay rent" in a to-do list, notes, a calendar, a text editor or
+  a file manager is no purchase, and is not asked about any more. Buttons there are judged
+  as before, and so is everything on web pages and in other apps.
 - **GNOME** (on X11): the app in front is told from the program that draws its title bar.
   An approved step could fail there with "target changed".
 - After you take the mouse and click the pill to go on, deskmage waits until the mouse is

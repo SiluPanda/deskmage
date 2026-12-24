@@ -1420,3 +1420,67 @@ fn app_categories_cover_linux_and_windows_apps() {
     let plain = of("org.gnome.TextEditor");
     assert!(!(plain.terminal || plain.messaging || plain.credential_store || plain.file_manager));
 }
+
+#[test]
+fn a_thing_to_buy_on_a_list_is_no_purchase() {
+    let entries = [
+        Role::Row,
+        Role::Cell,
+        Role::CheckBox,
+        Role::Tab,
+        Role::StaticText,
+    ];
+    for bundle in [
+        "com.apple.reminders",
+        "com.apple.Notes",
+        "com.apple.finder",
+        "org.gnome.Todo",
+        "Todo.exe",
+    ] {
+        let list = app(bundle);
+        for role in &entries {
+            for label in ["Buy milk", "Pay rent", "Checkout by 11", "Milch kaufen"] {
+                let v = press(&list, role.clone(), label);
+                assert_eq!(v.tier, RiskTier::Yellow, "{bundle} {role} {label:?} {v:?}");
+            }
+            // What else a row may do there is judged as ever.
+            for label in ["Delete Buy milk", "Send", "Move to Trash"] {
+                let v = press(&list, role.clone(), label);
+                assert_eq!(v.tier, RiskTier::Red, "{bundle} {role} {label:?}");
+            }
+        }
+        for label in ["Buy milk", "Upgrade Now", "Subscribe"] {
+            assert_eq!(press(&list, Role::Button, label).tier, RiskTier::Red);
+            assert_eq!(press(&list, Role::MenuItem, label).tier, RiskTier::Red);
+        }
+    }
+    // Anywhere else a row may be what buys: a page calls its parts what it
+    // likes, and an app not on the list may be a shop.
+    for shop in [
+        web("https://example.com/list"),
+        app("com.apple.AppStore"),
+        app("com.example.shop"),
+        AppContext::default(),
+    ] {
+        for role in &entries {
+            assert_eq!(
+                press(&shop, role.clone(), "Buy milk").tier,
+                RiskTier::Red,
+                "{role} in {}",
+                shop.name
+            );
+        }
+    }
+    // What a person added to the policy counts everywhere.
+    let strict = Firewall::new(Policy {
+        extra_red_labels: vec!["buy".into()],
+        ..Policy::default()
+    });
+    let a = Action::Press {
+        target: Target::label("the row"),
+    };
+    let row = ElementInfo::new(Role::Row, "Buy milk");
+    let notes = app("com.apple.Notes");
+    let c = ctx(&a, &notes, Some(&row), None, &TerminalLine::Unknown);
+    assert_eq!(strict.classify(&c).tier, RiskTier::Red);
+}

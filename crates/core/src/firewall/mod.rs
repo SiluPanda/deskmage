@@ -184,6 +184,14 @@ impl ElementInfo {
             .is_some_and(autocomplete_payment)
     }
 
+    /// One of the things a list shows, or its check box, not a button.
+    fn is_entry(&self) -> bool {
+        matches!(
+            self.role,
+            Role::Row | Role::Cell | Role::CheckBox | Role::Tab | Role::StaticText
+        )
+    }
+
     /// Labels to match: own label, plus the parent's when the element is a
     /// passive child (text/image/group) of the real control.
     fn labels(&self) -> Vec<&str> {
@@ -391,6 +399,9 @@ pub struct AppCategories {
     pub credential_store: bool,
     pub finance: bool,
     pub file_manager: bool,
+    /// Nothing is sold in this app, and its rows are called what a person
+    /// called them ([`OWN_WORDS_APPS`]).
+    pub own_words: bool,
 }
 
 pub const MESSAGING_APPS: &[&str] = &[
@@ -586,6 +597,52 @@ pub const FILE_MANAGER_APPS: &[&str] = &[
     "pcmanfm-qt",
     "caja",
     "explorer.exe",
+];
+/// To-do lists, calendars, notes and text editors (and file managers):
+/// nothing can be bought in them, and a row is called what a person called
+/// it. "Buy milk" there is a thing to do, not a purchase.
+pub const OWN_WORDS_APPS: &[&str] = &[
+    "com.apple.reminders",
+    "com.apple.Notes",
+    "com.apple.iCal",
+    "com.apple.TextEdit",
+    "com.apple.Stickies",
+    "com.culturedcode.ThingsMac",
+    "com.todoist.mac.Todoist",
+    "com.omnigroup.OmniFocus4",
+    "com.omnigroup.OmniFocus3",
+    "com.microsoft.to-do-mac",
+    "com.TickTick.task.mac",
+    "net.shinyfrog.bear",
+    "md.obsidian",
+    // Linux and Windows.
+    "endeavour",
+    "org.gnome.Todo",
+    "org.gnome.Endeavour",
+    "gnome-calendar",
+    "org.gnome.Calendar",
+    "gnome-text-editor",
+    "org.gnome.TextEditor",
+    "gedit",
+    "org.gnome.gedit",
+    "bijiben",
+    "org.gnome.Notes",
+    "io.github.mrvladus.List",
+    "io.github.alainm23.planify",
+    "kate",
+    "org.kde.kate",
+    "kwrite",
+    "org.kde.kwrite",
+    "korganizer",
+    "org.kde.korganizer",
+    "mousepad",
+    "org.xfce.mousepad",
+    "obsidian",
+    "md.obsidian.Obsidian",
+    "notepad.exe",
+    "todo.exe",
+    "microsoft.notes.exe",
+    "obsidian.exe",
 ];
 pub const SECURITY_PROMPT_APPS: &[&str] = &[
     "com.apple.SecurityAgent",
@@ -814,6 +871,7 @@ impl AppCategories {
             credential_store: bundle_in(app, CREDENTIAL_STORE_APPS),
             finance: false,
             file_manager: bundle_in(app, FILE_MANAGER_APPS),
+            own_words: bundle_in(app, OWN_WORDS_APPS) || bundle_in(app, FILE_MANAGER_APPS),
         };
         if let Some((host, path)) = app.url.as_deref().and_then(url_parts) {
             if MESSAGING_HOSTS.iter().any(|h| host_is(&host, h)) {
@@ -1064,14 +1122,16 @@ impl Firewall {
         v
     }
 
-    fn red_label(&self, label: &str, cats: &AppCategories, v: &mut Verdict) {
+    /// `own`: the label is a person's own words in an app that sells
+    /// nothing, so words of buying are no purchase.
+    fn red_label(&self, label: &str, cats: &AppCategories, own: bool, v: &mut Verdict) {
         if any_phrase(label, SEND_WORDS) || lexicon::SEND_LABELS.matches(label) {
             v.add(RiskTier::Red, "send_message", format!("{label:?}"));
         }
         if any_phrase(label, DELETE_WORDS) || lexicon::DELETE_LABELS.matches(label) {
             v.add(RiskTier::Red, "delete_data", format!("{label:?}"));
         }
-        if any_phrase(label, FINANCE_WORDS) || lexicon::FINANCE_LABELS.matches(label) {
+        if !own && (any_phrase(label, FINANCE_WORDS) || lexicon::FINANCE_LABELS.matches(label)) {
             v.add(RiskTier::Red, "financial", format!("{label:?}"));
         }
         if any_phrase(label, ALWAYS_RED_SECURITY_WORDS) {
@@ -1118,12 +1178,13 @@ impl Firewall {
             }
             // What was read there, or described, still counts.
             for l in target.map(ElementInfo::labels).unwrap_or_default() {
-                self.red_label(l, cats, v);
+                self.red_label(l, cats, false, v);
             }
             return;
         };
+        let own = cats.own_words && t.is_entry();
         for l in t.labels() {
-            self.red_label(l, cats, v);
+            self.red_label(l, cats, own, v);
         }
         if t.role.is_text_input() {
             v.add(
@@ -1251,7 +1312,7 @@ impl Firewall {
         };
         let known = v.reasons.len();
         for l in c.labels() {
-            self.red_label(l, cats, v);
+            self.red_label(l, cats, cats.own_words && c.is_entry(), v);
         }
         // Nothing else about the step names the control.
         if v.reasons.len() > known

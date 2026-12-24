@@ -219,7 +219,7 @@ Copy or adapt these guidelines into your agent's system prompt, `CLAUDE.md`, `AG
 |---|---|---|
 | **Green** | `observe`, `highlight`, `scroll`, read-only Shadow Tools (`read_file`, `list_dir`, `search`, `csv_query`) | Runs immediately without interruption. |
 | **Yellow** | Ordinary buttons (`New Note`, `Next`), non-destructive text edits (`set_value`, `type`), workspace file writes (`write_file`, `replace_text`, with undo), `open_app`, non-privileged URLs | Runs automatically; when `--decider` is configured, a 1-pass decision model double-checks risky intent and can **only escalate** Yellow → Red (never downgrade). |
-| **Red** | Destructive/external labels (`Send`, `Delete`, `Pay`, `Publish`, in 18 languages and including Unicode look-alikes like `Sénd`), `Confirm` or `Next` on a payment page, terminal commands with side effects/pipes/continuations, credential/OTP/payment fields, `delete` / `shell` / outside-workspace tools | Blocks at the daemon's confirmation gate until a **physical human click** approves on screen. Agents have no `approve` tool or protocol message. |
+| **Red** | Destructive/external labels (`Send`, `Delete`, `Pay`, `Publish`, in 18 languages and including Unicode look-alikes like `Sénd`; a row called `Buy milk` in a to-do list, a calendar or a file manager is no purchase), `Confirm` or `Next` on a payment page, terminal commands with side effects/pipes/continuations, credential/OTP/payment fields, `delete` / `shell` / outside-workspace tools | Blocks at the daemon's confirmation gate until a **physical human click** approves on screen. Agents have no `approve` tool or protocol message. |
 
 > [!CAUTION]
 > **Human Sovereignty Always Wins:**
