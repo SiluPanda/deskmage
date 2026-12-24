@@ -140,8 +140,9 @@ All notable changes to `deskmage` are documented in this file.
 - What is scrolled out of its window or list is no longer reported as visible, as on macOS and
   Windows. A calendar listed two thousand elements, most of them far below the screen, and took
   0.8 s to read.
-- `open_app` takes what an app is, too ("file manager"), and closes an open menu that keeps the
-  keyboard, as a click elsewhere would.
+- `open_app` takes what an app is, too ("file manager"), finds it in one word or two ("To Do" for
+  an app that says it is for "Todo"), and closes an open menu that keeps the keyboard, as a click
+  elsewhere would.
 - Planners are told which apps are open, as on macOS. Helpers without a window are not listed.
 - An app that does not answer is named, not the call it did not answer.
 

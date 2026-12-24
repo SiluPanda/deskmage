@@ -111,6 +111,15 @@ impl DesktopApp {
         self.id.rsplit('.').next().unwrap_or(&self.id)
     }
 
+    /// All that its file calls it or says it is for.
+    fn says(&self) -> impl Iterator<Item = &str> {
+        [Some(self.name.as_str()), Some(self.short_id())]
+            .into_iter()
+            .chain([self.program.as_deref(), self.kind.as_deref()])
+            .flatten()
+            .chain(self.keywords.iter().map(String::as_str))
+    }
+
     /// Whether what runs under `name` (a program, a Flatpak id, a window's
     /// class, what an app calls itself) is this app.
     pub fn goes_by(&self, name: &str) -> bool {
@@ -127,6 +136,13 @@ impl DesktopApp {
                 .flatten()
                 .any(|m| m.eq_ignore_ascii_case(name))
     }
+}
+
+/// `name` in small letters, without spaces, hyphens and the like: "to-do",
+/// "To Do" and "Todo" are one word.
+fn run_together(name: &str) -> String {
+    let letters = name.chars().filter(|c| c.is_alphanumeric());
+    letters.flat_map(char::to_lowercase).collect()
 }
 
 /// The program an `Exec` line runs. None if that is something that runs
@@ -196,8 +212,9 @@ impl Installed {
     /// The app the user calls `query`: its id, its name, the last part of
     /// its id or its program, in any case and in that order; else the only
     /// one of that kind ("file manager"), with those words in its name
-    /// ("Chrome") or among its keywords ("address book"). Hidden ones are
-    /// not found.
+    /// ("Chrome") or among its keywords ("address book"); else the only one
+    /// that is any of this written another way ("To Do" for `Todo`). Hidden
+    /// ones are not found.
     pub fn find(&self, query: &str) -> Option<&DesktopApp> {
         let q = query.trim();
         let q = q.strip_suffix(".desktop").unwrap_or(q);
@@ -211,20 +228,24 @@ impl Installed {
             .or_else(|| by(&|a| Some(a.short_id())))
             .or_else(|| by(&|a| a.program.as_deref()))
             .or_else(|| self.only(|a| a.kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case(q))))
-            .or_else(|| {
-                let key = label_key(q);
-                let part = |a: &DesktopApp| {
-                    !key.is_empty() && label_matches(&label_key(&a.name), &key, false)
-                };
-                // Of what every system has, "File Manager Settings" is no
-                // "Settings".
-                let other = is_everywhere(q);
-                self.only(|a| part(a) && !other).or_else(|| {
-                    let known_by =
-                        |a: &DesktopApp| a.keywords.iter().any(|k| k.eq_ignore_ascii_case(q));
-                    self.only(|a| known_by(a) && !(part(a) && other))
-                })
-            })
+            .or_else(|| self.known_as(q))
+    }
+
+    /// The only app with the words `q` in its name or among its keywords,
+    /// or that goes by them written another way.
+    fn known_as(&self, q: &str) -> Option<&DesktopApp> {
+        let (key, one_word) = (label_key(q), run_together(q));
+        if key.is_empty() || one_word.is_empty() {
+            return None;
+        }
+        let part = |a: &DesktopApp| label_matches(&label_key(&a.name), &key, false);
+        // Of what every system has, "File Manager Settings" is no
+        // "Settings".
+        let other = |a: &DesktopApp| part(a) && is_everywhere(q);
+        let keyword = |a: &DesktopApp| a.keywords.iter().any(|k| k.eq_ignore_ascii_case(q));
+        self.only(|a| part(a) && !other(a))
+            .or_else(|| self.only(|a| keyword(a) && !other(a)))
+            .or_else(|| self.only(|a| a.says().any(|n| run_together(n) == one_word) && !other(a)))
     }
 
     /// The names of those in the desktop's menus, in alphabetical order.
@@ -441,6 +462,36 @@ mod tests {
         assert_eq!(found("write"), None, "which of them?");
         assert_eq!(found("book"), None);
         assert_eq!(apps.names(), ["Contacts", "gedit", "Text Editor"]);
+    }
+
+    #[test]
+    fn a_name_may_be_written_in_one_word_or_two() {
+        let todo = (
+            "a",
+            "org.gnome.Todo.desktop",
+            "Name=Endeavour\nKeywords=Task;Productivity;Todo;",
+        );
+        let editor = (
+            "a",
+            "org.gnome.TextEditor.desktop",
+            "Name=Text Editor\nExec=gnome-text-editor",
+        );
+        let apps = installed("one-word", &[todo, editor]);
+        let found = |q| apps.find(q).map(|a| a.name.as_str());
+        for q in ["To Do", "to-do", "todo"] {
+            assert_eq!(found(q), Some("Endeavour"), "{q}");
+        }
+        assert_eq!(found("TextEditor"), Some("Text Editor"));
+        assert_eq!(found("gnome text editor"), Some("Text Editor"));
+        assert_eq!(found("Do"), None);
+        assert_eq!(found("-"), None);
+        // Two that go by it: which of them?
+        let tasks = ("b", "tasks.desktop", "Name=Tasks\nKeywords=to-do;");
+        assert!(
+            installed("one-word-2", &[todo, tasks])
+                .find("To Do")
+                .is_none()
+        );
     }
 
     #[test]
