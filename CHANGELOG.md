@@ -49,6 +49,9 @@ All notable changes to `deskmage` are documented in this file.
   status line or a clock no longer voids its refs. deskmage looks again, and the refs stay
   good if every element is still the same one, with the same name, in the same place.
   Another name, another place or a new dialog still stops it.
+- Linux: what is scrolled out of its window or list is no longer reported as visible, as on
+  macOS and Windows. A calendar listed two thousand elements, most of them far below the
+  screen, and took 0.8 s to read.
 - Buttons that show only a symbol (`+`, `=`, `×`) are found by it.
 - `open_app` also takes what an app is ("file manager") on Linux, and works when no app is
   open.

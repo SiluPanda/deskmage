@@ -37,7 +37,7 @@ pub(crate) fn desktop() -> Shared {
         &p(1),
         ROOT_PATH,
         Node::new(role::FRAME, "Sign in — Demo")
-            .at(100, 100, 400, 300)
+            .at(100, 100, 400, 400)
             .state(state::ACTIVE),
     );
     d.add(
@@ -437,7 +437,7 @@ async fn password_fields_are_masked_where_they_are_and_wayland_takes_no_screensh
 
 const SCREEN: Rect = Rect::new(0.0, 0.0, 1920.0, 1080.0);
 /// The sign-in window, and the terminal's sudo password field.
-const SIGN_IN: Rect = Rect::new(100.0, 100.0, 400.0, 300.0);
+const SIGN_IN: Rect = Rect::new(100.0, 100.0, 400.0, 400.0);
 const SUDO: Rect = Rect::new(620.0, 150.0, 200.0, 24.0);
 
 async fn masked(ax: &LinuxAccessibility) -> Vec<Rect> {
@@ -931,6 +931,70 @@ async fn a_gtk4_apps_controls_are_where_its_window_is() {
     assert_eq!(find(s, "7").frame, Rect::default());
     let live = ax.read_live(find(s, "7").handle).await.unwrap();
     assert_eq!(live.frame, Rect::default());
+}
+
+/// GTK says of a calendar's next year that it is on the screen. It is
+/// scrolled out of the window, and reading it all takes a second.
+#[tokio::test]
+async fn what_is_scrolled_out_of_view_is_left_out() {
+    let (mut d, mut windows) = calculator();
+    let mut add = |n: u32, parent: u32, node: Node| {
+        d.add(CALCULATOR, &p(n), &p(parent), node);
+    };
+    let row = |name, y| Node::new(role::LIST_ITEM, name).at(0, y, 360, 30);
+    add(20, 2, Node::new(role::SCROLL_PANE, "").at(0, 240, 360, 60));
+    add(21, 20, Node::new(role::PANEL, "").at(0, 40, 360, 2000));
+    add(22, 21, row("Just now", 215));
+    add(23, 21, row("Today", 250));
+    add(24, 21, row("Yesterday", 310));
+    add(25, 24, row("What was done yesterday", 310));
+    let focused = row("Last year", 1700).state(state::FOCUSED);
+    add(26, 21, focused);
+    add(27, 21, row("Not placed yet", 0).at(0, 0, 0, 0));
+    let button = |name, x, y| Node::new(role::BUTTON, name).at(x, y, 80, 40);
+    add(28, 2, button("Next year", 10, 1500));
+    // The menu and a popover without a role of its own stick out.
+    let item = |name, y| Node::new(role::MENU_ITEM, name).at(370, y, 90, 20);
+    add(29, 7, item("About", 60));
+    add(30, 4, Node::new(role::PANEL, "").at(206, 6, 220, 700));
+    add(31, 30, button("Send feedback", 216, 640));
+    windows.push(Window {
+        id: 3,
+        frame: Rect::new(900.0, 80.0, 220.0, 700.0),
+        ..windows[1].clone()
+    });
+    let screen = Arc::new(Screen::with(windows));
+    let (ax, _server) = backend_on(&d.shared(), None, Some(screen));
+
+    let all = ObserveScope {
+        visible_only: false,
+        ..visible()
+    };
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let whole = &ax.snapshot(&all).await.unwrap()[0];
+    let has = |s: &RawSnapshot, name: &str| s.elements.iter().any(|e| e.label == name);
+    for name in [
+        "Just now",
+        "Today",
+        "Not placed yet",
+        "About",
+        "Send feedback",
+        "7",
+    ] {
+        assert!(has(s, name), "{name}");
+    }
+    for name in [
+        "Yesterday",
+        "What was done yesterday",
+        "Last year",
+        "Next year",
+    ] {
+        assert!(!has(s, name), "{name}");
+        assert!(has(whole, name), "{name}");
+    }
+    // The keyboard still goes there.
+    let focused = ax.focused().await.unwrap().unwrap();
+    assert_eq!(focused.label, "Last year");
 }
 
 /// An app is on the bus before it says that it is made with GTK 4. Taken

@@ -54,7 +54,7 @@ use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant};
 
 use crate::dbus::{BusThread, CALL_TIMEOUT, call, next_message, property};
 use crate::session::{DisplayKind, Session};
-use crate::windows::{Place, Window, Windows, X11Windows};
+use crate::windows::{Place, Window, Windows, X11Windows, fits};
 use roles::{States, role, state};
 
 pub mod apps;
@@ -426,6 +426,31 @@ pub async fn walk(
         max_depth,
         max,
         visible_only,
+        in_view: None,
+        probe_beyond: false,
+        gtk4,
+    };
+    walk_tree(conn, root, reach).await.map(|w| w.nodes)
+}
+
+/// The on-screen objects under `root` that are in view: without those
+/// scrolled out of their window or scroll area, which GTK says are on the
+/// screen too. (A calendar has a year of them.) `popups` are the app's open
+/// popups. GTK 4 gives positions in one as if it lay over the control that
+/// opened it, so it may seem to stick out of the window.
+pub async fn walk_in_view(
+    conn: &Connection,
+    root: ObjRef,
+    max_depth: u32,
+    max: usize,
+    gtk4: bool,
+    popups: &[Rect],
+) -> PlatformResult<Vec<Walked>> {
+    let reach = Reach {
+        max_depth,
+        max,
+        visible_only: true,
+        in_view: Some(popups),
         probe_beyond: false,
         gtk4,
     };
@@ -446,6 +471,7 @@ pub async fn walk_whole(
         max_depth,
         max,
         visible_only: true,
+        in_view: None,
         probe_beyond: true,
         gtk4,
     };
@@ -454,10 +480,12 @@ pub async fn walk_whole(
 
 /// How far a walk goes.
 #[derive(Clone, Copy, Debug)]
-struct Reach {
+struct Reach<'a> {
     max_depth: u32,
     max: usize,
     visible_only: bool,
+    /// Only what is in view, and the popups that are open.
+    in_view: Option<&'a [Rect]>,
     /// Ask the objects at `max_depth` for children too, to know whether
     /// any were left out.
     probe_beyond: bool,
@@ -481,11 +509,28 @@ impl Walk {
     }
 }
 
+/// The part of the window that what is inside `node` shows in, if `outer` is
+/// the part for `node`. `None`: all of it, as far as is known.
+fn view_inside(node: &NodeInfo, outer: Option<Rect>, popups: &[Rect]) -> Option<Rect> {
+    let own = node.extents.filter(|r| !r.is_empty());
+    match node.role {
+        role::SCROLL_PANE | role::VIEWPORT => match (outer, own) {
+            (Some(a), Some(b)) => a.intersection(&b).or(Some(b)),
+            (a, b) => a.or(b),
+        },
+        r if roles::is_window(r) => own,
+        // These open beside what they belong to.
+        role::MENU | role::POPUP_MENU | role::COMBO_BOX | role::TOOL_TIP => None,
+        _ if own.is_some_and(|r| popups.iter().any(|p| fits(*p, r).is_some())) => None,
+        _ => outer,
+    }
+}
+
 /// Each object is visited once: a tree that leads back into itself ends.
-async fn walk_tree(conn: &Connection, root: ObjRef, reach: Reach) -> PlatformResult<Walk> {
+async fn walk_tree(conn: &Connection, root: ObjRef, reach: Reach<'_>) -> PlatformResult<Walk> {
     let mut walk = Walk::default();
     let mut seen: HashSet<ObjRef> = HashSet::from([root.clone()]);
-    let mut level: Vec<(ObjRef, Option<u32>)> = vec![(root, None)];
+    let mut level: Vec<(ObjRef, Option<u32>, Option<Rect>)> = vec![(root, None, None)];
     let mut depth = 0u32;
     'walk: while !level.is_empty() {
         let expand = depth < reach.max_depth;
@@ -496,18 +541,30 @@ async fn walk_tree(conn: &Connection, root: ObjRef, reach: Reach) -> PlatformRes
                 break 'walk;
             }
             let mut set = JoinSet::new();
-            for (i, (obj, parent)) in chunk.iter().cloned().enumerate() {
+            for (i, (obj, parent, view)) in chunk.iter().cloned().enumerate() {
                 let conn = conn.clone();
+                let Reach {
+                    visible_only,
+                    probe_beyond,
+                    gtk4,
+                    ..
+                } = reach;
                 set.spawn(async move {
-                    let info = read_node(&conn, &obj, reach.gtk4).await;
-                    let showing = info.as_ref().is_ok_and(|n| n.states.on_screen());
-                    let open = showing || !reach.visible_only || parent.is_none();
-                    let kids = if info.is_ok() && open && (expand || reach.probe_beyond) {
+                    let info = read_node(&conn, &obj, gtk4).await;
+                    let shown = |n: &NodeInfo| {
+                        n.states.on_screen()
+                            && n.extents
+                                .filter(|r| !r.is_empty())
+                                .zip(view)
+                                .is_none_or(|(r, v)| r.intersects(&v))
+                    };
+                    let open = !visible_only || parent.is_none() || info.as_ref().is_ok_and(shown);
+                    let kids = if info.is_ok() && open && (expand || probe_beyond) {
                         Some(children(&conn, &obj).await)
                     } else {
                         None
                     };
-                    (i, obj, parent, info, kids)
+                    (i, obj, parent, view, info, open, kids)
                 });
             }
             let mut got = Vec::with_capacity(chunk.len());
@@ -520,7 +577,7 @@ async fn walk_tree(conn: &Connection, root: ObjRef, reach: Reach) -> PlatformRes
                 walk.miss(depth);
             }
             got.sort_by_key(|r| r.0);
-            for (_, obj, parent, info, kids) in got {
+            for (_, obj, parent, view, info, open, kids) in got {
                 let info = match info {
                     Ok(i) => i,
                     Err(e) if parent.is_none() => return Err(e),
@@ -530,7 +587,7 @@ async fn walk_tree(conn: &Connection, root: ObjRef, reach: Reach) -> PlatformRes
                         continue;
                     }
                 };
-                if reach.visible_only && parent.is_some() && !info.states.on_screen() {
+                if !open {
                     continue;
                 }
                 if walk.nodes.len() >= reach.max {
@@ -538,6 +595,9 @@ async fn walk_tree(conn: &Connection, root: ObjRef, reach: Reach) -> PlatformRes
                     break 'walk;
                 }
                 let idx = walk.nodes.len() as u32;
+                let inside = reach
+                    .in_view
+                    .and_then(|popups| view_inside(&info, view, popups));
                 walk.nodes.push(Walked { obj, info, parent });
                 match kids {
                     None | Some(Err(PlatformError::ElementGone)) => {}
@@ -550,7 +610,7 @@ async fn walk_tree(conn: &Connection, root: ObjRef, reach: Reach) -> PlatformRes
                     Some(Ok(kids)) => next.extend(
                         kids.into_iter()
                             .filter(|k| seen.insert(k.clone()))
-                            .map(|k| (k, Some(idx))),
+                            .map(|k| (k, Some(idx), inside)),
                     ),
                 }
             }
@@ -1258,15 +1318,19 @@ impl Inner {
         };
         let depth = scope.max_depth.unwrap_or(self.max_depth);
         let a = self.app(&conn, &root.bus).await;
-        let mut walked = walk(
-            &conn,
-            root.clone(),
-            depth,
-            self.max_elements,
-            scope.visible_only,
-            a.gtk4()?,
-        )
-        .await?;
+        let (max, gtk4) = (self.max_elements, a.gtk4()?);
+        // The popups that are open. Unknown on Wayland, and needed for GTK 4.
+        let popups: Option<Vec<Rect>> = if gtk4 {
+            let mine = |w: &Window| w.popup && w.shown && w.pid == a.pid;
+            let open = |all: Vec<Window>| all.into_iter().filter(mine).map(|w| w.frame).collect();
+            self.windows().await.map(open)
+        } else {
+            Some(Vec::new())
+        };
+        let mut walked = match popups.filter(|_| scope.visible_only) {
+            Some(p) => walk_in_view(&conn, root.clone(), depth, max, gtk4, &p).await?,
+            None => walk(&conn, root.clone(), depth, max, scope.visible_only, gtk4).await?,
+        };
         let (_, mut holders) = self.place(&conn, &a, &mut walked).await;
         holders.resize(walked.len(), None);
         layout::unwrap_buttons(&mut walked);
