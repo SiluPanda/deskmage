@@ -36,6 +36,7 @@ use std::time::Instant;
 use deskmage_core::action::{Action, Condition, ElementQuerySpec, MAX_LABEL_LEN, Target};
 use deskmage_core::action::{DEFAULT_DRAG_MS, MouseButton};
 use deskmage_core::firewall::normalize::is_invisible;
+use deskmage_core::keys::KeyCombo;
 use deskmage_core::platform::PlatformError;
 use deskmage_core::runner::StepError;
 use deskmage_core::snapshot::{Element, Role, Snapshot, TokenError};
@@ -436,6 +437,16 @@ pub struct Named {
     pub label: String,
 }
 
+impl Named {
+    /// By its label alone, wherever it is.
+    fn anywhere(label: String) -> Self {
+        Named {
+            index: usize::MAX,
+            label,
+        }
+    }
+}
+
 /// One line of the model's answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
@@ -483,6 +494,45 @@ impl Reader<'_> {
                 }),
                 (_, c) => out.push(c),
             }
+        }
+    }
+
+    /// Past any of `words`, each standing alone, and the spaces around them.
+    fn skip(&mut self, words: &[&str]) {
+        self.0 = self.0.trim_start();
+        let alone = |w: &str, rest: &str| {
+            !(w.ends_with(char::is_alphanumeric) && rest.starts_with(char::is_alphanumeric))
+        };
+        while let Some(w) = words
+            .iter()
+            .find(|w| self.0.strip_prefix(**w).is_some_and(|rest| alone(w, rest)))
+        {
+            self.0 = self.0[w.len()..].trim_start();
+        }
+    }
+
+    /// `7`, `"Send"`, `[7]`, `N 7 "Send"`, `the button "Send"`: an element,
+    /// by its number, its name or both.
+    fn roughly(&mut self, elements: &[Element]) -> Option<Named> {
+        self.skip(&["N", "M", "on", "the", "element", "#", "["]);
+        let end = self.0.find(|c: char| !c.is_ascii_digit());
+        let (number, rest) = self.0.split_at(end.unwrap_or(self.0.len()));
+        let index: Option<usize> = number.parse().ok();
+        self.0 = rest;
+        self.skip(&["]", ":"]);
+        // Its role, as the screen's lines give it.
+        let word = self.0.split([' ', '"']).next().unwrap_or("");
+        if !word.is_empty() && !matches!(Role::from_name(word), Role::Other(_)) {
+            self.0 = self.0[word.len()..].trim_start();
+        }
+        match (index, self.string()) {
+            (Some(index), Some(label)) => Some(Named { index, label }),
+            (None, Some(label)) => Some(Named::anywhere(label)),
+            (Some(index), None) => Some(Named {
+                index,
+                label: short(&elements.get(index)?.label),
+            }),
+            (None, None) => None,
         }
     }
 
@@ -542,6 +592,104 @@ pub fn parse_step(line: &str) -> Option<Step> {
         _ => return None,
     };
     r.0.is_empty().then_some(step)
+}
+
+/// What models that were not trained on these steps call them.
+const ALSO: &[(&str, &str)] = &[
+    ("click", "press"),
+    ("tap", "press"),
+    ("select", "press"),
+    ("choose", "press"),
+    ("double_click", "double"),
+    ("double-click", "double"),
+    ("right_click", "menu"),
+    ("right-click", "menu"),
+    ("fill", "set"),
+    ("enter", "type"),
+    ("input", "type"),
+    ("write", "type"),
+    ("hotkey", "key"),
+    ("launch", "open"),
+    ("goto", "go"),
+    ("navigate", "go"),
+    ("visit", "go"),
+];
+
+/// A line that is no step as it stands, read the way it was most likely
+/// meant: `click 7`, `- press "Send"`, `press Return`, `type "x" in 2`. Our
+/// own model never needs it; others often do. A sentence is still no step:
+/// an element takes a number or a name in quotes, and a text takes quotes.
+fn guess(line: &str, elements: &[Element]) -> Option<Step> {
+    let line = line.replace(['“', '”'], "\"");
+    let line = line.trim_matches(|c: char| c.is_whitespace() || c == '`');
+    let line = line.trim_start_matches(['-', '*', '•', '>', ' ']);
+    let line = match line.split_once(['.', ')']) {
+        Some((n, rest)) if n.parse::<u16>().is_ok() => rest.trim_start(),
+        _ => line,
+    };
+    let (verb, rest) = line.split_once([' ', ':'])?;
+    let verb = verb.trim_end_matches(':').to_ascii_lowercase();
+    let known = ALSO.iter().find(|(also, _)| *also == verb);
+    let verb = known.map_or(verb.as_str(), |(_, step)| step);
+    let mut r = Reader(rest.trim());
+    let plain = r.0.trim_matches(['"', '\'']);
+    let combo = |k: &str| k.chars().count() > 1 && k.parse::<KeyCombo>().is_ok();
+    let step = match verb {
+        "press" | "double" | "menu" => {
+            let on = r.roughly(elements);
+            // `press Return` means the key, unless something on the screen is
+            // called that: then it could be either.
+            let named = |e: &Element| one_line(&e.label, MAX_TEXT).eq_ignore_ascii_case(plain);
+            if verb == "press" && combo(plain) && !elements.iter().any(named) {
+                return Some(Step::Key(plain.into()));
+            }
+            match verb {
+                "press" => Step::Press(on?),
+                "double" => Step::Double(on?),
+                _ => Step::Menu(on?),
+            }
+        }
+        "set" | "type" => match r.string() {
+            // `type "x"`, `type "x" in 2 "To:"`, `set "To:" = "x"`
+            Some(first) => {
+                r.skip(&["=", "to", "in", "into", "on", "with", ":"]);
+                if r.0.is_empty() && verb == "type" {
+                    Step::Type(first)
+                } else if let Some(second) = r.string() {
+                    Step::Set(Named::anywhere(first), second)
+                } else {
+                    Step::Set(r.roughly(elements)?, first)
+                }
+            }
+            None => {
+                let field = r.roughly(elements)?;
+                r.skip(&["=", "to", "with", ":"]);
+                Step::Set(field, r.string()?)
+            }
+        },
+        "key" if combo(plain) => return Some(Step::Key(plain.into())),
+        // An app's name without quotes, if it is written like one.
+        "open" => {
+            let name = plain
+                .split(' ')
+                .all(|w| w.starts_with(|c: char| c.is_uppercase() || c.is_ascii_digit()));
+            return (name && !plain.contains('"')).then(|| Step::Open(plain.into()));
+        }
+        "go" => {
+            let to = plain.strip_prefix("to ").unwrap_or(plain).trim_matches('"');
+            return looks_like_url(to).then(|| Step::Go(to.into()));
+        }
+        "scroll" => {
+            let down = rest.split_whitespace().any(|w| w == "down");
+            let up = rest.split_whitespace().any(|w| w == "up");
+            return (down != up).then_some(Step::Scroll { down });
+        }
+        "wait" if rest.split_whitespace().count() <= 3 => return Some(Step::Wait),
+        _ => return None,
+    };
+    r.0.trim_end_matches(['.', ';', ' '])
+        .is_empty()
+        .then_some(step)
 }
 
 /// The element a step means: the one with its number if the label fits,
@@ -628,7 +776,10 @@ impl Translator {
         if self.full() || line.trim().is_empty() {
             return;
         }
-        let step = parse_step(line).map(|s| self.action(s));
+        let screen = self.screen.clone();
+        let elements = screen.as_ref().map_or(&[][..], |s| &s.elements);
+        let step = parse_step(line).or_else(|| guess(line, elements));
+        let step = step.map(|s| self.action(s));
         match step {
             Some(Ok(a)) if a.validate().is_ok() => {
                 self.steps += 1;
@@ -691,7 +842,7 @@ impl Translator {
                 clear_first: false,
                 target: None,
             },
-            Step::Key(k) => match k.parse() {
+            Step::Key(k) => match k.parse().or_else(|_| k.trim_matches('"').parse()) {
                 Ok(combo) => Action::Key {
                     combo,
                     target: None,

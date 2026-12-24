@@ -284,6 +284,73 @@ fn words_that_are_not_steps_never_read_as_an_answer() {
 }
 
 #[test]
+fn a_model_that_was_not_trained_on_the_steps_is_understood_too() {
+    let s = mail();
+    let steps = |reply: &str| {
+        let plan = parse_plan(&translated(&s, reply)).unwrap();
+        let plan = plan.iter().map(|a| serde_json::to_string(a).unwrap());
+        plan.collect::<Vec<_>>()
+    };
+    for (loose, meant) in [
+        ("click 3 \"Send\"", "press 3 \"Send\""),
+        ("click 3", "press 3 \"Send\""),
+        ("Tap [3].", "press 3 \"Send\""),
+        ("press N 3 \"Send\"", "press 3 \"Send\""),
+        ("press 3 button \"Send\"", "press 3 \"Send\""),
+        ("- press \"Send\"", "press 3 \"Send\""),
+        ("2. click the button \"Send\"", "press 3 \"Send\""),
+        ("`press 3 \"Send\"`", "press 3 \"Send\""),
+        ("press “Send”", "press 3 \"Send\""),
+        ("press 5", "press 5 \"\""),
+        ("press Return", "key Return"),
+        ("press \"Enter\"", "key Return"),
+        ("Press cmd+s", "key cmd+s"),
+        ("key \"Return\"", "key Return"),
+        ("right-click 3", "menu 3 \"Send\""),
+        ("set 1 = \"Anna\"", "set 1 \"To:\" = \"Anna\""),
+        ("set \"To:\" = \"Anna\"", "set 1 \"To:\" = \"Anna\""),
+        ("set 1 \"To:\" to \"Anna\"", "set 1 \"To:\" = \"Anna\""),
+        ("type \"Anna\" in 1 \"To:\"", "set 1 \"To:\" = \"Anna\""),
+        ("enter 1 \"To:\" \"Anna\"", "set 1 \"To:\" = \"Anna\""),
+        ("enter \"Anna\"", "type \"Anna\""),
+        ("type: \"Anna\"", "type \"Anna\""),
+        ("open Google Chrome", "open \"Google Chrome\""),
+        ("go to example.com/x", "go \"example.com/x\""),
+        ("scroll 4 down", "scroll down"),
+        ("wait 2 seconds", "wait"),
+    ] {
+        assert_eq!(steps(loose), steps(meant), "{loose:?}");
+    }
+    // A number that is not on the screen, and a name nothing has: refused by
+    // the runner, never guessed at.
+    assert!(translated(&s, "click 99").starts_with(UNREAD));
+    let gone = &actions(&s, "press \"Discard\"")[0]["target"];
+    assert_eq!(gone["label"], "Discard");
+    // The key or the button? Quotes say which; without them it is not
+    // guessed.
+    let trash = screen("A", vec![element(0, "button", "Delete")]);
+    assert!(translated(&trash, "press Delete").starts_with(UNREAD));
+    let button = &actions(&trash, "press \"Delete\"")[0];
+    assert_eq!(button["target"], json!({"ref": "s7:0", "label": "Delete"}));
+    // A sentence is no step, whatever it begins with.
+    for prose in [
+        "Select the message and press Send",
+        "Type the message, then send it",
+        "click Send",
+        "click on it",
+        "open the settings",
+        "Go to the next page",
+        "Set the subject",
+        "press 3 \"Send\" and wait for \"Sent\"",
+        "type \"Anna\" and press Return",
+        "Wait until the page has loaded, then go on",
+        "I will click 3",
+    ] {
+        assert!(translated(&s, prose).starts_with(UNREAD), "{prose:?}");
+    }
+}
+
+#[test]
 fn done_and_ask_end_the_reply() {
     let s = mail();
     assert_eq!(
