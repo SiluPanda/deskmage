@@ -112,15 +112,19 @@ fn the_prompt_is_the_one_the_model_was_trained_on() {
     assert!(cases.len() >= 30);
     for c in cases {
         let s = |v: &Value| v.as_str().map(str::to_string);
-        let elements = c["elements"].as_array().unwrap().iter().enumerate();
-        let elements = elements.map(|(i, e)| Element {
-            value: s(&e[2]),
-            focused: e[3].as_bool().unwrap(),
-            enabled: e[4].as_bool().unwrap(),
-            secure: e[5].as_bool().unwrap(),
-            parent: e[6].as_u64().map(|p| u32::try_from(p).unwrap()),
-            selected: e[7].as_bool().unwrap(),
-            ..element(i, e[0].as_str().unwrap(), e[1].as_str().unwrap())
+        // None: nothing could be read.
+        let elements = c["elements"].as_array().map(|all| {
+            let all = all.iter().enumerate();
+            all.map(|(i, e)| Element {
+                value: s(&e[2]),
+                focused: e[3].as_bool().unwrap(),
+                enabled: e[4].as_bool().unwrap(),
+                secure: e[5].as_bool().unwrap(),
+                parent: e[6].as_u64().map(|p| u32::try_from(p).unwrap()),
+                selected: e[7].as_bool().unwrap(),
+                ..element(i, e[0].as_str().unwrap(), e[1].as_str().unwrap())
+            })
+            .collect()
         });
         let app = AppContext {
             name: s(&c["app"]).unwrap(),
@@ -137,11 +141,13 @@ fn the_prompt_is_the_one_the_model_was_trained_on() {
                 .map(|d| did(d[0].as_str().unwrap(), d[1].as_str(), &installed))
                 .collect(),
             hint: s(&c["hint"]),
-            screen: Some(Arc::new(Snapshot {
-                generation: 7,
-                apps: vec![(ElementSource::Ax, app)],
-                elements: elements.collect(),
-            })),
+            screen: elements.map(|elements| {
+                Arc::new(Snapshot {
+                    generation: 7,
+                    apps: vec![(ElementSource::Ax, app)],
+                    elements,
+                })
+            }),
         };
         let text = user_text(&view, c["os"].as_str().unwrap());
         assert_eq!(text, c["text"].as_str().unwrap(), "{}", c["name"]);

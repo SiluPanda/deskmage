@@ -211,27 +211,43 @@ fn upward(elements: &[Element], i: usize) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
-/// The dialog open inside the window in front, which `title` names: it
-/// takes every click until it is closed, so nothing around it can be used.
-/// A web page's is not one: many of those only lie beside the text.
-fn open_dialog(elements: &[Element], title: &str) -> Option<usize> {
+/// The outermost element around `i` that is not the app itself.
+fn outermost(elements: &[Element], i: usize) -> usize {
+    upward(elements, i)
+        .filter(|&a| elements[a].role != Role::Application)
+        .last()
+        .unwrap_or(i)
+}
+
+/// The app's windows, and the one in front: the one `title` names, or that
+/// has the keyboard, or the first.
+fn windows(elements: &[Element], title: &str) -> (Vec<usize>, Option<usize>) {
+    let all: Vec<usize> = (0..elements.len())
+        .filter(|&i| {
+            elements[i].source == ElementSource::Ax
+                && matches!(elements[i].role, Role::Window | Role::Dialog)
+                && outermost(elements, i) == i
+        })
+        .collect();
+    let mut named: Vec<usize> = all.clone();
+    named.retain(|&i| !title.is_empty() && elements[i].label == title);
+    if named.is_empty() {
+        named.clone_from(&all);
+    }
+    let has_keyboard = (0..elements.len())
+        .filter(|&i| elements[i].focused)
+        .map(|i| outermost(elements, i))
+        .find(|w| named.contains(w));
+    let front = has_keyboard.or_else(|| named.first().copied());
+    (all, front)
+}
+
+/// The dialog open inside the window in front: it takes every click until
+/// it is closed, so nothing around it can be used. A web page's is not one:
+/// many of those only lie beside the text.
+fn open_dialog(elements: &[Element], front: Option<usize>) -> Option<usize> {
+    let front = front?;
     let native = |i: usize| elements[i].source == ElementSource::Ax;
-    let outermost = |i| {
-        upward(elements, i)
-            .filter(|&a| elements[a].role != Role::Application)
-            .last()
-    };
-    let window = |i: usize| {
-        native(i)
-            && matches!(elements[i].role, Role::Window | Role::Dialog)
-            && outermost(i) == Some(i)
-    };
-    let mut windows = (0..elements.len()).filter(|&i| window(i));
-    let first = windows.next()?;
-    let front = std::iter::once(first)
-        .chain(windows)
-        .find(|&i| !title.is_empty() && elements[i].label == title)
-        .unwrap_or(first);
     let in_page = |i| upward(elements, i).any(|a| elements[a].role == Role::WebArea);
     let usable = |d: usize| {
         (d + 1..elements.len()).any(|i| {
@@ -243,25 +259,35 @@ fn open_dialog(elements: &[Element], title: &str) -> Option<usize> {
         elements[i].role == Role::Dialog
             && i != front
             && native(i)
-            && outermost(i) == Some(front)
+            && outermost(elements, i) == front
             && !in_page(i)
             && usable(i)
     })
 }
 
-/// The elements, one per line under their index. Elements that say nothing
-/// or lie behind a dialog are left out; past the limits, those least likely
-/// to matter for `task` are too, and a last line says how many. `title` is
-/// that of the window in front.
+/// The elements, one per line under their index. Of windows that are not in
+/// front only the title is told (of nameless ones everything: they may be
+/// menus). Elements that say nothing or lie behind a dialog are left out;
+/// past the limits, those least likely to matter for `task` are too, and a
+/// last line says how many. `title` is that of the window in front.
 fn screen_lines(elements: &[Element], task: &str, title: &str) -> Vec<String> {
     let want = words(task);
-    let dialog = open_dialog(elements, title);
+    let (windows, front) = windows(elements, title);
+    let dialog = open_dialog(elements, front);
     let around: HashSet<usize> = dialog
         .into_iter()
         .flat_map(|d| upward(elements, d))
         .collect();
+    let front_takes_all = front.is_some_and(|f| elements[f].role == Role::Dialog);
     let behind = |i: usize| {
-        dialog.is_some_and(|d| !around.contains(&i) && !upward(elements, i).any(|a| a == d))
+        if dialog.is_some_and(|d| !around.contains(&i) && !upward(elements, i).any(|a| a == d)) {
+            return true;
+        }
+        let w = outermost(elements, i);
+        Some(w) != front
+            && windows.contains(&w)
+            && !elements[w].label.trim().is_empty()
+            && (i != w || front_takes_all)
     };
     let labels: Vec<String> = elements
         .iter()
@@ -285,6 +311,18 @@ fn screen_lines(elements: &[Element], task: &str, title: &str) -> Vec<String> {
             .filter(|v| e.role != Role::StaticText || one_line(v, MAX_TEXT) != label)
             .map(|v| clean(v, MAX_TEXT));
         let blank = value.as_deref().is_none_or(|v| v.trim().is_empty());
+        // A file's name is a field in its row, where it can be renamed.
+        let repeats = e.role == Role::TextField
+            && label.is_empty()
+            && !blank
+            && !e.focused
+            && upward(elements, i).skip(1).any(|a| {
+                matches!(elements[a].role, Role::Row | Role::Cell)
+                    && Some(&labels[a]) == value.as_deref().map(|v| one_line(v, MAX_TEXT)).as_ref()
+            });
+        if repeats {
+            continue;
+        }
         if label.is_empty() && blank && !(act && (e.enabled || e.focused)) {
             continue;
         }
@@ -426,11 +464,14 @@ pub fn user_text(view: &TaskView, os: &str) -> String {
         out.push(' ');
         out.push_str(&cut(u, MAX_URL));
     }
-    if let Some(s) = &view.screen {
-        for l in screen_lines(&s.elements, &task, title) {
-            out.push('\n');
-            out.push_str(&l);
-        }
+    let lines = match &view.screen {
+        Some(s) => screen_lines(&s.elements, &task, title),
+        // No window has the keyboard, or its app does not answer.
+        None => vec!["(nothing could be read)".into()],
+    };
+    for l in lines {
+        out.push('\n');
+        out.push_str(&l);
     }
     out
 }

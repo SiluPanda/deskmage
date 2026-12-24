@@ -170,6 +170,8 @@ pub fn role_of(atspi: u32, states: States) -> Role {
     use role::*;
     match atspi {
         APPLICATION => Role::Application,
+        // GTK 4's dialogs are windows that say they are modal.
+        FRAME | WINDOW if states.has(state::MODAL) => Role::Dialog,
         FRAME | WINDOW => Role::Window,
         DIALOG | ALERT | FILE_CHOOSER | COLOR_CHOOSER | FONT_CHOOSER => Role::Dialog,
         BUTTON | TOGGLE_BUTTON => Role::Button,

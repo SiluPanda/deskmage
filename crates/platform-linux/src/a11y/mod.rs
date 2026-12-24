@@ -289,6 +289,70 @@ fn names_from_text(r: u32) -> bool {
     )
 }
 
+/// How deep and how far a name is looked for.
+const NAME_DEPTH: u32 = 6;
+const NAME_OBJECTS: usize = 64;
+
+/// Whether an object without a name goes by the text in it: what a list is
+/// made of, and buttons. A person knows them by nothing else.
+fn goes_by_its_text(n: &NodeInfo) -> bool {
+    n.name.trim().is_empty()
+        && matches!(
+            n.role,
+            role::LIST_ITEM
+                | role::TREE_ITEM
+                | role::TABLE_ROW
+                | role::TABLE_CELL
+                | role::BUTTON
+                | role::TOGGLE_BUTTON
+                | role::PUSH_BUTTON_MENU
+                | role::RADIO_BUTTON
+                | role::LINK
+        )
+}
+
+/// The text in `nodes[of]`, for a name: the first that is more than the
+/// initials in somebody's picture, else the first. (What is in a node
+/// follows it.)
+fn text_inside(nodes: &[Walked], of: usize) -> Option<&str> {
+    let mut depth = vec![0u32; 1];
+    let mut first = None;
+    for (at, n) in nodes.iter().enumerate().skip(of + 1) {
+        let Some(up) = n
+            .parent
+            .and_then(|p| (p as usize).checked_sub(of))
+            .and_then(|p| depth.get(p).copied())
+        else {
+            break;
+        };
+        depth.push(up + 1);
+        debug_assert_eq!(depth.len(), at - of + 1);
+        let text = n.info.name.trim();
+        if up >= NAME_DEPTH
+            || text.is_empty()
+            || roles::role_of(n.info.role, n.info.states) != Role::StaticText
+        {
+            continue;
+        }
+        if text.chars().count() > 2 {
+            return Some(text);
+        }
+        first = first.or(Some(text));
+    }
+    first
+}
+
+/// Names what [`goes_by_its_text`], in a whole walk.
+fn name_by_text(nodes: &mut [Walked]) {
+    for i in 0..nodes.len() {
+        if goes_by_its_text(&nodes[i].info)
+            && let Some(name) = text_inside(nodes, i).map(str::to_string)
+        {
+            nodes[i].info.name = name;
+        }
+    }
+}
+
 /// What a menu is made of: selected there is what the pointer is on.
 fn in_menu(r: u32) -> bool {
     matches!(
@@ -1397,6 +1461,13 @@ impl Inner {
                 .filter(|n| !n.is_empty())
         });
         let mut info = info?;
+        if goes_by_its_text(&info) {
+            // The rule of a snapshot, so that the names agree.
+            let inside = walk(conn, obj.clone(), NAME_DEPTH, NAME_OBJECTS, true, gtk4).await;
+            if let Some(name) = inside.ok().as_deref().and_then(|w| text_inside(w, 0)) {
+                info.name = name.to_string();
+            }
+        }
         if gtk4 && let Some(r) = info.extents {
             info.extents = self.on_screen(conn, &a, obj, r).await;
         }
@@ -1452,6 +1523,7 @@ impl Inner {
         let (_, mut holders) = self.place(&conn, &a, &mut walked).await;
         holders.resize(walked.len(), None);
         layout::unwrap_buttons(&mut walked);
+        name_by_text(&mut walked);
         let title = active.or_else(|| {
             walked
                 .iter()

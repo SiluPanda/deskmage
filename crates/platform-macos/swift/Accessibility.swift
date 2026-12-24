@@ -171,17 +171,23 @@ private let inheritsTextLabel: Set<String> = [
     "AXRow", "AXCell", "AXButton", "AXRadioButton", "AXMenuButton", "AXLink",
 ]
 
-/// The first static-text label below `el`, depth-first — the same rule the
-/// snapshot applies, so live reads and snapshots agree.
-private func descendantText(_ el: AXUIElement) -> String? {
+/// Those of them that a text field names too: a file's name, or a
+/// reminder's title, is one in its row, for changing it there.
+private let namedByField: Set<String> = ["AXRow", "AXCell"]
+
+/// The first text below `el`, which has the role `role`, depth-first — the
+/// same rule the snapshot applies, so live reads and snapshots agree.
+private func descendantText(_ el: AXUIElement, role: String) -> String? {
     var stack: [(AXUIElement, Int)] = asElements(copyAttr(el, "AXChildren")).reversed().map { ($0, 1) }
     var visited = 0
     while let (e, depth) = stack.popLast(), visited < 64 {
         visited += 1
-        let (v, err) = copyMany(e, ["AXRole", "AXValue", "AXTitle", "AXChildren"])
+        let (v, err) = copyMany(e, ["AXRole", "AXSubrole", "AXTitle", "AXChildren"])
         guard err == .success else { continue }
-        if asString(v[0]) == "AXStaticText",
-            let t = nonEmpty(asString(v[1])) ?? nonEmpty(asString(v[2]))
+        let at = asString(v[0])
+        let field = at == "AXTextField" && asString(v[1]) != "AXSecureTextField" && namedByField.contains(role)
+        if at == "AXStaticText" || field,
+            let t = nonEmpty(asString(copyAttr(e, "AXValue"))) ?? (field ? nil : nonEmpty(asString(v[2])))
         {
             return clip(t, maxLabelChars)
         }
@@ -589,6 +595,12 @@ private func walk(_ windows: [AXUIElement], _ scope: WalkScope) -> Walk {
                 out.records[i].info.label = below.label
                 break
             }
+            if below.role == "AXTextField", !below.secure, namedByField.contains(out.records[i].info.role),
+                let name = nonEmpty(below.value)
+            {
+                out.records[i].info.label = clip(name, maxLabelChars)
+                break
+            }
             j += 1
         }
     }
@@ -601,7 +613,7 @@ private func writeLive(
     _ w: inout JSONWriter, handle: UInt64, element: AXUIElement, info: Info, pid: pid_t
 ) {
     var info = info
-    if info.label.isEmpty, inheritsTextLabel.contains(info.role), let t = descendantText(element) {
+    if info.label.isEmpty, inheritsTextLabel.contains(info.role), let t = descendantText(element, role: info.role) {
         info.label = t
     }
     writeElement(&w, handle: handle, element: element, info: info, parent: nil)

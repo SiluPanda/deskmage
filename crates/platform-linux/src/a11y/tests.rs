@@ -217,6 +217,76 @@ async fn a_snapshot_walks_the_active_app_and_reads_what_a_person_sees() {
 }
 
 #[tokio::test]
+async fn rows_and_buttons_without_a_name_go_by_the_text_in_them() {
+    let desk = desktop();
+    {
+        let mut d = desk.lock().unwrap();
+        let mut n = 40;
+        // Each: the object, and the texts in it, one level further down.
+        let mut add = |role: u32, name: &str, texts: &[(u32, &str)]| {
+            let own = n;
+            d.add(
+                APP,
+                &p(own),
+                &p(2),
+                Node::new(role, name)
+                    .at(180, 340 + own as i32, 200, 24)
+                    .actions(&["click"]),
+            );
+            d.add(APP, &p(own + 1), &p(own), Node::new(role::FILLER, ""));
+            for (i, (role, text)) in (own + 2..).zip(texts) {
+                d.add(APP, &p(i), &p(own + 1), Node::new(*role, text));
+            }
+            n += 10;
+            own
+        };
+        // A picture with initials in it comes before the name.
+        add(
+            role::LIST_ITEM,
+            "",
+            &[(role::LABEL, "AS"), (role::LABEL, "Anna Silva")],
+        );
+        add(role::BUTTON, "", &[(role::LABEL, "Delete all")]);
+        add(role::TABLE_CELL, "", &[(role::LABEL, "7")]);
+        add(role::LIST_ITEM, "Tom", &[(role::LABEL, "Not me")]);
+        add(
+            role::LIST_ITEM,
+            "",
+            &[(role::ENTRY, "A field"), (role::LABEL, "")],
+        );
+        add(role::FILLER, "", &[(role::LABEL, "In a group")]);
+    }
+    let (ax, _server) = backend(&desk, None);
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let named = |r: Role| -> Vec<&str> {
+        let e = s.elements.iter().filter(|e| e.role == r);
+        e.map(|e| e.label.as_str()).collect()
+    };
+    assert_eq!(named(Role::Row), ["Anna Silva", "Tom", ""]);
+    assert_eq!(named(Role::Cell), ["7"]);
+    assert!(named(Role::Button).contains(&"Delete all"));
+    assert!(!named(Role::Group).contains(&"In a group"));
+    // Read again before a step, each has the same name.
+    for e in &s.elements {
+        let live = ax.read_live(e.handle).await.unwrap();
+        assert_eq!(live.label, e.label);
+    }
+}
+
+#[tokio::test]
+async fn a_window_that_takes_every_click_is_a_dialog() {
+    let desk = desktop();
+    desk.lock()
+        .unwrap()
+        .node(APP, &p(1))
+        .states
+        .push(state::MODAL);
+    let (ax, _server) = backend(&desk, None);
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    assert_eq!(find(s, "Sign in — Demo").role, Role::Dialog);
+}
+
+#[tokio::test]
 async fn a_password_field_is_secure_and_its_text_is_never_read() {
     let desk = desktop();
     let (ax, _server) = backend(&desk, None);
