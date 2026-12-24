@@ -100,6 +100,7 @@ struct Node {
     secure: bool,
     offscreen: bool,
     pid: i32,
+    class: String,
 }
 
 /// The identity, process and window of an element whose cache has them.
@@ -153,7 +154,12 @@ fn read_cached(el: &IUIAutomationElement) -> Node {
             identity: identity.unwrap_or(0),
             control_type,
             role,
-            name: el.CachedName().map(|b| text(&b)).unwrap_or_default(),
+            name: el
+                .CachedName()
+                .map(|b| text(&b))
+                .ok()
+                .filter(|_| !uia::holds_a_popup(&class))
+                .unwrap_or_default(),
             frame: el
                 .CachedBoundingRectangle()
                 .map(rect_of)
@@ -164,6 +170,7 @@ fn read_cached(el: &IUIAutomationElement) -> Node {
             secure,
             offscreen: flag(el.CachedIsOffscreen()),
             pid: pid.unwrap_or(0),
+            class,
         }
     }
 }
@@ -556,6 +563,8 @@ impl Uia {
         }
         let max_depth = scope.max_depth.unwrap_or(MAX_DEPTH);
         let mut elements: Vec<RawElement> = Vec::new();
+        // Where each element is in there, by its identity.
+        let mut seen: HashMap<u64, u32> = HashMap::new();
         let mut stack: Vec<(IUIAutomationElement, Option<u32>, u32)> =
             windows.iter().rev().map(|w| (w.clone(), None, 0)).collect();
         while let Some((el, parent, depth)) = stack.pop() {
@@ -563,10 +572,41 @@ impl Uia {
                 break;
             }
             let n = read_cached(&el);
-            if scope.visible_only && parent.is_some() && n.offscreen {
-                continue;
+            let kids = cached_children(&el);
+            if parent.is_some() {
+                let tell = match scope.visible_only {
+                    true => uia::tells(n.offscreen, &n.frame),
+                    false => uia::Tell::All,
+                };
+                match tell {
+                    uia::Tell::All => {}
+                    uia::Tell::Inside if depth < max_depth => {
+                        let inside = kids.into_iter().rev();
+                        stack.extend(inside.map(|kid| (kid, parent, depth + 1)));
+                        continue;
+                    }
+                    uia::Tell::Inside | uia::Tell::Nothing => continue,
+                }
+                // A menu's second part is told in both of its pop-ups.
+                let again = seen.get(&n.identity).map(|i| &elements[*i as usize]);
+                if again.is_some_and(|e| e.label == n.name && e.frame == n.frame) {
+                    continue;
+                }
+                if n.class == uia::POPUP {
+                    let inside: Vec<Node> = kids.iter().map(read_cached).collect();
+                    let inside: Vec<(i32, &str)> = inside
+                        .iter()
+                        .map(|k| (k.control_type, k.name.as_str()))
+                        .collect();
+                    if uia::is_a_key_tip(&inside) {
+                        continue;
+                    }
+                }
             }
             let idx = elements.len() as u32;
+            if n.identity != 0 {
+                seen.insert(n.identity, idx);
+            }
             let handle = self.keep(n.identity, &el);
             elements.push(RawElement {
                 handle,
@@ -586,7 +626,7 @@ impl Uia {
                 parent,
             });
             if depth < max_depth {
-                for kid in cached_children(&el).into_iter().rev() {
+                for kid in kids.into_iter().rev() {
                     stack.push((kid, Some(idx), depth + 1));
                 }
             }
@@ -750,13 +790,27 @@ impl Uia {
     }
 
     fn show_menu(&self, el: &IUIAutomationElement) -> PlatformResult<()> {
-        let el: IUIAutomationElement3 = el.cast().map_err(|_| {
+        let with_a_menu: IUIAutomationElement3 = el.cast().map_err(|_| {
             PlatformError::unsupported(
                 "menu: this Windows shows no element's menu; it is right-clicked in drive mode",
             )
         })?;
-        // SAFETY: a call on a live element.
-        unsafe { el.ShowContextMenu() }.map_err(err("menu"))
+        let (kind, framework) = toolkit(el);
+        // SAFETY: calls on a live element and its pattern.
+        unsafe {
+            // A right-click selects a file that is not selected. Asked for its
+            // menu, File Explorer adds it to those that are, and "Delete"
+            // would be for all of them.
+            if uia::a_click_selects(kind, &framework)
+                && let Some(p) =
+                    pattern_of::<IUIAutomationSelectionItemPattern>(el, pattern::SELECTION_ITEM)
+                && !p.CurrentIsSelected().is_ok_and(|s| s.as_bool())
+            {
+                p.Select().map_err(err("select it for its menu"))?;
+            }
+            with_a_menu.ShowContextMenu()
+        }
+        .map_err(err("menu"))
     }
 
     fn scroll(&self, el: &IUIAutomationElement, dx: i32, dy: i32) -> PlatformResult<()> {

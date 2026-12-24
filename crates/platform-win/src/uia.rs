@@ -8,6 +8,7 @@
 //! text is never requested from the app.
 
 use deskmage_core::events::AxNotification;
+use deskmage_core::geometry::Rect;
 use deskmage_core::platform::PlatformError;
 use deskmage_core::snapshot::Role;
 
@@ -365,6 +366,43 @@ pub fn has_default_action(framework: &str) -> bool {
     !matches!(framework, "XAML" | "DirectUI")
 }
 
+/// What a snapshot of what is on the screen tells of an element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tell {
+    /// It and what is in it.
+    All,
+    /// What is in it: it has no place of its own.
+    Inside,
+    Nothing,
+}
+
+/// Newer toolkits say that a menu's pop-up is off the screen, and give it no
+/// frame, while its commands are there to be clicked. What is scrolled away
+/// or covered has a frame, or its parts say the same.
+pub fn tells(offscreen: bool, frame: &Rect) -> Tell {
+    match (offscreen, frame.w <= 0.0 || frame.h <= 0.0) {
+        (false, _) => Tell::All,
+        (true, true) => Tell::Inside,
+        (true, false) => Tell::Nothing,
+    }
+}
+
+/// The window that holds a pop-up of a newer toolkit. "PopupHost", which it
+/// calls itself, is no name for anybody.
+pub fn holds_a_popup(class: &str) -> bool {
+    class == "Microsoft.UI.Content.PopupWindowSiteBridge"
+}
+
+/// The class of the pop-up in there.
+pub const POPUP: &str = "Popup";
+
+/// Is a pop-up one of the letters that show, beside the commands of a menu
+/// opened without a mouse, which key presses them? `inside` is what is in it:
+/// each part's control type and name.
+pub fn is_a_key_tip(inside: &[(i32, &str)]) -> bool {
+    matches!(inside, [(control::TEXT, key)] if (1..=3).contains(&key.chars().count()))
+}
+
 /// Is this the class of the folder tree beside a list of files, in File
 /// Explorer and in Open and Save dialogs, or of what holds it? "Select" only
 /// marks a folder there; it opens on a click.
@@ -640,6 +678,32 @@ mod tests {
                 "{p}"
             );
         }
+    }
+
+    /// The menu of a file in File Explorer (Windows 11, Server 2025).
+    #[test]
+    fn the_commands_of_a_menu_are_told_and_its_key_tips_are_not() {
+        let place = Rect::new(350.0, 368.0, 316.0, 32.0);
+        let none = Rect::default();
+        assert_eq!(tells(true, &none), Tell::Inside, "the pop-up");
+        assert_eq!(tells(false, &place), Tell::All, "a command");
+        assert_eq!(tells(false, &none), Tell::All);
+        assert_eq!(tells(true, &place), Tell::Nothing, "scrolled away");
+
+        use control::{MENU_ITEM, TEXT};
+        for (inside, is) in [
+            (&[(TEXT, "W")][..], true),
+            (&[(TEXT, "R1")], true),
+            (&[(TEXT, "Saved to Documents")], false),
+            (&[(TEXT, "")], false),
+            (&[(MENU_ITEM, "Cut")], false),
+            (&[(TEXT, "A"), (TEXT, "B")], false),
+            (&[], false),
+        ] {
+            assert_eq!(is_a_key_tip(inside), is, "{inside:?}");
+        }
+        assert!(holds_a_popup("Microsoft.UI.Content.PopupWindowSiteBridge"));
+        assert!(!holds_a_popup("CabinetWClass"));
     }
 
     #[test]
