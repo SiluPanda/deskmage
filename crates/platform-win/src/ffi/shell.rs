@@ -5,21 +5,31 @@
 
 use deskmage_core::platform::{PlatformError, PlatformResult};
 use deskmage_core::snapshot::AppContext;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
-use windows::Win32::System::Threading::{GetProcessId, WaitForInputIdle, WaitForSingleObject};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::System::Threading::{
+    GetCurrentThreadId, GetProcessId, WaitForInputIdle, WaitForSingleObject,
+};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Shell::{
     SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
     ShellExecuteExW,
 };
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetForegroundWindow, GetMessageW, KillTimer, MSG,
+    PostThreadMessageW, SW_SHOWNORMAL, SetTimer, WINEVENT_OUTOFCONTEXT, WM_APP, WM_TIMER,
+};
 use windows::core::{HSTRING, PCWSTR, w};
 
 use super::com::Com;
 use super::system;
-use crate::apps;
+use crate::{apps, uia};
 
 /// How long a launched app has to become ready for input, ms.
 const SETTLE_MS: u32 = 10_000;
+
+/// How long an app that was running already has to bring a window to the
+/// front, ms. It takes a fraction of a second, or it was in front before.
+const FRONT_MS: u32 = 3_000;
 
 /// Open an app by name: its Start menu shortcut, or what Windows finds by
 /// that name.
@@ -83,6 +93,8 @@ fn launch_app(name: &str) -> PlatformResult<AppContext> {
     let target = apps::best_shortcut(name, &start_menu())
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| name.to_string());
+    // SAFETY: a plain query.
+    let before = unsafe { GetForegroundWindow() };
     let launched = shell_execute(&target).map_err(|e| match e {
         PlatformError::NotFound(_) => PlatformError::NotFound(format!("no app named {name:?}")),
         e => e,
@@ -99,15 +111,74 @@ fn launch_app(name: &str) -> PlatformResult<AppContext> {
         }
     });
     // A single-instance app hands over to its copy already running and the
-    // launched process ends: the app is then whatever came forward.
+    // launched process ends: the app is then whatever comes forward.
     let pid = pid
         .filter(|p| system::has_visible_window(*p))
+        .or_else(|| comes_to_front(before))
         .or_else(system::foreground_pid)
         .ok_or_else(|| PlatformError::Backend(format!("{name:?} opened no window")))?;
     let title = (system::foreground_pid() == Some(pid))
         .then(system::foreground_title)
         .flatten();
     Ok(system::app_context(pid, title))
+}
+
+/// The app whose window comes to the front in place of `before`: Windows
+/// says when that changes. None when it does not in [`FRONT_MS`].
+fn comes_to_front(before: HWND) -> Option<i32> {
+    unsafe extern "system" fn changed(
+        _: HWINEVENTHOOK,
+        _: u32,
+        _: HWND,
+        _: i32,
+        _: i32,
+        _: u32,
+        _: u32,
+    ) {
+        // SAFETY: a message without data to this thread, which called this
+        // while it waited for messages.
+        let _ = unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_APP, WPARAM(0), LPARAM(0)) };
+    }
+    // SAFETY: the hook and the timer belong to this thread, whose messages
+    // are read here, and both are gone before this returns; `msg` is valid
+    // for the calls that fill and read it; the rest are plain queries.
+    unsafe {
+        let hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(changed),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
+        let timer = SetTimer(None, 0, FRONT_MS, None);
+        let mut msg = MSG::default();
+        // Without a timer nothing would end the wait.
+        let found = loop {
+            let front = GetForegroundWindow();
+            if front != before
+                && !front.is_invalid()
+                && !uia::is_the_shells(&system::class_name(front))
+            {
+                break system::window_pid(front);
+            }
+            if timer == 0
+                || GetMessageW(&mut msg, None, 0, 0).0 <= 0
+                || (msg.message == WM_TIMER && msg.wParam.0 == timer)
+            {
+                break None;
+            }
+            DispatchMessageW(&msg);
+        };
+        if timer != 0 {
+            let _ = KillTimer(None, timer);
+        }
+        if !hook.is_invalid() {
+            let _ = UnhookWinEvent(hook);
+        }
+        found
+    }
 }
 
 /// `ShellExecuteEx` with the "open" verb, no error dialogs; the process's

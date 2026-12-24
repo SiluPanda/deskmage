@@ -351,6 +351,38 @@ pub fn structure_notification(change: i32) -> AxNotification {
     }
 }
 
+/// Is it a file, or another item of a classic list? A click only selects
+/// those, while "invoke" opens them, as a double-click does.
+pub fn a_click_selects(control_type: i32, framework: &str) -> bool {
+    matches!(control_type, control::LIST_ITEM | control::DATA_ITEM)
+        && matches!(framework, "DirectUI" | "Win32")
+}
+
+/// Does a default action do anything there? It is of the older
+/// accessibility interface (MSAA). Newer toolkits have it answer "done" and
+/// do nothing.
+pub fn has_default_action(framework: &str) -> bool {
+    !matches!(framework, "XAML" | "DirectUI")
+}
+
+/// The class of the folder tree beside a list of files, in File Explorer and
+/// in Open and Save dialogs. "Select" only marks a folder there; it opens on
+/// a click.
+pub const FOLDER_TREE: &str = "NamespaceTreeControl";
+
+/// Windows of the desktop itself: none of them is an app that was opened.
+pub fn is_the_shells(class: &str) -> bool {
+    matches!(
+        class,
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Progman"
+            | "WorkerW"
+            | "ForegroundStaging"
+            | "XamlExplorerHostIslandWindow"
+    )
+}
+
 /// The notification for an automation event.
 pub fn event_notification(id: i32) -> AxNotification {
     use event::*;
@@ -363,7 +395,7 @@ pub fn event_notification(id: i32) -> AxNotification {
         TEXT_SELECTION_CHANGED => AxNotification::SelectedTextChanged,
         ELEMENT_SELECTED | SELECTION_INVALIDATED => AxNotification::SelectedChildrenChanged,
         LAYOUT_INVALIDATED | ASYNC_CONTENT_LOADED => AxNotification::LayoutChanged,
-        INVOKED => AxNotification::Other("invoked".into()),
+        INVOKED => AxNotification::Pressed,
         other => AxNotification::Other(format!("uia_event_{other}")),
     }
 }
@@ -585,6 +617,7 @@ mod tests {
             event_notification(event::TEXT_CHANGED),
             AxNotification::ValueChanged
         );
+        assert_eq!(event_notification(event::INVOKED), AxNotification::Pressed);
         for e in event::WATCHED {
             assert!(
                 !matches!(event_notification(e), AxNotification::Other(ref s) if s.starts_with("uia_event")),
@@ -605,5 +638,21 @@ mod tests {
                 "{p}"
             );
         }
+    }
+
+    #[test]
+    fn a_press_does_to_a_file_what_a_click_does() {
+        // File Explorer's files, and the icons on the desktop.
+        assert!(a_click_selects(control::LIST_ITEM, "DirectUI"));
+        assert!(a_click_selects(control::LIST_ITEM, "Win32"));
+        // A button there is pressed, and other toolkits' items know what a
+        // click does to them.
+        assert!(!a_click_selects(control::BUTTON, "DirectUI"));
+        assert!(!a_click_selects(control::LIST_ITEM, "XAML"));
+        // The tiles on File Explorer's start page name a default action, and
+        // it does nothing.
+        assert!(!has_default_action("XAML"));
+        assert!(has_default_action("Win32") && has_default_action(""));
+        assert!(is_the_shells("Shell_TrayWnd") && !is_the_shells("CabinetWClass"));
     }
 }

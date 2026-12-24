@@ -19,6 +19,8 @@
 #![allow(unsafe_code)]
 
 use std::collections::HashMap;
+use std::ffi::c_void;
+use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
@@ -44,19 +46,18 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationExpandCollapsePattern, IUIAutomationFocusChangedEventHandler,
     IUIAutomationFocusChangedEventHandler_Impl, IUIAutomationInvokePattern,
     IUIAutomationLegacyIAccessiblePattern, IUIAutomationPropertyChangedEventHandler,
-    IUIAutomationPropertyChangedEventHandler_Impl, IUIAutomationScrollPattern,
-    IUIAutomationSelectionItemPattern, IUIAutomationStructureChangedEventHandler,
-    IUIAutomationStructureChangedEventHandler_Impl, IUIAutomationTogglePattern,
-    IUIAutomationTreeWalker, IUIAutomationValuePattern, StructureChangeType, TreeScope,
-    TreeScope_Children, TreeScope_Descendants, TreeScope_Element, TreeScope_Subtree, UIA_EVENT_ID,
-    UIA_PATTERN_ID, UIA_PROPERTY_ID,
+    IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern,
+    IUIAutomationStructureChangedEventHandler, IUIAutomationStructureChangedEventHandler_Impl,
+    IUIAutomationTogglePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
+    StructureChangeType, TreeScope, TreeScope_Children, TreeScope_Descendants, TreeScope_Element,
+    TreeScope_Subtree, UIA_EVENT_ID, UIA_PATTERN_ID, UIA_PROPERTY_ID,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DC_HASDEFID, DM_GETDEFID, GA_ROOT, GetAncestor, GetClassNameW, GetDlgItem, GetForegroundWindow,
     IsIconic, SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageTimeoutW, SetForegroundWindow, ShowWindow,
 };
 use windows::core::{BSTR, Interface};
-use windows_core::{ComObject, Ref};
+use windows_core::{ComObject, HRESULT, IUnknown, Ref};
 
 use super::com::{Com, i32_array, text, variant_i32s};
 use super::system;
@@ -184,6 +185,17 @@ fn pattern_of<T: Interface>(el: &IUIAutomationElement, id: i32) -> Option<T> {
     unsafe { el.GetCurrentPatternAs::<T>(UIA_PATTERN_ID(id)).ok() }
 }
 
+/// What it is (a control type), and the toolkit that made it.
+fn toolkit(el: &IUIAutomationElement) -> (i32, String) {
+    // SAFETY: getters on a live element.
+    unsafe {
+        (
+            el.CurrentControlType().map_or(0, |c| c.0),
+            el.CurrentFrameworkId().map_or(String::new(), |f| text(&f)),
+        )
+    }
+}
+
 /// Is this a field to type into?
 fn typed_into(el: &IUIAutomationElement) -> bool {
     // SAFETY: a getter on a live element.
@@ -216,12 +228,25 @@ fn cache_request(
     }
 }
 
+/// `IUIAutomationPropertyChangedEventHandler`, with the new value as what it
+/// is: its sender's, who frees it. The `windows` crate's own handler takes it
+/// by value and frees it too, and a text freed twice ends the program.
+#[windows_core::interface("40cd37d4-c756-4b0c-8c6f-bddfeeb13b50")]
+unsafe trait IPropertyChanged: IUnknown {
+    fn property_changed(
+        &self,
+        sender: *mut c_void,
+        property: i32,
+        value: ManuallyDrop<VARIANT>,
+    ) -> HRESULT;
+}
+
 /// The handler object of one subscription: every event interface on one
 /// COM object, which UI Automation calls on threads of its own.
 #[windows_core::implement(
     IUIAutomationEventHandler,
     IUIAutomationFocusChangedEventHandler,
-    IUIAutomationPropertyChangedEventHandler,
+    IPropertyChanged,
     IUIAutomationStructureChangedEventHandler
 )]
 struct Events {
@@ -292,19 +317,21 @@ impl IUIAutomationEventHandler_Impl for Events_Impl {
     }
 }
 
-impl IUIAutomationPropertyChangedEventHandler_Impl for Events_Impl {
-    fn HandlePropertyChangedEvent(
+impl IPropertyChanged_Impl for Events_Impl {
+    unsafe fn property_changed(
         &self,
-        sender: Ref<IUIAutomationElement>,
-        propertyid: UIA_PROPERTY_ID,
+        sender: *mut c_void,
+        property: i32,
         // Never read: it may be a password field's text.
-        _newvalue: &VARIANT,
-    ) -> windows_core::Result<()> {
-        if let Some(el) = sender.as_ref() {
+        _value: ManuallyDrop<VARIANT>,
+    ) -> HRESULT {
+        // SAFETY: UI Automation passes null or an element that lives for the
+        // duration of the call.
+        if let Some(el) = unsafe { IUIAutomationElement::from_raw_borrowed(&sender) } {
             let (identity, pid, _) = ids(el);
-            self.notify(uia::property_notification(propertyid.0), identity, pid);
+            self.notify(uia::property_notification(property), identity, pid);
         }
-        Ok(())
+        HRESULT(0)
     }
 }
 
@@ -621,8 +648,26 @@ impl Uia {
 
     fn press(&self, el: &IUIAutomationElement) -> PlatformResult<()> {
         let e = err("press");
+        let (kind, framework) = toolkit(el);
+        if kind == control::TREE_ITEM && self.is_a_folder_tree(el) {
+            return Err(PlatformError::unsupported(
+                "press: a folder in this tree opens on a click only, so it is clicked instead",
+            ));
+        }
         // SAFETY: pattern calls on a live element's patterns.
         unsafe {
+            if uia::a_click_selects(kind, &framework)
+                && let Some(p) =
+                    pattern_of::<IUIAutomationSelectionItemPattern>(el, pattern::SELECTION_ITEM)
+            {
+                p.Select().map_err(&e)?;
+                // A click gives its list the keys too. In an app behind
+                // another one, that would bring it to the front.
+                if el.CurrentProcessId().ok() == system::foreground_pid() {
+                    let _ = el.SetFocus();
+                }
+                return Ok(());
+            }
             if let Some(p) = pattern_of::<IUIAutomationInvokePattern>(el, pattern::INVOKE) {
                 return p.Invoke().map_err(e);
             }
@@ -642,8 +687,11 @@ impl Uia {
                     .map_or(true, |s| s == ExpandCollapseState_Collapsed);
                 return if collapsed { p.Expand() } else { p.Collapse() }.map_err(e);
             }
-            if let Some(p) =
-                pattern_of::<IUIAutomationLegacyIAccessiblePattern>(el, pattern::LEGACY_IACCESSIBLE)
+            if uia::has_default_action(&framework)
+                && let Some(p) = pattern_of::<IUIAutomationLegacyIAccessiblePattern>(
+                    el,
+                    pattern::LEGACY_IACCESSIBLE,
+                )
             {
                 return p.DoDefaultAction().map_err(e);
             }
@@ -653,10 +701,33 @@ impl Uia {
         ))
     }
 
+    /// Is it a folder in the tree beside a list of files?
+    fn is_a_folder_tree(&self, el: &IUIAutomationElement) -> bool {
+        let mut at = el.clone();
+        for _ in 0..12 {
+            // SAFETY: calls on live elements; one that is gone, or that has
+            // no parent, ends the walk.
+            unsafe {
+                if at
+                    .CurrentClassName()
+                    .is_ok_and(|c| text(&c) == uia::FOLDER_TREE)
+                {
+                    return true;
+                }
+                let Ok(up) = self.walker.GetParentElement(&at) else {
+                    return false;
+                };
+                at = up;
+            }
+        }
+        false
+    }
+
     /// Open it, as a double-click does: what invoking a list's item does,
     /// or else its default action when that is one.
     fn open(&self, el: &IUIAutomationElement) -> PlatformResult<()> {
         let e = err("open");
+        let (_, framework) = toolkit(el);
         // SAFETY: pattern calls on a live element's patterns.
         unsafe {
             if let Some(p) = pattern_of::<IUIAutomationInvokePattern>(el, pattern::INVOKE) {
@@ -664,6 +735,7 @@ impl Uia {
             }
             if let Some(p) =
                 pattern_of::<IUIAutomationLegacyIAccessiblePattern>(el, pattern::LEGACY_IACCESSIBLE)
+                && uia::has_default_action(&framework)
                 && p.CurrentDefaultAction().is_ok_and(|a| !a.is_empty())
             {
                 return p.DoDefaultAction().map_err(e);
@@ -948,9 +1020,10 @@ impl Uia {
         });
         let events: IUIAutomationEventHandler = obj.to_interface();
         let focus: IUIAutomationFocusChangedEventHandler = obj.to_interface();
-        let property: IUIAutomationPropertyChangedEventHandler = obj.to_interface();
         let structure: IUIAutomationStructureChangedEventHandler = obj.to_interface();
         let e = err("UI Automation events");
+        let property: IUIAutomationPropertyChangedEventHandler =
+            obj.to_interface::<IPropertyChanged>().cast().map_err(&e)?;
         // SAFETY: registrations on the live automation object; the handler
         // objects are kept until they are removed.
         let root = unsafe {
@@ -1443,5 +1516,50 @@ impl PlatformAccessibility for WinAccessibility {
         Ok(StreamHandle::new(move || {
             let _ = jobs.send(Box::new(move |u: &mut Uia| u.unsubscribe(id)));
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deskmage_core::frame::FramePipeline;
+
+    /// How many references an object has.
+    fn references(of: &IUnknown) -> u32 {
+        // SAFETY: a live object's reference is added and given back.
+        unsafe {
+            (of.vtable().AddRef)(of.as_raw());
+            (of.vtable().Release)(of.as_raw())
+        }
+    }
+
+    /// UI Automation frees the value it sends with a property's change. A
+    /// handler that frees it too ends the program, sooner or later.
+    #[test]
+    fn a_property_event_leaves_its_value_to_the_sender() {
+        let (jobs, _jobs) = mpsc::channel::<Job>();
+        let registry = Arc::new(Mutex::new(Default::default()));
+        let events = ComObject::new(Events {
+            sub: 1,
+            router: EventRouter::new(registry, FramePipeline::default()),
+            jobs,
+            pinned: None,
+            follows: false,
+            focus_pid: AtomicI32::new(0),
+        });
+        let handler: IUIAutomationPropertyChangedEventHandler =
+            events.to_interface::<IPropertyChanged>().cast().unwrap();
+        // An object as the value: its references can be counted.
+        let object: IUnknown = handler.cast().unwrap();
+        let value = VARIANT::from(object.clone());
+        let before = references(&object);
+        for _ in 0..3 {
+            // SAFETY: a call on a live handler, with a value that outlives it.
+            unsafe {
+                handler.HandlePropertyChangedEvent(None, UIA_PROPERTY_ID(property::NAME), &value)
+            }
+            .unwrap();
+        }
+        assert_eq!(references(&object), before);
     }
 }

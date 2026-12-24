@@ -12,7 +12,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 use super::catalog::{CatalogFile, CatalogModel, Release};
 use super::runtime::{self, Build};
@@ -455,10 +455,16 @@ impl ModelStore {
             .await
             .map_err(|e| StoreError::Io(e.to_string()))??;
         }
+        // Not for appending: Windows lets nobody empty such a file, as a
+        // server that starts anew asks for.
         let mut file = tokio::fs::File::options()
             .create(true)
-            .append(true)
+            .write(true)
+            .truncate(false)
             .open(&part)
+            .await
+            .map_err(io(&part))?;
+        file.seek(std::io::SeekFrom::Start(done))
             .await
             .map_err(io(&part))?;
         let client = self.client(&f.url)?;
@@ -541,6 +547,7 @@ impl ModelStore {
             200 => {
                 if *done > 0 {
                     file.set_len(0).await.map_err(disk)?;
+                    file.rewind().await.map_err(disk)?;
                     *hasher = Sha256::new();
                     *done = 0;
                 }

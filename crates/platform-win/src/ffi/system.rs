@@ -23,8 +23,8 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindowVisible,
+    EnumWindows, GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
@@ -62,6 +62,15 @@ pub fn window_pid(hwnd: HWND) -> Option<i32> {
         GetWindowThreadProcessId(top, Some(&mut pid));
     }
     (pid != 0).then_some(pid as i32)
+}
+
+/// A window's class.
+pub fn class_name(hwnd: HWND) -> String {
+    let mut class = [0u16; 64];
+    // SAFETY: a query on a window handle (a stale one just fails), into a
+    // buffer whose length it knows.
+    let n = unsafe { GetClassNameW(hwnd, &mut class) };
+    String::from_utf16_lossy(&class[..n.max(0) as usize])
 }
 
 /// The process that owns the foreground window.

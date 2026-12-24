@@ -68,6 +68,8 @@ function Invoke-Request([string]$Name, [int]$Seconds, [scriptblock]$Check, [stri
     $p = Start-Process -FilePath $Deskmage -ArgumentList $said -PassThru -NoNewWindow `
         -RedirectStandardOutput (Join-Path $Out "$Name.json") `
         -RedirectStandardError (Join-Path $Out "$Name.err")
+    # Kept open, or its exit code is gone with it.
+    $null = $p.Handle
     $n = 0
     while (-not $p.WaitForExit(2000)) {
         Save-Screen (Join-Path $Out ("{0}-{1:d3}.jpg" -f $Name, $n++))
@@ -85,10 +87,19 @@ function Invoke-Request([string]$Name, [int]$Seconds, [scriptblock]$Check, [stri
     Get-Content -Encoding UTF8 $log, (Join-Path $Out "$Name.err") -ErrorAction SilentlyContinue | Write-Host
     $last = (Get-Content -Encoding UTF8 $log -ErrorAction SilentlyContinue | Select-Object -Last 1)
     $last = "$last".Replace("|", "/")
+    # 0: done; 1: not done; 2: an error it tells. Anything else is a crash,
+    # or it ran out of time.
+    if ($p.ExitCode -notin 0, 1, 2) { $last = "ENDED WITH {0:X8}. $last" -f $p.ExitCode }
     "| $Words | $ok | $last | $took s |" | Add-Content -Encoding UTF8 $results
     Write-Host "::endgroup::"
     Write-Host "$ok  $Words ($took s): $last"
 }
+
+# The first start of Edge shows a welcome: somebody has clicked it away on any
+# PC in use.
+$edge = "HKLM:\SOFTWARE\Policies\Microsoft\Edge"
+New-Item -Force $edge | Out-Null
+Set-ItemProperty $edge HideFirstRunExperience 1 -Type DWord
 
 $calculators = "CalculatorApp", "win32calc", "calc", "ApplicationFrameHost"
 Save-Screen (Join-Path $Out "first.jpg")

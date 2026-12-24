@@ -45,6 +45,9 @@ pub enum AxNotification {
     ApplicationDeactivated,
     ApplicationHidden,
     ApplicationShown,
+    /// A button or a link was pressed. What that changes comes as events of
+    /// its own.
+    Pressed,
     Other(String),
 }
 
@@ -95,7 +98,8 @@ impl AxNotification {
             | SelectedTextChanged
             | SelectedChildrenChanged
             | SelectedRowsChanged
-            | FocusedElementChanged => None,
+            | FocusedElementChanged
+            | Pressed => None,
             TitleChanged => identity.map(|identity| InvalidationScope::Identity {
                 source,
                 identity,
