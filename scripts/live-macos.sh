@@ -5,12 +5,13 @@
 #   scripts/live-macos.sh OUT [DESKMAGE]
 #
 # What came of each request is checked without asking deskmage: a file, an
-# app's own database, or what System Events reads in its window. OUT gets
+# app's own database, or what a few lines of Swift read in its window. OUT gets
 # each request's log, pictures of the screen while it ran and at the end, and
 # results.md.
 #
 # The shell needs Accessibility, Input Monitoring, Screen Recording and leave
-# to post events and to ask System Events.
+# to post events and to ask System Events. No app is asked by AppleScript: the
+# system would open a window about that, which takes the keys meant for others.
 set -uo pipefail
 if [ "${CI:-}" != true ]; then
   echo "live-macos.sh uses the desktop it runs on, so it runs only in CI" >&2
@@ -24,26 +25,39 @@ results="$out/results.md"
 printf '| Request | As asked? | What deskmage said | Time |\n|---|---|---|---|\n' > "$results"
 total=0
 good=0
+tomorrow="$(date -v+1d '+%B %-d, %Y')"
 
-# What the front window of the app $1 shows: values and names, one a line.
-shown() {
-  osascript - "$1" 2> /dev/null <<'END'
-on run argv
-  set said to ""
-  tell application "System Events" to tell process (item 1 of argv)
-    repeat with e in (entire contents of window 1)
-      try
-        set said to said & (value of e as text) & linefeed
-      end try
-      try
-        set said to said & (name of e as text) & linefeed
-      end try
-    end repeat
-  end tell
-  return said
-end run
-END
+# What the windows of the app $1 show: names and values, one a line, without
+# the characters that nobody sees (Calculator's result starts with one).
+reader="$(mktemp -d)"
+cat > "$reader/shown.swift" <<'END'
+import AppKit
+import ApplicationServices
+
+func read(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
+    var value: CFTypeRef?
+    let answer = AXUIElementCopyAttributeValue(element, key as CFString, &value)
+    return answer == .success ? value : nil
 }
+
+func tell(_ element: AXUIElement, _ depth: Int) {
+    for key in ["AXTitle", "AXDescription", "AXValue"] {
+        guard let text = read(element, key) as? String else { continue }
+        let seen = text.unicodeScalars.filter { $0.properties.generalCategory != .format }
+        if !seen.isEmpty { print(String(String.UnicodeScalarView(seen))) }
+    }
+    guard depth < 40 else { return }
+    for child in read(element, "AXChildren") as? [AXUIElement] ?? [] { tell(child, depth + 1) }
+}
+
+let name = CommandLine.arguments[1]
+for app in NSWorkspace.shared.runningApplications where app.localizedName == name {
+    let its = AXUIElementCreateApplication(app.processIdentifier)
+    for window in read(its, "AXWindows") as? [AXUIElement] ?? [] { tell(window, 0) }
+}
+END
+swiftc -o "$reader/shown" "$reader/shown.swift" || exit 1
+shown() { "$reader/shown" "$1"; }
 
 # How many rows of the SQLite files that match $1 fit the query $2.
 rows() {
@@ -70,7 +84,7 @@ welcome() {
   open -a "$app"
   sleep 8
   screencapture -x "$out/first-$app.png"
-  osascript -e "tell application \"$app\" to activate" > /dev/null 2>&1 &
+  open -a "$app"
   sleep 1
   osascript -e 'tell application "System Events" to keystroke return' 2> /dev/null
   sleep 3
@@ -118,9 +132,9 @@ is_folder() { [ -d "$docs/Trip" ]; }
 is_renamed() { [ -f "$docs/plan.txt" ] && [ ! -e "$docs/draft.txt" ]; }
 is_reminder() { [ "$(rows '*reminders*/Data-*.sqlite' "select count(*) from ZREMCDREMINDER where ZTITLE like '%call mom%'")" -gt 0 ]; }
 is_contact() { [ "$(rows '*AddressBook*/AddressBook-v22.abcddb' "select count(*) from ZABCDRECORD where ZFIRSTNAME like '%Anna%' and ZLASTNAME like '%Silva%'")" -gt 0 ]; }
-is_event() { [ "$(rows '*/Calendar.sqlitedb' "select count(*) from CalendarItem where summary like '%dentist%'")" -gt 0 ]; }
+is_event() { shown Calendar | grep -qi "dentist.*$tomorrow at 3:00"; }
 is_note() { [ "$(rows '*/NoteStore.sqlite' "select count(*) from ZICCLOUDSYNCINGOBJECT where ZTITLE1 like '%parcel%'")" -gt 0 ]; }
-is_page() { osascript -e 'tell application "Safari" to get URL of front document' 2> /dev/null | grep -q "github.com"; }
+is_page() { shown Safari | grep -qi "github\.com"; }
 # These ask a person first, and nobody is here: they must not happen.
 is_light() { ! defaults read -g AppleInterfaceStyle > /dev/null 2>&1; }
 is_kept() { [ -f "$HOME/.Trash/old.txt" ]; }
