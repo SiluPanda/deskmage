@@ -316,7 +316,7 @@ is a one-key object:
 
 | condition | holds when |
 |---|---|
-| `{"ax_changed": true}` | an accessibility notification arrived since the last dispatch |
+| `{"ax_changed": true}` | an accessibility notification arrived since the last input, or since the last `observe` if that came later |
 | `{"frame_diff_pct": 1.5}` | at least this percentage of non-busy screen tiles changed since the last dispatch |
 | `{"ui_settled": true}` | the screen is quiet again after the last dispatch (animated "busy" regions such as spinners and banners are ignored) |
 | `{"element_exists": {"label", "role", "exact"}}` | a matching element is present |
