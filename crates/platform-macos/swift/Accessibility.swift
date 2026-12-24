@@ -1056,17 +1056,29 @@ private func findApp(_ name: String) -> URL? {
     return installedApps().first { $0.lastPathComponent.lowercased() == wanted }
 }
 
-/// Launch or activate an app by name, bundle id or absolute `.app` path.
+/// Is a window of `pid` on a screen, in the Dock not counted? The Finder's
+/// desktop is no window.
+private func showsWindow(_ pid: pid_t) -> Bool {
+    asElements(copyAttr(appElement(pid), "AXWindows")).contains {
+        asString(copyAttr($0, "AXRole")) == "AXWindow"
+            && (copyAttr($0, "AXMinimized") as? NSNumber)?.boolValue != true
+    }
+}
+
+/// Launch or activate an app by name, bundle id or absolute `.app` path. One
+/// that is running without a window is opened as by a click in the Dock, so
+/// that it makes one.
 /// Returns the app record once it is running (activation is reported by
 /// AX notifications; the engine waits for it).
 @_cdecl("od_ax_open_app")
 public func od_ax_open_app(_ name: UnsafePointer<CChar>?, _ len: UnsafeMutablePointer<Int>?) -> UnsafeMutablePointer<UInt8>? {
     let name = odString(name)
     let lower = name.lowercased()
-    if let running = NSWorkspace.shared.runningApplications.first(where: {
+    let running = NSWorkspace.shared.runningApplications.first {
         $0.bundleIdentifier?.lowercased() == lower || $0.localizedName?.lowercased() == lower
             || ($0.bundleURL?.path == name)
-    }) {
+    }
+    if let running, running.bundleURL == nil || showsWindow(running.processIdentifier) {
         running.activate()
         var w = JSONWriter()
         w.beginObject()
@@ -1074,7 +1086,9 @@ public func od_ax_open_app(_ name: UnsafePointer<CChar>?, _ len: UnsafeMutablePo
         w.endObject()
         return odBuffer(w.out, len)
     }
-    guard let url = findApp(name) else { return odError("not_found", "no application named \(name)", len) }
+    guard let url = running?.bundleURL ?? findApp(name) else {
+        return odError("not_found", "no application named \(name)", len)
+    }
     let config = NSWorkspace.OpenConfiguration()
     config.activates = true
     let done = DispatchSemaphore(value: 0)

@@ -117,6 +117,11 @@ All notable changes to `deskmage` are documented in this file.
 - A plan also goes on when the text it filled in pushed things aside. The Finder's field for a
   file's name is as wide as the name, and in Contacts "Last" moves as "First" is filled in, so
   the next step was refused each time.
+- In `auto` mode the next step waits for what a press opened: a folder, a page, a menu. Before,
+  a plan that pressed "Documents" and then "Save" was quicker than the dialog, and the file went
+  to the folder that was open before.
+- `open_app` waits until the app's window can be read (3 s at most). An app that was starting
+  looked empty to the next step.
 - Which row, file or tab is selected is told (`selected`), and selecting one counts as a change
   on the screen.
 - Buttons that show only a symbol (`+`, `=`, `×`) are found by it.
@@ -128,6 +133,7 @@ All notable changes to `deskmage` are documented in this file.
   recognized there too.
 - `navigate` opens the default browser when no browser is in front, and sliders and check boxes
   can be set by value ("40", "50%", "on").
+- Opening an app that is running without a window gives it one, as a click in the Dock does.
 - Commands in an app's menus: "Export as PDF…" or "Sort By Name" is pressed by its name, and no
   menu opens for it. Planners are shown the commands that share a word with the task. Tried
   only against stand-ins so far, not on a live Mac desktop.

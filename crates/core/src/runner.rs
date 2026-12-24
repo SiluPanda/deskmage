@@ -92,6 +92,9 @@ pub struct EngineConfig {
     /// How long `open_app` waits for the app to become frontmost (cold
     /// launches take seconds).
     pub app_activation_timeout: Duration,
+    /// How long it then waits for a window that can be read. Some apps have
+    /// none.
+    pub app_window_timeout: Duration,
     pub sovereignty: SovereigntyConfig,
     /// What the pill says while the user has the mouse: also how to go on,
     /// where there is a control for it.
@@ -156,6 +159,7 @@ impl Default for EngineConfig {
             confirm_timeout: Duration::from_secs(120),
             drag_hz: 120,
             app_activation_timeout: Duration::from_secs(5),
+            app_window_timeout: Duration::from_secs(3),
             sovereignty: SovereigntyConfig::default(),
             paused_text: "Paused: you have the mouse".into(),
             frame_diff: FrameDiffConfig::default(),
@@ -878,6 +882,9 @@ struct Run {
     /// The step before clicked this text field, here: the app moves the
     /// focus to it in its own time.
     clicked: Option<(Point, LiveElement)>,
+    /// The step before may have opened something, which the app does in its
+    /// own time too ([`takes_a_moment`]).
+    opening: bool,
 }
 
 impl Run {
@@ -3183,6 +3190,7 @@ impl Engine {
                 _ => front.bundle_id.is_some() && front.bundle_id == app.bundle_id,
             };
             if same {
+                self.until_readable(run, &mut rx).await;
                 return Ok(opened);
             }
             // Re-check on the next accessibility notification.
@@ -3198,6 +3206,41 @@ impl Engine {
                     _ = tokio::time::sleep_until(deadline) => {
                         return Err(fail(StepError::Timeout { op, ms: timeout.as_millis().min(u128::from(u32::MAX)) as u32 }));
                     }
+                }
+            }
+        }
+    }
+
+    /// Wait until a window of the app in front can be read. An app that is
+    /// starting is in front before that: for a while it answers nothing, or
+    /// has no window, and whoever looks then sees an empty screen.
+    async fn until_readable(&self, run: &Run, rx: &mut broadcast::Receiver<UiEvent>) {
+        use tokio::sync::broadcast::error::RecvError;
+        // Its windows, and what is right inside them.
+        let scope = ObserveScope {
+            max_depth: Some(2),
+            visible_only: true,
+            ..Default::default()
+        };
+        let deadline = Instant::now() + self.cfg.app_window_timeout;
+        loop {
+            let look = self.primary.snapshot(&scope).await;
+            let there = look.is_ok_and(|parts| parts.iter().any(|p| !p.elements.is_empty()));
+            if there || Instant::now() >= deadline {
+                return;
+            }
+            // An app that does not answer yet cannot be watched either.
+            let again = deadline.min(Instant::now() + LOOK_AGAIN);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = run.cancel.cancelled() => return,
+                    ev = rx.recv() => match ev {
+                        Ok(UiEvent { kind: UiEventKind::Ax { .. }, .. }) | Err(RecvError::Lagged(_)) => break,
+                        Ok(_) => {}
+                        Err(RecvError::Closed) => return,
+                    },
+                    _ = tokio::time::sleep_until(again) => break,
                 }
             }
         }
@@ -3838,6 +3881,17 @@ impl Engine {
             };
         }
 
+        // A folder that was pressed is open before a file is saved there.
+        // Whoever plans several steps at once cannot know that it takes a
+        // moment. (The other modes do as they are told, and have `wait_for`.)
+        if std::mem::take(&mut run.opening) && run.auto {
+            tokio::select! {
+                biased;
+                () = run.cancel.cancelled() => {}
+                () = self.rest() => {}
+            }
+        }
+
         // Which app and page are in front, asked before any target is
         // resolved: a page source notices a tab switch when asked, and the
         // switch voids the old tab's tokens then. Asked after, a token of a
@@ -4160,6 +4214,7 @@ impl Engine {
                     run.inputs += 1;
                     run.settled_since = None;
                     run.clicked = clicked_field(action, run.mode, target.as_ref());
+                    run.opening = takes_a_moment(action, run.mode, target.as_ref());
                     self.keep_opener(action, run.mode, target.as_ref(), &app);
                     if matches!(action, Action::SetValue { .. } | Action::Type { .. }) {
                         self.typed.store(true, Ordering::SeqCst);
@@ -4330,6 +4385,7 @@ impl Engine {
             highlight_id: 0,
             again: false,
             clicked: None,
+            opening: false,
             aim: None,
             output: None,
             risk: None,
@@ -4481,6 +4537,20 @@ fn right_clicks(action: &Action) -> bool {
     matches!(action, Action::Click { button, .. } if *button == crate::action::MouseButton::Right)
 }
 
+/// May this step open something in the app's own time: a folder, a page, a
+/// menu? What a button does is done when its press returns, but the app
+/// hears of a click with the pointer later. A click on a text field only
+/// moves the focus ([`Run::clicked`]).
+fn takes_a_moment(action: &Action, mode: ExecMode, t: Option<&Resolved>) -> bool {
+    let role = t.and_then(|t| t.live.as_ref()).map(|l| &l.role);
+    let at_once = matches!(
+        role,
+        Some(Role::Button | Role::CheckBox | Role::RadioButton)
+    );
+    let field = role.is_some_and(Role::is_text_input);
+    presses(action) && !field && (mode == ExecMode::Drive || !at_once)
+}
+
 /// Is the action a press, or a click?
 fn presses(action: &Action) -> bool {
     matches!(
@@ -4523,6 +4593,10 @@ fn lands_in_the_middle(action: &Action, mode: ExecMode, source: ElementSource) -
         _ => false,
     }
 }
+
+/// How often a window that is not there yet is looked for, if nothing tells
+/// that it has come.
+const LOOK_AGAIN: Duration = Duration::from_millis(100);
 
 /// How long the focus may take to move after a click.
 const FOCUS_MOVES_WITHIN: Duration = Duration::from_millis(400);
@@ -5094,7 +5168,9 @@ mod page_backend_tests {
 
     /// A window where pressing the first button makes something new appear
     /// (`adds`), gives the second one another name (`renames`), or pushes it
-    /// down (`pushes`). Its app announces the change, or not (`quiet`).
+    /// down (`pushes`). Its app announces the change, or not (`quiet`). The
+    /// first one may open something a moment later (`opens`): whatever is
+    /// pressed before that is `early`.
     struct Lively {
         now: Mutex<RawSnapshot>,
         router: std::sync::OnceLock<Arc<crate::events::EventRouter>>,
@@ -5102,10 +5178,34 @@ mod page_backend_tests {
         renames: Option<&'static str>,
         pushes: f64,
         quiet: bool,
+        opens: Option<Arc<AtomicBool>>,
         pressed: Mutex<Vec<u64>>,
+        early: Mutex<Vec<u64>>,
     }
 
     impl Lively {
+        fn of(role: Role) -> Self {
+            Self {
+                now: Mutex::new(RawSnapshot {
+                    source: ElementSource::Ax,
+                    app: app("Notes", 7),
+                    elements: vec![
+                        el(1, Role::Window, "Notes", None),
+                        el(2, role, "One", Some(0)),
+                        el(3, Role::Button, "Two", Some(0)),
+                    ],
+                }),
+                router: std::sync::OnceLock::new(),
+                adds: None,
+                renames: None,
+                pushes: 0.0,
+                quiet: false,
+                opens: None,
+                pressed: Mutex::default(),
+                early: Mutex::default(),
+            }
+        }
+
         fn engine(self: &Arc<Self>) -> Arc<Engine> {
             let e = Engine::new(EngineParts {
                 primary: self.clone(),
@@ -5157,6 +5257,21 @@ mod page_backend_tests {
         }
         fn perform(&self, h: NativeHandle, _: ElementOp) -> PlatformFuture<'_, ()> {
             self.pressed.lock().unwrap().push(h.0);
+            if let Some(open) = &self.opens {
+                if h.0 == 2 {
+                    let (open, router) = (open.clone(), self.router.get().unwrap().clone());
+                    let then = Instant::now() + Duration::from_millis(80);
+                    tokio::spawn(async move {
+                        tokio::time::sleep_until(then).await;
+                        open.store(true, Ordering::SeqCst);
+                        let n = crate::events::AxNotification::LayoutChanged;
+                        router.ax_notification(ElementSource::Ax, n, None, Some(7));
+                    });
+                } else if !open.load(Ordering::SeqCst) {
+                    self.early.lock().unwrap().push(h.0);
+                }
+                return Box::pin(async { Ok(()) });
+            }
             let mut now = self.now.lock().unwrap();
             if let Some(name) = self.renames {
                 now.elements[2].label = name.into();
@@ -5202,21 +5317,9 @@ mod page_backend_tests {
             (None, Some("Three"), vec![2]),
         ] {
             let desk = Arc::new(Lively {
-                now: Mutex::new(RawSnapshot {
-                    source: ElementSource::Ax,
-                    app: app("Counter", 7),
-                    elements: vec![
-                        el(1, Role::Window, "Counter", None),
-                        el(2, Role::Button, "One", Some(0)),
-                        el(3, Role::Button, "Two", Some(0)),
-                    ],
-                }),
-                router: std::sync::OnceLock::new(),
                 adds,
                 renames,
-                pushes: 0.0,
-                quiet: false,
-                pressed: Mutex::default(),
+                ..Lively::of(Role::Button)
             });
             let e = desk.engine();
             let s = e.observe().await.unwrap();
@@ -5253,21 +5356,10 @@ mod page_backend_tests {
             (false, None, false, vec![2]),
         ] {
             let desk = Arc::new(Lively {
-                now: Mutex::new(RawSnapshot {
-                    source: ElementSource::Ax,
-                    app: app("Notes", 7),
-                    elements: vec![
-                        el(1, Role::Window, "Notes", None),
-                        el(2, Role::TextField, "Note", Some(0)),
-                        el(3, Role::Button, "Add", Some(0)),
-                    ],
-                }),
-                router: std::sync::OnceLock::new(),
-                adds: None,
                 renames,
                 pushes: 18.0,
                 quiet,
-                pressed: Mutex::default(),
+                ..Lively::of(Role::TextField)
             });
             let e = desk.engine();
             let s = e.observe().await.unwrap();
@@ -5297,6 +5389,43 @@ mod page_backend_tests {
             // A new look starts afresh: nothing was typed since.
             e.observe().await.unwrap();
             assert!(!e.typed.load(Ordering::SeqCst));
+        }
+    }
+
+    /// A plan may press a folder and then "Save", all at once. The folder
+    /// opens a moment after the press, and the file must go there.
+    #[tokio::test(start_paused = true)]
+    async fn what_a_step_opens_is_there_before_the_next_one() {
+        use ExecMode::{Auto, Background};
+        for (role, mode, waits) in [
+            (Role::Row, Auto, true),
+            (Role::Link, Auto, true),
+            (Role::MenuItem, Auto, true),
+            // What a button does is done when its press returns.
+            (Role::Button, Auto, false),
+            (Role::Row, Background, false),
+        ] {
+            let desk = Arc::new(Lively {
+                opens: Some(Arc::default()),
+                ..Lively::of(role.clone())
+            });
+            let e = desk.engine();
+            let s = e.observe().await.unwrap();
+            let actions = [1, 2].map(|i| Action::Press {
+                target: Target::token(s.elements[i].token),
+            });
+            let batch = Batch {
+                id: None,
+                mode,
+                actions: actions.to_vec(),
+            };
+            let began = Instant::now();
+            let res = e.run_batch(batch, None, None).await;
+            assert!(res.is_completed(), "{role}: {:?}", res.status);
+            assert_eq!(*desk.pressed.lock().unwrap(), [2, 3]);
+            let early = !desk.early.lock().unwrap().is_empty();
+            assert_eq!(early, !waits, "{role} in {mode:?} mode");
+            assert!(began.elapsed() < e.config().rest.most * 3);
         }
     }
 
@@ -6770,15 +6899,25 @@ mod page_backend_tests {
         front: Mutex<AppContext>,
         /// The app in front has so many menus open, each in the one before.
         menus: usize,
+        /// How often it is looked at before there is a window: first it does
+        /// not answer, then it has none.
+        blank: usize,
+        looks: std::sync::atomic::AtomicUsize,
         input: Arc<RecordingInput>,
     }
 
     impl Shelf {
         fn new(apps: Vec<&'static str>, menus: usize) -> Arc<Self> {
+            Self::starting(apps, menus, 0)
+        }
+
+        fn starting(apps: Vec<&'static str>, menus: usize, blank: usize) -> Arc<Self> {
             Arc::new(Shelf {
                 apps,
                 front: Mutex::new(app("Notes", 99)),
                 menus,
+                blank,
+                looks: Default::default(),
                 input: Arc::default(),
             })
         }
@@ -6802,7 +6941,10 @@ mod page_backend_tests {
                 decisions: None,
                 gate: Arc::new(DenyAllGate),
                 firewall: Firewall::default(),
-                config: EngineConfig::default(),
+                config: EngineConfig {
+                    app_window_timeout: Duration::from_millis(800),
+                    ..EngineConfig::default()
+                },
             })
         }
     }
@@ -6812,7 +6954,17 @@ mod page_backend_tests {
             "shelf"
         }
         fn snapshot<'a>(&'a self, _: &'a ObserveScope) -> PlatformFuture<'a, Vec<RawSnapshot>> {
-            Box::pin(async { Ok(Vec::new()) })
+            let n = self.looks.fetch_add(1, Ordering::SeqCst);
+            let shown = match n < self.blank {
+                true if n == 0 => Err(PlatformError::Backend("it does not answer".into())),
+                true => Ok(Vec::new()),
+                false => Ok(vec![RawSnapshot {
+                    source: ElementSource::Ax,
+                    app: self.front.lock().unwrap().clone(),
+                    elements: vec![el(1, Role::Window, "Untitled", None)],
+                }]),
+            };
+            Box::pin(async { shown })
         }
         fn read_live(&self, _: NativeHandle) -> PlatformFuture<'_, LiveElement> {
             Box::pin(async { Err(PlatformError::ElementGone) })
@@ -6844,6 +6996,30 @@ mod page_backend_tests {
         }
         fn installed(&self) -> PlatformFuture<'_, Vec<String>> {
             Box::pin(async { Ok(self.apps.iter().map(|a| a.to_string()).collect()) })
+        }
+    }
+
+    /// An app that is starting is in front before its window can be read.
+    /// Whoever looks next must find the window. One that shows none does not
+    /// keep the step for long, and is open all the same.
+    #[tokio::test]
+    async fn an_app_that_is_starting_is_waited_for_until_it_can_be_read() {
+        for (blank, looks) in [(0, 1..2), (3, 4..5), (usize::MAX, 2..100)] {
+            let desk = Shelf::starting(vec!["Text Editor"], 0, blank);
+            let began = Instant::now();
+            let batch = Batch {
+                id: None,
+                mode: ExecMode::Background,
+                actions: vec![Action::OpenApp {
+                    name: "Text Editor".into(),
+                }],
+            };
+            let res = desk.engine().run_batch(batch, None, None).await;
+            assert!(res.is_completed(), "{blank}: {:?}", res.status);
+            let looked = desk.looks.load(Ordering::SeqCst);
+            assert!(looks.contains(&looked), "{blank}: looked {looked} times");
+            let waited = began.elapsed() >= Duration::from_millis(800);
+            assert_eq!(waited, blank == usize::MAX, "{:?}", began.elapsed());
         }
     }
 
