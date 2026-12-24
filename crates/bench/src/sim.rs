@@ -975,6 +975,7 @@ impl SimDesktop {
         self.w().focus
     }
 
+    /// The app in front; 0 for none (an empty desktop).
     pub fn set_front(&self, pid: i32) {
         self.mutate(None, |w| Self::activate_locked(w, pid));
     }
@@ -1291,7 +1292,10 @@ impl PlatformAccessibility for SimDesktop {
         Box::pin(async move {
             self.delay(self.cfg.ax_call / 3).await;
             let w = self.w();
-            Ok(Self::app_ctx(&w.model, w.model.front))
+            match w.model.front {
+                0 => Err(PlatformError::NotFound("no window is active".into())),
+                pid => Ok(Self::app_ctx(&w.model, pid)),
+            }
         })
     }
 

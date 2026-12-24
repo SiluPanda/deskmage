@@ -38,7 +38,7 @@ use crate::action::{
 use crate::aim::{AimCalibration, AimHow, AimReport, ScreenKey, pick_by_aim};
 use crate::decide::{Choice, DecisionGate, Question, QuestionKind};
 use crate::events::{EventRouter, UiEvent, UiEventKind};
-use crate::firewall::normalize::normalize_label;
+use crate::firewall::normalize::label_key;
 use crate::firewall::{
     ActionContext, ElementInfo, Firewall, RiskTier, TERMINAL_APPS, TerminalLine, Verdict,
 };
@@ -744,6 +744,9 @@ struct Run {
     /// What the current step acts on, for its report.
     acted_on: Option<Box<ActedOn>>,
     dropped_on: Option<Box<ActedOn>>,
+    /// The current step did nothing yet and is to start over: the field it
+    /// types into was replaced, or the focus moved.
+    again: bool,
 }
 
 impl Run {
@@ -1057,6 +1060,17 @@ impl Engine {
         Ok((app, self.primary_source))
     }
 
+    /// As [`Self::frontmost`], with an empty context if nothing is in front
+    /// (an empty desktop).
+    async fn front_if_any(&self) -> Result<(AppContext, ElementSource), StepError> {
+        match self.frontmost().await {
+            Err(StepError::Platform(PlatformError::NotFound(_))) => {
+                Ok((AppContext::default(), self.primary_source))
+            }
+            r => r,
+        }
+    }
+
     async fn focused(&self, source: ElementSource) -> Result<Option<LiveElement>, StepError> {
         let b = self.backend(source).ok_or(StepError::NoBackend(source))?;
         Ok(b.focused().await?)
@@ -1146,14 +1160,14 @@ impl Engine {
                 live.frame.h
             )));
         }
-        if normalize_label(&live.label) != normalize_label(&el.label) {
+        if label_key(&live.label) != label_key(&el.label) {
             return Err(StepError::Shifted(format!(
                 "label {:?} became {:?}",
                 el.label, live.label
             )));
         }
         if let Some(want) = label_assert {
-            let (have, want_n) = (normalize_label(&live.label), normalize_label(want));
+            let (have, want_n) = (label_key(&live.label), label_key(want));
             if want_n.is_empty() || !label_matches(&have, &want_n, false) {
                 return Err(StepError::LabelMismatch {
                     expected: want.to_string(),
@@ -1655,8 +1669,7 @@ impl Engine {
                 }
                 e => StepError::Platform(e),
             })?;
-            if live.role != raw.role || normalize_label(&live.label) != normalize_label(&raw.label)
-            {
+            if live.role != raw.role || label_key(&live.label) != label_key(&raw.label) {
                 return Err(StepError::Shifted(format!(
                     "{:?} changed while resolving",
                     raw.label
@@ -1698,7 +1711,7 @@ impl Engine {
         let Some(capture) = &self.capture else {
             return Ok(None);
         };
-        let want = normalize_label(label);
+        let want = label_key(label);
         if want.is_empty() {
             return Ok(None);
         }
@@ -1717,7 +1730,7 @@ impl Engine {
         let read: Vec<(&OcrText, String)> = texts
             .iter()
             .filter(|t| t.confidence >= MIN_CONFIDENCE && t.frame.is_finite())
-            .map(|t| (t, normalize_label(&t.text)))
+            .map(|t| (t, label_key(&t.text)))
             .filter(|(_, have)| label_matches(have, &want, false))
             .collect();
         let exact: Vec<&OcrText> = read
@@ -1776,7 +1789,7 @@ impl Engine {
         target_live: Option<&LiveElement>,
     ) -> Result<Scene, StepError> {
         let front = if spec.front {
-            Some(Scene::app(&self.frontmost().await?.0))
+            Some(Scene::app(&self.front_if_any().await?.0))
         } else {
             None
         };
@@ -1856,7 +1869,7 @@ impl Engine {
                 card: Some(ReviewCard {
                     request_id: id,
                     title: summary,
-                    detail: verdict.summary(),
+                    detail: verdict.explain(),
                     target: req.target_rect,
                 }),
             },
@@ -1997,13 +2010,13 @@ impl Engine {
 
     async fn element_query(&self, q: &ElementQuerySpec) -> Result<bool, StepError> {
         let parts = self.raw_snapshot().await?;
-        let want = q.label.as_deref().map(normalize_label);
+        let want = q.label.as_deref().map(label_key);
         let role = q.role.as_deref().map(Role::from_name);
         Ok(parts.iter().flat_map(|p| p.elements.iter()).any(|e| {
             role.as_ref().is_none_or(|r| *r == e.role)
-                && want
-                    .as_ref()
-                    .is_none_or(|w| label_matches(&normalize_label(&e.label), w, q.exact))
+                && want.as_ref().is_none_or(|w| {
+                    !w.is_empty() && label_matches(&label_key(&e.label), w, q.exact)
+                })
         }))
     }
 
@@ -2233,12 +2246,50 @@ impl Engine {
         Ok(())
     }
 
+    /// Type `text` into `field` (or wherever the focus is), after what is
+    /// there is deleted with `clear`. `sent` tells whether anything reached
+    /// the app.
+    #[allow(clippy::too_many_arguments)]
+    async fn type_into(
+        &self,
+        run: &Run,
+        source: ElementSource,
+        field: Option<&Resolved>,
+        dest: KeyDest,
+        text: &str,
+        clear: bool,
+        sent: &mut bool,
+    ) -> Result<(), StepError> {
+        if clear {
+            let cleared = match field {
+                Some(f) if run.mode != ExecMode::Drive && f.live.is_some() => {
+                    match self.perform(f, ElementOp::SetValue(String::new())).await {
+                        Ok(()) => true,
+                        Err(StepError::Platform(PlatformError::Unsupported(_))) => false,
+                        Err(e) => return Err(e),
+                    }
+                }
+                _ => false,
+            };
+            if !cleared {
+                let select_all = "cmd+a".parse().expect("valid combo");
+                for combo in [select_all, KeyCombo::named(NamedKey::Delete)] {
+                    self.key(run, source, field, &combo, || Ok(dest)).await?;
+                    *sent = true;
+                }
+            }
+            *sent = true;
+        }
+        self.type_segments(run, text, field, dest, sent).await
+    }
+
     async fn type_segments(
         &self,
         run: &Run,
         text: &str,
         field: Option<&Resolved>,
         dest: KeyDest,
+        sent: &mut bool,
     ) -> Result<(), StepError> {
         let segments: Vec<&str> = text.split('\n').collect();
         // Newlines go the way the text went: through the field's backend
@@ -2266,17 +2317,19 @@ impl Engine {
                     semantic = false;
                     self.input.type_text(seg, dest)?;
                 }
+                *sent = true;
             }
             if i + 1 < segments.len() {
                 let ret = KeyCombo::named(NamedKey::Return);
-                let sent = match field {
+                let pressed = match field {
                     Some(f) if semantic => self.backend_key(run, f.source, Some(f), &ret).await?,
                     _ => false,
                 };
-                if !sent {
+                if !pressed {
                     semantic = false;
                     self.input.tap(&ret, dest)?;
                 }
+                *sent = true;
             }
         }
         Ok(())
@@ -2372,7 +2425,7 @@ impl Engine {
         let mut rx = self.router.bus().subscribe();
         let deadline = Instant::now() + self.cfg.app_activation_timeout;
         loop {
-            let (front, _) = self.frontmost().await.map_err(fail)?;
+            let (front, _) = self.front_if_any().await.map_err(fail)?;
             if same_app(want, &front) {
                 return Ok(Ok(front));
             }
@@ -2419,7 +2472,7 @@ impl Engine {
     ) -> Result<Option<String>, StepEnd> {
         let fail = |error: StepError| StepEnd::Stop(BatchStatus::Failed { step: index, error });
         let rx = self.router.bus().subscribe();
-        let (_, src) = self.frontmost().await.map_err(fail)?;
+        let (_, src) = self.front_if_any().await.map_err(fail)?;
         let b = self
             .backend(src)
             .ok_or_else(|| fail(StepError::NoBackend(src)))?;
@@ -2454,7 +2507,7 @@ impl Engine {
         let timeout = self.cfg.app_activation_timeout;
         let deadline = Instant::now() + timeout;
         loop {
-            let (front, _) = self.frontmost().await.map_err(fail)?;
+            let (front, _) = self.front_if_any().await.map_err(fail)?;
             let same = match (front.pid, app.pid) {
                 (Some(a), Some(b)) => a == b,
                 _ => front.bundle_id.is_some() && front.bundle_id == app.bundle_id,
@@ -2490,6 +2543,7 @@ impl Engine {
         drop_target: Option<&Resolved>,
         app: &AppContext,
         focus_source: ElementSource,
+        focused: Option<LiveElement>,
     ) -> Result<Option<String>, StepEnd> {
         let fail = |e: StepError| {
             if e.is_divergence() {
@@ -2681,7 +2735,7 @@ impl Engine {
                             self.perform(t, ElementOp::Focus).await?;
                             Some(t.clone())
                         }
-                        None => self.focused(focus_source).await?.map(|l| Resolved {
+                        None => focused.map(|l| Resolved {
                             source: focus_source,
                             point: l.frame.center(),
                             live: Some(l),
@@ -2690,28 +2744,23 @@ impl Engine {
                         }),
                     };
                     let dest = self.key_dest(run, app)?;
-                    if *clear_first {
-                        let cleared = match (&field, drive) {
-                            (Some(f), false) if f.live.is_some() => {
-                                match self.perform(f, ElementOp::SetValue(String::new())).await {
-                                    Ok(()) => true,
-                                    Err(StepError::Platform(PlatformError::Unsupported(_))) => {
-                                        false
-                                    }
-                                    Err(e) => return Err(e),
-                                }
-                            }
-                            _ => false,
-                        };
-                        if !cleared {
-                            let select_all = "cmd+a".parse().expect("valid combo");
-                            for combo in [select_all, KeyCombo::named(NamedKey::Delete)] {
-                                self.key(run, focus_source, field.as_ref(), &combo, || Ok(dest))
-                                    .await?;
-                            }
-                        }
-                    }
-                    self.type_segments(run, text, field.as_ref(), dest).await?;
+                    let mut sent = false;
+                    let typed = self
+                        .type_into(
+                            run,
+                            focus_source,
+                            field.as_ref(),
+                            dest,
+                            text,
+                            *clear_first,
+                            &mut sent,
+                        )
+                        .await;
+                    // An app that has just started puts another field in
+                    // place of its first, say.
+                    let gone = StepError::Platform(PlatformError::ElementGone);
+                    run.again = target.is_none() && !sent && typed.as_ref().err() == Some(&gone);
+                    typed?;
                     Ok(None)
                 }
                 Action::Key { combo, .. } => {
@@ -2760,7 +2809,27 @@ impl Engine {
     // --------------------------------------------------------------- steps
 
     async fn run_step(&self, run: &mut Run, index: usize, action: Action) -> StepEnd {
+        /// How often a step may start over ([`Run::again`]).
+        const RESTARTS: usize = 2;
         let started = Instant::now();
+        for left in (0..=RESTARTS).rev() {
+            run.again = false;
+            let end = self.step_once(run, index, &action, started, left > 0).await;
+            if !run.again {
+                return end;
+            }
+        }
+        unreachable!("the last try does not ask for another")
+    }
+
+    async fn step_once(
+        &self,
+        run: &mut Run,
+        index: usize,
+        action: &Action,
+        started: Instant,
+        may_restart: bool,
+    ) -> StepEnd {
         let finish = |run: &mut Run,
                       tier: Option<RiskTier>,
                       reason: String,
@@ -2833,7 +2902,7 @@ impl Engine {
                 String::new(),
             );
         }
-        if let Err(e) = check_action_mode(run.mode, index, &action) {
+        if let Err(e) = check_action_mode(run.mode, index, action) {
             return stop_with(
                 run,
                 err_end(StepError::Invalid(e.to_string())),
@@ -2852,7 +2921,7 @@ impl Engine {
             any,
             all,
             timeout_ms,
-        } = &action
+        } = action
         {
             if run.mode == ExecMode::DryRun {
                 finish(
@@ -2866,7 +2935,7 @@ impl Engine {
             }
             let expect = matches!(action, Action::Expect { .. });
             let (any, all, ms) = (any.clone(), all.clone(), *timeout_ms);
-            self.say(run, &action, None);
+            self.say(run, action, None);
             return match self
                 .wait_conditions(run, &any, &all, Duration::from_millis(u64::from(ms)))
                 .await
@@ -2913,7 +2982,7 @@ impl Engine {
 
         // Shadow tools: inspect the paths, classify on those facts, confirm
         // if Red, then run (the tool checks the facts again first).
-        if let Action::Tool { tool } = &action {
+        if let Action::Tool { tool } = action {
             let Some(tools) = self.tools.clone() else {
                 return stop_with(
                     run,
@@ -2948,7 +3017,7 @@ impl Engine {
                     .confirm(
                         run,
                         index,
-                        &action,
+                        action,
                         &verdict,
                         None,
                         &app,
@@ -2979,7 +3048,7 @@ impl Engine {
                     reason,
                 );
             }
-            self.say(run, &action, None);
+            self.say(run, action, None);
             let t_dispatch = Instant::now();
             return match tools.run(tool, &facts, &run.cancel).await {
                 Ok(out) => {
@@ -3017,7 +3086,13 @@ impl Engine {
         // resolved: a page source notices a tab switch when asked, and the
         // switch voids the old tab's tokens then. Asked after, a token of a
         // tab the user has left resolved and was acted on first.
-        let (mut front, front_src) = match self.frontmost().await {
+        // Something can be opened with nothing in front.
+        let opens = matches!(action, Action::OpenApp { .. } | Action::Navigate { .. });
+        let front = match opens {
+            true => self.front_if_any().await,
+            false => self.frontmost().await,
+        };
+        let (mut front, front_src) = match front {
             Ok(f) => f,
             Err(e) => return stop_with(run, err_end(e), None, String::new()),
         };
@@ -3038,12 +3113,12 @@ impl Engine {
         };
         // From here on, a click is what it lands on.
         let target = match target {
-            Some(t) if lands_in_the_middle(&action, run.mode, t.source) => {
+            Some(t) if lands_in_the_middle(action, run.mode, t.source) => {
                 Some(self.landing(t).await)
             }
             t => t,
         };
-        let drop_target = match &action {
+        let drop_target = match action {
             Action::Drag { to, .. } => match self.resolve_until_stopped(run, to).await {
                 Some(Ok(r)) => Some(r),
                 Some(Err(e)) => return stop_with(run, err_end(e), None, String::new()),
@@ -3128,7 +3203,7 @@ impl Engine {
                 actual: format!("in {}", have.name),
             })
         };
-        let drop_spec = match &action {
+        let drop_spec = match action {
             Action::Drag { to, .. } => Some(to),
             _ => None,
         };
@@ -3141,7 +3216,7 @@ impl Engine {
         let d_info: Option<ElementInfo> = drop_target.as_ref().and_then(Resolved::firewall_info);
         let f_info: Option<ElementInfo> = focused.as_ref().map(LiveElement::firewall_info);
         let mut verdict = self.firewall.classify(&ActionContext {
-            action: &action,
+            action,
             mode: run.mode,
             app: &app,
             target: t_info.as_ref(),
@@ -3175,7 +3250,7 @@ impl Engine {
                 );
             }
             let live = target.as_ref().and_then(|t| t.live.as_ref());
-            let q = risk_question(&action, live, &app, t_info.as_ref());
+            let q = risk_question(action, live, &app, t_info.as_ref());
             match self
                 .check_risk(run, &gate, &q, target.as_ref().map(|t| t.point))
                 .await
@@ -3221,7 +3296,7 @@ impl Engine {
                 .confirm(
                     run,
                     index,
-                    &action,
+                    action,
                     &verdict,
                     target.as_ref(),
                     &app,
@@ -3244,6 +3319,26 @@ impl Engine {
             }
         }
 
+        // Keys and text go to the field they were judged for. Where the
+        // focus has moved meanwhile, the step is judged again.
+        let focused = if needs_focus && target.is_none() {
+            let now = match self.focused(focus_source).await {
+                Ok(f) => f,
+                Err(e) => return stop_with(run, err_end(e), tier, reason),
+            };
+            if now.as_ref().map(LiveElement::firewall_info) != f_info {
+                if may_restart {
+                    run.again = true;
+                    return StepEnd::Continue;
+                }
+                let e = StepError::Shifted("the focus keeps moving".into());
+                return stop_with(run, err_end(e), tier, reason);
+            }
+            now
+        } else {
+            None
+        };
+
         // Last gate before anything reaches the machine: a stop that landed
         // while resolving, classifying or confirming wins.
         if run.cancel.is_cancelled() {
@@ -3255,18 +3350,19 @@ impl Engine {
                 reason,
             );
         }
-        self.say(run, &action, target.as_ref().and_then(|t| t.live.as_ref()));
+        self.say(run, action, target.as_ref().and_then(|t| t.live.as_ref()));
         let seq_before = self.router.bus().last_seq();
         let t_dispatch = Instant::now();
         match self
             .dispatch(
                 run,
                 index,
-                &action,
+                action,
                 target.as_ref(),
                 drop_target.as_ref(),
                 &app,
                 focus_source,
+                focused,
             )
             .await
         {
@@ -3305,7 +3401,11 @@ impl Engine {
                     reason,
                 )
             }
-            Err(end) => stop_with(run, end, tier, reason),
+            Err(_) if run.again && may_restart => StepEnd::Continue,
+            Err(end) => {
+                run.again = false;
+                stop_with(run, end, tier, reason)
+            }
         }
     }
 
@@ -3417,6 +3517,7 @@ impl Engine {
             start: self.current_snapshot(),
             observation: None,
             highlight_id: 0,
+            again: false,
             aim: None,
             output: None,
             risk: None,
@@ -3712,7 +3813,7 @@ fn pick_raw<'a>(
     role: Option<&Role>,
     aim: Option<(Point, f64)>,
 ) -> Result<Option<(ElementSource, &'a RawElement, bool)>, StepError> {
-    let want = normalize_label(label);
+    let want = label_key(label);
     if want.is_empty() {
         return Ok(None);
     }
@@ -3722,7 +3823,7 @@ fn pick_raw<'a>(
             if role.is_some_and(|r| *r != e.role) {
                 continue;
             }
-            let have = normalize_label(&e.label);
+            let have = label_key(&e.label);
             if label_matches(&have, &want, false) {
                 loose.push((p.source, e, have == want));
             }
@@ -4328,6 +4429,147 @@ mod page_backend_tests {
             assert!(res.is_completed(), "{shown}: {:?}", res.status);
         }
         assert!(!input.posted().is_empty());
+    }
+
+    /// An app where each question for the focus finds it on the next of
+    /// `focus`, and in the end on the last. The field 1 is gone.
+    struct Refocusing {
+        focus: Mutex<std::collections::VecDeque<LiveElement>>,
+        done: Mutex<Vec<(u64, ElementOp)>>,
+    }
+
+    impl PlatformAccessibility for Refocusing {
+        fn name(&self) -> &'static str {
+            "refocusing"
+        }
+        fn snapshot<'a>(&'a self, _: &'a ObserveScope) -> PlatformFuture<'a, Vec<RawSnapshot>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn read_live(&self, _: NativeHandle) -> PlatformFuture<'_, LiveElement> {
+            Box::pin(async { Err(PlatformError::ElementGone) })
+        }
+        fn perform(&self, h: NativeHandle, op: ElementOp) -> PlatformFuture<'_, ()> {
+            let r = match h.0 {
+                1 => Err(PlatformError::ElementGone),
+                h => {
+                    self.done.lock().unwrap().push((h, op));
+                    Ok(())
+                }
+            };
+            Box::pin(async { r })
+        }
+        fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {
+            let mut focus = self.focus.lock().unwrap();
+            let next = match focus.len() {
+                1 => focus.front().cloned(),
+                _ => focus.pop_front(),
+            };
+            Box::pin(async { Ok(next) })
+        }
+        fn hit_test(&self, _: Point) -> PlatformFuture<'_, Option<LiveElement>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn frontmost(&self) -> PlatformFuture<'_, AppContext> {
+            Box::pin(async { Ok(app("Notes", 7)) })
+        }
+    }
+
+    /// Types "hi" while the focus is on each of `focus` in turn: what came
+    /// of it, and the fields that were written to.
+    async fn type_while_focus_moves(focus: Vec<(u64, Role)>) -> (BatchResult, Vec<u64>) {
+        let field = |(id, role): (u64, Role)| LiveElement {
+            secure: role == Role::SecureTextField,
+            label: role.as_str().into(),
+            role,
+            value: None,
+            frame: Rect::new(0.0, 0.0, 10.0, 10.0),
+            enabled: true,
+            focused: true,
+            parent_label: None,
+            autocomplete: None,
+            input_type: None,
+            identity: id,
+            handle: NativeHandle(id),
+            app: app("Notes", 7),
+        };
+        let desk = Arc::new(Refocusing {
+            focus: Mutex::new(focus.into_iter().map(field).collect()),
+            done: Mutex::default(),
+        });
+        let input = Arc::new(RecordingInput::default());
+        let e = Engine::new(EngineParts {
+            primary: desk.clone(),
+            primary_source: ElementSource::Ax,
+            extra: Vec::new(),
+            input: input.clone(),
+            overlay: None,
+            audio: None,
+            capture: None,
+            tools: None,
+            grounder: None,
+            decisions: None,
+            gate: Arc::new(DenyAllGate),
+            firewall: Firewall::default(),
+            config: EngineConfig::default(),
+        });
+        let batch = Batch {
+            id: None,
+            mode: ExecMode::Background,
+            actions: vec![Action::Type {
+                text: "hi".into(),
+                clear_first: false,
+                target: None,
+            }],
+        };
+        let res = e.run_batch(batch, None, None).await;
+        assert_eq!(res.steps.len(), 1, "{:?}", res.steps);
+        assert!(input.posted().is_empty(), "{:?}", input.posted());
+        let done = desk.done.lock().unwrap().iter().map(|d| d.0).collect();
+        (res, done)
+    }
+
+    #[tokio::test]
+    async fn text_goes_to_the_field_that_took_the_place_of_the_focused_one() {
+        let area = |id| (id, Role::TextArea);
+        let (res, typed) = type_while_focus_moves(vec![area(1), area(1), area(2)]).await;
+        assert!(res.is_completed(), "{:?}", res.status);
+        assert_eq!(typed, [2]);
+        // It is gone, and nothing takes its place.
+        let (res, typed) = type_while_focus_moves(vec![area(1)]).await;
+        let gone = StepError::Platform(PlatformError::ElementGone);
+        assert_eq!(
+            res.status,
+            BatchStatus::Diverged {
+                step: 0,
+                error: gone
+            }
+        );
+        assert!(typed.is_empty(), "{typed:?}");
+    }
+
+    #[tokio::test]
+    async fn text_is_judged_for_the_field_that_gets_it() {
+        // The focus jumps to a password field just before the keys.
+        let password = (3, Role::SecureTextField);
+        let (res, typed) =
+            type_while_focus_moves(vec![(2, Role::TextArea), password.clone(), password]).await;
+        assert_eq!(res.status, BatchStatus::Denied { step: 0 });
+        assert!(typed.is_empty(), "{typed:?}");
+        // It never comes to rest.
+        let restless = vec![(2, Role::TextArea), (4, Role::TextField)].into_iter();
+        let (res, typed) = type_while_focus_moves(restless.cycle().take(8).collect()).await;
+        assert!(
+            matches!(
+                &res.status,
+                BatchStatus::Diverged {
+                    error: StepError::Shifted(_),
+                    ..
+                }
+            ),
+            "{:?}",
+            res.status
+        );
+        assert!(typed.is_empty(), "{typed:?}");
     }
 
     /// A desktop where opening a page hands it to a browser, which comes

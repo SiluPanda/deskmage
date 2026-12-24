@@ -1461,6 +1461,27 @@ async fn open_app_waits_until_the_app_is_frontmost() {
     );
 }
 
+/// With no window open (a Linux desktop has no app of its own in front),
+/// an app can still be opened. Keys would go nowhere.
+#[tokio::test(start_paused = true)]
+async fn an_app_can_be_opened_from_an_empty_desktop() {
+    let r = rig();
+    r.sim.set_front(0);
+    let run = |action: Action| {
+        let steps = batch(ExecMode::Background, vec![action]);
+        r.engine.run_batch(steps, None, None)
+    };
+    let key = Action::Key {
+        combo: "Return".parse().unwrap(),
+        target: None,
+    };
+    let refused = run(key).await;
+    assert!(!refused.is_completed(), "{:?}", refused.status);
+    let name = "Terminal".to_string();
+    let opened = run(Action::OpenApp { name }).await;
+    assert!(opened.is_completed(), "{:?}", opened.status);
+}
+
 struct Client {
     w: tokio::io::WriteHalf<tokio::io::DuplexStream>,
     lines: tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,

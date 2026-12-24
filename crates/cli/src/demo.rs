@@ -1440,7 +1440,7 @@ impl ConfirmationGate for TerminalGate {
         // not on this thread.
         std::thread::spawn(move || {
             println!("    ┌ {}: {}", st.tier(req.verdict.tier), req.summary);
-            println!("    │ {}", req.verdict.summary());
+            println!("    │ {}", req.verdict.explain());
             let answer = human.ask("    └ Allow it? [y/N] › ");
             let approve = yes(answer.as_deref());
             if answer.is_none() {

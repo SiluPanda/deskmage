@@ -676,6 +676,32 @@ const TRASH: Table = &[
     ("ar", &["سلة المهملات"]),
 ];
 
+/// What a field for a password is called.
+const PASSWORD: Table = &[
+    (
+        "en",
+        &["password", "passcode", "passphrase", "pin", "pin code"],
+    ),
+    // Not "clave" alone: a "palabra clave" is a search term.
+    ("es", &["contraseña", "clave de acceso", "código pin"]),
+    ("fr", &["mot de passe", "code secret", "phrase secrète"]),
+    ("de", &["passwort", "kennwort", "passphrase"]),
+    ("pt", &["senha", "palavra-passe"]),
+    ("it", &["password", "parola d'ordine"]),
+    ("nl", &["wachtwoord", "wachtwoordzin"]),
+    ("sv", &["lösenord", "lösenfras"]),
+    ("pl", &["hasło"]),
+    ("tr", &["parola", "şifre"]),
+    ("id", &["kata sandi", "sandi"]),
+    ("ru", &["пароль"]),
+    ("uk", &["пароль"]),
+    ("ja", &["パスワード", "暗証番号"]),
+    ("zh", &["密码", "密碼"]),
+    ("ko", &["비밀번호", "암호"]),
+    ("hi", &["पासवर्ड"]),
+    ("ar", &["كلمة المرور", "كلمة السر"]),
+];
+
 /// One category's phrases, normalized the way labels are.
 pub(super) struct Lexicon(Vec<String>);
 
@@ -710,3 +736,10 @@ pub(super) static DELETE_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::n
 pub(super) static FINANCE_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(FINANCE));
 pub(super) static SUBMIT_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(SUBMIT));
 pub(super) static TRASH_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(TRASH));
+static PASSWORD_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(PASSWORD));
+
+/// Whether a text field with this label is one for a password, going by
+/// its words. For toolkits that do not say.
+pub fn names_a_password(label: &str) -> bool {
+    PASSWORD_LABELS.matches(label)
+}

@@ -176,6 +176,25 @@ pub fn normalize_label(s: &str) -> String {
     finish(base_chars(s).into_iter())
 }
 
+/// The form in which two labels are compared: [`normalize_label`], or, for
+/// a label that is only symbols ("+", "×") and so has no such form, those
+/// symbols. For finding elements; the lexicon judges words.
+pub fn label_key(s: &str) -> String {
+    let words = normalize_label(s);
+    if !words.is_empty() {
+        return words;
+    }
+    base_chars(s)
+        .into_iter()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| match c {
+            // The dashes, and the minus sign: people write "-".
+            '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+            c => c,
+        })
+        .collect()
+}
+
 /// Leet-folded skeleton (digits/symbols mapped to letters).
 pub fn leet_skeleton(s: &str) -> String {
     finish(base_chars(s).into_iter().map(leet))
@@ -269,6 +288,18 @@ mod tests {
         assert_eq!(normalize_label("ＳÉＮＤ"), "send");
         // Lowercasing İ (dotted capital I) must not leave a stray mark.
         assert_eq!(normalize_label("DELETİNG"), "deleting");
+    }
+
+    #[test]
+    fn a_label_of_symbols_is_told_from_others() {
+        assert_eq!(label_key(" + "), "+");
+        assert_eq!(label_key("×"), "×");
+        assert_eq!(label_key("\u{2212}"), label_key("-"));
+        assert_ne!(label_key("+"), label_key("\u{2212}"));
+        assert_eq!(label_key("\u{200B}"), "");
+        // With words in it, the words are the label.
+        assert_eq!(label_key("+ New"), "new");
+        assert_eq!(normalize_label("+"), "");
     }
 
     #[test]

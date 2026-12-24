@@ -130,6 +130,26 @@ fn red_labels_by_category() {
 /// One row per language: send, delete and pay labels that must be Red, then
 /// ordinary ones that must stay Yellow.
 #[test]
+fn a_password_field_is_known_by_its_label() {
+    for label in [
+        "Password",
+        "Confirm password:",
+        "PIN",
+        "Neues Passwort",
+        "Mot de passe",
+        "Contraseña",
+        "パスワード",
+        "新密码",
+        "비밀번호 확인",
+    ] {
+        assert!(names_a_password(label), "{label}");
+    }
+    for label in ["", "User name", "Search", "Pinned notes", "Benutzername"] {
+        assert!(!names_a_password(label), "{label}");
+    }
+}
+
+#[test]
 fn labels_in_other_languages() {
     let generic = app("com.example.app");
     let rows: &[(&str, &[&str], &[&str])] = &[

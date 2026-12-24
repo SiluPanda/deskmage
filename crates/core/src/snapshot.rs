@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::events::AxNotification;
+use crate::firewall::normalize::label_key;
 use crate::geometry::Rect;
 use crate::token::ElementToken;
 
@@ -718,7 +719,7 @@ impl SnapshotRegistry {
         if self.invalid_all.is_some() {
             return Vec::new();
         }
-        let want = crate::firewall::normalize::normalize_label(label);
+        let want = label_key(label);
         if want.is_empty() {
             return Vec::new();
         }
@@ -726,13 +727,7 @@ impl SnapshotRegistry {
             .iter()
             .filter(|e| !self.invalid.contains_key(&e.token.index))
             .filter(|e| role.is_none_or(|r| *r == e.role))
-            .filter(|e| {
-                label_matches(
-                    &crate::firewall::normalize::normalize_label(&e.label),
-                    &want,
-                    exact,
-                )
-            })
+            .filter(|e| label_matches(&label_key(&e.label), &want, exact))
             .map(|e| e.token)
             .collect()
     }
@@ -908,6 +903,23 @@ mod tests {
             Err(TokenError::Stale { .. })
         ));
         assert!(reg.resolve(ElementToken::new(2, 0)).is_ok());
+    }
+
+    #[test]
+    fn a_button_that_shows_a_symbol_is_found_by_it() {
+        let mut reg = SnapshotRegistry::new();
+        reg.install(vec![part(vec![
+            raw(1, Role::Button, "", None),
+            raw(2, Role::Button, "+", None),
+            raw(3, Role::Button, "\u{2212}", None),
+            raw(4, Role::Button, "2 + 3", None),
+        ])])
+        .unwrap();
+        let at = |i| vec![ElementToken::new(1, i)];
+        assert_eq!(reg.find_by_label("+", None, false), at(1));
+        assert_eq!(reg.find_by_label("-", None, false), at(2));
+        assert_eq!(reg.find_by_label("=", None, false), []);
+        assert_eq!(reg.find_by_label(" ", None, false), []);
     }
 
     #[test]

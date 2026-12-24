@@ -11,7 +11,7 @@ use super::{
     check_trigger, condition_strings, is_slug,
 };
 use crate::action::{Action, Batch, Condition, ElementQuerySpec, ExecMode, Target};
-use crate::firewall::normalize::normalize_label;
+use crate::firewall::normalize::label_key;
 use crate::firewall::{contains_card_number, known_secrets, secret_kind};
 use crate::runner::{ActedOn, BatchResult, StepOutcome};
 use crate::snapshot::{Element, ElementSource, Role, Snapshot};
@@ -843,8 +843,7 @@ fn notable<'a>(
     let counts = |s: &Snapshot| {
         let mut m: HashMap<(Role, String), usize> = HashMap::new();
         for e in &s.elements {
-            *m.entry((e.role.clone(), normalize_label(&e.label)))
-                .or_default() += 1;
+            *m.entry((e.role.clone(), label_key(&e.label))).or_default() += 1;
         }
         m
     };
@@ -857,7 +856,7 @@ fn notable<'a>(
         })
         .filter_map(|e| rank(&e.role).map(|r| (r, e)))
         .filter(|(_, e)| {
-            let k = (e.role.clone(), normalize_label(&e.label));
+            let k = (e.role.clone(), label_key(&e.label));
             in_a.get(&k) == Some(&1) && !in_b.contains_key(&k)
         })
         .min_by_key(|(r, _)| *r)

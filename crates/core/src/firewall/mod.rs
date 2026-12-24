@@ -18,9 +18,11 @@
 
 mod lexicon;
 pub mod normalize;
+mod plain;
 pub mod shell;
 mod tools;
 
+pub use lexicon::names_a_password;
 pub use tools::redact_secrets;
 
 use std::fmt;
@@ -89,7 +91,7 @@ impl Verdict {
         self.tier == RiskTier::Red
     }
 
-    /// Human-readable summary of the reasons at the verdict's tier.
+    /// The rules at the verdict's tier with what they found.
     pub fn summary(&self) -> String {
         let parts: Vec<String> = self
             .reasons
