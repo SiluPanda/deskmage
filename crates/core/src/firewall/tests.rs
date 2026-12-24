@@ -36,6 +36,7 @@ fn ctx<'a>(
         focused,
         terminal_line: line,
         default_button: None,
+        access_keys: false,
     }
 }
 
@@ -1158,6 +1159,7 @@ fn drag_to_trash_is_red() {
         focused: None,
         terminal_line: &TerminalLine::Unknown,
         default_button: None,
+        access_keys: false,
     };
     assert_eq!(Firewall::default().classify(&c).tier, RiskTier::Red);
 }
@@ -1512,4 +1514,37 @@ fn a_terminal_goes_by_many_names() {
     ] {
         assert!(!names_terminal(name), "{name}");
     }
+}
+
+#[test]
+fn a_letter_that_may_press_a_button_asks() {
+    let judge = |combo: &str, app: &AppContext, focused: Role, access_keys: bool| {
+        let a = Action::Key {
+            combo: combo.parse().unwrap(),
+            target: None,
+        };
+        let f = ElementInfo::new(focused, "");
+        let mut c = ctx(&a, app, None, Some(&f), &TerminalLine::Unknown);
+        c.access_keys = access_keys;
+        Firewall::default().classify(&c).tier
+    };
+    let (mail, page) = (app("org.gnome.Geary"), web("https://example.com/"));
+    let field = || Role::TextField;
+    for combo in ["alt+s", "alt+shift+s", "alt+1"] {
+        assert_eq!(judge(combo, &mail, field(), true), RiskTier::Red, "{combo}");
+        assert_eq!(judge(combo, &page, field(), true), RiskTier::Red, "{combo}");
+        // On a Mac this writes a character.
+        let mac = judge(combo, &mail, field(), false);
+        assert_eq!(mac, RiskTier::Yellow, "{combo}");
+    }
+    // A page's own key, on a Mac.
+    assert_eq!(judge("ctrl+alt+s", &page, field(), false), RiskTier::Red);
+    assert_eq!(judge("ctrl+alt+s", &mail, field(), true), RiskTier::Yellow);
+    // "Save changes? [Y]es [N]o": the letter alone does it.
+    assert_eq!(judge("y", &mail, Role::Button, true), RiskTier::Red);
+    assert_eq!(judge("y", &mail, Role::Button, false), RiskTier::Yellow);
+    assert_eq!(judge("y", &mail, field(), true), RiskTier::Yellow);
+    // These only move, or are the app's shortcuts.
+    assert_eq!(judge("alt+left", &page, field(), true), RiskTier::Green);
+    assert_eq!(judge("ctrl+s", &mail, field(), true), RiskTier::Yellow);
 }

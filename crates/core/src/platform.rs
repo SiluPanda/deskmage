@@ -228,6 +228,12 @@ pub trait PlatformAccessibility: Send + Sync {
         false
     }
 
+    /// Whether Alt and a letter press the button that has this letter
+    /// underlined (Linux and Windows).
+    fn has_access_keys(&self) -> bool {
+        false
+    }
+
     /// The focused element of the frontmost app, if any.
     fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>>;
 

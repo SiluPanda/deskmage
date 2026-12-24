@@ -38,6 +38,7 @@ fn sentence(r: &Reason) -> String {
         "unknown_terminal_line" => "What this terminal would run can't be read.",
         "terminal_continuation" => "An earlier line goes on here: the shell runs both.",
         "menu_letter" => "A letter picks something in an open menu.",
+        "access_key" => "This key can press a button, and which one can't be told.",
         "script_url" => "This address can run code.",
         "network" => "It may use the network.",
         "unsandboxed" => "No sandbox holds it: it can reach all that you can.",

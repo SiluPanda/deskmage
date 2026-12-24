@@ -14,7 +14,8 @@ breaks.
   - the app;
   - the URL;
   - the button that a key would press: Return in a dialog or a form whose default button
-    says "Send" counts as sending;
+    says "Send" counts as sending. On Linux and Windows, Alt and a letter press a button
+    too, and which one cannot be told, so that always asks;
   - for terminals, the command line a Return would execute.
 - **Red steps need a human.** They wait for approval through the daemon's own
   confirmation gate.

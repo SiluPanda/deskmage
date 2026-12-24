@@ -1320,6 +1320,10 @@ impl PlatformAccessibility for WinAccessibility {
         "windows-uia"
     }
 
+    fn has_access_keys(&self) -> bool {
+        true
+    }
+
     fn snapshot<'a>(&'a self, scope: &'a ObserveScope) -> PlatformFuture<'a, Vec<RawSnapshot>> {
         let (scope, pinned) = (scope.clone(), self.scope);
         self.worker.call(move |u| u.snapshot(&scope, pinned))

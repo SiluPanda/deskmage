@@ -2125,6 +2125,10 @@ impl PlatformAccessibility for LinuxAccessibility {
         "linux-atspi"
     }
 
+    fn has_access_keys(&self) -> bool {
+        true
+    }
+
     fn snapshot<'a>(&'a self, scope: &'a ObserveScope) -> PlatformFuture<'a, Vec<RawSnapshot>> {
         let (inner, scope, pinned) = (self.inner.clone(), scope.clone(), self.scope);
         Box::pin(

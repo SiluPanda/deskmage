@@ -89,6 +89,7 @@ pub fn classify(action_json: &str, s: &Situation) -> Result<Verdict, String> {
         focused: element.as_ref(),
         terminal_line: &terminal,
         default_button: button.as_ref(),
+        access_keys: cfg!(not(target_os = "macos")),
     };
     Ok(Firewall::default().classify(&ctx))
 }

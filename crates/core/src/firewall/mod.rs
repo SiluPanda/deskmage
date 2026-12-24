@@ -359,6 +359,10 @@ pub struct ActionContext<'a> {
     /// For a step that [presses Return](presses_return): the button that
     /// the window has for it, wherever the focus is.
     pub default_button: Option<&'a ElementInfo>,
+    /// Whether Alt and a letter press the button that has this letter
+    /// underlined, as on Linux and Windows. On a Mac they write a
+    /// character.
+    pub access_keys: bool,
 }
 
 /// Does this step press Return, by itself or in the text that it types?
@@ -380,6 +384,33 @@ fn picks_from_menu(focused: Option<&ElementInfo>, v: &mut Verdict) {
             "a letter picks an item of an open menu",
         );
     }
+}
+
+/// Whether `combo` may be the access key of some control: the systems and
+/// pages that have them press the control at once, and do not say which
+/// letter is whose.
+fn may_be_access_key(ctx: &ActionContext<'_>, combo: &KeyCombo) -> bool {
+    let m = combo.mods;
+    if !matches!(combo.key, Key::Char(c) if c.is_alphanumeric()) || m.contains(Modifier::Command) {
+        return false;
+    }
+    let (alt, ctrl) = (m.contains(Modifier::Alt), m.contains(Modifier::Control));
+    // A page names its own keys: with Alt, and on a Mac with Ctrl+Alt.
+    let on_page = ctx.app.url.is_some();
+    if alt {
+        return match ctrl {
+            true => on_page,
+            false => ctx.access_keys,
+        };
+    }
+    // In a dialog, the letter does it alone while no field has the focus.
+    let on_button = ctx.target.or(ctx.focused).is_some_and(|f| {
+        matches!(
+            f.role,
+            Role::Button | Role::CheckBox | Role::RadioButton | Role::PopUpButton
+        )
+    });
+    ctx.access_keys && !ctrl && !on_page && on_button
 }
 
 /// Return with any modifiers, and its control-code twins Ctrl+M (CR) and
@@ -1447,6 +1478,9 @@ impl Firewall {
                 if only(&[Modifier::Command]) =>
             {
                 v.add(RiskTier::Green, "benign_shortcut", combo.to_string())
+            }
+            _ if may_be_access_key(ctx, combo) => {
+                v.add(RiskTier::Red, "access_key", combo.to_string());
             }
             Key::Char(c) if c.is_alphanumeric() && (m.is_empty() || only(&[Modifier::Shift])) => {
                 picks_from_menu(focused, v);

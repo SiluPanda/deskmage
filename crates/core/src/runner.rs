@@ -2804,6 +2804,7 @@ impl Engine {
                 focused: None,
                 terminal_line: &TerminalLine::Unknown,
                 default_button: None,
+                access_keys: false,
             });
             let Action::OpenApp { name: other } = &action else {
                 unreachable!("made above")
@@ -3639,6 +3640,7 @@ impl Engine {
             focused: f_info.as_ref(),
             terminal_line: &terminal_line,
             default_button: b_info.as_ref(),
+            access_keys: self.primary.has_access_keys(),
         });
         if run.mode == ExecMode::DryRun {
             finish(

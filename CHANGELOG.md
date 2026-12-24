@@ -22,6 +22,8 @@ All notable changes to `deskmage` are documented in this file.
   button in focus did. Words are not typed into a button at all now, letters while a menu is
   open ask first, and text is judged again if the focus moves to another field just before it
   is typed.
+- Linux and Windows: Alt and a letter ask first. They press the button that has this letter
+  underlined, "Send" too, and the system does not say which one it is.
 - A click on a group, a row or a whole page is judged as the control in its middle. Before, a
   click on a group named "Toolbar" could press the "Send" button inside it without asking.
 - The `llama-server` that deskmage starts answers only to a key made up for that run. Before,
