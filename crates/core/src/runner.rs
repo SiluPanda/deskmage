@@ -673,6 +673,8 @@ pub struct Engine {
     batch_running: AtomicBool,
     /// Bus sequence just before the last input, of any batch.
     last_input: AtomicU64,
+    /// Bus sequence just before the last look that was installed.
+    last_look: AtomicU64,
     /// Observations list the commands of closed menus that fit this request.
     menus_for: Mutex<Option<Arc<str>>>,
     /// What may have opened the menu on the screen, of any batch.
@@ -691,6 +693,17 @@ pub struct MenusListed<'a>(&'a Engine);
 impl Drop for MenusListed<'_> {
     fn drop(&mut self) {
         *self.0.menus_for.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// While it lives, what an app shows is deskmage's own output
+/// ([`Engine::prints_in`]).
+#[must_use]
+pub struct PrintsIn<'a>(&'a Engine);
+
+impl Drop for PrintsIn<'_> {
+    fn drop(&mut self) {
+        self.0.router.set_prints_in(None);
     }
 }
 
@@ -997,6 +1010,7 @@ impl Engine {
             busy: tokio::sync::Mutex::new(()),
             batch_running: AtomicBool::new(false),
             last_input: AtomicU64::new(0),
+            last_look: AtomicU64::new(0),
             menus_for: Mutex::new(None),
             opener: Mutex::new(None),
             looked: AtomicBool::new(false),
@@ -1149,6 +1163,14 @@ impl Engine {
         MenusListed(self)
     }
 
+    /// Until the returned guard is dropped, `pid` is the terminal that
+    /// deskmage names its steps in ([`EventRouter::set_prints_in`]). Without
+    /// it, each line written there looks like what the step set off.
+    pub fn prints_in(&self, pid: i32) -> PrintsIn<'_> {
+        self.router.set_prints_in(Some(pid));
+        PrintsIn(self)
+    }
+
     /// The names of the open apps. Empty where the system cannot say.
     pub async fn open_apps(&self) -> Vec<String> {
         self.primary.apps().await.unwrap_or_default()
@@ -1203,6 +1225,7 @@ impl Engine {
         }
         let request = self.menus_for.lock().map(|r| r.clone());
         let menus = request.unwrap_or_default().map(MenuLook::About);
+        let before = self.router.bus().last_seq();
         let parts = self.raw_snapshot_and(menus).await?;
         let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
         // Checked again where it counts: a batch that started while the
@@ -1213,6 +1236,7 @@ impl Engine {
         let installed = registry
             .install(parts)
             .map_err(|e| StepError::Platform(PlatformError::Backend(e.to_string())))?;
+        self.last_look.store(before, Ordering::SeqCst);
         self.looked.store(true, Ordering::SeqCst);
         self.typed.store(false, Ordering::SeqCst);
         Ok(installed)
@@ -4440,6 +4464,16 @@ impl Engine {
             );
         }
         abort.bind(cancel.clone());
+        // A batch that begins with a wait waits for a change of what its
+        // planner was shown, or since the last input. It may have come
+        // while the planner thought, with no other one to follow.
+        let since = match self.current_snapshot() {
+            Some(_) => self
+                .last_look
+                .load(Ordering::SeqCst)
+                .max(self.last_input.load(Ordering::SeqCst)),
+            None => self.router.bus().last_seq(),
+        };
         let mut run = Run {
             id: id.clone(),
             mode: match mode {
@@ -4451,7 +4485,7 @@ impl Engine {
             cancel,
             abort,
             rx: self.router.bus().subscribe(),
-            since: self.router.bus().last_seq(),
+            since,
             inputs: 0,
             settled_since: None,
             clocks,
@@ -7051,6 +7085,93 @@ mod page_backend_tests {
         e.rest().await;
         let t = start.elapsed();
         assert!(about(t, r.quiet), "{t:?}");
+    }
+
+    /// It names each step in the terminal it was started from. That line
+    /// looked like the answer to the step, and the screen was looked at
+    /// before the app had one.
+    #[tokio::test(start_paused = true)]
+    async fn what_deskmage_prints_in_a_terminal_is_no_answer_to_a_step() {
+        use crate::events::AxNotification as N;
+        let e = engine(Fixed::new(vec![browser_ax(7)]), Fixed::new(Vec::new()));
+        let ms = Duration::from_millis;
+        let r = e.config().rest;
+        let told = |n: N, pid| {
+            e.router()
+                .ax_notification(ElementSource::Ax, n, None, Some(pid));
+        };
+        let rests = async |by: i32| {
+            e.last_input
+                .store(e.router().bus().last_seq(), Ordering::SeqCst);
+            let start = Instant::now();
+            // The line, and then the dialog that the step opens.
+            let happens = async {
+                told(N::ValueChanged, by);
+                told(N::LayoutChanged, by);
+                tokio::time::sleep_until(start + ms(200)).await;
+                told(N::Created, 7);
+                std::future::pending::<()>().await;
+            };
+            tokio::select! {
+                biased;
+                () = happens => unreachable!(),
+                () = e.rest() => start.elapsed(),
+            }
+        };
+        let printing = e.prints_in(9);
+        assert!(rests(9).await >= ms(200) + r.quiet);
+        // Another app's text is one.
+        assert!(rests(8).await < ms(200));
+        // It voids no refs either, but that the terminal comes to the front
+        // does.
+        e.observe().await.unwrap();
+        let changes = || e.registry.lock().unwrap().changes();
+        let before = changes();
+        told(N::Created, 9);
+        assert_eq!(changes(), before);
+        told(N::FocusedWindowChanged, 9);
+        assert_eq!(changes(), before + 1);
+        drop(printing);
+        assert!(rests(9).await < ms(200));
+    }
+
+    /// The form came while the planner thought. Asked to wait for it then,
+    /// deskmage waited for the next change, and there was none.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_sees_what_has_changed_since_the_last_look() {
+        let e = engine(Fixed::new(vec![browser_ax(7)]), Fixed::new(Vec::new()));
+        let wait = async || {
+            let start = Instant::now();
+            let batch = Batch {
+                id: None,
+                mode: ExecMode::Background,
+                actions: vec![Action::WaitFor {
+                    any: vec![Condition::AxChanged(true)],
+                    all: Vec::new(),
+                    timeout_ms: 1_000,
+                }],
+            };
+            let r = e.run_batch(batch, None, None).await;
+            (r.is_completed(), start.elapsed())
+        };
+        let created = || {
+            let n = crate::events::AxNotification::Created;
+            e.router()
+                .ax_notification(ElementSource::Ax, n, None, Some(7));
+        };
+        // What was there when it looked is no change.
+        created();
+        e.observe().await.unwrap();
+        let (done, took) = wait().await;
+        assert!(!done && took >= Duration::from_secs(1), "{took:?}");
+        e.observe().await.unwrap();
+        created();
+        let (done, took) = wait().await;
+        assert!(done && took < Duration::from_millis(10), "{took:?}");
+        // Nor is what came before the last input.
+        e.last_input
+            .store(e.router().bus().last_seq(), Ordering::SeqCst);
+        assert!(!wait().await.0);
     }
 
     #[tokio::test(start_paused = true)]

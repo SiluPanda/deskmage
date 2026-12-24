@@ -18,11 +18,13 @@ use deskmage_core::action::{Action, Batch, ExecMode, Target};
 use deskmage_core::decide::calibrate::Calibration;
 use deskmage_core::decide::testkit::FnDecider;
 use deskmage_core::decide::{DecideFuture, Decider, DecisionGate, Question};
+use deskmage_core::events::AxNotification;
 use deskmage_core::gate::{ConfirmationGate, DenyAllGate};
 use deskmage_core::platform::{KeyDest, PlatformInput};
 use deskmage_core::playbook::{Args, PlaybookStore, Recorder, ReplayOutcome, replay};
 use deskmage_core::privacy::MaskedFrame;
 use deskmage_core::runner::{BatchCancel, EngineConfig};
+use deskmage_core::snapshot::ElementSource;
 use deskmage_core::sovereignty::AbortCause;
 use tokio::sync::Notify;
 
@@ -1049,6 +1051,49 @@ async fn a_small_model_hears_why_a_step_failed_and_that_it_was_not_done() {
                - Let me think. -> failed: not a step\n\
                - done -> failed: the screen does not show it\nScreen: ";
     assert!(last.contains(did), "{last}");
+}
+
+/// The steps are named in the terminal, which is a change on the screen for
+/// everyone else. The apps are still given time for theirs.
+#[tokio::test(start_paused = true)]
+async fn a_task_does_not_wait_for_the_lines_it_prints() {
+    let run = async |asked_in_terminal: bool| {
+        let r = ready().await;
+        r.sim.set_front(TERM_PID);
+        let planner =
+            ScriptedPlanner::replies("large", [r#"{"op":"open_app","name":"Notes Fixture"}"#]);
+        let cfg = TaskConfig {
+            asked_in_terminal,
+            max_turns: 1,
+            ..config()
+        };
+        let secrets = Args::new();
+        let task = Task {
+            planner: Some(&planner),
+            ..Task::new(&r.engine, &cfg, &secrets)
+        };
+        let start = tokio::time::Instant::now();
+        let prints = async || -> Duration {
+            let mut at = start;
+            loop {
+                at += Duration::from_millis(50);
+                tokio::time::sleep_until(at).await;
+                let n = AxNotification::ValueChanged;
+                r.engine
+                    .router()
+                    .ax_notification(ElementSource::Ax, n, None, Some(TERM_PID));
+            }
+        };
+        tokio::select! {
+            _ = task.run("open my notes") => start.elapsed(),
+            t = prints() => t,
+        }
+    };
+    let (own, other) = (run(true).await, run(false).await);
+    assert!(
+        own + Duration::from_millis(500) < other,
+        "{own:?} {other:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]

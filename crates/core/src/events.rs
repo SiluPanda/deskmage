@@ -116,6 +116,27 @@ impl AxNotification {
             _ => Some(InvalidationScope::Source(source)),
         }
     }
+
+    /// Whether it says that a window, a menu or an app came, went, moved or
+    /// was gone to, and not only that something in a window is other now.
+    fn is_about_windows(&self) -> bool {
+        use AxNotification::*;
+        matches!(
+            self,
+            FocusedWindowChanged
+                | MainWindowChanged
+                | WindowCreated
+                | WindowMoved
+                | WindowResized
+                | WindowMiniaturized
+                | MenuOpened
+                | MenuClosed
+                | ApplicationActivated
+                | ApplicationDeactivated
+                | ApplicationHidden
+                | ApplicationShown
+        )
+    }
 }
 
 /// What happened.
@@ -214,6 +235,8 @@ pub struct EventRouter {
     frames: Mutex<FramePipeline>,
     agent_active: AtomicBool,
     frames_seen: AtomicU64,
+    /// The app whose text is deskmage's own output, if any.
+    prints_in: Mutex<Option<i32>>,
 }
 
 impl EventRouter {
@@ -224,7 +247,15 @@ impl EventRouter {
             frames: Mutex::new(pipeline),
             agent_active: AtomicBool::new(false),
             frames_seen: AtomicU64::new(0),
+            prints_in: Mutex::new(None),
         })
+    }
+
+    /// deskmage writes what it does in a window of `pid`, a terminal. What
+    /// changes in there is then no change on the screen: it voids nothing,
+    /// and nothing that waits for a change hears of it.
+    pub fn set_prints_in(&self, pid: Option<i32>) {
+        *self.prints_in.lock().unwrap_or_else(|e| e.into_inner()) = pid;
     }
 
     pub fn bus(&self) -> &EventBus {
@@ -263,6 +294,10 @@ impl EventRouter {
         identity: Option<u64>,
         pid: Option<i32>,
     ) -> u64 {
+        let own = *self.prints_in.lock().unwrap_or_else(|e| e.into_inner());
+        if own.is_some() && own == pid && !notification.is_about_windows() {
+            return self.bus.last_seq();
+        }
         if let Some(scope) = notification.invalidation(source, identity) {
             self.registry
                 .lock()

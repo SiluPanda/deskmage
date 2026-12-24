@@ -598,6 +598,7 @@ impl<'a> Task<'a> {
         let mut same = 0u32;
         // Whether a terminal in front is only where the request was typed.
         let mut own_terminal = cfg.asked_in_terminal;
+        let mut prints = None;
         if let Some(h) = &heal {
             let kept = h.drift.kept().min(h.base.steps.len());
             did.extend(h.base.steps[..kept].iter().map(|s| Did::Step {
@@ -625,6 +626,10 @@ impl<'a> Task<'a> {
                 Ok(look) => look,
                 Err(cause) => return TaskOutcome::Stopped { cause },
             };
+            if own_terminal && prints.is_none() {
+                let pid = now.as_deref().and_then(terminal_in_front);
+                prints = pid.map(|p| self.engine.prints_in(p));
+            }
             let shown = without_terminal(now.as_ref(), own_terminal);
             let mut parts = vec![Part::Text(format!(
                 "{}\n{}",
@@ -851,6 +856,7 @@ impl<'a> Task<'a> {
                 if failed.is_none() && matches!(a, Action::OpenApp { name } if names_terminal(name))
                 {
                     own_terminal = false;
+                    prints = None;
                 }
                 let known = r.and_then(|s| as_called_here(a, s, after.as_deref()));
                 did.push(Did::Step {
@@ -1503,6 +1509,12 @@ fn done_question(goal: &str, claim: &str, screen: &Snapshot) -> Question {
 /// Said in place of a screen that is only the terminal of the request.
 const OWN_TERMINAL: &str = "The terminal this was asked from is in front. What it shows is left \
                             out, because it is no part of the task. Open the app the task needs.";
+
+/// The process of the terminal in front, if one is.
+fn terminal_in_front(screen: &Snapshot) -> Option<i32> {
+    let (_, app) = screen.apps.iter().find(|(_, a)| is_terminal(a))?;
+    app.pid
+}
 
 /// `screen` as the models get it: only the app's name, if it is the
 /// terminal the request was typed into (`own`).
