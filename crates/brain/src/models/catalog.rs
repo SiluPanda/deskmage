@@ -139,8 +139,8 @@ pub const CATALOG: &[CatalogModel] = &[
             },
             CatalogFile {
                 path: "deskmage-e2b.gguf",
-                size: 48_344_640,
-                sha256: "be16149f326ca4adc5264ce8b2c5d30a9a295d9247cd664bf70e60c531863a9b",
+                size: 48_344_960,
+                sha256: "f95311f0b6486174aafddb5d30e3db1b2441c8dce4a40e114599dff6e0092470",
                 role: FileRole::Adapter,
                 release: Some(Release {
                     repo: "SiluPanda/deskmage",
