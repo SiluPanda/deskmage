@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use deskmage_brain::planner::{Planner, anthropic, compat, gemini, ollama, openai};
+use deskmage_brain::planner::{Planner, anthropic, compact, compat, gemini, ollama, openai};
 use deskmage_brain::task::{Progress, TaskOutcome, TaskReport};
 use deskmage_core::playbook::Args;
 use deskmage_core::secret::{Provider, Secret};
@@ -22,7 +22,36 @@ pub struct PlannerChoice {
     pub api: String,
     pub model: Option<String>,
     pub url: Option<String>,
+    /// How it is asked (`None`: [`Prompt::Compact`] for Deskmage's own
+    /// model, else [`Prompt::Full`]).
+    pub prompt: Option<Prompt>,
 }
+
+/// How a planner is asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Prompt {
+    /// The whole action reference, the conversation and a screenshot.
+    Full,
+    /// The short prompt for a small local model
+    /// ([`deskmage_brain::planner::compact`]).
+    Compact,
+}
+
+impl PlannerChoice {
+    fn compact(&self) -> bool {
+        match self.prompt {
+            Some(p) => p == Prompt::Compact,
+            None => self
+                .model
+                .as_ref()
+                .is_some_and(|m| m.to_ascii_lowercase().contains("deskmage")),
+        }
+    }
+}
+
+/// The context a small model gets from Ollama, whose default can be too
+/// short for a full screen.
+const COMPACT_CONTEXT: u32 = 16_384;
 
 /// The model `c` describes, for the role `flag` (`planner`, `advisor`).
 /// `key` finds a cloud provider's key; `compat_key` is an
@@ -71,13 +100,22 @@ pub fn open_planner(
             if let Some(u) = &c.url {
                 cfg.url.clone_from(u);
             }
+            if c.compact() {
+                cfg.think = Some(false);
+                cfg.temperature = Some(0.0);
+                cfg.num_ctx = Some(COMPACT_CONTEXT);
+            }
             Arc::new(ollama::OllamaPlanner::new(cfg).map_err(|e| e.to_string())?)
         }
         "compat" => {
             let url = c.url.clone().ok_or_else(|| {
                 format!("--{flag} compat needs --{flag}-url (the API root, such as http://127.0.0.1:8000/v1)")
             })?;
-            let cfg = compat::CompatConfig::new(url, model("compat")?, compat_key);
+            let mut cfg = compat::CompatConfig::new(url, model("compat")?, compat_key);
+            if c.compact() {
+                cfg.think = Some(false);
+                cfg.temperature = Some(0.0);
+            }
             Arc::new(compat::CompatPlanner::new(cfg).map_err(|e| e.to_string())?)
         }
         other => {
@@ -87,7 +125,11 @@ pub fn open_planner(
             ));
         }
     };
-    Ok(p)
+    Ok(if c.compact() {
+        Arc::new(compact::CompactPlanner::new(p))
+    } else {
+        p
+    })
 }
 
 /// Secret parameters' values, from `DESKMAGE_SECRET_<NAME>` variables.
@@ -147,6 +189,7 @@ mod tests {
             api: api.into(),
             model: model.map(Into::into),
             url: url.map(Into::into),
+            prompt: None,
         };
         let e = open_planner(&c("compat", Some("m"), None), "advisor", none, None)
             .err()
@@ -185,5 +228,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p.model(), "local-model");
+    }
+
+    #[test]
+    fn deskmages_own_model_gets_the_short_prompt_unless_told_otherwise() {
+        let none = |_: Provider| Err::<Secret, String>("no key".into());
+        let open = |api: &str, model: &str, prompt| {
+            let c = PlannerChoice {
+                api: api.into(),
+                model: Some(model.into()),
+                url: Some("http://127.0.0.1:9/v1".into()),
+                prompt,
+            };
+            open_planner(&c, "planner", none, None).unwrap()
+        };
+        // The short prompt has no picture in it.
+        assert!(!open("ollama", "hf.co/SomeOne/Deskmage-2B-GGUF:Q4_K_M", None).sees());
+        assert!(!open("compat", "deskmage-2b", None).sees());
+        assert!(open("ollama", "some-other-model", None).sees());
+        assert!(!open("ollama", "some-other-model", Some(Prompt::Compact)).sees());
+        assert!(open("compat", "deskmage-2b", Some(Prompt::Full)).sees());
     }
 }

@@ -812,6 +812,10 @@ impl Planner for CompactPlanner {
         self.inner.model()
     }
 
+    fn sees(&self) -> bool {
+        false
+    }
+
     fn plan<'a>(&'a self, req: &'a PlanRequest) -> PlanFuture<'a> {
         Box::pin(async move {
             let view = req.task.as_ref().ok_or_else(|| {

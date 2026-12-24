@@ -81,7 +81,7 @@ fn did(line: &str, why: Option<&str>) -> Did {
         "it did not work" => StepError::Unsupported("x".into()),
         "no app has that name" => PlatformError::NotFound("x".into()).into(),
         "not a step" => StepError::Invalid("x".into()),
-        "the screen does not show it" => return StepError::Invalid("done".into()),
+        "the screen does not show it" => StepError::Invalid("done".into()),
         other => panic!("{other}"),
     });
     if line == "done" {
@@ -89,7 +89,10 @@ fn did(line: &str, why: Option<&str>) -> Did {
     }
     let mut t = Translator::new(None);
     match parse_step(line).map(|s| t.action(s)) {
-        Some(Ok(action)) => Did::Step { action, failed },
+        Some(Ok(action)) => Did::Step {
+            action: Box::new(action),
+            failed,
+        },
         Some(Err(prose)) => Did::Said(prose.trim_end_matches('\n').into()),
         None => Did::Said(format!("{UNREAD}{}", line.trim())),
     }

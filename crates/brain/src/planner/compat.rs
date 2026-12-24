@@ -31,6 +31,11 @@ pub struct CompatConfig {
     /// Ask for token usage at the end of the stream
     /// (`stream_options.include_usage`). A few servers reject the field.
     pub include_usage: bool,
+    /// `temperature` (`None`: the server's default; some models refuse it).
+    pub temperature: Option<f32>,
+    /// Whether the model thinks first, for servers that read it from
+    /// `chat_template_kwargs` (llama.cpp, vLLM, SGLang). `None`: not sent.
+    pub think: Option<bool>,
     pub timeouts: Timeouts,
 }
 
@@ -46,6 +51,8 @@ impl CompatConfig {
             model: model.into(),
             key,
             include_usage: true,
+            temperature: None,
+            think: None,
             timeouts: if local {
                 Timeouts::LOCAL
             } else {
@@ -99,6 +106,12 @@ impl CompatPlanner {
         });
         if self.cfg.include_usage {
             body["stream_options"] = json!({ "include_usage": true });
+        }
+        if let Some(t) = self.cfg.temperature {
+            body["temperature"] = json!(t);
+        }
+        if let Some(t) = self.cfg.think {
+            body["chat_template_kwargs"] = json!({ "enable_thinking": t });
         }
         Ok(body)
     }

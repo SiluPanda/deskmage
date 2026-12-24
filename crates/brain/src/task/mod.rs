@@ -578,7 +578,7 @@ impl<'a> Task<'a> {
         if let Some(h) = &heal {
             let kept = h.drift.kept().min(h.base.steps.len());
             did.extend(h.base.steps[..kept].iter().map(|s| Did::Step {
-                action: s.action.clone(),
+                action: Box::new(s.action.clone()),
                 failed: None,
             }));
         }
@@ -591,7 +591,8 @@ impl<'a> Task<'a> {
             if let Some(cause) = self.stopped() {
                 return TaskOutcome::Stopped { cause };
             }
-            let (now, jpeg) = match self.unless_stopped(self.look(screen.take())).await {
+            let look = self.look(screen.take(), planner.sees());
+            let (now, jpeg) = match self.unless_stopped(look).await {
                 Ok(look) => look,
                 Err(cause) => return TaskOutcome::Stopped { cause },
             };
@@ -798,7 +799,7 @@ impl<'a> Task<'a> {
                     Some(StepOutcome::Denied | StepOutcome::Aborted) | None => continue,
                 };
                 did.push(Did::Step {
-                    action: a.clone(),
+                    action: Box::new(a.clone()),
                     failed,
                 });
             }
@@ -932,14 +933,18 @@ impl<'a> Task<'a> {
         }
     }
 
-    /// The screen now: a snapshot (`fresh`, if one was just taken) and a
-    /// masked screenshot.
-    async fn look(&self, fresh: Option<Arc<Snapshot>>) -> (Option<Arc<Snapshot>>, Option<Vec<u8>>) {
+    /// The screen now: a snapshot (`fresh`, if one was just taken) and,
+    /// with `picture`, a masked screenshot.
+    async fn look(
+        &self,
+        fresh: Option<Arc<Snapshot>>,
+        picture: bool,
+    ) -> (Option<Arc<Snapshot>>, Option<Vec<u8>>) {
         let screen = match fresh {
             Some(s) => Some(s),
             None => self.engine.observe().await.ok(),
         };
-        let jpeg = match self.config.screenshots {
+        let jpeg = match self.config.screenshots.filter(|_| picture) {
             Some(o) => match self
                 .engine
                 .masked_screenshot(self.engine.config().screen)

@@ -28,6 +28,8 @@ pub struct OllamaConfig {
     pub keep_alive: Option<String>,
     /// Context window (`options.num_ctx`).
     pub num_ctx: Option<u32>,
+    /// `options.temperature` (`None`: the model's default).
+    pub temperature: Option<f32>,
     pub timeouts: Timeouts,
 }
 
@@ -39,6 +41,7 @@ impl OllamaConfig {
             think: None,
             keep_alive: None,
             num_ctx: None,
+            temperature: None,
             timeouts: Timeouts::LOCAL,
         }
     }
@@ -82,6 +85,9 @@ impl OllamaPlanner {
         let mut options = json!({ "num_predict": req.max_tokens });
         if let Some(n) = self.cfg.num_ctx {
             options["num_ctx"] = json!(n);
+        }
+        if let Some(t) = self.cfg.temperature {
+            options["temperature"] = json!(t);
         }
         let mut body = json!({
             "model": self.cfg.model,

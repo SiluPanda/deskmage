@@ -283,6 +283,12 @@ struct PlannerArg {
     /// The API root (needed for compat; for the others, a gateway).
     #[arg(long, value_name = "URL", requires = "planner")]
     planner_url: Option<String>,
+    /// How the planner is asked: full (every action, the conversation and
+    /// a screenshot) or compact (a short prompt a small local model can
+    /// follow, one step per line). Default: compact for Deskmage's own
+    /// model, else full.
+    #[arg(long, value_name = "STYLE", requires = "planner")]
+    planner_prompt: Option<task::Prompt>,
     /// A frontier model asked for advice only when the planner is stuck
     /// (one target failing twice, nothing changing twice, a "done" the
     /// check does not bear out), at most twice a task. The same APIs; a
@@ -300,6 +306,7 @@ impl PlannerArg {
         api: Option<&String>,
         model: Option<&String>,
         url: Option<&String>,
+        prompt: Option<task::Prompt>,
         flag: &str,
         key_env: &str,
     ) -> Result<Option<DynPlanner>, String> {
@@ -314,6 +321,7 @@ impl PlannerArg {
                 api: api.clone(),
                 model: model.cloned(),
                 url: url.cloned(),
+                prompt,
             },
             flag,
             |p| {
@@ -333,6 +341,7 @@ impl PlannerArg {
             self.planner.as_ref(),
             self.planner_model.as_ref(),
             self.planner_url.as_ref(),
+            self.planner_prompt,
             "planner",
             task::COMPAT_KEY_ENV[0],
         )
@@ -343,6 +352,7 @@ impl PlannerArg {
             self.advisor.as_ref(),
             self.advisor_model.as_ref(),
             self.advisor_url.as_ref(),
+            Some(task::Prompt::Full),
             "advisor",
             task::COMPAT_KEY_ENV[1],
         )

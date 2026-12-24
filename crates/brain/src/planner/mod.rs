@@ -131,7 +131,7 @@ pub struct TaskView {
 pub enum Did {
     /// A step that ran, and why it failed if it did.
     Step {
-        action: Action,
+        action: Box<Action>,
         failed: Option<StepError>,
     },
     /// A line of prose from the planner.
@@ -235,6 +235,10 @@ pub trait Planner: Send + Sync {
     fn name(&self) -> &'static str;
     /// The model asked for.
     fn model(&self) -> &str;
+    /// Whether it looks at pictures. If not, none are taken for it.
+    fn sees(&self) -> bool {
+        true
+    }
     /// Send the request. Resolves once the provider has accepted it (so a
     /// refused key or a rate limit is an `Err` here); the reply then
     /// streams through the returned [`PlanReply`].
