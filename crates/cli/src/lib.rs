@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub mod bar;
 pub mod check;
 // The daemon and the MCP bridge talk over a Unix socket, or a named pipe
 // on Windows.

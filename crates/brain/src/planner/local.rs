@@ -2,9 +2,10 @@
 //! [`crate::models`], run by llama.cpp's `llama-server` on a loopback port
 //! and asked with the short prompt ([`super::compact`]).
 //!
-//! The model is loaded with the first question, so a task that a playbook
-//! does loads nothing, and unloaded once nothing has been asked for a
-//! while: an app that runs all day does not hold gigabytes all day.
+//! The model is loaded with the first question, or when one is expected
+//! ([`Planner::warm`]), so a task that a playbook does loads nothing, and
+//! unloaded once nothing has been asked for a while: an app that runs all
+//! day does not hold gigabytes all day.
 
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -27,9 +28,10 @@ pub const CONTEXT: u32 = 16_384;
 pub const IDLE: Duration = Duration::from_secs(10 * 60);
 
 /// A local planning model. Its server runs only while it is needed, and
-/// is stopped when this is dropped.
+/// is stopped when this (and every clone, which shares it) is dropped.
+#[derive(Clone)]
 pub struct LocalPlanner {
-    model: String,
+    model: Arc<str>,
     spec: ServerSpec,
     idle: Duration,
     slot: Slot,
@@ -48,7 +50,7 @@ struct Loaded {
 impl LocalPlanner {
     /// `model` (its name, for reports), run as `spec` says. Nothing is
     /// started yet.
-    pub fn new(model: impl Into<String>, spec: ServerSpec) -> Self {
+    pub fn new(model: impl Into<Arc<str>>, spec: ServerSpec) -> Self {
         LocalPlanner {
             model: model.into(),
             spec,
@@ -75,7 +77,7 @@ impl LocalPlanner {
             .await
             .map_err(|e| PlannerError::Connect(format!("the model server's start: {e}")))?
             .map_err(|e| PlannerError::Connect(e.to_string()))?;
-        let mut cfg = CompatConfig::new(server.url(), self.model.as_str(), None);
+        let mut cfg = CompatConfig::new(server.url(), &*self.model, None);
         cfg.think = Some(false);
         cfg.temperature = Some(0.0);
         let (asked, watched) = watch::channel(Instant::now());
@@ -147,6 +149,17 @@ impl Planner for LocalPlanner {
     /// The short prompt has no picture in it.
     fn sees(&self) -> bool {
         false
+    }
+
+    fn ready(&self) -> bool {
+        // Held while the model loads.
+        self.slot.try_lock().is_ok_and(|s| s.is_some())
+    }
+
+    fn warm(&self) {
+        let me = self.clone();
+        // If it cannot load, the question that needs it says why.
+        tokio::spawn(async move { me.loaded().await.map(drop) });
     }
 
     fn plan<'a>(&'a self, req: &'a PlanRequest) -> PlanFuture<'a> {

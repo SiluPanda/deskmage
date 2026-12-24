@@ -254,6 +254,14 @@ pub trait Planner: Send + Sync {
     fn sees(&self) -> bool {
         true
     }
+    /// Whether a question can be answered now, with nothing to load first.
+    fn ready(&self) -> bool {
+        true
+    }
+    /// A question may come soon: load what takes a while to load. Returns
+    /// at once (it needs a tokio runtime); nothing is asked, and nothing
+    /// leaves this computer.
+    fn warm(&self) {}
     /// Send the request. Resolves once the provider has accepted it (so a
     /// refused key or a rate limit is an `Err` here); the reply then
     /// streams through the returned [`PlanReply`].

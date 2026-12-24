@@ -320,17 +320,44 @@ fn a_local_planner_must_be_installed_first_and_be_a_planning_model() {
     let out = deskmage_env(&["run", "--sim", "--grounder", "gemma-4-e2b"], PLAN, &env);
     let err = text(&out.stderr);
     assert!(err.contains("it cannot be the grounder"), "{err}");
-    // With none installed and none asked for, there is no planner.
-    for more in [&[][..], &["--planner", "none"]] {
+    // With none installed, or none wanted, there is no planner: it says why.
+    for (more, why) in [
+        (&[][..], "`deskmage models pull gemma-4-e2b` gets one"),
+        (&["--planner", "none"], "--planner none turns it off"),
+    ] {
         let out = task(more);
         assert_eq!(out.status.code(), Some(2), "{}", both(&out));
         let err = text(&out.stderr);
+        assert!(err.contains(why), "{err}");
+    }
+    // Also when playbooks were tried first, and none matched.
+    let out = deskmage_env(
+        &["task", "--sim", "open my notes"],
+        "",
+        &[
+            ("DESKMAGE_MODELS", dir.path()),
+            ("DESKMAGE_PLAYBOOKS", dir.path()),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", both(&out));
+    let err = text(&out.stderr);
+    assert!(err.contains("deskmage models pull gemma-4-e2b"), "{err}");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+/// Its flags are for the command bar: a daemon without one says so, and
+/// does not start.
+#[test]
+fn a_daemon_with_no_command_bar_takes_no_planner() {
+    for flag in ["--planner", "--advisor"] {
+        let out = deskmage(&["daemon", "--sim", flag, "anthropic"], "");
+        assert_eq!(out.status.code(), Some(2), "{}", both(&out));
+        let err = text(&out.stderr);
         assert!(
-            err.contains("pass --planner") && err.contains("deskmage models"),
+            err.contains("command bar") && err.contains("deskmage task"),
             "{err}"
         );
     }
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
 #[test]

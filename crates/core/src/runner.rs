@@ -1062,6 +1062,21 @@ impl Engine {
         Ok(b.focused().await?)
     }
 
+    /// Say on the pill what is being done.
+    fn say(&self, run: &Run, action: &Action, target: Option<&LiveElement>) {
+        self.overlay(
+            run,
+            OverlayCommand::Pill {
+                mode: if run.mode == ExecMode::Guide {
+                    PillMode::Guide
+                } else {
+                    PillMode::Act
+                },
+                text: doing(action, target),
+            },
+        );
+    }
+
     fn overlay(&self, run: &Run, cmd: OverlayCommand) {
         let Some(o) = &self.overlay else { return };
         let is_pill = matches!(cmd, OverlayCommand::Pill { .. });
@@ -1882,7 +1897,7 @@ impl Engine {
             run,
             OverlayCommand::Pill {
                 mode: PillMode::Act,
-                text: String::new(),
+                text: WORKING.into(),
             },
         );
         let approved = match decision {
@@ -1974,7 +1989,7 @@ impl Engine {
             run,
             OverlayCommand::Pill {
                 mode: PillMode::Act,
-                text: String::new(),
+                text: WORKING.into(),
             },
         );
         Ok(())
@@ -2851,6 +2866,7 @@ impl Engine {
             }
             let expect = matches!(action, Action::Expect { .. });
             let (any, all, ms) = (any.clone(), all.clone(), *timeout_ms);
+            self.say(run, &action, None);
             return match self
                 .wait_conditions(run, &any, &all, Duration::from_millis(u64::from(ms)))
                 .await
@@ -2963,6 +2979,7 @@ impl Engine {
                     reason,
                 );
             }
+            self.say(run, &action, None);
             let t_dispatch = Instant::now();
             return match tools.run(tool, &facts, &run.cancel).await {
                 Ok(out) => {
@@ -3238,6 +3255,7 @@ impl Engine {
                 reason,
             );
         }
+        self.say(run, &action, target.as_ref().and_then(|t| t.live.as_ref()));
         let seq_before = self.router.bus().last_seq();
         let t_dispatch = Instant::now();
         match self
@@ -3410,16 +3428,16 @@ impl Engine {
             .set_agent_active(mode != ExecMode::Guide && mode != ExecMode::DryRun);
         self.pointer_active
             .store(mode == ExecMode::Drive, Ordering::SeqCst);
-        let pill = match mode {
-            ExecMode::Guide => PillMode::Guide,
-            ExecMode::DryRun => PillMode::Thinking,
-            _ => PillMode::Act,
+        let (pill, text) = match mode {
+            ExecMode::Guide => (PillMode::Guide, ""),
+            ExecMode::DryRun => (PillMode::Thinking, ""),
+            _ => (PillMode::Act, WORKING),
         };
         self.overlay(
             &run,
             OverlayCommand::Pill {
                 mode: pill,
-                text: String::new(),
+                text: text.into(),
             },
         );
 
@@ -3582,6 +3600,39 @@ pub fn describe(action: &Action, target: Option<&LiveElement>, app: &AppContext)
     }
 }
 
+/// What the pill says until the first step (or the next) is known.
+const WORKING: &str = "Working…";
+
+/// What the pill says while a step runs: what is done, and to what. Never
+/// the text typed or set, which can be a secret, nor more of a URL than
+/// its host.
+fn doing(action: &Action, target: Option<&LiveElement>) -> String {
+    let name = target
+        .map(|t| t.label.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty())
+        .map(|l| format!(" “{}”", truncate(&l, 40)))
+        .unwrap_or_default();
+    match action {
+        Action::Click { .. } | Action::Press { .. } => format!("Pressing{name}"),
+        Action::FocusOrClick { .. } | Action::Focus { .. } => format!("Going to{name}"),
+        Action::SetValue { .. } => format!("Filling in{name}"),
+        Action::Type { .. } => "Typing".into(),
+        Action::Key { combo, .. } => format!("Pressing {combo}"),
+        Action::Scroll { .. } => "Scrolling".into(),
+        Action::Drag { .. } => format!("Dragging{name}"),
+        Action::WaitFor { .. } | Action::Expect { .. } => "Waiting".into(),
+        Action::Navigate { url } => match crate::firewall::url_host(url) {
+            Some(host) => format!("Opening {}", truncate(&host, 60)),
+            None => "Opening a page".into(),
+        },
+        Action::OpenApp { name } => format!("Opening {}", truncate(name, 60)),
+        Action::Mute { muted: true } => "Muting the sound".into(),
+        Action::Mute { muted: false } => "Unmuting the sound".into(),
+        Action::Observe {} | Action::Highlight { .. } => "Looking".into(),
+        Action::Tool { tool } => format!("Using the {} tool", tool.name()),
+    }
+}
+
 /// The answer a risk question is asked about.
 const RISKY: &str = "risky";
 
@@ -3698,6 +3749,51 @@ fn pick_raw<'a>(
             label: label.to_string(),
             count: loose.len(),
         }),
+    }
+}
+
+#[cfg(test)]
+mod doing_tests {
+    use super::*;
+
+    #[test]
+    fn a_page_is_named_by_its_host_alone() {
+        let go = |url: &str| doing(&Action::Navigate { url: url.into() }, None);
+        assert_eq!(
+            go("https://user:pw@mail.example.com/reset?token=abc#x"),
+            "Opening mail.example.com"
+        );
+        assert_eq!(go("data:text/html,secret"), "Opening a page");
+        assert_eq!(go("not a url"), "Opening a page");
+    }
+
+    #[test]
+    fn a_long_or_broken_name_stays_one_short_line() {
+        let mut t = LiveElement {
+            role: Role::Button,
+            label: format!("Send\n  to {}", "everyone ".repeat(20)),
+            value: Some("a value".into()),
+            frame: Rect::new(0.0, 0.0, 10.0, 10.0),
+            enabled: true,
+            focused: false,
+            secure: false,
+            parent_label: None,
+            autocomplete: None,
+            input_type: None,
+            identity: 1,
+            handle: crate::snapshot::NativeHandle(1),
+            app: AppContext::default(),
+        };
+        let press = Action::Press {
+            target: Target::label("Send"),
+        };
+        let said = doing(&press, Some(&t));
+        assert!(said.starts_with("Pressing “Send to everyone"), "{said}");
+        assert!(said.ends_with("…”") && !said.contains('\n'), "{said}");
+        assert!(said.chars().count() < 60, "{said}");
+        // Without a name there is nothing to quote.
+        t.label = "  ".into();
+        assert_eq!(doing(&press, Some(&t)), "Pressing");
     }
 }
 

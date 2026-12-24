@@ -61,18 +61,16 @@ impl PlannerChoice {
 /// short for a full screen.
 const COMPACT_CONTEXT: u32 = 16_384;
 
-/// A session's planner when the command line named none: the planning
-/// model installed on this computer, if there is one. If it cannot run, the
-/// session goes on without it, and says why.
-pub fn installed_planner(llama_server: Option<&PathBuf>) -> Option<Arc<dyn Planner>> {
-    let store = models::store().ok()?;
-    let m = models::installed_planner(&store)?;
+/// The planner when the command line named none: the planning model
+/// installed on this computer. Else what the user can do to have one.
+pub fn installed_planner(llama_server: Option<&PathBuf>) -> Result<Arc<dyn Planner>, String> {
+    let store = models::store()?;
+    let Some(m) = models::installed_planner(&store) else {
+        return Err(models::no_planner());
+    };
     match models::open_local(&store, Some(m.id), llama_server) {
-        Ok(p) => Some(Arc::new(p)),
-        Err(e) => {
-            eprintln!("deskmage: {} is installed, but {e}", m.id);
-            None
-        }
+        Ok(p) => Ok(Arc::new(p)),
+        Err(e) => Err(format!("{} is installed, but {e}", m.id)),
     }
 }
 

@@ -87,6 +87,13 @@ const SEARCH: &str = "https://www.google.com/search?q=";
 /// [`Did::Said`].
 const NOTE: &str = "Note: ";
 const UNREAD: &str = "Not a step: ";
+
+/// Whether a line of prose is this module's own: a note the model made for
+/// itself, or a line that was no step. Nothing in it is for the user.
+pub fn aside(line: &str) -> bool {
+    line.starts_with(NOTE) || line.starts_with(UNREAD)
+}
+
 /// What a step asserts about an element it says has no name.
 const NAMELESS: &str = "(an element without a name)";
 
@@ -814,6 +821,14 @@ impl Planner for CompactPlanner {
 
     fn sees(&self) -> bool {
         false
+    }
+
+    fn ready(&self) -> bool {
+        self.inner.ready()
+    }
+
+    fn warm(&self) {
+        self.inner.warm();
     }
 
     fn plan<'a>(&'a self, req: &'a PlanRequest) -> PlanFuture<'a> {

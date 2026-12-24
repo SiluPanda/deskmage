@@ -1367,6 +1367,27 @@ fn classify(text: &str) -> Option<Said> {
     })
 }
 
+/// Whether a line of a plan's prose is its verdict (`Done:`, `Question:`):
+/// the task's outcome tells the user that, better than a note would.
+pub fn is_verdict(line: &str) -> bool {
+    let line = line.trim();
+    ["done:", "question:"]
+        .iter()
+        .any(|p| strip_prefix_ci(line, p).is_some())
+}
+
+/// `request` once the user has answered the question it ended with
+/// ([`TaskOutcome::NeedsUser`]): a request for a new task, that says both.
+pub fn with_answer(request: &str, question: &str, answer: &str) -> String {
+    let one_line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!(
+        "{} (You asked: \"{}\" My answer: {})",
+        one_line(request),
+        truncate(&one_line(question), 300),
+        one_line(answer)
+    )
+}
+
 /// A plan whose last line says it is done.
 fn claims_done(text: &str) -> Option<String> {
     strip_prefix_ci(last_prose(text), "done:").map(str::to_string)

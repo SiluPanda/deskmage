@@ -18,7 +18,9 @@ use deskmage_core::gate::{
     ScriptedGate,
 };
 use deskmage_core::keys::{Key, KeyCombo, Modifier, NamedKey};
-use deskmage_core::platform::{KeyDest, OverlayCommand, PlatformAccessibility, PlatformInput};
+use deskmage_core::platform::{
+    KeyDest, OverlayCommand, PillMode, PlatformAccessibility, PlatformInput,
+};
 use deskmage_core::runner::{
     BatchCancel, BatchEvent, BatchStatus, EngineConfig, StepError, StepOutcome,
 };
@@ -1017,6 +1019,114 @@ async fn guide_mode_only_draws() {
             .overlay_log()
             .iter()
             .any(|(_, c)| matches!(c, OverlayCommand::Highlight { .. }))
+    );
+}
+
+/// The pill's lines so far, the empty ones (a mode alone) left out.
+fn pill_lines(r: &Rig) -> Vec<(PillMode, String)> {
+    r.sim
+        .overlay_log()
+        .into_iter()
+        .filter_map(|(_, c)| match c {
+            OverlayCommand::Pill { mode, text } if !text.is_empty() => Some((mode, text)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whoever watches sees what is done, step by step; what is typed or set
+/// can be a secret, and is never shown.
+#[tokio::test(start_paused = true)]
+async fn the_pill_names_each_step_and_never_what_is_typed() {
+    let mut r = rig();
+    r.start_frames();
+    r.engine.observe().await.unwrap();
+    r.wait_frames(2).await;
+    let steps = vec![
+        press("New Note"),
+        Action::FocusOrClick {
+            target: Target::label("Search"),
+        },
+        Action::Type {
+            text: "the launch code is 0000".into(),
+            clear_first: true,
+            target: None,
+        },
+        Action::Key {
+            combo: "Return".parse().unwrap(),
+            target: None,
+        },
+        Action::SetValue {
+            target: Target::label("Note body"),
+            value: "sesame opens it".into(),
+        },
+        Action::WaitFor {
+            any: vec![exists("New Note")],
+            all: Vec::new(),
+            timeout_ms: 500,
+        },
+    ];
+    let res = r
+        .engine
+        .run_batch(batch(ExecMode::Background, steps), None, None)
+        .await;
+    assert!(res.is_completed(), "{:?}", res.status);
+    let said = pill_lines(&r);
+    assert!(said.iter().all(|(m, _)| *m == PillMode::Act), "{said:?}");
+    let said: Vec<&str> = said.iter().map(|(_, t)| t.as_str()).collect();
+    assert_eq!(
+        said,
+        [
+            "Working…",
+            "Pressing “New Note”",
+            "Going to “Search”",
+            "Typing",
+            "Pressing Return",
+            "Filling in “Note body”",
+            "Waiting",
+        ]
+    );
+    // It is over: the pill goes.
+    assert!(matches!(
+        r.sim.overlay_log().last().unwrap().1,
+        OverlayCommand::Pill { mode: PillMode::Idle, ref text } if text.is_empty()
+    ));
+}
+
+/// A step that did not run is not announced as if it had: a declined one
+/// ends with the question, a dry run says nothing.
+#[tokio::test(start_paused = true)]
+async fn the_pill_does_not_announce_a_step_that_does_not_run() {
+    let mut r = rig();
+    r.start_frames();
+    r.engine.observe().await.unwrap();
+    r.wait_frames(2).await;
+    let res = r
+        .engine
+        .run_batch(batch(ExecMode::DryRun, vec![press("New Note")]), None, None)
+        .await;
+    assert!(res.is_completed(), "{:?}", res.status);
+    assert_eq!(pill_lines(&r), []);
+    let res = r
+        .engine
+        .run_batch(
+            batch(ExecMode::Background, vec![press("Delete")]),
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(res.status, BatchStatus::Denied { .. }),
+        "{:?}",
+        res.status
+    );
+    assert_eq!(
+        pill_lines(&r),
+        [
+            (PillMode::Act, "Working…".to_string()),
+            (PillMode::Review, "Waiting for your OK".to_string()),
+            (PillMode::Act, "Working…".to_string()),
+        ]
     );
 }
 

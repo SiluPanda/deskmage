@@ -566,8 +566,15 @@ final class KeyablePanel: NSPanel {
 @MainActor final class Pill {
     let panel: NSPanel
     let dot = CALayer()
-    let label = NSTextField(labelWithString: "")
+    let label = NSTextField(wrappingLabelWithString: "")
     let background = CALayer()
+    /// Counts what was shown: a message leaves only if nothing replaced it.
+    private var shown = 0
+    static let maxWidth: CGFloat = 520
+    /// A longer text ends in "…" there.
+    static let maxLines = 4
+    /// What the dot and the margins take of the width.
+    private static let around: CGFloat = 46
 
     init() {
         panel = NSPanel(
@@ -588,8 +595,16 @@ final class KeyablePanel: NSPanel {
         v.layer?.addSublayer(dot)
         label.font = NSFont.systemFont(ofSize: 13, weight: .medium)
         label.textColor = .white
+        label.isSelectable = false
+        label.maximumNumberOfLines = Self.maxLines
+        label.cell?.truncatesLastVisibleLine = true
         v.addSubview(label)
         panel.contentView = v
+    }
+
+    /// How long a message stays: time to notice it and to read it.
+    static func readingTime(_ text: String) -> TimeInterval {
+        min(30, 5 + 0.07 * Double(text.count))
     }
 
     static func color(_ mode: String) -> NSColor {
@@ -605,26 +620,49 @@ final class KeyablePanel: NSPanel {
         }
     }
 
+    /// Show `text`, or the mode's name. When idle, a text is a message (an
+    /// answer, what went wrong): it leaves once there was time to read it.
+    /// Everything else stays until the next.
     func show(mode: String, text: String) {
+        shown += 1
         if mode == "idle" && text.isEmpty {
             panel.orderOut(nil)
             return
         }
-        let shown = text.isEmpty ? mode.capitalized : text
-        label.stringValue = shown
-        let tw = ceil(label.intrinsicContentSize.width)
-        let w = min(520, tw + 46), h: CGFloat = 32
         guard let screen = NSScreen.screens.first else { return }
+        let size = lay(mode: mode, text: text.isEmpty ? mode.capitalized : text)
         let top = screen.visibleFrame.maxY - 8
-        panel.setFrame(NSRect(x: screen.frame.midX - w / 2, y: top - h, width: w, height: h), display: false)
+        panel.setFrame(
+            NSRect(
+                x: screen.frame.midX - size.width / 2, y: top - size.height, width: size.width,
+                height: size.height), display: false)
+        panel.orderFrontRegardless()
+        guard mode == "idle" else { return }
+        let this = shown
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.readingTime(text)) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.shown == this else { return }
+                self.panel.orderOut(nil)
+            }
+        }
+    }
+
+    /// Lay out the pill's contents; the size they need.
+    func lay(mode: String, text: String) -> NSSize {
+        label.stringValue = text
+        let room = Self.maxWidth - Self.around
+        let fit = label.sizeThatFits(NSSize(width: room, height: .greatestFiniteMagnitude))
+        let tw = ceil(min(fit.width, room)), th = ceil(fit.height)
+        let w = tw + Self.around, h = max(32, th + 14)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         background.frame = CGRect(x: 0, y: 0, width: w, height: h)
-        dot.frame = CGRect(x: 14, y: h / 2 - 5, width: 10, height: 10)
+        // Beside the first line.
+        dot.frame = CGRect(x: 14, y: h - 21, width: 10, height: 10)
         dot.backgroundColor = Pill.color(mode).cgColor
         CATransaction.commit()
-        label.frame = NSRect(x: 32, y: (h - 18) / 2, width: tw + 4, height: 18)
-        panel.orderFrontRegardless()
+        label.frame = NSRect(x: 32, y: (h - th) / 2, width: tw, height: th)
+        return NSSize(width: w, height: h)
     }
 }
 
@@ -666,6 +704,11 @@ final class KeyablePanel: NSPanel {
     }
 
     var isShown: Bool { panel.isVisible }
+
+    /// Whether what is typed answers a question.
+    func setAnswering(_ yes: Bool) {
+        field.placeholderString = yes ? "Your answer…" : "Ask Deskmage…"
+    }
 
     func show() {
         guard let screen = NSScreen.screens.first else { return }
@@ -1075,6 +1118,13 @@ public func od_overlay_command_bar(_ show: Bool) {
             guard let o = Overlay.shared else { return }
             show ? o.bar.show() : o.bar.hide()
         }
+    }
+}
+
+@_cdecl("od_overlay_set_answering")
+public func od_overlay_set_answering(_ yes: Bool) {
+    DispatchQueue.main.async {
+        MainActor.assumeIsolated { Overlay.shared?.bar.setAnswering(yes) }
     }
 }
 

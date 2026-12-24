@@ -51,6 +51,20 @@ fn a_plan_can_claim_the_task_with_its_last_line() {
     assert_eq!(claims_done("Not done: one more step"), None);
 }
 
+#[test]
+fn an_answer_goes_with_the_request_and_the_question() {
+    assert_eq!(
+        with_answer(
+            "tell Sam\n I'm late",
+            "Which Sam:\n- Lee\n- Ortiz?",
+            " Lee "
+        ),
+        "tell Sam I'm late (You asked: \"Which Sam: - Lee - Ortiz?\" My answer: Lee)"
+    );
+    assert!(is_verdict("Done: it is open") && is_verdict(" question: which one?"));
+    assert!(!is_verdict("Done with the first step") && !is_verdict("Opening it."));
+}
+
 fn snapshot(text: &str) -> Snapshot {
     use deskmage_core::snapshot::{AppContext, ElementSource};
     Snapshot {

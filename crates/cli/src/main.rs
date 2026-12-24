@@ -107,13 +107,16 @@ enum Cmd {
     },
     /// Serve the protocol on a private socket (a named pipe on Windows),
     /// driving this desktop: the overlay and the Esc×2 kill switch come with
-    /// it (and on macOS the menu-bar item and the ⌃⌥Space command bar).
+    /// it (and on macOS the menu-bar item and the ⌃⌥Space command bar,
+    /// where --planner carries out what you type).
     Daemon {
         /// Drive the built-in simulated desktop instead of this one.
         #[arg(long)]
         sim: bool,
         #[arg(long)]
         socket: Option<PathBuf>,
+        #[command(flatten)]
+        planner: PlannerArg,
         #[command(flatten)]
         workspace: WorkspaceArg,
         #[command(flatten)]
@@ -324,13 +327,20 @@ impl PlannerArg {
         )
     }
 
-    /// The planner; a local one is run by `llama_server`.
-    fn planner(&self, llama_server: Option<&PathBuf>) -> Result<Option<DynPlanner>, String> {
+    /// The planner (a local one is run by `llama_server`), or why there is
+    /// none, for whoever needs one. The outer error is a mistake in the
+    /// flags.
+    fn planner(
+        &self,
+        llama_server: Option<&PathBuf>,
+    ) -> Result<Result<DynPlanner, String>, String> {
         let Some(api) = &self.planner else {
             return Ok(task::installed_planner(llama_server));
         };
         if api.eq_ignore_ascii_case(task::NO_PLANNER) {
-            return Ok(None);
+            return Ok(Err(
+                "that needs a planner, and --planner none turns it off".into()
+            ));
         }
         let c = task::PlannerChoice {
             api: api.clone(),
@@ -339,7 +349,38 @@ impl PlannerArg {
             prompt: self.planner_prompt,
             llama_server: llama_server.cloned(),
         };
-        Self::open(&c, "planner", task::COMPAT_KEY_ENV[0]).map(Some)
+        Self::open(&c, "planner", task::COMPAT_KEY_ENV[0]).map(Ok)
+    }
+
+    /// What carries out the command bar's requests.
+    #[cfg(target_os = "macos")]
+    fn planning(
+        &self,
+        llama_server: Option<&PathBuf>,
+    ) -> Result<deskmage_cli::bar::Planning, String> {
+        use deskmage_cli::bar::Planning;
+        let planning = if self.planner.is_none() {
+            // Looked for when it is needed: it may be installed later.
+            Planning::installed(llama_server.cloned())
+        } else {
+            match self.planner(llama_server)? {
+                Ok(p) => Planning::with(p),
+                Err(why) => Planning::without(why),
+            }
+        };
+        Ok(planning.with_advisor(self.advisor()?))
+    }
+
+    /// These flags on a daemon that has no command bar.
+    fn unused_by_the_daemon(&self) -> Result<(), String> {
+        if self.planner.is_none() && self.advisor.is_none() {
+            return Ok(());
+        }
+        Err(
+            "daemon: --planner and --advisor are for the command bar, which only the macOS \
+             desktop has; `deskmage task` carries out a request here"
+                .into(),
+        )
     }
 
     fn advisor(&self) -> Result<Option<DynPlanner>, String> {
@@ -655,6 +696,8 @@ fn native_options(
         tools: parts.tools,
         grounder: parts.grounder,
         decisions: parts.decisions,
+        #[cfg(target_os = "macos")]
+        planning: Arc::new(deskmage_cli::bar::Planning::installed(None)),
     }
 }
 
@@ -750,7 +793,9 @@ fn main() -> ExitCode {
             sim: false,
             socket: None,
             // Tools, grounding and the decision gate are opt-in: the app
-            // starts without them.
+            // starts without them. Its command bar plans with the model
+            // installed here, if there is one.
+            planner: PlannerArg::default(),
             workspace: WorkspaceArg::default(),
             grounder: GrounderArg::default(),
             decider: DeciderArg::default(),
@@ -882,23 +927,41 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
         Cmd::Daemon {
             sim: false,
             socket,
+            planner,
             workspace,
             grounder,
             decider,
             native,
         } => {
+            #[cfg(target_os = "macos")]
+            let planning = Arc::new(planner.planning(grounder.llama_server.as_ref())?);
+            #[cfg(not(target_os = "macos"))]
+            planner.unused_by_the_daemon()?;
             // Started first, stopped last: the session's grounding model.
             let grounding = grounder.open()?;
-            native_daemon(socket, &native, extras(&workspace, &grounding, &decider)?)?;
+            let parts = extras(&workspace, &grounding, &decider)?;
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            let opts = native_options(&native, true, parts);
+            #[cfg(target_os = "macos")]
+            let opts = deskmage_cli::native::NativeOptions { planning, ..opts };
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            native_daemon(socket, opts)?;
+            #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+            {
+                let _ = (socket, native, parts);
+                return Err(NO_NATIVE_BACKEND.into());
+            }
         }
         Cmd::Daemon {
             sim: true,
             socket,
+            planner,
             workspace,
             grounder,
             decider,
             ..
         } => {
+            planner.unused_by_the_daemon()?;
             let grounding = grounder.open()?;
             sim_daemon(socket, extras(&workspace, &grounding, &decider)?)?;
         }
@@ -1337,13 +1400,12 @@ fn native_voice(
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn native_daemon(
     socket: Option<PathBuf>,
-    args: &NativeArgs,
-    parts: RigExtras,
+    opts: deskmage_cli::native::NativeOptions,
 ) -> Result<(), String> {
     use deskmage_cli::native::{self, Native};
     let path = socket.unwrap_or_else(daemon::default_socket_path);
     native::run(
-        native_options(args, true, parts),
+        opts,
         Box::new(move |n: Native| {
             Box::pin(async move {
                 let (listener, owner) = daemon::bind(&path).await.map_err(|e| e.to_string())?;
@@ -1368,11 +1430,6 @@ fn native_daemon(
             })
         }),
     )
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-fn native_daemon(_: Option<PathBuf>, _: &NativeArgs, _: RigExtras) -> Result<(), String> {
-    Err(NO_NATIVE_BACKEND.into())
 }
 
 /// Print a recorded batch's result, and where it was kept.
@@ -1500,12 +1557,13 @@ fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
     } else {
         Some(playbook::store()?)
     };
-    if planner.is_none() && store.is_none() {
-        return Err(
-            "with --no-playbooks, pass --planner or install a planning model (`deskmage \
-             models`): there is nothing else to do it with"
-                .into(),
-        );
+    // Why there is no planner, for a request that turns out to need one.
+    let (planner, no_planner) = match planner {
+        Ok(p) => (Some(p), None),
+        Err(why) => (None, Some(why)),
+    };
+    if let (Some(why), None) = (&no_planner, &store) {
+        return Err(format!("with --no-playbooks, {why}"));
     }
     let secrets = task::secrets_from(std::env::vars());
     let cfg = TaskConfig {
@@ -1556,6 +1614,11 @@ fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
     match &report.outcome {
         TaskOutcome::NeedsUser { question } => eprintln!("deskmage: {question}"),
         TaskOutcome::Done { summary } if !summary.is_empty() => eprintln!("deskmage: {summary}"),
+        TaskOutcome::GaveUp { .. } => {
+            if let Some(why) = no_planner {
+                eprintln!("deskmage: {why}");
+            }
+        }
         _ => {}
     }
     Ok(ExitCode::from(task::exit_code(&report)))

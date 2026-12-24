@@ -7,18 +7,18 @@
 //! * the menu-bar item's Stop Now panics the engine, as Esc×2 does;
 //! * after a stop, a panic or a yield to the user's mouse, the item
 //!   offers Resume, which re-arms;
-//! * the ⌃⌥Space command bar runs Tier 0 commands.
+//! * the ⌃⌥Space command bar runs instant commands, and carries out
+//!   requests in words ([`crate::bar`]).
 //!
 //! A browser joins only if the user opts in (`--cdp`): deskmage attaches
 //! to its remote-debugging endpoint, never to a profile on its own.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use deskmage_brain::instant::{Grammar, KeyStyle, Route, Tier0};
-use deskmage_brain::task::{Task, TaskConfig, TaskOutcome, TaskStop};
+use deskmage_brain::instant::Route;
+use deskmage_brain::task::TaskStop;
 use deskmage_cdp::tabs::BrowserTabs;
-use deskmage_core::action::{Batch, ExecMode};
 use deskmage_core::decide::DecisionGate;
 use deskmage_core::firewall::Firewall;
 use deskmage_core::gate::OverlayGate;
@@ -42,6 +42,7 @@ use deskmage_platform_macos::system::{self, Permissions};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::bar::{Bar, Planning, STOPPED, Typed, View};
 pub use crate::session::{BrowserChoice, HushSlot, WorkFuture};
 
 #[derive(Clone)]
@@ -61,8 +62,11 @@ pub struct NativeOptions {
     pub tools: Option<Arc<ShadowTools>>,
     /// The grounding model for described targets (`vla_hint`).
     pub grounder: Option<Arc<dyn Grounder>>,
-    /// The decision gate: a semantic risk check on Yellow steps.
+    /// The decision gate: a semantic risk check on Yellow steps, and the
+    /// check of a planner's "done".
     pub decisions: Option<DecisionGate>,
+    /// What carries out the command bar's requests (if there is a bar).
+    pub planning: Arc<Planning>,
 }
 
 impl std::fmt::Debug for NativeOptions {
@@ -76,6 +80,7 @@ impl std::fmt::Debug for NativeOptions {
             .field("tools", &self.tools)
             .field("grounder", &self.grounder.as_ref().map(|g| g.model()))
             .field("decisions", &self.decisions.as_ref().map(|d| d.model()))
+            .field("planning", &self.planning)
             .finish()
     }
 }
@@ -91,6 +96,7 @@ impl Default for NativeOptions {
             tools: None,
             grounder: None,
             decisions: None,
+            planning: Arc::new(Planning::installed(None)),
         }
     }
 }
@@ -288,9 +294,12 @@ async fn session<T>(
         .map_err(|e| format!("the kill switch could not be armed: {e}"))?;
     let quit = CancellationToken::new();
     let shell_done = CancellationToken::new();
+    let bar = Bar::new(engine.clone(), overlay.clone())
+        .with_playbooks(PlaybookStore::default_dir().map(PlaybookStore::new))
+        .with_planning(opts.planning.clone())
+        .with_gate(opts.decisions.clone());
     let shell = tokio::spawn(shell(
-        Shell::new(engine.clone(), overlay.clone(), quit.clone())
-            .with_playbooks(PlaybookStore::default_dir().map(PlaybookStore::new)),
+        Shell::new(engine.clone(), overlay.clone(), bar, quit.clone()),
         events,
         signals,
         shell_done.clone(),
@@ -370,17 +379,25 @@ async fn shell(
     sh.finish().await;
 }
 
+impl View for MacOverlay {
+    fn pill(&self, mode: PillMode, text: &str) {
+        pill(self, mode, text);
+    }
+
+    fn answering(&self, yes: bool) {
+        self.set_answering(yes);
+    }
+}
+
 /// What the overlay shell does with each event.
 pub struct Shell {
     engine: Arc<Engine>,
     overlay: Arc<MacOverlay>,
-    tier0: Arc<Mutex<Tier0>>,
+    bar: Arc<Bar>,
     quit: CancellationToken,
     /// A command runs once the bar is gone and the user's app has the
     /// keys again: `Command` arrives just before `CommandBarHidden`.
     submitted: Option<String>,
-    /// Where a command no instant one covers finds a playbook.
-    playbooks: Option<Arc<PlaybookStore>>,
     /// The bar's latest command, running or ended: one runs at a time.
     running: Option<Running>,
 }
@@ -392,23 +409,21 @@ struct Running {
 }
 
 impl Shell {
-    pub fn new(engine: Arc<Engine>, overlay: Arc<MacOverlay>, quit: CancellationToken) -> Self {
+    /// `bar` runs the command bar's commands, on `engine`.
+    pub fn new(
+        engine: Arc<Engine>,
+        overlay: Arc<MacOverlay>,
+        bar: Bar,
+        quit: CancellationToken,
+    ) -> Self {
         Self {
             engine,
             overlay,
-            tier0: Arc::new(Mutex::new(Tier0::new(Grammar::new(KeyStyle::Mac)))),
+            bar: Arc::new(bar),
             quit,
             submitted: None,
-            playbooks: None,
             running: None,
         }
-    }
-
-    /// Commands no instant one covers replay a playbook from `store` that
-    /// matches them (with no model: the bar has no planner).
-    pub fn with_playbooks(mut self, store: Option<PlaybookStore>) -> Self {
-        self.playbooks = store.map(Arc::new);
-        self
     }
 
     /// Handle one overlay event; whether a command started running (see
@@ -417,11 +432,7 @@ impl Shell {
         match e {
             OverlayEvent::MenuStop => {
                 self.engine.kill_switch().panic(AbortCause::PanicHotkey);
-                pill(
-                    &self.overlay,
-                    PillMode::Stopped,
-                    "Stopped. Choose Resume in the menu bar to continue.",
-                );
+                pill(&self.overlay, PillMode::Stopped, STOPPED);
             }
             OverlayEvent::MenuPause => {
                 self.engine.yield_control().request_yield();
@@ -430,19 +441,24 @@ impl Shell {
             OverlayEvent::MenuResume => resume(&self.engine, &self.overlay),
             OverlayEvent::MenuQuit => self.quit.cancel(),
             OverlayEvent::Command(text) => self.submitted = Some(text),
-            OverlayEvent::CommandBarShown => pill(&self.overlay, PillMode::Idle, ""),
+            OverlayEvent::CommandBarShown => {
+                self.bar.opened();
+                // A question stays in sight while it is answered, and so
+                // does what still runs.
+                if !self.bar.is_asking() && !self.is_running() {
+                    pill(&self.overlay, PillMode::Idle, "");
+                }
+            }
             OverlayEvent::CommandBarHidden => {
                 let Some(text) = self.submitted.take() else {
+                    self.bar.dismissed();
                     return false;
                 };
-                let route = self
-                    .tier0
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .route(&text);
-                match route {
+                let typed = self.bar.read(text);
+                match typed.route {
                     // Control words act at once, whatever is running.
                     Route::Stop => {
+                        self.bar.dismissed();
                         self.stop_running(AbortCause::ClientRequest);
                         self.engine
                             .kill_switch()
@@ -454,8 +470,8 @@ impl Shell {
                         pill(&self.overlay, PillMode::Paused, "Paused");
                     }
                     Route::Resume => resume(&self.engine, &self.overlay),
-                    route @ (Route::Run { .. } | Route::Planner) => {
-                        self.start(text, route);
+                    Route::Run { .. } | Route::Planner => {
+                        self.start(typed);
                         return true;
                     }
                 }
@@ -465,31 +481,27 @@ impl Shell {
         false
     }
 
-    /// Run the bar's `text` as `route` says, once the command before it
-    /// has ended: that one is stopped now if it still runs (the newest
-    /// command takes over), so that two never overlap.
-    fn start(&mut self, text: String, route: Route) {
+    /// Run what was typed in the bar, once the command before it has
+    /// ended: that one is stopped now if it still runs (the newest command
+    /// takes over), so that two never overlap.
+    fn start(&mut self, typed: Typed) {
         let before = self.running.take().map(|r| {
             r.stop.stop(AbortCause::ClientRequest);
             r.task
         });
         let stop = TaskStop::new();
-        let command = run_command(
-            self.engine.clone(),
-            self.overlay.clone(),
-            self.tier0.clone(),
-            self.playbooks.clone(),
-            text,
-            route,
-            stop.clone(),
-        );
+        let (bar, stopped) = (self.bar.clone(), stop.clone());
         let task = tokio::spawn(async move {
             if let Some(before) = before {
                 let _ = before.await;
             }
-            command.await;
+            bar.run(typed, stopped).await;
         });
         self.running = Some(Running { stop, task });
+    }
+
+    fn is_running(&self) -> bool {
+        self.running.as_ref().is_some_and(|r| !r.task.is_finished())
     }
 
     /// Stop the bar's command, if one runs.
@@ -545,128 +557,6 @@ fn resume(engine: &Engine, overlay: &MacOverlay) {
     pill(overlay, PillMode::Idle, "");
 }
 
-/// Run one of the bar's commands (an instant one, or a playbook's
-/// replay) until it ends or `stop` stops it.
-async fn run_command(
-    engine: Arc<Engine>,
-    overlay: Arc<MacOverlay>,
-    tier0: Arc<Mutex<Tier0>>,
-    playbooks: Option<Arc<PlaybookStore>>,
-    text: String,
-    route: Route,
-    stop: TaskStop,
-) {
-    // A command stopped (by the user, or for the next one) shows nothing.
-    let stopped = || stop.cause().is_some();
-    if stopped() {
-        return;
-    }
-    match route {
-        Route::Run { rule, actions } => {
-            let batch = Batch {
-                id: Some(format!("bar-{rule}")),
-                mode: ExecMode::Background,
-                actions: actions.clone(),
-            };
-            let result = engine
-                .run_batch_with(batch, None, None, stop.batch_cancel())
-                .await;
-            if result.is_completed() {
-                tier0
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remember(&actions);
-            } else if !engine.kill_switch().is_latched() && !stopped() {
-                let why = serde_json::to_value(&result)
-                    .ok()
-                    .and_then(|v| {
-                        v["error"]["message"]
-                            .as_str()
-                            .or(v["reason"].as_str())
-                            .map(str::to_string)
-                    })
-                    .unwrap_or_else(|| "it did not complete".into());
-                pill(&overlay, PillMode::Stopped, format!("“{text}”: {why}"));
-            }
-        }
-        Route::Planner => {
-            let replayed = match playbooks {
-                Some(store) => replay_playbook(&engine, &store, &text, stop.clone()).await,
-                None => BarReplay::NoPlaybook,
-            };
-            if stopped() {
-                return;
-            }
-            match replayed {
-                BarReplay::Show(mode, line) => pill(&overlay, mode, line),
-                // A stop shows its own pill.
-                BarReplay::Stopped => {}
-                BarReplay::NoPlaybook => pill(
-                    &overlay,
-                    PillMode::Idle,
-                    format!(
-                        "No instant command or playbook does “{text}” yet: teach it once with \
-                         `deskmage task --planner … --record`. Try “scroll down”, “new tab” or \
-                         “open github.com”."
-                    ),
-                ),
-            }
-        }
-        // The shell acts on control words itself.
-        Route::Stop | Route::Pause | Route::Resume => {}
-    }
-}
-
-/// How a command bar request went with the playbooks.
-#[derive(Debug, PartialEq)]
-enum BarReplay {
-    NoPlaybook,
-    Show(PillMode, String),
-    Stopped,
-}
-
-/// Replay the playbook `text` asks for, if one does, until it ends or
-/// `stop` stops it: what to show then.
-async fn replay_playbook(
-    engine: &Engine,
-    store: &PlaybookStore,
-    text: &str,
-    stop: TaskStop,
-) -> BarReplay {
-    let cfg = TaskConfig {
-        screenshots: None,
-        ..TaskConfig::default()
-    };
-    let secrets = crate::task::secrets_from(std::env::vars());
-    let report = Task {
-        store: Some(store),
-        stop,
-        ..Task::new(engine, &cfg, &secrets)
-    }
-    .run(text)
-    .await;
-    let Some(run) = &report.playbook else {
-        return BarReplay::NoPlaybook;
-    };
-    let name = &run.name;
-    match &report.outcome {
-        TaskOutcome::Done { .. } => {
-            BarReplay::Show(PillMode::Idle, format!("“{text}”: done by playbook {name}"))
-        }
-        TaskOutcome::Stopped { .. } => BarReplay::Stopped,
-        TaskOutcome::Denied { .. } => BarReplay::Show(
-            PillMode::Idle,
-            format!("“{text}”: stopped where you declined a step"),
-        ),
-        TaskOutcome::GaveUp { reason }
-        | TaskOutcome::Stuck { reason }
-        | TaskOutcome::Failed { error: reason } => {
-            BarReplay::Show(PillMode::Stopped, format!("“{text}”: {reason}"))
-        }
-        other => BarReplay::Show(PillMode::Stopped, format!("“{text}”: {other:?}")),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -698,6 +588,16 @@ mod tests {
 
     /// The shell on a simulated desktop. The overlay is inert here (no
     /// AppKit loop runs): pills and menu state go nowhere.
+    fn shell_on(
+        rig: &deskmage_bench::rig::Rig,
+        playbooks: Option<PlaybookStore>,
+        quit: &CancellationToken,
+    ) -> Shell {
+        let overlay = MacOverlay::shared();
+        let bar = Bar::new(rig.engine.clone(), overlay.clone()).with_playbooks(playbooks);
+        Shell::new(rig.engine.clone(), overlay, bar, quit.clone())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_command_bar_runs_tier0_once_the_bar_is_gone() {
         use deskmage_bench::rig::Rig;
@@ -708,7 +608,7 @@ mod tests {
         let mut rig = Rig::basic(SimConfig::default());
         rig.start_frames();
         let quit = CancellationToken::new();
-        let mut sh = Shell::new(rig.engine.clone(), MacOverlay::shared(), quit.clone());
+        let mut sh = shell_on(&rig, None, &quit);
         rig.sim
             .perform(NativeHandle(ID_SHARE), ElementOp::Press)
             .await
@@ -780,7 +680,7 @@ mod tests {
 
         use deskmage_bench::rig::Rig;
         use deskmage_bench::sim::{SimConfig, SimLog};
-        use deskmage_core::action::{Action, Target};
+        use deskmage_core::action::{Action, Batch, ExecMode, Target};
         use deskmage_core::playbook::{FORMAT, PlayStep, Playbook};
 
         const WAIT: Duration = Duration::from_secs(10);
@@ -816,12 +716,11 @@ mod tests {
             })
             .unwrap();
         let new_shell = || {
-            Shell::new(
-                rig.engine.clone(),
-                MacOverlay::shared(),
-                CancellationToken::new(),
+            shell_on(
+                &rig,
+                Some(PlaybookStore::new(dir.path())),
+                &CancellationToken::new(),
             )
-            .with_playbooks(Some(PlaybookStore::new(dir.path())))
         };
         let count =
             |pick: &dyn Fn(&SimLog) -> bool| rig.sim.log().iter().filter(|l| pick(l)).count();
@@ -908,95 +807,5 @@ mod tests {
             dirs.iter()
                 .all(|d| d.starts_with("/Users/x/Library/Application Support"))
         );
-    }
-
-    /// A command no instant one covers replays the playbook it matches,
-    /// with no model.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_command_bar_replays_a_playbook_for_what_it_does_not_know() {
-        use deskmage_bench::rig::Rig;
-        use deskmage_bench::sim::SimConfig;
-        use deskmage_core::action::Target;
-        use deskmage_core::playbook::Recorder;
-
-        let mut rig = Rig::basic(SimConfig::default());
-        rig.start_frames();
-        rig.wait_frames(2).await;
-        let dir = tempfile::tempdir().unwrap();
-        let store = PlaybookStore::new(dir.path());
-        let mut rec = Recorder::new("open my trip ideas");
-        let b = Batch {
-            id: None,
-            mode: ExecMode::Background,
-            actions: vec![deskmage_core::action::Action::Press {
-                target: Target::label_role("Trip ideas", "row"),
-            }],
-        };
-        let before = rig.engine.observe().await.unwrap();
-        let res = rig.engine.run_batch(b.clone(), None, None).await;
-        assert!(res.is_completed(), "{:?}", res.status);
-        let after = rig.engine.observe().await.unwrap();
-        rec.batch(&b, &res, Some(before), Some(after));
-        store.save(&rec.finish("trip").unwrap()).unwrap();
-
-        // Another note is selected; the bar asks for the trip ideas.
-        let groceries = Batch {
-            id: None,
-            mode: ExecMode::Background,
-            actions: vec![deskmage_core::action::Action::Press {
-                target: Target::label_role("Groceries", "row"),
-            }],
-        };
-        assert!(
-            rig.engine
-                .run_batch(groceries, None, None)
-                .await
-                .is_completed()
-        );
-        assert_eq!(rig.sim.selected_title().as_deref(), Some("Groceries"));
-        assert_eq!(
-            replay_playbook(&rig.engine, &store, "open my trip ideas", TaskStop::new()).await,
-            BarReplay::Show(
-                PillMode::Idle,
-                "“open my trip ideas”: done by playbook trip".into()
-            )
-        );
-        assert_eq!(rig.sim.selected_title().as_deref(), Some("Trip ideas"));
-        assert_eq!(
-            replay_playbook(
-                &rig.engine,
-                &store,
-                "share the note with Ada",
-                TaskStop::new()
-            )
-            .await,
-            BarReplay::NoPlaybook
-        );
-
-        // Through the bar itself.
-        let quit = CancellationToken::new();
-        let mut sh = Shell::new(rig.engine.clone(), MacOverlay::shared(), quit)
-            .with_playbooks(Some(PlaybookStore::new(dir.path())));
-        assert!(
-            rig.engine
-                .run_batch(
-                    Batch {
-                        id: None,
-                        mode: ExecMode::Background,
-                        actions: vec![deskmage_core::action::Action::Press {
-                            target: Target::label_role("Groceries", "row"),
-                        }],
-                    },
-                    None,
-                    None
-                )
-                .await
-                .is_completed()
-        );
-        sh.on_event(OverlayEvent::Command("Open my trip ideas".into()));
-        assert!(sh.on_event(OverlayEvent::CommandBarHidden));
-        sh.settle().await;
-        assert_eq!(rig.sim.selected_title().as_deref(), Some("Trip ideas"));
-        assert_eq!(store.load("trip").unwrap().stats.completed, 2);
     }
 }

@@ -235,6 +235,21 @@ fn llama_server(chosen: Option<&PathBuf>) -> Result<PathBuf, String> {
         })
 }
 
+/// What to tell a user whose request needs a planner when there is none.
+pub fn no_planner() -> String {
+    let get = catalog::for_job(Job::Plan)
+        .next()
+        .map(|m| {
+            format!(
+                "`deskmage models pull {}` gets one that runs on this computer ({}). ",
+                m.id,
+                bytes(m.total_size())
+            )
+        })
+        .unwrap_or_default();
+    format!("that needs a planning model. {get}Or choose one with --planner.")
+}
+
 /// The planning model a session uses when it is told of none: the first
 /// in the catalog that is installed.
 pub fn installed_planner(store: &ModelStore) -> Option<&'static CatalogModel> {

@@ -176,6 +176,12 @@ impl MacOverlay {
         ffi::overlay_command_bar(show);
     }
 
+    /// Whether what is typed in the command bar answers a question: its
+    /// field then asks for the answer.
+    pub fn set_answering(&self, yes: bool) {
+        ffi::overlay_set_answering(yes);
+    }
+
     /// Set the menu-bar item's Pause / Resume entry: `true` offers Resume
     /// (after a stop, a panic or a yield to the user's mouse).
     pub fn set_paused(&self, paused: bool) {
