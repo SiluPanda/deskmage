@@ -10,15 +10,15 @@
 //! * Each screen's landmarks correct the model's bare points on that
 //!   screen, and only on it.
 
-use opendive_bench::rig::Rig;
-use opendive_bench::sim::{ID_NEW_NOTE, ID_SHARE, ROW_BASE, SimConfig, SimLog, TERM_PID};
-use opendive_core::action::{Action, Batch, ExecMode, MouseButton, PointSpec, Target};
-use opendive_core::aim::AimHow;
-use opendive_core::firewall::RiskTier;
-use opendive_core::geometry::{Point, Rect};
-use opendive_core::platform::{MouseEvent, MouseEventKind};
-use opendive_core::runner::{BatchResult, BatchStatus, StepError, StepOutcome};
-use opendive_core::snapshot::Snapshot;
+use deskmage_bench::rig::Rig;
+use deskmage_bench::sim::{ID_NEW_NOTE, ID_SHARE, ROW_BASE, SimConfig, SimLog, TERM_PID};
+use deskmage_core::action::{Action, Batch, ExecMode, MouseButton, PointSpec, Target};
+use deskmage_core::aim::AimHow;
+use deskmage_core::firewall::RiskTier;
+use deskmage_core::geometry::{Point, Rect};
+use deskmage_core::platform::{MouseEvent, MouseEventKind};
+use deskmage_core::runner::{BatchResult, BatchStatus, StepError, StepOutcome};
+use deskmage_core::snapshot::Snapshot;
 
 /// The simulated screen (`SimConfig::default`).
 const SCREEN: Rect = Rect::new(0.0, 0.0, 1470.0, 956.0);

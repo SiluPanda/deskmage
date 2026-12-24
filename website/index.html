@@ -3,25 +3,25 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>opendive: open-source alternative to OpenAI Skydive</title>
+  <title>deskmage: open-source alternative to OpenAI Skydive</title>
   <meta name="description" content="An open-source alternative to OpenAI Skydive that runs on your own computer. Use a local model, a cloud model, or just the built-in rules. It cannot approve its own risky clicks." />
-  <meta property="og:title" content="opendive: open-source alternative to OpenAI Skydive" />
+  <meta property="og:title" content="deskmage: open-source alternative to OpenAI Skydive" />
   <meta property="og:description" content="Runs on your own computer, with a local model, a cloud model, or just the built-in rules." />
   <meta property="og:type" content="website" />
-  <meta property="og:url" content="https://silupanda.github.io/opendive/" />
-  <meta property="og:image" content="https://silupanda.github.io/opendive/assets/social.png" />
+  <meta property="og:url" content="https://silupanda.github.io/deskmage/" />
+  <meta property="og:image" content="https://silupanda.github.io/deskmage/assets/social.png" />
   <meta property="og:image:width" content="1280" />
   <meta property="og:image:height" content="640" />
   <meta name="twitter:card" content="summary_large_image" />
-  <link rel="icon" type="image/svg+xml" href="assets/opendive.svg" />
+  <link rel="icon" type="image/svg+xml" href="assets/deskmage.svg" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
   <header class="nav">
     <div class="container nav-inner">
       <a class="brand" href="#">
-        <img src="assets/opendive.svg" alt="opendive logo" />
-        <span>opendive</span>
+        <img src="assets/deskmage.svg" alt="deskmage logo" />
+        <span>deskmage</span>
       </a>
       <nav class="nav-links" aria-label="Primary">
         <a href="#agents">Agent Setup</a>
@@ -32,7 +32,7 @@
       </nav>
       <div class="nav-actions">
         <button id="theme-toggle" class="icon-btn" type="button" title="Toggle theme" aria-label="Switch to light theme">☀</button>
-        <a class="btn btn-primary btn-sm" href="https://github.com/SiluPanda/opendive" target="_blank" rel="noopener">
+        <a class="btn btn-primary btn-sm" href="https://github.com/SiluPanda/deskmage" target="_blank" rel="noopener">
           GitHub ↗
         </a>
       </div>
@@ -52,14 +52,14 @@
           <span class="gradient-text">It does the clicking.</span>
         </h1>
         <p class="hero-sub">
-          opendive is an open-source alternative to OpenAI Skydive that runs on your own computer.
+          deskmage is an open-source alternative to OpenAI Skydive that runs on your own computer.
           Use a local model, a cloud model, or just the built-in rules. It cannot approve its own
           risky clicks.
         </p>
         <div class="hero-ctas">
           <a class="btn btn-primary" href="#install">Install</a>
           <a class="btn btn-secondary" href="#agents">Connect your agent</a>
-          <a class="btn btn-secondary" href="https://github.com/SiluPanda/opendive" target="_blank" rel="noopener">Star on GitHub</a>
+          <a class="btn btn-secondary" href="https://github.com/SiluPanda/deskmage" target="_blank" rel="noopener">Star on GitHub</a>
         </div>
 
         <div class="terminal-frame">
@@ -69,12 +69,12 @@
               <span class="tl-yellow"></span>
               <span class="tl-green"></span>
             </span>
-            <span>opendive demo — zero API key · zero permissions · 100% real Rust engine</span>
+            <span>deskmage demo — zero API key · zero permissions · 100% real Rust engine</span>
           </div>
-          <img src="assets/demo.gif" alt="Real terminal recording of opendive demo showing instant commands, risk firewall, muscle-memory playbooks, shadow tools, aim verification, and 6-clock telemetry" loading="eager" />
+          <img src="assets/demo.gif" alt="Real output of deskmage demo: instant commands, the risk firewall, a saved task repeated with new values, and aim checks" loading="eager" />
         </div>
         <p class="terminal-caption">
-          Real terminal output of <code>opendive demo</code> on a simulated desktop — never touches your real screen, keyboard, or microphone.
+          Real terminal output of <code>deskmage demo</code> on a simulated desktop — never touches your real screen, keyboard, or microphone.
         </p>
       </div>
     </section>
@@ -118,8 +118,8 @@
           <span class="section-kicker">Simple Agent Onboarding</span>
           <h2>Plug into Antigravity, Claude, Codex, or any MCP agent in 30 seconds.</h2>
           <p>
-            <code>opendive daemon</code> holds the OS permissions, Risk Firewall, review card, and
-            <code>Esc×2</code> kill switch. Any agent connects over <code>opendive mcp</code> (stdio)
+            <code>deskmage daemon</code> holds the OS permissions, Risk Firewall, review card, and
+            <code>Esc×2</code> kill switch. Any agent connects over <code>deskmage mcp</code> (stdio)
             or the local user-private socket — and can never approve its own <code>Red</code> steps.
           </p>
         </div>
@@ -127,14 +127,14 @@
         <div class="onboarding-steps">
           <div class="step-pill">
             <h3><span class="step-num">1</span>Test safely first</h3>
-            <p>Run <code>opendive demo</code>, then start <code>opendive daemon --sim</code> to test your agent against a simulated desktop with zero risk.</p>
+            <p>Run <code>deskmage demo</code>, then start <code>deskmage daemon --sim</code> to test your agent against a simulated desktop with zero risk.</p>
           </div>
           <div class="step-pill">
             <h3><span class="step-num">2</span>Start the local daemon</h3>
-            <p>Run <code>opendive doctor</code> then <code>opendive daemon</code> (add <code>--cdp auto --workspace ./dir</code> for Chrome &amp; Shadow Tools).</p>
+            <p>Run <code>deskmage doctor</code> then <code>deskmage daemon</code> (add <code>--cdp auto --workspace ./dir</code> for Chrome &amp; Shadow Tools).</p>
           </div>
           <div class="step-pill">
-            <h3><span class="step-num">3</span>Register <code>opendive mcp</code></h3>
+            <h3><span class="step-num">3</span>Register <code>deskmage mcp</code></h3>
             <p>Exposes <code>observe</code>, <code>run_batch</code> (1–64 steps + progress), and read-only <code>guide_highlight</code> across MCP 2026-07-28 &amp; 2025-*.</p>
           </div>
         </div>
@@ -152,14 +152,14 @@
             <p class="tab-panel-note">Register via the <code>agy</code> CLI or add directly to <code>~/.gemini/antigravity/mcp_config.json</code>.</p>
             <div class="code-block">
               <div class="code-head"><span>Antigravity CLI</span><button class="copy-btn" data-copy>Copy</button></div>
-              <pre>agy mcp add opendive -- opendive mcp</pre>
+              <pre>agy mcp add deskmage -- deskmage mcp</pre>
             </div>
             <div class="code-block">
               <div class="code-head"><span>~/.gemini/antigravity/mcp_config.json</span><button class="copy-btn" data-copy>Copy</button></div>
               <pre>{
   "mcpServers": {
-    "opendive": {
-      "command": "/path/to/opendive",
+    "deskmage": {
+      "command": "/path/to/deskmage",
       "args": ["mcp"]
     }
   }
@@ -171,14 +171,14 @@
             <p class="tab-panel-note">Works with both Claude Code CLI and Claude Desktop (<code>~/Library/Application Support/Claude/claude_desktop_config.json</code>).</p>
             <div class="code-block">
               <div class="code-head"><span>Claude Code CLI</span><button class="copy-btn" data-copy>Copy</button></div>
-              <pre>claude mcp add --scope user opendive -- /path/to/opendive mcp</pre>
+              <pre>claude mcp add --scope user deskmage -- /path/to/deskmage mcp</pre>
             </div>
             <div class="code-block">
               <div class="code-head"><span>claude_desktop_config.json</span><button class="copy-btn" data-copy>Copy</button></div>
               <pre>{
   "mcpServers": {
-    "opendive": {
-      "command": "/path/to/opendive",
+    "deskmage": {
+      "command": "/path/to/deskmage",
       "args": ["mcp"]
     }
   }
@@ -190,12 +190,12 @@
             <p class="tab-panel-note">Register in one line via <code>codex mcp add</code> or edit <code>~/.codex/config.toml</code>.</p>
             <div class="code-block">
               <div class="code-head"><span>OpenAI Codex CLI</span><button class="copy-btn" data-copy>Copy</button></div>
-              <pre>codex mcp add opendive -- opendive mcp</pre>
+              <pre>codex mcp add deskmage -- deskmage mcp</pre>
             </div>
             <div class="code-block">
               <div class="code-head"><span>~/.codex/config.toml</span><button class="copy-btn" data-copy>Copy</button></div>
-              <pre>[mcp_servers.opendive]
-command = "/path/to/opendive"
+              <pre>[mcp_servers.deskmage]
+command = "/path/to/deskmage"
 args = ["mcp"]</pre>
             </div>
           </div>
@@ -206,8 +206,8 @@ args = ["mcp"]</pre>
               <div class="code-head"><span>Cursor / Windsurf / Cline / Generic MCP</span><button class="copy-btn" data-copy>Copy</button></div>
               <pre>{
   "mcpServers": {
-    "opendive": {
-      "command": "/path/to/opendive",
+    "deskmage": {
+      "command": "/path/to/deskmage",
       "args": ["mcp"]
     }
   }
@@ -217,8 +217,8 @@ args = ["mcp"]</pre>
               <div class="code-head"><span>Zed (~/.config/zed/settings.json)</span><button class="copy-btn" data-copy>Copy</button></div>
               <pre>{
   "context_servers": {
-    "opendive": {
-      "command": { "path": "/path/to/opendive", "args": ["mcp"] }
+    "deskmage": {
+      "command": { "path": "/path/to/deskmage", "args": ["mcp"] }
     }
   }
 }</pre>
@@ -226,7 +226,7 @@ args = ["mcp"]</pre>
           </div>
 
           <div class="tab-panel" data-panel="protocol">
-            <p class="tab-panel-note">Build custom agents in any language over user-only Unix sockets (<code>$XDG_RUNTIME_DIR/opendive/daemon.sock</code>) or Windows Named Pipes (<code>\\.\pipe\opendive-&lt;SID&gt;</code>).</p>
+            <p class="tab-panel-note">Build custom agents in any language over user-only Unix sockets (<code>$XDG_RUNTIME_DIR/deskmage/daemon.sock</code>) or Windows Named Pipes (<code>\\.\pipe\deskmage-&lt;SID&gt;</code>).</p>
             <div class="code-block">
               <div class="code-head"><span>NDJSON over Local Socket (PROTOCOL.md v1.1)</span><button class="copy-btn" data-copy>Copy</button></div>
               <pre>{"v":1,"id":1,"type":"hello","client":"my-agent","protocol":{"major":1,"minor":1}}
@@ -254,7 +254,7 @@ args = ["mcp"]</pre>
           </div>
           <div class="callout-item">
             <strong>Full guidelines in <code>docs/AGENTS.md</code></strong>
-            <p><a href="https://github.com/SiluPanda/opendive/blob/main/docs/AGENTS.md" target="_blank" rel="noopener" style="color: var(--cyan); text-decoration: underline;">Read the complete agent onboarding &amp; troubleshooting guide →</a></p>
+            <p><a href="https://github.com/SiluPanda/deskmage/blob/main/docs/AGENTS.md" target="_blank" rel="noopener" style="color: var(--cyan); text-decoration: underline;">Read the complete agent onboarding &amp; troubleshooting guide →</a></p>
           </div>
         </div>
       </div>
@@ -268,7 +268,7 @@ args = ["mcp"]</pre>
           <h2>5-tier cascading execution: only pay for intelligence when the screen demands it.</h2>
           <p>
             Screenshot-loop agents burn hundreds of milliseconds and thousands of tokens per click.
-            <code>opendive</code> resolves every command at the fastest deterministic layer available.
+            <code>deskmage</code> resolves every command at the fastest deterministic layer available.
           </p>
         </div>
 
@@ -292,7 +292,7 @@ args = ["mcp"]</pre>
           <div class="tier-row">
             <div class="tier-tag">TIER 2 · SEMANTIC</div>
             <div class="tier-body">
-              <h3>OS Accessibility + Chromium DevTools (<code>opendive-cdp</code>)</h3>
+              <h3>OS Accessibility + Chromium DevTools (<code>deskmage-cdp</code>)</h3>
               <p>Native AX / AT-SPI2 / UIA semantic controls plus wire-ordered CDP snapshots, hit-tested clicks, and tab-tracking — no OS input required for browser workflows.</p>
             </div>
             <div class="tier-speed">10.9 ms AX<br />22.8 ms Chrome</div>
@@ -373,7 +373,7 @@ args = ["mcp"]</pre>
           <div class="guarantees-stack">
             <div class="guarantee-card">
               <h4>No Agent Self-Approval</h4>
-              <p><code>PROTOCOL.md</code> and <code>opendive mcp</code> intentionally have zero <code>approve</code> command. Red steps wait for a physical human click on the review card (synthetic clicks are rejected) and re-verify target/app/terminal state post-approval.</p>
+              <p><code>PROTOCOL.md</code> and <code>deskmage mcp</code> intentionally have zero <code>approve</code> command. Red steps wait for a physical human click on the review card (synthetic clicks are rejected) and re-verify target/app/terminal state post-approval.</p>
             </div>
             <div class="guarantee-card">
               <h4>Type-System Pixel Masking (<code>SecureFieldMask</code>)</h4>
@@ -381,7 +381,7 @@ args = ["mcp"]</pre>
             </div>
             <div class="guarantee-card">
               <h4>Closed-by-Default OS Sandboxes</h4>
-              <p>Workspace shell tools run inside a deny-by-default macOS Seatbelt profile (blocking LaunchServices, Keychain, and <code>.opendive</code>) or Linux <code>bubblewrap</code> with live CI enforcement.</p>
+              <p>Workspace shell tools run inside a deny-by-default macOS Seatbelt profile (blocking LaunchServices, Keychain, and <code>.deskmage</code>) or Linux <code>bubblewrap</code> with live CI enforcement.</p>
             </div>
             <div class="guarantee-card">
               <h4>Hardware Kill Switch &amp; Mouse Yield</h4>
@@ -399,7 +399,7 @@ args = ["mcp"]</pre>
           <span class="section-kicker">Reproducible Benchmarks</span>
           <h2>Measured on real Apple M4 hardware, checked against real app state.</h2>
           <p>
-            Every row below is generated by <code>cargo run --release -p opendive-bench -- --device</code>
+            Every row below is generated by <code>cargo run --release -p deskmage-bench -- --device</code>
             on Apple M4 (macOS 26.7.3, 60 Hz display, Chrome 159 headless) and confirmed against the target app's own state.
           </p>
         </div>
@@ -470,7 +470,7 @@ args = ["mcp"]</pre>
         <div class="platform-grid">
           <div class="platform-card">
             <h3>macOS 14+ (Apple Silicon) <span class="pill pill-green">HARDWARE TESTED</span></h3>
-            <p>Full Swift 6.3 bridge: AX, CGEventTap kill switch, ScreenCaptureKit masking, Vision OCR, VoiceProcessingIO AEC, Keychain, and <code>OpenDive.app</code> menu-bar app.</p>
+            <p>Full Swift 6.3 bridge: AX, CGEventTap kill switch, ScreenCaptureKit masking, Vision OCR, VoiceProcessingIO AEC, Keychain, and <code>Deskmage.app</code> menu-bar app.</p>
           </div>
           <div class="platform-card">
             <h3>Linux (X11 &amp; Wayland) <span class="pill pill-yellow">CI + PROTOCOL FAKED</span></h3>
@@ -490,7 +490,7 @@ args = ["mcp"]</pre>
         <div class="section-head">
           <span class="section-kicker">Get Started</span>
           <h2>Install it with one line.</h2>
-          <p>Start with <code>opendive demo</code>. It runs on a simulated desktop, so it needs no key and no permission.</p>
+          <p>Start with <code>deskmage demo</code>. It runs on a simulated desktop, so it needs no key and no permission.</p>
         </div>
 
         <div class="tab-box" data-tabs>
@@ -505,14 +505,14 @@ args = ["mcp"]</pre>
             <p class="tab-panel-note">macOS 14 or later on Apple Silicon. Checks the download against <code>SHA256SUMS</code>; no sudo.</p>
             <div class="code-block">
               <div class="code-head"><span>Install (macOS)</span><button class="copy-btn" data-copy>Copy</button></div>
-              <pre>curl -fsSL https://raw.githubusercontent.com/SiluPanda/opendive/main/scripts/install.sh | sh
-opendive demo
-opendive doctor</pre>
+              <pre>curl -fsSL https://raw.githubusercontent.com/SiluPanda/deskmage/main/scripts/install.sh | sh
+deskmage demo
+deskmage doctor</pre>
             </div>
             <div class="code-block">
               <div class="code-head"><span>Or build from source (Rust 1.94.1+, Swift 6.3)</span><button class="copy-btn" data-copy>Copy</button></div>
-              <pre>git clone https://github.com/SiluPanda/opendive.git
-cd opendive
+              <pre>git clone https://github.com/SiluPanda/deskmage.git
+cd deskmage
 cargo build --release</pre>
             </div>
           </div>
@@ -521,19 +521,19 @@ cargo build --release</pre>
             <p class="tab-panel-note">Preview: tested in CI, not yet on a real desktop. x86_64. Add <code>bubblewrap</code> for sandboxed Shadow Tools.</p>
             <div class="code-block">
               <div class="code-head"><span>Install (Linux)</span><button class="copy-btn" data-copy>Copy</button></div>
-              <pre>curl -fsSL https://raw.githubusercontent.com/SiluPanda/opendive/main/scripts/install.sh | sh
-opendive demo
-opendive doctor</pre>
+              <pre>curl -fsSL https://raw.githubusercontent.com/SiluPanda/deskmage/main/scripts/install.sh | sh
+deskmage demo
+deskmage doctor</pre>
             </div>
           </div>
 
           <div class="tab-panel" data-panel="windows">
-            <p class="tab-panel-note">Preview: tested in CI, not yet on a real desktop. Download the zip from the <a href="https://github.com/SiluPanda/opendive/releases/latest">latest release</a> and unzip it anywhere.</p>
+            <p class="tab-panel-note">Preview: tested in CI, not yet on a real desktop. Download the zip from the <a href="https://github.com/SiluPanda/deskmage/releases/latest">latest release</a> and unzip it anywhere.</p>
             <div class="code-block">
               <div class="code-head"><span>Run it (PowerShell)</span><button class="copy-btn" data-copy>Copy</button></div>
               <pre># in the unzipped folder
-.\opendive.exe demo
-.\opendive.exe doctor</pre>
+.\deskmage.exe demo
+.\deskmage.exe doctor</pre>
             </div>
           </div>
 
@@ -542,14 +542,14 @@ opendive doctor</pre>
             <div class="code-block">
               <div class="code-head"><span>Full-Duplex Voice &amp; Cascading Tasks</span><button class="copy-btn" data-copy>Copy</button></div>
               <pre># Store key in macOS Keychain with explicit binary ACL (-T)
-security add-generic-password -s dev.opendive.app -a gemini \
-  -T "$(command -v opendive)" -w
+security add-generic-password -s dev.deskmage.app -a gemini \
+  -T "$(command -v deskmage)" -w
 
 # Full-duplex voice with hardware echo cancellation &amp; barge-in
-opendive voice
+deskmage voice
 
 # Run a cascading task and record a zero-token muscle-memory playbook
-opendive task "find my Q4 revenue deck note" --record --planner anthropic</pre>
+deskmage task "find my Q4 revenue deck note" --record --planner anthropic</pre>
             </div>
           </div>
         </div>
@@ -560,16 +560,16 @@ opendive task "find my Q4 revenue deck note" --record --planner anthropic</pre>
   <footer>
     <div class="container footer-inner">
       <div>
-        <strong>opendive</strong> · Dual-licensed under MIT OR Apache-2.0. Built in Rust &amp; Swift 6.3.
+        <strong>deskmage</strong> · Dual-licensed under MIT OR Apache-2.0. Built in Rust &amp; Swift 6.3.
       </div>
       <div class="footer-links">
-        <a href="https://github.com/SiluPanda/opendive" target="_blank" rel="noopener">GitHub</a>
-        <a href="https://github.com/SiluPanda/opendive/blob/main/docs/AGENTS.md" target="_blank" rel="noopener">Agent Guide</a>
-        <a href="https://github.com/SiluPanda/opendive/blob/main/BENCHMARKS.md" target="_blank" rel="noopener">Benchmarks</a>
-        <a href="https://github.com/SiluPanda/opendive/blob/main/PROTOCOL.md" target="_blank" rel="noopener">Protocol v1.1</a>
-        <a href="https://github.com/SiluPanda/opendive/blob/main/PLATFORMS.md" target="_blank" rel="noopener">Platforms</a>
-        <a href="https://github.com/SiluPanda/opendive/blob/main/SECURITY.md" target="_blank" rel="noopener">Security</a>
-        <a href="https://github.com/SiluPanda/opendive/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener">Contributing</a>
+        <a href="https://github.com/SiluPanda/deskmage" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/SiluPanda/deskmage/blob/main/docs/AGENTS.md" target="_blank" rel="noopener">Agent Guide</a>
+        <a href="https://github.com/SiluPanda/deskmage/blob/main/BENCHMARKS.md" target="_blank" rel="noopener">Benchmarks</a>
+        <a href="https://github.com/SiluPanda/deskmage/blob/main/PROTOCOL.md" target="_blank" rel="noopener">Protocol v1.1</a>
+        <a href="https://github.com/SiluPanda/deskmage/blob/main/PLATFORMS.md" target="_blank" rel="noopener">Platforms</a>
+        <a href="https://github.com/SiluPanda/deskmage/blob/main/SECURITY.md" target="_blank" rel="noopener">Security</a>
+        <a href="https://github.com/SiluPanda/deskmage/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener">Contributing</a>
       </div>
     </div>
   </footer>

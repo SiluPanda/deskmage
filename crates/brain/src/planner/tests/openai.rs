@@ -1,6 +1,6 @@
 //! The OpenAI Responses API, against the mock.
 
-use opendive_core::secret::Secret;
+use deskmage_core::secret::Secret;
 
 use super::super::openai::{OpenAiPlanner, OpenAiPlannerConfig};
 use super::*;

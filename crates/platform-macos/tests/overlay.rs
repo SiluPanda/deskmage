@@ -3,7 +3,7 @@
 //! checks run on a worker thread, which quits the overlay when done.
 //!
 //! Every click below is a real CGEvent posted to this process (never to
-//! another app), with or without opendive's synthetic tag; every key goes
+//! another app), with or without deskmage's synthetic tag; every key goes
 //! to this process or to the fixture.
 
 #[cfg(target_os = "macos")]
@@ -21,27 +21,27 @@ mod macos {
     use std::sync::mpsc::Receiver;
     use std::time::{Duration, Instant};
 
-    use opendive_core::action::{Action, Batch, ExecMode, MouseButton, Target};
-    use opendive_core::firewall::Firewall;
-    use opendive_core::gate::OverlayGate;
-    use opendive_core::geometry::{Point, Rect};
-    use opendive_core::input::{InputError, SafeInput};
-    use opendive_core::keys::{Key, NamedKey};
-    use opendive_core::platform::{
+    use deskmage_core::action::{Action, Batch, ExecMode, MouseButton, Target};
+    use deskmage_core::firewall::Firewall;
+    use deskmage_core::gate::OverlayGate;
+    use deskmage_core::geometry::{Point, Rect};
+    use deskmage_core::input::{InputError, SafeInput};
+    use deskmage_core::keys::{Key, NamedKey};
+    use deskmage_core::platform::{
         KeyDest, OverlayCommand, PillMode, PlatformCapture, PlatformOverlay, ReviewCard,
     };
-    use opendive_core::privacy::SecureFieldMask;
-    use opendive_core::runner::{BatchStatus, Engine, EngineConfig, EngineParts};
-    use opendive_core::snapshot::ElementSource;
-    use opendive_platform_macos::ax::MacAccessibility;
-    use opendive_platform_macos::capture::MacCapture;
-    use opendive_platform_macos::fixture::Fixture;
-    use opendive_platform_macos::input::{MacInput, post_untagged_key};
-    use opendive_platform_macos::overlay::{
+    use deskmage_core::privacy::SecureFieldMask;
+    use deskmage_core::runner::{BatchStatus, Engine, EngineConfig, EngineParts};
+    use deskmage_core::snapshot::ElementSource;
+    use deskmage_platform_macos::ax::MacAccessibility;
+    use deskmage_platform_macos::capture::MacCapture;
+    use deskmage_platform_macos::fixture::Fixture;
+    use deskmage_platform_macos::input::{MacInput, post_untagged_key};
+    use deskmage_platform_macos::overlay::{
         self, MacOverlay, OverlayEvent, OverlayFeatures, run_main_loop, test_canvas_window,
         test_click_review, test_menu, test_registrations, test_screen_change,
     };
-    use opendive_platform_macos::system;
+    use deskmage_platform_macos::system;
 
     const WAIT: Duration = Duration::from_secs(5);
 
@@ -84,7 +84,7 @@ mod macos {
     }
 
     pub fn main() {
-        if opendive_platform_macos::fixture::skip_desktop_test() {
+        if deskmage_platform_macos::fixture::skip_desktop_test() {
             return;
         }
         let o = MacOverlay::shared();
@@ -157,7 +157,7 @@ mod macos {
         // --- Pill ------------------------------------------------------------
         o.apply(OverlayCommand::Pill {
             mode: PillMode::Act,
-            text: "Acting in OpenDive Fixture".into(),
+            text: "Acting in Deskmage Fixture".into(),
         })
         .unwrap();
 
@@ -278,7 +278,7 @@ mod macos {
             "the spotlight's ring: {lit} px before, {relit} after"
         );
         println!("ok   review card laid out again on rebuilt canvases ({relit} ring px)");
-        // opendive's own input refuses to click inside the card at all…
+        // deskmage's own input refuses to click inside the card at all…
         let safe = SafeInput::new(Arc::new(MacInput::scoped_to(me)));
         safe.set_guard_rects(guards.clone());
         let res = safe.click(guards[0].center(), MouseButton::Left, 1, &[], KeyDest::Hid);

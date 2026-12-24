@@ -200,7 +200,7 @@ impl EventBus {
 /// Not a DevTools event: a page backend that follows the browser's
 /// active tab reports a switch to another tab with it. Like a navigation,
 /// it voids every CDP token.
-pub const ACTIVE_PAGE_CHANGED: &str = "Opendive.activePageChanged";
+pub const ACTIVE_PAGE_CHANGED: &str = "Deskmage.activePageChanged";
 
 /// Entry point for all platform events.
 #[derive(Debug)]

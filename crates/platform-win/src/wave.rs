@@ -22,7 +22,7 @@ pub struct Format {
     pub bits: u16,
 }
 
-/// Mono 32-bit float at `rate`: what opendive records and plays. Windows
+/// Mono 32-bit float at `rate`: what deskmage records and plays. Windows
 /// converts to and from the device's own format.
 pub fn mono_float(rate: u32) -> Format {
     Format {

@@ -1,4 +1,4 @@
-//! Launch and drive `OpenDiveFixture.app`, the app the macOS tests and
+//! Launch and drive `DeskmageFixture.app`, the app the macOS tests and
 //! real-device benchmarks act on instead of the user's own apps.
 //!
 //! The fixture reports what happens to it on stdout (`event …` lines) and
@@ -10,13 +10,13 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
-use opendive_core::geometry::Rect;
+use deskmage_core::geometry::Rect;
 
 /// Path of the fixture bundle built by `build.rs`.
-pub const APP_PATH: &str = env!("OPENDIVE_FIXTURE_APP");
+pub const APP_PATH: &str = env!("DESKMAGE_FIXTURE_APP");
 
 /// The variable that turns the desktop tests off, set to the reason.
-pub const SKIP_DESKTOP_TESTS: &str = "OPENDIVE_SKIP_DESKTOP_TESTS";
+pub const SKIP_DESKTOP_TESTS: &str = "DESKMAGE_SKIP_DESKTOP_TESTS";
 
 /// Whether a desktop test should end here, untested; if so, it says why.
 ///
@@ -24,7 +24,7 @@ pub const SKIP_DESKTOP_TESTS: &str = "OPENDIVE_SKIP_DESKTOP_TESTS";
 /// posted events and Screen Recording, play through the speaker, and hold
 /// latency budgets set on a real Mac. A hosted CI runner is a shared virtual
 /// Mac with no speaker, and its privacy grants are not this project's to
-/// make. CI sets `OPENDIVE_SKIP_DESKTOP_TESTS` to that reason, and each
+/// make. CI sets `DESKMAGE_SKIP_DESKTOP_TESTS` to that reason, and each
 /// desktop test then prints `skipped: <reason>` and ends. Unset or empty (a
 /// Mac of one's own), every desktop test runs.
 pub fn skip_desktop_test() -> bool {
@@ -71,7 +71,7 @@ impl Fixture {
     /// Launch with the window's top-left at (`x`, `y`) and any extra
     /// fixture options (`--no-banner`, `--regular`).
     pub fn launch(x: f64, y: f64, extra: &[&str]) -> std::io::Result<Fixture> {
-        let bin = format!("{APP_PATH}/Contents/MacOS/OpenDiveFixture");
+        let bin = format!("{APP_PATH}/Contents/MacOS/DeskmageFixture");
         let mut child = Command::new(bin)
             .args(["--x", &x.to_string(), "--y", &y.to_string()])
             .args(extra)

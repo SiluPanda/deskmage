@@ -1,16 +1,16 @@
 //! The overlay on Windows: a layered, topmost window over the virtual
-//! desktop, painted by opendive from core's overlay scene (the pill, the
+//! desktop, painted by deskmage from core's overlay scene (the pill, the
 //! agent's cursor, highlights and the review card, laid out as on macOS).
 //!
 //! * The drawing window lets every click through (`WS_EX_TRANSPARENT`).
 //!   A second window, invisible (alpha 1/255), is cut to the review card
 //!   and the resumable pill (its window region). A click there counts only
 //!   when Windows says it came from hardware (`GetCurrentInputMessageSource`),
-//!   so `SendInput`'s clicks, opendive's or any program's, are never
+//!   so `SendInput`'s clicks, deskmage's or any program's, are never
 //!   decisions.
 //! * Neither window takes focus (`WS_EX_NOACTIVATE`, `MA_NOACTIVATE`).
 //! * Both are kept out of screen capture (`WDA_EXCLUDEFROMCAPTURE`,
-//!   Windows 10 2004 and later), so opendive's frames and screenshots show
+//!   Windows 10 2004 and later), so deskmage's frames and screenshots show
 //!   the desktop, not the overlay. Screen sharing does not show it either.
 //! * It repaints only what changed (`UpdateLayeredWindowIndirect` with a
 //!   dirty rectangle): a cursor step is a few hundred pixels.
@@ -26,9 +26,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use opendive_core::geometry::{IRect, Point, Rect};
-use opendive_core::overlay::{Click, Font, Scene};
-use opendive_core::platform::{
+use deskmage_core::geometry::{IRect, Point, Rect};
+use deskmage_core::overlay::{Click, Font, Scene};
+use deskmage_core::platform::{
     OverlayCommand, PlatformError, PlatformOverlay, PlatformResult, ReviewDecision, ReviewHandler,
 };
 use windows::Win32::Foundation::{
@@ -64,7 +64,7 @@ use crate::screen::{self, OverlaySpace, VirtualDesktop};
 const FRAME: Duration = Duration::from_millis(8);
 /// How often the windows are put back on top while they change.
 const RAISE: Duration = Duration::from_secs(1);
-const CLASS: PCWSTR = w!("opendive-overlay");
+const CLASS: PCWSTR = w!("deskmage-overlay");
 
 type Handler = Arc<dyn Fn(ReviewDecision) + Send + Sync>;
 type ResumeHandler = Arc<dyn Fn() + Send + Sync>;
@@ -282,7 +282,7 @@ impl Surface {
                 )
                 .map_err(err("the overlay window"))
             };
-            let draw = window(WS_EX_TRANSPARENT, w!("opendive"))?;
+            let draw = window(WS_EX_TRANSPARENT, w!("deskmage"))?;
             let mut s = Surface {
                 draw,
                 catcher: HWND::default(),
@@ -295,7 +295,7 @@ impl Surface {
                 input: Vec::new(),
                 raised: None,
             };
-            s.catcher = window(WINDOW_EX_STYLE(0), w!("opendive review"))?;
+            s.catcher = window(WINDOW_EX_STYLE(0), w!("deskmage review"))?;
             SetLayeredWindowAttributes(s.catcher, COLORREF(0), 1, LWA_ALPHA)
                 .map_err(err("the review window"))?;
             // Older Windows cannot: the overlay then shows in captures.
@@ -589,7 +589,7 @@ impl WinOverlay {
         let (tx, rx) = mpsc::channel();
         let s2 = shared.clone();
         let thread = std::thread::Builder::new()
-            .name("opendive-overlay".into())
+            .name("deskmage-overlay".into())
             .spawn(move || run(s2, desk, tx))
             .map_err(|e| PlatformError::Backend(format!("overlay: {e}")))?;
         match rx.recv() {

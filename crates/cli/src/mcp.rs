@@ -1,4 +1,4 @@
-//! `opendive mcp`: opendive as an MCP server for other agents.
+//! `deskmage mcp`: deskmage as an MCP server for other agents.
 //!
 //! An MCP client (an IDE agent, a desktop assistant) launches this over
 //! stdio. It is a thin front end that forwards tool calls to the daemon's
@@ -9,7 +9,7 @@
 //! * the same Esc×2.
 //!
 //! macOS also keeps its Accessibility and Screen Recording grants with
-//! OpenDive, not with whichever app launched this process.
+//! Deskmage, not with whichever app launched this process.
 //!
 //! Tools:
 //! * `observe`: a fresh snapshot, refs and all;
@@ -25,10 +25,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use opendive_core::snapshot::Snapshot;
-use opendive_mcp::lines::{self, Line};
-use opendive_mcp::server::{CallContext, ServerConfig, ToolFuture, ToolHost};
-use opendive_mcp::types::{CallResult, Implementation, Tool, ToolAnnotations};
+use deskmage_core::snapshot::Snapshot;
+use deskmage_mcp::lines::{self, Line};
+use deskmage_mcp::server::{CallContext, ServerConfig, ToolFuture, ToolHost};
+use deskmage_mcp::types::{CallResult, Implementation, Tool, ToolAnnotations};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 #[cfg(unix)]
@@ -41,12 +41,12 @@ pub const OBSERVE: &str = "observe";
 pub const RUN_BATCH: &str = "run_batch";
 pub const GUIDE_HIGHLIGHT: &str = "guide_highlight";
 
-const DISCONNECTED: &str = "the opendive daemon closed the connection";
+const DISCONNECTED: &str = "the deskmage daemon closed the connection";
 
 /// The longest tool output quoted in a result's text.
 const MAX_OUTPUT_CHARS: usize = 4000;
 
-pub const INSTRUCTIONS: &str = "opendive operates this computer's apps and Chrome pages, fast and \
+pub const INSTRUCTIONS: &str = "deskmage operates this computer's apps and Chrome pages, fast and \
 safely. Call observe to see the screen as elements with refs like s12:4, then run_batch with \
 several actions at once, targeting those refs. A ref expires at the next observe: refs are \
 checked against the live UI, never guessed. Red actions (send, delete, pay, …) wait for a human \
@@ -60,7 +60,7 @@ refs from an older one are refused rather than guessed, so observe again once th
 
 const RUN_BATCH_DESCRIPTION: &str = "Run 1-64 UI actions in order, each as soon as the UI is \
 ready. Target elements by ref from the latest observe (best), or by label plus role. Every action \
-passes opendive's risk firewall. Red actions (sending, deleting, paying, …) stop for a human to \
+passes deskmage's risk firewall. Red actions (sending, deleting, paying, …) stop for a human to \
 approve them on screen; this tool cannot approve them. Modes: background (default) uses semantic \
 actions and never moves the pointer; drive uses the real pointer and keyboard; dry_run only \
 classifies. Ops: click, focus_or_click, press, focus, set_value, type, key (combo like \
@@ -140,7 +140,7 @@ fn run_batch_schema() -> Value {
                             "type": "object",
                             "required": ["name"],
                             "description": "For op tool: the call, with its `name` and fields; paths are relative to the workspace folder.",
-                            "properties": {"name": {"type": "string", "enum": opendive_core::shadow::TOOLS}}
+                            "properties": {"name": {"type": "string", "enum": deskmage_core::shadow::TOOLS}}
                         }
                     }
                 }
@@ -207,7 +207,7 @@ pub fn tools() -> Vec<Tool> {
 fn check_socket(path: &Path, owner: u32) -> Result<(), String> {
     let not_running = |e: std::io::Error| {
         format!(
-            "cannot reach the opendive daemon at {} ({e}); start it with `opendive daemon`",
+            "cannot reach the deskmage daemon at {} ({e}); start it with `deskmage daemon`",
             path.display()
         )
     };
@@ -246,7 +246,7 @@ type Halves = (
 
 fn unreachable_daemon(path: &Path, e: impl std::fmt::Display) -> String {
     format!(
-        "cannot reach the opendive daemon at {} ({e}); start it with `opendive daemon`",
+        "cannot reach the deskmage daemon at {} ({e}); start it with `deskmage daemon`",
         path.display()
     )
 }
@@ -274,7 +274,7 @@ async fn connect(path: &Path) -> Result<Halves, String> {
 /// it (anyone may make a pipe of any name).
 #[cfg(windows)]
 async fn connect(path: &Path) -> Result<Halves, String> {
-    use opendive_platform_win::pipe;
+    use deskmage_platform_win::pipe;
     let name = path
         .to_str()
         .ok_or_else(|| format!("{}: not a pipe name", path.display()))?;
@@ -356,8 +356,8 @@ impl DaemonConn {
         });
         let (id, mut rx) = conn.request(json!({
             "type": "hello",
-            "client": "opendive-mcp",
-            "protocol": opendive_core::protocol::ProtocolVersion::CURRENT,
+            "client": "deskmage-mcp",
+            "protocol": deskmage_core::protocol::ProtocolVersion::CURRENT,
         }))?;
         let welcome = rx.recv().await;
         conn.forget(id);
@@ -715,9 +715,9 @@ impl ToolHost for DaemonHost {
 pub fn server_config() -> ServerConfig {
     ServerConfig {
         info: Implementation {
-            name: "opendive".into(),
+            name: "deskmage".into(),
             version: env!("CARGO_PKG_VERSION").into(),
-            title: Some("OpenDive".into()),
+            title: Some("Deskmage".into()),
         },
         instructions: Some(INSTRUCTIONS.into()),
         ttl_ms: 3_600_000,
@@ -726,7 +726,7 @@ pub fn server_config() -> ServerConfig {
 
 /// Serve MCP on this process's stdin and stdout until stdin closes.
 pub async fn serve_stdio(socket: PathBuf) -> std::io::Result<()> {
-    opendive_mcp::server::serve(
+    deskmage_mcp::server::serve(
         Arc::new(DaemonHost::new(socket)),
         server_config(),
         tokio::io::stdin(),
@@ -1008,11 +1008,11 @@ mod tests {
     fn the_schema_offers_every_op_and_tool_and_results_show_tool_output() {
         let schema = run_batch_schema();
         let ops = &schema["properties"]["actions"]["items"]["properties"]["op"]["enum"];
-        assert_eq!(ops, &json!(opendive_core::action::OPS));
+        assert_eq!(ops, &json!(deskmage_core::action::OPS));
         let tools = &schema["properties"]["actions"]["items"]["properties"]["tool"];
         assert_eq!(
             tools["properties"]["name"]["enum"],
-            json!(opendive_core::shadow::TOOLS)
+            json!(deskmage_core::shadow::TOOLS)
         );
         let r = summarize(&json!({
             "id": "b3", "status": "completed", "generation": 1,
@@ -1045,7 +1045,7 @@ mod tests {
         let e = check_socket(&dir.join("d.sock"), owner).unwrap_err();
         assert!(e.contains("not a socket"), "{e}");
         let e = check_socket(&dir.join("absent.sock"), owner).unwrap_err();
-        assert!(e.contains("opendive daemon"), "{e}");
+        assert!(e.contains("deskmage daemon"), "{e}");
         let link = std::env::temp_dir().join(format!("odm-link-{}", std::process::id()));
         let _ = std::fs::remove_file(&link);
         std::os::unix::fs::symlink(&dir, &link).unwrap();

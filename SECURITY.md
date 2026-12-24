@@ -1,6 +1,6 @@
 # Security Policy
 
-Because `opendive` observes the screen and dispatches desktop input, we treat safety, privacy, and sandboxing as first-class security boundaries enforced in compiled Rust and OS FFI code—never by model prompts alone.
+Because `deskmage` observes the screen and dispatches desktop input, we treat safety, privacy, and sandboxing as first-class security boundaries enforced in compiled Rust and OS FFI code—never by model prompts alone.
 
 ## Security invariants in scope
 
@@ -16,7 +16,7 @@ Please report any bypass or weakness affecting:
 
 **Please do not open a public GitHub issue for security vulnerabilities.**
 
-Instead, report privately via [GitHub Security Advisories](https://github.com/SiluPanda/opendive/security/advisories/new) on this repository with:
+Instead, report privately via [GitHub Security Advisories](https://github.com/SiluPanda/deskmage/security/advisories/new) on this repository with:
 
 1. A clear description of the vulnerability and the affected crate/OS.
 2. Minimal reproduction steps or a failing test case.

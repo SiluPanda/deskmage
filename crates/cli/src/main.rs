@@ -1,4 +1,4 @@
-//! `opendive` — see `opendive --help`.
+//! `deskmage` — see `deskmage --help`.
 
 #![forbid(unsafe_code)]
 
@@ -8,23 +8,23 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use opendive_bench::rig::{Rig, RigExtras};
-use opendive_bench::sim::SimConfig;
-use opendive_brain::task::TaskStop;
+use deskmage_bench::rig::{Rig, RigExtras};
+use deskmage_bench::sim::SimConfig;
+use deskmage_brain::task::TaskStop;
 #[cfg(any(unix, windows))]
-use opendive_cli::daemon;
-use opendive_cli::decider::DeciderChoice;
-use opendive_cli::models::{GrounderChoice, Grounding};
-use opendive_cli::{
+use deskmage_cli::daemon;
+use deskmage_cli::decider::DeciderChoice;
+use deskmage_cli::models::{GrounderChoice, Grounding};
+use deskmage_cli::{
     check, decider, demo, doctor, inspect, models, parse_mode, playbook, task, voice,
 };
-use opendive_core::decide::DecisionGate;
-use opendive_core::shadow::ShadowTools;
-use opendive_core::telemetry::{Clock, TurnClocks};
+use deskmage_core::decide::DecisionGate;
+use deskmage_core::shadow::ShadowTools;
+use deskmage_core::telemetry::{Clock, TurnClocks};
 
 #[derive(Parser)]
 #[command(
-    name = "opendive",
+    name = "deskmage",
     version,
     about = "Fast, safe computer use: a native agent runtime with a code-enforced risk firewall"
 )]
@@ -37,7 +37,7 @@ struct Cli {
 enum Cmd {
     /// Print version and protocol information.
     Version,
-    /// See what opendive does, on a simulated desktop: instant commands,
+    /// See what deskmage does, on a simulated desktop: instant commands,
     /// the risk firewall, a playbook replayed with no model, a tool call
     /// against 36 clicks, aim checks and the six clocks. No API key, no
     /// permission; nothing touches your real screen, keyboard or sound.
@@ -123,10 +123,10 @@ enum Cmd {
         #[command(flatten)]
         native: NativeArgs,
     },
-    /// Serve MCP on stdin/stdout, so other agents can use opendive. Tool
+    /// Serve MCP on stdin/stdout, so other agents can use deskmage. Tool
     /// calls go to the running daemon, through its firewall.
     Mcp {
-        /// The daemon's socket (default: the one `opendive daemon` uses).
+        /// The daemon's socket (default: the one `deskmage daemon` uses).
         #[arg(long)]
         socket: Option<PathBuf>,
     },
@@ -138,7 +138,7 @@ enum Cmd {
     Voice {
         /// The live model service: gemini (Gemini Live) or openai (OpenAI
         /// Realtime). Its key comes from the environment (GEMINI_API_KEY,
-        /// OPENAI_API_KEY) or the keychain (service dev.opendive.app,
+        /// OPENAI_API_KEY) or the keychain (service dev.deskmage.app,
         /// account gemini or openai).
         #[arg(long, default_value = "gemini")]
         backend: String,
@@ -265,7 +265,7 @@ struct TaskArgs {
     native: NativeArgs,
 }
 
-type DynPlanner = Arc<dyn opendive_brain::planner::Planner>;
+type DynPlanner = Arc<dyn deskmage_brain::planner::Planner>;
 
 /// The turn-based planner, and the advisor it gets when stuck.
 #[derive(clap::Args, Default, Clone, Debug)]
@@ -273,8 +273,8 @@ struct PlannerArg {
     /// The planner's API: anthropic (Claude), openai (the Responses API),
     /// gemini, ollama (a local server) or compat (any OpenAI-compatible
     /// Chat Completions server; its key, if it needs one, in
-    /// $OPENDIVE_PLANNER_API_KEY). Cloud keys come from the environment or
-    /// the keychain, as `opendive doctor` lists them.
+    /// $DESKMAGE_PLANNER_API_KEY). Cloud keys come from the environment or
+    /// the keychain, as `deskmage doctor` lists them.
     #[arg(long, value_name = "API")]
     planner: Option<String>,
     /// The model (default for anthropic: claude-opus-5-5).
@@ -286,7 +286,7 @@ struct PlannerArg {
     /// A frontier model asked for advice only when the planner is stuck
     /// (one target failing twice, nothing changing twice, a "done" the
     /// check does not bear out), at most twice a task. The same APIs; a
-    /// compat server's key in $OPENDIVE_ADVISOR_API_KEY.
+    /// compat server's key in $DESKMAGE_ADVISOR_API_KEY.
     #[arg(long, value_name = "API")]
     advisor: Option<String>,
     #[arg(long, value_name = "NAME", requires = "advisor")]
@@ -308,7 +308,7 @@ impl PlannerArg {
         };
         let compat_key = std::env::var(key_env)
             .ok()
-            .and_then(opendive_core::secret::Secret::new);
+            .and_then(deskmage_core::secret::Secret::new);
         task::open_planner(
             &task::PlannerChoice {
                 api: api.clone(),
@@ -319,8 +319,8 @@ impl PlannerArg {
             |p| {
                 decider::cloud_key(
                     p,
-                    opendive_core::secret::process_env,
-                    opendive_cli::keychain(),
+                    deskmage_core::secret::process_env,
+                    deskmage_cli::keychain(),
                 )
             },
             compat_key,
@@ -364,7 +364,7 @@ enum PlaybookCmd {
     Run {
         name: String,
         /// A parameter, NAME=VALUE. Secret ones are read from
-        /// $OPENDIVE_SECRET_<NAME> instead.
+        /// $DESKMAGE_SECRET_<NAME> instead.
         #[arg(long = "param", value_name = "NAME=VALUE")]
         params: Vec<String>,
         /// Run against the built-in simulated desktop.
@@ -383,14 +383,14 @@ enum PlaybookCmd {
     Match { request: String },
     /// Delete a playbook.
     Remove { name: String },
-    /// Print the folder playbooks are kept in ($OPENDIVE_PLAYBOOKS
+    /// Print the folder playbooks are kept in ($DESKMAGE_PLAYBOOKS
     /// overrides it).
     Dir,
 }
 
 #[derive(Subcommand)]
 enum ModelsCmd {
-    /// The models opendive knows, and which are installed (the default).
+    /// The models deskmage knows, and which are installed (the default).
     List,
     /// Download a model, checked against its pinned size and SHA-256
     /// (it asks first).
@@ -404,7 +404,7 @@ enum ModelsCmd {
     Verify { model: Option<String> },
     /// Delete a model's files.
     Remove { model: String },
-    /// Print the folder models are kept in ($OPENDIVE_MODELS overrides it).
+    /// Print the folder models are kept in ($DESKMAGE_MODELS overrides it).
     Dir,
 }
 
@@ -448,7 +448,7 @@ enum DecideCmd {
 /// The grounding model that finds targets a plan describes (`vla_hint`).
 #[derive(clap::Args, Default, Clone, Debug)]
 struct GrounderArg {
-    /// A model from `opendive models`, run for the session by llama.cpp's
+    /// A model from `deskmage models`, run for the session by llama.cpp's
     /// llama-server on a loopback port. It sees only the masked screen.
     #[arg(long, value_name = "MODEL", conflicts_with = "grounder_url")]
     grounder: Option<String>,
@@ -514,7 +514,7 @@ struct DeciderArg {
     /// openai need it.
     #[arg(long, requires = "decider")]
     decider_remote: bool,
-    /// Fitted temperatures for the model, from `opendive decide calibrate`.
+    /// Fitted temperatures for the model, from `deskmage decide calibrate`.
     /// They temper only answers from that model, as the server names it:
     /// to calibrate a cloud model, pin its snapshot with --decider-model.
     #[arg(long, value_name = "FILE", requires = "decider")]
@@ -538,8 +538,8 @@ impl DeciderArg {
             |p| {
                 decider::cloud_key(
                     p,
-                    opendive_core::secret::process_env,
-                    opendive_cli::keychain(),
+                    deskmage_core::secret::process_env,
+                    deskmage_cli::keychain(),
                 )
             },
         )
@@ -583,7 +583,7 @@ impl WorkspaceArg {
             "NOT sandboxed on this system: each one asks you".to_string()
         };
         eprintln!(
-            "opendive: workspace {} (shell commands {shell})",
+            "deskmage: workspace {} (shell commands {shell})",
             tools.root().display()
         );
         Ok(Some(tools))
@@ -600,26 +600,26 @@ struct NativeArgs {
     no_capture: bool,
     /// Also drive a Chromium browser over DevTools: `auto`, or the
     /// user-data directory of the browser to use. Its remote debugging
-    /// must be on; opendive only uses an endpoint you turned on.
+    /// must be on; deskmage only uses an endpoint you turned on.
     #[arg(long, value_name = "DIR|auto")]
     cdp: Option<String>,
     /// Observe and act only in this process (testing, or "work in this
     /// app only").
     #[arg(long, value_name = "PID")]
     scope_pid: Option<i32>,
-    /// Behave as OpenDive.app: ask macOS for missing permissions.
+    /// Behave as Deskmage.app: ask macOS for missing permissions.
     #[arg(long, hide = true)]
     app: bool,
 }
 
-/// Started as OpenDive.app: the bundle's executable is `OpenDive` and it
+/// Started as Deskmage.app: the bundle's executable is `Deskmage` and it
 /// gets no arguments (old macOS versions may add a `-psn_…` one). A CLI
 /// invocation, under any name, has a subcommand.
 fn launched_as_app(args: &[std::ffi::OsString]) -> bool {
     let named_app = args
         .first()
         .and_then(|a| std::path::Path::new(a).file_name())
-        .is_some_and(|n| n == "OpenDive");
+        .is_some_and(|n| n == "Deskmage");
     named_app
         && args
             .iter()
@@ -632,8 +632,8 @@ fn native_options(
     a: &NativeArgs,
     shell: bool,
     parts: RigExtras,
-) -> opendive_cli::native::NativeOptions {
-    use opendive_cli::native::{BrowserChoice, NativeOptions};
+) -> deskmage_cli::native::NativeOptions {
+    use deskmage_cli::native::{BrowserChoice, NativeOptions};
     NativeOptions {
         capture: !a.no_capture,
         browser: a.cdp.as_deref().map(|c| match c {
@@ -656,7 +656,7 @@ const NO_NATIVE_BACKEND: &str = "this OS has no native backend; pass --sim";
 #[cfg(not(any(unix, windows)))]
 const NO_LOCAL_SOCKET: &str = "the daemon's private local socket is not built for this OS";
 
-/// `opendive daemon --sim`: the protocol on the simulated desktop.
+/// `deskmage daemon --sim`: the protocol on the simulated desktop.
 #[cfg(any(unix, windows))]
 fn sim_daemon(socket: Option<PathBuf>, parts: RigExtras) -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -670,7 +670,7 @@ fn sim_daemon(socket: Option<PathBuf>, parts: RigExtras) -> Result<(), String> {
         let mut rig = Rig::basic_with(SimConfig::default(), parts);
         rig.start_frames();
         eprintln!(
-            "opendive daemon (simulated desktop) listening on {}",
+            "deskmage daemon (simulated desktop) listening on {}",
             path.display()
         );
         let served = daemon::serve(listener, owner, rig.engine.clone(), interrupted()).await;
@@ -684,7 +684,7 @@ fn sim_daemon(_: Option<PathBuf>, _: RigExtras) -> Result<(), String> {
     Err(NO_LOCAL_SOCKET.into())
 }
 
-/// `opendive mcp`: MCP on stdio, bridged to the running daemon.
+/// `deskmage mcp`: MCP on stdio, bridged to the running daemon.
 #[cfg(any(unix, windows))]
 fn mcp_bridge(socket: Option<PathBuf>) -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -692,7 +692,7 @@ fn mcp_bridge(socket: Option<PathBuf>) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    let served = rt.block_on(opendive_cli::mcp::serve_stdio(
+    let served = rt.block_on(deskmage_cli::mcp::serve_stdio(
         socket.unwrap_or_else(daemon::default_socket_path),
     ));
     // Stdin's reader thread cannot be interrupted: do not wait on it.
@@ -723,15 +723,15 @@ fn read_input(file: Option<PathBuf>) -> Result<String, String> {
 /// Ctrl-C, SIGTERM or SIGHUP: either way, shut down cleanly (abort and
 /// release input, remove the socket). A second one stops at once.
 fn interrupted() -> impl std::future::Future<Output = ()> + Send + 'static {
-    opendive_cli::signals::interrupted()
+    deskmage_cli::signals::interrupted()
 }
 
 fn main() -> ExitCode {
     // Before anything is started: no signal ends the process with a model
     // server left running.
-    if let Err(e) = opendive_cli::signals::install() {
+    if let Err(e) = deskmage_cli::signals::install() {
         eprintln!(
-            "opendive: signals cannot be caught ({e}): a Ctrl-C may leave a model server running"
+            "deskmage: signals cannot be caught ({e}): a Ctrl-C may leave a model server running"
         );
     }
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
@@ -758,11 +758,11 @@ fn main() -> ExitCode {
     match run(cmd) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("opendive: {e}");
+            eprintln!("deskmage: {e}");
             // An app has no terminal to read this in.
             #[cfg(target_os = "macos")]
             if app {
-                opendive_platform_macos::system::alert("OpenDive could not start", &e);
+                deskmage_platform_macos::system::alert("Deskmage could not start", &e);
             }
             ExitCode::from(2)
         }
@@ -782,7 +782,7 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             };
             let style = demo::Style::detect();
             let scratch = tempfile::Builder::new()
-                .prefix("opendive-demo-")
+                .prefix("deskmage-demo-")
                 .tempdir()
                 .map_err(|e| format!("a temporary folder for the demo: {e}"))?;
             let rt = tokio::runtime::Builder::new_multi_thread()
@@ -803,10 +803,10 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             });
         }
         Cmd::Version => {
-            let v = opendive_core::protocol::ProtocolVersion::CURRENT;
+            let v = deskmage_core::protocol::ProtocolVersion::CURRENT;
             println!(
-                "opendive {} (protocol {}.{})",
-                opendive_core::VERSION,
+                "deskmage {} (protocol {}.{})",
+                deskmage_core::VERSION,
                 v.major,
                 v.minor
             );
@@ -956,7 +956,7 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             native,
         } => {
             let backend = voice::Backend::parse(&backend)?;
-            let mut cfg = opendive_brain::voice::VoiceConfig {
+            let mut cfg = deskmage_brain::voice::VoiceConfig {
                 mode: parse_mode(&mode)?,
                 voice,
                 quick_pause: !no_quick_pause,
@@ -968,15 +968,15 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             // The key first: without one, nothing else is started.
             let (key, from) = voice::key_for(
                 backend,
-                opendive_core::secret::process_env,
-                opendive_cli::keychain(),
+                deskmage_core::secret::process_env,
+                deskmage_cli::keychain(),
             )?;
             eprintln!(
-                "opendive: {} key from {}",
+                "deskmage: {} key from {}",
                 backend.name(),
                 match from {
-                    opendive_core::secret::KeySource::Env(var) => var.to_string(),
-                    opendive_core::secret::KeySource::Keychain => "the keychain".to_string(),
+                    deskmage_core::secret::KeySource::Env(var) => var.to_string(),
+                    deskmage_core::secret::KeySource::Keychain => "the keychain".to_string(),
                 }
             );
             let live = voice::live_backend(backend, key, url.as_deref(), model.as_deref())?;
@@ -1056,7 +1056,7 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
                         &goal,
                         &name,
                         &store,
-                        opendive_core::runner::BatchCancel::new(),
+                        deskmage_core::runner::BatchCancel::new(),
                     )
                     .await)
                 })
@@ -1140,16 +1140,16 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-type VoiceOutcome = (opendive_brain::voice::VoiceStats, voice::Ended);
+type VoiceOutcome = (deskmage_brain::voice::VoiceStats, voice::Ended);
 
 fn voice_parts(
-    engine: Arc<opendive_core::runner::Engine>,
-    audio: Arc<dyn opendive_core::platform::PlatformAudio>,
-    live: Arc<dyn opendive_brain::live::LiveBackend>,
-) -> opendive_brain::voice::VoiceParts {
-    use opendive_brain::instant::{Grammar, KeyStyle, Tier0};
-    use opendive_core::endpoint::{Endpointer, EndpointerConfig};
-    opendive_brain::voice::VoiceParts {
+    engine: Arc<deskmage_core::runner::Engine>,
+    audio: Arc<dyn deskmage_core::platform::PlatformAudio>,
+    live: Arc<dyn deskmage_brain::live::LiveBackend>,
+) -> deskmage_brain::voice::VoiceParts {
+    use deskmage_brain::instant::{Grammar, KeyStyle, Tier0};
+    use deskmage_core::endpoint::{Endpointer, EndpointerConfig};
+    deskmage_brain::voice::VoiceParts {
         engine,
         audio,
         live,
@@ -1165,8 +1165,8 @@ fn voice_parts(
 /// A voice session with the simulated desktop: its sound device runs in
 /// real time, and its microphone hears `mic` first.
 fn sim_voice(
-    live: Arc<dyn opendive_brain::live::LiveBackend>,
-    cfg: opendive_brain::voice::VoiceConfig,
+    live: Arc<dyn deskmage_brain::live::LiveBackend>,
+    cfg: deskmage_brain::voice::VoiceConfig,
     mic: Vec<f32>,
     parts: RigExtras,
 ) -> Result<VoiceOutcome, String> {
@@ -1180,7 +1180,7 @@ fn sim_voice(
         rig.start_frames();
         rig.engine.observe().await.map_err(|e| e.to_string())?;
         let parts = voice_parts(rig.engine.clone(), rig.sim.clone(), live);
-        let session = opendive_brain::voice::VoiceSession::start(parts, cfg)
+        let session = deskmage_brain::voice::VoiceSession::start(parts, cfg)
             .await
             .map_err(|e| e.to_string())?;
         let device = tokio::spawn(voice::run_sim_device(rig.sim.clone(), mic));
@@ -1200,11 +1200,11 @@ fn sim_voice(
     out
 }
 
-/// The microphone and speaker, once the OS lets opendive record.
+/// The microphone and speaker, once the OS lets deskmage record.
 #[cfg(target_os = "macos")]
-async fn native_audio() -> Result<Arc<dyn opendive_core::platform::PlatformAudio>, String> {
-    use opendive_core::platform::MicAccess;
-    use opendive_platform_macos::audio::MacAudio;
+async fn native_audio() -> Result<Arc<dyn deskmage_core::platform::PlatformAudio>, String> {
+    use deskmage_core::platform::MicAccess;
+    use deskmage_platform_macos::audio::MacAudio;
     // Off the main thread, whose loop shows the prompt; macOS prompts
     // only if it never asked.
     let access = tokio::task::spawn_blocking(|| {
@@ -1215,7 +1215,7 @@ async fn native_audio() -> Result<Arc<dyn opendive_core::platform::PlatformAudio
     if !matches!(access, MicAccess::Granted) {
         return Err(format!(
             "the microphone is not available ({access:?}): allow the app that runs \
-             opendive (e.g. your terminal) in System Settings › Privacy & Security › \
+             deskmage (e.g. your terminal) in System Settings › Privacy & Security › \
              Microphone"
         ));
     }
@@ -1224,9 +1224,9 @@ async fn native_audio() -> Result<Arc<dyn opendive_core::platform::PlatformAudio
 
 /// The microphone and speaker: the sound server, through its tools.
 #[cfg(target_os = "linux")]
-async fn native_audio() -> Result<Arc<dyn opendive_core::platform::PlatformAudio>, String> {
-    use opendive_core::platform::{MicAccess, PlatformAudio};
-    use opendive_platform_linux::audio::PulseAudio;
+async fn native_audio() -> Result<Arc<dyn deskmage_core::platform::PlatformAudio>, String> {
+    use deskmage_core::platform::{MicAccess, PlatformAudio};
+    use deskmage_platform_linux::audio::PulseAudio;
     let audio = PulseAudio::new();
     let access = tokio::task::spawn_blocking({
         let a = audio.clone();
@@ -1247,9 +1247,9 @@ async fn native_audio() -> Result<Arc<dyn opendive_core::platform::PlatformAudio
 /// The microphone and speaker: WASAPI, once Windows' privacy settings
 /// let desktop apps record.
 #[cfg(windows)]
-async fn native_audio() -> Result<Arc<dyn opendive_core::platform::PlatformAudio>, String> {
-    use opendive_core::platform::{MicAccess, PlatformAudio};
-    use opendive_platform_win::WasapiAudio;
+async fn native_audio() -> Result<Arc<dyn deskmage_core::platform::PlatformAudio>, String> {
+    use deskmage_core::platform::{MicAccess, PlatformAudio};
+    use deskmage_platform_win::WasapiAudio;
     let access = tokio::task::spawn_blocking(|| WasapiAudio.microphone_access())
         .await
         .map_err(|e| e.to_string())?;
@@ -1264,20 +1264,20 @@ async fn native_audio() -> Result<Arc<dyn opendive_core::platform::PlatformAudio
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn native_voice(
-    live: Arc<dyn opendive_brain::live::LiveBackend>,
-    cfg: opendive_brain::voice::VoiceConfig,
+    live: Arc<dyn deskmage_brain::live::LiveBackend>,
+    cfg: deskmage_brain::voice::VoiceConfig,
     args: &NativeArgs,
     parts: RigExtras,
 ) -> Result<VoiceOutcome, String> {
-    use opendive_cli::native::{self, Native};
-    use opendive_core::platform::{OverlayCommand, PlatformOverlay};
+    use deskmage_cli::native::{self, Native};
+    use deskmage_core::platform::{OverlayCommand, PlatformOverlay};
     native::run(
         native_options(args, true, parts),
         Box::new(move |n: Native| {
             Box::pin(async move {
                 let audio = native_audio().await?;
                 let parts = voice_parts(n.engine.clone(), audio, live);
-                let session = opendive_brain::voice::VoiceSession::start(parts, cfg)
+                let session = deskmage_brain::voice::VoiceSession::start(parts, cfg)
                     .await
                     .map_err(|e| e.to_string())?;
                 // A single Esc silences the agent on the event tap's
@@ -1317,8 +1317,8 @@ fn native_voice(
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn native_voice(
-    _: Arc<dyn opendive_brain::live::LiveBackend>,
-    _: opendive_brain::voice::VoiceConfig,
+    _: Arc<dyn deskmage_brain::live::LiveBackend>,
+    _: deskmage_brain::voice::VoiceConfig,
     _: &NativeArgs,
     _: RigExtras,
 ) -> Result<VoiceOutcome, String> {
@@ -1331,7 +1331,7 @@ fn native_daemon(
     args: &NativeArgs,
     parts: RigExtras,
 ) -> Result<(), String> {
-    use opendive_cli::native::{self, Native};
+    use deskmage_cli::native::{self, Native};
     let path = socket.unwrap_or_else(daemon::default_socket_path);
     native::run(
         native_options(args, true, parts),
@@ -1339,7 +1339,7 @@ fn native_daemon(
             Box::pin(async move {
                 let (listener, owner) = daemon::bind(&path).await.map_err(|e| e.to_string())?;
                 eprintln!(
-                    "opendive daemon listening on {}{}",
+                    "deskmage daemon listening on {}{}",
                     path.display(),
                     n.browser
                         .as_ref()
@@ -1368,7 +1368,7 @@ fn native_daemon(_: Option<PathBuf>, _: &NativeArgs, _: RigExtras) -> Result<(),
 
 /// Print a recorded batch's result, and where it was kept.
 fn recorded(
-    result: &opendive_core::runner::BatchResult,
+    result: &deskmage_core::runner::BatchResult,
     saved: Result<PathBuf, String>,
 ) -> Result<ExitCode, String> {
     println!(
@@ -1377,11 +1377,11 @@ fn recorded(
     );
     match saved {
         Ok(path) => {
-            eprintln!("opendive: recorded {}", path.display());
+            eprintln!("deskmage: recorded {}", path.display());
             Ok(ExitCode::SUCCESS)
         }
         Err(e) => {
-            eprintln!("opendive: {e}");
+            eprintln!("deskmage: {e}");
             Ok(ExitCode::from(1))
         }
     }
@@ -1403,11 +1403,11 @@ fn playbook_cmd(cmd: PlaybookCmd) -> Result<ExitCode, String> {
             if !store.remove(&name).map_err(|e| e.to_string())? {
                 return Err(format!("there is no playbook {name:?}"));
             }
-            eprintln!("opendive: removed {name}");
+            eprintln!("deskmage: removed {name}");
         }
         PlaybookCmd::Match { request } => {
             let Some(f) = store.find(&request, None) else {
-                eprintln!("opendive: no playbook matches {request:?}");
+                eprintln!("deskmage: no playbook matches {request:?}");
                 return Ok(ExitCode::from(1));
             };
             println!(
@@ -1441,7 +1441,7 @@ fn playbook_cmd(cmd: PlaybookCmd) -> Result<ExitCode, String> {
                             &store,
                             &book,
                             &args,
-                            opendive_core::runner::BatchCancel::new(),
+                            deskmage_core::runner::BatchCancel::new(),
                         )
                         .await
                     })
@@ -1466,9 +1466,9 @@ fn playbook_cmd(cmd: PlaybookCmd) -> Result<ExitCode, String> {
 }
 
 fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
-    use opendive_brain::advisor::Advisor;
-    use opendive_brain::task::{Task, TaskConfig, TaskOutcome};
-    use opendive_brain::voice::JpegOptions;
+    use deskmage_brain::advisor::Advisor;
+    use deskmage_brain::task::{Task, TaskConfig, TaskOutcome};
+    use deskmage_brain::voice::JpegOptions;
 
     let mode = t
         .mode
@@ -1506,12 +1506,12 @@ fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
     };
     let request = t.request;
     let work =
-        move |engine: Arc<opendive_core::runner::Engine>, stop: TaskStop| -> SessionFuture<_> {
+        move |engine: Arc<deskmage_core::runner::Engine>, stop: TaskStop| -> SessionFuture<_> {
             Box::pin(async move {
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
                 let printer = tokio::spawn(async move {
                     while let Some(p) = rx.recv().await {
-                        eprintln!("opendive: {}", task::progress_line(&p));
+                        eprintln!("deskmage: {}", task::progress_line(&p));
                     }
                 });
                 let advisor = advisor.map(|p| Advisor::new(p, &cfg.escalation));
@@ -1543,8 +1543,8 @@ fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
         serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
     );
     match &report.outcome {
-        TaskOutcome::NeedsUser { question } => eprintln!("opendive: {question}"),
-        TaskOutcome::Done { summary } if !summary.is_empty() => eprintln!("opendive: {summary}"),
+        TaskOutcome::NeedsUser { question } => eprintln!("deskmage: {question}"),
+        TaskOutcome::Done { summary } if !summary.is_empty() => eprintln!("deskmage: {summary}"),
         _ => {}
     }
     Ok(ExitCode::from(task::exit_code(&report)))
@@ -1583,10 +1583,10 @@ fn sim_session<T: Send + 'static>(
 fn native_session<T: Send + 'static>(
     args: &NativeArgs,
     parts: RigExtras,
-    work: impl FnOnce(Arc<opendive_core::runner::Engine>, TaskStop) -> SessionFuture<T> + Send + 'static,
+    work: impl FnOnce(Arc<deskmage_core::runner::Engine>, TaskStop) -> SessionFuture<T> + Send + 'static,
 ) -> Result<T, String> {
-    use opendive_cli::native::{self, Native};
-    use opendive_core::sovereignty::AbortCause;
+    use deskmage_cli::native::{self, Native};
+    use deskmage_core::sovereignty::AbortCause;
     native::run(
         native_options(args, false, parts),
         Box::new(move |n: Native| {
@@ -1610,25 +1610,25 @@ fn native_session<T: Send + 'static>(
 fn native_session<T: Send + 'static>(
     _: &NativeArgs,
     _: RigExtras,
-    _: impl FnOnce(Arc<opendive_core::runner::Engine>, TaskStop) -> SessionFuture<T> + Send + 'static,
+    _: impl FnOnce(Arc<deskmage_core::runner::Engine>, TaskStop) -> SessionFuture<T> + Send + 'static,
 ) -> Result<T, String> {
     Err(NO_NATIVE_BACKEND.into())
 }
 
 type RunOutput = (
-    opendive_core::runner::BatchResult,
-    opendive_core::telemetry::ClockRecord,
+    deskmage_core::runner::BatchResult,
+    deskmage_core::telemetry::ClockRecord,
 );
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn native_run(
-    batch: opendive_core::action::Batch,
+    batch: deskmage_core::action::Batch,
     args: &NativeArgs,
     parts: RigExtras,
 ) -> Result<RunOutput, String> {
-    use opendive_cli::native::{self, Native};
-    use opendive_core::runner::BatchCancel;
-    use opendive_core::sovereignty::AbortCause;
+    use deskmage_cli::native::{self, Native};
+    use deskmage_core::runner::BatchCancel;
+    use deskmage_core::sovereignty::AbortCause;
     native::run(
         native_options(args, false, parts),
         Box::new(move |n: Native| {
@@ -1657,7 +1657,7 @@ fn native_run(
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn native_run(
-    _: opendive_core::action::Batch,
+    _: deskmage_core::action::Batch,
     _: &NativeArgs,
     _: RigExtras,
 ) -> Result<RunOutput, String> {
@@ -1679,7 +1679,7 @@ mod tests {
     /// final settle runs out its timeout.
     #[test]
     fn a_sim_sessions_frames_outlive_work_that_keeps_only_the_engine() {
-        use opendive_core::events::UiEventKind;
+        use deskmage_core::events::UiEventKind;
         use tokio::sync::broadcast::error::RecvError;
         let frames = super::sim_session(super::RigExtras::default(), |rig| {
             let engine = rig.engine.clone();
@@ -1709,12 +1709,12 @@ mod tests {
     #[test]
     fn the_app_bundle_starts_the_daemon_and_the_cli_does_not() {
         assert!(launched_as_app(&args(&[
-            "/Applications/OpenDive.app/Contents/MacOS/OpenDive"
+            "/Applications/Deskmage.app/Contents/MacOS/Deskmage"
         ])));
-        assert!(launched_as_app(&args(&["OpenDive", "-psn_0_1234"])));
-        assert!(!launched_as_app(&args(&["OpenDive", "doctor"])));
-        assert!(!launched_as_app(&args(&["/usr/local/bin/opendive"])));
-        assert!(!launched_as_app(&args(&["opendive", "daemon"])));
+        assert!(launched_as_app(&args(&["Deskmage", "-psn_0_1234"])));
+        assert!(!launched_as_app(&args(&["Deskmage", "doctor"])));
+        assert!(!launched_as_app(&args(&["/usr/local/bin/deskmage"])));
+        assert!(!launched_as_app(&args(&["deskmage", "daemon"])));
         assert!(!launched_as_app(&args(&[])));
     }
 }

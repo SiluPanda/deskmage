@@ -8,18 +8,18 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use opendive_cdp::access::CdpAccessibility;
-use opendive_cdp::browser::{Browser, Page};
-use opendive_cdp::discovery::discover;
-use opendive_cdp::launch::{HeadlessChrome, LaunchOptions, find_chrome};
-use opendive_core::action::{Action, Batch, Condition, ElementQuerySpec, ExecMode, Target};
-use opendive_core::firewall::Firewall;
-use opendive_core::gate::DenyAllGate;
-use opendive_core::geometry::Rect;
-use opendive_core::input::recording::RecordingInput;
-use opendive_core::platform::{ElementOp, ObserveScope, PlatformAccessibility, PlatformError};
-use opendive_core::runner::{BatchStatus, Engine, EngineConfig, EngineParts, StepError};
-use opendive_core::snapshot::{AppContext, ElementSource, RawSnapshot, Role};
+use deskmage_cdp::access::CdpAccessibility;
+use deskmage_cdp::browser::{Browser, Page};
+use deskmage_cdp::discovery::discover;
+use deskmage_cdp::launch::{HeadlessChrome, LaunchOptions, find_chrome};
+use deskmage_core::action::{Action, Batch, Condition, ElementQuerySpec, ExecMode, Target};
+use deskmage_core::firewall::Firewall;
+use deskmage_core::gate::DenyAllGate;
+use deskmage_core::geometry::Rect;
+use deskmage_core::input::recording::RecordingInput;
+use deskmage_core::platform::{ElementOp, ObserveScope, PlatformAccessibility, PlatformError};
+use deskmage_core::runner::{BatchStatus, Engine, EngineConfig, EngineParts, StepError};
+use deskmage_core::snapshot::{AppContext, ElementSource, RawSnapshot, Role};
 use serde_json::Value;
 
 const WAIT: Duration = Duration::from_secs(15);
@@ -100,7 +100,7 @@ fn find<'a>(
     s: &'a RawSnapshot,
     label: &str,
     role: Role,
-) -> &'a opendive_core::snapshot::RawElement {
+) -> &'a deskmage_core::snapshot::RawElement {
     s.elements
         .iter()
         .find(|e| e.label == label && e.role == role)
@@ -599,8 +599,8 @@ async fn a_new_tab_is_handed_over_once_its_page_has_loaded() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_tab_in_front_is_followed_and_handles_stay_with_their_tab() {
-    use opendive_cdp::tabs::BrowserTabs;
-    use opendive_core::snapshot::NativeHandle;
+    use deskmage_cdp::tabs::BrowserTabs;
+    use deskmage_core::snapshot::NativeHandle;
     if find_chrome().is_none() {
         eprintln!("skipped: no Chrome installed");
         return;
@@ -659,7 +659,7 @@ async fn the_tab_in_front_is_followed_and_handles_stay_with_their_tab() {
         config: EngineConfig::default(),
     });
     tabs.attach(engine.router().clone());
-    let buttons = |s: &opendive_core::snapshot::Snapshot| -> Vec<String> {
+    let buttons = |s: &deskmage_core::snapshot::Snapshot| -> Vec<String> {
         s.elements
             .iter()
             .filter(|e| e.role == Role::Button)
@@ -825,8 +825,8 @@ async fn keys_reach_headless_and_background_tabs_without_os_input() {
     run(
         &engine,
         vec![
-            type_into("Search", "opendive\n"),
-            title_has("Searched opendive"),
+            type_into("Search", "deskmage\n"),
+            title_has("Searched deskmage"),
             type_into("Notes", "one\ntwo"),
             key(back, Some("Notes")),
         ],
@@ -839,8 +839,8 @@ async fn keys_reach_headless_and_background_tabs_without_os_input() {
         .await
         .unwrap();
     assert_eq!(state[0], "one\ntwo");
-    assert_eq!(state[1], "Searched opendive");
-    for want in ["Enter:true", "submit:opendive", "outdent"] {
+    assert_eq!(state[1], "Searched deskmage");
+    for want in ["Enter:true", "submit:deskmage", "outdent"] {
         assert!(
             state[2].as_array().unwrap().iter().any(|v| v == want),
             "{want} missing from {}",

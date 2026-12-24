@@ -1,4 +1,4 @@
-//! `opendive voice --sim`, end to end: the real binary, with its simulated
+//! `deskmage voice --sim`, end to end: the real binary, with its simulated
 //! desktop and sound device, against a mock Gemini Live service on this
 //! machine. The key is a stand-in from the environment (so the keychain is
 //! never read); there is no network, microphone or speaker.
@@ -6,10 +6,10 @@
 use std::process::Stdio;
 use std::time::Duration;
 
-use opendive_bench::audio::{room, speech};
-use opendive_bench::rng::SplitMix64;
-use opendive_brain::live::mock::{MockServer, Received};
-use opendive_cli::voice::wav_bytes;
+use deskmage_bench::audio::{room, speech};
+use deskmage_bench::rng::SplitMix64;
+use deskmage_brain::live::mock::{MockServer, Received};
+use deskmage_cli::voice::wav_bytes;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{ChildStdout, Command};
@@ -37,7 +37,7 @@ async fn event(lines: &mut Lines<BufReader<ChildStdout>>, name: &str) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_voice_session_on_the_simulated_desktop_end_to_end() {
     let mut server = MockServer::start().await;
-    let dir = std::env::temp_dir().join(format!("opendive-voice-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("deskmage-voice-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let wav = dir.join("mic.wav");
     let mut rng = SplitMix64::new(11);
@@ -49,7 +49,7 @@ async fn a_voice_session_on_the_simulated_desktop_end_to_end() {
     .concat();
     std::fs::write(&wav, wav_bytes(&mic)).unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_opendive"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_deskmage"))
         .args(["voice", "--sim", "--backend", "gemini", "--url"])
         .arg(server.url("/live"))
         .arg("--mic")

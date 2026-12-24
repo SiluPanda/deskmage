@@ -1,6 +1,6 @@
 [package]
-name = "opendive-platform-win"
-description = "opendive Windows backend: UI Automation, SendInput with low-level hooks, DXGI Desktop Duplication with password masking, Windows OCR, WASAPI audio, a layered overlay, Credential Manager"
+name = "deskmage-platform-win"
+description = "deskmage Windows backend: UI Automation, SendInput with low-level hooks, DXGI Desktop Duplication with password masking, Windows OCR, WASAPI audio, a layered overlay, Credential Manager"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,7 +9,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
-opendive-core = { workspace = true, features = ["overlay"] }
+deskmage-core = { workspace = true, features = ["overlay"] }
 zeroize = { workspace = true }
 
 # The Windows API code is built only for Windows; the logic it rests on

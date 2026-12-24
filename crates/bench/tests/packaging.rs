@@ -24,7 +24,7 @@ fn workspace() -> PathBuf {
 fn run(script: &Path, args: &[&Path], vars: &[(&str, &Path)]) -> Output {
     let mut c = Command::new("bash");
     c.arg(script).args(args);
-    for k in ["HOME", "CARGO_HOME", "RUSTUP_HOME", "OPENDIVE_BIN"] {
+    for k in ["HOME", "CARGO_HOME", "RUSTUP_HOME", "DESKMAGE_BIN"] {
         c.env_remove(k);
     }
     for (k, v) in vars {
@@ -71,7 +71,7 @@ fn a_binary_that_names_a_path_of_this_machine_is_refused() {
     ];
     let leaks = [
         // The home folder.
-        format!("{}/src/opendive/crates/cli/src/main.rs", home.display()),
+        format!("{}/src/deskmage/crates/cli/src/main.rs", home.display()),
         // Cargo's and rustup's, outside the home folder (a container's).
         format!(
             "{}/registry/src/index.crates.io-0/aws-lc-sys-0.1.0/aws-lc/crypto/mem.c",
@@ -106,7 +106,7 @@ fn a_binary_that_names_a_path_of_this_machine_is_refused() {
         "clean",
         &format!(
             "/home/src/x.rs\0/cargo/registry/src/y.rs\0/rustup/toolchains/z\0\
-             /opendive/crates/cli/src/main.rs\0{}2/notes\0{}-old/x",
+             /deskmage/crates/cli/src/main.rs\0{}2/notes\0{}-old/x",
             home.display(),
             root.display()
         ),
@@ -128,7 +128,7 @@ fn linux_checkout(dir: &Path) -> PathBuf {
     for f in [
         "scripts/package-linux.sh",
         "scripts/check-build-paths.sh",
-        "scripts/opendive.svg",
+        "scripts/deskmage.svg",
         "LICENSE-MIT",
         "LICENSE-APACHE",
         "THIRD-PARTY-NOTICES.md",
@@ -143,14 +143,14 @@ fn linux_checkout(dir: &Path) -> PathBuf {
     dir.join("scripts/package-linux.sh")
 }
 
-/// An "opendive" that says it is version 9.9.9, notes that it ran, and
+/// A "deskmage" that says it is version 9.9.9, notes that it ran, and
 /// holds `text`.
-fn fake_opendive(dir: &Path, ran: &Path, text: &str) -> PathBuf {
-    let p = dir.join("opendive");
+fn fake_deskmage(dir: &Path, ran: &Path, text: &str) -> PathBuf {
+    let p = dir.join("deskmage");
     std::fs::write(
         &p,
         format!(
-            "#!/bin/sh\n: > '{}'\ncase \"$1\" in\nversion) echo 'opendive 9.9.9 (fake)' ;;\n\
+            "#!/bin/sh\n: > '{}'\ncase \"$1\" in\nversion) echo 'deskmage 9.9.9 (fake)' ;;\n\
              doctor) echo '{{\"version\": \"9.9.9\"}}' ;;\nesac\n# {text}\n",
             ran.display()
         ),
@@ -170,12 +170,12 @@ fn a_given_binary_is_checked_for_build_paths_before_it_is_packaged() {
         let script = linux_checkout(&repo);
         let ran = tmp.path().join("ran");
         let text = match leak {
-            "home" => format!("{}/src/opendive/crates/cli/src/main.rs", home.display()),
+            "home" => format!("{}/src/deskmage/crates/cli/src/main.rs", home.display()),
             "checkout" => format!("{}/crates/cli/src/main.rs", repo.display()),
-            _ => "/opendive/crates/cli/src/main.rs".to_string(),
+            _ => "/deskmage/crates/cli/src/main.rs".to_string(),
         };
-        let bin = fake_opendive(tmp.path(), &ran, &text);
-        let out = run(&script, &[], &[("HOME", &home), ("OPENDIVE_BIN", &bin)]);
+        let bin = fake_deskmage(tmp.path(), &ran, &text);
+        let out = run(&script, &[], &[("HOME", &home), ("DESKMAGE_BIN", &bin)]);
         let package = repo.join("target/package");
         let tarballs = std::fs::read_dir(&package)
             .map(|d| {

@@ -28,7 +28,7 @@
 //! after the fault is ever emitted, and every later call reports the same
 //! error.
 
-use opendive_core::action::{Action, MAX_BATCH_LEN};
+use deskmage_core::action::{Action, MAX_BATCH_LEN};
 use thiserror::Error;
 use tokio::sync::mpsc;
 
@@ -452,14 +452,14 @@ pub enum PumpError {
 }
 
 /// Feed streamed model text to a runner: every action goes to `actions`
-/// (the receiver of [`Engine::run_stream`](opendive_core::runner::Engine::run_stream))
+/// (the receiver of [`Engine::run_stream`](deskmage_core::runner::Engine::run_stream))
 /// the moment it completes; prose lines go to `on_note`.
 ///
 /// Returns how many actions were handed over. On a plan error, the actions
 /// already handed over keep running and `actions` is dropped, so the batch
 /// ends after them. Callers that would rather stop those as well abort the
 /// batch through its
-/// [`BatchCancel`](opendive_core::runner::BatchCancel).
+/// [`BatchCancel`](deskmage_core::runner::BatchCancel).
 pub async fn pump(
     mut chunks: mpsc::Receiver<String>,
     actions: mpsc::Sender<Action>,

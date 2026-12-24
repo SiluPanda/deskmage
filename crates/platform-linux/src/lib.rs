@@ -1,4 +1,4 @@
-//! # opendive-platform-linux
+//! # deskmage-platform-linux
 //!
 //! The Linux backend, behind the same core traits as macOS, in safe Rust
 //! with no C library linked (D-Bus by `zbus`, X11 by `x11rb`):

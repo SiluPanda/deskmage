@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use opendive_core::decide::{Choice, DecideError, Decider, Question, QuestionKind};
-use opendive_core::geometry::Rect;
-use opendive_core::privacy::{MaskedFrame, PixelFormat, RawFrame, SecureFieldMask};
-use opendive_core::secret::Secret;
+use deskmage_core::decide::{Choice, DecideError, Decider, Question, QuestionKind};
+use deskmage_core::geometry::Rect;
+use deskmage_core::privacy::{MaskedFrame, PixelFormat, RawFrame, SecureFieldMask};
+use deskmage_core::secret::Secret;
 use serde_json::{Value, json};
 
 use super::*;

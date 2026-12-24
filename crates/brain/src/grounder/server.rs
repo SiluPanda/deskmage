@@ -7,7 +7,7 @@
 //! may take.
 //!
 //! The server runs as a process tree: its own process group on Unix, a Job
-//! Object on Windows (which also stops it if opendive itself dies). Only
+//! Object on Windows (which also stops it if deskmage itself dies). Only
 //! this handle reaps it, and only after stopping it, so what it stops can
 //! never be another process that has taken its number since. On Unix a
 //! process that must end at once stops the groups first ([`stop_all`]):

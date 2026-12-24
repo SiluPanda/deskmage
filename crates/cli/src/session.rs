@@ -1,4 +1,4 @@
-//! What the native sessions (macOS, Linux) share: the browser opendive
+//! What the native sessions (macOS, Linux) share: the browser deskmage
 //! may attach to, and what a single Esc silences.
 
 use std::future::Future;
@@ -7,10 +7,10 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use opendive_cdp::browser::Browser;
-use opendive_cdp::discovery;
-use opendive_cdp::tabs::BrowserTabs;
-use opendive_core::snapshot::AppContext;
+use deskmage_cdp::browser::Browser;
+use deskmage_cdp::discovery;
+use deskmage_cdp::tabs::BrowserTabs;
+use deskmage_core::snapshot::AppContext;
 
 /// Which browser to attach to over DevTools.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,7 +75,7 @@ pub async fn attach_browser(
             }
             found.ok_or(
                 "--cdp auto: no Chromium browser has remote debugging on. Turn it on for the \
-                 browser you want opendive to use, or name its user-data directory with --cdp",
+                 browser you want deskmage to use, or name its user-data directory with --cdp",
             )?
         }
     };
@@ -88,7 +88,7 @@ pub async fn attach_browser(
         .await
         .map_err(|e| format!("the browser's app (pid {pid}): {e}"))?;
     eprintln!(
-        "opendive: attached to {} (pid {pid}) at {}",
+        "deskmage: attached to {} (pid {pid}) at {}",
         app.name, endpoint.addr
     );
     Ok(Arc::new(BrowserTabs::new(browser, endpoint, app)))

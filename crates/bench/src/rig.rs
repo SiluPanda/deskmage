@@ -2,15 +2,15 @@
 
 use std::sync::Arc;
 
-use opendive_core::decide::DecisionGate;
-use opendive_core::events::UiEventKind;
-use opendive_core::firewall::Firewall;
-use opendive_core::gate::{ConfirmationGate, DenyAllGate};
-use opendive_core::ground::Grounder;
-use opendive_core::platform::{PlatformAudio, PlatformCapture, PlatformOverlay};
-use opendive_core::runner::{Engine, EngineConfig, EngineParts};
-use opendive_core::shadow::ShadowTools;
-use opendive_core::snapshot::ElementSource;
+use deskmage_core::decide::DecisionGate;
+use deskmage_core::events::UiEventKind;
+use deskmage_core::firewall::Firewall;
+use deskmage_core::gate::{ConfirmationGate, DenyAllGate};
+use deskmage_core::ground::Grounder;
+use deskmage_core::platform::{PlatformAudio, PlatformCapture, PlatformOverlay};
+use deskmage_core::runner::{Engine, EngineConfig, EngineParts};
+use deskmage_core::shadow::ShadowTools;
+use deskmage_core::snapshot::ElementSource;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::sim::{SimConfig, SimDesktop};

@@ -6,28 +6,28 @@
 
 use std::sync::{Arc, Mutex};
 
-use opendive_bench::rig::{Rig, RigExtras};
-use opendive_bench::sim::{ID_DELETE, ID_NEW_NOTE, SimConfig, SimLog, TERM_PID};
-use opendive_core::action::{
+use deskmage_bench::rig::{Rig, RigExtras};
+use deskmage_bench::sim::{ID_DELETE, ID_NEW_NOTE, SimConfig, SimLog, TERM_PID};
+use deskmage_core::action::{
     Action, Batch, Condition, ElementQuerySpec, ExecMode, MouseButton, PointSpec, Target,
 };
-use opendive_core::firewall::RiskTier;
-use opendive_core::frame::BusyConfig;
-use opendive_core::gate::{
+use deskmage_core::firewall::RiskTier;
+use deskmage_core::frame::BusyConfig;
+use deskmage_core::gate::{
     ApprovalProof, ConfirmationGate, ConfirmationRequest, DenyAllGate, HumanDecision, Scripted,
     ScriptedGate,
 };
-use opendive_core::keys::{Key, KeyCombo, Modifier, NamedKey};
-use opendive_core::platform::{KeyDest, OverlayCommand, PlatformAccessibility, PlatformInput};
-use opendive_core::runner::{
+use deskmage_core::keys::{Key, KeyCombo, Modifier, NamedKey};
+use deskmage_core::platform::{KeyDest, OverlayCommand, PlatformAccessibility, PlatformInput};
+use deskmage_core::runner::{
     BatchCancel, BatchEvent, BatchStatus, EngineConfig, StepError, StepOutcome,
 };
-use opendive_core::shadow::ShadowTools;
-use opendive_core::snapshot::Snapshot;
-use opendive_core::snapshot::TokenError;
-use opendive_core::sovereignty::{AbortCause, RawInputEvent, RawInputKind, SovereigntySignal};
-use opendive_core::telemetry::{Clock, TurnClocks};
-use opendive_core::token::ElementToken;
+use deskmage_core::shadow::ShadowTools;
+use deskmage_core::snapshot::Snapshot;
+use deskmage_core::snapshot::TokenError;
+use deskmage_core::sovereignty::{AbortCause, RawInputEvent, RawInputKind, SovereigntySignal};
+use deskmage_core::telemetry::{Clock, TurnClocks};
+use deskmage_core::token::ElementToken;
 use proptest::prelude::*;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -213,7 +213,7 @@ async fn a_tool_call_marks_pointer_and_action_together() {
         .run_batch(
             batch(
                 ExecMode::Background,
-                vec![opendive_bench::tasks::stamp_tool()],
+                vec![deskmage_bench::tasks::stamp_tool()],
             ),
             Some(clocks.clone()),
             None,
@@ -1394,7 +1394,7 @@ async fn protocol_session_end_to_end() {
     let engine = r.engine.clone();
     let srv =
         tokio::spawn(
-            async move { opendive_core::protocol::serve_connection(engine, sr, sw, 7).await },
+            async move { deskmage_core::protocol::serve_connection(engine, sr, sw, 7).await },
         );
     let (cr, cw) = tokio::io::split(client);
     let mut c = Client {

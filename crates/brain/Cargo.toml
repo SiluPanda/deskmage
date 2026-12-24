@@ -1,6 +1,6 @@
 [package]
-name = "opendive-brain"
-description = "opendive planner side: streaming plan parser, Tier 0 command grammar, skills, live speech-to-speech model clients (gemini-4-live, gpt-realtime-2.1), and streaming turn-based planners (Claude, OpenAI, Gemini, Ollama, OpenAI-compatible)"
+name = "deskmage-brain"
+description = "deskmage planner side: streaming plan parser, Tier 0 command grammar, skills, live speech-to-speech model clients (gemini-4-live, gpt-realtime-2.1), and streaming turn-based planners (Claude, OpenAI, Gemini, Ollama, OpenAI-compatible)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,7 +14,7 @@ repository.workspace = true
 testkit = []
 
 [dependencies]
-opendive-core = { workspace = true }
+deskmage-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

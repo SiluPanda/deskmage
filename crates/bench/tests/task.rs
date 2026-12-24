@@ -7,21 +7,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use opendive_bench::rig::Rig;
-use opendive_bench::sim::{SimConfig, SimLog};
-use opendive_brain::advisor::{Advisor, EscalationPolicy};
-use opendive_brain::planner::mock::ScriptedPlanner;
-use opendive_brain::planner::{Part, PlanFuture, PlanRequest, Planner, StopReason, Turn};
-use opendive_brain::task::{Progress, Saved, Task, TaskConfig, TaskOutcome, TaskStop};
-use opendive_core::action::{Action, Batch, ExecMode, Target};
-use opendive_core::decide::calibrate::Calibration;
-use opendive_core::decide::testkit::FnDecider;
-use opendive_core::decide::{DecideFuture, Decider, DecisionGate, Question};
-use opendive_core::gate::{ConfirmationGate, DenyAllGate};
-use opendive_core::playbook::{Args, PlaybookStore, Recorder, ReplayOutcome, replay};
-use opendive_core::privacy::MaskedFrame;
-use opendive_core::runner::{BatchCancel, EngineConfig};
-use opendive_core::sovereignty::AbortCause;
+use deskmage_bench::rig::Rig;
+use deskmage_bench::sim::{SimConfig, SimLog};
+use deskmage_brain::advisor::{Advisor, EscalationPolicy};
+use deskmage_brain::planner::mock::ScriptedPlanner;
+use deskmage_brain::planner::{Part, PlanFuture, PlanRequest, Planner, StopReason, Turn};
+use deskmage_brain::task::{Progress, Saved, Task, TaskConfig, TaskOutcome, TaskStop};
+use deskmage_core::action::{Action, Batch, ExecMode, Target};
+use deskmage_core::decide::calibrate::Calibration;
+use deskmage_core::decide::testkit::FnDecider;
+use deskmage_core::decide::{DecideFuture, Decider, DecisionGate, Question};
+use deskmage_core::gate::{ConfirmationGate, DenyAllGate};
+use deskmage_core::playbook::{Args, PlaybookStore, Recorder, ReplayOutcome, replay};
+use deskmage_core::privacy::MaskedFrame;
+use deskmage_core::runner::{BatchCancel, EngineConfig};
+use deskmage_core::sovereignty::AbortCause;
 use tokio::sync::Notify;
 
 fn rig(gate: Arc<dyn ConfirmationGate>) -> Rig {

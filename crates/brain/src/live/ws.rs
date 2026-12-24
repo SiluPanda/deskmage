@@ -35,7 +35,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 
 use super::LiveError;
-use opendive_core::secret::Secret;
+use deskmage_core::secret::Secret;
 
 /// A TCP or TLS stream.
 pub(crate) enum Stream {

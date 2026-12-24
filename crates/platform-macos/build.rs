@@ -1,6 +1,6 @@
 //! Compiles `swift/*.swift` into a static library with `swiftc` and links it,
-//! and builds the `OpenDiveFixture.app` test app (`fixture/`), whose path is
-//! exported to the crate as `OPENDIVE_FIXTURE_APP`.
+//! and builds the `DeskmageFixture.app` test app (`fixture/`), whose path is
+//! exported to the crate as `DESKMAGE_FIXTURE_APP`.
 //!
 //! Only the Command Line Tools are needed (no Xcode project, no SwiftPM).
 //! The Swift runtime comes from the OS (`/usr/lib/swift`), as it has since
@@ -41,7 +41,7 @@ fn main() {
         println!("cargo:rerun-if-changed={}", s.display());
     }
 
-    let lib = out.join("libopendive_bridge.a");
+    let lib = out.join("libdeskmage_bridge.a");
     let release = env::var("PROFILE").as_deref() == Ok("release");
     let mut cmd = Command::new(&swiftc);
     cmd.args([
@@ -49,7 +49,7 @@ fn main() {
         "-static",
         "-parse-as-library",
         "-module-name",
-        "OpenDiveBridge",
+        "DeskmageBridge",
         "-swift-version",
         "6",
     ])
@@ -66,11 +66,11 @@ fn main() {
     .args(&sources);
     if release {
         // Release binaries do not carry where they were built (the
-        // builder's home directory): source paths read /opendive/….
+        // builder's home directory): source paths read /deskmage/….
         let crate_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
         if let Some(root) = crate_dir.parent().and_then(|p| p.parent()) {
             cmd.arg("-file-prefix-map")
-                .arg(format!("{}=/opendive", root.display()));
+                .arg(format!("{}=/deskmage", root.display()));
         }
     }
     let status = cmd
@@ -79,7 +79,7 @@ fn main() {
     assert!(status.success(), "swiftc failed ({status})");
 
     println!("cargo:rustc-link-search=native={}", out.display());
-    println!("cargo:rustc-link-lib=static=opendive_bridge");
+    println!("cargo:rustc-link-lib=static=deskmage_bridge");
     // The Swift runtime's link stubs (the libraries themselves live in the OS)…
     println!("cargo:rustc-link-search=native={sdk}/usr/lib/swift");
     // …and the toolchain's static back-deployment shims.
@@ -117,7 +117,7 @@ fn main() {
 /// The fixture app the macOS tests and real-device benchmarks drive, so
 /// they never touch the user's own apps.
 fn build_fixture(swiftc: &Path, sdk: &str, target: &str, out: &Path) {
-    let app = out.join("OpenDiveFixture.app");
+    let app = out.join("DeskmageFixture.app");
     let contents = app.join("Contents");
     let bin_dir = contents.join("MacOS");
     std::fs::create_dir_all(&bin_dir).expect("fixture bundle directory");
@@ -126,13 +126,13 @@ fn build_fixture(swiftc: &Path, sdk: &str, target: &str, out: &Path) {
         .arg("-module-cache-path")
         .arg(out.join("module-cache"))
         .arg("-o")
-        .arg(bin_dir.join("OpenDiveFixture"))
-        .arg("fixture/OpenDiveFixture.swift")
+        .arg(bin_dir.join("DeskmageFixture"))
+        .arg("fixture/DeskmageFixture.swift")
         .status()
         .unwrap_or_else(|e| panic!("running {}: {e}", swiftc.display()));
     assert!(
         status.success(),
-        "building OpenDiveFixture failed ({status})"
+        "building DeskmageFixture failed ({status})"
     );
     std::fs::write(
         contents.join("Info.plist"),
@@ -140,9 +140,9 @@ fn build_fixture(swiftc: &Path, sdk: &str, target: &str, out: &Path) {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleIdentifier</key><string>dev.opendive.fixture</string>
-  <key>CFBundleName</key><string>OpenDiveFixture</string>
-  <key>CFBundleExecutable</key><string>OpenDiveFixture</string>
+  <key>CFBundleIdentifier</key><string>dev.deskmage.fixture</string>
+  <key>CFBundleName</key><string>DeskmageFixture</string>
+  <key>CFBundleExecutable</key><string>DeskmageFixture</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>CFBundleShortVersionString</key><string>1.0</string>
@@ -153,7 +153,7 @@ fn build_fixture(swiftc: &Path, sdk: &str, target: &str, out: &Path) {
 "#,
     )
     .expect("fixture Info.plist");
-    println!("cargo:rustc-env=OPENDIVE_FIXTURE_APP={}", app.display());
+    println!("cargo:rustc-env=DESKMAGE_FIXTURE_APP={}", app.display());
 }
 
 fn xcrun(args: &[&str]) -> String {

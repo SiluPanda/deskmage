@@ -1,6 +1,6 @@
 //! OpenAI-compatible Chat Completions servers, against the mock.
 
-use opendive_core::secret::Secret;
+use deskmage_core::secret::Secret;
 
 use super::super::compat::{CompatConfig, CompatPlanner};
 use super::super::http::Timeouts;

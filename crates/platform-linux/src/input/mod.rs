@@ -13,10 +13,10 @@ pub mod x11;
 
 use std::sync::{Arc, Mutex};
 
-use opendive_core::action::MouseButton;
-use opendive_core::geometry::Point;
-use opendive_core::keys::{Key, Modifier, Modifiers};
-use opendive_core::platform::{
+use deskmage_core::action::MouseButton;
+use deskmage_core::geometry::Point;
+use deskmage_core::keys::{Key, Modifier, Modifiers};
+use deskmage_core::platform::{
     KeyDest, MouseEvent, MouseEventKind, PlatformError, PlatformInput, PlatformResult,
     RawEventHandler, StreamHandle,
 };
@@ -47,7 +47,7 @@ pub fn keys_allowed(
         Some(p) if p == want => Ok(()),
         _ => Err(PlatformError::Unsupported(format!(
             "Linux sends keys to the active window, and process {want} does not own it; \
-             opendive types only into the app it means to"
+             deskmage types only into the app it means to"
         ))),
     }
 }
@@ -106,7 +106,7 @@ pub struct PortalInput {
     session: Arc<RemoteSession>,
     scope: Option<i32>,
     active: ActivePid,
-    /// Where opendive last put the pointer: Wayland tells no app where it
+    /// Where deskmage last put the pointer: Wayland tells no app where it
     /// is.
     last: Mutex<Option<Point>>,
 }
@@ -124,7 +124,7 @@ impl PortalInput {
     /// Ask the desktop for keyboard and pointer control: it shows its
     /// dialog the first time.
     pub fn start(scope: Option<i32>, active: ActivePid) -> PlatformResult<Self> {
-        let bus = BusThread::start("opendive-portal")?;
+        let bus = BusThread::start("deskmage-portal")?;
         let session = bus.block(async {
             let conn = zbus::Connection::session()
                 .await
@@ -222,8 +222,8 @@ impl PlatformInput for PortalInput {
         Ok(())
     }
 
-    /// Where opendive last put the pointer. Wayland does not tell apps
-    /// where it is, so before opendive has moved it this is unsupported.
+    /// Where deskmage last put the pointer. Wayland does not tell apps
+    /// where it is, so before deskmage has moved it this is unsupported.
     fn cursor_position(&self) -> PlatformResult<Point> {
         self.last
             .lock()
@@ -253,8 +253,8 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicI32, Ordering};
 
-    use opendive_core::input::SafeInput;
-    use opendive_core::keys::NamedKey;
+    use deskmage_core::input::SafeInput;
+    use deskmage_core::keys::NamedKey;
 
     use super::*;
     use crate::portal::tests::{Log, portal};

@@ -1,6 +1,6 @@
 [package]
-name = "opendive-cli"
-description = "The opendive command-line interface: doctor, plan/batch checking, firewall inspection, the protocol daemon, and the MCP server"
+name = "deskmage-cli"
+description = "The deskmage command-line interface: doctor, plan/batch checking, firewall inspection, the protocol daemon, and the MCP server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,23 +9,23 @@ authors.workspace = true
 repository.workspace = true
 
 [[bin]]
-name = "opendive"
+name = "deskmage"
 path = "src/main.rs"
 
 [dependencies]
-opendive-core = { workspace = true }
-opendive-brain = { workspace = true }
-opendive-bench = { workspace = true }
+deskmage-core = { workspace = true }
+deskmage-brain = { workspace = true }
+deskmage-bench = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "rt", "rt-multi-thread", "macros", "io-util", "io-std", "net", "signal"] }
 tokio-util = { workspace = true }
 clap = { workspace = true }
-# `opendive demo`'s workspace and playbooks, removed when it ends.
+# `deskmage demo`'s workspace and playbooks, removed when it ends.
 tempfile = { workspace = true }
 # The MCP bridge reaches the daemon over its Unix socket, or its named pipe
 # on Windows.
-opendive-mcp = { workspace = true }
+deskmage-mcp = { workspace = true }
 
 
 # The daemon socket's owner and its per-user directory.
@@ -34,20 +34,20 @@ rustix = { workspace = true }
 
 # The native session: its backend, and Chromium over DevTools (`--cdp`).
 [target.'cfg(target_os = "macos")'.dependencies]
-opendive-platform-macos = { workspace = true }
-opendive-cdp = { workspace = true }
+deskmage-platform-macos = { workspace = true }
+deskmage-cdp = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-opendive-platform-linux = { workspace = true }
-opendive-cdp = { workspace = true }
+deskmage-platform-linux = { workspace = true }
+deskmage-cdp = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-opendive-platform-win = { workspace = true }
-opendive-cdp = { workspace = true }
+deskmage-platform-win = { workspace = true }
+deskmage-cdp = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync", "time", "rt", "rt-multi-thread", "macros", "io-util", "net", "process", "test-util"] }
-opendive-brain = { workspace = true, features = ["testkit"] }
+deskmage-brain = { workspace = true, features = ["testkit"] }
 tempfile = { workspace = true }
 
 [lints]

@@ -57,7 +57,7 @@ impl Firewall {
                     if p.inside {
                         format!("{} (a copy is kept for undo)", p.shown)
                     } else {
-                        format!("{} (the old file is kept in opendive's trash)", p.shown)
+                        format!("{} (the old file is kept in deskmage's trash)", p.shown)
                     },
                 ),
                 Access::Write => v.add(RiskTier::Yellow, "write", p.shown.clone()),

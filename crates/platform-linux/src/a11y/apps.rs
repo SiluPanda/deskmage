@@ -166,7 +166,7 @@ mod tests {
 
     #[test]
     fn a_process_is_its_flatpak_id_then_its_executable_then_its_comm() {
-        let proc = std::env::temp_dir().join(format!("opendive-proc-{}", std::process::id()));
+        let proc = std::env::temp_dir().join(format!("deskmage-proc-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&proc);
         // 10: a Flatpak app; 11: a plain one (exe link); 12: comm only.
         std::fs::create_dir_all(proc.join("10/root")).unwrap();
@@ -194,7 +194,7 @@ mod tests {
 
     #[test]
     fn applications_are_found_by_id_or_name_and_hidden_ones_are_not() {
-        let root = std::env::temp_dir().join(format!("opendive-apps-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("deskmage-apps-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (user, system) = (root.join("user"), root.join("system"));
         std::fs::create_dir_all(&user).unwrap();

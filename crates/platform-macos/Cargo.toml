@@ -1,6 +1,6 @@
 [package]
-name = "opendive-platform-macos"
-description = "opendive macOS backend: a thin Swift 6 bridge (ScreenCaptureKit, AXUIElement, CGEvent/CGEventTap, Vision, VoiceProcessingIO, overlay) linked statically into Rust"
+name = "deskmage-platform-macos"
+description = "deskmage macOS backend: a thin Swift 6 bridge (ScreenCaptureKit, AXUIElement, CGEvent/CGEventTap, Vision, VoiceProcessingIO, overlay) linked statically into Rust"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,7 +10,7 @@ repository.workspace = true
 build = "build.rs"
 
 [dependencies]
-opendive-core = { workspace = true }
+deskmage-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt"] }

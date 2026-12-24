@@ -1,8 +1,8 @@
 //! [`PlatformAccessibility`] over UI Automation.
 //!
 //! * The automation object and every element live on one thread of their
-//!   own (`opendive-uia`, in the multithreaded apartment). Calls reach it
-//!   as jobs and answer through a channel, so a slow app delays opendive's
+//!   own (`deskmage-uia`, in the multithreaded apartment). Calls reach it
+//!   as jobs and answer through a channel, so a slow app delays deskmage's
 //!   accessibility only, and never longer than the transaction timeout.
 //! * A snapshot is two cross-process calls per window: the control view's
 //!   subtree with [`uia::WALKED`] cached, then the values of the elements
@@ -23,14 +23,14 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 
-use opendive_core::events::{AxNotification, EventRouter};
-use opendive_core::geometry::{Point, Rect};
-use opendive_core::platform::{
+use deskmage_core::events::{AxNotification, EventRouter};
+use deskmage_core::geometry::{Point, Rect};
+use deskmage_core::platform::{
     ElementOp, LiveElement, ObserveScope, PlatformAccessibility, PlatformError, PlatformFuture,
     PlatformResult, StreamHandle,
 };
-use opendive_core::privacy::is_password_manager;
-use opendive_core::snapshot::{
+use deskmage_core::privacy::is_password_manager;
+use deskmage_core::snapshot::{
     AppContext, ElementSource, NativeHandle, RawElement, RawSnapshot, Role,
 };
 use tokio::sync::oneshot;
@@ -497,7 +497,7 @@ impl Uia {
         let pid = match (pinned, scope.pid) {
             (Some(p), Some(q)) if p != q => {
                 return Err(PlatformError::PermissionDenied(format!(
-                    "opendive is scoped to process {p}, not {q}"
+                    "deskmage is scoped to process {p}, not {q}"
                 )));
             }
             (Some(p), _) | (None, Some(p)) => p,
@@ -1076,7 +1076,7 @@ impl Worker {
         let (ready_tx, ready_rx) = mpsc::channel::<PlatformResult<()>>();
         let jobs = tx.clone();
         let thread = std::thread::Builder::new()
-            .name("opendive-uia".into())
+            .name("deskmage-uia".into())
             .spawn(move || {
                 let _com = Com::init();
                 let mut uia = match Uia::new(jobs) {
@@ -1225,7 +1225,7 @@ impl WinAccessibility {
             .blocking(move |u| u.secure_rects(region, &exclude))
     }
 
-    /// The probe `opendive doctor` makes: the desktop's name.
+    /// The probe `deskmage doctor` makes: the desktop's name.
     pub fn probe() -> Result<String, String> {
         let a = Self::new().map_err(|e| e.to_string())?;
         a.worker
@@ -1271,7 +1271,7 @@ impl PlatformAccessibility for WinAccessibility {
                 let live = u.live(&el)?;
                 if live.app.pid != Some(pid) {
                     return Err(PlatformError::PermissionDenied(format!(
-                        "that element is outside the app opendive is scoped to (pid {pid})"
+                        "that element is outside the app deskmage is scoped to (pid {pid})"
                     )));
                 }
             }
@@ -1301,7 +1301,7 @@ impl PlatformAccessibility for WinAccessibility {
         if let Some(pid) = self.scope {
             return Box::pin(async move {
                 Err(PlatformError::PermissionDenied(format!(
-                    "opendive is scoped to process {pid} and opens no other app"
+                    "deskmage is scoped to process {pid} and opens no other app"
                 )))
             });
         }
@@ -1313,7 +1313,7 @@ impl PlatformAccessibility for WinAccessibility {
         if let Some(pid) = self.scope {
             return Box::pin(async move {
                 Err(PlatformError::PermissionDenied(format!(
-                    "opendive is scoped to process {pid} and opens no page"
+                    "deskmage is scoped to process {pid} and opens no page"
                 )))
             });
         }
@@ -1326,7 +1326,7 @@ impl PlatformAccessibility for WinAccessibility {
             && scope != pid
         {
             return Err(PlatformError::PermissionDenied(format!(
-                "opendive is scoped to process {scope}, not {pid}"
+                "deskmage is scoped to process {scope}, not {pid}"
             )));
         }
         let id = self

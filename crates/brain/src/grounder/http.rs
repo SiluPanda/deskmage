@@ -3,9 +3,9 @@
 
 use std::time::Duration;
 
-use opendive_core::ground::{GroundError, GroundFuture, Grounded, Grounder};
-use opendive_core::privacy::MaskedFrame;
-use opendive_core::secret::Secret;
+use deskmage_core::ground::{GroundError, GroundFuture, Grounded, Grounder};
+use deskmage_core::privacy::MaskedFrame;
+use deskmage_core::secret::Secret;
 use serde_json::{Value, json};
 
 use super::answer::{Answer, PromptStyle, parse_answer};

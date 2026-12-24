@@ -7,7 +7,7 @@
 //! authorization header (marked sensitive there too).
 //!
 //! Lookup order for a provider's key ([`find_key`]): its environment
-//! variables, then the keychain item `dev.opendive.app` / `<provider>`
+//! variables, then the keychain item `dev.deskmage.app` / `<provider>`
 //! (a generic password). The keychain is only read, and never with a
 //! prompt: a key that needs the user's approval is reported as such, not
 //! asked for.
@@ -19,8 +19,8 @@ use zeroize::Zeroizing;
 
 use crate::platform::{PlatformError, PlatformResult};
 
-/// The keychain service opendive's keys live under.
-pub const KEYCHAIN_SERVICE: &str = "dev.opendive.app";
+/// The keychain service deskmage's keys live under.
+pub const KEYCHAIN_SERVICE: &str = "dev.deskmage.app";
 
 /// A secret string (an API key).
 #[derive(Clone, PartialEq, Eq)]
@@ -58,7 +58,7 @@ pub trait SecretStore: Send + Sync {
     fn find(&self, service: &str, account: &str) -> PlatformResult<Option<Secret>>;
 }
 
-/// The model providers opendive holds keys for.
+/// The model providers deskmage holds keys for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Provider {
@@ -202,7 +202,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!((k.expose(), src), ("from-keychain", KeySource::Keychain));
-        assert_eq!(*keychain.asked.lock().unwrap(), ["dev.opendive.app/gemini"]);
+        assert_eq!(*keychain.asked.lock().unwrap(), ["dev.deskmage.app/gemini"]);
 
         // An empty variable is no key.
         let blank = |_: &str| Some("   ".to_string());

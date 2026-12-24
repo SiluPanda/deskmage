@@ -1,36 +1,36 @@
 #!/bin/sh
-# Installs opendive from its GitHub release. No sudo.
+# Installs deskmage from its GitHub release. No sudo.
 #
-#   curl -fsSL https://raw.githubusercontent.com/SiluPanda/opendive/main/scripts/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/SiluPanda/deskmage/main/scripts/install.sh | sh
 #
 # It downloads the package for this machine and SHA256SUMS from the same release,
 # and installs nothing unless the checksum matches.
 #
-#   macOS (Apple Silicon)  OpenDive.app in ~/Applications, and an `opendive` link
+#   macOS (Apple Silicon)  Deskmage.app in ~/Applications, and a `deskmage` link
 #   Linux (x86_64)         the tarball's files under ~/.local
 #
 # Environment:
-#   OPENDIVE_VERSION   a release to install, such as v0.1.1 (default: the latest)
-#   OPENDIVE_PREFIX    where bin/ goes (default: ~/.local)
-#   OPENDIVE_APPS      where OpenDive.app goes on macOS (default: ~/Applications)
-#   OPENDIVE_BASE_URL  a mirror holding the release files (used by the tests)
+#   DESKMAGE_VERSION   a release to install, such as v0.1.1 (default: the latest)
+#   DESKMAGE_PREFIX    where bin/ goes (default: ~/.local)
+#   DESKMAGE_APPS      where Deskmage.app goes on macOS (default: ~/Applications)
+#   DESKMAGE_BASE_URL  a mirror holding the release files (used by the tests)
 set -eu
 
-REPO="SiluPanda/opendive"
-PREFIX="${OPENDIVE_PREFIX:-$HOME/.local}"
-APPS="${OPENDIVE_APPS:-$HOME/Applications}"
-VERSION="${OPENDIVE_VERSION:-latest}"
+REPO="SiluPanda/deskmage"
+PREFIX="${DESKMAGE_PREFIX:-$HOME/.local}"
+APPS="${DESKMAGE_APPS:-$HOME/Applications}"
+VERSION="${DESKMAGE_VERSION:-latest}"
 
-say() { printf '%s\n' "opendive: $*"; }
+say() { printf '%s\n' "deskmage: $*"; }
 die() {
-	printf '%s\n' "opendive: $*" >&2
+	printf '%s\n' "deskmage: $*" >&2
 	exit 1
 }
 
 command -v curl >/dev/null 2>&1 || die "curl is needed"
 
-if [ -n "${OPENDIVE_BASE_URL:-}" ]; then
-	BASE="$OPENDIVE_BASE_URL"
+if [ -n "${DESKMAGE_BASE_URL:-}" ]; then
+	BASE="$DESKMAGE_BASE_URL"
 elif [ "$VERSION" = latest ]; then
 	BASE="https://github.com/$REPO/releases/latest/download"
 else
@@ -40,9 +40,9 @@ fi
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 case "$OS/$ARCH" in
-Darwin/arm64) PATTERN='OpenDive-.*\.dmg$' ;;
+Darwin/arm64) PATTERN='Deskmage-.*\.dmg$' ;;
 Darwin/*) die "the macOS build is for Apple Silicon only; build from source on Intel" ;;
-Linux/x86_64) PATTERN='opendive-.*-linux-x86_64\.tar\.gz$' ;;
+Linux/x86_64) PATTERN='deskmage-.*-linux-x86_64\.tar\.gz$' ;;
 *) die "no prebuilt package for $OS/$ARCH; see 'Build from source' in the README" ;;
 esac
 
@@ -78,22 +78,22 @@ if [ "$OS" = Darwin ]; then
 	MOUNTED="$TMP/mnt"
 	mkdir -p "$APPS"
 	# Copy beside the old app first, so a failed copy leaves it in place.
-	rm -rf "$APPS/.OpenDive.app.new"
-	ditto "$TMP/mnt/OpenDive.app" "$APPS/.OpenDive.app.new"
-	rm -rf "$APPS/OpenDive.app"
-	mv "$APPS/.OpenDive.app.new" "$APPS/OpenDive.app"
-	ln -sf "$APPS/OpenDive.app/Contents/MacOS/OpenDive" "$PREFIX/bin/opendive"
-	say "installed $APPS/OpenDive.app"
+	rm -rf "$APPS/.Deskmage.app.new"
+	ditto "$TMP/mnt/Deskmage.app" "$APPS/.Deskmage.app.new"
+	rm -rf "$APPS/Deskmage.app"
+	mv "$APPS/.Deskmage.app.new" "$APPS/Deskmage.app"
+	ln -sf "$APPS/Deskmage.app/Contents/MacOS/Deskmage" "$PREFIX/bin/deskmage"
+	say "installed $APPS/Deskmage.app"
 else
 	tar -xzf "$TMP/$FILE" -C "$PREFIX" --strip-components=1
 	say "installed under $PREFIX"
 fi
 
-"$PREFIX/bin/opendive" --version
+"$PREFIX/bin/deskmage" --version
 case ":$PATH:" in
-*":$PREFIX/bin:"*) RUN=opendive ;;
+*":$PREFIX/bin:"*) RUN=deskmage ;;
 *)
-	RUN="$PREFIX/bin/opendive"
+	RUN="$PREFIX/bin/deskmage"
 	say "$PREFIX/bin is not on your PATH; add it, or use the full path"
 	;;
 esac

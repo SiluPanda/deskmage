@@ -1,10 +1,10 @@
-//! AT-SPI2 roles and states, as numbers on the wire, mapped to opendive's.
+//! AT-SPI2 roles and states, as numbers on the wire, mapped to deskmage's.
 //!
 //! The numbers are `AtspiRole` and `AtspiStateType` from at-spi2-core
 //! (`atspi-constants.h`). A state set travels as `au`: two 32-bit words, the
 //! low word first, state *n* being bit *n* of the 64-bit whole.
 
-use opendive_core::snapshot::Role;
+use deskmage_core::snapshot::Role;
 
 /// AT-SPI role numbers this backend names. (The rest map by number to
 /// [`Role::Other`].)
@@ -158,7 +158,7 @@ impl States {
     }
 }
 
-/// opendive's role for an AT-SPI role and state set.
+/// deskmage's role for an AT-SPI role and state set.
 pub fn role_of(atspi: u32, states: States) -> Role {
     use role::*;
     match atspi {
@@ -292,7 +292,7 @@ mod tests {
     }
 
     #[test]
-    fn roles_map_to_opendives() {
+    fn roles_map_to_deskmages() {
         let none = States::default();
         let cases = [
             (role::BUTTON, Role::Button),

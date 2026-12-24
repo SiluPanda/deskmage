@@ -25,7 +25,7 @@ use anthropic::types::beta::messages::{
     BetaOutputConfig, BetaThinkingConfigAdaptive, BetaThinkingConfigParam, MessageCreateParams,
 };
 use anthropic::{CallError, Client};
-use opendive_core::secret::Secret;
+use deskmage_core::secret::Secret;
 use serde_json::{Value, json};
 
 use super::http::{Redact, checked_base, is_loopback};

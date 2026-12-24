@@ -1,9 +1,9 @@
-//! macOS virtual key codes (`kVK_*`) for opendive keys, and back.
+//! macOS virtual key codes (`kVK_*`) for deskmage keys, and back.
 //!
 //! Characters use the ANSI (US) positions. That only matters for shortcuts
 //! (`cmd+t`); text is typed as Unicode and is layout-independent.
 
-use opendive_core::keys::{Key, Modifier, NamedKey};
+use deskmage_core::keys::{Key, Modifier, NamedKey};
 
 /// `kVK_Escape`.
 pub const ESCAPE: u16 = 53;

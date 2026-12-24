@@ -1,5 +1,5 @@
 //! The overlay on Linux: one override-redirect window over the X screen,
-//! painted by opendive from core's overlay scene (the pill, the agent's
+//! painted by deskmage from core's overlay scene (the pill, the agent's
 //! cursor, highlights and the review card, laid out as on macOS).
 //!
 //! * Where a compositing manager runs (GNOME, KDE, Xfce, Cinnamon...),
@@ -8,7 +8,7 @@
 //! * Its input shape is empty, so every click passes through to the
 //!   desktop, except over the review card. There, a click counts only
 //!   from a physical device: XInput2 names the device of each click, and
-//!   XTEST's (opendive's own, or any program's) are never decisions.
+//!   XTEST's (deskmage's own, or any program's) are never decisions.
 //! * It repaints only what changed: a cursor step is a few hundred pixels.
 //!
 //! On Wayland the window goes through XWayland, which GNOME, KDE and the
@@ -29,14 +29,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use mio::unix::SourceFd;
-use mio::{Events, Interest, Poll, Token, Waker};
-use opendive_core::geometry::{IRect, Rect};
-use opendive_core::overlay::{Click, Font, Scene};
-use opendive_core::platform::{
+use deskmage_core::geometry::{IRect, Rect};
+use deskmage_core::overlay::{Click, Font, Scene};
+use deskmage_core::platform::{
     OverlayCommand, PlatformError, PlatformOverlay, PlatformResult, ReviewDecision, ReviewHandler,
     StreamHandle,
 };
+use mio::unix::SourceFd;
+use mio::{Events, Interest, Poll, Token, Waker};
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::Event;
 use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
@@ -265,7 +265,7 @@ impl X11Overlay {
         let window = w.id;
         let s2 = shared.clone();
         let thread = std::thread::Builder::new()
-            .name("opendive-overlay".into())
+            .name("deskmage-overlay".into())
             .spawn(move || run(conn, w, poll, s2))
             .map_err(io)?;
         Ok(X11Overlay {
@@ -831,7 +831,7 @@ fn merge_runs(rows: &[Vec<(u16, u16)>]) -> Vec<xproto::Rectangle> {
 
 #[cfg(test)]
 mod tests {
-    use opendive_core::platform::{PillMode, ReviewCard};
+    use deskmage_core::platform::{PillMode, ReviewCard};
 
     use super::*;
     use crate::x11fake::{ARGB_VISUAL, FakeX, ROOT_VISUAL, State};

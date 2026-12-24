@@ -1,14 +1,14 @@
-//! `opendive firewall`: show how the risk firewall classifies one action in
+//! `deskmage firewall`: show how the risk firewall classifies one action in
 //! a described situation (the app it lands in, the element it hits, the
 //! line a terminal would run, the workspace a tool works in). The rules
 //! are the daemon's, unchanged.
 
 use std::path::PathBuf;
 
-use opendive_core::action::{Action, ExecMode};
-use opendive_core::firewall::{ActionContext, ElementInfo, Firewall, TerminalLine, Verdict};
-use opendive_core::shadow::ShadowTools;
-use opendive_core::snapshot::{AppContext, Role};
+use deskmage_core::action::{Action, ExecMode};
+use deskmage_core::firewall::{ActionContext, ElementInfo, Firewall, TerminalLine, Verdict};
+use deskmage_core::shadow::ShadowTools;
+use deskmage_core::snapshot::{AppContext, Role};
 
 #[derive(Clone, Debug, Default)]
 pub struct Situation {
@@ -109,7 +109,7 @@ pub fn render(v: &Verdict) -> String {
 
 #[cfg(test)]
 mod tests {
-    use opendive_core::firewall::RiskTier;
+    use deskmage_core::firewall::RiskTier;
 
     use super::*;
 

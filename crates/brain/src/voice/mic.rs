@@ -10,9 +10,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use opendive_core::audio::{Flush, Playback};
-use opendive_core::endpoint::{EndpointEvent, Pause, Vad};
-use opendive_core::platform::{AudioSink, PlatformAudio};
+use deskmage_core::audio::{Flush, Playback};
+use deskmage_core::endpoint::{EndpointEvent, Pause, Vad};
+use deskmage_core::platform::{AudioSink, PlatformAudio};
 use tokio::sync::mpsc;
 
 use crate::live::{ClientMsg, LiveSender};

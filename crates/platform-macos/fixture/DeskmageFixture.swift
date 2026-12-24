@@ -1,4 +1,4 @@
-// OpenDiveFixture — a small, deterministic AppKit app that opendive's macOS
+// DeskmageFixture — a small, deterministic AppKit app that deskmage's macOS
 // tests and real-device benchmarks drive instead of the user's own apps.
 //
 // It shows a window with a text field ("Name"), a secure field ("Password"),
@@ -32,9 +32,9 @@
 import AppKit
 import QuartzCore
 
-/// Tag carried by opendive's synthetic events (eventSourceUserData). Must
+/// Tag carried by deskmage's synthetic events (eventSourceUserData). Must
 /// match `OD_SYNTHETIC_TAG` in the bridge.
-let odSyntheticTag: Int64 = 0x6F70_656E_6469_7665  // "opendive"
+let odSyntheticTag: Int64 = 0x6465_736B_6D61_6765  // "deskmage"
 
 func emit(_ line: String) {
     FileHandle.standardOutput.write(Data((line + "\n").utf8))
@@ -131,7 +131,7 @@ final class Fixture: NSObject, NSApplicationDelegate, NSTableViewDataSource, NST
         let rect = NSRect(x: opts.x, y: primaryHeight - opts.y - h, width: w, height: h)
         window = NSWindow(
             contentRect: rect, styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        window.title = "OpenDive Fixture"
+        window.title = "Deskmage Fixture"
         window.isReleasedWhenClosed = false
         window.level = .floating
         window.delegate = self

@@ -7,7 +7,7 @@ on:
       - "website/**"
       - "docs/assets/demo.gif"
       - "docs/assets/social.png"
-      - "scripts/opendive.svg"
+      - "scripts/deskmage.svg"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -31,7 +31,7 @@ jobs:
           mkdir -p _site/assets
           cp -R website/* _site/
           cp docs/assets/demo.gif _site/assets/demo.gif
-          cp scripts/opendive.svg _site/assets/opendive.svg
+          cp scripts/deskmage.svg _site/assets/deskmage.svg
           cp docs/assets/social.png _site/assets/social.png
           touch _site/.nojekyll
 

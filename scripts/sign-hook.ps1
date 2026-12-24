@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Runs a signing command, OPENDIVE_SIGN's, on one file.
+    Runs a signing command, DESKMAGE_SIGN's, on one file.
 
 .DESCRIPTION
     {file} in the command stands for the file's path. The path is passed as a
@@ -15,7 +15,7 @@
     cmdlet's error.
 
 .EXAMPLE
-    scripts\sign-hook.ps1 -Command 'signtool sign /fd SHA256 /a "{file}"' -File C:\out\opendive.exe
+    scripts\sign-hook.ps1 -Command 'signtool sign /fd SHA256 /a "{file}"' -File C:\out\deskmage.exe
 #>
 [CmdletBinding()]
 param(
@@ -32,12 +32,12 @@ if (-not $Command.Contains('{file}')) {
     throw 'the signing command must say where the file goes: {file}'
 }
 
-$OpenDiveSignFile = $File
+$DeskmageSignFile = $File
 # Quoted or bare, the placeholder becomes a reference to the variable (the
 # replacement text is single-quoted, so it is not expanded here).
-$text = $Command.Replace("'{file}'", '$OpenDiveSignFile')
-$text = $text.Replace('"{file}"', '$OpenDiveSignFile')
-$text = $text.Replace('{file}', '$OpenDiveSignFile')
+$text = $Command.Replace("'{file}'", '$DeskmageSignFile')
+$text = $text.Replace('"{file}"', '$DeskmageSignFile')
+$text = $text.Replace('{file}', '$DeskmageSignFile')
 
 $global:LASTEXITCODE = 0
 Invoke-Expression $text

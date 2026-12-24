@@ -1,4 +1,4 @@
-//! The grounding models opendive knows. Every file is pinned: the
+//! The grounding models deskmage knows. Every file is pinned: the
 //! repository's commit, the file's size and its SHA-256. A download that
 //! does not match is thrown away, so what runs is exactly what is listed
 //! here.
@@ -9,11 +9,11 @@ use super::answer::PromptStyle;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Runtime {
     /// llama.cpp's `llama-server` (Homebrew: `brew install llama.cpp`),
-    /// with the model and its vision projector. opendive starts it on a
+    /// with the model and its vision projector. deskmage starts it on a
     /// loopback port for the session.
     LlamaServer,
     /// Dexter's own server (Python: `uv run dexter-server serve`). It
-    /// answers with cursor actions over a websocket, a protocol opendive
+    /// answers with cursor actions over a websocket, a protocol deskmage
     /// does not speak yet: its weights can be fetched and verified here,
     /// but it cannot be the grounder.
     DexterServer,
@@ -23,7 +23,7 @@ impl Runtime {
     pub fn describe(self) -> &'static str {
         match self {
             Runtime::LlamaServer => "llama-server (llama.cpp)",
-            Runtime::DexterServer => "dexter-server (Python; not drivable by opendive yet)",
+            Runtime::DexterServer => "dexter-server (Python; not drivable by deskmage yet)",
         }
     }
 }
@@ -56,7 +56,7 @@ impl CatalogFile {
 
 #[derive(Clone, Copy, Debug)]
 pub struct CatalogModel {
-    /// What `opendive models` and `--grounder` call it.
+    /// What `deskmage models` and `--grounder` call it.
     pub id: &'static str,
     /// A Hugging Face repository.
     pub repo: &'static str,
@@ -176,7 +176,7 @@ pub const CATALOG: &[CatalogModel] = &[
             role: FileRole::Model,
         }],
         summary: "A cursor-action model: answers with pointer moves, not points. Listed for \
-                  its verified weights; opendive cannot use it as the grounder yet.",
+                  its verified weights; deskmage cannot use it as the grounder yet.",
     },
 ];
 

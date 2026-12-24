@@ -1,7 +1,7 @@
-// opendive Swift bridge — synthetic input (CGEvent) and the physical-input
+// deskmage Swift bridge — synthetic input (CGEvent) and the physical-input
 // tap (CGEventTap).
 //
-// * Every event opendive posts carries `odSyntheticTag` in
+// * Every event deskmage posts carries `odSyntheticTag` in
 //   eventSourceUserData, so the tap can tell it from the human's input.
 // * Modifier state of the synthetic stream is tracked here and set
 //   explicitly on every event; it never leaks from or into the hardware
@@ -17,7 +17,7 @@ import Foundation
 
 // MARK: - Posting
 
-/// The event source for everything opendive posts (private state: our
+/// The event source for everything deskmage posts (private state: our
 /// modifiers are ours alone).
 private let eventSource: Unchecked<CGEventSource?> = {
     let s = CGEventSource(stateID: .privateState)
@@ -157,7 +157,7 @@ private func address(_ e: CGEvent, pid: Int32, at p: CGPoint) -> Int32 {
 /// A pixel-precise scroll-wheel event at a global point: 0 posted, -1 no
 /// event, -3 / -4 as for `address`.
 ///
-/// opendive's convention is the DOM's: `dy > 0` scrolls down (towards the
+/// deskmage's convention is the DOM's: `dy > 0` scrolls down (towards the
 /// end of the content), `dx > 0` scrolls right. CGEvent wheels count the
 /// other way (positive = up / left), so both are negated here, the one
 /// place every scroll passes through.
@@ -190,7 +190,7 @@ public func od_input_cursor(_ out: UnsafeMutablePointer<Double>?) -> Bool {
     return true
 }
 
-/// Test support: post a key event *without* opendive's tag, exactly as
+/// Test support: post a key event *without* deskmage's tag, exactly as
 /// another process (or the hardware) would. It grants nothing any process
 /// could not already do; tests use it with a process-scoped tap to stand in
 /// for the human without touching the user's apps.
@@ -224,7 +224,7 @@ private final class Tap: @unchecked Sendable {
     }
 }
 
-private let tapThread = RunLoopThread(name: "opendive.input-tap")
+private let tapThread = RunLoopThread(name: "deskmage.input-tap")
 private let taps = Locked<(next: UInt64, table: [UInt64: Tap])>((1, [:]))
 
 private let tapCallback: CGEventTapCallBack = { _, type, event, refcon in

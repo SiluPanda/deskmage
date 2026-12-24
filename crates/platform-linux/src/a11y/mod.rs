@@ -16,7 +16,7 @@
 //!   fetched, and it is `secure`, which the firewall and the capture mask
 //!   key on.
 //! * Toolkits send events only once someone registers for them with the
-//!   registry; opendive does when it is attached, then follows focus
+//!   registry; deskmage does when it is attached, then follows focus
 //!   (for [`focused`](PlatformAccessibility::focused)) and passes the
 //!   watched apps' changes to the [`EventRouter`].
 //!
@@ -34,13 +34,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use opendive_core::events::{AxNotification, EventRouter};
-use opendive_core::geometry::{Point, Rect};
-use opendive_core::platform::{
+use deskmage_core::events::{AxNotification, EventRouter};
+use deskmage_core::geometry::{Point, Rect};
+use deskmage_core::platform::{
     ElementOp, LiveElement, ObserveScope, PlatformAccessibility, PlatformError, PlatformFuture,
     PlatformResult, StreamHandle,
 };
-use opendive_core::snapshot::{AppContext, ElementSource, NativeHandle, RawElement, RawSnapshot};
+use deskmage_core::snapshot::{AppContext, ElementSource, NativeHandle, RawElement, RawSnapshot};
 use tokio::sync::OnceCell;
 use tokio::task::JoinSet;
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant};
@@ -769,7 +769,7 @@ impl Handles {
     }
 }
 
-/// What opendive knows of an app (by bus name; a bus name is never
+/// What deskmage knows of an app (by bus name; a bus name is never
 /// reused while the bus runs).
 #[derive(Clone, Debug, Default)]
 struct AppInfo {
@@ -1145,7 +1145,7 @@ impl std::fmt::Debug for LinuxAccessibility {
 impl LinuxAccessibility {
     /// The backend for the whole desktop. Nothing connects until first use.
     pub fn new() -> PlatformResult<Self> {
-        Ok(Self::with_bus(BusThread::start("opendive-atspi")?, None))
+        Ok(Self::with_bus(BusThread::start("deskmage-atspi")?, None))
     }
 
     /// Only ever observes and acts in `pid`.
@@ -1229,7 +1229,7 @@ impl LinuxAccessibility {
                 }
                 let refused = |why: String| {
                     PlatformError::PermissionDenied(format!(
-                        "{why}; opendive takes no screenshot while it shows"
+                        "{why}; deskmage takes no screenshot while it shows"
                     ))
                 };
                 let mut rects = Vec::new();
@@ -1317,7 +1317,7 @@ impl LinuxAccessibility {
                     if !known && a.identity.is_none() && a.name.is_empty() {
                         return Err(PlatformError::PermissionDenied(format!(
                             "the app at {bus} on the accessibility bus does not answer and \
-                             cannot be named, so it may be a password manager; opendive takes \
+                             cannot be named, so it may be a password manager; deskmage takes \
                              no screenshot while it shows"
                         )));
                     }
@@ -1351,7 +1351,7 @@ async fn in_scope(
         Ok(())
     } else {
         Err(PlatformError::PermissionDenied(format!(
-            "that element is outside the app opendive is scoped to (pid {pid})"
+            "that element is outside the app deskmage is scoped to (pid {pid})"
         )))
     }
 }

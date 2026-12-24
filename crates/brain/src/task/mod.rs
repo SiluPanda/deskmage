@@ -4,7 +4,7 @@
 //!
 //! 1. **Muscle memory.** A playbook whose trigger matches the request,
 //!    and that starts where the screen is, replays with no model
-//!    ([`opendive_core::playbook`]). Its own checks verify each batch.
+//!    ([`deskmage_core::playbook`]). Its own checks verify each batch.
 //! 2. **The planner.** A turn-based model reads the masked screen and
 //!    streams a micro-batch; each action runs the moment its line closes
 //!    ([`stream_plan`]). The batch's result and the fresh screen go back,
@@ -25,16 +25,16 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use opendive_core::action::{Action, Batch, ExecMode, MAX_BATCH_LEN, Target};
-use opendive_core::decide::{Choice, DecisionGate, Question, QuestionKind};
-use opendive_core::playbook::{
+use deskmage_core::action::{Action, Batch, ExecMode, MAX_BATCH_LEN, Target};
+use deskmage_core::decide::{Choice, DecisionGate, Question, QuestionKind};
+use deskmage_core::playbook::{
     Args, Drift, Playbook, PlaybookStore, Recorder, Replay, ReplayOutcome, replay, slug_of,
 };
-use opendive_core::runner::{
+use deskmage_core::runner::{
     BatchCancel, BatchEvent, BatchResult, BatchStatus, Engine, StepOutcome,
 };
-use opendive_core::snapshot::{Snapshot, diff};
-use opendive_core::sovereignty::AbortCause;
+use deskmage_core::snapshot::{Snapshot, diff};
+use deskmage_core::sovereignty::AbortCause;
 use serde::Serialize;
 use tokio::sync::{mpsc, watch};
 

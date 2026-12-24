@@ -1,6 +1,6 @@
 [package]
-name = "opendive-platform-linux"
-description = "opendive Linux backend: AT-SPI2, XTEST and the RemoteDesktop portal, XInput2/evdev physical-input watch, X11 and portal capture with password masking, PulseAudio/PipeWire echo-cancelled audio, X11 overlay, Secret Service"
+name = "deskmage-platform-linux"
+description = "deskmage Linux backend: AT-SPI2, XTEST and the RemoteDesktop portal, XInput2/evdev physical-input watch, X11 and portal capture with password masking, PulseAudio/PipeWire echo-cancelled audio, X11 overlay, Secret Service"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,7 +9,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
-opendive-core = { workspace = true, features = ["overlay"] }
+deskmage-core = { workspace = true, features = ["overlay"] }
 
 # Everything that talks to Linux (D-Bus, X11, event devices) is built on
 # any Unix, so its tests run on macOS too; on Windows the crate is empty.
@@ -23,7 +23,7 @@ png = "0.18"
 zeroize = "1"
 
 [target.'cfg(unix)'.dev-dependencies]
-# The fake X server in the tests parses opendive's requests.
+# The fake X server in the tests parses deskmage's requests.
 x11rb-protocol = { version = "0.14", features = ["request-parsing"] }
 
 [lints]

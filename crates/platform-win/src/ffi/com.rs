@@ -2,7 +2,7 @@
 
 #![allow(unsafe_code)]
 
-use opendive_core::platform::PlatformError;
+use deskmage_core::platform::PlatformError;
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, COINIT_MULTITHREADED, CoInitializeEx,
     CoUninitialize, SAFEARRAY,

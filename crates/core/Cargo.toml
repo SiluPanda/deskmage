@@ -1,6 +1,6 @@
 [package]
-name = "opendive-core"
-description = "opendive core: versioned protocol, snapshot-bound element tokens, code-enforced risk firewall, micro-batch runner, human-sovereignty kill switch, workspace-confined shadow tools, frame/audio signal processing and 6-clock telemetry"
+name = "deskmage-core"
+description = "deskmage core: versioned protocol, snapshot-bound element tokens, code-enforced risk firewall, micro-batch runner, human-sovereignty kill switch, workspace-confined shadow tools, frame/audio signal processing and 6-clock telemetry"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

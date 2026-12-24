@@ -1,6 +1,6 @@
-//! `opendive models` and the grounding model of a session (`--grounder`).
+//! `deskmage models` and the grounding model of a session (`--grounder`).
 //!
-//! Models are downloaded only here, by `opendive models pull`, after the
+//! Models are downloaded only here, by `deskmage models pull`, after the
 //! user says yes. A session finds its model already on disk and checked
 //! against its pinned SHA-256, or does not start.
 
@@ -8,14 +8,14 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use opendive_brain::grounder::catalog::{self, CATALOG, CatalogModel, FileRole, Runtime};
-use opendive_brain::grounder::store::{FileState, ModelStore, Progress, bytes};
-use opendive_brain::grounder::{
+use deskmage_brain::grounder::catalog::{self, CATALOG, CatalogModel, FileRole, Runtime};
+use deskmage_brain::grounder::store::{FileState, ModelStore, Progress, bytes};
+use deskmage_brain::grounder::{
     HttpGrounder, HttpGrounderConfig, ModelServer, PromptStyle, ServerSpec, find_program,
 };
-use opendive_core::ground::Grounder;
+use deskmage_core::ground::Grounder;
 
-/// The store in the default folder (`$OPENDIVE_MODELS`, or the user's
+/// The store in the default folder (`$DESKMAGE_MODELS`, or the user's
 /// Application Support).
 pub fn store() -> Result<ModelStore, String> {
     ModelStore::default_dir()
@@ -26,7 +26,7 @@ pub fn store() -> Result<ModelStore, String> {
 fn model(id: &str) -> Result<&'static CatalogModel, String> {
     catalog::find(id).ok_or_else(|| {
         let ids: Vec<&str> = CATALOG.iter().map(|m| m.id).collect();
-        format!("no model {id:?}; opendive knows {}", ids.join(", "))
+        format!("no model {id:?}; deskmage knows {}", ids.join(", "))
     })
 }
 
@@ -59,7 +59,7 @@ pub fn list(store: &ModelStore) -> String {
         ));
     }
     out.push_str(
-        "\n* the default. `opendive models pull <model>` downloads one (it asks first);\n\
+        "\n* the default. `deskmage models pull <model>` downloads one (it asks first);\n\
          `--grounder <model>` uses it in `daemon`, `run` and `voice` (needs llama-server:\n\
          `brew install llama.cpp`).\n",
     );
@@ -233,12 +233,12 @@ pub fn open_grounder(choice: &GrounderChoice) -> Result<Grounding, String> {
                 "llama-server is not installed: `brew install llama.cpp`, or pass \
                  --llama-server <path>",
             )?;
-        eprintln!("opendive: loading {} in {} …", m.id, program.display());
+        eprintln!("deskmage: loading {} in {} …", m.id, program.display());
         let server = ModelServer::start(&ServerSpec::llama_server(program, &weights, &projector))
             .map_err(|e| e.to_string())?;
         let g = HttpGrounder::new(HttpGrounderConfig::new(server.url(), m.id, style))
             .map_err(|e| e.to_string())?;
-        eprintln!("opendive: grounding with {} at {}", m.id, server.url());
+        eprintln!("deskmage: grounding with {} at {}", m.id, server.url());
         return Ok(Grounding {
             grounder: Some(Arc::new(g)),
             server: Some(server),
@@ -257,7 +257,7 @@ pub fn open_grounder(choice: &GrounderChoice) -> Result<Grounding, String> {
     cfg.allow_remote = choice.allow_remote;
     let g = HttpGrounder::new(cfg).map_err(|e| e.to_string())?;
     eprintln!(
-        "opendive: grounding with {} at {url} ({style} prompt)",
+        "deskmage: grounding with {} at {url} ({style} prompt)",
         g.model()
     );
     Ok(Grounding {

@@ -476,6 +476,160 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
+name = "deskmage-bench"
+version = "0.1.1"
+dependencies = [
+ "base64",
+ "clap",
+ "deskmage-brain",
+ "deskmage-cdp",
+ "deskmage-core",
+ "deskmage-platform-macos",
+ "jpeg-decoder",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "deskmage-brain"
+version = "0.1.1"
+dependencies = [
+ "anthropic",
+ "base64",
+ "cap-std",
+ "deskmage-core",
+ "fs4",
+ "futures-util",
+ "httparse",
+ "jpeg-decoder",
+ "libc",
+ "process-wrap",
+ "proptest",
+ "regex",
+ "reqwest",
+ "rustix",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+]
+
+[[package]]
+name = "deskmage-cdp"
+version = "0.1.1"
+dependencies = [
+ "deskmage-core",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
+name = "deskmage-cli"
+version = "0.1.1"
+dependencies = [
+ "clap",
+ "deskmage-bench",
+ "deskmage-brain",
+ "deskmage-cdp",
+ "deskmage-core",
+ "deskmage-mcp",
+ "deskmage-platform-linux",
+ "deskmage-platform-macos",
+ "deskmage-platform-win",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "deskmage-core"
+version = "0.1.1"
+dependencies = [
+ "ab_glyph",
+ "cap-std",
+ "jpeg-decoder",
+ "jpeg-encoder",
+ "process-wrap",
+ "proptest",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tiny-skia",
+ "tokio",
+ "tokio-util",
+ "unicode-normalization",
+ "url",
+ "zeroize",
+]
+
+[[package]]
+name = "deskmage-mcp"
+version = "0.1.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "deskmage-platform-linux"
+version = "0.1.1"
+dependencies = [
+ "deskmage-core",
+ "mio",
+ "png",
+ "serde",
+ "tokio",
+ "x11rb",
+ "x11rb-protocol",
+ "zbus",
+ "zeroize",
+]
+
+[[package]]
+name = "deskmage-platform-macos"
+version = "0.1.1"
+dependencies = [
+ "deskmage-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
+name = "deskmage-platform-win"
+version = "0.1.1"
+dependencies = [
+ "deskmage-core",
+ "tempfile",
+ "tokio",
+ "windows",
+ "windows-core",
+ "zeroize",
+]
+
+[[package]]
 name = "digest"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1235,160 +1389,6 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
-
-[[package]]
-name = "opendive-bench"
-version = "0.1.1"
-dependencies = [
- "base64",
- "clap",
- "jpeg-decoder",
- "opendive-brain",
- "opendive-cdp",
- "opendive-core",
- "opendive-platform-macos",
- "proptest",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "opendive-brain"
-version = "0.1.1"
-dependencies = [
- "anthropic",
- "base64",
- "cap-std",
- "fs4",
- "futures-util",
- "httparse",
- "jpeg-decoder",
- "libc",
- "opendive-core",
- "process-wrap",
- "proptest",
- "regex",
- "reqwest",
- "rustix",
- "rustls",
- "rustls-platform-verifier",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-rustls",
- "tokio-tungstenite",
-]
-
-[[package]]
-name = "opendive-cdp"
-version = "0.1.1"
-dependencies = [
- "futures-util",
- "opendive-core",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tokio-tungstenite",
-]
-
-[[package]]
-name = "opendive-cli"
-version = "0.1.1"
-dependencies = [
- "clap",
- "opendive-bench",
- "opendive-brain",
- "opendive-cdp",
- "opendive-core",
- "opendive-mcp",
- "opendive-platform-linux",
- "opendive-platform-macos",
- "opendive-platform-win",
- "rustix",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "opendive-core"
-version = "0.1.1"
-dependencies = [
- "ab_glyph",
- "cap-std",
- "jpeg-decoder",
- "jpeg-encoder",
- "process-wrap",
- "proptest",
- "regex",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tiny-skia",
- "tokio",
- "tokio-util",
- "unicode-normalization",
- "url",
- "zeroize",
-]
-
-[[package]]
-name = "opendive-mcp"
-version = "0.1.1"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "opendive-platform-linux"
-version = "0.1.1"
-dependencies = [
- "mio",
- "opendive-core",
- "png",
- "serde",
- "tokio",
- "x11rb",
- "x11rb-protocol",
- "zbus",
- "zeroize",
-]
-
-[[package]]
-name = "opendive-platform-macos"
-version = "0.1.1"
-dependencies = [
- "opendive-core",
- "serde",
- "serde_json",
- "tokio",
- "zeroize",
-]
-
-[[package]]
-name = "opendive-platform-win"
-version = "0.1.1"
-dependencies = [
- "opendive-core",
- "tempfile",
- "tokio",
- "windows",
- "windows-core",
- "zeroize",
-]
 
 [[package]]
 name = "openssl-probe"

@@ -8,16 +8,16 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::percentile;
-use opendive_core::events::{EventRouter, UiEventKind};
-use opendive_core::frame::FramePipeline;
-use opendive_core::geometry::{Point, Rect};
-use opendive_core::platform::PlatformError;
-use opendive_core::platform::{CaptureConfig, PlatformCapture};
-use opendive_core::privacy::SecureFieldMask;
-use opendive_core::snapshot::SnapshotRegistry;
-use opendive_platform_macos::ax::secure_field_rects;
-use opendive_platform_macos::capture::{MacCapture, OcrLevel, recognize};
-use opendive_platform_macos::fixture::{Fixture, skip_desktop_test};
+use deskmage_core::events::{EventRouter, UiEventKind};
+use deskmage_core::frame::FramePipeline;
+use deskmage_core::geometry::{Point, Rect};
+use deskmage_core::platform::PlatformError;
+use deskmage_core::platform::{CaptureConfig, PlatformCapture};
+use deskmage_core::privacy::SecureFieldMask;
+use deskmage_core::snapshot::SnapshotRegistry;
+use deskmage_platform_macos::ax::secure_field_rects;
+use deskmage_platform_macos::capture::{MacCapture, OcrLevel, recognize};
+use deskmage_platform_macos::fixture::{Fixture, skip_desktop_test};
 use std::sync::{Arc, Mutex};
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -94,7 +94,7 @@ async fn secure_field_pixels_are_black_even_with_an_empty_caller_mask() {
 }
 
 /// The pixels of `frame` every `step` points across `r` (global points).
-fn samples(frame: &opendive_core::privacy::MaskedFrame, r: Rect, step: f64) -> Vec<[u8; 4]> {
+fn samples(frame: &deskmage_core::privacy::MaskedFrame, r: Rect, step: f64) -> Vec<[u8; 4]> {
     let region = frame.region();
     let (sx, sy) = (
         f64::from(frame.width()) / region.w,

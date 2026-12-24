@@ -1,12 +1,12 @@
-//! `opendive task`: a request in words, down the cascade (a playbook,
+//! `deskmage task`: a request in words, down the cascade (a playbook,
 //! else the planner, its "done" checked, an advisor when it is stuck).
 
 use std::sync::Arc;
 
-use opendive_brain::planner::{Planner, anthropic, compat, gemini, ollama, openai};
-use opendive_brain::task::{Progress, TaskOutcome, TaskReport};
-use opendive_core::playbook::Args;
-use opendive_core::secret::{Provider, Secret};
+use deskmage_brain::planner::{Planner, anthropic, compat, gemini, ollama, openai};
+use deskmage_brain::task::{Progress, TaskOutcome, TaskReport};
+use deskmage_core::playbook::Args;
+use deskmage_core::secret::{Provider, Secret};
 
 use crate::playbook::SECRET_ENV;
 
@@ -14,7 +14,7 @@ use crate::playbook::SECRET_ENV;
 pub const PLANNERS: [&str; 5] = ["anthropic", "openai", "gemini", "ollama", "compat"];
 
 /// An OpenAI-compatible server's key, for the planner and the advisor.
-pub const COMPAT_KEY_ENV: [&str; 2] = ["OPENDIVE_PLANNER_API_KEY", "OPENDIVE_ADVISOR_API_KEY"];
+pub const COMPAT_KEY_ENV: [&str; 2] = ["DESKMAGE_PLANNER_API_KEY", "DESKMAGE_ADVISOR_API_KEY"];
 
 /// What the command line chose for the planner or the advisor.
 #[derive(Clone, Debug, Default)]
@@ -90,7 +90,7 @@ pub fn open_planner(
     Ok(p)
 }
 
-/// Secret parameters' values, from `OPENDIVE_SECRET_<NAME>` variables.
+/// Secret parameters' values, from `DESKMAGE_SECRET_<NAME>` variables.
 pub fn secrets_from(vars: impl IntoIterator<Item = (String, String)>) -> Args {
     vars.into_iter()
         .filter_map(|(k, v)| {
@@ -128,9 +128,9 @@ mod tests {
     #[test]
     fn secrets_come_from_their_own_variables_only() {
         let vars = [
-            ("OPENDIVE_SECRET_VAULT_PASSWORD", "pw"),
-            ("OPENDIVE_SECRET_EMPTY", ""),
-            ("OPENDIVE_SECRET_", "nameless"),
+            ("DESKMAGE_SECRET_VAULT_PASSWORD", "pw"),
+            ("DESKMAGE_SECRET_EMPTY", ""),
+            ("DESKMAGE_SECRET_", "nameless"),
             ("ANTHROPIC_API_KEY", "sk-ant-not-a-param"),
             ("HOME", "/Users/x"),
         ]

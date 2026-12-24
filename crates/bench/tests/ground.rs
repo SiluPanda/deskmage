@@ -13,19 +13,19 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use opendive_bench::rig::{Rig, RigExtras};
-use opendive_bench::sim::{ID_NEW_NOTE, SimConfig, SimLog};
-use opendive_core::action::{Action, Batch, ExecMode, MouseButton, PointSpec, Target};
-use opendive_core::aim::AimHow;
-use opendive_core::firewall::RiskTier;
-use opendive_core::gate::DenyAllGate;
-use opendive_core::geometry::{Point, Rect};
-use opendive_core::ground::testkit::FnGrounder;
-use opendive_core::ground::{GroundError, GroundFuture, Grounded, Grounder};
-use opendive_core::platform::{MouseEvent, MouseEventKind};
-use opendive_core::privacy::MaskedFrame;
-use opendive_core::runner::{BatchCancel, BatchResult, BatchStatus, EngineConfig, StepError};
-use opendive_core::sovereignty::AbortCause;
+use deskmage_bench::rig::{Rig, RigExtras};
+use deskmage_bench::sim::{ID_NEW_NOTE, SimConfig, SimLog};
+use deskmage_core::action::{Action, Batch, ExecMode, MouseButton, PointSpec, Target};
+use deskmage_core::aim::AimHow;
+use deskmage_core::firewall::RiskTier;
+use deskmage_core::gate::DenyAllGate;
+use deskmage_core::geometry::{Point, Rect};
+use deskmage_core::ground::testkit::FnGrounder;
+use deskmage_core::ground::{GroundError, GroundFuture, Grounded, Grounder};
+use deskmage_core::platform::{MouseEvent, MouseEventKind};
+use deskmage_core::privacy::MaskedFrame;
+use deskmage_core::runner::{BatchCancel, BatchResult, BatchStatus, EngineConfig, StepError};
+use deskmage_core::sovereignty::AbortCause;
 use tokio::sync::mpsc;
 
 const SCREEN: Rect = Rect::new(0.0, 0.0, 1470.0, 956.0);
@@ -188,7 +188,7 @@ async fn a_model_that_always_answers_is_never_asked_about_a_region() {
     // Says nothing about "not found": always the whole screen.
     let g = Arc::new(FnGrounder::new("pointer", false, |region, _| {
         Ok(Grounded {
-            at: opendive_core::geometry::NormPoint::from_global(NEW_NOTE.center(), &region)
+            at: deskmage_core::geometry::NormPoint::from_global(NEW_NOTE.center(), &region)
                 .unwrap(),
             confidence: None,
         })
@@ -228,7 +228,7 @@ async fn a_model_that_did_not_find_it_is_believed_over_the_planners_point() {
     // An unsure answer is no answer.
     let unsure = Arc::new(FnGrounder::new("test-vla", true, |region, _| {
         Ok(Grounded {
-            at: opendive_core::geometry::NormPoint::from_global(NEW_NOTE.center(), &region)
+            at: deskmage_core::geometry::NormPoint::from_global(NEW_NOTE.center(), &region)
                 .unwrap(),
             confidence: Some(0.1),
         })
@@ -325,7 +325,7 @@ async fn without_a_model_quoted_text_is_read_and_anything_else_needs_a_point() {
     let res = run(&r, vec![click(described("the blue dot", None))]).await;
     let e = failed_with(&res);
     assert!(
-        matches!(e, StepError::Unsupported(m) if m.contains("opendive models")),
+        matches!(e, StepError::Unsupported(m) if m.contains("deskmage models")),
         "{e}"
     );
 }

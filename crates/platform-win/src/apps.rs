@@ -1,4 +1,4 @@
-//! Opening apps and pages on Windows: which names and URLs opendive hands
+//! Opening apps and pages on Windows: which names and URLs deskmage hands
 //! to the shell, and which Start menu shortcut a name means.
 //!
 //! An app is opened by name only: what the Start menu calls it ("Slack",
@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-/// A name opendive may hand to the shell as an app's: a name, not a path,
+/// A name deskmage may hand to the shell as an app's: a name, not a path,
 /// URL or command.
 pub fn app_name_ok(name: &str) -> bool {
     let n = name.trim();
@@ -19,7 +19,7 @@ pub fn app_name_ok(name: &str) -> bool {
         && !n.starts_with('.')
 }
 
-/// A URL opendive may open in the default browser: web pages only.
+/// A URL deskmage may open in the default browser: web pages only.
 pub fn url_ok(url: &str) -> bool {
     let lower = url.trim().to_ascii_lowercase();
     (lower.starts_with("https://") || lower.starts_with("http://"))

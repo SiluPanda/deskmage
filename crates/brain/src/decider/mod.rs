@@ -18,8 +18,8 @@ mod decisions;
 mod logprob;
 mod systemone;
 
-use opendive_core::decide::{Choice, DecideError};
-use opendive_core::privacy::MaskedFrame;
+use deskmage_core::decide::{Choice, DecideError};
+use deskmage_core::privacy::MaskedFrame;
 
 pub use decisions::{DecisionsConfig, OpenAiDecisions};
 pub use logprob::{LogprobConfig, LogprobDecider, letter_of, prompt};

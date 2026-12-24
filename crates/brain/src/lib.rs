@@ -1,9 +1,9 @@
-//! # opendive-brain
+//! # deskmage-brain
 //!
-//! The planner side of opendive:
+//! The planner side of deskmage:
 //!
 //! * [`stream::PlanParser`] turns a model's streamed text into validated
-//!   [`Action`](opendive_core::action::Action)s and releases each one the
+//!   [`Action`](deskmage_core::action::Action)s and releases each one the
 //!   instant its closing brace arrives, so the runner starts step 1 while
 //!   the model is still writing step 2.
 //! * [`instant`] is Tier 0: a closed command grammar that answers "scroll

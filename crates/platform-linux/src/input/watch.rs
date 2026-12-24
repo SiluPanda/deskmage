@@ -2,7 +2,7 @@
 //! switch and the yield to a moving mouse hear.
 //!
 //! * X11: XInput2 raw events on the root window, from every device. An
-//!   event from an XTEST device is opendive's own (or another program's
+//!   event from an XTEST device is deskmage's own (or another program's
 //!   synthetic input) and is marked synthetic.
 //! * Anywhere else (Wayland): the kernel's event devices,
 //!   `/dev/input/event*`, which need membership of the `input` group.
@@ -11,7 +11,7 @@
 //!   relative moves (and of absolute moves for touchpads, in device
 //!   units): the yield needs how far, not where.
 //!
-//! Without either, nothing can stop opendive, so it does not run.
+//! Without either, nothing can stop deskmage, so it does not run.
 
 use std::collections::HashSet;
 use std::io::Read;
@@ -20,9 +20,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use opendive_core::geometry::Point;
-use opendive_core::platform::{PlatformError, PlatformResult, RawEventHandler, StreamHandle};
-use opendive_core::sovereignty::{RawInputEvent, RawInputKind};
+use deskmage_core::geometry::Point;
+use deskmage_core::platform::{PlatformError, PlatformResult, RawEventHandler, StreamHandle};
+use deskmage_core::sovereignty::{RawInputEvent, RawInputKind};
 
 use crate::keys::{evdev, evdev_key, x11_key};
 use crate::poll_stop::PollStop;
@@ -64,7 +64,7 @@ pub fn parse_events(buf: &[u8]) -> Vec<InputEvent> {
         .collect()
 }
 
-/// One device's events as opendive's raw input.
+/// One device's events as deskmage's raw input.
 #[derive(Debug, Default)]
 pub struct Tracker {
     pos: Point,
@@ -216,7 +216,7 @@ pub fn event_devices(sys_input: &Path, dev: &Path) -> Vec<EventDevice> {
 }
 
 /// How often to look for devices plugged in since (a keyboard plugged in
-/// later must be able to stop opendive too).
+/// later must be able to stop deskmage too).
 pub const RESCAN: Duration = Duration::from_secs(2);
 
 /// Something to read input events from: an event device (a socket in
@@ -246,7 +246,7 @@ pub fn watch_evdev(handler: RawEventHandler) -> PlatformResult<StreamHandle> {
     }
     if !keyboard {
         return Err(PlatformError::PermissionDenied(if denied > 0 {
-            "opendive cannot read your keyboard, so Esc Esc could not stop it: add yourself \
+            "deskmage cannot read your keyboard, so Esc Esc could not stop it: add yourself \
              to the input group (sudo usermod -aG input $USER, then log in again), or use an \
              X11 session"
                 .into()
@@ -293,7 +293,7 @@ pub fn watch_evdev_presses(on_press: Box<dyn FnMut() + Send>) -> PlatformResult<
     let opened = open(&HashSet::new());
     if opened.is_empty() {
         return Err(PlatformError::PermissionDenied(
-            "opendive cannot read your mouse or touchpad, so it could not tell your click on \
+            "deskmage cannot read your mouse or touchpad, so it could not tell your click on \
              a review card from a program's: add yourself to the input group (sudo usermod \
              -aG input $USER, then log in again), or use an X11 session"
                 .into(),
@@ -403,7 +403,7 @@ fn spawn_events(
     }
     let stopping = Arc::clone(&stop);
     std::thread::Builder::new()
-        .name("opendive-evdev".into())
+        .name("deskmage-evdev".into())
         .spawn(move || {
             let mut events = mio::Events::with_capacity(32);
             let mut buf = [0u8; EVENT_SIZE * 64];
@@ -467,7 +467,7 @@ pub fn watch_x11(handler: RawEventHandler) -> PlatformResult<StreamHandle> {
     watch_x11_on(conn, screen, handler)
 }
 
-/// The XTEST devices: input from them is synthetic (opendive's own, or
+/// The XTEST devices: input from them is synthetic (deskmage's own, or
 /// another program's), never the user's.
 pub(crate) fn xtest_devices(
     conn: &x11rb::rust_connection::RustConnection,
@@ -539,7 +539,7 @@ pub fn watch_x11_on(
         .map_err(io)?;
     let stopping = Arc::clone(&stop);
     std::thread::Builder::new()
-        .name("opendive-xinput".into())
+        .name("deskmage-xinput".into())
         .spawn(move || {
             let pointer = |conn: &x11rb::rust_connection::RustConnection| {
                 conn.query_pointer(root)
@@ -626,7 +626,7 @@ pub fn watch_x11_on(
 
 #[cfg(test)]
 mod tests {
-    use opendive_core::keys::{Key, NamedKey};
+    use deskmage_core::keys::{Key, NamedKey};
 
     use super::*;
 
@@ -718,7 +718,7 @@ mod tests {
             ]
         );
         // And the kill switch itself fires on two physical presses.
-        let mut det = opendive_core::sovereignty::EscDetector::new(500);
+        let mut det = deskmage_core::sovereignty::EscDetector::new(500);
         let press = |at_ns| RawInputEvent {
             kind: RawInputKind::KeyDown {
                 key: esc,
@@ -981,7 +981,7 @@ mod tests {
 
     #[test]
     fn virtual_devices_are_skipped_and_keyboards_found() {
-        let root = std::env::temp_dir().join(format!("opendive-sys-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("deskmage-sys-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let devices = root.join("devices");
         let class = root.join("class");

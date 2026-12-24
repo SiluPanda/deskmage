@@ -15,15 +15,15 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use opendive_core::events::EventRouter;
-use opendive_core::firewall::CREDENTIAL_STORE_APPS;
-use opendive_core::frame::LumaView;
-use opendive_core::geometry::{DisplayInfo, IRect, Rect};
-use opendive_core::platform::{
+use deskmage_core::events::EventRouter;
+use deskmage_core::firewall::CREDENTIAL_STORE_APPS;
+use deskmage_core::frame::LumaView;
+use deskmage_core::geometry::{DisplayInfo, IRect, Rect};
+use deskmage_core::platform::{
     CaptureConfig, OcrText, PlatformCapture, PlatformError, PlatformFuture, PlatformResult,
     StreamHandle,
 };
-use opendive_core::privacy::{MaskedFrame, PixelFormat, RawFrame, SecureFieldMask};
+use deskmage_core::privacy::{MaskedFrame, PixelFormat, RawFrame, SecureFieldMask};
 use serde::Deserialize;
 
 use crate::{ax, ffi, system};
@@ -56,7 +56,7 @@ impl Default for MacCapture {
 }
 
 impl MacCapture {
-    /// Whole displays, minus credential-store apps and opendive itself.
+    /// Whole displays, minus credential-store apps and deskmage itself.
     pub fn new() -> Self {
         Self {
             window: None,

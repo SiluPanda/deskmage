@@ -7,10 +7,10 @@
 use std::cell::RefCell;
 use std::sync::mpsc;
 
-use opendive_core::action::MouseButton;
-use opendive_core::geometry::Point;
-use opendive_core::keys::{Key, Modifiers};
-use opendive_core::platform::{
+use deskmage_core::action::MouseButton;
+use deskmage_core::geometry::Point;
+use deskmage_core::keys::{Key, Modifiers};
+use deskmage_core::platform::{
     KeyDest, MouseEvent, MouseEventKind, PlatformError, PlatformInput, PlatformResult,
     RawEventHandler, StreamHandle,
 };
@@ -43,7 +43,7 @@ use crate::screen::VirtualDesktop;
 
 /// Synthetic keyboard and mouse input through `SendInput`.
 ///
-/// Apps running as administrator do not receive it unless opendive does
+/// Apps running as administrator do not receive it unless deskmage does
 /// too (Windows' user interface privilege isolation); `SendInput` does
 /// not say when that happens.
 #[derive(Clone, Copy, Debug, Default)]
@@ -339,7 +339,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
 fn watch(handler: RawEventHandler) -> PlatformResult<StreamHandle> {
     let (tx, rx) = mpsc::channel::<Result<u32, String>>();
     let thread = std::thread::Builder::new()
-        .name("opendive-input-hooks".into())
+        .name("deskmage-input-hooks".into())
         .spawn(move || {
             HOOK.with(|h| {
                 *h.borrow_mut() = Some(HookState {

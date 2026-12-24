@@ -408,7 +408,7 @@ impl ShadowTools {
             .file_name()
             .map(|n| n.to_string_lossy())
             .unwrap_or_default();
-        p.with_file_name(format!(".{name}.opendive-{}-{n}.tmp", std::process::id()))
+        p.with_file_name(format!(".{name}.deskmage-{}-{n}.tmp", std::process::id()))
     }
 
     fn rename(&self, from: &Place, to: &Place) -> Result<(), ToolError> {
@@ -570,7 +570,7 @@ impl ShadowTools {
     }
 
     /// Where an outside file is kept in the trash: its whole path below
-    /// `.opendive/trash/<id>/outside`, so two never collide.
+    /// `.deskmage/trash/<id>/outside`, so two never collide.
     fn outside_trash(abs: &Path, id: u64) -> PathBuf {
         let mut t = PathBuf::from(RESERVED)
             .join("trash")
@@ -752,7 +752,7 @@ impl ShadowTools {
                 && is_reserved(&dest)
             {
                 return Err(ToolError::Path(format!(
-                    "{:?} would be renamed into {RESERVED}/, which opendive keeps for itself",
+                    "{:?} would be renamed into {RESERVED}/, which deskmage keeps for itself",
                     item.rel
                 )));
             }
@@ -1260,7 +1260,7 @@ impl ShadowTools {
                     let tmp = Self::below(
                         &at,
                         &format!(
-                            ".{old}.opendive-{}.tmp",
+                            ".{old}.deskmage-{}.tmp",
                             TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
                         ),
                     );

@@ -11,13 +11,13 @@
 
 use std::sync::{Arc, Mutex};
 
-use opendive_core::events::{AxNotification, EventRouter};
-use opendive_core::geometry::{Point, Rect};
-use opendive_core::platform::{
+use deskmage_core::events::{AxNotification, EventRouter};
+use deskmage_core::geometry::{Point, Rect};
+use deskmage_core::platform::{
     ElementOp, LiveElement, ObserveScope, PlatformAccessibility, PlatformError, PlatformFuture,
     PlatformResult, StreamHandle,
 };
-use opendive_core::snapshot::{
+use deskmage_core::snapshot::{
     AppContext, ElementSource, NativeHandle, RawElement, RawSnapshot, Role,
 };
 use serde::Deserialize;
@@ -335,7 +335,7 @@ pub fn secure_field_rects(region: Rect, window: Option<u32>) -> PlatformResult<V
 }
 
 /// The bridge's raw snapshot reply for `pid`: tests use it to prove what
-/// does (and does not) cross from the app into opendive's process.
+/// does (and does not) cross from the app into deskmage's process.
 #[doc(hidden)]
 pub fn raw_snapshot_json(pid: i32) -> Vec<u8> {
     ffi::ax_snapshot(pid, 64, 5000, true).unwrap_or_default()

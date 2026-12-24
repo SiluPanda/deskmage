@@ -1,7 +1,7 @@
-//! `opendive demo`: what opendive does, shown on the simulated desktop.
+//! `deskmage demo`: what deskmage does, shown on the simulated desktop.
 //!
-//! Six acts. Each runs opendive's own code against the simulator from
-//! `opendive-bench`, whose apps' reaction times are modeled. That code is
+//! Six acts. Each runs deskmage's own code against the simulator from
+//! `deskmage-bench`, whose apps' reaction times are modeled. That code is
 //! the instant-command grammar, the runner, the risk firewall, the playbook
 //! recorder, the shadow tools, the aim checks and the endpointer.
 //!
@@ -14,13 +14,13 @@
 //! 5. [`Act::Aim`]: a point hundreds of points off lands on its target;
 //! 6. [`Act::Clocks`]: one spoken command, timed by the six clocks.
 //!
-//! The tasks are the ones BENCHMARKS.md measures ([`opendive_bench::tasks`]).
+//! The tasks are the ones BENCHMARKS.md measures ([`deskmage_bench::tasks`]).
 //! The demo needs no key, no permission and no network. It never touches
 //! the real screen, keyboard or sound. The files and the playbook it makes
-//! go in the folder it is given, which `opendive demo` removes at the end.
+//! go in the folder it is given, which `deskmage demo` removes at the end.
 //!
 //! Every number it prints is measured as it runs, and every claim is
-//! checked: an act says so when a check fails, and `opendive demo` then
+//! checked: an act says so when a check fails, and `deskmage demo` then
 //! exits with 1.
 
 use std::io::{IsTerminal, Write};
@@ -28,28 +28,28 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use opendive_bench::rig::{Rig, RigExtras};
-use opendive_bench::rng::SplitMix64;
-use opendive_bench::scenarios::{BenchConfig, spoken_turn};
-use opendive_bench::sim::{SimConfig, SimLog};
-use opendive_bench::tasks::{
+use deskmage_bench::rig::{Rig, RigExtras};
+use deskmage_bench::rng::SplitMix64;
+use deskmage_bench::scenarios::{BenchConfig, spoken_turn};
+use deskmage_bench::sim::{SimConfig, SimLog};
+use deskmage_bench::tasks::{
     CANVAS, MORE_NOTES, NEW_NOTE, STAMP, action, click, last_down, misaim, norm, search_actions,
     stamp_tool, through_the_app,
 };
-use opendive_brain::instant::{Grammar, KeyStyle, Route, Tier0};
-use opendive_brain::task::{Task, TaskConfig};
-use opendive_core::action::{Action, Batch, Condition, ElementQuerySpec, ExecMode, Target};
-use opendive_core::aim::AimHow;
-use opendive_core::firewall::RiskTier;
-use opendive_core::gate::{
+use deskmage_brain::instant::{Grammar, KeyStyle, Route, Tier0};
+use deskmage_brain::task::{Task, TaskConfig};
+use deskmage_core::action::{Action, Batch, Condition, ElementQuerySpec, ExecMode, Target};
+use deskmage_core::aim::AimHow;
+use deskmage_core::firewall::RiskTier;
+use deskmage_core::gate::{
     ApprovalProof, ConfirmationGate, ConfirmationRequest, DenyAllGate, HumanDecision,
 };
-use opendive_core::geometry::Point;
-use opendive_core::keys::{Key, KeyCombo, NamedKey};
-use opendive_core::playbook::{Args, PlaybookStore, match_trigger};
-use opendive_core::runner::{BatchCancel, BatchResult, BatchStatus, EngineConfig, StepReport};
-use opendive_core::shadow::ShadowTools;
-use opendive_core::telemetry::{Clock, ClockRecord};
+use deskmage_core::geometry::Point;
+use deskmage_core::keys::{Key, KeyCombo, NamedKey};
+use deskmage_core::playbook::{Args, PlaybookStore, match_trigger};
+use deskmage_core::runner::{BatchCancel, BatchResult, BatchStatus, EngineConfig, StepReport};
+use deskmage_core::shadow::ShadowTools;
+use deskmage_core::telemetry::{Clock, ClockRecord};
 use serde_json::json;
 use tokio::sync::oneshot;
 
@@ -58,11 +58,11 @@ use crate::playbook::run_and_record;
 /// One act of the demo.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum Act {
-    /// Instant commands, with no model.
+    /// Instant commands, matched by rules.
     Instant,
     /// The risk firewall: Red waits for a person, Yellow can be undone.
     Firewall,
-    /// A playbook kept from one run, replayed with no model.
+    /// A task kept from one run, repeated with a new value.
     Playbook,
     /// One tool call against 36 GUI actions.
     Tools,
@@ -95,9 +95,9 @@ impl Act {
 
     pub fn title(self) -> &'static str {
         match self {
-            Act::Instant => "Instant commands, with no model",
+            Act::Instant => "Instant commands: say it and it happens",
             Act::Firewall => "The risk firewall: Red waits for you, Yellow can be undone",
-            Act::Playbook => "Muscle memory: taught once, replayed with no model",
+            Act::Playbook => "Saved tasks: taught once, repeated with new values",
             Act::Tools => "Shadow tools: one call instead of 36 GUI actions",
             Act::Aim => "Aim checks: a point far off lands on its target",
             Act::Clocks => "Six clocks: one spoken command, timed",
@@ -307,16 +307,16 @@ pub fn finish(shown: &[Shown], removed: Result<(), String>, st: Style) {
     println!(
         "  {}",
         st.dim(
-            "The simulated apps' reaction times are modeled; opendive's own code ran for real, \
+            "The simulated apps' reaction times are modeled; deskmage's own code ran for real, \
              and every number was measured as it ran."
         )
     );
     println!();
     println!("  Next:");
-    println!("    opendive doctor            what this machine lets opendive do");
-    println!("    opendive run --sim FILE    a batch of your own, on this simulated desktop");
+    println!("    deskmage doctor            what this machine lets deskmage do");
+    println!("    deskmage run --sim FILE    a batch of your own, on this simulated desktop");
     println!(
-        "    opendive demo aim          one act again (instant, firewall, playbook, tools, aim, clocks)"
+        "    deskmage demo aim          one act again (instant, firewall, playbook, tools, aim, clocks)"
     );
     println!(
         "    BENCHMARKS.md              these tasks and more, 20 runs each, and the real devices"
@@ -469,7 +469,7 @@ impl Demo {
         println!();
         println!(
             "  {}",
-            st.bold("opendive demo: what opendive does, on a simulated desktop")
+            st.bold("deskmage demo: what deskmage does, on a simulated desktop")
         );
         println!(
             "  No API key, no permission, no network. Nothing here touches your screen, keyboard or sound."
@@ -477,7 +477,7 @@ impl Demo {
         println!(
             "  {}",
             st.dim(
-                "The simulated apps' reaction times are modeled; opendive's own code runs for real."
+                "The simulated apps' reaction times are modeled; deskmage's own code runs for real."
             )
         );
     }
@@ -534,10 +534,8 @@ impl Demo {
     async fn instant(&self) -> Checks {
         let st = self.st;
         let mut c = Checks::default();
-        println!(
-            "  A closed grammar turns a whole command into actions in microseconds, with no model."
-        );
-        println!("  Its actions still pass the firewall, exactly as a planner's would.");
+        println!("  Built-in rules turn an everyday command into actions in microseconds.");
+        println!("  Each action still passes the firewall, exactly as a model's would.");
         println!();
         let r = desktop(Arc::new(DenyAllGate), RigExtras::default()).await;
         let mut tier0 = Tier0::new(Grammar::new(self.keys));
@@ -986,7 +984,7 @@ impl Demo {
         let open = r.sim.selected_title().as_deref() == Some("Trip ideas");
         let tokens = report.usage.tokens();
         println!(
-            "    {} {} in {} · {} model calls · {} tokens",
+            "    {} {} in {}",
             if report.is_done() && open {
                 st.good("✓")
             } else {
@@ -997,9 +995,7 @@ impl Demo {
             } else {
                 "the note did not open"
             },
-            ms(took),
-            report.usage.planner_calls,
-            tokens
+            ms(took)
         );
         println!(
             "    {}",
@@ -1241,9 +1237,7 @@ impl Demo {
         println!();
         println!(
             "    {}",
-            st.dim(
-                "No model looked again: the control's name, or the text on the screen, decided."
-            )
+            st.dim("The control's name, or the text on the screen, decided where to click.")
         );
         c
     }

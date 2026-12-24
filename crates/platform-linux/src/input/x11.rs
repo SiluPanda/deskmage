@@ -16,10 +16,10 @@
 
 use std::sync::Mutex;
 
-use opendive_core::action::MouseButton;
-use opendive_core::geometry::Point;
-use opendive_core::keys::{Key, Modifiers};
-use opendive_core::platform::{
+use deskmage_core::action::MouseButton;
+use deskmage_core::geometry::Point;
+use deskmage_core::keys::{Key, Modifiers};
+use deskmage_core::platform::{
     KeyDest, MouseEvent, MouseEventKind, PlatformError, PlatformInput, PlatformResult,
     RawEventHandler, StreamHandle,
 };
@@ -487,8 +487,8 @@ impl PlatformInput for X11Input {
 
 #[cfg(test)]
 mod tests {
-    use opendive_core::input::SafeInput;
-    use opendive_core::keys::{Modifier, NamedKey};
+    use deskmage_core::input::SafeInput;
+    use deskmage_core::keys::{Modifier, NamedKey};
 
     use super::*;
     use crate::x11fake::{FakeX, MAX_KEYCODE, MIN_KEYCODE, PER, ROOT, State};

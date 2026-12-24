@@ -1,4 +1,4 @@
-// opendive Swift bridge — accessibility (AXUIElement).
+// deskmage Swift bridge — accessibility (AXUIElement).
 //
 // * Snapshots: a depth-first walk of an app's windows, one IPC round trip
 //   per element (AXUIElementCopyMultipleAttributeValues), pruned to what is
@@ -7,7 +7,7 @@
 //   a handle is only meaningful to this process and is retired two
 //   snapshots later.
 // * Privacy: the value of a secure text field is never requested, so it
-//   never enters opendive's process.
+//   never enters deskmage's process.
 // * Notifications: AXObservers on a dedicated run-loop thread call back
 //   into Rust, which turns them into token invalidations.
 
@@ -891,7 +891,7 @@ final class RunLoopThread: @unchecked Sendable {
     }
 }
 
-private let axThread = RunLoopThread(name: "opendive.ax-observers")
+private let axThread = RunLoopThread(name: "deskmage.ax-observers")
 private let watches = Locked<(next: UInt64, table: [UInt64: AXWatch])>((1, [:]))
 
 private let watchedNotifications = [

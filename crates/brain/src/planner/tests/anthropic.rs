@@ -1,6 +1,6 @@
 //! Claude through the official SDK, against the mock.
 
-use opendive_core::secret::Secret;
+use deskmage_core::secret::Secret;
 
 use super::super::anthropic::{AnthropicConfig, AnthropicPlanner, redact_for};
 use super::*;

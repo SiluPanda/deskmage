@@ -1,6 +1,6 @@
-//! # opendive-core
+//! # deskmage-core
 //!
-//! The platform-independent heart of opendive:
+//! The platform-independent heart of deskmage:
 //!
 //! * [`token`] / [`snapshot`] — snapshot-bound element tokens (`s<gen>:<idx>`)
 //!   with explicit staleness and invalidation;

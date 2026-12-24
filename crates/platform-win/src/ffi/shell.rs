@@ -3,8 +3,8 @@
 
 #![allow(unsafe_code)]
 
-use opendive_core::platform::{PlatformError, PlatformResult};
-use opendive_core::snapshot::AppContext;
+use deskmage_core::platform::{PlatformError, PlatformResult};
+use deskmage_core::snapshot::AppContext;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{GetProcessId, WaitForInputIdle, WaitForSingleObject};
 use windows::Win32::UI::Shell::{
@@ -32,7 +32,7 @@ pub async fn open_url(url: String) -> PlatformResult<()> {
     on_shell_thread(move || {
         if !apps::url_ok(&url) {
             return Err(PlatformError::PermissionDenied(format!(
-                "opendive opens only web pages (http and https), not {url:?}"
+                "deskmage opens only web pages (http and https), not {url:?}"
             )));
         }
         if let Some(h) = shell_execute(&url)? {
@@ -51,7 +51,7 @@ async fn on_shell_thread<T: Send + 'static>(
 ) -> PlatformResult<T> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
-        .name("opendive-shell".into())
+        .name("deskmage-shell".into())
         .spawn(move || {
             let _com = Com::sta();
             let _ = tx.send(f());
@@ -64,7 +64,7 @@ async fn on_shell_thread<T: Send + 'static>(
 fn launch_app(name: &str) -> PlatformResult<AppContext> {
     if !apps::app_name_ok(name) {
         return Err(PlatformError::PermissionDenied(format!(
-            "{name:?} is not an app's name: opendive opens apps by name only"
+            "{name:?} is not an app's name: deskmage opens apps by name only"
         )));
     }
     let dirs = apps::start_menu_dirs(

@@ -2,13 +2,13 @@
 
 use std::fmt::Write as _;
 
-use opendive_core::telemetry::{Clock, LatencyStats};
+use deskmage_core::telemetry::{Clock, LatencyStats};
 
 use crate::scenarios::{BenchConfig, QuickRow, ScenarioReport, SweepOutcome, SweepRow, Variant};
 use crate::sim::SimConfig;
 
-pub const BEGIN_MARKER: &str = "<!-- BEGIN GENERATED: opendive-bench -->";
-pub const END_MARKER: &str = "<!-- END GENERATED: opendive-bench -->";
+pub const BEGIN_MARKER: &str = "<!-- BEGIN GENERATED: deskmage-bench -->";
+pub const END_MARKER: &str = "<!-- END GENERATED: deskmage-bench -->";
 
 /// Published reference numbers (not re-measured here).
 pub const FREEFALL_INSTANT_COMMAND_MS: f64 = 878.0;
@@ -163,7 +163,7 @@ fn sweep_section(s: &mut String, rows: &[SweepRow]) {
     );
     let _ = writeln!(
         s,
-        "| fan | nominal SNR | opendive ok / early / never | opendive p50 / p90 | naive VAD ok / early / never |"
+        "| fan | nominal SNR | deskmage ok / early / never | deskmage p50 / p90 | naive VAD ok / early / never |"
     );
     let _ = writeln!(s, "|---:|---:|---|---:|---|");
     for r in rows {
@@ -187,10 +187,10 @@ fn sweep_section(s: &mut String, rows: &[SweepRow]) {
     let mut notes = Vec::new();
     match reliable {
         Some(snr) => notes.push(format!(
-            "opendive ended all {} turns correctly at every level down to {snr:.0} dB nominal SNR.",
+            "deskmage ended all {} turns correctly at every level down to {snr:.0} dB nominal SNR.",
             first.runs
         )),
-        None => notes.push("opendive missed turns even at the highest SNR tested.".to_string()),
+        None => notes.push("deskmage missed turns even at the highest SNR tested.".to_string()),
     }
     for r in sorted
         .iter()
@@ -294,7 +294,7 @@ pub fn markdown(
     let _ = writeln!(s, "{BEGIN_MARKER}");
     let _ = writeln!(
         s,
-        "_Generated {} by `cargo run --release -p opendive-bench -- --update-benchmarks-md BENCHMARKS.md` on {} · {} · {} · {} build · {} runs per variant, {} per sweep level · seed {}._\n",
+        "_Generated {} by `cargo run --release -p deskmage-bench -- --update-benchmarks-md BENCHMARKS.md` on {} · {} · {} · {} build · {} runs per variant, {} per sweep level · seed {}._\n",
         env.date, env.machine, env.os, env.rustc, env.profile, cfg.runs, cfg.sweep_runs, cfg.seed
     );
     let _ = writeln!(s, "### 6-clock turn latency\n");
@@ -330,7 +330,7 @@ pub fn markdown(
     let _ = writeln!(
         s,
         "\n`—` = no successful run reached that clock (see **ok**); in the `ui_settled` column alone it means the screen never settled before the {:.1} s final-settle timeout, so the turn ended on the timeout.\n",
-        opendive_core::runner::EngineConfig::default()
+        deskmage_core::runner::EngineConfig::default()
             .final_settle_timeout
             .map_or(0.0, |d| d.as_secs_f64())
     );
@@ -423,11 +423,11 @@ pub fn markdown(
     let _ = writeln!(
         s,
         "Freefall's figures are from its own published benchmark as quoted in the competitive audit (PLAN.md §1); they are **not** re-measured here. \
-         opendive's figures come from the offline simulator above — modeled platform latencies and synthetic audio — so treat the ratios as indicative. The real-device section further down measures the backends themselves.\n"
+         deskmage's figures come from the offline simulator above — modeled platform latencies and synthetic audio — so treat the ratios as indicative. The real-device section further down measures the backends themselves.\n"
     );
     let _ = writeln!(
         s,
-        "| metric | Freefall (published) | opendive (this run, p50) | ratio |"
+        "| metric | Freefall (published) | deskmage (this run, p50) | ratio |"
     );
     let _ = writeln!(s, "|---|---:|---:|---:|");
     if let Some(q) = scenario(reports, "quiet_screen") {

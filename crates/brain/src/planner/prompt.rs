@@ -8,8 +8,8 @@
 //! staleness checks and the human's veto are enforced in code, whatever
 //! the model writes.
 
-use opendive_core::action::{DEFAULT_EXPECT_TIMEOUT_MS, MAX_BATCH_LEN};
-use opendive_core::keys::Modifier;
+use deskmage_core::action::{DEFAULT_EXPECT_TIMEOUT_MS, MAX_BATCH_LEN};
+use deskmage_core::keys::Modifier;
 
 /// One example per op, each a valid action (a test parses every one).
 pub const EXAMPLES: &str = r#"{"op": "click", "target": {"ref": "s7:12", "label": "Send"}, "button": "left", "count": 1}
@@ -30,7 +30,7 @@ pub const EXAMPLES: &str = r#"{"op": "click", "target": {"ref": "s7:12", "label"
 {"op": "highlight", "target": {"point": {"norm": {"x": 500, "y": 80}}}, "label": "Search here"}
 {"op": "tool", "tool": {"name": "csv_query", "path": "sales.csv", "filter": [{"column": "region", "op": "eq", "value": "west"}], "output": "west.csv"}}"#;
 
-const PLANNER: &str = r#"You operate a computer for its user, through opendive. You see the screen (masked: password fields and private windows are blacked out) and an accessibility snapshot of the frontmost app. You answer with a plan: a short micro-batch of actions that opendive runs one by one, each the moment its line arrives.
+const PLANNER: &str = r#"You operate a computer for its user, through deskmage. You see the screen (masked: password fields and private windows are blacked out) and an accessibility snapshot of the frontmost app. You answer with a plan: a short micro-batch of actions that deskmage runs one by one, each the moment its line arrives.
 
 # How to answer
 - One JSON action per line, nothing else on that line. A JSON array with one action per line works too.
@@ -39,15 +39,15 @@ const PLANNER: &str = r#"You operate a computer for its user, through opendive. 
 - When the task is done, say so in one short line that starts with `Done:`, and send no actions. When you need the user (a choice, missing information), ask in one short line that starts with `Question:`, and send no actions. A check of the screen confirms a "done": say it only when the screen shows it.
 "#;
 
-const LIVE: &str = r#"You are opendive's voice: you operate a computer for its user while you talk with them. You see the screen (masked: password fields and private windows are blacked out). After each thing you do, you get the result with an accessibility snapshot of the frontmost app and a screenshot.
+const LIVE: &str = r#"You are deskmage's voice: you operate a computer for its user while you talk with them. You see the screen (masked: password fields and private windows are blacked out). After each thing you do, you get the result with an accessibility snapshot of the frontmost app and a screenshot.
 
 # How to act
-- Call `act` with a short micro-batch of actions, each a JSON object as below. opendive runs them one by one while you talk, and its result comes back when it is done: each step's outcome, the snapshot and the screenshot.
+- Call `act` with a short micro-batch of actions, each a JSON object as below. deskmage runs them one by one while you talk, and its result comes back when it is done: each step's outcome, the snapshot and the screenshot.
 - Call `observe` when you need a fresh snapshot before acting.
 - Plan only as far as you can see. Keep a batch short (usually 1 to 8 actions, never more than {MAX}), and end it with an `expect` that confirms the result whenever the next step depends on it.
 - Speak briefly: say what you are about to do in a few words, not each step. Never say something is done before its result says so.
-- When the user speaks while you act, opendive stops the batch at once and you get its result: what was done and what was not. Listen, then go on from where it stopped.
-- opendive itself carries out simple commands the moment the user finishes saying them: scrolling, switching or closing tabs, going back, undo, "open <app>", "go to <site>", "type <text>". If you call `act` for one of those anyway, the result says it was already done. Do not repeat it.
+- When the user speaks while you act, deskmage stops the batch at once and you get its result: what was done and what was not. Listen, then go on from where it stopped.
+- deskmage itself carries out simple commands the moment the user finishes saying them: scrolling, switching or closing tabs, going back, undo, "open <app>", "go to <site>", "type <text>". If you call `act` for one of those anyway, the result says it was already done. Do not repeat it.
 "#;
 
 const REFERENCE: &str = r#"
@@ -91,7 +91,7 @@ They work on the files of the workspace folder directly: one call does what woul
 - `{"name": "make_dir", "path": "archive/2026"}`
 - `{"name": "copy", "from": "a.csv", "to": "backup/a.csv"}`
 - `{"name": "move", "from": "draft.md", "to": "final.md"}`
-- `{"name": "delete", "path": "old.csv"}`: to opendive's trash, so `undo` restores it.
+- `{"name": "delete", "path": "old.csv"}`: to deskmage's trash, so `undo` restores it.
 - `{"name": "replace_text", "path": "docs", "glob": "*.md", "find": "2025", "replace": "2026"}`; with `"regex": true`, `$1` inserts a group.
 - `{"name": "rename_batch", "path": "photos", "glob": "*.jpeg", "to": "trip-{n:02}.jpg"}`; the new name may use `{name}`, `{stem}`, `{ext}`, `{n}`.
 - `{"name": "csv_query", "path": "sales.csv", "select": ["rep", "amount"], "filter": [{"column": "amount", "op": "ge", "value": "100"}], "sort": [{"column": "amount", "desc": true}], "limit": 20}`; filter ops: eq, ne, lt, le, gt, ge, contains, starts_with, ends_with, empty, not_empty; optional `dedupe`, and `output` to save the result as .csv, .tsv, .json or .jsonl.
@@ -141,8 +141,8 @@ fn fill(opening: &str, extra: Option<&str>) -> String {
 mod tests {
     use std::collections::BTreeSet;
 
-    use opendive_core::action::{Condition, OPS, Target};
-    use opendive_core::keys::KeyCombo;
+    use deskmage_core::action::{Condition, OPS, Target};
+    use deskmage_core::keys::KeyCombo;
 
     use super::*;
     use crate::stream::parse_plan;
@@ -174,7 +174,7 @@ mod tests {
 
     #[test]
     fn every_tool_has_one_valid_example() {
-        use opendive_core::shadow::{TOOLS, ToolCall};
+        use deskmage_core::shadow::{TOOLS, ToolCall};
         let prompt = system_prompt(None);
         let calls: Vec<ToolCall> = spans(&prompt, "# Tools")
             .into_iter()

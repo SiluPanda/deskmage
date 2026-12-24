@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Tests sign-hook.ps1, which runs OPENDIVE_SIGN, with a path PowerShell
+    Tests sign-hook.ps1, which runs DESKMAGE_SIGN, with a path PowerShell
     would act on if it were pasted into the command.
 
 .DESCRIPTION
@@ -16,11 +16,11 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 
 $hook = Join-Path $PSScriptRoot 'sign-hook.ps1'
-$base = Join-Path ([IO.Path]::GetTempPath()) ('opendive-sign-' + [guid]::NewGuid().ToString('N'))
+$base = Join-Path ([IO.Path]::GetTempPath()) ('deskmage-sign-' + [guid]::NewGuid().ToString('N'))
 $name = 'test-$dir''1 `$(Set-Content -Path canary -Value x) $(New-Item canary2) ; & x'
 $folder = Join-Path $base $name
 [void][IO.Directory]::CreateDirectory($folder)
-$file = Join-Path $folder 'opendive.exe'
+$file = Join-Path $folder 'deskmage.exe'
 [IO.File]::WriteAllText($file, 'not a program')
 $record = Join-Path $base 'signed.txt'
 $checks = 0

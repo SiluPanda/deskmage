@@ -1,4 +1,4 @@
-//! What this Linux desktop offers opendive, for `opendive doctor`.
+//! What this Linux desktop offers deskmage, for `deskmage doctor`.
 //!
 //! Every check only looks: it starts no portal session (that would ask
 //! the user), loads no sound module, opens no secret, and reads nothing
@@ -7,8 +7,8 @@
 
 use std::path::Path;
 
-use opendive_core::overlay::Font;
-use opendive_core::shadow::{Sandbox, landlock_available};
+use deskmage_core::overlay::Font;
+use deskmage_core::shadow::{Sandbox, landlock_available};
 
 use crate::audio::Tools;
 use crate::dbus::{BusThread, call, property};
@@ -16,7 +16,7 @@ use crate::input::watch::event_devices;
 use crate::portal;
 use crate::session::{DisplayKind, Session};
 
-/// One thing opendive needs, and whether it is there.
+/// One thing deskmage needs, and whether it is there.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Check {
     pub name: &'static str,
@@ -50,7 +50,7 @@ pub struct Facts {
     pub remote_desktop_portal: Option<u32>,
     /// The X display (XWayland's on Wayland), if one answers.
     pub x11: Option<X11Facts>,
-    /// Keyboards among the event devices, and how many of them opendive
+    /// Keyboards among the event devices, and how many of them deskmage
     /// may read.
     pub keyboards: (usize, usize),
     /// The sound server's name (`pactl info`), or what is missing.
@@ -75,7 +75,7 @@ impl Facts {
     /// Look at this desktop.
     pub fn gather() -> Facts {
         let session = Session::current();
-        let bus = BusThread::start("opendive-doctor").ok();
+        let bus = BusThread::start("deskmage-doctor").ok();
         let version = |iface: &'static str| {
             bus.as_ref()
                 .and_then(|b| b.block(async move { Ok(portal_version(iface).await) }).ok())
@@ -152,7 +152,7 @@ impl Facts {
 
 /// The X screen's monitors (XWayland's on Wayland), if an X display
 /// answers.
-pub fn displays() -> Vec<opendive_core::geometry::DisplayInfo> {
+pub fn displays() -> Vec<deskmage_core::geometry::DisplayInfo> {
     crate::capture::connect_display()
         .ok()
         .and_then(|(c, s)| crate::capture::x11_displays(&c, s).ok())
@@ -214,7 +214,7 @@ fn x11_facts() -> Option<X11Facts> {
     })
 }
 
-/// What opendive can do with `f`.
+/// What deskmage can do with `f`.
 pub fn judge(f: &Facts) -> Vec<Check> {
     let wayland = f.session.display == DisplayKind::Wayland;
     let x = f.x11.as_ref();
@@ -222,7 +222,7 @@ pub fn judge(f: &Facts) -> Vec<Check> {
         name: "Desktop session",
         ok: f.session.display != DisplayKind::None,
         found: f.session.describe(),
-        fix: "run opendive inside a graphical session (DISPLAY or WAYLAND_DISPLAY)",
+        fix: "run deskmage inside a graphical session (DISPLAY or WAYLAND_DISPLAY)",
     }];
     out.push(Check {
         name: "Accessibility",
@@ -270,7 +270,7 @@ pub fn judge(f: &Facts) -> Vec<Check> {
                 Some(_) => "X11".into(),
                 None => "no X display".into(),
             },
-            fix: "run opendive in the X session (DISPLAY)",
+            fix: "run deskmage in the X session (DISPLAY)",
         });
         out.push(Check {
             name: "Synthetic input",
@@ -404,7 +404,7 @@ mod tests {
     fn on_wayland_the_portals_and_the_input_group_decide() {
         let mut f = facts(DisplayKind::Wayland);
         let c = judge(&f);
-        // No keyboard opendive may read: no kill switch, so it will not drive.
+        // No keyboard deskmage may read: no kill switch, so it will not drive.
         let k = check(&c, "Kill switch");
         assert!(!k.ok && k.found == "0 of 2 keyboards readable" && k.fix.contains("input"));
         f.keyboards = (2, 2);

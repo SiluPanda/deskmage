@@ -1,4 +1,4 @@
-//! End-to-end: the `opendive` binary and the daemon over a real socket.
+//! End-to-end: the `deskmage` binary and the daemon over a real socket.
 
 use std::io::Write;
 use std::path::Path;
@@ -25,21 +25,21 @@ fn assert_contained(args: &[&str]) {
     if drives {
         assert!(
             args.iter().any(|a| *a == "--sim" || *a == "--scope-pid"),
-            "a test must not start opendive on the real desktop: {args:?}"
+            "a test must not start deskmage on the real desktop: {args:?}"
         );
     }
 }
 
-fn opendive(args: &[&str], stdin: &str) -> Output {
-    opendive_env(args, stdin, &[])
+fn deskmage(args: &[&str], stdin: &str) -> Output {
+    deskmage_env(args, stdin, &[])
 }
 
 /// With environment variables set for it.
-fn opendive_env(args: &[&str], stdin: &str, env: &[(&str, &Path)]) -> Output {
+fn deskmage_env(args: &[&str], stdin: &str, env: &[(&str, &Path)]) -> Output {
     if NATIVE {
         assert_contained(args);
     }
-    let mut child = Command::new(env!("CARGO_BIN_EXE_opendive"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_deskmage"))
         .args(args)
         .envs(env.iter().map(|(k, v)| (*k, *v)))
         .stdin(Stdio::piped())
@@ -72,7 +72,7 @@ fn both(out: &Output) -> String {
 
 #[test]
 fn check_validates_plans_and_fails_with_a_location() {
-    let ok = opendive(&["check"], PLAN);
+    let ok = deskmage(&["check"], PLAN);
     assert!(ok.status.success(), "{}", both(&ok));
     assert!(
         text(&ok.stdout).ends_with("ok: 3 action(s), background mode\n"),
@@ -80,7 +80,7 @@ fn check_validates_plans_and_fails_with_a_location() {
         text(&ok.stdout)
     );
 
-    let bad = opendive(
+    let bad = deskmage(
         &["check", "-"],
         "{\"op\":\"observe\"}\n{\"op\":\"observe\"} rm -rf ~\n",
     );
@@ -91,13 +91,13 @@ fn check_validates_plans_and_fails_with_a_location() {
         text(&bad.stdout)
     );
 
-    let guide = opendive(&["check", "--mode", "guide"], PLAN);
+    let guide = deskmage(&["check", "--mode", "guide"], PLAN);
     assert_eq!(guide.status.code(), Some(1), "{}", both(&guide));
 }
 
 #[test]
 fn firewall_shows_the_tier_and_why() {
-    let out = opendive(
+    let out = deskmage(
         &[
             "firewall",
             r#"{"op":"key","combo":"Return"}"#,
@@ -114,7 +114,7 @@ fn firewall_shows_the_tier_and_why() {
         "{}",
         text(&out.stdout)
     );
-    let json = opendive(&["firewall", r#"{"op":"observe"}"#, "--json"], "");
+    let json = deskmage(&["firewall", r#"{"op":"observe"}"#, "--json"], "");
     let v: Value = serde_json::from_slice(&json.stdout).unwrap();
     assert_eq!(v["tier"], "green");
 }
@@ -123,7 +123,7 @@ fn firewall_shows_the_tier_and_why() {
 /// act shows, every check holds, and nothing is left behind.
 #[test]
 fn the_demo_shows_every_act_and_checks_itself() {
-    let out = opendive(&["demo", "--no-input"], "");
+    let out = deskmage(&["demo", "--no-input"], "");
     let stdout = text(&out.stdout);
     assert!(out.status.success(), "{stdout}\n{}", text(&out.stderr));
     // Six acts, and the closing line.
@@ -136,8 +136,8 @@ fn the_demo_shows_every_act_and_checks_itself() {
         "Denied, so nothing was sent",
         "The shell ran nothing.",
         "back as they were, byte for byte",
-        "3/6 · Muscle memory",
-        "0 model calls · 0 tokens",
+        "3/6 · Saved tasks",
+        "the Trip ideas note is open in",
         "4/6 · Shadow tools",
         "in 1 action instead of 36",
         "5/6 · Aim checks",
@@ -158,7 +158,7 @@ fn the_demo_shows_every_act_and_checks_itself() {
 #[test]
 fn the_demo_runs_the_acts_it_is_named() {
     // Outside a terminal it asks nothing, even without --no-input.
-    let out = opendive(&["demo", "aim"], "y\n");
+    let out = deskmage(&["demo", "aim"], "y\n");
     let stdout = text(&out.stdout);
     assert!(out.status.success(), "{stdout}\n{}", text(&out.stderr));
     assert!(stdout.contains("1/1 · Aim checks"), "{stdout}");
@@ -167,7 +167,7 @@ fn the_demo_runs_the_acts_it_is_named() {
         stdout.contains("1 act shown, and every check held."),
         "{stdout}"
     );
-    let out = opendive(&["demo", "everything"], "");
+    let out = deskmage(&["demo", "everything"], "");
     assert_eq!(out.status.code(), Some(2), "{}", both(&out));
     assert!(
         text(&out.stderr).contains("invalid value"),
@@ -178,7 +178,7 @@ fn the_demo_runs_the_acts_it_is_named() {
 
 #[test]
 fn run_sim_executes_and_reports_six_clocks() {
-    let out = opendive(&["run", "--sim"], PLAN);
+    let out = deskmage(&["run", "--sim"], PLAN);
     assert!(out.status.success(), "{}", both(&out));
     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(result["status"], "completed", "{result}");
@@ -213,7 +213,7 @@ fn run_sim_uses_the_workspace_tools_and_red_ones_wait_for_a_human() {
         "filter": [{"column": "region", "op": "eq", "value": "west"}], "output": "west.json"}},
       {"op": "tool", "tool": {"name": "json_query", "path": "west.json", "pointer": "/0/amount"}}
     ]"#;
-    let out = opendive(&["run", "--sim", "--workspace", ws], plan);
+    let out = deskmage(&["run", "--sim", "--workspace", ws], plan);
     assert!(out.status.success(), "{}", both(&out));
     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(result["status"], "completed", "{result}");
@@ -223,10 +223,10 @@ fn run_sim_uses_the_workspace_tools_and_red_ones_wait_for_a_human() {
         serde_json::from_str(&std::fs::read_to_string(dir.path().join("west.json")).unwrap())
             .unwrap();
     assert_eq!(west.as_array().unwrap().len(), 2);
-    assert!(text(&out.stderr).contains("opendive: workspace"));
+    assert!(text(&out.stderr).contains("deskmage: workspace"));
     // A Red tool is refused by the sim's gate, which denies them all.
     let del = r#"[{"op": "tool", "tool": {"name": "delete", "path": "sales.csv"}}]"#;
-    let out = opendive(&["run", "--sim", "--workspace", ws], del);
+    let out = deskmage(&["run", "--sim", "--workspace", ws], del);
     assert!(!out.status.success(), "{}", both(&out));
     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(
@@ -236,7 +236,7 @@ fn run_sim_uses_the_workspace_tools_and_red_ones_wait_for_a_human() {
     );
     assert!(dir.path().join("sales.csv").exists());
     // Without a workspace there are no tools.
-    let out = opendive(&["run", "--sim"], del);
+    let out = deskmage(&["run", "--sim"], del);
     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(
         result.to_string().contains("no workspace folder"),
@@ -247,8 +247,8 @@ fn run_sim_uses_the_workspace_tools_and_red_ones_wait_for_a_human() {
 #[test]
 fn models_lists_the_catalog_and_downloads_nothing_without_a_yes() {
     let dir = tempfile::tempdir().unwrap();
-    let env = [("OPENDIVE_MODELS", dir.path())];
-    let run = |args: &[&str]| opendive_env(args, "", &env);
+    let env = [("DESKMAGE_MODELS", dir.path())];
+    let run = |args: &[&str]| deskmage_env(args, "", &env);
     let out = run(&["models"]);
     assert!(out.status.success(), "{}", both(&out));
     let list = text(&out.stdout);
@@ -270,7 +270,7 @@ fn models_lists_the_catalog_and_downloads_nothing_without_a_yes() {
     assert!(err.contains("--yes") && err.contains("739.7 MB"), "{err}");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     let out = run(&["models", "pull", "gpt-5"]);
-    assert!(text(&out.stderr).contains("opendive knows deixis-0.8b"));
+    assert!(text(&out.stderr).contains("deskmage knows deixis-0.8b"));
     let out = run(&["models", "verify"]);
     assert!(text(&out.stdout).contains("no models are installed"));
     let out = run(&["models", "verify", "deixis-0.8b"]);
@@ -285,19 +285,19 @@ fn models_lists_the_catalog_and_downloads_nothing_without_a_yes() {
 #[test]
 fn a_session_never_downloads_its_grounding_model() {
     let dir = tempfile::tempdir().unwrap();
-    let env = [("OPENDIVE_MODELS", dir.path())];
-    let out = opendive_env(&["run", "--sim", "--grounder", "deixis-0.8b"], PLAN, &env);
+    let env = [("DESKMAGE_MODELS", dir.path())];
+    let out = deskmage_env(&["run", "--sim", "--grounder", "deixis-0.8b"], PLAN, &env);
     assert_eq!(out.status.code(), Some(2), "{}", both(&out));
     let err = text(&out.stderr);
     assert!(
-        err.contains("deixis-0.8b is not installed") && err.contains("opendive models pull"),
+        err.contains("deixis-0.8b is not installed") && err.contains("deskmage models pull"),
         "{err}"
     );
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
-    let out = opendive_env(&["run", "--sim", "--grounder", "dexter-1-0.8b"], PLAN, &env);
+    let out = deskmage_env(&["run", "--sim", "--grounder", "dexter-1-0.8b"], PLAN, &env);
     assert!(text(&out.stderr).contains("cannot be the grounder"));
     // Another machine sees the screen only when allowed.
-    let out = opendive(
+    let out = deskmage(
         &[
             "run",
             "--sim",
@@ -311,10 +311,10 @@ fn a_session_never_downloads_its_grounding_model() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_sim_grounds_a_described_target_with_a_running_server() {
-    use opendive_brain::planner::mock::MockHttp;
+    use deskmage_brain::planner::mock::MockHttp;
     let mut server = MockHttp::start().await;
     let url = server.url("/v1");
-    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_opendive"))
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_deskmage"))
         .args([
             "run",
             "--sim",
@@ -379,10 +379,10 @@ fn logprob_reply(top: &[(&str, f64)]) -> String {
 
 #[tokio::test]
 async fn decide_ask_prints_every_answers_probability() {
-    use opendive_brain::planner::mock::MockHttp;
+    use deskmage_brain::planner::mock::MockHttp;
     let mut server = MockHttp::start().await;
     let url = server.url("/v1");
-    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_opendive"))
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_deskmage"))
         .args([
             "decide",
             "ask",
@@ -441,7 +441,7 @@ fn decide_calibrate_fits_recorded_decisions() {
         })
         .collect();
     std::fs::write(&samples, lines).unwrap();
-    let out = opendive(
+    let out = deskmage(
         &[
             "decide",
             "calibrate",
@@ -466,10 +466,10 @@ fn decide_calibrate_fits_recorded_decisions() {
 
 #[tokio::test]
 async fn run_sim_asks_the_decider_about_a_yellow_step() {
-    use opendive_brain::planner::mock::MockHttp;
+    use deskmage_brain::planner::mock::MockHttp;
     let mut server = MockHttp::start().await;
     let url = server.url("/v1");
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_opendive"))
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_deskmage"))
         .args([
             "run",
             "--sim",
@@ -516,7 +516,7 @@ async fn run_sim_asks_the_decider_about_a_yellow_step() {
 
 #[test]
 fn doctor_reports_the_real_machine() {
-    let out = opendive(&["doctor", "--json"], "");
+    let out = deskmage(&["doctor", "--json"], "");
     assert!(out.status.success(), "{}", both(&out));
     let r: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(r["version"], env!("CARGO_PKG_VERSION"));
@@ -531,11 +531,11 @@ fn doctor_reports_the_real_machine() {
         assert_eq!(checks.len(), 9, "{checks:?}");
         assert!(checks.iter().all(|c| c["found"].is_string()), "{checks:?}");
     }
-    let human = opendive(&["doctor"], "");
+    let human = deskmage(&["doctor"], "");
     assert!(text(&human.stdout).contains("permissions") || !cfg!(target_os = "macos"));
 
     // A key is named by where it is, and never shown.
-    let keyed = Command::new(env!("CARGO_BIN_EXE_opendive"))
+    let keyed = Command::new(env!("CARGO_BIN_EXE_deskmage"))
         .args(["doctor", "--json"])
         .env("GEMINI_API_KEY", "doctor-test-key-5150")
         .stdin(Stdio::null())
@@ -556,7 +556,7 @@ fn doctor_reports_the_real_machine() {
 #[test]
 fn native_backend_is_not_pretended() {
     for args in [&["daemon"][..], &["run"][..]] {
-        let out = opendive(args, PLAN);
+        let out = deskmage(args, PLAN);
         assert_eq!(out.status.code(), Some(2), "{}", both(&out));
         assert!(
             text(&out.stderr).contains("no native backend"),
@@ -574,7 +574,7 @@ fn native_backend_is_not_pretended() {
 fn without_a_desktop_the_linux_session_says_so() {
     let args = ["run", "--scope-pid", "1", "--no-capture"];
     assert_contained(&args);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_opendive"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_deskmage"))
         .args(args)
         .env_remove("XDG_SESSION_TYPE")
         .env_remove("DISPLAY")
@@ -601,7 +601,7 @@ fn without_a_desktop_the_linux_session_says_so() {
 }
 
 #[test]
-fn tests_cannot_start_opendive_on_the_real_desktop() {
+fn tests_cannot_start_deskmage_on_the_real_desktop() {
     let refused = std::panic::catch_unwind(|| assert_contained(&["daemon"]));
     assert!(refused.is_err());
     assert!(std::panic::catch_unwind(|| assert_contained(&["run", "--no-capture"])).is_err());
@@ -620,9 +620,9 @@ fn tests_cannot_start_opendive_on_the_real_desktop() {
 mod daemon_socket {
     use std::path::Path;
 
-    use opendive_bench::rig::Rig;
-    use opendive_bench::sim::SimConfig;
-    use opendive_cli::daemon;
+    use deskmage_bench::rig::Rig;
+    use deskmage_bench::sim::SimConfig;
+    use deskmage_cli::daemon;
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt as _, BufReader, Lines};
     use tokio::net::UnixStream;
@@ -746,14 +746,14 @@ mod daemon_socket {
 #[test]
 fn run_sim_records_a_playbook_that_replays_with_new_values() {
     let dir = tempfile::tempdir().unwrap();
-    let env = [("OPENDIVE_PLAYBOOKS", dir.path())];
+    let env = [("DESKMAGE_PLAYBOOKS", dir.path())];
     let search = r#"[
       {"op": "focus_or_click", "target": {"label": "Search", "role": "search_field"}},
       {"op": "type", "text": "Q4 revenue deck", "clear_first": true},
       {"op": "key", "combo": "Return"},
       {"op": "wait_for", "any": [{"ax_changed": true}, {"frame_diff_pct": 1.5}], "timeout_ms": 1500}
     ]"#;
-    let out = opendive_env(
+    let out = deskmage_env(
         &[
             "run",
             "--sim",
@@ -773,17 +773,17 @@ fn run_sim_records_a_playbook_that_replays_with_new_values() {
     );
     assert!(dir.path().join("find-note.json").exists());
 
-    let out = opendive_env(&["playbook"], "", &env);
+    let out = deskmage_env(&["playbook"], "", &env);
     let listed = text(&out.stdout);
     assert!(listed.contains("find-note  v1  4 steps"), "{listed}");
     assert!(listed.contains("“find my {search} note”"), "{listed}");
 
-    let out = opendive_env(&["playbook", "match", "Find my Trip ideas note"], "", &env);
+    let out = deskmage_env(&["playbook", "match", "Find my Trip ideas note"], "", &env);
     let m: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(m["playbook"], "find-note");
     assert_eq!(m["args"]["search"], "Trip ideas");
 
-    let out = opendive_env(
+    let out = deskmage_env(
         &[
             "playbook",
             "run",
@@ -801,13 +801,13 @@ fn run_sim_records_a_playbook_that_replays_with_new_values() {
     let typed = &rep["batches"][0]["steps"][1];
     assert_eq!(typed["op"], "type");
     assert_eq!(typed["acted_on"]["label"], "Search", "{typed}");
-    let shown = opendive_env(&["playbook", "show", "find-note"], "", &env);
+    let shown = deskmage_env(&["playbook", "show", "find-note"], "", &env);
     let p: Value = serde_json::from_slice(&shown.stdout).unwrap();
     assert_eq!(p["stats"]["runs"], 1);
     assert_eq!(p["stats"]["completed"], 1);
 
     // A parameter that is not there is named, with what was recorded.
-    let out = opendive_env(&["playbook", "run", "find-note", "--sim"], "", &env);
+    let out = deskmage_env(&["playbook", "run", "find-note", "--sim"], "", &env);
     assert!(!out.status.success(), "{}", both(&out));
     assert!(
         text(&out.stderr).contains("search (--param search=…, recorded as \"Q4 revenue deck\")"),
@@ -815,13 +815,13 @@ fn run_sim_records_a_playbook_that_replays_with_new_values() {
         text(&out.stderr)
     );
 
-    let out = opendive_env(&["playbook", "remove", "find-note"], "", &env);
+    let out = deskmage_env(&["playbook", "remove", "find-note"], "", &env);
     assert!(out.status.success(), "{}", both(&out));
     assert!(!dir.path().join("find-note.json").exists());
 }
 
 /// A compatible server's streamed reply.
-async fn stream_reply(req: opendive_brain::planner::mock::MockRequest, reply: &str) {
+async fn stream_reply(req: deskmage_brain::planner::mock::MockRequest, reply: &str) {
     let mut s = req.stream(200, "text/event-stream").await;
     let chunk = |v: Value| format!("data: {v}\n\n");
     s.send(&chunk(json!({"model": "plan-test", "choices": [
@@ -842,7 +842,7 @@ async fn stream_reply(req: opendive_brain::planner::mock::MockRequest, reply: &s
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_sim_plans_keeps_a_playbook_and_the_next_task_needs_no_model() {
-    use opendive_brain::planner::mock::MockHttp;
+    use deskmage_brain::planner::mock::MockHttp;
     let dir = tempfile::tempdir().unwrap();
     let mut server = MockHttp::start().await;
     let url = server.url("/v1");
@@ -860,9 +860,9 @@ async fn task_sim_plans_keeps_a_playbook_and_the_next_task_needs_no_model() {
         "find my Groceries note",
     ];
     assert_contained(&args);
-    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_opendive"))
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_deskmage"))
         .args(args)
-        .env("OPENDIVE_PLAYBOOKS", dir.path())
+        .env("DESKMAGE_PLAYBOOKS", dir.path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -905,14 +905,14 @@ async fn task_sim_plans_keeps_a_playbook_and_the_next_task_needs_no_model() {
     assert_eq!(report["saved"]["saved"], "recorded", "{report}");
     assert_eq!(report["saved"]["name"], "find-my-groceries-note");
     let err = text(&out.stderr);
-    assert!(err.contains("opendive: planner, turn 1"), "{err}");
-    assert!(err.contains("opendive: “Searching.”"), "{err}");
+    assert!(err.contains("deskmage: planner, turn 1"), "{err}");
+    assert!(err.contains("deskmage: “Searching.”"), "{err}");
 
     // Next time, the playbook does it with no planner at all.
-    let out = opendive_env(
+    let out = deskmage_env(
         &["task", "--sim", "find my Trip ideas note"],
         "",
-        &[("OPENDIVE_PLAYBOOKS", dir.path())],
+        &[("DESKMAGE_PLAYBOOKS", dir.path())],
     );
     assert!(out.status.success(), "{}", both(&out));
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -926,10 +926,10 @@ async fn task_sim_plans_keeps_a_playbook_and_the_next_task_needs_no_model() {
     );
 
     // What it does not know, without a planner, it says so.
-    let out = opendive_env(
+    let out = deskmage_env(
         &["task", "--sim", "archive everything"],
         "",
-        &[("OPENDIVE_PLAYBOOKS", dir.path())],
+        &[("DESKMAGE_PLAYBOOKS", dir.path())],
     );
     assert_eq!(out.status.code(), Some(1), "{}", both(&out));
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();

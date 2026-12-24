@@ -22,7 +22,7 @@ use crate::endpoint::{EndpointError, LocalEndpoint, validate_local_endpoint};
 
 #[derive(Debug, Error)]
 pub enum LaunchError {
-    #[error("no Chrome or Chromium found (set OPENDIVE_CHROME to its executable)")]
+    #[error("no Chrome or Chromium found (set DESKMAGE_CHROME to its executable)")]
     NotFound,
     #[error("creating the temporary profile: {0}")]
     Profile(std::io::Error),
@@ -35,7 +35,7 @@ pub enum LaunchError {
     Exited { tail: String },
     #[error("Chrome did not report a DevTools endpoint within {ms} ms")]
     Timeout { ms: u128 },
-    #[error("Chrome reported an endpoint opendive does not accept: {0}")]
+    #[error("Chrome reported an endpoint deskmage does not accept: {0}")]
     Endpoint(#[from] EndpointError),
 }
 
@@ -61,9 +61,9 @@ impl Default for LaunchOptions {
     }
 }
 
-/// `OPENDIVE_CHROME`, else the first installed Chrome / Chromium found.
+/// `DESKMAGE_CHROME`, else the first installed Chrome / Chromium found.
 pub fn find_chrome() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("OPENDIVE_CHROME") {
+    if let Some(p) = std::env::var_os("DESKMAGE_CHROME") {
         let p = PathBuf::from(p);
         return p.is_file().then_some(p);
     }
@@ -90,7 +90,7 @@ pub fn find_chrome() -> Option<PathBuf> {
 }
 
 /// Prefix of every profile directory a launch creates.
-const PROFILE_PREFIX: &str = "opendive-chrome-";
+const PROFILE_PREFIX: &str = "deskmage-chrome-";
 /// Lines of Chrome's stderr kept for error reports.
 const TAIL_LINES: usize = 40;
 
@@ -153,7 +153,7 @@ impl HeadlessChrome {
         let keep = tail.clone();
         // Drain stderr for Chrome's whole life (a full pipe would stall it).
         std::thread::Builder::new()
-            .name("opendive-chrome-stderr".into())
+            .name("deskmage-chrome-stderr".into())
             .spawn(move || {
                 let mut tx = Some(tx);
                 for line in BufReader::new(stderr).lines().map_while(Result::ok) {
@@ -284,7 +284,7 @@ mod tests {
         remove_profile(&b);
         assert!(!b.exists());
         // A directory that is not one of ours is left alone.
-        let other = std::env::temp_dir().join(format!("not-opendive-{}", std::process::id()));
+        let other = std::env::temp_dir().join(format!("not-deskmage-{}", std::process::id()));
         std::fs::create_dir(&other).unwrap();
         remove_profile(&other);
         assert!(other.exists());

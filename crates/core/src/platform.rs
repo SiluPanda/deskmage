@@ -1,8 +1,8 @@
 //! Cross-OS platform traits.
 //!
 //! The core never calls an OS API directly. Each backend crate
-//! (`opendive-platform-macos`, `-win`, `-linux`) and the browser bridge
-//! (`opendive-cdp`) implements these traits; the offline benchmark implements
+//! (`deskmage-platform-macos`, `-win`, `-linux`) and the browser bridge
+//! (`deskmage-cdp`) implements these traits; the offline benchmark implements
 //! them over a simulated desktop. A capability a backend does not have is
 //! reported as [`PlatformError::Unsupported`], never faked.
 //!
@@ -341,7 +341,7 @@ pub struct AudioConfig {
     /// Hardware echo cancellation, noise suppression and gain control.
     pub voice_processing: bool,
     /// Let voice processing duck other apps' audio as much as the OS likes
-    /// (by default opendive asks for the least ducking).
+    /// (by default deskmage asks for the least ducking).
     pub duck_others: bool,
     /// Device IO buffer to ask for, in frames (0: the device's default).
     /// It bounds how soon a flush is heard: one buffer of waiting plus the

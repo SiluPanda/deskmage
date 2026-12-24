@@ -14,9 +14,9 @@ use std::path::{Component, Path, PathBuf};
 
 use super::ToolError;
 
-/// The folder inside the workspace that opendive keeps for itself (undo
+/// The folder inside the workspace that deskmage keeps for itself (undo
 /// copies, the trash, the shell's temporary files). Tools never touch it.
-pub const RESERVED: &str = ".opendive";
+pub const RESERVED: &str = ".deskmage";
 
 /// Where a path lands.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,7 +100,7 @@ pub(crate) fn place(root: &Path, home: Option<&Path>, given: &str) -> Result<Pla
         && is_reserved(rel)
     {
         return Err(ToolError::Path(format!(
-            "{given:?} is inside {RESERVED}/, which opendive keeps for itself"
+            "{given:?} is inside {RESERVED}/, which deskmage keeps for itself"
         )));
     }
     Ok(at)
@@ -321,9 +321,9 @@ mod tests {
     fn the_reserved_folder_and_malformed_paths_are_refused() {
         let (_t, r) = root();
         for bad in [
-            ".opendive/undo/1/a",
-            "./.opendive",
-            "x/../.opendive/trash",
+            ".deskmage/undo/1/a",
+            "./.deskmage",
+            "x/../.deskmage/trash",
             "",
             "a\0b",
         ] {
@@ -335,7 +335,7 @@ mod tests {
             "no home to resolve against"
         );
         // A file merely named like the folder is fine.
-        assert!(place(&r, None, "notes/.opendive.txt").is_ok());
+        assert!(place(&r, None, "notes/.deskmage.txt").is_ok());
     }
 
     #[test]

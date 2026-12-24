@@ -1,14 +1,14 @@
 //! Screen arithmetic for Windows.
 //!
-//! opendive runs per-monitor DPI aware (v2), so every coordinate Windows
+//! deskmage runs per-monitor DPI aware (v2), so every coordinate Windows
 //! gives it (UI Automation rectangles, the cursor, the hooks, Desktop
 //! Duplication) is in physical pixels of the virtual desktop. Those are
-//! opendive's global points here, as on X11: one point is one pixel on
-//! every monitor. Each monitor's DPI only scales what opendive draws (the
+//! deskmage's global points here, as on X11: one point is one pixel on
+//! every monitor. Each monitor's DPI only scales what deskmage draws (the
 //! overlay), so its text is as large as the apps' around it.
 
-use opendive_core::geometry::{IRect, Point, Rect};
-use opendive_core::platform::OverlayCommand;
+use deskmage_core::geometry::{IRect, Point, Rect};
+use deskmage_core::platform::OverlayCommand;
 
 /// The virtual desktop: every monitor's union, in physical pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -408,7 +408,7 @@ mod tests {
 
     #[test]
     fn commands_reach_the_overlay_in_its_points() {
-        use opendive_core::platform::{PillMode, ReviewCard};
+        use deskmage_core::platform::{PillMode, ReviewCard};
         let space = OverlaySpace {
             origin: Point::new(-100.0, 0.0),
             scale: 2.0,

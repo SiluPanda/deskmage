@@ -11,11 +11,11 @@ pub mod pipe;
 pub mod shell;
 pub mod system;
 
-use opendive_core::overlay::Font;
+use deskmage_core::overlay::Font;
 
 use crate::doctor::Facts;
 
-/// What `opendive doctor` reports on Windows, read without asking for
+/// What `deskmage doctor` reports on Windows, read without asking for
 /// anything: no prompt, no microphone opened, no capture started.
 pub fn gather() -> Facts {
     system::dpi_aware();

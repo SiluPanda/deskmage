@@ -25,7 +25,7 @@
 //!   twice. Whichever comes first, an utterance's actions run once.
 //!
 //! Every time here is on the audio clock
-//! ([`PlatformAudio::clock_ns`](opendive_core::platform::PlatformAudio::clock_ns)),
+//! ([`PlatformAudio::clock_ns`](deskmage_core::platform::PlatformAudio::clock_ns)),
 //! so the barge-in and reply latencies are measured on the clock the
 //! speaker runs on.
 
@@ -37,14 +37,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use opendive_core::action::{Action, Batch, ExecMode};
-use opendive_core::audio::{ItemPush, Playback, PlaybackWriter, playback};
-use opendive_core::endpoint::{Pause, Vad, WordTiming, looks_incomplete};
-use opendive_core::firewall::{is_token_sep, redact_secrets};
-use opendive_core::platform::{AudioConfig, AudioStream, PlatformAudio, PlatformError};
-use opendive_core::runner::{BatchCancel, BatchResult, BatchStatus, Engine};
-use opendive_core::snapshot::Snapshot;
-use opendive_core::sovereignty::AbortCause;
+use deskmage_core::action::{Action, Batch, ExecMode};
+use deskmage_core::audio::{ItemPush, Playback, PlaybackWriter, playback};
+use deskmage_core::endpoint::{Pause, Vad, WordTiming, looks_incomplete};
+use deskmage_core::firewall::{is_token_sep, redact_secrets};
+use deskmage_core::platform::{AudioConfig, AudioStream, PlatformAudio, PlatformError};
+use deskmage_core::runner::{BatchCancel, BatchResult, BatchStatus, Engine};
+use deskmage_core::snapshot::Snapshot;
+use deskmage_core::sovereignty::AbortCause;
 use serde::Serialize;
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -146,7 +146,7 @@ pub struct VoiceParts {
     pub audio: Arc<dyn PlatformAudio>,
     pub live: Arc<dyn LiveBackend>,
     pub tier0: Tier0,
-    /// The endpointer: opendive's acoustic one, or any [`Vad`] (such as a
+    /// The endpointer: deskmage's acoustic one, or any [`Vad`] (such as a
     /// neural one).
     pub vad: Box<dyn Vad + Send>,
 }
@@ -273,7 +273,7 @@ pub struct VoiceStats {
 /// hears unvoiced consonants as silence: "search" (a whole command, which
 /// opens the find bar) then "for" can leave a gap longer than a short
 /// wait. And a transcript can lag the speech, showing a whole command
-/// while the user is still talking. See `opendive_core::endpoint`.
+/// while the user is still talking. See `deskmage_core::endpoint`.
 pub fn pause_for(tier0: &Tier0, said: &str, heard_to_ms: Option<u64>) -> Pause {
     let starts_a_command =
         !said.trim().is_empty() && tier0.grammar().parse_partial(said) == Partial::Prefix;
@@ -778,7 +778,7 @@ impl Utterance {
 /// Which voice detection is following the user's speech.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ear {
-    /// opendive's endpointer.
+    /// deskmage's endpointer.
     Local,
     /// The provider's, when the endpointer missed the start.
     Provider,
@@ -1334,7 +1334,7 @@ impl Session {
             Origin::Echo { id, name, result } => {
                 self.calls.remove(&id);
                 if !job.dropped {
-                    let note = "opendive ran this as an instant command when the user finished \
+                    let note = "deskmage ran this as an instant command when the user finished \
                                 speaking (the status says how it went); it did not run again";
                     let result = ToolResult {
                         id,

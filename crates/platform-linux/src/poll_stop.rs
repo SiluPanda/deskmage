@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use opendive_core::platform::StreamHandle;
+use deskmage_core::platform::StreamHandle;
 
 /// A polling thread's stop flag and the waker that interrupts its poll,
 /// shared by the thread and its [`StreamHandle`].

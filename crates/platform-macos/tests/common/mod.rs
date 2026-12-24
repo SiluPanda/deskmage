@@ -5,14 +5,14 @@
 
 use std::sync::Arc;
 
-use opendive_core::firewall::Firewall;
-use opendive_core::gate::DenyAllGate;
-use opendive_core::platform::{ObserveScope, PlatformInput};
-use opendive_core::runner::{Engine, EngineConfig, EngineParts};
-use opendive_core::snapshot::{ElementSource, RawElement, RawSnapshot, Role};
-use opendive_platform_macos::ax::MacAccessibility;
-use opendive_platform_macos::input::MacInput;
-use opendive_platform_macos::system;
+use deskmage_core::firewall::Firewall;
+use deskmage_core::gate::DenyAllGate;
+use deskmage_core::platform::{ObserveScope, PlatformInput};
+use deskmage_core::runner::{Engine, EngineConfig, EngineParts};
+use deskmage_core::snapshot::{ElementSource, RawElement, RawSnapshot, Role};
+use deskmage_platform_macos::ax::MacAccessibility;
+use deskmage_platform_macos::input::MacInput;
+use deskmage_platform_macos::system;
 
 pub fn visible() -> ObserveScope {
     ObserveScope {

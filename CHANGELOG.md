@@ -1,9 +1,16 @@
 # Changelog
 
-All notable changes to `opendive` are documented in this file.
+All notable changes to `deskmage` are documented in this file.
 
-## [0.1.1]
+## [0.1.1] — 2026-12-23
 
+- **opendive is now Deskmage.** The command, the app, the crates and the environment
+  variables (`DESKMAGE_*`) follow the new name, and GitHub redirects the old address.
+  Saved tasks and models now live in a `Deskmage` folder: to keep yours from 0.1.0,
+  rename `~/Library/Application Support/OpenDive` (macOS), `~/.local/share/opendive`
+  (Linux) or `%LOCALAPPDATA%\OpenDive` (Windows). macOS asks for the app's permissions
+  again.
+- A new icon, which the macOS app now carries too.
 - Releases now carry ready-to-run packages for macOS (Apple Silicon), Linux (x86_64) and
   Windows (x86_64), with a `SHA256SUMS` file. A pushed `v*` tag builds and publishes them.
 - `scripts/install.sh`: a one-line install for macOS and Linux that checks the download

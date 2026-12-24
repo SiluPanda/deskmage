@@ -5,7 +5,7 @@
 //! suppression, from the device or the system) runs on the microphone.
 //! Whether echo cancellation is on is read back from the stream's effects
 //! (Windows 11 22H2 and later) and reported, never assumed. Both directions
-//! are mono 32-bit float at the rates opendive wants; Windows converts to
+//! are mono 32-bit float at the rates deskmage wants; Windows converts to
 //! and from the device's format.
 //!
 //! Each direction has a thread that opens its stream (COM objects stay on
@@ -20,8 +20,8 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 
-use opendive_core::audio::PlaybackReader;
-use opendive_core::platform::{
+use deskmage_core::audio::PlaybackReader;
+use deskmage_core::platform::{
     AudioConfig, AudioSink, AudioStream, AudioStreamInfo, MicAccess, PlatformAudio, PlatformError,
     PlatformResult, StreamHandle,
 };
@@ -54,7 +54,7 @@ const ACCESS_DENIED: u32 = 0x8007_0005;
 /// E_NOTFOUND (no such device).
 const NOT_FOUND: u32 = 0x8007_0490;
 
-const MIC_FIX: &str = "Windows blocks the microphone for opendive: turn on Settings › Privacy & \
+const MIC_FIX: &str = "Windows blocks the microphone for deskmage: turn on Settings › Privacy & \
                        security › Microphone › Let desktop apps access your microphone";
 
 /// Wait for the device's event or the stop: did the device signal?
@@ -125,7 +125,7 @@ fn friendly_name(device: &IMMDevice) -> PlatformResult<String> {
     }
 }
 
-/// The default communications microphone and speaker, for `opendive
+/// The default communications microphone and speaker, for `deskmage
 /// doctor`.
 pub fn default_devices() -> Result<(String, String), String> {
     let _com = Com::init();
@@ -484,7 +484,7 @@ impl PlatformAudio for WasapiAudio {
         };
         if let Some(sink) = capture {
             let s = stop.clone();
-            match start("opendive-mic", move |tx| record(cfg, sink, s, tx)) {
+            match start("deskmage-mic", move |tx| record(cfg, sink, s, tx)) {
                 Ok((t, r)) => {
                     threads.push(t);
                     info.input_rate = r.device_rate;
@@ -499,7 +499,7 @@ impl PlatformAudio for WasapiAudio {
         }
         if let Some(reader) = playback {
             let s = stop.clone();
-            match start("opendive-speaker", move |tx| play(cfg, reader, s, tx)) {
+            match start("deskmage-speaker", move |tx| play(cfg, reader, s, tx)) {
                 Ok((t, r)) => {
                     threads.push(t);
                     info.output_rate = r.device_rate;

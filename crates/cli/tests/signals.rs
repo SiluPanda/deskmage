@@ -5,7 +5,7 @@
 //! at once, input made safe first.
 //!
 //! This test binary plays every part, run again with a role: the process
-//! that catches the signals (with `opendive_cli::signals`, as `main` does)
+//! that catches the signals (with `deskmage_cli::signals`, as `main` does)
 //! and the model server it starts. A model server checks in on a socket
 //! the test holds; the socket closing is how the test knows it is gone (no
 //! waiting by the clock).
@@ -19,7 +19,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use opendive_brain::grounder::{ModelServer, ServerSpec};
+use deskmage_brain::grounder::{ModelServer, ServerSpec};
 
 /// Runs only the role, and lets it print.
 const ROLE_ARGS: [&str; 3] = ["role", "--exact", "--nocapture"];
@@ -30,7 +30,7 @@ const WAIT: Duration = Duration::from_secs(30);
 /// Not a test: a role, when this binary is run as one.
 #[test]
 fn role() {
-    match std::env::var("OPENDIVE_SIGNALS_ROLE").as_deref() {
+    match std::env::var("DESKMAGE_SIGNALS_ROLE").as_deref() {
         Ok("loading") => loading(),
         Ok("session") => session(),
         Ok("server") => server(),
@@ -41,9 +41,9 @@ fn role() {
 /// A model server: it checks in, says it is ready if it is to be, and runs
 /// until it is stopped (or the test lets go of it).
 fn server() {
-    let watch = std::env::var("OPENDIVE_SIGNALS_WATCH").expect("a watch address");
+    let watch = std::env::var("DESKMAGE_SIGNALS_WATCH").expect("a watch address");
     let mut checked_in = TcpStream::connect(&watch).expect("the test listens");
-    if std::env::var("OPENDIVE_SIGNALS_READY").as_deref() == Ok("1") {
+    if std::env::var("DESKMAGE_SIGNALS_READY").as_deref() == Ok("1") {
         println!("main: model loaded");
     }
     let _ = checked_in.read(&mut [0u8; 1]);
@@ -51,7 +51,7 @@ fn server() {
 
 /// llama-server's spec, with this binary as the server.
 fn spec(ready: bool) -> ServerSpec {
-    let watch = std::env::var("OPENDIVE_SIGNALS_WATCH").expect("a watch address");
+    let watch = std::env::var("DESKMAGE_SIGNALS_WATCH").expect("a watch address");
     let mut s = ServerSpec::llama_server(
         std::env::current_exe().unwrap(),
         Path::new("model.gguf"),
@@ -59,10 +59,10 @@ fn spec(ready: bool) -> ServerSpec {
     );
     s.args = ROLE_ARGS.map(String::from).into();
     s.env = vec![
-        ("OPENDIVE_SIGNALS_ROLE".into(), "server".into()),
-        ("OPENDIVE_SIGNALS_WATCH".into(), watch),
+        ("DESKMAGE_SIGNALS_ROLE".into(), "server".into()),
+        ("DESKMAGE_SIGNALS_WATCH".into(), watch),
         (
-            "OPENDIVE_SIGNALS_READY".into(),
+            "DESKMAGE_SIGNALS_READY".into(),
             if ready { "1" } else { "0" }.into(),
         ),
     ];
@@ -72,7 +72,7 @@ fn spec(ready: bool) -> ServerSpec {
 /// Signals caught as `main` catches them; then a model server that never
 /// gets ready, so the signal comes while it loads.
 fn loading() {
-    opendive_cli::signals::install().unwrap();
+    deskmage_cli::signals::install().unwrap();
     let r = ModelServer::start(&spec(false));
     println!("the start returned: {:?}", r.err());
 }
@@ -80,15 +80,15 @@ fn loading() {
 /// A session with a model server, whose clean stop never finishes (a call
 /// that hangs).
 fn session() {
-    opendive_cli::signals::install().unwrap();
-    let _hook = opendive_cli::signals::on_force(|| println!("input made safe"));
+    deskmage_cli::signals::install().unwrap();
+    let _hook = deskmage_cli::signals::on_force(|| println!("input made safe"));
     let _server = ModelServer::start(&spec(true)).unwrap();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     rt.block_on(async {
-        let stop = opendive_cli::signals::interrupted();
+        let stop = deskmage_cli::signals::interrupted();
         println!("listening");
         stop.await;
         println!("stopping");
@@ -148,8 +148,8 @@ impl Watch {
 fn spawn(role: &str, watch: &Watch) -> (Child, mpsc::Receiver<String>) {
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(ROLE_ARGS)
-        .env("OPENDIVE_SIGNALS_ROLE", role)
-        .env("OPENDIVE_SIGNALS_WATCH", &watch.addr)
+        .env("DESKMAGE_SIGNALS_ROLE", role)
+        .env("DESKMAGE_SIGNALS_WATCH", &watch.addr)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()

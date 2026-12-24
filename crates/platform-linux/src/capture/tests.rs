@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use opendive_core::events::{EventRouter, UiEventKind};
-use opendive_core::frame::FramePipeline;
-use opendive_core::snapshot::SnapshotRegistry;
+use deskmage_core::events::{EventRouter, UiEventKind};
+use deskmage_core::frame::FramePipeline;
+use deskmage_core::snapshot::SnapshotRegistry;
 
 use super::*;
 use crate::a11y::fake::{Desktop, Node};
@@ -246,8 +246,8 @@ async fn x11_frames_come_scaled_by_the_server_and_quiet_when_nothing_changed() {
     };
     let handle = cap.start_frames(cfg, router.clone()).unwrap();
     async fn frame(
-        events: &mut tokio::sync::broadcast::Receiver<opendive_core::events::UiEvent>,
-    ) -> opendive_core::frame::FrameSummary {
+        events: &mut tokio::sync::broadcast::Receiver<deskmage_core::events::UiEvent>,
+    ) -> deskmage_core::frame::FrameSummary {
         loop {
             let e = tokio::time::timeout(Duration::from_secs(10), events.recv())
                 .await
@@ -327,7 +327,7 @@ fn what_the_overlay_draws_is_held_at_its_last_pixels() {
     assert_eq!(f, [9u8; 32]);
 }
 
-/// opendive's overlay drawing over the desktop (the cursor gliding from
+/// deskmage's overlay drawing over the desktop (the cursor gliding from
 /// one place to another) is not the desktop changing, even in the grab
 /// taken as it moved but before it painted; the desktop changing
 /// elsewhere still is.
@@ -361,8 +361,8 @@ async fn x11_frames_do_not_take_the_overlays_drawing_for_a_change() {
     };
     let handle = cap.start_frames(cfg, router.clone()).unwrap();
     async fn frame(
-        events: &mut tokio::sync::broadcast::Receiver<opendive_core::events::UiEvent>,
-    ) -> opendive_core::frame::FrameSummary {
+        events: &mut tokio::sync::broadcast::Receiver<deskmage_core::events::UiEvent>,
+    ) -> deskmage_core::frame::FrameSummary {
         loop {
             let e = tokio::time::timeout(Duration::from_secs(10), events.recv())
                 .await
@@ -458,8 +458,8 @@ async fn between_keyframes_a_frame_is_taken_when_damage_says_the_screen_changed(
     };
     let handle = cap.start_frames(cfg, router.clone()).unwrap();
     async fn frame(
-        events: &mut tokio::sync::broadcast::Receiver<opendive_core::events::UiEvent>,
-    ) -> opendive_core::frame::FrameSummary {
+        events: &mut tokio::sync::broadcast::Receiver<deskmage_core::events::UiEvent>,
+    ) -> deskmage_core::frame::FrameSummary {
         loop {
             let e = tokio::time::timeout(Duration::from_secs(10), events.recv())
                 .await
@@ -566,7 +566,7 @@ fn portal_capture(
 
 #[tokio::test]
 async fn on_wayland_a_screenshot_is_taken_only_when_nothing_secret_shows() {
-    let dir = std::env::temp_dir().join(format!("opendive-cap-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("deskmage-cap-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
 
     // Nothing secret: the portal's picture, cropped at its scale.

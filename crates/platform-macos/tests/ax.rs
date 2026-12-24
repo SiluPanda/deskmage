@@ -9,12 +9,12 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::{default_engine, find, percentile, visible};
-use opendive_core::action::{Action, Batch, ExecMode, Target};
-use opendive_core::events::{AxNotification, UiEventKind};
-use opendive_core::platform::{ElementOp, PlatformAccessibility, PlatformError};
-use opendive_core::snapshot::{ElementSource, Role, TokenError};
-use opendive_platform_macos::ax::{self, MacAccessibility};
-use opendive_platform_macos::fixture::{Fixture, skip_desktop_test};
+use deskmage_core::action::{Action, Batch, ExecMode, Target};
+use deskmage_core::events::{AxNotification, UiEventKind};
+use deskmage_core::platform::{ElementOp, PlatformAccessibility, PlatformError};
+use deskmage_core::snapshot::{ElementSource, Role, TokenError};
+use deskmage_platform_macos::ax::{self, MacAccessibility};
+use deskmage_platform_macos::fixture::{Fixture, skip_desktop_test};
 
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -30,7 +30,7 @@ async fn snapshot_sees_every_control_with_its_role_and_label() {
     let s = &snaps[0];
     assert_eq!(s.source, ElementSource::Ax);
     assert_eq!(s.app.pid, Some(f.pid));
-    assert_eq!(s.app.window_title.as_deref(), Some("OpenDive Fixture"));
+    assert_eq!(s.app.window_title.as_deref(), Some("Deskmage Fixture"));
 
     let save = find(s, "Save", Role::Button);
     assert!(
@@ -67,7 +67,7 @@ async fn snapshot_sees_every_control_with_its_role_and_label() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn secure_field_values_never_cross_into_opendive() {
+async fn secure_field_values_never_cross_into_deskmage() {
     if skip_desktop_test() {
         return;
     }
@@ -81,7 +81,7 @@ async fn secure_field_values_never_cross_into_opendive() {
     assert!(json.contains("\"secure\":true"), "{json}");
     assert!(
         !json.contains("hunter2"),
-        "the password reached opendive's process"
+        "the password reached deskmage's process"
     );
     // Live reads of the field carry no value either.
     let ax = MacAccessibility::scoped_to(f.pid);
@@ -306,8 +306,8 @@ async fn app_identity_does_not_depend_on_launch_services() {
         .frontmost()
         .await
         .unwrap();
-    assert_eq!(app.name, "OpenDiveFixture");
-    assert_eq!(app.bundle_id.as_deref(), Some("dev.opendive.fixture"));
+    assert_eq!(app.name, "DeskmageFixture");
+    assert_eq!(app.bundle_id.as_deref(), Some("dev.deskmage.fixture"));
 
     // A process that has exited is not found, not mistaken for another.
     let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();

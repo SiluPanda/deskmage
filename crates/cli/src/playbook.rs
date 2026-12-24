@@ -1,21 +1,21 @@
-//! `opendive playbook`, and recording with `opendive run --record`.
+//! `deskmage playbook`, and recording with `deskmage run --record`.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use opendive_core::action::Batch;
-use opendive_core::playbook::{Args, Playbook, PlaybookStore, Recorder, Replay, replay};
-use opendive_core::runner::{BatchCancel, BatchResult, Engine};
+use deskmage_core::action::Batch;
+use deskmage_core::playbook::{Args, Playbook, PlaybookStore, Recorder, Replay, replay};
+use deskmage_core::runner::{BatchCancel, BatchResult, Engine};
 
 /// Secrets come from the environment, never the command line (where
-/// other processes can read them): `OPENDIVE_SECRET_<NAME>`.
-pub const SECRET_ENV: &str = "OPENDIVE_SECRET_";
+/// other processes can read them): `DESKMAGE_SECRET_<NAME>`.
+pub const SECRET_ENV: &str = "DESKMAGE_SECRET_";
 
-/// The playbook folder: `$OPENDIVE_PLAYBOOKS`, else the default.
+/// The playbook folder: `$DESKMAGE_PLAYBOOKS`, else the default.
 pub fn store() -> Result<PlaybookStore, String> {
     PlaybookStore::default_dir()
         .map(PlaybookStore::new)
-        .ok_or_else(|| "no home folder to keep playbooks in: set $OPENDIVE_PLAYBOOKS".into())
+        .ok_or_else(|| "no home folder to keep playbooks in: set $DESKMAGE_PLAYBOOKS".into())
 }
 
 /// The environment variable a secret parameter is read from.
@@ -94,7 +94,7 @@ pub async fn run(
         .await
         .map_err(|e| format!("{}: {e}", book.name))?;
     if let Err(e) = store.count(&rep) {
-        eprintln!("opendive: could not count the run: {e}");
+        eprintln!("deskmage: could not count the run: {e}");
     }
     Ok(rep)
 }
@@ -138,7 +138,7 @@ pub fn list_text(store: &PlaybookStore) -> String {
     let mut out = String::new();
     if books.is_empty() && bad.is_empty() {
         out.push_str(&format!(
-            "no playbooks in {} (record one with `opendive run --record NAME --goal TEXT`)\n",
+            "no playbooks in {} (record one with `deskmage run --record NAME --goal TEXT`)\n",
             store.dir().display()
         ));
     }
@@ -186,8 +186,8 @@ pub fn load(store: &PlaybookStore, name: &str) -> Result<Arc<Playbook>, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opendive_core::action::{Action, ExecMode};
-    use opendive_core::playbook::{FORMAT, Param, PlayStep, Stats};
+    use deskmage_core::action::{Action, ExecMode};
+    use deskmage_core::playbook::{FORMAT, Param, PlayStep, Stats};
 
     fn book() -> Playbook {
         Playbook {
@@ -231,15 +231,15 @@ mod tests {
     #[test]
     fn secrets_come_from_the_environment_only() {
         let b = book();
-        let env = |k: &str| (k == "OPENDIVE_SECRET_PASSWORD").then(|| "pw".to_string());
+        let env = |k: &str| (k == "DESKMAGE_SECRET_PASSWORD").then(|| "pw".to_string());
         let a = arguments(&b, &["user=ana".into()], env).unwrap();
         assert_eq!(a["user"], "ana");
         assert_eq!(a["password"], "pw");
         let e = arguments(&b, &["user=ana".into(), "password=pw".into()], env).unwrap_err();
-        assert!(e.contains("$OPENDIVE_SECRET_PASSWORD"), "{e}");
+        assert!(e.contains("$DESKMAGE_SECRET_PASSWORD"), "{e}");
         let e = arguments(&b, &["user=ana".into()], |_| None).unwrap_err();
         assert!(
-            e.contains("password (a secret: set $OPENDIVE_SECRET_PASSWORD)"),
+            e.contains("password (a secret: set $DESKMAGE_SECRET_PASSWORD)"),
             "{e}"
         );
         let e = arguments(&b, &[], env).unwrap_err();

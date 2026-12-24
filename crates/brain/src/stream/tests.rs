@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use opendive_core::action::{Action, Condition, Target};
+use deskmage_core::action::{Action, Condition, Target};
 use proptest::prelude::*;
 use tokio::sync::mpsc;
 

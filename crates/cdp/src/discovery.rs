@@ -266,7 +266,7 @@ mod tests {
     #[tokio::test]
     async fn a_profile_without_remote_debugging_is_reported_as_such() {
         let dir = std::env::temp_dir().join(format!(
-            "opendive-discovery-test-{}-{}",
+            "deskmage-discovery-test-{}-{}",
             std::process::id(),
             line!()
         ));

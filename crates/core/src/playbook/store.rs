@@ -50,10 +50,10 @@ impl PlaybookStore {
         PlaybookStore { dir: dir.into() }
     }
 
-    /// `$OPENDIVE_PLAYBOOKS`, else the `playbooks` data folder (see
+    /// `$DESKMAGE_PLAYBOOKS`, else the `playbooks` data folder (see
     /// [`crate::dirs`]).
     pub fn default_dir() -> Option<PathBuf> {
-        if let Some(d) = std::env::var_os("OPENDIVE_PLAYBOOKS").filter(|d| !d.is_empty()) {
+        if let Some(d) = std::env::var_os("DESKMAGE_PLAYBOOKS").filter(|d| !d.is_empty()) {
             return Some(PathBuf::from(d));
         }
         crate::dirs::data_dir("playbooks")

@@ -18,25 +18,25 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use opendive_core::decide::DecisionGate;
-use opendive_core::firewall::Firewall;
-use opendive_core::gate::{ConfirmationGate, DenyAllGate, OverlayGate};
-use opendive_core::geometry::DisplayInfo;
-use opendive_core::ground::Grounder;
-use opendive_core::platform::{
+use deskmage_core::decide::DecisionGate;
+use deskmage_core::firewall::Firewall;
+use deskmage_core::gate::{ConfirmationGate, DenyAllGate, OverlayGate};
+use deskmage_core::geometry::DisplayInfo;
+use deskmage_core::ground::Grounder;
+use deskmage_core::platform::{
     CaptureConfig, OverlayCommand, PillMode, PlatformAccessibility, PlatformCapture, PlatformInput,
     PlatformOverlay, StreamHandle,
 };
-use opendive_core::runner::{Engine, EngineConfig, EngineParts};
-use opendive_core::shadow::ShadowTools;
-use opendive_core::snapshot::{AppContext, ElementSource};
-use opendive_core::sovereignty::{AbortCause, SovereigntySignal};
-use opendive_platform_linux::a11y::LinuxAccessibility;
-use opendive_platform_linux::audio::PulseAudio;
-use opendive_platform_linux::capture::{PortalCapture, X11Capture, stream_displays};
-use opendive_platform_linux::input::{ActivePid, PortalInput, X11Input};
-use opendive_platform_linux::overlay::X11Overlay;
-use opendive_platform_linux::session::{DisplayKind, Session};
+use deskmage_core::runner::{Engine, EngineConfig, EngineParts};
+use deskmage_core::shadow::ShadowTools;
+use deskmage_core::snapshot::{AppContext, ElementSource};
+use deskmage_core::sovereignty::{AbortCause, SovereigntySignal};
+use deskmage_platform_linux::a11y::LinuxAccessibility;
+use deskmage_platform_linux::audio::PulseAudio;
+use deskmage_platform_linux::capture::{PortalCapture, X11Capture, stream_displays};
+use deskmage_platform_linux::input::{ActivePid, PortalInput, X11Input};
+use deskmage_platform_linux::overlay::X11Overlay;
+use deskmage_platform_linux::session::{DisplayKind, Session};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -250,7 +250,7 @@ async fn session<T>(opts: NativeOptions, work: Work<T>) -> Result<T, String> {
         Ok(o) => Some(Arc::new(o)),
         Err(e) => {
             eprintln!(
-                "opendive: no overlay ({e}): steps that need your confirmation will be refused"
+                "deskmage: no overlay ({e}): steps that need your confirmation will be refused"
             );
             None
         }
@@ -378,10 +378,10 @@ async fn session<T>(opts: NativeOptions, work: Work<T>) -> Result<T, String> {
 struct NoOverlay;
 
 impl PlatformOverlay for NoOverlay {
-    fn apply(&self, cmd: OverlayCommand) -> opendive_core::platform::PlatformResult<()> {
+    fn apply(&self, cmd: OverlayCommand) -> deskmage_core::platform::PlatformResult<()> {
         match cmd {
             OverlayCommand::Review { card: Some(_) } => {
-                Err(opendive_core::platform::PlatformError::Unsupported(
+                Err(deskmage_core::platform::PlatformError::Unsupported(
                     "no overlay to show the review card".into(),
                 ))
             }
@@ -389,7 +389,7 @@ impl PlatformOverlay for NoOverlay {
         }
     }
 
-    fn guard_rects(&self) -> Vec<opendive_core::geometry::Rect> {
+    fn guard_rects(&self) -> Vec<deskmage_core::geometry::Rect> {
         Vec::new()
     }
 }
@@ -408,7 +408,7 @@ mod tests {
 
     #[test]
     fn without_an_overlay_no_card_can_be_shown() {
-        use opendive_core::platform::ReviewCard;
+        use deskmage_core::platform::ReviewCard;
         let card = ReviewCard {
             request_id: 1,
             title: "t".into(),

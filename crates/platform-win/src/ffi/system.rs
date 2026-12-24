@@ -5,7 +5,7 @@
 
 use std::sync::OnceLock;
 
-use opendive_core::snapshot::AppContext;
+use deskmage_core::snapshot::AppContext;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM};
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid, TOKEN_ELEVATION,
@@ -290,7 +290,7 @@ pub fn version() -> Option<(u32, u32, u32)> {
 
 /// The microphone privacy switches (Settings › Privacy & security ›
 /// Microphone).
-pub fn microphone_access() -> opendive_core::platform::MicAccess {
+pub fn microphone_access() -> deskmage_core::platform::MicAccess {
     const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
     let device = reg_string(
         HKEY_LOCAL_MACHINE,
@@ -314,7 +314,7 @@ unsafe impl Sync for Event {}
 impl Event {
     /// An unnamed event: `manual` stays set once set (a stop every waiter
     /// sees); otherwise each wait takes the signal (a device's, a wake's).
-    pub fn new(manual: bool) -> opendive_core::platform::PlatformResult<Event> {
+    pub fn new(manual: bool) -> deskmage_core::platform::PlatformResult<Event> {
         // SAFETY: default security, no name.
         unsafe { CreateEventW(None, manual, false, None) }
             .map(Event)

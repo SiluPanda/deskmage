@@ -20,27 +20,27 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
-use opendive_core::action::MouseButton;
-use opendive_core::audio::PlaybackReader;
-use opendive_core::events::{AxNotification, EventRouter};
-use opendive_core::frame::LumaView;
-use opendive_core::geometry::{DisplayInfo, Point, Rect};
-use opendive_core::keys::{Key, Modifier, NamedKey};
-use opendive_core::platform::{
+use deskmage_core::action::MouseButton;
+use deskmage_core::audio::PlaybackReader;
+use deskmage_core::events::{AxNotification, EventRouter};
+use deskmage_core::frame::LumaView;
+use deskmage_core::geometry::{DisplayInfo, Point, Rect};
+use deskmage_core::keys::{Key, Modifier, NamedKey};
+use deskmage_core::platform::{
     AudioConfig, AudioSink, AudioStream, AudioStreamInfo, CaptureConfig, ElementOp, KeyDest,
     LiveElement, MicAccess, MouseEvent, MouseEventKind, ObserveScope, OcrText, OverlayCommand,
     PlatformAccessibility, PlatformAudio, PlatformCapture, PlatformError, PlatformFuture,
     PlatformInput, PlatformOverlay, PlatformResult, StreamHandle,
 };
-use opendive_core::privacy::{MaskedFrame, PixelFormat, RawFrame, SecureFieldMask};
-use opendive_core::snapshot::{
+use deskmage_core::privacy::{MaskedFrame, PixelFormat, RawFrame, SecureFieldMask};
+use deskmage_core::snapshot::{
     AppContext, ElementSource, NativeHandle, RawElement, RawSnapshot, Role,
 };
 use tokio::time::Instant;
 
 pub const NOTES_PID: i32 = 4242;
 pub const TERM_PID: i32 = 4343;
-pub const NOTES_BUNDLE: &str = "dev.opendive.fixture.notes";
+pub const NOTES_BUNDLE: &str = "dev.deskmage.fixture.notes";
 /// The terminal fixture reports Terminal's bundle id so the firewall's
 /// terminal rules apply to it exactly as they would to the real app.
 pub const TERMINAL_BUNDLE: &str = "com.apple.Terminal";
@@ -1537,7 +1537,7 @@ impl PlatformCapture for SimDesktop {
             .ok_or_else(|| PlatformError::Backend("bad frame".into()))?;
             let full = mask.apply(raw);
             let px =
-                opendive_core::geometry::rect_to_image_pixels(&region, &self.cfg.screen, fw, fh)
+                deskmage_core::geometry::rect_to_image_pixels(&region, &self.cfg.screen, fw, fh)
                     .ok_or_else(|| PlatformError::NotFound("region is off-screen".into()))?;
             full.crop(px)
                 .ok_or_else(|| PlatformError::NotFound("empty region".into()))
@@ -1586,10 +1586,10 @@ impl PlatformCapture for SimDesktop {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opendive_core::events::UiEventKind;
-    use opendive_core::frame::FramePipeline;
-    use opendive_core::keys::Modifiers;
-    use opendive_core::snapshot::SnapshotRegistry;
+    use deskmage_core::events::UiEventKind;
+    use deskmage_core::frame::FramePipeline;
+    use deskmage_core::keys::Modifiers;
+    use deskmage_core::snapshot::SnapshotRegistry;
 
     /// Run `f` on its own thread and fail — instead of hanging the whole
     /// suite — if it does not finish: a re-entrant world lock self-deadlocks.

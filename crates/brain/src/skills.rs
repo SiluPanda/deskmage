@@ -1078,7 +1078,7 @@ mod tests {
         fn new() -> Self {
             static N: AtomicUsize = AtomicUsize::new(0);
             let p = std::env::temp_dir().join(format!(
-                "opendive-skills-test-{}-{}",
+                "deskmage-skills-test-{}-{}",
                 std::process::id(),
                 N.fetch_add(1, Ordering::Relaxed)
             ));

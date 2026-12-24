@@ -1,15 +1,15 @@
-//! End-to-end: an MCP client drives the `opendive mcp` binary, which
+//! End-to-end: an MCP client drives the `deskmage mcp` binary, which
 //! forwards to a daemon (simulated desktop) over its socket: a Unix
 //! socket, or a named pipe on Windows.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use opendive_bench::rig::Rig;
-use opendive_bench::sim::SimConfig;
-use opendive_cli::daemon;
-use opendive_mcp::client::{Client, ClientOptions, Era};
-use opendive_mcp::types::CallResult;
+use deskmage_bench::rig::Rig;
+use deskmage_bench::sim::SimConfig;
+use deskmage_cli::daemon;
+use deskmage_mcp::client::{Client, ClientOptions, Era};
+use deskmage_mcp::types::CallResult;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -33,7 +33,7 @@ fn socket_path(tag: &str) -> PathBuf {
 #[cfg(windows)]
 fn socket_path(tag: &str) -> PathBuf {
     PathBuf::from(format!(
-        r"\\.\pipe\opendive-test-{tag}-{}",
+        r"\\.\pipe\deskmage-test-{tag}-{}",
         std::process::id()
     ))
 }
@@ -74,7 +74,7 @@ impl Drop for Daemon {
 }
 
 fn mcp(socket: &Path) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_opendive"));
+    let mut c = Command::new(env!("CARGO_BIN_EXE_deskmage"));
     c.arg("mcp").arg("--socket").arg(socket);
     c
 }
@@ -110,7 +110,7 @@ async fn an_agent_observes_acts_and_is_stopped_at_red() {
         .await
         .unwrap();
     assert_eq!(c.era(), &Era::Modern);
-    assert_eq!(c.server_info().unwrap().name, "opendive");
+    assert_eq!(c.server_info().unwrap().name, "deskmage");
     assert!(c.instructions().unwrap().contains("cannot approve"));
     let names: Vec<String> = c
         .list_tools()
@@ -257,7 +257,7 @@ async fn without_a_daemon_the_tools_say_how_to_start_one() {
     let r = c.call_tool("observe", json!({})).await.unwrap();
     assert!(r.is_error);
     assert!(
-        r.text_content().contains("opendive daemon"),
+        r.text_content().contains("deskmage daemon"),
         "{}",
         r.text_content()
     );
@@ -284,7 +284,7 @@ async fn a_2025_client_drives_it_too() {
         "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "old", "version": "1"}}}))
     .await;
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
-    assert_eq!(init["result"]["serverInfo"]["name"], "opendive");
+    assert_eq!(init["result"]["serverInfo"]["name"], "deskmage");
     let list = ask(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).await;
     assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 3);
     assert!(list["result"].get("resultType").is_none());

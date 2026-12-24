@@ -1,10 +1,10 @@
 //! Tasks on the simulated desktop, as a planner would send them. The Phase 3
-//! scenarios measure them, and `opendive demo` shows them, so the demo
+//! scenarios measure them, and `deskmage demo` shows them, so the demo
 //! runs the same steps the report measured.
 
-use opendive_core::action::{Action, MouseButton, PointSpec, Target};
-use opendive_core::geometry::{Point, Rect};
-use opendive_core::platform::{MouseEvent, MouseEventKind};
+use deskmage_core::action::{Action, MouseButton, PointSpec, Target};
+use deskmage_core::geometry::{Point, Rect};
+use deskmage_core::platform::{MouseEvent, MouseEventKind};
 use serde_json::{Value, json};
 
 use crate::rig::Rig;

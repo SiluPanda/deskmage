@@ -10,12 +10,12 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use opendive_brain::grounder::{
+use deskmage_brain::grounder::{
     HttpGrounder, HttpGrounderConfig, ModelServer, PASSED_ENV, PromptStyle, ServerError, ServerSpec,
 };
-use opendive_core::geometry::{NormPoint, Rect};
-use opendive_core::ground::Grounder;
-use opendive_core::privacy::{MaskedFrame, PixelFormat, RawFrame, SecureFieldMask};
+use deskmage_core::geometry::{NormPoint, Rect};
+use deskmage_core::ground::Grounder;
+use deskmage_core::privacy::{MaskedFrame, PixelFormat, RawFrame, SecureFieldMask};
 use regex::Regex;
 
 /// Runs only the fake, and lets it print.
@@ -24,13 +24,13 @@ const FAKE_ARGS: [&str; 3] = ["fake_model_server", "--exact", "--nocapture"];
 /// Not a test: the fake server, when this binary is run as one.
 #[test]
 fn fake_model_server() {
-    if let Ok(mode) = std::env::var("OPENDIVE_FAKE_MODE") {
+    if let Ok(mode) = std::env::var("DESKMAGE_FAKE_MODE") {
         fake_main(&mode);
     }
 }
 
 fn fake_main(mode: &str) {
-    let watch = std::env::var("OPENDIVE_FAKE_WATCH").expect("a watch address");
+    let watch = std::env::var("DESKMAGE_FAKE_WATCH").expect("a watch address");
     let _checked_in = TcpStream::connect(&watch).expect("the test listens");
     match mode {
         "fail" => {
@@ -41,12 +41,12 @@ fn fake_main(mode: &str) {
             // A helper, as a server might start: it must stop with it.
             let mut helper = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(FAKE_ARGS)
-                .env("OPENDIVE_FAKE_MODE", "linger")
-                .env("OPENDIVE_FAKE_WATCH", &watch)
+                .env("DESKMAGE_FAKE_MODE", "linger")
+                .env("DESKMAGE_FAKE_WATCH", &watch)
                 .spawn()
                 .expect("the helper starts");
             std::thread::spawn(move || helper.wait());
-            let port: u16 = std::env::var("OPENDIVE_FAKE_PORT")
+            let port: u16 = std::env::var("DESKMAGE_FAKE_PORT")
                 .unwrap()
                 .parse()
                 .unwrap();
@@ -106,9 +106,9 @@ fn spec(mode: &str, watch: &Watch) -> ServerSpec {
         program: std::env::current_exe().unwrap(),
         args: FAKE_ARGS.map(String::from).into(),
         env: vec![
-            ("OPENDIVE_FAKE_MODE".into(), mode.into()),
-            ("OPENDIVE_FAKE_PORT".into(), "{port}".into()),
-            ("OPENDIVE_FAKE_WATCH".into(), watch.addr.clone()),
+            ("DESKMAGE_FAKE_MODE".into(), mode.into()),
+            ("DESKMAGE_FAKE_PORT".into(), "{port}".into()),
+            ("DESKMAGE_FAKE_WATCH".into(), watch.addr.clone()),
         ],
         ready: Regex::new("model loaded").unwrap(),
         start_timeout: Duration::from_secs(30),
@@ -209,7 +209,7 @@ fn a_model_server_is_ready_when_it_says_so_and_stops_with_all_it_started() {
         assert!(
             PASSED_ENV.contains(&name)
                 || ["PATH", "__CF_USER_TEXT_ENCODING"].contains(&name)
-                || name.starts_with("OPENDIVE_FAKE_"),
+                || name.starts_with("DESKMAGE_FAKE_"),
             "{name} was passed on"
         );
     }

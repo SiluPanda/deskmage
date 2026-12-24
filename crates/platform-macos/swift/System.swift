@@ -1,4 +1,4 @@
-// opendive Swift bridge — system facts: TCC permissions and displays.
+// deskmage Swift bridge — system facts: TCC permissions and displays.
 //
 // Every export is a plain C function (`@_cdecl`) taking and returning C
 // scalars and caller-owned buffers, so the Rust side needs no Swift

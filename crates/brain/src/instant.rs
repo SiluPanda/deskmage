@@ -22,8 +22,8 @@
 //! The answer is monotone: no prefix of a command reads as
 //! [`Partial::NoMatch`].
 
-use opendive_core::action::Action;
-use opendive_core::keys::{KEY_CHARS, KeyCombo};
+use deskmage_core::action::Action;
+use deskmage_core::keys::{KEY_CHARS, KeyCombo};
 use serde::Serialize;
 
 /// Which modifier shortcuts use.
@@ -998,7 +998,7 @@ impl Grammar {
     /// and "thanks" aside): "new tab" or "go back", unlike "scroll down"
     /// ("… a lot"), "search" ("… for") or "open Safari" ("… Technology
     /// Preview"). Only such a command may end the turn on a short pause
-    /// ([`Pause::Quick`](opendive_core::endpoint::Pause::Quick)).
+    /// ([`Pause::Quick`](deskmage_core::endpoint::Pause::Quick)).
     pub fn is_final(&self, partial: &str) -> bool {
         let all = words(partial);
         let w = strip_leading(&all);
@@ -1091,8 +1091,8 @@ impl Tier0 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opendive_core::action::Target;
-    use opendive_core::keys::KeyParseError;
+    use deskmage_core::action::Target;
+    use deskmage_core::keys::KeyParseError;
     use std::collections::BTreeSet;
 
     fn key_action(combo: &str) -> Action {

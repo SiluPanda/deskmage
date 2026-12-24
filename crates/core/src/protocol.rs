@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! → {"v":1,"id":1,"type":"hello","client":"my-agent","protocol":{"major":1,"minor":0}}
-//! ← {"v":1,"id":1,"type":"welcome","server":"opendive","version":"0.1.0","protocol":{"major":1,"minor":0},"session":7}
+//! ← {"v":1,"id":1,"type":"welcome","server":"deskmage","version":"0.1.0","protocol":{"major":1,"minor":0},"session":7}
 //! → {"v":1,"id":2,"type":"run_batch","batch":{"mode":"background","actions":[…]}}
 //! ← {"v":1,"id":2,"type":"event","event":"step",…}
 //! ← {"v":1,"id":2,"type":"batch_result","result":{…}}
@@ -280,7 +280,7 @@ impl Session {
                         Handled::Reply(ServerEnvelope::new(
                             Some(id),
                             ServerBody::Welcome {
-                                server: "opendive".into(),
+                                server: "deskmage".into(),
                                 version: crate::VERSION.into(),
                                 protocol: v,
                                 session: self.session_id,

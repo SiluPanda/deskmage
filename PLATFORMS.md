@@ -1,15 +1,15 @@
 # Platforms
 
-opendive's core (the protocol, the runner, the firewall, the masks, the kill switch's
+deskmage's core (the protocol, the runner, the firewall, the masks, the kill switch's
 logic) is the same everywhere. Each OS plugs in behind six traits:
 `PlatformAccessibility`, `PlatformCapture`, `PlatformInput`, `PlatformAudio`,
 `PlatformOverlay` and `SecretStore`.
 
 | OS | backend | state |
 |---|---|---|
-| macOS 14+ (Apple Silicon) | `opendive-platform-macos`, a Swift bridge | Tested on a real Mac (Phases 1–3). |
-| Linux (X11, Wayland) | `opendive-platform-linux`, safe Rust | Cross-compiled and unit-tested against protocol fakes. **Awaiting validation on a live Linux desktop.** |
-| Windows 10 1809+ / 11 | `opendive-platform-win`, the `windows` crate | Cross-compiled, linted and unit-tested. **Awaiting validation on a real Windows machine.** |
+| macOS 14+ (Apple Silicon) | `deskmage-platform-macos`, a Swift bridge | Tested on a real Mac (Phases 1–3). |
+| Linux (X11, Wayland) | `deskmage-platform-linux`, safe Rust | Cross-compiled and unit-tested against protocol fakes. **Awaiting validation on a live Linux desktop.** |
+| Windows 10 1809+ / 11 | `deskmage-platform-win`, the `windows` crate | Cross-compiled, linted and unit-tested. **Awaiting validation on a real Windows machine.** |
 
 `--sim` (the simulated desktop) works on every OS.
 
@@ -52,10 +52,10 @@ that moment, and no other click came with it. That needs the `input` group, as t
 switch does; without it the overlay does not start.
 
 The overlay may fail to start: there may be no X display, no SHAPE or XInput2
-extension, or no font. opendive then says why. With no review card to show, every step
+extension, or no font. deskmage then says why. With no review card to show, every step
 that needs the user's confirmation is refused.
 
-`opendive doctor` reports, without changing anything:
+`deskmage doctor` reports, without changing anything:
 
 - the session type;
 - whether accessibility is on;
@@ -71,7 +71,7 @@ It never starts a portal session, loads a sound module or reads a secret.
 
 ### How it is tested
 
-`cargo test -p opendive-platform-linux` runs on macOS and Linux alike. It runs each
+`cargo test -p deskmage-platform-linux` runs on macOS and Linux alike. It runs each
 backend against a fake that speaks the real protocol:
 
 | backend | its fake |
@@ -107,12 +107,12 @@ None of the following has run on a real Linux desktop yet:
 ### Known limits
 
 - **Wayland**:
-  - There are no live frames. Streaming the screen needs PipeWire, which opendive does
+  - There are no live frames. Streaming the screen needs PipeWire, which deskmage does
     not link. Waits rest on accessibility events.
   - Element frames are right within a window, not on the screen. Semantic actions
     (press, set a value, insert text, focus) work; hit-testing and pointer actions are
     unreliable.
-  - The pointer's position is only where opendive last put it.
+  - The pointer's position is only where deskmage last put it.
   - The kill switch reads `/dev/input`, so the user must be in the `input` group. If
     it cannot be armed, the session does not start.
   - The overlay needs XWayland. There is no native layer-shell overlay yet.
@@ -137,11 +137,11 @@ other modules, and runs on every OS.
 | capability | how |
 |---|---|
 | accessibility | UI Automation on a worker thread of its own: cached tree walks; the Invoke, Toggle, SelectionItem, ExpandCollapse, Value, Scroll and LegacyIAccessible patterns; focus, window, structure and property events |
-| synthetic input | `SendInput`, every event tagged as opendive's (`dwExtraInfo`) |
-| the user's own input (mouse yield, Esc×2) | low-level keyboard and mouse hooks: an untagged event is the user's, and Esc Esc releases every modifier opendive holds |
+| synthetic input | `SendInput`, every event tagged as deskmage's (`dwExtraInfo`) |
+| the user's own input (mouse yield, Esc×2) | low-level keyboard and mouse hooks: an untagged event is the user's, and Esc Esc releases every modifier deskmage holds |
 | capture | Desktop Duplication: the GPU halves each frame down a mip chain, and Windows' dirty and move rectangles say where it changed; screenshots through GDI |
 | text recognition | Windows OCR (`Windows.Media.Ocr`), in the user's languages |
-| voice audio | WASAPI, shared mode and event-driven, as a communications stream: Windows' own echo cancellation runs where the device or the system has it, and opendive reports whether it does (Windows 11 22H2 and later say) |
+| voice audio | WASAPI, shared mode and event-driven, as a communications stream: Windows' own echo cancellation runs where the device or the system has it, and deskmage reports whether it does (Windows 11 22H2 and later say) |
 | overlay | a layered, click-through, topmost window; the review card's clicks come through a second, invisible window, and count only from hardware |
 | API keys | Credential Manager (`CredReadW`), read only, wiped after use |
 | daemon and MCP bridge | a named pipe that only the user may open; each end checks that the other runs as the user |
@@ -154,13 +154,13 @@ Password fields never leave capture, and their text is never read:
 - Each screenshot is blacked out over the password fields and credential managers'
   windows found just before the pixels are taken, and again just after. A window that
   cannot be read is blacked out whole, and so is the window of an app with a higher
-  integrity level than opendive's (one running as administrator while opendive does
-  not), since UI Automation shows opendive none of its elements.
+  integrity level than deskmage's (one running as administrator while deskmage does
+  not), since UI Automation shows deskmage none of its elements.
 
 The frames for change detection are scaled-down brightness only. They never leave the
 process.
 
-Coordinates are the desktop's physical pixels: opendive is per-monitor DPI aware. The
+Coordinates are the desktop's physical pixels: deskmage is per-monitor DPI aware. The
 overlay lays itself out at the primary monitor's scale, so its text is as large as the
 apps'.
 
@@ -169,9 +169,9 @@ so, and the user's own click on it resumes. Windows says where each click came f
 a synthetic click never resumes or decides a review card. The card also counts a click
 only once it has been on screen for 350 ms.
 
-`opendive doctor` reports, without changing anything:
+`deskmage doctor` reports, without changing anything:
 
-- the Windows version, and whether opendive runs as administrator;
+- the Windows version, and whether deskmage runs as administrator;
 - whether UI Automation answers;
 - the displays Desktop Duplication sees;
 - the OCR languages;
@@ -184,7 +184,7 @@ Manager only to say where each one is, and wipes what it read at once.
 
 ### How it is tested
 
-`cargo test -p opendive-platform-win` runs on every OS. It tests the logic beside the
+`cargo test -p deskmage-platform-win` runs on every OS. It tests the logic beside the
 API calls:
 
 - the virtual-key maps, scan codes and extended keys, and text as key events;
@@ -225,12 +225,12 @@ None of the following has run on Windows yet:
 ### Known limits
 
 - **Administrator apps**: Windows does not let a normal process read or drive an app
-  that runs as administrator. opendive says so rather than retry.
+  that runs as administrator. deskmage says so rather than retry.
 - **Keys go to the foreground window**: `SendInput` cannot type into a background app.
-  opendive refuses rather than type into the wrong one. A session confined to one app
+  deskmage refuses rather than type into the wrong one. A session confined to one app
   (`--scope-pid`) types only while that app is in front, and never moves the pointer.
-- **The overlay** covers the desktop as it was when opendive started: after a display is
-  added or moved, restart opendive. It is kept out of all screen capture, so screen
+- **The overlay** covers the desktop as it was when deskmage started: after a display is
+  added or moved, restart deskmage. It is kept out of all screen capture, so screen
   sharing does not show it either.
 - **No shell sandbox**: every shell command is Red, so the user confirms each, but it
   runs unsandboxed. AppContainer is future work.

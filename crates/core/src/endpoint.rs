@@ -329,7 +329,7 @@ impl SpeechDetector for AcousticDetector {
     }
 
     fn name(&self) -> &'static str {
-        "opendive"
+        "deskmage"
     }
 }
 

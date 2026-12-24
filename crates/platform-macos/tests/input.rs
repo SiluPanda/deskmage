@@ -13,17 +13,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{engine_for, find, percentile, visible};
-use opendive_core::action::MouseButton;
-use opendive_core::geometry::Point;
-use opendive_core::keys::{Key, Modifier, Modifiers};
-use opendive_core::platform::{
+use deskmage_core::action::MouseButton;
+use deskmage_core::geometry::Point;
+use deskmage_core::keys::{Key, Modifier, Modifiers};
+use deskmage_core::platform::{
     KeyDest, MouseEvent, MouseEventKind, PlatformAccessibility, PlatformInput, StreamHandle,
 };
-use opendive_core::snapshot::Role;
-use opendive_core::sovereignty::{AbortCause, RawInputKind};
-use opendive_platform_macos::ax::MacAccessibility;
-use opendive_platform_macos::fixture::{Fixture, skip_desktop_test};
-use opendive_platform_macos::input::{ESCAPE, MacInput, post_untagged_key};
+use deskmage_core::snapshot::Role;
+use deskmage_core::sovereignty::{AbortCause, RawInputKind};
+use deskmage_platform_macos::ax::MacAccessibility;
+use deskmage_platform_macos::fixture::{Fixture, skip_desktop_test};
+use deskmage_platform_macos::input::{ESCAPE, MacInput, post_untagged_key};
 
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -116,7 +116,7 @@ async fn a_click_posted_to_one_app_lands_on_the_control_under_the_point() {
     );
 }
 
-/// opendive scrolls like the DOM: `dy > 0` is down, `dx > 0` is right.
+/// deskmage scrolls like the DOM: `dy > 0` is down, `dx > 0` is right.
 /// AppKit counts the other way, so the app sees the deltas negated.
 #[tokio::test(flavor = "multi_thread")]
 async fn scroll_deltas_follow_the_dom_convention() {
@@ -261,7 +261,7 @@ async fn physical_double_escape_releases_held_keys_and_latches() {
         rec.release.elapsed,
         rec.triggered_at.saturating_duration_since(t0)
     );
-    // The app itself saw the modifiers come up, from opendive (tagged).
+    // The app itself saw the modifiers come up, from deskmage (tagged).
     assert!(
         f.expect(|l| l == "event flags 0 synthetic=1", WAIT)
             .is_some()

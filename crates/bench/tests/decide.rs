@@ -10,20 +10,20 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use opendive_bench::rig::{Rig, RigExtras};
-use opendive_bench::sim::{SimConfig, SimLog};
-use opendive_core::action::{Action, Batch, ExecMode, MouseButton, Target};
-use opendive_core::decide::testkit::FnDecider;
-use opendive_core::decide::{
+use deskmage_bench::rig::{Rig, RigExtras};
+use deskmage_bench::sim::{SimConfig, SimLog};
+use deskmage_core::action::{Action, Batch, ExecMode, MouseButton, Target};
+use deskmage_core::decide::testkit::FnDecider;
+use deskmage_core::decide::{
     Calibration, DecideError, DecideFuture, Decider, DecisionGate, Question, QuestionKind,
 };
-use opendive_core::firewall::RiskTier;
-use opendive_core::gate::DenyAllGate;
-use opendive_core::geometry::Rect;
-use opendive_core::platform::{MouseEvent, MouseEventKind, OverlayCommand};
-use opendive_core::privacy::MaskedFrame;
-use opendive_core::runner::{BatchCancel, BatchResult, BatchStatus, EngineConfig};
-use opendive_core::sovereignty::AbortCause;
+use deskmage_core::firewall::RiskTier;
+use deskmage_core::gate::DenyAllGate;
+use deskmage_core::geometry::Rect;
+use deskmage_core::platform::{MouseEvent, MouseEventKind, OverlayCommand};
+use deskmage_core::privacy::MaskedFrame;
+use deskmage_core::runner::{BatchCancel, BatchResult, BatchStatus, EngineConfig};
+use deskmage_core::sovereignty::AbortCause;
 use tokio::sync::Notify;
 
 /// The sim's Search field: a click on it is Yellow (`focus_text_input`).

@@ -1,14 +1,14 @@
 //! System facts: TCC permissions and displays.
 
-use opendive_core::geometry::{DisplayInfo, Rect};
-use opendive_core::platform::{PlatformError, PlatformResult};
+use deskmage_core::geometry::{DisplayInfo, Rect};
+use deskmage_core::platform::{PlatformError, PlatformResult};
 use serde::Serialize;
 
 use crate::ffi;
 
-/// The privacy permissions opendive needs, from a non-prompting preflight.
+/// The privacy permissions deskmage needs, from a non-prompting preflight.
 /// macOS attributes them to the *responsible* process: the app that
-/// launched opendive (e.g. the terminal) when run from a shell.
+/// launched deskmage (e.g. the terminal) when run from a shell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Permissions {
     /// Read and act on other apps' UI (AXUIElement).
@@ -113,7 +113,7 @@ mod tests {
     fn alerts_open_only_on_the_main_thread() {
         // Off the main thread the bridge refuses before touching AppKit, so
         // this shows nothing.
-        let shown = std::thread::spawn(|| alert("opendive test", "never shown"))
+        let shown = std::thread::spawn(|| alert("deskmage test", "never shown"))
             .join()
             .unwrap();
         assert!(!shown);

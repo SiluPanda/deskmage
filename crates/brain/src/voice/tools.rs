@@ -11,9 +11,9 @@
 //! parse is answered with the reason and never runs. Whether a valid
 //! action may run is the engine's firewall's call, as for every tier.
 
-use opendive_core::action::{Action, OPS};
-use opendive_core::runner::BatchResult;
-use opendive_core::snapshot::Snapshot;
+use deskmage_core::action::{Action, OPS};
+use deskmage_core::runner::BatchResult;
+use deskmage_core::snapshot::Snapshot;
 use serde_json::{Value, json};
 
 use crate::live::ToolSpec;
@@ -125,7 +125,7 @@ fn tool_schema() -> Value {
         "type": "object",
         "description": "For op `tool`: one call to a workspace tool; paths are relative to the workspace folder.",
         "properties": {
-            "name": { "type": "string", "enum": opendive_core::shadow::TOOLS },
+            "name": { "type": "string", "enum": deskmage_core::shadow::TOOLS },
             "path": s, "from": s, "to": s,
             "max_bytes": n,
             "glob": s, "recursive": b,

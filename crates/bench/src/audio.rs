@@ -15,9 +15,9 @@
 //! Each fixture also carries an *oracle* word timeline that stands in for a
 //! streaming recognizer's partial transcripts (with a modeled lag).
 
-use opendive_brain::instant::{Grammar, KeyStyle, Tier0};
-use opendive_brain::voice::pause_for;
-use opendive_core::endpoint::{EndpointEvent, Vad};
+use deskmage_brain::instant::{Grammar, KeyStyle, Tier0};
+use deskmage_brain::voice::pause_for;
+use deskmage_core::endpoint::{EndpointEvent, Vad};
 
 use crate::rng::SplitMix64;
 
@@ -376,7 +376,7 @@ pub struct EndpointRun {
 /// Feed a fixture hop by hop, as a microphone would deliver it. With a
 /// `transcript`, the oracle partial transcript (lagging the audio by
 /// `asr_lag_ms`) sets the endpointer's pause by the voice session's rule
-/// ([`opendive_brain::voice::pause_for`]): a hold while it looks
+/// ([`deskmage_brain::voice::pause_for`]): a hold while it looks
 /// unfinished or is the start of a command, and, when it is timed, a quick
 /// pause after a command no more words can change.
 pub fn run_vad(
@@ -426,7 +426,7 @@ pub fn run_vad(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opendive_core::endpoint::{Endpointer, EndpointerConfig, NaiveEnergyVad};
+    use deskmage_core::endpoint::{Endpointer, EndpointerConfig, NaiveEnergyVad};
 
     const WORDS: &[&str] = &["click", "new", "note"];
 

@@ -72,7 +72,7 @@ pub fn install() -> std::io::Result<()> {
         Signals::new()?
     };
     std::thread::Builder::new()
-        .name("opendive-signals".into())
+        .name("deskmage-signals".into())
         .spawn(move || {
             rt.block_on(async move {
                 loop {
@@ -89,7 +89,7 @@ fn on_signal(code: i32) {
     let first = !l.stop.is_cancelled();
     match act(first, l.listening.load(Ordering::SeqCst)) {
         Act::Stop => {
-            eprintln!("opendive: stopping (signal again to stop at once)");
+            eprintln!("deskmage: stopping (signal again to stop at once)");
             l.stop.cancel();
         }
         Act::Now => now(code),
@@ -106,7 +106,7 @@ fn now(code: i32) -> ! {
     {
         hook();
     }
-    opendive_brain::grounder::stop_all();
+    deskmage_brain::grounder::stop_all();
     std::process::exit(code)
 }
 

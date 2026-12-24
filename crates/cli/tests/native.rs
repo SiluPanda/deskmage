@@ -1,4 +1,4 @@
-//! The real daemon on this Mac, end to end. It drives `OpenDiveFixture`
+//! The real daemon on this Mac, end to end. It drives `DeskmageFixture`
 //! only: `--scope-pid` confines observation and input to the fixture's
 //! process, so the user's own apps are never read or touched, and
 //! `--no-capture` keeps the screen out of it. The fixture reports what
@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use opendive_mcp::client::{Client, ClientOptions};
-use opendive_platform_macos::fixture::{Fixture, skip_desktop_test};
+use deskmage_mcp::client::{Client, ClientOptions};
+use deskmage_platform_macos::fixture::{Fixture, skip_desktop_test};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -34,12 +34,12 @@ impl Drop for Daemon {
     }
 }
 
-/// Start `opendive daemon` scoped to `pid`; returns once it listens.
+/// Start `deskmage daemon` scoped to `pid`; returns once it listens.
 async fn daemon(pid: i32) -> Daemon {
     let dir = std::env::temp_dir().join(format!("odn-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let socket = dir.join("d.sock");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_opendive"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_deskmage"))
         .args([
             "daemon",
             "--no-capture",
@@ -199,7 +199,7 @@ async fn the_daemon_drives_a_real_app_and_waits_for_a_human_at_red() {
     );
 
     // An MCP client reaches the same engine.
-    let mut mcp = Command::new(env!("CARGO_BIN_EXE_opendive"));
+    let mut mcp = Command::new(env!("CARGO_BIN_EXE_deskmage"));
     mcp.arg("mcp").arg("--socket").arg(&d.socket);
     let c = Client::spawn(mcp, ClientOptions::default()).await.unwrap();
     let r = c.call_tool("observe", json!({})).await.unwrap();

@@ -12,7 +12,7 @@
 //!   one tool call on the notes' files.
 //!
 //! The models are scripted: no network, no keys, no weights. What is
-//! measured is opendive's own work, on the simulator's modeled platform
+//! measured is deskmage's own work, on the simulator's modeled platform
 //! latencies (and, for the shadow tools, real file input and output).
 //! Model time is not measured. Where it decides a comparison it is
 //! modeled (`planner_rtt_ms` per planner call), and the report says so.
@@ -22,21 +22,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use opendive_brain::advisor::{Advisor, EscalationPolicy};
-use opendive_brain::planner::mock::ScriptedPlanner;
-use opendive_brain::task::{Saved, Task, TaskConfig, TaskOutcome, TaskReport};
-use opendive_core::action::{Action, Batch, ExecMode, Target};
-use opendive_core::decide::DecisionGate;
-use opendive_core::decide::calibrate::Calibration;
-use opendive_core::decide::testkit::FnDecider;
-use opendive_core::gate::DenyAllGate;
-use opendive_core::geometry::{NormPoint, Point, Rect};
-use opendive_core::ground::testkit::FnGrounder;
-use opendive_core::ground::{GroundError, Grounded, Grounder};
-use opendive_core::playbook::{Args, PlaybookStore};
-use opendive_core::runner::EngineConfig;
-use opendive_core::shadow::ShadowTools;
-use opendive_core::telemetry::{Clock, LatencyStats, TurnClocks};
+use deskmage_brain::advisor::{Advisor, EscalationPolicy};
+use deskmage_brain::planner::mock::ScriptedPlanner;
+use deskmage_brain::task::{Saved, Task, TaskConfig, TaskOutcome, TaskReport};
+use deskmage_core::action::{Action, Batch, ExecMode, Target};
+use deskmage_core::decide::DecisionGate;
+use deskmage_core::decide::calibrate::Calibration;
+use deskmage_core::decide::testkit::FnDecider;
+use deskmage_core::gate::DenyAllGate;
+use deskmage_core::geometry::{NormPoint, Point, Rect};
+use deskmage_core::ground::testkit::FnGrounder;
+use deskmage_core::ground::{GroundError, Grounded, Grounder};
+use deskmage_core::playbook::{Args, PlaybookStore};
+use deskmage_core::runner::EngineConfig;
+use deskmage_core::shadow::ShadowTools;
+use deskmage_core::telemetry::{Clock, LatencyStats, TurnClocks};
 use serde::Serialize;
 use tokio::time::Instant;
 
@@ -118,7 +118,7 @@ fn section(s: &mut String, p: &Phase3, cfg: &BenchConfig) {
     let _ = writeln!(s, "\n### Phase 3: what each layer saves\n");
     let _ = writeln!(
         s,
-        "The models here are scripted (no network, keys or weights), so these tables measure opendive's own work on the simulator's modeled platform latencies. \
+        "The models here are scripted (no network, keys or weights), so these tables measure deskmage's own work on the simulator's modeled platform latencies. \
          A real model's time is not measured. Where it decides a comparison, a planner call is modeled at {:.0} ms, as in the micro-batch table.\n",
         cfg.planner_rtt_ms
     );

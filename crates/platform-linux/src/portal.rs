@@ -5,7 +5,7 @@
 //! stream); its video is never read.
 //!
 //! A portal call returns a Request object at once and answers later with
-//! its `Response` signal, after any dialog. opendive subscribes to the
+//! its `Response` signal, after any dialog. deskmage subscribes to the
 //! path the answer will come on before calling (the path is the caller's
 //! unique name and a token it chose), so no answer is missed.
 
@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use opendive_core::platform::{PlatformError, PlatformResult};
+use deskmage_core::platform::{PlatformError, PlatformResult};
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant};
 
 use crate::dbus::{call, from_zbus, next_message};
@@ -64,7 +64,7 @@ pub fn token(kind: &str) -> String {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     h.write_u64(n);
-    format!("opendive_{kind}_{n}_{:016x}", h.finish())
+    format!("deskmage_{kind}_{n}_{:016x}", h.finish())
 }
 
 /// The path element this connection's requests use. A peer-to-peer
@@ -245,7 +245,7 @@ pub fn file_uri_path(uri: &str) -> PlatformResult<PathBuf> {
 }
 
 /// Take a screenshot of the whole desktop without a dialog
-/// (`interactive` off). The desktop writes it to a file; opendive reads
+/// (`interactive` off). The desktop writes it to a file; deskmage reads
 /// it and deletes it, so the unmasked picture does not stay on disk.
 pub async fn screenshot(conn: &Connection) -> PlatformResult<Image> {
     let results = request(conn, SCREENSHOT, "Screenshot", |t| {
@@ -403,7 +403,7 @@ impl RemoteSession {
             .find(|s| s.contains(x, y))
             .ok_or_else(|| {
                 PlatformError::Unsupported(if self.streams.is_empty() {
-                    "the desktop shares no screen with opendive, so the pointer can only move \
+                    "the desktop shares no screen with deskmage, so the pointer can only move \
                      relatively"
                         .to_string()
                 } else {

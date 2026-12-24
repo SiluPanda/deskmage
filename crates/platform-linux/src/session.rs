@@ -1,6 +1,6 @@
 //! What kind of graphical session this is: Wayland or X11.
 
-/// The display server opendive talks to.
+/// The display server deskmage talks to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplayKind {
     Wayland,

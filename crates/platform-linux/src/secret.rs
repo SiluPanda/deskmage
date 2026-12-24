@@ -3,24 +3,24 @@
 //! and KeePassXC all serve it.
 //!
 //! A key is an item with the attributes `service` =
-//! [`KEYCHAIN_SERVICE`](opendive_core::secret::KEYCHAIN_SERVICE) and
+//! [`KEYCHAIN_SERVICE`](deskmage_core::secret::KEYCHAIN_SERVICE) and
 //! `account` = the provider. Users store one with
-//! `secret-tool store --label="opendive gemini" service dev.opendive.app account gemini`,
+//! `secret-tool store --label="deskmage gemini" service dev.deskmage.app account gemini`,
 //! which asks for the key, so it stays out of shell history.
 //!
-//! opendive only reads. It never creates or changes an item, and never
+//! deskmage only reads. It never creates or changes an item, and never
 //! unlocks a collection (that would prompt): a key in a locked keyring is
 //! reported as such, not asked for.
 //!
 //! The secret travels in a `plain` session. The session bus is a socket
 //! private to this user, and any program that could read it there could
-//! ask the Secret Service for the key itself. Every copy opendive makes is
+//! ask the Secret Service for the key itself. Every copy deskmage makes is
 //! wiped when dropped; the reply buffer inside zbus is freed, not wiped.
 
 use std::collections::HashMap;
 
-use opendive_core::platform::{PlatformError, PlatformResult};
-use opendive_core::secret::{Secret, SecretStore};
+use deskmage_core::platform::{PlatformError, PlatformResult};
+use deskmage_core::secret::{Secret, SecretStore};
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -39,7 +39,7 @@ pub struct SecretService;
 
 impl SecretStore for SecretService {
     fn find(&self, service: &str, account: &str) -> PlatformResult<Option<Secret>> {
-        let bus = BusThread::start("opendive-secrets")?;
+        let bus = BusThread::start("deskmage-secrets")?;
         let (service, account) = (service.to_string(), account.to_string());
         bus.block(async move {
             let conn = Connection::session().await.map_err(|e| {
@@ -78,7 +78,7 @@ pub async fn lookup(
         }
         return Err(PlatformError::PermissionDenied(format!(
             "the key {service} / {account} is in a locked keyring: unlock it (logging in \
-             usually does), and opendive will read it without asking"
+             usually does), and deskmage will read it without asking"
         )));
     };
     let (_, session): (OwnedVariant, OwnedObjectPath) = call(
@@ -215,7 +215,7 @@ mod tests {
     async fn store(secret: &[u8], locked: bool) -> (Connection, Connection, Arc<Seen>) {
         let seen = Arc::new(Seen::default());
         let attrs = HashMap::from([
-            ("service".to_string(), "dev.opendive.app".to_string()),
+            ("service".to_string(), "dev.deskmage.app".to_string()),
             ("account".to_string(), "gemini".to_string()),
         ]);
         let (service, item, session) = (
@@ -242,7 +242,7 @@ mod tests {
     #[tokio::test]
     async fn a_stored_key_is_read_in_a_plain_session_that_is_then_closed() {
         let (client, _server, seen) = store(b"AIza-test-key\n", false).await;
-        let got = lookup(&client, BUS_NAME, "dev.opendive.app", "gemini")
+        let got = lookup(&client, BUS_NAME, "dev.deskmage.app", "gemini")
             .await
             .unwrap()
             .expect("the key");
@@ -255,7 +255,7 @@ mod tests {
     #[tokio::test]
     async fn no_item_is_no_key_and_opens_no_session() {
         let (client, _server, seen) = store(b"k", false).await;
-        let got = lookup(&client, BUS_NAME, "dev.opendive.app", "openai").await;
+        let got = lookup(&client, BUS_NAME, "dev.deskmage.app", "openai").await;
         assert_eq!(got, Ok(None));
         assert_eq!(seen.opened.load(Ordering::SeqCst), 0);
     }
@@ -263,7 +263,7 @@ mod tests {
     #[tokio::test]
     async fn a_locked_key_is_reported_never_unlocked() {
         let (client, _server, seen) = store(b"k", true).await;
-        let got = lookup(&client, BUS_NAME, "dev.opendive.app", "gemini").await;
+        let got = lookup(&client, BUS_NAME, "dev.deskmage.app", "gemini").await;
         match got {
             Err(PlatformError::PermissionDenied(m)) => assert!(m.contains("locked"), "{m}"),
             other => panic!("{other:?}"),
@@ -275,7 +275,7 @@ mod tests {
     #[tokio::test]
     async fn a_key_that_is_not_text_is_an_error_not_garbage() {
         let (client, _server, seen) = store(&[0xff, 0xfe, 0x00], false).await;
-        let got = lookup(&client, BUS_NAME, "dev.opendive.app", "gemini").await;
+        let got = lookup(&client, BUS_NAME, "dev.deskmage.app", "gemini").await;
         assert!(matches!(got, Err(PlatformError::Backend(_))), "{got:?}");
         assert_eq!(seen.closed.load(Ordering::SeqCst), 1);
     }

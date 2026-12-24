@@ -1,8 +1,8 @@
-//! `opendive voice`: talk with the agent.
+//! `deskmage voice`: talk with the agent.
 //!
 //! A live model (Gemini Live or OpenAI Realtime) hears the microphone and
 //! answers aloud, and the agent acts on its calls through the engine and
-//! its firewall (`opendive_brain::voice`). Speaking over the agent cuts it
+//! its firewall (`deskmage_brain::voice`). Speaking over the agent cuts it
 //! off, a single Esc silences it, and instant commands ("scroll down") run
 //! as soon as the user stops.
 //!
@@ -11,7 +11,7 @@
 //! stdout, and the session's numbers print on stderr when it ends.
 //!
 //! The model's API key comes from the environment or the keychain
-//! ([`opendive_core::secret`]). It is never printed, and it goes only into
+//! ([`deskmage_core::secret`]). It is never printed, and it goes only into
 //! the connection's header, over TLS (or to this machine).
 
 use std::future::Future;
@@ -20,15 +20,15 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use opendive_bench::audio::room;
-use opendive_bench::rng::SplitMix64;
-use opendive_bench::sim::SimDesktop;
-use opendive_brain::live::LiveBackend;
-use opendive_brain::live::gemini::{GeminiConfig, GeminiLive};
-use opendive_brain::live::openai::{OpenAiConfig, OpenAiRealtime};
-use opendive_brain::voice::{VoiceEvent, VoiceSession, VoiceStats};
-use opendive_core::platform::PillMode;
-use opendive_core::secret::{KeySource, Provider, Secret, SecretStore, find_key};
+use deskmage_bench::audio::room;
+use deskmage_bench::rng::SplitMix64;
+use deskmage_bench::sim::SimDesktop;
+use deskmage_brain::live::LiveBackend;
+use deskmage_brain::live::gemini::{GeminiConfig, GeminiLive};
+use deskmage_brain::live::openai::{OpenAiConfig, OpenAiRealtime};
+use deskmage_brain::voice::{VoiceEvent, VoiceSession, VoiceStats};
+use deskmage_core::platform::PillMode;
+use deskmage_core::secret::{KeySource, Provider, Secret, SecretStore, find_key};
 use tokio::sync::mpsc;
 
 /// The live model service.
@@ -128,7 +128,7 @@ pub fn live_backend(
 pub fn stdin_lines() -> mpsc::UnboundedReceiver<String> {
     let (tx, rx) = mpsc::unbounded_channel();
     let _ = std::thread::Builder::new()
-        .name("opendive-stdin".into())
+        .name("deskmage-stdin".into())
         .spawn(move || {
             for line in std::io::stdin().lines() {
                 let Ok(line) = line else { return };
@@ -364,8 +364,8 @@ pub fn wav_bytes(samples: &[f32]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opendive_core::platform::PlatformResult;
-    use opendive_core::runner::BatchStatus;
+    use deskmage_core::platform::PlatformResult;
+    use deskmage_core::runner::BatchStatus;
 
     #[test]
     fn a_missing_key_says_where_to_put_one_and_a_found_one_says_where_from() {
@@ -374,7 +374,7 @@ mod tests {
         assert!(e.contains(&crate::store_key_command("gemini")), "{e}");
         #[cfg(target_os = "macos")]
         assert!(
-            e.contains("security add-generic-password -s dev.opendive.app -a gemini -T "),
+            e.contains("security add-generic-password -s dev.deskmage.app -a gemini -T "),
             "{e}"
         );
         let env = |v: &str| (v == "OPENAI_API_KEY").then(|| "sk-test-1".to_string());
@@ -388,7 +388,7 @@ mod tests {
         struct Locked;
         impl SecretStore for Locked {
             fn find(&self, _: &str, _: &str) -> PlatformResult<Option<Secret>> {
-                Err(opendive_core::platform::PlatformError::PermissionDenied(
+                Err(deskmage_core::platform::PlatformError::PermissionDenied(
                     "needs your approval".into(),
                 ))
             }
@@ -428,7 +428,7 @@ mod tests {
             serde_json::json!({"event": "user_done"})
         );
         assert_eq!(
-            line(&VoiceEvent::Control(opendive_brain::instant::Route::Stop)),
+            line(&VoiceEvent::Control(deskmage_brain::instant::Route::Stop)),
             serde_json::json!({"event": "control", "route": "stop"})
         );
         let acted = line(&VoiceEvent::Acted {

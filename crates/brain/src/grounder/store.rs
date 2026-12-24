@@ -1,5 +1,5 @@
 //! Where grounding models live on disk, and how they get there: only when
-//! someone asks (`opendive models pull`), never during a test or a
+//! someone asks (`deskmage models pull`), never during a test or a
 //! session. A session finds a model's files already here, checked against
 //! their pinned SHA-256, or does not start with it.
 
@@ -54,7 +54,7 @@ pub enum StoreError {
     },
     #[error("{0}")]
     Config(String),
-    #[error("{id} is not installed ({why}): `opendive models pull {id}` downloads it")]
+    #[error("{id} is not installed ({why}): `deskmage models pull {id}` downloads it")]
     NotInstalled { id: String, why: String },
 }
 
@@ -138,13 +138,13 @@ impl ModelStore {
         self
     }
 
-    /// `$OPENDIVE_MODELS`, else the `models` data folder (see
-    /// [`opendive_core::dirs`]).
+    /// `$DESKMAGE_MODELS`, else the `models` data folder (see
+    /// [`deskmage_core::dirs`]).
     pub fn default_dir() -> Option<PathBuf> {
-        if let Some(d) = std::env::var_os("OPENDIVE_MODELS").filter(|d| !d.is_empty()) {
+        if let Some(d) = std::env::var_os("DESKMAGE_MODELS").filter(|d| !d.is_empty()) {
             return Some(PathBuf::from(d));
         }
-        opendive_core::dirs::data_dir("models")
+        deskmage_core::dirs::data_dir("models")
     }
 
     pub fn dir(&self) -> &Path {
@@ -404,7 +404,7 @@ impl ModelStore {
             .redirect(reqwest::redirect::Policy::limited(10))
             .connect_timeout(Duration::from_secs(15))
             .read_timeout(Duration::from_secs(60))
-            .user_agent(concat!("opendive/", env!("CARGO_PKG_VERSION")));
+            .user_agent(concat!("deskmage/", env!("CARGO_PKG_VERSION")));
         if local {
             b = b.no_proxy();
         } else {

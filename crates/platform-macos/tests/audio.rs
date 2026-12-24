@@ -3,7 +3,7 @@
 //! What runs in every `cargo test` plays only silence and never changes the
 //! user's mute. Tests that open the microphone (its indicator turns on, and
 //! voice processing ducks other apps a little) are `#[ignore]`d; run them
-//! with `cargo test -p opendive-platform-macos --test audio -- --ignored`.
+//! with `cargo test -p deskmage-platform-macos --test audio -- --ignored`.
 //!
 //! "Reaches the speaker" below is CoreAudio's schedule: the render
 //! callback's presentation time plus the device's output latency. An
@@ -13,10 +13,10 @@
 
 use std::time::Duration;
 
-use opendive_core::audio::{MODEL_OUTPUT_RATE, measure_flushes, playback};
-use opendive_core::platform::{AudioConfig, AudioSink, MicAccess, PlatformAudio, PlatformError};
-use opendive_platform_macos::audio::MacAudio;
-use opendive_platform_macos::fixture::skip_desktop_test;
+use deskmage_core::audio::{MODEL_OUTPUT_RATE, measure_flushes, playback};
+use deskmage_core::platform::{AudioConfig, AudioSink, MicAccess, PlatformAudio, PlatformError};
+use deskmage_platform_macos::audio::MacAudio;
+use deskmage_platform_macos::fixture::skip_desktop_test;
 use tokio::time::timeout;
 
 fn summary(ns: &[u64]) -> String {

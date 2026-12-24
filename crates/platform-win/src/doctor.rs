@@ -1,10 +1,10 @@
-//! What this Windows machine offers opendive, for `opendive doctor`.
+//! What this Windows machine offers deskmage, for `deskmage doctor`.
 //!
 //! [`Facts`] are gathered by looking only: no hook is installed, nothing is
 //! captured or recorded, no credential is read. [`judge`] turns them into
 //! checks, each with what was found and what to do when it is missing.
 
-use opendive_core::platform::MicAccess;
+use deskmage_core::platform::MicAccess;
 
 /// Windows 10 version 2004: windows can be kept out of screen capture.
 pub const CAPTURE_EXCLUSION_BUILD: u32 = 19041;
@@ -13,7 +13,7 @@ pub const CAPTURE_EXCLUSION_BUILD: u32 = 19041;
 pub struct Facts {
     /// Major, minor, build.
     pub version: Option<(u32, u32, u32)>,
-    /// opendive runs as administrator.
+    /// deskmage runs as administrator.
     pub elevated: bool,
     /// UI Automation answers (its root element's name).
     pub uia: Result<String, String>,

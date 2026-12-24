@@ -2,9 +2,9 @@
 //! input events: the kill switch's and the mouse yield's view of the
 //! user's own hands.
 //!
-//! Every event opendive sends through `SendInput` carries
+//! Every event deskmage sends through `SendInput` carries
 //! [`SYNTHETIC_TAG`] in `dwExtraInfo`, which the hooks get back with the
-//! injected flag. That pair, and only that, marks an event as opendive's:
+//! injected flag. That pair, and only that, marks an event as deskmage's:
 //! input other software injects (an on-screen keyboard, a remote-desktop
 //! client) is the user's.
 //!
@@ -13,17 +13,17 @@
 
 use std::collections::HashSet;
 
-use opendive_core::geometry::Point;
-use opendive_core::sovereignty::{RawInputEvent, RawInputKind};
+use deskmage_core::geometry::Point;
+use deskmage_core::sovereignty::{RawInputEvent, RawInputKind};
 
 use crate::keys::vk_key;
 
-/// `dwExtraInfo` of every event opendive sends: "opendive" in ASCII (on
-/// 32-bit Windows, "odiv").
+/// `dwExtraInfo` of every event deskmage sends: "deskmage" in ASCII (on
+/// 32-bit Windows, "mage").
 pub const SYNTHETIC_TAG: usize = if usize::BITS == 64 {
-    0x6F70_656E_6469_7665_u64 as usize
+    0x6465_736B_6D61_6765_u64 as usize
 } else {
-    0x6F64_6976
+    0x6D61_6765
 };
 
 /// Hook messages (`winuser.h`).
@@ -50,7 +50,7 @@ pub const LLKHF_INJECTED: u32 = 0x10;
 /// `MSLLHOOKSTRUCT.flags`: the event was injected.
 pub const LLMHF_INJECTED: u32 = 0x01;
 
-/// Is this event opendive's own?
+/// Is this event deskmage's own?
 pub fn is_ours(injected: bool, extra_info: usize) -> bool {
     injected && extra_info == SYNTHETIC_TAG
 }
@@ -92,7 +92,7 @@ impl KeyWatch {
 }
 
 /// The raw event for a mouse hook call at `(x, y)` (physical pixels, the
-/// coordinates opendive uses on Windows). `None`: not a pointer message.
+/// coordinates deskmage uses on Windows). `None`: not a pointer message.
 pub fn mouse_event(
     message: u32,
     x: i32,
@@ -122,15 +122,15 @@ pub fn mouse_event(
 
 #[cfg(test)]
 mod tests {
-    use opendive_core::keys::{Key, Modifier, NamedKey};
+    use deskmage_core::keys::{Key, Modifier, NamedKey};
 
     use super::*;
     use crate::keys::vk;
 
     #[test]
-    fn the_tag_spells_opendive() {
+    fn the_tag_spells_deskmage() {
         if usize::BITS == 64 {
-            assert_eq!(&(SYNTHETIC_TAG as u64).to_be_bytes(), b"opendive");
+            assert_eq!(&(SYNTHETIC_TAG as u64).to_be_bytes(), b"deskmage");
         }
         assert!(is_ours(true, SYNTHETIC_TAG));
         // Injected by someone else (an on-screen keyboard): the user's.
@@ -198,7 +198,7 @@ mod tests {
     }
 
     #[test]
-    fn only_opendives_own_injected_events_are_synthetic() {
+    fn only_deskmages_own_injected_events_are_synthetic() {
         let mut w = KeyWatch::default();
         let ours = w
             .event(msg::WM_KEYDOWN, 0x41, LLKHF_INJECTED, SYNTHETIC_TAG, 1)

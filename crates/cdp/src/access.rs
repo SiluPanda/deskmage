@@ -33,18 +33,18 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures_util::future::join_all;
-use opendive_core::events::EventRouter;
-use opendive_core::firewall::{autocomplete_credential, autocomplete_payment};
-use opendive_core::geometry::{Point, Rect};
-use opendive_core::keys::KeyCombo;
-use opendive_core::platform::{
+use deskmage_core::events::EventRouter;
+use deskmage_core::firewall::{autocomplete_credential, autocomplete_payment};
+use deskmage_core::geometry::{Point, Rect};
+use deskmage_core::keys::KeyCombo;
+use deskmage_core::platform::{
     ElementOp, LiveElement, ObserveScope, PlatformAccessibility, PlatformError, PlatformFuture,
     PlatformResult, StreamHandle,
 };
-use opendive_core::snapshot::{
+use deskmage_core::snapshot::{
     AppContext, ElementSource, NativeHandle, RawElement, RawSnapshot, Role,
 };
+use futures_util::future::join_all;
 use serde_json::{Value, json};
 
 use crate::browser::Page;
@@ -91,8 +91,8 @@ struct CssRect {
 
 /// The most elements one snapshot reports.
 const MAX_ELEMENTS: usize = 5000;
-/// Remote objects opendive creates live in this group.
-const OBJECT_GROUP: &str = "opendive";
+/// Remote objects deskmage creates live in this group.
+const OBJECT_GROUP: &str = "deskmage";
 
 /// The page context in one expression: title, URL and window geometry.
 const CONTEXT_JS: &str = "[document.title, location.href, screenX, screenY, \
@@ -111,12 +111,12 @@ const FOCUSED_JS: &str = "(() => { if (!document.hasFocus()) return null; \
 /// Arms a one-shot look at the next keydown, which says whether the page
 /// consumed it (a capture listener keeps the event, whose
 /// `defaultPrevented` is final once dispatch is over).
-const KEY_PROBE_ARM_JS: &str = "(() => { const k = Symbol.for('opendive.keydown'); \
+const KEY_PROBE_ARM_JS: &str = "(() => { const k = Symbol.for('deskmage.keydown'); \
     const o = window[k] ??= { f: e => { o.ev = e; } }; o.ev = null; \
     addEventListener('keydown', o.f, true); })()";
 
 /// Disarms it: `true` consumed, `false` not, `null` never seen.
-const KEY_PROBE_READ_JS: &str = "(() => { const o = window[Symbol.for('opendive.keydown')]; \
+const KEY_PROBE_READ_JS: &str = "(() => { const o = window[Symbol.for('deskmage.keydown')]; \
     if (!o) return null; removeEventListener('keydown', o.f, true); \
     const e = o.ev; o.ev = null; return e ? e.defaultPrevented : null; })()";
 
@@ -289,7 +289,7 @@ impl AxNode {
     }
 }
 
-/// The DOM facts opendive reads about an input (never its value).
+/// The DOM facts deskmage reads about an input (never its value).
 #[derive(Clone, Debug, Default)]
 struct DomFacts {
     input_type: Option<String>,

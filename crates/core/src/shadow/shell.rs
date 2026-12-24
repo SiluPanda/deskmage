@@ -12,7 +12,7 @@
 //! * no network, unless the call asked for it;
 //! * no writes outside the workspace (and `/dev/null` and the like);
 //! * nothing under the home folder can be read, except the workspace;
-//! * nothing of opendive's own in the workspace (`.opendive/`: undo
+//! * nothing of deskmage's own in the workspace (`.deskmage/`: undo
 //!   copies, the trash) can be read or changed, but for the command's own
 //!   temporary folder there;
 //! * no service outside the sandbox that would act for it. On macOS the
@@ -20,15 +20,15 @@
 //!   directory (user and group names) answers, so not LaunchServices
 //!   (`open`), Apple events (`osascript`), the preferences daemon
 //!   (`defaults write`), the keychain, the pasteboard, the screen, audio
-//!   or Spotlight, which would otherwise act with opendive's own
+//!   or Spotlight, which would otherwise act with deskmage's own
 //!   permissions. On Linux the session's runtime folder (D-Bus, the
 //!   systemd user manager, keyring and agent sockets) and the system bus
 //!   are hidden.
 //!
 //! Every shell command is Red in the firewall either way, so the user
 //! confirms each one. It gets a clean environment (no API keys from
-//! opendive's own), the workspace as its home and current folder, and a
-//! temporary folder inside the reserved `.opendive/` one. It runs as a
+//! deskmage's own), the workspace as its home and current folder, and a
+//! temporary folder inside the reserved `.deskmage/` one. It runs as a
 //! process tree (a process group on Unix, a Job Object on Windows): a
 //! command that outlives its time limit, or whose step is cancelled, is
 //! stopped with everything it started.
@@ -138,7 +138,7 @@ pub fn landlock_available() -> Option<bool> {
 /// the private `/tmp`. In order: the whole system read-only, a private
 /// `/tmp` and `/dev`, an empty home (when one is given and the workspace
 /// is inside it, not the other way round), then the workspace, writable;
-/// opendive's own folder in it emptied but for the command's temporary
+/// deskmage's own folder in it emptied but for the command's temporary
 /// folder; each of `private` (the session's runtime folder, the system
 /// bus) emptied; then the empty folders are made read-only, so a write
 /// there fails as it does on macOS instead of vanishing with the sandbox.
@@ -244,7 +244,7 @@ fn literal(p: &Path) -> Result<String, ToolError> {
 
 /// The system services a command may look up: user and group names
 /// (`id`, `whoami`, `git`). Every other service acts outside the sandbox
-/// for whoever asks, with opendive's own permissions.
+/// for whoever asks, with deskmage's own permissions.
 const MACH_SERVICES: &[&str] = &[
     "com.apple.system.opendirectoryd.libinfo",
     "com.apple.system.opendirectoryd.membership",
@@ -296,7 +296,7 @@ pub(crate) fn seatbelt_profile(
         "; The workspace is the command's, sockets included.\n\
          (allow file-read* file-map-executable file-write* file-ioctl \
          network-bind network-outbound network-inbound (subpath {root}))\n\
-         ; But opendive's own records in it (undo copies, the trash) are not.\n\
+         ; But deskmage's own records in it (undo copies, the trash) are not.\n\
          (deny file-read* file-map-executable file-write* file-ioctl \
          network-bind network-outbound network-inbound (subpath {own}))\n\
          (allow file-read-metadata (subpath {own}))\n\
@@ -567,12 +567,12 @@ mod tests {
         assert!(!p.contains("(allow default)"));
         let at = |rule: &str| p.find(rule).unwrap_or_else(|| panic!("{rule} in\n{p}"));
         // The home folder cannot be read; the workspace in it can, and is
-        // the only place written; opendive's own folder in it is neither,
+        // the only place written; deskmage's own folder in it is neither,
         // but for its temporary folder. Later rules win.
         let home = at(r#"(deny file-read* file-map-executable (subpath "/Users/me"))"#);
         let work = at(r#"network-inbound (subpath "/Users/me/work \"q\""))"#);
-        let own = at(r#"network-inbound (subpath "/Users/me/work \"q\"/.opendive"))"#);
-        let tmp = at(r#"network-inbound (subpath "/Users/me/work \"q\"/.opendive/tmp"))"#);
+        let own = at(r#"network-inbound (subpath "/Users/me/work \"q\"/.deskmage"))"#);
+        let tmp = at(r#"network-inbound (subpath "/Users/me/work \"q\"/.deskmage/tmp"))"#);
         assert!(home < work && work < own && own < tmp, "{p}");
         assert!(p[own..].starts_with("network-inbound"));
         assert!(p[..own].ends_with("(deny file-read* file-map-executable file-write* file-ioctl network-bind network-outbound "));
@@ -641,16 +641,16 @@ mod tests {
         let tmp = at(&["--tmpfs", "/tmp"]);
         let home = at(&["--tmpfs", "/home/me"]);
         let work = at(&["--bind", "/home/me/work", "/home/me/work"]);
-        let own = at(&["--tmpfs", "/home/me/work/.opendive"]);
+        let own = at(&["--tmpfs", "/home/me/work/.deskmage"]);
         let scratch = at(&[
             "--bind",
-            "/home/me/work/.opendive/tmp",
-            "/home/me/work/.opendive/tmp",
+            "/home/me/work/.deskmage/tmp",
+            "/home/me/work/.deskmage/tmp",
         ]);
         let run = at(&["--tmpfs", "/run/user/1000"]);
         let sealed = [
             at(&["--remount-ro", "/home/me"]),
-            at(&["--remount-ro", "/home/me/work/.opendive"]),
+            at(&["--remount-ro", "/home/me/work/.deskmage"]),
             at(&["--remount-ro", "/run/user/1000"]),
         ];
         // Later mounts cover earlier ones (a bind's source is always the
@@ -670,7 +670,7 @@ mod tests {
         assert_eq!(
             open.iter().filter(|s| *s == "--tmpfs").count(),
             2,
-            "only /tmp and /w/.opendive"
+            "only /tmp and /w/.deskmage"
         );
         // A workspace that holds the home folder is not hidden by it.
         let wide = bwrap_args(Path::new("/home"), Some(Path::new("/home/me")), false, &[]);

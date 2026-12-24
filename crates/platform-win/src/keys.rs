@@ -2,13 +2,13 @@
 //! low-level keyboard hook reports) and UTF-16 units (what text is typed
 //! as, layout-independently).
 //!
-//! The modifier opendive calls Command is the Windows key here; Fn never
+//! The modifier deskmage calls Command is the Windows key here; Fn never
 //! reaches the OS. Letters and digits have the same virtual-key codes in
 //! every layout (their ASCII capitals); anything else is looked up in the
 //! foreground window's layout, or typed as a Unicode character.
 
-use opendive_core::keys::{Key, Modifier, NamedKey};
-use opendive_core::platform::{KeyDest, PlatformError, PlatformResult};
+use deskmage_core::keys::{Key, Modifier, NamedKey};
+use deskmage_core::platform::{KeyDest, PlatformError, PlatformResult};
 
 /// Virtual-key codes (`winuser.h`) this backend names.
 pub mod vk {
@@ -196,13 +196,13 @@ pub fn keys_allowed(
         Some(p) if p == want => Ok(()),
         _ => Err(PlatformError::Unsupported(format!(
             "Windows sends keys to the foreground window, and process {want} does not own it; \
-             opendive types only into the app it means to"
+             deskmage types only into the app it means to"
         ))),
     }
 }
 
 /// A key event: a press goes only where [`keys_allowed`] says, but a
-/// release always goes out. A key opendive holds is held for whatever app
+/// release always goes out. A key deskmage holds is held for whatever app
 /// is in front now, so the kill switch's releases are never refused.
 pub fn key_event_allowed(
     down: bool,
@@ -227,7 +227,7 @@ pub fn pointer_allowed(scope: Option<i32>) -> PlatformResult<()> {
     }
 }
 
-/// How far one wheel notch scrolls, in pixels, for converting opendive's
+/// How far one wheel notch scrolls, in pixels, for converting deskmage's
 /// pixel scrolls (as on macOS). A notch is 120 units; most apps scroll
 /// three lines for it.
 pub const PIXELS_PER_NOTCH: i32 = 50;
@@ -249,7 +249,7 @@ pub fn wheel_units(pixels: i32) -> i32 {
 
 /// Wheel units for a vertical scroll of `dy` pixels: the wheel turns
 /// away from the user (positive) to scroll up, the other way from
-/// opendive's `dy`; at the far end (`i32::MIN`) the sign flips without
+/// deskmage's `dy`; at the far end (`i32::MIN`) the sign flips without
 /// overflowing.
 pub fn vertical_wheel_units(dy: i32) -> i32 {
     wheel_units(dy).saturating_neg()
@@ -383,7 +383,7 @@ mod tests {
 
     #[test]
     fn a_release_goes_out_whatever_app_is_in_front() {
-        // Another app came to the front while opendive held a modifier:
+        // Another app came to the front while deskmage held a modifier:
         // the press would be refused, the release never is.
         assert!(key_event_allowed(true, KeyDest::Pid(7), None, || Some(8)).is_err());
         assert!(key_event_allowed(false, KeyDest::Pid(7), None, || Some(8)).is_ok());

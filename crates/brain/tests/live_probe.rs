@@ -3,7 +3,7 @@
 //!
 //! ```sh
 //! GEMINI_API_KEY=… OPENAI_API_KEY=… \
-//!   cargo test -p opendive-brain --test live_probe -- --ignored --nocapture
+//!   cargo test -p deskmage-brain --test live_probe -- --ignored --nocapture
 //! ```
 //!
 //! A probe without its key reports that it was skipped. Keys come from
@@ -11,10 +11,10 @@
 
 use std::time::{Duration, Instant};
 
-use opendive_brain::live::gemini::{GeminiConfig, GeminiLive};
-use opendive_brain::live::openai::{OpenAiConfig, OpenAiRealtime};
-use opendive_brain::live::{ClientMsg, LiveBackend, LiveEvent, LiveSetup};
-use opendive_core::secret::{Provider, find_key, process_env};
+use deskmage_brain::live::gemini::{GeminiConfig, GeminiLive};
+use deskmage_brain::live::openai::{OpenAiConfig, OpenAiRealtime};
+use deskmage_brain::live::{ClientMsg, LiveBackend, LiveEvent, LiveSetup};
+use deskmage_core::secret::{Provider, find_key, process_env};
 
 const TURN: Duration = Duration::from_secs(30);
 
@@ -51,7 +51,7 @@ async fn probe(backend: &dyn LiveBackend) {
     println!(
         "{}: setup {setup_took:?}, first audio {first_audio:?}, {:.2} s of speech: {said:?}",
         backend.name(),
-        samples as f64 / f64::from(opendive_brain::live::OUTPUT_RATE),
+        samples as f64 / f64::from(deskmage_brain::live::OUTPUT_RATE),
     );
     assert!(samples > 0, "a spoken answer");
     s.close().await;

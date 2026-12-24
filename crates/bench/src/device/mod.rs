@@ -1,5 +1,5 @@
 //! Real-device benchmarks: the Phase 1 backends on this Mac, measured
-//! against `OpenDiveFixture` and a disposable headless Chrome.
+//! against `DeskmageFixture` and a disposable headless Chrome.
 //!
 //! Nothing here touches the user's own apps or browser:
 //! - input goes only to the fixture's process;
@@ -22,10 +22,10 @@ use crate::report::Environment;
 #[cfg(target_os = "macos")]
 pub mod macos;
 
-pub const BEGIN_MARKER: &str = "<!-- BEGIN GENERATED: opendive-bench --device -->";
-pub const END_MARKER: &str = "<!-- END GENERATED: opendive-bench --device -->";
+pub const BEGIN_MARKER: &str = "<!-- BEGIN GENERATED: deskmage-bench --device -->";
+pub const END_MARKER: &str = "<!-- END GENERATED: deskmage-bench --device -->";
 pub const COMMAND: &str =
-    "cargo run --release -p opendive-bench -- --device --update-benchmarks-md BENCHMARKS.md";
+    "cargo run --release -p deskmage-bench -- --device --update-benchmarks-md BENCHMARKS.md";
 
 /// The unit of a row's numbers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

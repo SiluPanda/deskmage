@@ -1,6 +1,6 @@
 [package]
-name = "opendive-cdp"
-description = "opendive Chromium DevTools Protocol bridge: loopback-only endpoints, a WebSocket client, a disposable headless Chrome, and the page accessibility backend"
+name = "deskmage-cdp"
+description = "deskmage Chromium DevTools Protocol bridge: loopback-only endpoints, a WebSocket client, a disposable headless Chrome, and the page accessibility backend"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,7 +9,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
-opendive-core = { workspace = true }
+deskmage-core = { workspace = true }
 futures-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -18,7 +18,7 @@ tokio = { workspace = true, features = ["rt", "net", "sync", "time", "io-util", 
 tokio-tungstenite = { workspace = true }
 
 [dev-dependencies]
-opendive-core = { workspace = true, features = ["testkit"] }
+deskmage-core = { workspace = true, features = ["testkit"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
 
 [lints]

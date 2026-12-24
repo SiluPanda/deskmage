@@ -27,7 +27,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 
-use opendive_core::endpoint::WordTiming;
+use deskmage_core::endpoint::WordTiming;
 use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -43,9 +43,9 @@ mod ws;
 
 /// Microphone audio every session takes: 16 kHz mono PCM16 (a backend
 /// that needs another rate resamples it).
-pub const INPUT_RATE: u32 = opendive_core::audio::VAD_RATE;
+pub const INPUT_RATE: u32 = deskmage_core::audio::VAD_RATE;
 /// The models' voice: 24 kHz mono PCM16.
-pub const OUTPUT_RATE: u32 = opendive_core::audio::MODEL_OUTPUT_RATE;
+pub const OUTPUT_RATE: u32 = deskmage_core::audio::MODEL_OUTPUT_RATE;
 
 /// A function the model may call.
 #[derive(Clone, Debug, PartialEq)]

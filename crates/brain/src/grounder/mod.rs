@@ -6,15 +6,15 @@
 //!   `llama-server`, LM Studio, vLLM, `mlx_vlm.server`) with the prompt
 //!   its model was trained on ([`PromptStyle`]), and reads the answer on
 //!   the model's 0–1000 grid. It only ever gets a
-//!   [`MaskedFrame`](opendive_core::privacy::MaskedFrame): secure fields
+//!   [`MaskedFrame`](deskmage_core::privacy::MaskedFrame): secure fields
 //!   are black before a model sees a pixel.
 //! * [`ModelServer`] runs such a server for a model on disk, on a free
 //!   loopback port, until it is dropped.
-//! * [`catalog`] lists the models opendive knows, every file pinned by
+//! * [`catalog`] lists the models deskmage knows, every file pinned by
 //!   size and SHA-256; [`store::ModelStore`] downloads (only when asked:
-//!   `opendive models pull`), verifies and removes them.
+//!   `deskmage models pull`), verifies and removes them.
 //!
-//! The engine verifies what a model says ([`opendive_core::ground`]): a
+//! The engine verifies what a model says ([`deskmage_core::ground`]): a
 //! control under the point is acted on at its centre, and the firewall
 //! judges the description as it judges a label.
 

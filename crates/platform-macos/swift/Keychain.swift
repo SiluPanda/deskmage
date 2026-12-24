@@ -127,13 +127,13 @@ public func od_test_keychain_ui_guard() -> Int32 {
     }
     var status: Int32 = 0
     var bits: Int32 = 0
-    let found = findGenericPassword("dev.opendive.app.test", "probe", nil, nil, &status, copy: probe)
+    let found = findGenericPassword("dev.deskmage.app.test", "probe", nil, nil, &status, copy: probe)
     if during == false { bits |= 1 }
     if allowed() == before { bits |= 2 }
     if found == 0 && status == errSecItemNotFound { bits |= 8 }
     // As if the host had already turned it off.
     _ = legacy.set(false)
-    _ = findGenericPassword("dev.opendive.app.test", "probe", nil, nil, &status, copy: probe)
+    _ = findGenericPassword("dev.deskmage.app.test", "probe", nil, nil, &status, copy: probe)
     if allowed() == false { bits |= 4 }
     _ = legacy.set(DarwinBoolean(before))
     return bits

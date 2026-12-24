@@ -10,7 +10,7 @@
 use std::future::Future;
 use std::time::Duration;
 
-use opendive_core::platform::{PlatformError, PlatformResult};
+use deskmage_core::platform::{PlatformError, PlatformResult};
 use serde::de::DeserializeOwned;
 use zbus::{Connection, OwnedVariant, Type, fdo};
 

@@ -32,8 +32,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use deskmage_core::secret::Secret;
 use futures_util::{SinkExt, StreamExt};
-use opendive_core::secret::Secret;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::time::Instant;

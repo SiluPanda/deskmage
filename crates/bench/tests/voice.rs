@@ -8,20 +8,20 @@
 
 use std::sync::Arc;
 
-use opendive_bench::audio::{room, speech};
-use opendive_bench::rig::Rig;
-use opendive_bench::rng::SplitMix64;
-use opendive_bench::sim::{SimConfig, SimLog};
-use opendive_brain::instant::{Grammar, KeyStyle, Route, Tier0};
-use opendive_brain::live::mock::{FakeBackend, FakeModel, WAIT};
-use opendive_brain::live::{
+use deskmage_bench::audio::{room, speech};
+use deskmage_bench::rig::Rig;
+use deskmage_bench::rng::SplitMix64;
+use deskmage_bench::sim::{SimConfig, SimLog};
+use deskmage_brain::instant::{Grammar, KeyStyle, Route, Tier0};
+use deskmage_brain::live::mock::{FakeBackend, FakeModel, WAIT};
+use deskmage_brain::live::{
     ClientMsg, LiveEvent, LiveSetup, OUTPUT_RATE, Scheduling, ToolCall, ToolResult,
 };
-use opendive_brain::voice::{VoiceConfig, VoiceError, VoiceEvent, VoiceParts, VoiceSession};
-use opendive_core::endpoint::{Endpointer, EndpointerConfig, WordTiming};
-use opendive_core::keys::Key;
-use opendive_core::runner::BatchStatus;
-use opendive_core::sovereignty::AbortCause;
+use deskmage_brain::voice::{VoiceConfig, VoiceError, VoiceEvent, VoiceParts, VoiceSession};
+use deskmage_core::endpoint::{Endpointer, EndpointerConfig, WordTiming};
+use deskmage_core::keys::Key;
+use deskmage_core::runner::BatchStatus;
+use deskmage_core::sovereignty::AbortCause;
 use serde_json::{Value, json};
 
 /// One period of the sound device: 10 ms at 16 kHz.
@@ -348,7 +348,7 @@ async fn a_call_the_model_cancels_is_stopped_and_never_answered() {
 }
 
 /// The actions Tier 0 runs for `said`.
-fn instant(said: &str) -> Vec<opendive_core::action::Action> {
+fn instant(said: &str) -> Vec<deskmage_core::action::Action> {
     match Tier0::new(Grammar::new(KeyStyle::Mac)).route(said) {
         Route::Run { actions, .. } => actions,
         other => panic!("{said:?} is not an instant command: {other:?}"),
@@ -1018,9 +1018,9 @@ async fn the_reply_latency_is_measured_from_the_end_of_speech() {
 #[tokio::test]
 async fn the_session_speaks_gemini_live_on_the_wire() {
     use base64::Engine as _;
-    use opendive_brain::live::gemini::{GeminiConfig, GeminiLive};
-    use opendive_brain::live::mock::MockServer;
-    use opendive_core::secret::Secret;
+    use deskmage_brain::live::gemini::{GeminiConfig, GeminiLive};
+    use deskmage_brain::live::mock::MockServer;
+    use deskmage_core::secret::Secret;
 
     let mut server = MockServer::start().await;
     let mut cfg = GeminiConfig::new(Secret::new("test-key-123").unwrap());

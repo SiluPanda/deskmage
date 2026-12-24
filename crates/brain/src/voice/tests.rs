@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
-use opendive_core::action::{Action, OPS, Target};
-use opendive_core::runner::{BatchResult, BatchStatus, StepOutcome, StepReport};
-use opendive_core::sovereignty::AbortCause;
+use deskmage_core::action::{Action, OPS, Target};
+use deskmage_core::runner::{BatchResult, BatchStatus, StepOutcome, StepReport};
+use deskmage_core::sovereignty::AbortCause;
 use serde_json::{Value, json};
 
 use super::mic::SharedPause;
@@ -11,7 +11,7 @@ use super::{Spoken, Utterance, pause_for, scheduling};
 use crate::instant::{Grammar, KeyStyle, Tier0};
 use crate::live::Scheduling;
 use crate::planner::prompt::EXAMPLES;
-use opendive_core::endpoint::{Pause, WordTiming};
+use deskmage_core::endpoint::{Pause, WordTiming};
 
 /// Every key path in `v` (`target.point.norm.x`), arrays looked through.
 fn key_paths(v: &Value, prefix: &str, out: &mut BTreeSet<String>) {
@@ -76,7 +76,7 @@ fn the_act_schema_declares_every_field_the_instructions_show() {
     let filter_ops =
         &item["properties"]["tool"]["properties"]["filter"]["items"]["properties"]["op"]["enum"];
     for op in filter_ops.as_array().unwrap() {
-        let f: opendive_core::shadow::table::FilterOp = serde_json::from_value(op.clone()).unwrap();
+        let f: deskmage_core::shadow::table::FilterOp = serde_json::from_value(op.clone()).unwrap();
         assert_eq!(serde_json::to_value(f).unwrap(), *op);
     }
     assert_eq!(filter_ops.as_array().unwrap().len(), 11, "every filter op");
@@ -178,7 +178,7 @@ fn what_the_user_stopped_goes_in_without_a_reply() {
         (
             BatchStatus::Failed {
                 step: 0,
-                error: opendive_core::runner::StepError::Disabled,
+                error: deskmage_core::runner::StepError::Disabled,
             },
             None,
             Scheduling::WhenIdle,

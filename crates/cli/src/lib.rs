@@ -1,4 +1,4 @@
-//! The `opendive` command-line interface, as a library so every command is
+//! The `deskmage` command-line interface, as a library so every command is
 //! testable. `main.rs` only parses arguments.
 
 #![forbid(unsafe_code)]
@@ -35,18 +35,18 @@ pub mod signals;
 pub mod task;
 pub mod voice;
 
-use opendive_core::action::ExecMode;
-use opendive_core::secret::SecretStore;
+use deskmage_core::action::ExecMode;
+use deskmage_core::secret::SecretStore;
 
-/// The OS keychain, read-only, where opendive has one (macOS: the login
+/// The OS keychain, read-only, where deskmage has one (macOS: the login
 /// keychain; Linux: the Secret Service; Windows: Credential Manager).
 pub fn keychain() -> Option<&'static dyn SecretStore> {
     #[cfg(target_os = "macos")]
-    return Some(&opendive_platform_macos::keychain::MacKeychain);
+    return Some(&deskmage_platform_macos::keychain::MacKeychain);
     #[cfg(target_os = "linux")]
-    return Some(&opendive_platform_linux::secret::SecretService);
+    return Some(&deskmage_platform_linux::secret::SecretService);
     #[cfg(windows)]
-    return Some(&opendive_platform_win::CredentialManager);
+    return Some(&deskmage_platform_win::CredentialManager);
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     None
 }
@@ -54,14 +54,14 @@ pub fn keychain() -> Option<&'static dyn SecretStore> {
 /// A command that stores `account`'s key where [`keychain`] reads it. Each
 /// asks for the key itself, which keeps it out of shell history.
 pub fn store_key_command(account: &str) -> String {
-    use opendive_core::secret::KEYCHAIN_SERVICE;
+    use deskmage_core::secret::KEYCHAIN_SERVICE;
     // macOS: `-T` puts this program on the item's access list, or reading
     // it would need the user's approval.
     #[cfg(target_os = "macos")]
-    return opendive_platform_macos::keychain::store_command(KEYCHAIN_SERVICE, account);
+    return deskmage_platform_macos::keychain::store_command(KEYCHAIN_SERVICE, account);
     #[cfg(target_os = "linux")]
     return format!(
-        "secret-tool store --label=\"opendive {account}\" service {KEYCHAIN_SERVICE} account {account}"
+        "secret-tool store --label=\"deskmage {account}\" service {KEYCHAIN_SERVICE} account {account}"
     );
     #[cfg(windows)]
     return format!("cmdkey /generic:{KEYCHAIN_SERVICE}/{account} /user:{account} /pass");

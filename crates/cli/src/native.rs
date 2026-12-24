@@ -9,36 +9,36 @@
 //!   offers Resume, which re-arms;
 //! * the ⌃⌥Space command bar runs Tier 0 commands.
 //!
-//! A browser joins only if the user opts in (`--cdp`): opendive attaches
+//! A browser joins only if the user opts in (`--cdp`): deskmage attaches
 //! to its remote-debugging endpoint, never to a profile on its own.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use opendive_brain::instant::{Grammar, KeyStyle, Route, Tier0};
-use opendive_brain::task::{Task, TaskConfig, TaskOutcome, TaskStop};
-use opendive_cdp::tabs::BrowserTabs;
-use opendive_core::action::{Batch, ExecMode};
-use opendive_core::decide::DecisionGate;
-use opendive_core::firewall::Firewall;
-use opendive_core::gate::OverlayGate;
-use opendive_core::ground::Grounder;
-use opendive_core::platform::{
+use deskmage_brain::instant::{Grammar, KeyStyle, Route, Tier0};
+use deskmage_brain::task::{Task, TaskConfig, TaskOutcome, TaskStop};
+use deskmage_cdp::tabs::BrowserTabs;
+use deskmage_core::action::{Batch, ExecMode};
+use deskmage_core::decide::DecisionGate;
+use deskmage_core::firewall::Firewall;
+use deskmage_core::gate::OverlayGate;
+use deskmage_core::ground::Grounder;
+use deskmage_core::platform::{
     CaptureConfig, OverlayCommand, PillMode, PlatformAccessibility, PlatformCapture,
     PlatformOverlay, StreamHandle,
 };
-use opendive_core::playbook::PlaybookStore;
-use opendive_core::runner::{Engine, EngineConfig, EngineParts};
-use opendive_core::shadow::ShadowTools;
-use opendive_core::snapshot::{AppContext, ElementSource};
-use opendive_core::sovereignty::{AbortCause, SovereigntySignal};
-use opendive_platform_macos::ax::MacAccessibility;
-use opendive_platform_macos::capture::MacCapture;
-use opendive_platform_macos::input::MacInput;
-use opendive_platform_macos::overlay::{
+use deskmage_core::playbook::PlaybookStore;
+use deskmage_core::runner::{Engine, EngineConfig, EngineParts};
+use deskmage_core::shadow::ShadowTools;
+use deskmage_core::snapshot::{AppContext, ElementSource};
+use deskmage_core::sovereignty::{AbortCause, SovereigntySignal};
+use deskmage_platform_macos::ax::MacAccessibility;
+use deskmage_platform_macos::capture::MacCapture;
+use deskmage_platform_macos::input::MacInput;
+use deskmage_platform_macos::overlay::{
     self, MacOverlay, OverlayEvent, OverlayFeatures, run_main_loop,
 };
-use opendive_platform_macos::system::{self, Permissions};
+use deskmage_platform_macos::system::{self, Permissions};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -54,7 +54,7 @@ pub struct NativeOptions {
     pub scope_pid: Option<i32>,
     /// The menu-bar item and the ⌃⌥Space command bar.
     pub shell: bool,
-    /// Started as OpenDive.app: ask macOS for missing permissions (it shows
+    /// Started as Deskmage.app: ask macOS for missing permissions (it shows
     /// its prompts and lists the app in System Settings) before failing.
     pub ask: bool,
     /// The workspace folder's shadow tools (`tool` steps).
@@ -135,9 +135,9 @@ pub fn run<T: Send + 'static>(opts: NativeOptions, work: Work<T>) -> Result<T, S
         });
         let list: Vec<&str> = missing.iter().map(|(_, pane)| *pane).collect();
         return Err(format!(
-            "OpenDive needs your permission. In System Settings, turn on OpenDive under:\n\n{}\n\n\
-             Then open OpenDive again. (Input Monitoring arms the Esc Esc kill switch; \
-             OpenDive does not run without it.)",
+            "Deskmage needs your permission. In System Settings, turn on Deskmage under:\n\n{}\n\n\
+             Then open Deskmage again. (Input Monitoring arms the Esc Esc kill switch; \
+             Deskmage does not run without it.)",
             list.join("\n")
         ));
     }
@@ -147,8 +147,8 @@ pub fn run<T: Send + 'static>(opts: NativeOptions, work: Work<T>) -> Result<T, S
             .map(|(name, pane)| format!("  {name}: System Settings › {pane}"))
             .collect();
         return Err(format!(
-            "missing permissions (granted to the app that runs opendive, e.g. your terminal):\n{}\n\
-             The kill switch needs Input Monitoring; opendive does not run without it.{}",
+            "missing permissions (granted to the app that runs deskmage, e.g. your terminal):\n{}\n\
+             The kill switch needs Input Monitoring; deskmage does not run without it.{}",
             list.join("\n"),
             if opts.capture {
                 " Pass --no-capture to run without Screen Recording."
@@ -168,7 +168,7 @@ pub fn run<T: Send + 'static>(opts: NativeOptions, work: Work<T>) -> Result<T, S
         regular_app: false,
     };
     let worker = std::thread::Builder::new()
-        .name("opendive-engine".into())
+        .name("deskmage-engine".into())
         .spawn(move || {
             // However the work ends (even by panic), AppKit stops with it.
             let _stop = QuitOnDrop;
@@ -239,7 +239,7 @@ async fn session<T>(
         extra,
         input: Arc::new(input),
         overlay: Some(overlay.clone()),
-        audio: Some(Arc::new(opendive_platform_macos::audio::MacAudio::new())),
+        audio: Some(Arc::new(deskmage_platform_macos::audio::MacAudio::new())),
         // Text recognition needs Screen Recording, like the frame stream.
         capture: opts
             .capture
@@ -606,7 +606,7 @@ async fn run_command(
                     PillMode::Idle,
                     format!(
                         "No instant command or playbook does “{text}” yet: teach it once with \
-                         `opendive task --planner … --record`. Try “scroll down”, “new tab” or \
+                         `deskmage task --planner … --record`. Try “scroll down”, “new tab” or \
                          “open github.com”."
                     ),
                 ),
@@ -700,10 +700,10 @@ mod tests {
     /// AppKit loop runs): pills and menu state go nowhere.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_command_bar_runs_tier0_once_the_bar_is_gone() {
-        use opendive_bench::rig::Rig;
-        use opendive_bench::sim::{ID_SHARE, SimConfig};
-        use opendive_core::platform::ElementOp;
-        use opendive_core::snapshot::NativeHandle;
+        use deskmage_bench::rig::Rig;
+        use deskmage_bench::sim::{ID_SHARE, SimConfig};
+        use deskmage_core::platform::ElementOp;
+        use deskmage_core::snapshot::NativeHandle;
 
         let mut rig = Rig::basic(SimConfig::default());
         rig.start_frames();
@@ -778,10 +778,10 @@ mod tests {
     async fn a_new_command_takes_over_and_none_outlives_the_shell() {
         use std::time::Duration;
 
-        use opendive_bench::rig::Rig;
-        use opendive_bench::sim::{SimConfig, SimLog};
-        use opendive_core::action::{Action, Target};
-        use opendive_core::playbook::{FORMAT, PlayStep, Playbook};
+        use deskmage_bench::rig::Rig;
+        use deskmage_bench::sim::{SimConfig, SimLog};
+        use deskmage_core::action::{Action, Target};
+        use deskmage_core::playbook::{FORMAT, PlayStep, Playbook};
 
         const WAIT: Duration = Duration::from_secs(10);
         let mut rig = Rig::basic(SimConfig::default());
@@ -914,10 +914,10 @@ mod tests {
     /// with no model.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_command_bar_replays_a_playbook_for_what_it_does_not_know() {
-        use opendive_bench::rig::Rig;
-        use opendive_bench::sim::SimConfig;
-        use opendive_core::action::Target;
-        use opendive_core::playbook::Recorder;
+        use deskmage_bench::rig::Rig;
+        use deskmage_bench::sim::SimConfig;
+        use deskmage_core::action::Target;
+        use deskmage_core::playbook::Recorder;
 
         let mut rig = Rig::basic(SimConfig::default());
         rig.start_frames();
@@ -928,7 +928,7 @@ mod tests {
         let b = Batch {
             id: None,
             mode: ExecMode::Background,
-            actions: vec![opendive_core::action::Action::Press {
+            actions: vec![deskmage_core::action::Action::Press {
                 target: Target::label_role("Trip ideas", "row"),
             }],
         };
@@ -943,7 +943,7 @@ mod tests {
         let groceries = Batch {
             id: None,
             mode: ExecMode::Background,
-            actions: vec![opendive_core::action::Action::Press {
+            actions: vec![deskmage_core::action::Action::Press {
                 target: Target::label_role("Groceries", "row"),
             }],
         };
@@ -983,7 +983,7 @@ mod tests {
                     Batch {
                         id: None,
                         mode: ExecMode::Background,
-                        actions: vec![opendive_core::action::Action::Press {
+                        actions: vec![deskmage_core::action::Action::Press {
                             target: Target::label_role("Groceries", "row"),
                         }],
                     },

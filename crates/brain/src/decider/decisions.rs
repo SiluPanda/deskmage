@@ -2,9 +2,9 @@
 
 use std::time::{Duration, Instant};
 
-use opendive_core::decide::{DecideError, DecideFuture, Decider, Decision, Question};
-use opendive_core::privacy::MaskedFrame;
-use opendive_core::secret::Secret;
+use deskmage_core::decide::{DecideError, DecideFuture, Decider, Decision, Question};
+use deskmage_core::privacy::MaskedFrame;
+use deskmage_core::secret::Secret;
 use serde_json::{Value, json};
 
 use super::{SENT, by_name, failed, jpeg, said};

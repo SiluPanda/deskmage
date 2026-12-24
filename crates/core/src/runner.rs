@@ -1371,7 +1371,7 @@ impl Engine {
                     "the grounding model is not available ({why}), and the description \
                      quotes no text to look for: name the target, or give a point"
                 ),
-                None => "no grounding model is set up (see `opendive models`), and the \
+                None => "no grounding model is set up (see `deskmage models`), and the \
                          description quotes no text to look for: name the target by its ref \
                          or label, or give a point"
                     .into(),

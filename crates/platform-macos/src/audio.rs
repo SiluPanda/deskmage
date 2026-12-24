@@ -17,8 +17,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use opendive_core::audio::{self, CaptureReader, PlaybackReader, Resampler};
-use opendive_core::platform::{
+use deskmage_core::audio::{self, CaptureReader, PlaybackReader, Resampler};
+use deskmage_core::platform::{
     AudioConfig, AudioSink, AudioStream, AudioStreamInfo, MicAccess, PlatformAudio, PlatformError,
     PlatformResult, StreamHandle,
 };
@@ -73,7 +73,7 @@ fn spawn_capture_thread(
     mut sink: AudioSink,
 ) -> PlatformResult<JoinHandle<()>> {
     std::thread::Builder::new()
-        .name("opendive-audio-in".into())
+        .name("deskmage-audio-in".into())
         .spawn(move || {
             let mut buf = vec![0f32; 4096];
             let mut out = Vec::with_capacity(4096);

@@ -1,8 +1,8 @@
-//! `opendive doctor`: what this machine can do, and what is missing.
+//! `deskmage doctor`: what this machine can do, and what is missing.
 
-use opendive_bench::report::Environment;
-use opendive_core::geometry::DisplayInfo;
-use opendive_core::secret::{KEYCHAIN_SERVICE, KeySource, Provider, SecretStore, find_key};
+use deskmage_bench::report::Environment;
+use deskmage_core::geometry::DisplayInfo;
+use deskmage_core::secret::{KEYCHAIN_SERVICE, KeySource, Provider, SecretStore, find_key};
 use serde::Serialize;
 
 #[derive(Clone, Debug, Serialize)]
@@ -127,7 +127,7 @@ const CHROMIUM_PROGRAMS: &[(&str, &[&str])] = &[
 pub fn gather() -> Report {
     gather_with(
         Environment::detect(),
-        key_statuses(opendive_core::secret::process_env, crate::keychain()),
+        key_statuses(deskmage_core::secret::process_env, crate::keychain()),
     )
 }
 
@@ -145,8 +145,8 @@ pub fn gather_with(env: Environment, keys: Vec<KeyStatus>) -> Report {
     let sound_muted;
     #[cfg(target_os = "macos")]
     {
-        use opendive_core::platform::{MicAccess, PlatformAudio};
-        use opendive_platform_macos::{audio::MacAudio, system};
+        use deskmage_core::platform::{MicAccess, PlatformAudio};
+        use deskmage_platform_macos::{audio::MacAudio, system};
         let p = system::Permissions::current();
         let audio = MacAudio::new();
         let mic = audio.microphone_access();
@@ -199,7 +199,7 @@ pub fn gather_with(env: Environment, keys: Vec<KeyStatus>) -> Report {
     }
     #[cfg(target_os = "linux")]
     {
-        use opendive_platform_linux::doctor::{Facts, displays as x11_displays, judge};
+        use deskmage_platform_linux::doctor::{Facts, displays as x11_displays, judge};
         for c in judge(&Facts::gather()) {
             permissions.push(PermissionStatus {
                 name: c.name,
@@ -219,8 +219,8 @@ pub fn gather_with(env: Environment, keys: Vec<KeyStatus>) -> Report {
     }
     #[cfg(windows)]
     {
-        use opendive_core::platform::PlatformAudio;
-        use opendive_platform_win::{WasapiAudio, displays as win_displays, doctor::judge, gather};
+        use deskmage_core::platform::PlatformAudio;
+        use deskmage_platform_win::{WasapiAudio, displays as win_displays, doctor::judge, gather};
         for c in judge(&gather()) {
             permissions.push(PermissionStatus {
                 name: c.name,
@@ -249,7 +249,7 @@ pub fn gather_with(env: Environment, keys: Vec<KeyStatus>) -> Report {
     #[cfg(target_os = "macos")]
     if permissions.iter().any(|p| !p.granted) {
         notes.push(
-            "permissions are granted to the app that launches opendive (e.g. your terminal)".into(),
+            "permissions are granted to the app that launches deskmage (e.g. your terminal)".into(),
         );
     }
     if let Some(max) = displays.iter().map(|d| d.max_fps).max()
@@ -270,11 +270,11 @@ pub fn gather_with(env: Environment, keys: Vec<KeyStatus>) -> Report {
         .iter()
         .any(|k| live.contains(&k.provider) && k.found.is_some())
     {
-        notes.push("no Gemini or OpenAI key: `opendive voice` needs one (see `model keys`)".into());
+        notes.push("no Gemini or OpenAI key: `deskmage voice` needs one (see `model keys`)".into());
     }
-    let v = opendive_core::protocol::ProtocolVersion::CURRENT;
+    let v = deskmage_core::protocol::ProtocolVersion::CURRENT;
     Report {
-        version: opendive_core::VERSION,
+        version: deskmage_core::VERSION,
         protocol: format!("{}.{}", v.major, v.minor),
         machine: env.machine,
         os: env.os,
@@ -289,7 +289,7 @@ pub fn gather_with(env: Environment, keys: Vec<KeyStatus>) -> Report {
 
 pub fn render(r: &Report) -> String {
     let mut out = format!(
-        "opendive {} (protocol {})\n{} · {}\n",
+        "deskmage {} (protocol {})\n{} · {}\n",
         r.version, r.protocol, r.machine, r.os
     );
     if !r.permissions.is_empty() {
@@ -378,14 +378,14 @@ mod tests {
             (r.machine.as_str(), r.os.as_str()),
             ("Test Mac", "macOS 26.0")
         );
-        assert_eq!(r.version, opendive_core::VERSION);
+        assert_eq!(r.version, deskmage_core::VERSION);
         if cfg!(target_os = "macos") {
             assert_eq!(r.permissions.len(), 5);
             assert_eq!(r.permissions[4].name, "Microphone");
             assert!(!r.displays.is_empty());
         }
         let text = render(&r);
-        assert!(text.starts_with(&format!("opendive {}", r.version)));
+        assert!(text.starts_with(&format!("deskmage {}", r.version)));
         let json = serde_json::to_value(&r).unwrap();
         assert!(json["permissions"].is_array() && json["notes"].is_array());
         assert!(text.contains("gemini    GEMINI_API_KEY"), "{text}");
@@ -393,8 +393,8 @@ mod tests {
 
     #[test]
     fn keys_are_reported_by_where_they_are_never_by_value() {
-        use opendive_core::platform::{PlatformError, PlatformResult};
-        use opendive_core::secret::Secret;
+        use deskmage_core::platform::{PlatformError, PlatformResult};
+        use deskmage_core::secret::Secret;
         struct Store;
         impl SecretStore for Store {
             fn find(&self, _: &str, account: &str) -> PlatformResult<Option<Secret>> {

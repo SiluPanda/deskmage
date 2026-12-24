@@ -16,7 +16,7 @@
 //!   bar, tab switching, zoom, find) are refused rather than sent to a
 //!   page that would ignore them.
 
-use opendive_core::keys::{Key, KeyCombo, Modifier, NamedKey};
+use deskmage_core::keys::{Key, KeyCombo, Modifier, NamedKey};
 use serde_json::{Value, json};
 
 /// What a combo means to a browser tab.

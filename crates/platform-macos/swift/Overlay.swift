@@ -11,7 +11,7 @@
 //   (ProMotion) and paused whenever nothing moves, so a static overlay
 //   costs no CPU. Every frame's interval and main-thread cost are recorded.
 // * The review card reports a decision only for a mouse-down and mouse-up
-//   that both lack opendive's synthetic tag, on an armed card (armed a
+//   that both lack deskmage's synthetic tag, on an armed card (armed a
 //   short dwell after it appears, so a click already in flight cannot
 //   approve it). The agent's own clicks can never approve its actions.
 
@@ -659,7 +659,7 @@ final class KeyablePanel: NSPanel {
         field.focusRingType = .none
         field.font = NSFont.systemFont(ofSize: 20)
         field.textColor = .white
-        field.placeholderString = "Ask OpenDive…"
+        field.placeholderString = "Ask Deskmage…"
         field.delegate = self
         fx.addSubview(field)
         panel.contentView = fx
@@ -714,12 +714,12 @@ final class KeyablePanel: NSPanel {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         super.init()
         if let b = item.button {
-            b.image = NSImage(systemSymbolName: "wand.and.stars", accessibilityDescription: "OpenDive")
+            b.image = NSImage(systemSymbolName: "wand.and.stars", accessibilityDescription: "Deskmage")
         }
         let open = NSMenuItem(title: "Command Bar", action: #selector(openBar), keyEquivalent: " ")
         open.keyEquivalentModifierMask = [.control, .option]
         let stop = NSMenuItem(title: "Stop Now", action: #selector(stopNow), keyEquivalent: "")
-        let quit = NSMenuItem(title: "Quit OpenDive", action: #selector(quitApp), keyEquivalent: "q")
+        let quit = NSMenuItem(title: "Quit Deskmage", action: #selector(quitApp), keyEquivalent: "q")
         pauseItem.action = #selector(togglePause)
         for i in [open, pauseItem, stop] { i.target = self; menu.addItem(i) }
         menu.addItem(.separator())
@@ -898,7 +898,7 @@ final class KeyablePanel: NSPanel {
         {
             registrations.with { $0 += 1 }
         }
-        let id = EventHotKeyID(signature: OSType(0x4F44_4956), id: 1)  // 'ODIV'
+        let id = EventHotKeyID(signature: OSType(0x4D41_4745), id: 1)  // 'MAGE'
         if RegisterEventHotKey(
             UInt32(kVK_Space), UInt32(controlKey | optionKey), id, GetApplicationEventTarget(), 0, &hotKey) == noErr
         {
@@ -1100,7 +1100,7 @@ public func od_overlay_test_menu(_ index: Int32) {
 }
 
 /// Test support: click the review card's Continue (0) or Cancel (1) button
-/// with real CGEvents posted to this process, with or without opendive's
+/// with real CGEvents posted to this process, with or without deskmage's
 /// synthetic tag. False if no card is shown.
 @_cdecl("od_overlay_test_click")
 public func od_overlay_test_click(_ which: Int32, _ tagged: Bool) -> Bool {

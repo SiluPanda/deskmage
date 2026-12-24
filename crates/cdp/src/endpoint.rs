@@ -1,7 +1,7 @@
 //! Loopback-only debugging endpoints.
 //!
 //! A DevTools endpoint grants full control of the browser profile behind
-//! it, so opendive accepts exactly one shape:
+//! it, so deskmage accepts exactly one shape:
 //!
 //! ```text
 //! ws://<loopback IP or localhost>:<port>/devtools/{browser|page}/<id>
@@ -52,7 +52,7 @@ pub enum EndpointError {
     Credentials,
     #[error("query strings and fragments are not accepted")]
     QueryOrFragment,
-    #[error("{0:?} is not a loopback address: opendive only attaches to a browser on this machine")]
+    #[error("{0:?} is not a loopback address: deskmage only attaches to a browser on this machine")]
     NotLoopback(String),
     #[error("missing or invalid port")]
     Port,
@@ -152,7 +152,7 @@ pub fn parse_devtools_active_port(contents: &str) -> Result<LocalEndpoint, Endpo
     validate_local_endpoint(&format!("ws://127.0.0.1:{port}{path}"))
 }
 
-/// The fields of `GET /json/version` opendive uses.
+/// The fields of `GET /json/version` deskmage uses.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct VersionInfo {
     #[serde(rename = "Browser")]

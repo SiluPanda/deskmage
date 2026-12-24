@@ -1,10 +1,10 @@
-//! Where opendive keeps its files, on each operating system.
+//! Where deskmage keeps its files, on each operating system.
 //!
 //! | | home | data (`<sub>` = `playbooks`, `models`) |
 //! |---|---|---|
-//! | macOS | `$HOME` | `~/Library/Application Support/OpenDive/<sub>` |
-//! | Windows | `%USERPROFILE%` | `%LOCALAPPDATA%\OpenDive\<sub>` |
-//! | Linux and the rest | `$HOME` | `$XDG_DATA_HOME/opendive/<sub>`, else `~/.local/share/opendive/<sub>` |
+//! | macOS | `$HOME` | `~/Library/Application Support/Deskmage/<sub>` |
+//! | Windows | `%USERPROFILE%` | `%LOCALAPPDATA%\Deskmage\<sub>` |
+//! | Linux and the rest | `$HOME` | `$XDG_DATA_HOME/deskmage/<sub>`, else `~/.local/share/deskmage/<sub>` |
 //!
 //! On Windows the data is local, not roaming: a model is hundreds of
 //! megabytes, and a profile that roams would copy it at every sign-in.
@@ -37,7 +37,7 @@ pub fn home() -> Option<PathBuf> {
     home_for(Os::CURRENT, |k| std::env::var_os(k))
 }
 
-/// opendive's data folder `sub` (e.g. `playbooks`).
+/// deskmage's data folder `sub` (e.g. `playbooks`).
 pub fn data_dir(sub: &str) -> Option<PathBuf> {
     data_dir_for(Os::CURRENT, sub, |k| std::env::var_os(k))
 }
@@ -59,13 +59,13 @@ pub fn data_dir_for(os: Os, sub: &str, var: impl Fn(&str) -> Option<OsString>) -
             home_for(os, &var)?
                 .join("Library")
                 .join("Application Support")
-                .join("OpenDive")
+                .join("Deskmage")
                 .join(sub),
         ),
         Os::Windows => {
             let local = set(&var, "LOCALAPPDATA")
                 .or_else(|| Some(home_for(os, &var)?.join("AppData").join("Local")))?;
-            Some(local.join("OpenDive").join(sub))
+            Some(local.join("Deskmage").join(sub))
         }
         Os::Xdg => {
             let data = set(&var, "XDG_DATA_HOME")
@@ -73,7 +73,7 @@ pub fn data_dir_for(os: Os, sub: &str, var: impl Fn(&str) -> Option<OsString>) -
                 // not `is_absolute`: the same answer on every host.)
                 .filter(|d| d.has_root())
                 .or_else(|| Some(home_for(os, &var)?.join(".local").join("share")))?;
-            Some(data.join("opendive").join(sub))
+            Some(data.join("deskmage").join(sub))
         }
     }
 }
@@ -106,7 +106,7 @@ mod tests {
         let e = env(&[("HOME", "/Users/x"), ("XDG_DATA_HOME", "/elsewhere")]);
         assert_eq!(
             shown(data_dir_for(Os::MacOs, "models", &e)).unwrap(),
-            "/Users/x/Library/Application Support/OpenDive/models"
+            "/Users/x/Library/Application Support/Deskmage/models"
         );
         assert_eq!(shown(home_for(Os::MacOs, &e)).unwrap(), "/Users/x");
     }
@@ -121,14 +121,14 @@ mod tests {
         ]);
         assert_eq!(
             shown(data_dir_for(Os::Windows, "playbooks", &e)).unwrap(),
-            "C:/Users/x/AppData/Local/OpenDive/playbooks"
+            "C:/Users/x/AppData/Local/Deskmage/playbooks"
         );
         assert_eq!(shown(home_for(Os::Windows, &e)).unwrap(), "C:/Users/x");
         // Without LOCALAPPDATA, its usual place in the profile.
         let e = env(&[("USERPROFILE", r"C:\Users\x")]);
         assert_eq!(
             shown(data_dir_for(Os::Windows, "models", &e)).unwrap(),
-            "C:/Users/x/AppData/Local/OpenDive/models"
+            "C:/Users/x/AppData/Local/Deskmage/models"
         );
         assert_eq!(data_dir_for(Os::Windows, "models", env(&[])), None);
     }
@@ -138,14 +138,14 @@ mod tests {
         let e = env(&[("HOME", "/home/x"), ("XDG_DATA_HOME", "/data")]);
         assert_eq!(
             shown(data_dir_for(Os::Xdg, "models", &e)).unwrap(),
-            "/data/opendive/models"
+            "/data/deskmage/models"
         );
         for xdg in ["", "relative/data"] {
             let vars = [("HOME", "/home/x"), ("XDG_DATA_HOME", xdg)];
             let e = env(&vars);
             assert_eq!(
                 shown(data_dir_for(Os::Xdg, "playbooks", &e)).unwrap(),
-                "/home/x/.local/share/opendive/playbooks",
+                "/home/x/.local/share/deskmage/playbooks",
                 "{xdg:?}"
             );
         }

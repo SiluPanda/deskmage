@@ -1,4 +1,4 @@
-// opendive Swift bridge — audio.
+// deskmage Swift bridge — audio.
 //
 // One AVAudioEngine per voice stream. With voice processing on, the
 // microphone runs through Apple's VoiceProcessingIO unit (echo
@@ -49,7 +49,7 @@ private let flagCapture: UInt32 = 1 << 0
 private let flagVoiceProcessing: UInt32 = 1 << 1
 private let flagPlay: UInt32 = 1 << 2
 /// Let voice processing duck other apps as much as macOS does by default
-/// (otherwise opendive asks for the least ducking).
+/// (otherwise deskmage asks for the least ducking).
 private let flagDuckOthers: UInt32 = 1 << 3
 
 /// The clock of audio timestamps and of the input tap (`CLOCK_UPTIME_RAW`,
@@ -438,7 +438,7 @@ private final class VoiceStream: @unchecked Sendable {
 }
 
 private let audioStreams = Locked<(next: Int64, live: [Int64: VoiceStream])>((1, [:]))
-private let audioReconfigureQueue = DispatchQueue(label: "opendive.audio-reconfigure")
+private let audioReconfigureQueue = DispatchQueue(label: "deskmage.audio-reconfigure")
 
 /// Start a voice stream (flags: 1 capture the microphone, 2 voice
 /// processing, 4 play, 8 let voice processing duck other audio as much as
@@ -463,7 +463,7 @@ public func od_audio_start(
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized: break
         case .notDetermined:
-            return fail("permission", "Microphone: not granted yet (run `opendive voice` to be asked)")
+            return fail("permission", "Microphone: not granted yet (run `deskmage voice` to be asked)")
         default:
             return fail("permission", "Microphone: denied in System Settings › Privacy & Security › Microphone")
         }

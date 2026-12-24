@@ -1,4 +1,4 @@
-# opendive daemon protocol, v1.1
+# deskmage daemon protocol, v1.1
 
 The daemon is controlled over a local socket by an agent: a planner, an MCP bridge, a
 script. The agent observes the screen as a snapshot of elements, then sends micro-batches
@@ -12,9 +12,9 @@ and this document has a bug.
 
 ## Transport
 
-- **A Unix domain socket.** The default path is `$XDG_RUNTIME_DIR/opendive/daemon.sock`,
-  falling back to `$TMPDIR/opendive-<uid>/daemon.sock` and then
-  `/tmp/opendive-<uid>/daemon.sock` (a variable that is empty or not an absolute
+- **A Unix domain socket.** The default path is `$XDG_RUNTIME_DIR/deskmage/daemon.sock`,
+  falling back to `$TMPDIR/deskmage-<uid>/daemon.sock` and then
+  `/tmp/deskmage-<uid>/daemon.sock` (a variable that is empty or not an absolute
   path is skipped). Override it with `--socket`.
 - **One daemon per socket.** The daemon holds a lock on `<socket>.lock` while it
   runs; a second daemon for the same socket is refused.
@@ -35,7 +35,7 @@ Try it without touching the real desktop. This starts a daemon backed by a simul
 notes app:
 
 ```sh
-opendive daemon --sim --socket /path/to/private-dir/d.sock
+deskmage daemon --sim --socket /path/to/private-dir/d.sock
 ```
 
 ## Envelope
@@ -62,7 +62,7 @@ connection stays open so the client can retry.
 
 ```json
 → {"v":1,"id":2,"type":"hello","client":"my-agent","protocol":{"major":1,"minor":1}}
-← {"v":1,"id":2,"type":"welcome","server":"opendive","version":"0.1.0","protocol":{"major":1,"minor":1},"session":1}
+← {"v":1,"id":2,"type":"welcome","server":"deskmage","version":"0.1.0","protocol":{"major":1,"minor":1},"session":1}
 ```
 
 - **Majors must match.** Otherwise the reply is `unsupported_version` and the daemon
@@ -84,16 +84,16 @@ There is deliberately **no `approve` message**:
 
 - A Red-tier action asks a human, through the daemon's own confirmation gate: on a
   Mac, a review card on screen that only a physical click answers (a click carrying
-  opendive's synthetic-event tag is ignored).
+  deskmage's synthetic-event tag is ignored).
 - The client sees `confirm_pending` and `confirm_resolved` events but cannot answer
   them.
 - So an agent can never approve its own dangerous actions.
-- `opendive daemon --sim` has no human in the loop, so it denies every confirmation.
+- `deskmage daemon --sim` has no human in the loop, so it denies every confirmation.
 
 ### `observe` → `snapshot`
 
 ```json
-← {"v":1,"id":3,"type":"snapshot","snapshot":{"gen":1,"apps":[["sim",{"bundle_id":"dev.opendive.fixture.notes","name":"Notes Fixture","pid":4242,"window_title":"Notes — Groceries"}]],"elements":[{"ref":"s1:0","source":"sim","role":"window","label":"Notes","frame":{"x":100.0,"y":100.0,"w":800.0,"h":600.0},"enabled":true}, …]},"text":"…"}
+← {"v":1,"id":3,"type":"snapshot","snapshot":{"gen":1,"apps":[["sim",{"bundle_id":"dev.deskmage.fixture.notes","name":"Notes Fixture","pid":4242,"window_title":"Notes — Groceries"}]],"elements":[{"ref":"s1:0","source":"sim","role":"window","label":"Notes","frame":{"x":100.0,"y":100.0,"w":800.0,"h":600.0},"enabled":true}, …]},"text":"…"}
 ```
 
 - **`gen`** is the snapshot generation. It increases monotonically.
@@ -140,7 +140,7 @@ for itself with its `observe` action, and when it fails or diverges.
 ← {"v":1,"id":4,"type":"batch_result","result":{"id":"b1","status":"completed","steps":[…],"generation":1}}
 ```
 
-These transcripts were captured from `opendive daemon --sim`; elapsed times will vary.
+These transcripts were captured from `deskmage daemon --sim`; elapsed times will vary.
 
 **Concurrency**
 
@@ -244,7 +244,7 @@ step fails as `unsupported`.
 | `make_dir` | `path` | write |
 | `copy` | `from`, `to`, *`overwrite`* | read `from`, write `to` |
 | `move` | `from`, `to`, *`overwrite`* | write both |
-| `delete` | `path`: moved to `.opendive/trash`, never unlinked | delete |
+| `delete` | `path`: moved to `.deskmage/trash`, never unlinked | delete |
 | `replace_text` | `path` (a file or folder), *`glob`*, `find`, `replace`, *`regex`* (`$1` inserts a group) | write |
 | `rename_batch` | *`path`*, `glob`, `to`: a name template with `{name}`, `{stem}`, `{ext}`, `{n}`, `{n:03}` | write |
 | `csv_query` | `path`, *`select`*, *`filter`* (`column`, `op`, `value`), *`sort`* (`column`, *`desc`*), *`dedupe`*, *`limit`*, *`output`* | read; write `output` |
@@ -258,14 +258,14 @@ running it, not on what the model wrote:
 
 - **Green:** reading in the workspace.
 - **Yellow:** writing in the workspace. Before a file is overwritten, a copy goes to
-  `.opendive/undo`, and `undo` puts the daemon's last 50 calls back, newest first.
+  `.deskmage/undo`, and `undo` puts the daemon's last 50 calls back, newest first.
 - **Red** (a human approves on screen): deleting; any path outside the workspace (shown
   as its real location); credentials (`.ssh`, `.aws`, `.env`, `*.pem`, keychains, …),
   even to read; a repository's internals (`.git`); and every shell command, with more
   reasons when it asks for the network, when there is no sandbox, or when the shell
   analyzer finds something risky in it.
 
-Nothing is lost: a delete moves the file to `.opendive/trash`, and an outside file that is
+Nothing is lost: a delete moves the file to `.deskmage/trash`, and an outside file that is
 overwritten or moved over is copied there first (`previous_kept_in`). Tools that work on a
 whole folder (`search`, `replace_text`, `rename_batch`) leave credentials and a
 repository's internals alone, and say how many they skipped (`protected_skipped`): those
@@ -279,10 +279,10 @@ step as `tool` if they changed. A shell command runs under the system's sandbox:
 a seatbelt profile (`sandbox-exec`) that denies whatever it does not name, on Linux
 bubblewrap where it works. It can write only inside the workspace, cannot read the rest
 of the home folder, and has no network unless the call asks for it (and then it reaches
-addresses, not other local services' sockets). Opendive's own records in the workspace
-(`.opendive/`: undo copies, the trash) are out of its reach, so a tool that walks the
-whole workspace reports that folder (`grep -r --exclude-dir=.opendive` skips it); its
-temporary folder (`TMPDIR`) is `.opendive/tmp`. No service outside the sandbox acts for
+addresses, not other local services' sockets). Deskmage's own records in the workspace
+(`.deskmage/`: undo copies, the trash) are out of its reach, so a tool that walks the
+whole workspace reports that folder (`grep -r --exclude-dir=.deskmage` skips it); its
+temporary folder (`TMPDIR`) is `.deskmage/tmp`. No service outside the sandbox acts for
 it: on macOS only the directory (user and group names) answers it, not LaunchServices
 (`open`), Apple events (`osascript`), the preferences daemon, the keychain, the
 pasteboard, the screen, audio or Spotlight (and `ps` and `pgrep` do not work); on Linux
@@ -420,7 +420,7 @@ aim does, and it starts again from nothing on another screen.
 
 A target with a `vla_hint` and nothing that names it is found by the daemon's grounding
 model: a small vision model such as Deixis or Holo, run on this machine
-(`opendive daemon --grounder deixis-0.8b`, after `opendive models pull deixis-0.8b`) or
+(`deskmage daemon --grounder deixis-0.8b`, after `deskmage models pull deixis-0.8b`) or
 any OpenAI-compatible vision server (`--grounder-url`). It sees only the masked screen:
 secure fields are black before a model gets a pixel.
 

@@ -3,7 +3,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use opendive_core::geometry::NormPoint;
+use deskmage_core::geometry::NormPoint;
 use serde_json::Value;
 
 /// The prompt a grounding model was trained with. Each is kept character

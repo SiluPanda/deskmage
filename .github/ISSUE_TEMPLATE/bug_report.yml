@@ -1,11 +1,11 @@
 name: Bug Report
-description: Report a bug, crash, or platform issue in opendive
+description: Report a bug, crash, or platform issue in deskmage
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting a bug! For security vulnerabilities (firewall bypasses, privacy leaks, sandbox escapes), please use [GitHub Security Advisories](https://github.com/SiluPanda/opendive/security/advisories/new) instead of a public issue.
+        Thanks for reporting a bug! For security vulnerabilities (firewall bypasses, privacy leaks, sandbox escapes), please use [GitHub Security Advisories](https://github.com/SiluPanda/deskmage/security/advisories/new) instead of a public issue.
   - type: dropdown
     id: os
     attributes:
@@ -29,13 +29,13 @@ body:
     attributes:
       label: Steps to reproduce
       placeholder: |
-        1. Run `opendive ...`
+        1. Run `deskmage ...`
         2. ...
     validations:
       required: true
   - type: textarea
     id: doctor
     attributes:
-      label: Output of `opendive doctor`
-      description: "`opendive doctor` reports permissions, displays, browsers, and key sources only (never key values)."
+      label: Output of `deskmage doctor`
+      description: "`deskmage doctor` reports permissions, displays, browsers, and key sources only (never key values)."
       render: text

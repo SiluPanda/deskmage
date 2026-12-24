@@ -1,6 +1,6 @@
 [package]
-name = "opendive-mcp"
-description = "opendive Model Context Protocol support: a dual-era (2026-07-28 and 2025) stdio MCP server and client over a strict JSON-RPC 2.0 codec"
+name = "deskmage-mcp"
+description = "deskmage Model Context Protocol support: a dual-era (2026-07-28 and 2025) stdio MCP server and client over a strict JSON-RPC 2.0 codec"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

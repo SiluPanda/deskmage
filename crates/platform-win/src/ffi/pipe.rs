@@ -142,7 +142,7 @@ pub fn server_sid(pipe: &NamedPipeClient) -> io::Result<String> {
 /// Open the pipe `name`. When every instance is busy, Windows' own wait
 /// for one (on a thread of its own) decides when to try again.
 pub async fn open(name: &str) -> io::Result<NamedPipeClient> {
-    let busy = || io::Error::new(io::ErrorKind::TimedOut, "the opendive daemon is busy");
+    let busy = || io::Error::new(io::ErrorKind::TimedOut, "the deskmage daemon is busy");
     for _ in 0..8 {
         match ClientOptions::new()
             .security_qos_flags(SECURITY_ANONYMOUS)
@@ -152,7 +152,7 @@ pub async fn open(name: &str) -> io::Result<NamedPipeClient> {
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 let wide = HSTRING::from(name);
                 std::thread::Builder::new()
-                    .name("opendive-pipe-wait".into())
+                    .name("deskmage-pipe-wait".into())
                     .spawn(move || {
                         // SAFETY: a NUL-terminated name alive for the call.
                         let free = unsafe { WaitNamedPipeW(&wide, BUSY_WAIT_MS) }.as_bool();

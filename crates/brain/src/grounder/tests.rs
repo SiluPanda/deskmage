@@ -2,10 +2,10 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use opendive_core::geometry::{NormPoint, Rect};
-use opendive_core::ground::{GroundError, Grounder};
-use opendive_core::privacy::{MaskedFrame, PixelFormat, RawFrame, SecureFieldMask};
-use opendive_core::secret::Secret;
+use deskmage_core::geometry::{NormPoint, Rect};
+use deskmage_core::ground::{GroundError, Grounder};
+use deskmage_core::privacy::{MaskedFrame, PixelFormat, RawFrame, SecureFieldMask};
+use deskmage_core::secret::Secret;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -517,9 +517,9 @@ async fn a_pull_needs_the_disk_space_first_and_a_safe_source() {
 #[test]
 fn the_model_folder_is_the_users_application_support() {
     let d = ModelStore::default_dir().expect("HOME is set");
-    if std::env::var_os("OPENDIVE_MODELS").is_none() && cfg!(target_os = "macos") {
+    if std::env::var_os("DESKMAGE_MODELS").is_none() && cfg!(target_os = "macos") {
         assert!(
-            d.ends_with("Library/Application Support/OpenDive/models"),
+            d.ends_with("Library/Application Support/Deskmage/models"),
             "{d:?}"
         );
     }

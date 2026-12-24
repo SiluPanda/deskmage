@@ -1,4 +1,4 @@
-// opendive Swift bridge — shared plumbing for every module.
+// deskmage Swift bridge — shared plumbing for every module.
 //
 // Data crosses the boundary in two ways only:
 // * C scalars, and caller-owned buffers the caller sizes;
@@ -8,10 +8,10 @@
 import CoreGraphics
 import Foundation
 
-/// Tag carried in `eventSourceUserData` by every synthetic event opendive
-/// posts ("opendive" in ASCII). The physical-input tap uses it to tell our
+/// Tag carried in `eventSourceUserData` by every synthetic event deskmage
+/// posts ("deskmage" in ASCII). The physical-input tap uses it to tell our
 /// events from the human's.
-let odSyntheticTag: Int64 = 0x6F70_656E_6469_7665
+let odSyntheticTag: Int64 = 0x6465_736B_6D61_6765
 
 /// A value guarded by a lock, for state shared between the threads that
 /// call into the bridge (tokio workers, the tap thread, the AX run loop).

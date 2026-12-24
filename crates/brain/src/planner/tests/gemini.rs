@@ -1,6 +1,6 @@
 //! Gemini `streamGenerateContent`, against the mock.
 
-use opendive_core::secret::Secret;
+use deskmage_core::secret::Secret;
 
 use super::super::gemini::{GeminiPlanner, GeminiPlannerConfig};
 use super::*;

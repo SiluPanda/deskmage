@@ -23,15 +23,15 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures_util::future::join_all;
-use opendive_core::events::{ACTIVE_PAGE_CHANGED, EventRouter};
-use opendive_core::geometry::Point;
-use opendive_core::keys::KeyCombo;
-use opendive_core::platform::{
+use deskmage_core::events::{ACTIVE_PAGE_CHANGED, EventRouter};
+use deskmage_core::geometry::Point;
+use deskmage_core::keys::KeyCombo;
+use deskmage_core::platform::{
     ElementOp, LiveElement, ObserveScope, PlatformAccessibility, PlatformError, PlatformFuture,
     PlatformResult, StreamHandle,
 };
-use opendive_core::snapshot::{AppContext, NativeHandle, RawSnapshot};
+use deskmage_core::snapshot::{AppContext, NativeHandle, RawSnapshot};
+use futures_util::future::join_all;
 use serde_json::Value;
 
 use crate::access::CdpAccessibility;

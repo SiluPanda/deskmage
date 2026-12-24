@@ -49,7 +49,7 @@
   // Theme toggle (dark default / light toggle persisted in localStorage)
   const root = document.documentElement;
   const toggle = document.getElementById('theme-toggle');
-  const saved = localStorage.getItem('opendive-theme');
+  const saved = localStorage.getItem('deskmage-theme');
   if (saved === 'light' || saved === 'dark') {
     root.setAttribute('data-theme', saved);
   }
@@ -63,7 +63,7 @@
   toggle?.addEventListener('click', () => {
     const next = root.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
     root.setAttribute('data-theme', next);
-    localStorage.setItem('opendive-theme', next);
+    localStorage.setItem('deskmage-theme', next);
     updateIcon();
   });
 })();

@@ -1,4 +1,4 @@
-//! The overlay that opendive draws itself, on the platforms whose overlay
+//! The overlay that deskmage draws itself, on the platforms whose overlay
 //! is a plain transparent window (Linux, Windows): what is on it, where,
 //! and its pixels. macOS draws the same scene with Core Animation, and
 //! the layout here follows it: the mode pill, the agent's cursor,
@@ -158,7 +158,7 @@ impl Font {
         })
     }
 
-    /// The desktop's font, if it has one opendive knows.
+    /// The desktop's font, if it has one deskmage knows.
     pub fn system() -> Option<Font> {
         let (regular, bold) = Self::find(&Self::system_dirs())?;
         let bold = bold.and_then(|b| std::fs::read(b).ok());

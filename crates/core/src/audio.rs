@@ -263,7 +263,7 @@ pub fn playback(rate: u32, capacity: usize) -> (PlaybackWriter, PlaybackReader, 
     // wakes the async writer (the callback itself must not touch tokio).
     let weak: Weak<PlaybackShared> = Arc::downgrade(&shared);
     let pump = std::thread::Builder::new()
-        .name("opendive-playback-pump".into())
+        .name("deskmage-playback-pump".into())
         .spawn(move || {
             loop {
                 std::thread::park();

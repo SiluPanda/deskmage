@@ -3,14 +3,14 @@
 //! linked.
 //!
 //! Echo cancellation is the sound server's own `module-echo-cancel` (the
-//! WebRTC canceller). For a voice stream opendive loads it with a source
+//! WebRTC canceller). For a voice stream deskmage loads it with a source
 //! and a sink of its own, records from that source and plays into that
 //! sink, so the canceller hears exactly what is played and the user can
 //! talk over the agent. The module is unloaded when the stream stops.
 //! Nothing else is rerouted: the defaults stay as they were. Where the
 //! module cannot be loaded, the stream runs without it and says so.
 //!
-//! Playback is paced by the clock: opendive renders at most a little more
+//! Playback is paced by the clock: deskmage renders at most a little more
 //! than the server's buffer ahead of the speaker, so a flush (Esc, the
 //! user talking) is heard within that.
 
@@ -20,8 +20,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use opendive_core::audio::PlaybackReader;
-use opendive_core::platform::{
+use deskmage_core::audio::PlaybackReader;
+use deskmage_core::platform::{
     AudioConfig, AudioSink, AudioStream, AudioStreamInfo, MicAccess, PlatformAudio, PlatformError,
     PlatformResult, StreamHandle,
 };
@@ -65,8 +65,8 @@ pub fn latency_ms(frames: u32, rate: u32) -> u32 {
 /// The echo canceller's devices, named for this process.
 pub fn echo_cancel_names(pid: u32) -> (String, String) {
     (
-        format!("opendive_ec_source_{pid}"),
-        format!("opendive_ec_sink_{pid}"),
+        format!("deskmage_ec_source_{pid}"),
+        format!("deskmage_ec_sink_{pid}"),
     )
 }
 
@@ -96,7 +96,7 @@ fn stream_args(kind: &str, device: Option<&str>, rate: u32, latency: u32) -> Vec
         format!("--rate={rate}"),
         "--channels=1".into(),
         format!("--latency-msec={latency}"),
-        "--client-name=opendive".into(),
+        "--client-name=deskmage".into(),
     ];
     if let Some(d) = device {
         a.push(format!("--device={d}"));
@@ -256,7 +256,7 @@ fn capture_thread(
     mut sink: AudioSink,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
-        .name("opendive-mic".into())
+        .name("deskmage-mic".into())
         .spawn(move || {
             let mut buf = [0u8; 4096];
             let mut rest = Vec::new();
@@ -281,7 +281,7 @@ fn playback_thread(
     stop: Stop,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
-        .name("opendive-speaker".into())
+        .name("deskmage-speaker".into())
         .spawn(move || {
             let rate = reader.rate().max(1);
             // 10 ms a chunk; at most the buffer and one chunk ahead.
@@ -446,7 +446,7 @@ impl PlatformAudio for PulseAudio {
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 
-    use opendive_core::audio::playback;
+    use deskmage_core::audio::playback;
 
     use super::*;
 
@@ -460,7 +460,7 @@ mod tests {
     impl Fake {
         fn new(name: &str, load_fails: bool, muted: bool) -> Fake {
             let dir =
-                std::env::temp_dir().join(format!("opendive-audio-{name}-{}", std::process::id()));
+                std::env::temp_dir().join(format!("deskmage-audio-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let log = dir.join("log");
@@ -570,17 +570,17 @@ mod tests {
         let pid = std::process::id();
         let log = fake.log();
         assert!(log[0].starts_with(&format!(
-            "pactl load-module module-echo-cancel source_name=opendive_ec_source_{pid} sink_name=opendive_ec_sink_{pid} aec_method=webrtc"
+            "pactl load-module module-echo-cancel source_name=deskmage_ec_source_{pid} sink_name=deskmage_ec_sink_{pid} aec_method=webrtc"
         )), "{log:?}");
         assert!(
             log.iter().any(|l| l
                 .starts_with("parec --record --raw --format=float32le --rate=16000 --channels=1")
-                && l.ends_with(&format!("--device=opendive_ec_source_{pid}"))),
+                && l.ends_with(&format!("--device=deskmage_ec_source_{pid}"))),
             "{log:?}"
         );
         assert!(
             log.iter().any(|l| l.starts_with("pacat --playback")
-                && l.ends_with(&format!("--device=opendive_ec_sink_{pid}"))),
+                && l.ends_with(&format!("--device=deskmage_ec_sink_{pid}"))),
             "{log:?}"
         );
         assert_eq!(log.last().unwrap(), "pactl unload-module 42");

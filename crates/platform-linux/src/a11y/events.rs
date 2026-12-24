@@ -1,12 +1,12 @@
-//! AT-SPI events as opendive's notifications.
+//! AT-SPI events as deskmage's notifications.
 //!
 //! Toolkits send an event only once someone has registered for it with
-//! the registry (`RegisterEvent`), so these lists are both what opendive
+//! the registry (`RegisterEvent`), so these lists are both what deskmage
 //! asks for and what it listens to.
 
 use std::collections::HashMap;
 
-use opendive_core::events::AxNotification;
+use deskmage_core::events::AxNotification;
 use zbus::{OwnedObjectPath, OwnedVariant};
 
 /// Event classes registered: everything that changes what a snapshot
@@ -36,7 +36,7 @@ pub const INTERFACES: &[&str] = &[
 ];
 
 /// What an event (its signal interface, member, detail and first number)
-/// means to opendive. `None`: nothing a snapshot would show changed.
+/// means to deskmage. `None`: nothing a snapshot would show changed.
 pub fn notification(
     iface: &str,
     member: &str,
@@ -124,7 +124,7 @@ mod tests {
     const WINDOW: &str = "org.a11y.atspi.Event.Window";
 
     #[test]
-    fn focus_value_and_structure_map_to_opendives_notifications() {
+    fn focus_value_and_structure_map_to_deskmages_notifications() {
         use AxNotification::*;
         let cases = [
             (

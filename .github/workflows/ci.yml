@@ -10,7 +10,7 @@
 # - Linux and Windows: everything, and no test there needs a desktop. The
 #   Linux backend's tests talk to fake X and D-Bus servers. The Windows
 #   backend's are unit tests; here it also meets a real Windows, through
-#   `opendive doctor` and the daemon on a named pipe.
+#   `deskmage doctor` and the daemon on a named pipe.
 # - The CDP tests start a headless Chrome on a throwaway profile wherever one
 #   is installed (every hosted runner has one).
 name: CI
@@ -110,13 +110,13 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       - name: Lint the bench as the CLI builds it (no test kit)
-        run: cargo clippy -p opendive-bench --lib --no-default-features --locked -- -D warnings
+        run: cargo clippy -p deskmage-bench --lib --no-default-features --locked -- -D warnings
 
       - name: Lint the packaging scripts
         if: runner.os == 'Linux'
         run: shellcheck --severity=warning scripts/*.sh
 
-      # OPENDIVE_SIGN's hook, under PowerShell 7 and Windows PowerShell 5.1
+      # DESKMAGE_SIGN's hook, under PowerShell 7 and Windows PowerShell 5.1
       # (package-windows.ps1 runs under either): a path with $, ` and ' in it
       # reaches the signing command whole, and nothing in it runs.
       - name: Test the signing hook
@@ -130,9 +130,9 @@ jobs:
       - name: Test
         shell: bash
         env:
-          OPENDIVE_SKIP_DESKTOP_TESTS: ${{ (runner.os == 'macOS' && !inputs.desktop) && 'a hosted runner is a shared virtual Mac with no speaker; run the desktop tests on a Mac' || '' }}
+          DESKMAGE_SKIP_DESKTOP_TESTS: ${{ (runner.os == 'macOS' && !inputs.desktop) && 'a hosted runner is a shared virtual Mac with no speaker; run the desktop tests on a Mac' || '' }}
           # bubblewrap is installed above: its tests fail rather than skip.
-          OPENDIVE_REQUIRE_SANDBOX: ${{ runner.os == 'Linux' && '1' || '' }}
+          DESKMAGE_REQUIRE_SANDBOX: ${{ runner.os == 'Linux' && '1' || '' }}
         run: cargo test --workspace --locked --no-fail-fast
 
       - name: Say what did not run
@@ -141,7 +141,7 @@ jobs:
 
       - name: The demo, end to end
         shell: bash
-        run: cargo run --locked -q -p opendive-cli --bin opendive -- demo --no-input
+        run: cargo run --locked -q -p deskmage-cli --bin deskmage -- demo --no-input
 
   # The oldest Rust the workspace says it builds with (rust-version in
   # Cargo.toml), so that claim cannot drift.
@@ -184,13 +184,13 @@ jobs:
         include:
           - os: macos-latest
             files: |
-              target/package/OpenDive-*.dmg
+              target/package/Deskmage-*.dmg
           - os: ubuntu-latest
             files: |
-              target/package/opendive-*-linux-*.tar.gz
+              target/package/deskmage-*-linux-*.tar.gz
           - os: windows-latest
             files: |
-              target/package/opendive-*-windows-*.zip
+              target/package/deskmage-*-windows-*.zip
     steps:
       - name: Keep line endings as committed
         if: runner.os == 'Windows'
@@ -211,7 +211,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends desktop-file-utils
 
       # Ad-hoc signed: set DEVELOPER_ID and NOTARY_PROFILE (from secrets) to ship.
-      - name: OpenDive.app and the disk image
+      - name: Deskmage.app and the disk image
         if: runner.os == 'macOS'
         run: scripts/package-macos.sh
 
@@ -236,24 +236,24 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           mkdir "$RUNNER_TEMP/release"
-          cp target/package/OpenDive-*.dmg target/package/opendive-*.tar.gz "$RUNNER_TEMP/release/" 2>/dev/null || true
+          cp target/package/Deskmage-*.dmg target/package/deskmage-*.tar.gz "$RUNNER_TEMP/release/" 2>/dev/null || true
           cd "$RUNNER_TEMP/release"
           shasum -a 256 -- * > ../SHA256SUMS && mv ../SHA256SUMS .
-          export OPENDIVE_BASE_URL="file://$PWD"
-          export OPENDIVE_PREFIX="$RUNNER_TEMP/local" OPENDIVE_APPS="$RUNNER_TEMP/Applications"
+          export DESKMAGE_BASE_URL="file://$PWD"
+          export DESKMAGE_PREFIX="$RUNNER_TEMP/local" DESKMAGE_APPS="$RUNNER_TEMP/Applications"
           sh "$GITHUB_WORKSPACE/scripts/install.sh"
-          "$OPENDIVE_PREFIX/bin/opendive" demo --no-input
-          for f in OpenDive-* opendive-*; do [ ! -f "$f" ] || echo tampered >> "$f"; done
-          export OPENDIVE_PREFIX="$RUNNER_TEMP/bad" OPENDIVE_APPS="$RUNNER_TEMP/bad-apps"
+          "$DESKMAGE_PREFIX/bin/deskmage" demo --no-input
+          for f in Deskmage-* deskmage-*; do [ ! -f "$f" ] || echo tampered >> "$f"; done
+          export DESKMAGE_PREFIX="$RUNNER_TEMP/bad" DESKMAGE_APPS="$RUNNER_TEMP/bad-apps"
           if sh "$GITHUB_WORKSPACE/scripts/install.sh"; then
             echo "::error::the installer accepted a tampered package"
             exit 1
           fi
-          test ! -e "$RUNNER_TEMP/bad/bin/opendive"
+          test ! -e "$RUNNER_TEMP/bad/bin/deskmage"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: opendive-${{ runner.os }}
+          name: deskmage-${{ runner.os }}
           path: ${{ matrix.files }}
           if-no-files-found: error
 
@@ -295,6 +295,10 @@ jobs:
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" dist/* --clobber
           else
+            # The notes are this version's entry in the changelog.
+            awk -v v="${GITHUB_REF_NAME#v}" 'index($0, "## [" v "]") == 1 { p = 1; next }
+              /^## \[/ { p = 0 } p' CHANGELOG.md > notes.md
+            test -s notes.md
             gh release create "$GITHUB_REF_NAME" dist/* --verify-tag \
-              --title "opendive $GITHUB_REF_NAME" --generate-notes
+              --title "Deskmage $GITHUB_REF_NAME" --notes-file notes.md
           fi

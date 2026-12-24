@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use opendive_core::secret::Secret;
+use deskmage_core::secret::Secret;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 use reqwest::{Client, Response, Url};
 use serde_json::Value;

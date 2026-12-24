@@ -1,6 +1,6 @@
-//! # opendive-cdp
+//! # deskmage-cdp
 //!
-//! Browser fast path over the Chromium DevTools Protocol. opendive attaches
+//! Browser fast path over the Chromium DevTools Protocol. deskmage attaches
 //! only to a debugging endpoint the user opted into, and only on this
 //! machine.
 //!
@@ -14,7 +14,7 @@
 //! * [`browser`]: browser and flattened page sessions, and navigation
 //!   that waits for its own document's `load`.
 //! * [`access`]: a page's accessibility tree as a
-//!   [`PlatformAccessibility`](opendive_core::platform::PlatformAccessibility)
+//!   [`PlatformAccessibility`](deskmage_core::platform::PlatformAccessibility)
 //!   backend. Its actions are trusted, hit-tested and run in the
 //!   background, and password values are never read.
 //! * [`tabs`]: a whole browser as one backend that follows the tab the

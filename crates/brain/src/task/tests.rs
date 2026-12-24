@@ -1,8 +1,8 @@
 //! The task loop's pieces that need no engine. The loop itself runs on
 //! the simulated desktop in `crates/bench/tests/task.rs`.
 
-use opendive_core::playbook::{FORMAT, Param, PlayStep, Stats};
-use opendive_core::runner::StepError;
+use deskmage_core::playbook::{FORMAT, Param, PlayStep, Stats};
+use deskmage_core::runner::StepError;
 
 use super::*;
 use crate::stream::parse_plan;
@@ -52,7 +52,7 @@ fn a_plan_can_claim_the_task_with_its_last_line() {
 }
 
 fn snapshot(text: &str) -> Snapshot {
-    use opendive_core::snapshot::{AppContext, ElementSource};
+    use deskmage_core::snapshot::{AppContext, ElementSource};
     Snapshot {
         generation: 7,
         apps: vec![(

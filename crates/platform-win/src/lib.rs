@@ -1,4 +1,4 @@
-//! # opendive-platform-win
+//! # deskmage-platform-win
 //!
 //! The Windows backend, behind the same core traits as macOS and Linux:
 //!
@@ -13,7 +13,7 @@
 //! | `SecretStore` | Credential Manager, read only ([`cred`]) |
 //! | the daemon's socket | a named pipe only the user may open |
 //!
-//! opendive runs per-monitor DPI aware, so every coordinate is in physical
+//! deskmage runs per-monitor DPI aware, so every coordinate is in physical
 //! pixels of the virtual desktop ([`screen`]).
 //!
 //! `unsafe` code lives only in the `ffi` modules, each use with the reason
@@ -47,7 +47,7 @@ pub use ffi::audio::WasapiAudio;
 pub use ffi::capture::{WinCapture, displays};
 #[cfg(windows)]
 pub use ffi::cred::CredentialManager;
-/// What `opendive doctor` checks, read from this machine.
+/// What `deskmage doctor` checks, read from this machine.
 #[cfg(windows)]
 pub use ffi::gather;
 #[cfg(windows)]

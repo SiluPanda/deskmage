@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use opendive_core::secret::Secret;
+use deskmage_core::secret::Secret;
 use serde_json::{Value, json};
 
 use super::http::{self, Http, Timeouts};

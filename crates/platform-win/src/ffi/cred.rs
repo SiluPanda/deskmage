@@ -2,8 +2,8 @@
 
 #![allow(unsafe_code)]
 
-use opendive_core::platform::{PlatformError, PlatformResult};
-use opendive_core::secret::{Secret, SecretStore};
+use deskmage_core::platform::{PlatformError, PlatformResult};
+use deskmage_core::secret::{Secret, SecretStore};
 use windows::Win32::Foundation::ERROR_NOT_FOUND;
 use windows::Win32::Security::Credentials::{CRED_TYPE_GENERIC, CREDENTIALW, CredFree, CredReadW};
 use windows::core::HSTRING;

@@ -289,12 +289,12 @@ async fn nothing_leaves_the_workspace_unseen_and_links_cannot_smuggle_a_path_out
     }
     // The reserved folder is not the tools' to touch.
     let e = w
-        .run(json!({"name": "write_file", "path": ".opendive/undo/1/x", "text": "x"}))
+        .run(json!({"name": "write_file", "path": ".deskmage/undo/1/x", "text": "x"}))
         .await
         .unwrap_err();
-    assert!(e.to_string().contains("opendive keeps for itself"), "{e}");
+    assert!(e.to_string().contains("deskmage keeps for itself"), "{e}");
     let listed = w.run(json!({"name": "list_dir"})).await.unwrap();
-    assert!(!listed.to_string().contains(".opendive"));
+    assert!(!listed.to_string().contains(".deskmage"));
     // Links are never followed while walking a folder.
     let all = w
         .run(json!({"name": "search", "pattern": "secret"}))
@@ -330,7 +330,7 @@ async fn a_link_to_nothing_is_not_written_through() {
     for (link, target) in [
         ("hook.txt", ".git/hooks/pre-commit"),
         ("env.txt", ".env"),
-        ("kept.txt", ".opendive/planted"),
+        ("kept.txt", ".deskmage/planted"),
         ("dir", ".git/info"),
     ] {
         if !test_symlink(target, w.root.join(link)) {
@@ -349,7 +349,7 @@ async fn a_link_to_nothing_is_not_written_through() {
     }
     assert!(!w.exists(".git/hooks/pre-commit"));
     assert!(!w.exists(".env"));
-    assert!(!w.exists(".opendive/planted"));
+    assert!(!w.exists(".deskmage/planted"));
     assert!(!w.exists(".git/info"));
 }
 
@@ -375,7 +375,7 @@ async fn protected_names_match_in_every_spelling_the_file_system_takes() {
             "{path:?}"
         );
     }
-    for path in [".OpenDive/x", ".OPENDIVE", ".opendive./x"] {
+    for path in [".Deskmage/x", ".DESKMAGE", ".deskmage./x"] {
         let e = tier_of(&w, write(path)).await.unwrap_err();
         assert!(
             matches!(&e, ToolError::Path(m) if m.contains("keeps for itself")),
@@ -400,7 +400,7 @@ async fn a_batch_rename_is_judged_on_the_names_it_gives() {
         let v = Firewall::default().classify_tool(&facts);
         assert_eq!(v.tier, RiskTier::Red, "{to}: {v:?}");
     }
-    for to in [".opendive", ".OpenDive"] {
+    for to in [".deskmage", ".Deskmage"] {
         let e = tier_of(&w, rename(to)).await.unwrap_err();
         assert!(
             matches!(&e, ToolError::Path(m) if m.contains("keeps for itself")),
@@ -461,7 +461,7 @@ async fn copies_moves_deletes_and_replacements_can_all_be_undone() {
         .await
         .unwrap();
     assert!(!w.exists("a.txt"));
-    assert!(w.exists(".opendive/trash"), "deleted files are kept");
+    assert!(w.exists(".deskmage/trash"), "deleted files are kept");
     w.write("src/x.rs", "let total = 1; // total\n");
     w.write("src/y.rs", "no match here\n");
     let r = w
@@ -650,8 +650,8 @@ mod sandboxed_shell {
             // Set where bubblewrap is installed (CI): a sandbox that does
             // not start there fails the tests instead of skipping them.
             assert!(
-                std::env::var_os("OPENDIVE_REQUIRE_SANDBOX").is_none_or(|v| v.is_empty()),
-                "OPENDIVE_REQUIRE_SANDBOX is set, but bubblewrap does not work here"
+                std::env::var_os("DESKMAGE_REQUIRE_SANDBOX").is_none_or(|v| v.is_empty()),
+                "DESKMAGE_REQUIRE_SANDBOX is set, but bubblewrap does not work here"
             );
             eprintln!("skipped: no working bubblewrap on this system");
             None
@@ -694,12 +694,12 @@ mod sandboxed_shell {
         assert_eq!(w.read("made.txt"), "made");
     }
 
-    /// Opendive's own records in the workspace (undo copies, the trash)
+    /// Deskmage's own records in the workspace (undo copies, the trash)
     /// are out of a command's reach: it can neither read them nor change
     /// them, so an undo still puts back what was there. Its temporary
     /// folder there is its own.
     #[tokio::test]
-    async fn opendives_own_records_are_out_of_a_commands_reach() {
+    async fn deskmages_own_records_are_out_of_a_commands_reach() {
         let Some(w) = sandboxed() else { return };
         w.write("notes.txt", "the first draft");
         w.run(json!({"name": "write_file", "path": "notes.txt", "text": "v2", "overwrite": true}))
@@ -709,12 +709,12 @@ mod sandboxed_shell {
         let rel = kept.strip_prefix(&w.root).unwrap().display().to_string();
         for cmd in [
             format!("cat '{rel}'"),
-            "ls -R .opendive/undo".to_string(),
+            "ls -R .deskmage/undo".to_string(),
             format!("echo forged > '{rel}'"),
             format!("ln '{rel}' linked.txt"),
             format!("cp '{rel}' copied.txt"),
             format!("mv '{rel}' moved.txt"),
-            "rm -rf .opendive/undo".to_string(),
+            "rm -rf .deskmage/undo".to_string(),
         ] {
             let out = w.run(shell(&cmd)).await.unwrap();
             let seen = format!("{}{}", out["stdout"], out["stderr"]);
@@ -798,7 +798,7 @@ mod sandboxed_shell {
             eprintln!("note: no app is in front here, so the LaunchServices check proves little");
         }
         // The preferences daemon writes outside the workspace.
-        let domain = format!("dev.opendive.sandbox-probe.{}", std::process::id());
+        let domain = format!("dev.deskmage.sandbox-probe.{}", std::process::id());
         let out = w
             .run(shell(&format!(
                 "/usr/bin/defaults write {domain} k -string v"
@@ -895,7 +895,7 @@ mod sandboxed_shell {
             .unwrap();
         assert_ne!(out["exit_code"], 0);
         assert!(!out["stdout"].as_str().unwrap().contains("the secret"));
-        // A clean environment: nothing from opendive's own.
+        // A clean environment: nothing from deskmage's own.
         let env = w.run(shell("env")).await.unwrap();
         let allowed = [
             "PATH",
@@ -1371,7 +1371,7 @@ async fn nothing_outside_is_overwritten_without_a_copy_in_the_trash() {
         .unwrap();
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), "the new one");
     let kept = out["previous_kept_in"].as_str().unwrap();
-    assert!(kept.starts_with(".opendive/trash/"), "{kept}");
+    assert!(kept.starts_with(".deskmage/trash/"), "{kept}");
     assert_eq!(w.read(kept), "the original");
     // A move over an outside file puts the old one in the trash too.
     w.write("newer.txt", "the newer one");
@@ -1420,7 +1420,7 @@ async fn undo_copies_go_once_they_cannot_be_used() {
             .await
             .unwrap();
     }
-    let undo = w.root.join(".opendive/undo");
+    let undo = w.root.join(".deskmage/undo");
     let kept = std::fs::read_dir(&undo).unwrap().count();
     assert_eq!(kept, MAX_UNDO, "one folder per undoable call");
     assert!(

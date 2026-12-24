@@ -1,4 +1,4 @@
-//! `opendive daemon`: serve the NDJSON protocol on a Unix socket.
+//! `deskmage daemon`: serve the NDJSON protocol on a Unix socket.
 //!
 //! Only the user running the daemon may connect. That is enforced three
 //! ways:
@@ -25,8 +25,8 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt,
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use opendive_core::protocol::serve_connection;
-use opendive_core::runner::Engine;
+use deskmage_core::protocol::serve_connection;
+use deskmage_core::runner::Engine;
 use tokio::net::{UnixListener, UnixStream};
 
 use crate::retry::Retry;
@@ -34,8 +34,8 @@ use crate::retry::Retry;
 /// The most sessions served at once.
 pub const MAX_SESSIONS: usize = 64;
 
-/// `$XDG_RUNTIME_DIR/opendive/daemon.sock`, else
-/// `opendive-<uid>/daemon.sock` under `$TMPDIR`, else under `/tmp`.
+/// `$XDG_RUNTIME_DIR/deskmage/daemon.sock`, else
+/// `deskmage-<uid>/daemon.sock` under `$TMPDIR`, else under `/tmp`.
 pub fn default_socket_path() -> PathBuf {
     socket_path_in(
         std::env::var_os("XDG_RUNTIME_DIR"),
@@ -53,10 +53,10 @@ pub fn default_socket_path() -> PathBuf {
 fn socket_path_in(runtime: Option<OsString>, tmp: Option<OsString>, uid: u32) -> PathBuf {
     let usable = |v: Option<OsString>| v.map(PathBuf::from).filter(|p| p.is_absolute());
     match usable(runtime) {
-        Some(dir) => dir.join("opendive"),
+        Some(dir) => dir.join("deskmage"),
         None => usable(tmp)
             .unwrap_or_else(|| PathBuf::from("/tmp"))
-            .join(format!("opendive-{uid}")),
+            .join(format!("deskmage-{uid}")),
     }
     .join("daemon.sock")
 }
@@ -236,7 +236,7 @@ async fn serve_from(
                         let (wait, say) = retry.failed();
                         if say {
                             eprintln!(
-                                "opendive daemon: accept failed ({} in a row): {e}",
+                                "deskmage daemon: accept failed ({} in a row): {e}",
                                 retry.failures()
                             );
                         }
@@ -252,11 +252,11 @@ async fn serve_from(
                 match stream.peer_cred() {
                     Ok(c) if peer_allowed(c.uid(), owner) => {}
                     Ok(c) => {
-                        eprintln!("opendive daemon: refused a connection from uid {}", c.uid());
+                        eprintln!("deskmage daemon: refused a connection from uid {}", c.uid());
                         continue;
                     }
                     Err(e) => {
-                        eprintln!("opendive daemon: refused a connection without peer credentials: {e}");
+                        eprintln!("deskmage daemon: refused a connection without peer credentials: {e}");
                         continue;
                     }
                 }
@@ -266,7 +266,7 @@ async fn serve_from(
                 let eng = engine.clone();
                 sessions.spawn(async move {
                     if let Err(e) = serve_connection(eng, r, w, id).await {
-                        eprintln!("opendive daemon: session {id}: {e}");
+                        eprintln!("deskmage daemon: session {id}: {e}");
                     }
                 });
             }
@@ -367,13 +367,13 @@ mod tests {
         };
         assert_eq!(
             at(Some("/run/user/501"), Some("/tmp")),
-            Path::new("/run/user/501/opendive/daemon.sock")
+            Path::new("/run/user/501/deskmage/daemon.sock")
         );
         assert_eq!(
             at(None, Some("/var/folders/x/T/")),
-            Path::new("/var/folders/x/T/opendive-501/daemon.sock")
+            Path::new("/var/folders/x/T/deskmage-501/daemon.sock")
         );
-        assert_eq!(at(None, None), Path::new("/tmp/opendive-501/daemon.sock"));
+        assert_eq!(at(None, None), Path::new("/tmp/deskmage-501/daemon.sock"));
         // Empty or relative: skipped.
         for (runtime, tmp) in [
             (Some(""), None),
@@ -382,13 +382,13 @@ mod tests {
         ] {
             assert_eq!(
                 at(runtime, tmp),
-                Path::new("/tmp/opendive-501/daemon.sock"),
+                Path::new("/tmp/deskmage-501/daemon.sock"),
                 "{runtime:?} {tmp:?}"
             );
         }
         assert_eq!(
             at(Some(""), Some("/var/tmp")),
-            Path::new("/var/tmp/opendive-501/daemon.sock")
+            Path::new("/var/tmp/deskmage-501/daemon.sock")
         );
         // In a shared directory, each user has their own.
         assert_ne!(
@@ -483,7 +483,7 @@ mod tests {
         tokio::sync::oneshot::Sender<()>,
         tokio::task::JoinHandle<io::Result<()>>,
     ) {
-        let rig = opendive_bench::rig::Rig::basic(opendive_bench::sim::SimConfig::default());
+        let rig = deskmage_bench::rig::Rig::basic(deskmage_bench::sim::SimConfig::default());
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let fake = fake.clone();
         let server = tokio::spawn(async move {

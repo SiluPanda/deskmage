@@ -29,8 +29,8 @@
 //! seatbelt profile on macOS ([`Sandbox`]).
 //!
 //! Yellow writes keep an undo record. Overwritten files are copied to
-//! `.opendive/undo/` first, and deleted files are moved to
-//! `.opendive/trash/` rather than erased. The `undo` tool puts back the
+//! `.deskmage/undo/` first, and deleted files are moved to
+//! `.deskmage/trash/` rather than erased. The `undo` tool puts back the
 //! last call's changes.
 //!
 //! What a tool returns goes to a model, so secrets in it (API keys,

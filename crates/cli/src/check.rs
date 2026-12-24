@@ -1,12 +1,12 @@
-//! `opendive check`: validate a batch or a streamed plan without running it.
+//! `deskmage check`: validate a batch or a streamed plan without running it.
 //!
 //! The input is either a batch object (`{"mode": …, "actions": […]}`) or
 //! planner output in any layout the streaming parser accepts (NDJSON, a
 //! JSON array, fenced, with prose). Both are validated exactly as the
 //! daemon would validate them.
 
-use opendive_brain::stream::{PlanEvent, PlanParser};
-use opendive_core::action::{Batch, ExecMode};
+use deskmage_brain::stream::{PlanEvent, PlanParser};
+use deskmage_core::action::{Batch, ExecMode};
 use serde_json::Value;
 
 use crate::mode_name;

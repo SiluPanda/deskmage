@@ -6,16 +6,16 @@
 //! AppKit needs the process's main thread: call [`run_main_loop`] there
 //! (it returns after [`quit`]) and drive the overlay from any other thread.
 //! Review decisions reach [`PlatformOverlay::on_review`] only from clicks
-//! without opendive's synthetic tag, on a card that has been visible for a
-//! short dwell; [`opendive_core::gate::OverlayGate`] turns them into
+//! without deskmage's synthetic tag, on a card that has been visible for a
+//! short dwell; [`deskmage_core::gate::OverlayGate`] turns them into
 //! approvals.
 
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use opendive_core::geometry::Rect;
-use opendive_core::platform::{
+use deskmage_core::geometry::Rect;
+use deskmage_core::platform::{
     OverlayCommand, PlatformError, PlatformOverlay, PlatformResult, ReviewDecision, ReviewHandler,
 };
 
@@ -31,7 +31,7 @@ pub enum OverlayEvent {
     ReviewShown(u64),
     /// …and, after its dwell, accepts decisions.
     ReviewArmed(u64),
-    /// A click carrying opendive's synthetic tag hit the card and was ignored.
+    /// A click carrying deskmage's synthetic tag hit the card and was ignored.
     SyntheticClickRejected(u64),
     /// Text submitted from the command bar.
     Command(String),
@@ -227,7 +227,7 @@ pub fn quit() {
 
 /// Test support: click the review card's Continue (`continue_ = true`) or
 /// Cancel button with real CGEvents posted to this process, tagged as
-/// opendive's own input or not. False if no card is shown.
+/// deskmage's own input or not. False if no card is shown.
 #[doc(hidden)]
 pub fn test_click_review(continue_: bool, tagged: bool) -> bool {
     ffi::overlay_test_click(if continue_ { 0 } else { 1 }, tagged)

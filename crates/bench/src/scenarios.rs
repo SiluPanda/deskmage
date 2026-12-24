@@ -10,15 +10,15 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use opendive_brain::instant::{Grammar, KeyStyle, Route, Tier0};
-use opendive_core::action::{Action, Batch, Condition, ExecMode, Target};
-use opendive_core::endpoint::{Endpointer, EndpointerConfig, NaiveEnergyVad};
-use opendive_core::frame::BusyConfig;
-use opendive_core::gate::DenyAllGate;
-use opendive_core::keys::{Key, KeyCombo, Modifier, NamedKey};
-use opendive_core::runner::{BatchStatus, EngineConfig};
-use opendive_core::sovereignty::{AbortCause, RawInputEvent, RawInputKind, SovereigntySignal};
-use opendive_core::telemetry::{Clock, ClockRecord, TurnClocks};
+use deskmage_brain::instant::{Grammar, KeyStyle, Route, Tier0};
+use deskmage_core::action::{Action, Batch, Condition, ExecMode, Target};
+use deskmage_core::endpoint::{Endpointer, EndpointerConfig, NaiveEnergyVad};
+use deskmage_core::frame::BusyConfig;
+use deskmage_core::gate::DenyAllGate;
+use deskmage_core::keys::{Key, KeyCombo, Modifier, NamedKey};
+use deskmage_core::runner::{BatchStatus, EngineConfig};
+use deskmage_core::sovereignty::{AbortCause, RawInputEvent, RawInputKind, SovereigntySignal};
+use deskmage_core::telemetry::{Clock, ClockRecord, TurnClocks};
 use serde::Serialize;
 use tokio::time::Instant;
 
@@ -382,7 +382,7 @@ pub struct SpokenTurn {
 }
 
 /// One turn of the voice scenario `name`, as the report runs it with
-/// opendive's endpointer: the synthetic speech, the end of the turn, and
+/// deskmage's endpointer: the synthetic speech, the end of the turn, and
 /// the command's batch on a fresh simulated desktop. `None` if no scenario
 /// has that name.
 pub async fn spoken_turn(name: &str, cfg: &BenchConfig, sim: &SimConfig) -> Option<SpokenTurn> {
@@ -411,11 +411,11 @@ async fn voice_scenario(
         true,
     );
     const TIMED: (&str, VadKind, bool) = (
-        "opendive, transcript with word timings",
+        "deskmage, transcript with word timings",
         VadKind::OursTimed,
         true,
     );
-    let mut runs: Vec<(&str, VadKind, bool)> = vec![("opendive", VadKind::Ours, true)];
+    let mut runs: Vec<(&str, VadKind, bool)> = vec![("deskmage", VadKind::Ours, true)];
     match spec.name {
         "fan_endpointing" | "cough_endpointing" => runs.push(NAIVE),
         // Word timings must not cut "search" from "for trip ideas".
@@ -507,7 +507,7 @@ async fn kill_switch_run(run: u32, sim_cfg: &SimConfig) -> ClockRecord {
     let abort = t0.elapsed();
     let drag_moves_after = rig.sim.log()[posted_after..]
         .iter()
-        .filter(|l| matches!(l, SimLog::Mouse(m) if !matches!(m.kind, opendive_core::platform::MouseEventKind::Up(_))))
+        .filter(|l| matches!(l, SimLog::Mouse(m) if !matches!(m.kind, deskmage_core::platform::MouseEventKind::Up(_))))
         .count();
     let latched_reject = matches!(
         rig.engine
@@ -759,7 +759,7 @@ pub async fn run_all(cfg: &BenchConfig, sim_cfg: &SimConfig) -> Vec<ScenarioRepo
     out.push(ScenarioReport {
         name: "kill_switch".into(),
         description: "Simulated physical Esc×2 — fed to the same watchdog entry point the CGEventTap callback uses — during a drive-mode drag holding Option and the left button".into(),
-        variants: vec![Variant { name: "opendive".into(), records: ks }],
+        variants: vec![Variant { name: "deskmage".into(), records: ks }],
     });
     let mut mb = Vec::new();
     for run in 0..cfg.runs {
@@ -768,7 +768,7 @@ pub async fn run_all(cfg: &BenchConfig, sim_cfg: &SimConfig) -> Vec<ScenarioRepo
     out.push(ScenarioReport {
         name: "micro_batch".into(),
         description: "The PLAN.md 4-step batch (focus_or_click by ref, type, Return, wait_for ax_changed | frame_diff_pct)".into(),
-        variants: vec![Variant { name: "opendive".into(), records: mb }],
+        variants: vec![Variant { name: "deskmage".into(), records: mb }],
     });
     out
 }

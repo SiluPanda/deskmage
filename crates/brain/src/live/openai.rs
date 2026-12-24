@@ -6,7 +6,7 @@
 //!   seams between chunks.
 //! * **Turns.** By default the service's voice detection ends turns,
 //!   starts replies, and cuts a reply short when the user speaks.
-//!   [`TurnDetection::Client`] leaves that to opendive's endpointer, as
+//!   [`TurnDetection::Client`] leaves that to deskmage's endpointer, as
 //!   `ActivityStart` / `ActivityEnd`.
 //! * **Seeing the screen.** The Realtime API has no video stream. The
 //!   latest frame is kept, and when the user starts speaking (or types),
@@ -27,9 +27,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use deskmage_core::audio::{Resampler, f32_to_pcm16le};
+use deskmage_core::secret::Secret;
 use futures_util::{SinkExt, StreamExt};
-use opendive_core::audio::{Resampler, f32_to_pcm16le};
-use opendive_core::secret::Secret;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
@@ -44,7 +44,7 @@ use crate::planner::http::Redact;
 pub const DEFAULT_URL: &str = "wss://api.openai.com/v1/realtime";
 pub const DEFAULT_MODEL: &str = "gpt-realtime-2.1";
 /// The audio rate the service takes and sends.
-pub const WIRE_RATE: u32 = opendive_core::audio::OPENAI_INPUT_RATE;
+pub const WIRE_RATE: u32 = deskmage_core::audio::OPENAI_INPUT_RATE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Eagerness {

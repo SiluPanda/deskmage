@@ -1,9 +1,9 @@
-//! `opendive daemon` on Windows: the NDJSON protocol on a named pipe.
+//! `deskmage daemon` on Windows: the NDJSON protocol on a named pipe.
 //!
 //! Only the user running the daemon may connect. That is enforced three
 //! ways:
 //!
-//! 1. The pipe is named for the user (`\\.\pipe\opendive-<SID>`) and its
+//! 1. The pipe is named for the user (`\\.\pipe\deskmage-<SID>`) and its
 //!    first instance must be new: a pipe of that name made first by anyone
 //!    else stops the daemon rather than being shared. That first instance
 //!    is kept, disconnected (no client can open it), for as long as the
@@ -23,9 +23,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use opendive_core::protocol::serve_connection;
-use opendive_core::runner::Engine;
-use opendive_platform_win::pipe;
+use deskmage_core::protocol::serve_connection;
+use deskmage_core::runner::Engine;
+use deskmage_platform_win::pipe;
 use tokio::net::windows::named_pipe::NamedPipeServer;
 
 use crate::retry::Retry;
@@ -35,10 +35,10 @@ pub const MAX_SESSIONS: usize = 64;
 
 /// The pipe's name for the user with this SID.
 pub fn pipe_name(sid: &str) -> String {
-    format!(r"\\.\pipe\opendive-{sid}")
+    format!(r"\\.\pipe\deskmage-{sid}")
 }
 
-/// `\\.\pipe\opendive-<SID>`: this user's pipe.
+/// `\\.\pipe\deskmage-<SID>`: this user's pipe.
 pub fn default_socket_path() -> PathBuf {
     PathBuf::from(pipe_name(
         &pipe::user_sid().unwrap_or_else(|_| "unknown-user".into()),
@@ -138,7 +138,7 @@ async fn serve_capped(
                     let (wait, say) = retry.failed();
                     if say {
                         eprintln!(
-                            "opendive daemon: the pipe's next instance cannot be made ({} in a row): {e}",
+                            "deskmage daemon: the pipe's next instance cannot be made ({} in a row): {e}",
                             retry.failures()
                         );
                     }
@@ -161,17 +161,17 @@ async fn serve_capped(
                     continue;
                 };
                 if let Err(e) = connected {
-                    eprintln!("opendive daemon: a connection failed: {e}");
+                    eprintln!("deskmage daemon: a connection failed: {e}");
                     continue;
                 }
                 match pipe::client_sid(&stream) {
                     Ok(sid) if peer_allowed(&sid, &owner) => {}
                     Ok(sid) => {
-                        eprintln!("opendive daemon: refused a connection from {sid}");
+                        eprintln!("deskmage daemon: refused a connection from {sid}");
                         continue;
                     }
                     Err(e) => {
-                        eprintln!("opendive daemon: refused a connection it could not identify: {e}");
+                        eprintln!("deskmage daemon: refused a connection it could not identify: {e}");
                         continue;
                     }
                 }
@@ -181,7 +181,7 @@ async fn serve_capped(
                 let eng = engine.clone();
                 sessions.spawn(async move {
                     if let Err(e) = serve_connection(eng, r, w, id).await {
-                        eprintln!("opendive daemon: session {id}: {e}");
+                        eprintln!("deskmage daemon: session {id}: {e}");
                     }
                 });
             }
@@ -203,7 +203,7 @@ mod tests {
     #[test]
     fn the_pipe_is_the_users_own() {
         let name = pipe_name("S-1-5-21-1-2-3-1001");
-        assert_eq!(name, r"\\.\pipe\opendive-S-1-5-21-1-2-3-1001");
+        assert_eq!(name, r"\\.\pipe\deskmage-S-1-5-21-1-2-3-1001");
         assert!(pipe_path(Path::new(&name)).is_ok());
         assert!(pipe_path(Path::new(r"C:\Users\u\daemon.sock")).is_err());
         assert!(peer_allowed("S-1-5-21-1", "S-1-5-21-1"));
@@ -212,7 +212,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_one_daemon_holds_the_pipe() {
-        let name = format!(r"\\.\pipe\opendive-test-{}", std::process::id());
+        let name = format!(r"\\.\pipe\deskmage-test-{}", std::process::id());
         let (listener, owner) = bind(Path::new(&name)).await.unwrap();
         assert_eq!(owner, pipe::user_sid().unwrap());
         assert_eq!(
@@ -267,14 +267,14 @@ mod tests {
     }
 
     fn engine() -> Arc<Engine> {
-        opendive_bench::rig::Rig::basic(opendive_bench::sim::SimConfig::default())
+        deskmage_bench::rig::Rig::basic(deskmage_bench::sim::SimConfig::default())
             .engine
             .clone()
     }
 
     #[tokio::test]
     async fn a_pipe_instance_that_cannot_be_made_stops_nothing() {
-        let name = format!(r"\\.\pipe\opendive-test-next-{}", std::process::id());
+        let name = format!(r"\\.\pipe\deskmage-test-next-{}", std::process::id());
         let (mut listener, owner) = bind(Path::new(&name)).await.unwrap();
         // Every instance after the first fails to be made: its DACL names
         // no SID.
@@ -296,7 +296,7 @@ mod tests {
     /// to be made, leaves the pipe's name held all the same.
     #[tokio::test]
     async fn the_pipe_stays_the_daemons_while_no_instance_serves() {
-        let name = format!(r"\\.\pipe\opendive-test-held-{}", std::process::id());
+        let name = format!(r"\\.\pipe\deskmage-test-held-{}", std::process::id());
         let (mut listener, _) = bind(Path::new(&name)).await.unwrap();
         // No instance after the first can be made, and every client is
         // refused (it is not SYSTEM).
@@ -323,7 +323,7 @@ mod tests {
     async fn the_bridge_does_not_let_the_server_act_as_it() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let name = format!(r"\\.\pipe\opendive-test-anon-{}", std::process::id());
+        let name = format!(r"\\.\pipe\deskmage-test-anon-{}", std::process::id());
         let sid = pipe::user_sid().unwrap();
         let server = pipe::create(&name, &sid, true).unwrap();
         let mut client = pipe::open(&name).await.unwrap();
@@ -335,7 +335,7 @@ mod tests {
         server.read_exact(&mut one).await.unwrap();
         assert!(!pipe::client_identifiable(&server).unwrap());
         // As opened without asking for anonymity, it would be known.
-        let known = format!(r"\\.\pipe\opendive-test-known-{}", std::process::id());
+        let known = format!(r"\\.\pipe\deskmage-test-known-{}", std::process::id());
         let mut server = pipe::create(&known, &sid, true).unwrap();
         let mut client = tokio::net::windows::named_pipe::ClientOptions::new()
             .open(&known)
@@ -348,7 +348,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn past_the_most_sessions_a_client_waits_for_one_to_end() {
-        let name = format!(r"\\.\pipe\opendive-test-most-{}", std::process::id());
+        let name = format!(r"\\.\pipe\deskmage-test-most-{}", std::process::id());
         let (listener, owner) = bind(Path::new(&name)).await.unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(serve_capped(

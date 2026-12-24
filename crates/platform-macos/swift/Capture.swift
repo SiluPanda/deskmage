@@ -101,7 +101,7 @@ private final class FrameOutput: NSObject, SCStreamOutput, SCStreamDelegate, @un
     // Written once before the stream starts, then read on `queue` only.
     let callback: FrameCallback
     let ctx: UInt
-    let queue = DispatchQueue(label: "dev.opendive.capture", qos: .userInteractive)
+    let queue = DispatchQueue(label: "dev.deskmage.capture", qos: .userInteractive)
     /// Guards `stopped`, which stop sets and every callback checks first,
     /// so that no callback starts once stop has returned. Recursive: a
     /// callback that stops its own stream already holds it.

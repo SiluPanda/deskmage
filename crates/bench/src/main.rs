@@ -1,9 +1,9 @@
-//! `opendive-bench`: run the offline 6-clock benchmark, or with `--device`
+//! `deskmage-bench`: run the offline 6-clock benchmark, or with `--device`
 //! measure the real backends on this Mac.
 //!
 //! ```text
-//! cargo run --release -p opendive-bench -- --runs 20 --update-benchmarks-md BENCHMARKS.md
-//! cargo run --release -p opendive-bench -- --device --update-benchmarks-md BENCHMARKS.md
+//! cargo run --release -p deskmage-bench -- --runs 20 --update-benchmarks-md BENCHMARKS.md
+//! cargo run --release -p deskmage-bench -- --device --update-benchmarks-md BENCHMARKS.md
 //! ```
 
 #![forbid(unsafe_code)]
@@ -12,17 +12,17 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use clap::Parser;
-use opendive_bench::phase3;
-use opendive_bench::report::{self, Environment};
-use opendive_bench::scenarios::{self, BenchConfig};
-use opendive_bench::sim::SimConfig;
-use opendive_core::telemetry::JsonlWriter;
+use deskmage_bench::phase3;
+use deskmage_bench::report::{self, Environment};
+use deskmage_bench::scenarios::{self, BenchConfig};
+use deskmage_bench::sim::SimConfig;
+use deskmage_core::telemetry::JsonlWriter;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "opendive-bench",
+    name = "deskmage-bench",
     version,
-    about = "opendive offline 6-clock latency benchmark"
+    about = "deskmage offline 6-clock latency benchmark"
 )]
 struct Args {
     /// Runs per scenario variant.
@@ -41,7 +41,7 @@ struct Args {
     #[arg(long)]
     update_benchmarks_md: Option<PathBuf>,
     /// Measure the real backends on this Mac instead of the simulator:
-    /// OpenDiveFixture, a disposable headless Chrome, and the overlay.
+    /// DeskmageFixture, a disposable headless Chrome, and the overlay.
     #[arg(long)]
     device: bool,
     /// With --device, also measure voice processing (echo cancellation),
@@ -133,8 +133,8 @@ fn publish(
 
 #[cfg(target_os = "macos")]
 fn device_main(args: &Args) -> std::io::Result<()> {
-    use opendive_bench::device;
-    use opendive_platform_macos::overlay::{self, MacOverlay, OverlayFeatures, run_main_loop};
+    use deskmage_bench::device;
+    use deskmage_platform_macos::overlay::{self, MacOverlay, OverlayFeatures, run_main_loop};
 
     let runs = args.runs.max(1) as usize;
     let microphone = args.microphone;

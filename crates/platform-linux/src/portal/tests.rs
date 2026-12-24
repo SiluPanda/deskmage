@@ -260,7 +260,7 @@ pub(crate) async fn portal(file: PathBuf, start_code: u32) -> (Connection, Conne
 }
 
 fn png_file(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("opendive-portal-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("deskmage-portal-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(name);
     let mut bytes = Vec::new();

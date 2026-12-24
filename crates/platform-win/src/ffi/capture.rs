@@ -19,14 +19,14 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use opendive_core::events::EventRouter;
-use opendive_core::frame::LumaView;
-use opendive_core::geometry::{DisplayInfo, IRect, Rect};
-use opendive_core::platform::{
+use deskmage_core::events::EventRouter;
+use deskmage_core::frame::LumaView;
+use deskmage_core::geometry::{DisplayInfo, IRect, Rect};
+use deskmage_core::platform::{
     CaptureConfig, OcrText, PlatformCapture, PlatformError, PlatformFuture, PlatformResult,
     StreamHandle,
 };
-use opendive_core::privacy::{MaskedFrame, PixelFormat, RawFrame, SecureFieldMask};
+use deskmage_core::privacy::{MaskedFrame, PixelFormat, RawFrame, SecureFieldMask};
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Security::Cryptography::CryptographicBuffer;
@@ -146,7 +146,7 @@ pub fn displays() -> PlatformResult<Vec<DisplayInfo>> {
         .collect())
 }
 
-/// The displays' device names, for `opendive doctor`.
+/// The displays' device names, for `deskmage doctor`.
 pub fn output_names() -> Result<Vec<String>, String> {
     let _com = Com::init();
     outputs()
@@ -154,7 +154,7 @@ pub fn output_names() -> Result<Vec<String>, String> {
         .map_err(|e| e.to_string())
 }
 
-/// The languages Windows OCR can read, for `opendive doctor`.
+/// The languages Windows OCR can read, for `deskmage doctor`.
 pub fn ocr_languages() -> Result<Vec<String>, String> {
     let _com = Com::init();
     let langs = OcrEngine::AvailableRecognizerLanguages().map_err(|e| e.message())?;
@@ -742,7 +742,7 @@ impl PlatformCapture for WinCapture {
         let stopping = stop.clone();
         let display = cfg.display_id;
         let thread = std::thread::Builder::new()
-            .name("opendive-frames".into())
+            .name("deskmage-frames".into())
             .spawn(move || run_frames(display, cfg, router, stopping))
             .map_err(|e| PlatformError::Backend(format!("frames thread: {e}")))?;
         Ok(StreamHandle::new(move || {
@@ -760,7 +760,7 @@ impl PlatformCapture for WinCapture {
     ) -> PlatformFuture<'a, MaskedFrame> {
         let a11y = self.a11y.clone();
         let mut mask = mask.clone();
-        Box::pin(off_thread("opendive-screenshot", move || {
+        Box::pin(off_thread("deskmage-screenshot", move || {
             // Where secrets show, before and after the pixels are taken:
             // one appearing meanwhile is masked too.
             let before = a11y.secure_rects(region, Vec::new())?;
@@ -777,6 +777,6 @@ impl PlatformCapture for WinCapture {
 
     fn recognize_text<'a>(&'a self, frame: &'a MaskedFrame) -> PlatformFuture<'a, Vec<OcrText>> {
         let input = OcrInput::of(frame);
-        Box::pin(async move { off_thread("opendive-ocr", move || ocr(input?)).await })
+        Box::pin(async move { off_thread("deskmage-ocr", move || ocr(input?)).await })
     }
 }

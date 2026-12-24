@@ -4,11 +4,11 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use opendive_core::events::{AxNotification, EventRouter};
-use opendive_core::frame::FramePipeline;
-use opendive_core::geometry::{Point, Rect};
-use opendive_core::platform::{ElementOp, ObserveScope, PlatformAccessibility, PlatformError};
-use opendive_core::snapshot::{RawElement, RawSnapshot, Role, SnapshotRegistry};
+use deskmage_core::events::{AxNotification, EventRouter};
+use deskmage_core::frame::FramePipeline;
+use deskmage_core::geometry::{Point, Rect};
+use deskmage_core::platform::{ElementOp, ObserveScope, PlatformAccessibility, PlatformError};
+use deskmage_core::snapshot::{RawElement, RawSnapshot, Role, SnapshotRegistry};
 use zbus::Connection;
 
 use super::fake::{self, Desktop, Node, Shared};
@@ -553,7 +553,7 @@ async fn an_element_that_went_away_is_gone() {
     assert_eq!(ax.read_live(check).await, Err(PlatformError::ElementGone));
     // A handle never handed out is gone.
     assert_eq!(
-        ax.read_live(opendive_core::snapshot::NativeHandle(7)).await,
+        ax.read_live(deskmage_core::snapshot::NativeHandle(7)).await,
         Err(PlatformError::ElementGone)
     );
 }

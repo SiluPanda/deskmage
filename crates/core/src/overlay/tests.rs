@@ -256,7 +256,7 @@ fn points_map_to_the_surfaces_pixels_by_its_origin_and_scale() {
 
 #[test]
 fn fonts_are_found_by_name_best_first() {
-    let dir = std::env::temp_dir().join(format!("opendive-fonts-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("deskmage-fonts-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     for f in [
         "a/arial.ttf",

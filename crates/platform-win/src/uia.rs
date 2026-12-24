@@ -1,5 +1,5 @@
 //! UI Automation, as numbers: control types, properties, patterns and
-//! events (`UIAutomationClient.h`) mapped to opendive's roles and
+//! events (`UIAutomationClient.h`) mapped to deskmage's roles and
 //! notifications, and the arithmetic the backend does with them.
 //!
 //! A password field's text is never asked for. A snapshot caches
@@ -7,9 +7,9 @@
 //! whose condition ([`value_query`]) leaves password fields out, so their
 //! text is never requested from the app.
 
-use opendive_core::events::AxNotification;
-use opendive_core::platform::PlatformError;
-use opendive_core::snapshot::Role;
+use deskmage_core::events::AxNotification;
+use deskmage_core::platform::PlatformError;
+use deskmage_core::snapshot::Role;
 
 /// Control type ids (`UIA_*ControlTypeId`).
 pub mod control {
@@ -179,7 +179,7 @@ pub fn clip_value(v: &str) -> String {
     }
 }
 
-/// UI Automation's errors as opendive's (`UIAutomationCoreApi.h`, and the
+/// UI Automation's errors as deskmage's (`UIAutomationCoreApi.h`, and the
 /// COM errors of an app that went away).
 pub fn platform_error(hresult: i32, what: &str, message: &str) -> PlatformError {
     match hresult as u32 {
@@ -194,7 +194,7 @@ pub fn platform_error(hresult: i32, what: &str, message: &str) -> PlatformError 
         }
         // E_ACCESSDENIED: an app running as administrator.
         0x8007_0005 => PlatformError::PermissionDenied(format!(
-            "{what}: the app runs as administrator and opendive does not"
+            "{what}: the app runs as administrator and deskmage does not"
         )),
         _ => PlatformError::Backend(format!("{what}: {message}")),
     }
@@ -215,7 +215,7 @@ pub struct Facts<'a> {
     pub editable: bool,
 }
 
-/// opendive's role for an element.
+/// deskmage's role for an element.
 pub fn role_of(f: &Facts<'_>) -> Role {
     use control::*;
     if f.is_password {
@@ -286,10 +286,10 @@ pub fn identity(runtime_id: &[i32]) -> u64 {
 }
 
 /// Whether a search of a window for password fields can be trusted to
-/// find them, given its app's integrity level and opendive's: not for an
-/// app above opendive's (User Interface Privilege Isolation lets UI
+/// find them, given its app's integrity level and deskmage's: not for an
+/// app above deskmage's (User Interface Privilege Isolation lets UI
 /// Automation answer for it with no elements rather than an error), nor
-/// for one whose level, or opendive's, cannot be read. Such a window is
+/// for one whose level, or deskmage's, cannot be read. Such a window is
 /// masked whole.
 pub fn password_search_sees(theirs: Option<u32>, ours: Option<u32>) -> bool {
     matches!((theirs, ours), (Some(t), Some(o)) if t <= o)
@@ -513,7 +513,7 @@ mod tests {
     }
 
     #[test]
-    fn a_window_above_opendives_integrity_is_masked_whole() {
+    fn a_window_above_deskmages_integrity_is_masked_whole() {
         const MEDIUM: u32 = 0x2000;
         const HIGH: u32 = 0x3000;
         const SYSTEM: u32 = 0x4000;

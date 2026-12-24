@@ -1,15 +1,15 @@
-//! `--decider`: the decision gate's model, and `opendive decide`.
+//! `--decider`: the decision gate's model, and `deskmage decide`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use opendive_brain::decider::{
+use deskmage_brain::decider::{
     DecisionsConfig, LogprobConfig, LogprobDecider, OpenAiDecisions, SystemOneConfig,
     SystemOneDecider, SystemOneFlavor,
 };
-use opendive_core::decide::calibrate::{Calibration, KindFit, MIN_SAMPLES, Sample};
-use opendive_core::decide::{Choice, Decider, Decision, DecisionGate, Question, QuestionKind};
-use opendive_core::secret::{Provider, Secret, SecretStore, find_key};
+use deskmage_core::decide::calibrate::{Calibration, KindFit, MIN_SAMPLES, Sample};
+use deskmage_core::decide::{Choice, Decider, Decision, DecisionGate, Question, QuestionKind};
+use deskmage_core::secret::{Provider, Secret, SecretStore, find_key};
 
 /// `p`'s key, from `env` then `store`; without one, where to put it.
 pub fn cloud_key(
@@ -160,7 +160,7 @@ pub fn read_samples(text: &str) -> Result<Vec<Sample>, String> {
         .collect()
 }
 
-/// `opendive decide calibrate`: fit, and a table of how it went.
+/// `deskmage decide calibrate`: fit, and a table of how it went.
 pub fn calibrate(
     samples_text: &str,
     model: &str,
@@ -210,7 +210,7 @@ pub fn parse_choices(raw: &[String]) -> Result<Vec<Choice>, String> {
         .collect()
 }
 
-/// `opendive decide ask`: one question, and the answer as JSON.
+/// `deskmage decide ask`: one question, and the answer as JSON.
 pub fn ask(
     gate: &DecisionGate,
     kind: QuestionKind,

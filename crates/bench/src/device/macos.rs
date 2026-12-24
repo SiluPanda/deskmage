@@ -6,41 +6,41 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use opendive_brain::instant::{Grammar, KeyStyle, Route, Tier0};
-use opendive_cdp::access::CdpAccessibility;
-use opendive_cdp::browser::{Browser, Page};
-use opendive_cdp::launch::{HeadlessChrome, LaunchOptions, find_chrome};
-use opendive_cdp::tabs::BrowserTabs;
-use opendive_core::action::{Action, Batch, Condition, ElementQuerySpec, ExecMode, Target};
-use opendive_core::audio::{MODEL_OUTPUT_RATE, measure_flushes, playback};
-use opendive_core::events::{EventRouter, UiEvent, UiEventKind};
-use opendive_core::firewall::Firewall;
-use opendive_core::frame::{FramePipeline, FrameSummary};
-use opendive_core::gate::DenyAllGate;
-use opendive_core::geometry::{Point, Rect};
-use opendive_core::input::recording::RecordingInput;
-use opendive_core::keys::{Key, Modifier};
-use opendive_core::platform::{
+use deskmage_brain::instant::{Grammar, KeyStyle, Route, Tier0};
+use deskmage_cdp::access::CdpAccessibility;
+use deskmage_cdp::browser::{Browser, Page};
+use deskmage_cdp::launch::{HeadlessChrome, LaunchOptions, find_chrome};
+use deskmage_cdp::tabs::BrowserTabs;
+use deskmage_core::action::{Action, Batch, Condition, ElementQuerySpec, ExecMode, Target};
+use deskmage_core::audio::{MODEL_OUTPUT_RATE, measure_flushes, playback};
+use deskmage_core::events::{EventRouter, UiEvent, UiEventKind};
+use deskmage_core::firewall::Firewall;
+use deskmage_core::frame::{FramePipeline, FrameSummary};
+use deskmage_core::gate::DenyAllGate;
+use deskmage_core::geometry::{Point, Rect};
+use deskmage_core::input::recording::RecordingInput;
+use deskmage_core::keys::{Key, Modifier};
+use deskmage_core::platform::{
     AudioConfig, AudioSink, CaptureConfig, KeyDest, MicAccess, ObserveScope, OverlayCommand,
     PillMode, PlatformAccessibility, PlatformAudio, PlatformCapture, PlatformOverlay,
 };
-use opendive_core::privacy::SecureFieldMask;
-use opendive_core::runner::{BatchStatus, Engine, EngineConfig, EngineParts};
-use opendive_core::snapshot::{AppContext, ElementSource, SnapshotRegistry};
-use opendive_platform_macos::audio::MacAudio;
-use opendive_platform_macos::ax::MacAccessibility;
-use opendive_platform_macos::capture::{MacCapture, OcrLevel, recognize};
-use opendive_platform_macos::fixture::Fixture;
-use opendive_platform_macos::input::{ESCAPE, MacInput, post_untagged_key};
-use opendive_platform_macos::overlay::{MacOverlay, OverlayEvent};
-use opendive_platform_macos::system::{self, Permissions};
+use deskmage_core::privacy::SecureFieldMask;
+use deskmage_core::runner::{BatchStatus, Engine, EngineConfig, EngineParts};
+use deskmage_core::snapshot::{AppContext, ElementSource, SnapshotRegistry};
+use deskmage_platform_macos::audio::MacAudio;
+use deskmage_platform_macos::ax::MacAccessibility;
+use deskmage_platform_macos::capture::{MacCapture, OcrLevel, recognize};
+use deskmage_platform_macos::fixture::Fixture;
+use deskmage_platform_macos::input::{ESCAPE, MacInput, post_untagged_key};
+use deskmage_platform_macos::overlay::{MacOverlay, OverlayEvent};
+use deskmage_platform_macos::system::{self, Permissions};
 use tokio::sync::broadcast;
 
 use super::{DeviceReport, Row, Section, Stat, Unit};
 
 const WAIT: Duration = Duration::from_secs(10);
 
-/// The two-step sign-up form, the same page the opendive-cdp tests fill.
+/// The two-step sign-up form, the same page the deskmage-cdp tests fill.
 const SIGNUP_FORM: &str = include_str!("../../../cdp/tests/pages/signup-form.html");
 
 type Res<T> = Result<T, String>;
@@ -119,7 +119,7 @@ fn fixture_engine(pid: i32) -> Res<Arc<Engine>> {
 }
 
 fn launch_fixture(x: f64, y: f64) -> Res<Fixture> {
-    Fixture::launch(x, y, &["--no-banner"]).ctx("launching OpenDiveFixture")
+    Fixture::launch(x, y, &["--no-banner"]).ctx("launching DeskmageFixture")
 }
 
 // ------------------------------------------------------------ semantic
@@ -709,7 +709,7 @@ async fn tab_switch(runs: usize) -> Res<Vec<Row>> {
     };
     let mut took = Vec::new();
     // The first two switches meet each tab; the numbers are for tabs
-    // opendive has seen before.
+    // deskmage has seen before.
     for i in 0..runs + 2 {
         let (p, name) = if i % 2 == 0 {
             (&a, "Alpha")
@@ -759,7 +759,7 @@ fn overlay(events: &Receiver<OverlayEvent>) -> Res<Vec<Row>> {
     let screen = displays.first().ctx("no display")?.frame;
     o.apply(OverlayCommand::Pill {
         mode: PillMode::Act,
-        text: "opendive benchmark: overlay pacing".into(),
+        text: "deskmage benchmark: overlay pacing".into(),
     })
     .ctx("showing the pill")?;
     o.stats(true);
@@ -949,7 +949,7 @@ pub fn run(runs: usize, overlay_events: &Receiver<OverlayEvent>, microphone: boo
 
     report.sections.push(section(
         "Semantic actions (accessibility)",
-        "OpenDiveFixture, a native AppKit test app, acted on through the engine the way an \
+        "DeskmageFixture, a native AppKit test app, acted on through the engine the way an \
          agent's batch is: real accessibility (AXPress, AXSetValue) in Background mode, \
          with the firewall and the snapshot-token checks. Each press and each value is \
          confirmed from the fixture's own log.",
@@ -965,7 +965,7 @@ pub fn run(runs: usize, overlay_events: &Receiver<OverlayEvent>, microphone: boo
     report.sections.push(section(
         "Kill switch on the real event tap",
         "The event tap, armed as the daemon arms it. Four modifiers are held through \
-         opendive's input. A second Escape that is not opendive's own (posted untagged, to \
+         deskmage's input. A second Escape that is not deskmage's own (posted untagged, to \
          the fixture only) fires the kill switch, and every held key must come up; the \
          fixture confirms it.",
         task(Box::pin(kill_switch(runs))),
@@ -1015,7 +1015,7 @@ pub fn run(runs: usize, overlay_events: &Receiver<OverlayEvent>, microphone: boo
     report.sections.push(section(
         "Browser form over DevTools",
         "A disposable headless Chrome on a temporary profile, on a local two-step sign-up \
-         form (the page the opendive-cdp tests use). One batch fills it in and waits for the \
+         form (the page the deskmage-cdp tests use). One batch fills it in and waits for the \
          confirmation. Every run is checked against the page's own state, and no OS input \
          is allowed.",
         form,

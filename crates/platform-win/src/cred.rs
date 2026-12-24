@@ -1,13 +1,13 @@
 //! Windows Credential Manager as a read-only key store: what a key is
 //! called there, and how its stored bytes are read.
 //!
-//! A key is a generic credential named `dev.opendive.app/<provider>`.
+//! A key is a generic credential named `dev.deskmage.app/<provider>`.
 //! Users store one with
-//! `cmdkey /generic:dev.opendive.app/gemini /user:gemini /pass`,
-//! which asks for the key, so it stays out of shell history. opendive
+//! `cmdkey /generic:dev.deskmage.app/gemini /user:gemini /pass`,
+//! which asks for the key, so it stays out of shell history. deskmage
 //! only reads it (`CredReadW`), never writes, and wipes every copy.
 
-use opendive_core::secret::Secret;
+use deskmage_core::secret::Secret;
 use zeroize::Zeroizing;
 
 /// The credential's target name for a service and account.
@@ -51,8 +51,8 @@ mod tests {
     #[test]
     fn a_key_is_named_by_service_and_account() {
         assert_eq!(
-            target("dev.opendive.app", "gemini"),
-            "dev.opendive.app/gemini"
+            target("dev.deskmage.app", "gemini"),
+            "dev.deskmage.app/gemini"
         );
     }
 

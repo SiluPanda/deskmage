@@ -4,10 +4,10 @@
 //!
 //! Keysyms are layout-independent: Latin-1 characters are their own code
 //! point, every other character is `0x0100_0000 + code point`. The
-//! modifier opendive calls Command is Super (the Windows key) here; Fn
+//! modifier deskmage calls Command is Super (the Windows key) here; Fn
 //! never reaches the OS.
 
-use opendive_core::keys::{Key, Modifier, NamedKey};
+use deskmage_core::keys::{Key, Modifier, NamedKey};
 
 pub mod keysym {
     pub const BACKSPACE: u32 = 0xff08;
@@ -165,7 +165,7 @@ pub fn x11_key(keycode: u8) -> Key {
     evdev_key(u16::from(keycode).saturating_sub(8))
 }
 
-/// Wheel clicks for a scroll of `pixels` (opendive scrolls in pixels, as
+/// Wheel clicks for a scroll of `pixels` (deskmage scrolls in pixels, as
 /// on macOS; one X11 wheel click scrolls about this far in GTK and Qt).
 pub const PIXELS_PER_CLICK: i32 = 50;
 

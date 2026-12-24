@@ -5,13 +5,13 @@
 
 use std::sync::Arc;
 
-use opendive_bench::rig::Rig;
-use opendive_bench::sim::{SimConfig, SimLog, TERM_PID};
-use opendive_core::action::{Action, Batch, Condition, ElementQuerySpec, ExecMode, Target};
-use opendive_core::firewall::RiskTier;
-use opendive_core::gate::{ConfirmationGate, DenyAllGate, Scripted, ScriptedGate};
-use opendive_core::playbook::{Args, Playbook, Recorder, ReplayError, ReplayOutcome, replay};
-use opendive_core::runner::{BatchCancel, EngineConfig, StepError};
+use deskmage_bench::rig::Rig;
+use deskmage_bench::sim::{SimConfig, SimLog, TERM_PID};
+use deskmage_core::action::{Action, Batch, Condition, ElementQuerySpec, ExecMode, Target};
+use deskmage_core::firewall::RiskTier;
+use deskmage_core::gate::{ConfirmationGate, DenyAllGate, Scripted, ScriptedGate};
+use deskmage_core::playbook::{Args, Playbook, Recorder, ReplayError, ReplayOutcome, replay};
+use deskmage_core::runner::{BatchCancel, EngineConfig, StepError};
 use tokio::time::Instant;
 
 fn rig(gate: Arc<dyn ConfirmationGate>) -> Rig {
@@ -30,7 +30,7 @@ async fn record(r: &Rig, rec: &mut Recorder, actions: Vec<Action>) {
 async fn record_after(
     r: &Rig,
     rec: &mut Recorder,
-    before: Arc<opendive_core::snapshot::Snapshot>,
+    before: Arc<deskmage_core::snapshot::Snapshot>,
     actions: Vec<Action>,
 ) {
     let b = Batch {
@@ -93,7 +93,7 @@ async fn a_recorded_search_replays_with_a_new_query_and_no_model() {
     let r = rig(Arc::new(DenyAllGate));
     r.wait_frames(2).await;
     let found =
-        opendive_core::playbook::match_trigger(&p.triggers[0], "Find my Trip ideas note").unwrap();
+        deskmage_core::playbook::match_trigger(&p.triggers[0], "Find my Trip ideas note").unwrap();
     let started = Instant::now();
     let rep = replay(&r.engine, &p, &found, None, BatchCancel::new())
         .await
@@ -337,7 +337,7 @@ async fn a_stop_ends_the_replay() {
     let r = rig(Arc::new(DenyAllGate));
     r.wait_frames(2).await;
     let cancel = BatchCancel::new();
-    cancel.cancel(opendive_core::sovereignty::AbortCause::ClientRequest);
+    cancel.cancel(deskmage_core::sovereignty::AbortCause::ClientRequest);
     let rep = replay(
         &r.engine,
         &p,

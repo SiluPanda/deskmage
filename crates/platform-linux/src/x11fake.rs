@@ -1,6 +1,6 @@
-//! A fake X server for tests: enough of the protocol to drive opendive's
+//! A fake X server for tests: enough of the protocol to drive deskmage's
 //! X11 code over a socket pair, recording what it is asked to do. It
-//! answers the requests opendive makes (keyboard map, XTEST, XInput2,
+//! answers the requests deskmage makes (keyboard map, XTEST, XInput2,
 //! EWMH properties, images) from a shared [`State`]; anything else gets
 //! a `BadRequest` error, so a test fails instead of hanging.
 
@@ -73,7 +73,7 @@ pub fn xinput_opcode() -> u8 {
 /// What the fake display holds.
 #[derive(Debug)]
 pub struct State {
-    /// What opendive asked for, in order (input and the like).
+    /// What deskmage asked for, in order (input and the like).
     pub log: Vec<String>,
     /// `PER` keysyms a keycode, from `MIN_KEYCODE`.
     pub keymap: Vec<u32>,
@@ -163,7 +163,7 @@ impl State {
     }
 
     pub fn atom(&mut self, name: &str) -> u32 {
-        // The predefined atoms opendive uses keep their numbers.
+        // The predefined atoms deskmage uses keep their numbers.
         const PREDEFINED: [(&str, u32); 5] = [
             ("CARDINAL", 6),
             ("STRING", 31),
@@ -417,7 +417,7 @@ fn setup() -> Vec<u8> {
         bitmap_format_scanline_pad: 32,
         min_keycode: MIN_KEYCODE,
         max_keycode: MAX_KEYCODE,
-        vendor: b"opendive fake".to_vec(),
+        vendor: b"deskmage fake".to_vec(),
         pixmap_formats: vec![
             xproto::Format {
                 depth: 24,

@@ -1,6 +1,6 @@
 [package]
-name = "opendive-bench"
-description = "opendive offline 6-clock latency benchmark: deterministic simulated desktop, synthetic noisy audio fixtures, scenario runner and report generator"
+name = "deskmage-bench"
+description = "deskmage offline 6-clock latency benchmark: deterministic simulated desktop, synthetic noisy audio fixtures, scenario runner and report generator"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,23 +9,23 @@ authors.workspace = true
 repository.workspace = true
 
 [[bin]]
-name = "opendive-bench"
+name = "deskmage-bench"
 path = "src/main.rs"
 required-features = ["phase3"]
 
 [features]
 default = ["phase3"]
-# The Phase 3 scenarios, which script their models with opendive-brain's
-# testkit (mock servers and scripted models, for tests). opendive-cli takes
+# The Phase 3 scenarios, which script their models with deskmage-brain's
+# testkit (mock servers and scripted models, for tests). deskmage-cli takes
 # this crate without default features, for the simulator alone, so the
 # shipped binary never compiles the testkit.
-phase3 = ["opendive-brain/testkit", "dep:tempfile"]
+phase3 = ["deskmage-brain/testkit", "dep:tempfile"]
 
 [dependencies]
 # Core's testkit: the simulator's scripted confirmation gate and recording
-# helpers (opendive-cli's --sim uses them too).
-opendive-core = { workspace = true, features = ["testkit"] }
-opendive-brain = { workspace = true }
+# helpers (deskmage-cli's --sim uses them too).
+deskmage-core = { workspace = true, features = ["testkit"] }
+deskmage-brain = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true, optional = true }
@@ -35,12 +35,12 @@ clap = { workspace = true }
 # The real-device benchmark (`--device`): the macOS backends and the
 # DevTools client.
 [target.'cfg(target_os = "macos")'.dependencies]
-opendive-platform-macos = { workspace = true }
-opendive-cdp = { workspace = true }
+deskmage-platform-macos = { workspace = true }
+deskmage-cdp = { workspace = true }
 
 [dev-dependencies]
-opendive-core = { workspace = true, features = ["testkit"] }
-opendive-brain = { workspace = true, features = ["testkit"] }
+deskmage-core = { workspace = true, features = ["testkit"] }
+deskmage-brain = { workspace = true, features = ["testkit"] }
 jpeg-decoder = { workspace = true }
 base64 = { workspace = true }
 tempfile = { workspace = true }

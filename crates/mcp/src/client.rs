@@ -61,7 +61,7 @@ pub struct ClientOptions {
 impl Default for ClientOptions {
     fn default() -> Self {
         Self {
-            info: Implementation::new("opendive", env!("CARGO_PKG_VERSION")),
+            info: Implementation::new("deskmage", env!("CARGO_PKG_VERSION")),
             probe_timeout: Duration::from_secs(5),
             request_timeout: Duration::from_secs(30),
         }

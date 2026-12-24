@@ -1,24 +1,24 @@
-//! # opendive-platform-macos
+//! # deskmage-platform-macos
 //!
 //! The macOS backend: a thin Swift 6 bridge, compiled by `build.rs` into a
 //! static library of plain C functions and wrapped here in safe Rust.
 //! `unsafe` is confined to the [`ffi`] module.
 //!
 //! * [`system`] — TCC permission preflight and display enumeration.
-//! * [`audio`] — [`opendive_core::platform::PlatformAudio`] over
+//! * [`audio`] — [`deskmage_core::platform::PlatformAudio`] over
 //!   AVAudioEngine with voice processing (echo cancellation), output mute.
-//! * [`ax`] — [`opendive_core::platform::PlatformAccessibility`] over
+//! * [`ax`] — [`deskmage_core::platform::PlatformAccessibility`] over
 //!   AXUIElement: snapshots, live reads, semantic actions, notifications.
-//! * [`input`] — [`opendive_core::platform::PlatformInput`] over CGEvent,
+//! * [`input`] — [`deskmage_core::platform::PlatformInput`] over CGEvent,
 //!   and the CGEventTap physical-input watchdog tap.
 //! * [`keychain`] — read-only, never-prompting API key lookups
-//!   ([`opendive_core::secret::SecretStore`]).
-//! * [`capture`] — [`opendive_core::platform::PlatformCapture`] over
+//!   ([`deskmage_core::secret::SecretStore`]).
+//! * [`capture`] — [`deskmage_core::platform::PlatformCapture`] over
 //!   ScreenCaptureKit (luma stream, masked screenshots) and Vision OCR.
-//! * [`overlay`] — [`opendive_core::platform::PlatformOverlay`]: pill,
+//! * [`overlay`] — [`deskmage_core::platform::PlatformOverlay`]: pill,
 //!   companion pointer, Guide-mode drawing, review card, menu-bar item and
 //!   command bar.
-//! * [`fixture`] — the `OpenDiveFixture` app that tests and benchmarks act
+//! * [`fixture`] — the `DeskmageFixture` app that tests and benchmarks act
 //!   on instead of the user's own apps.
 
 #![deny(unsafe_code)]

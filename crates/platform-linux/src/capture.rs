@@ -21,13 +21,13 @@ use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use opendive_core::events::EventRouter;
-use opendive_core::frame::LumaView;
-use opendive_core::geometry::{DisplayInfo, Rect};
-use opendive_core::platform::{
+use deskmage_core::events::EventRouter;
+use deskmage_core::frame::LumaView;
+use deskmage_core::geometry::{DisplayInfo, Rect};
+use deskmage_core::platform::{
     CaptureConfig, PlatformCapture, PlatformError, PlatformFuture, PlatformResult, StreamHandle,
 };
-use opendive_core::privacy::{MaskedFrame, PixelFormat, RawFrame, SecureFieldMask};
+use deskmage_core::privacy::{MaskedFrame, PixelFormat, RawFrame, SecureFieldMask};
 use x11rb::connection::Connection as _;
 use x11rb::protocol::damage::{self, ConnectionExt as _};
 use x11rb::protocol::randr::ConnectionExt as _;
@@ -153,7 +153,7 @@ pub fn excluded(identity: Option<&str>, wm_class: &[u8], list: &[String]) -> boo
 
 /// The credential stores, plus whatever else the caller excludes.
 fn exclusions(extra: &[String]) -> Vec<String> {
-    let mut list: Vec<String> = opendive_core::firewall::CREDENTIAL_STORE_APPS
+    let mut list: Vec<String> = deskmage_core::firewall::CREDENTIAL_STORE_APPS
         .iter()
         .map(|s| s.to_string())
         .collect();
@@ -357,7 +357,7 @@ fn x11_pixels(
         .map(|f| f.bits_per_pixel);
     if bpp != Some(32) {
         return Err(PlatformError::Unsupported(format!(
-            "an X11 screen of depth {} ({bpp:?} bits a pixel); opendive reads 32",
+            "an X11 screen of depth {} ({bpp:?} bits a pixel); deskmage reads 32",
             img.depth
         )));
     }
@@ -511,7 +511,7 @@ fn grab(conn: &RustConnection, chain: &Chain) -> PlatformResult<(Vec<u8>, u32, u
     Ok((luma(&bgra), u32::from(w), u32::from(h)))
 }
 
-/// What opendive's overlay draws now (global points). X11 has no way to
+/// What deskmage's overlay draws now (global points). X11 has no way to
 /// leave a window out of the screen's pixels, so frames hold what was
 /// under it instead (see [`hold_under`]).
 pub type Drawn = Arc<dyn Fn() -> Vec<Rect> + Send + Sync>;
@@ -591,7 +591,7 @@ fn spawn_frames(
     let tick = Duration::from_secs(1) / cfg.max_fps.clamp(1, 240);
     let stopping = Arc::clone(&stop);
     std::thread::Builder::new()
-        .name("opendive-frames".into())
+        .name("deskmage-frames".into())
         .spawn(move || {
             let mut events = mio::Events::with_capacity(4);
             let mut seq = 1u64;
@@ -709,7 +709,7 @@ impl X11Capture {
         })
     }
 
-    /// Frames started from now on hold still what opendive's overlay
+    /// Frames started from now on hold still what deskmage's overlay
     /// draws, so its own drawing (the cursor's glide, the pill) is never
     /// taken for the desktop changing. Screenshots still show it: X11
     /// cannot leave a window out of the screen's pixels.
@@ -805,7 +805,7 @@ impl PortalCapture {
     /// the input session's streams), primary first.
     pub fn new(a11y: Arc<LinuxAccessibility>, displays: Vec<DisplayInfo>) -> PlatformResult<Self> {
         Ok(Self::over(
-            BusThread::start("opendive-screenshot")?,
+            BusThread::start("deskmage-screenshot")?,
             None,
             a11y,
             displays,
@@ -860,7 +860,7 @@ impl PlatformCapture for PortalCapture {
     fn displays(&self) -> PlatformResult<Vec<DisplayInfo>> {
         if self.displays.is_empty() {
             return Err(PlatformError::Unsupported(
-                "the desktop shared no screen with opendive".into(),
+                "the desktop shared no screen with deskmage".into(),
             ));
         }
         Ok(self.displays.clone())
@@ -872,7 +872,7 @@ impl PlatformCapture for PortalCapture {
         _router: Arc<EventRouter>,
     ) -> PlatformResult<StreamHandle> {
         Err(PlatformError::Unsupported(
-            "streaming the screen on Wayland needs PipeWire, which opendive does not link; \
+            "streaming the screen on Wayland needs PipeWire, which deskmage does not link; \
              settling uses accessibility events"
                 .into(),
         ))
@@ -885,7 +885,7 @@ impl PlatformCapture for PortalCapture {
     ) -> PlatformFuture<'a, MaskedFrame> {
         let refused = |why: &str| {
             PlatformError::PermissionDenied(format!(
-                "{why}, and Wayland does not say where; opendive takes no screenshot while it shows"
+                "{why}, and Wayland does not say where; deskmage takes no screenshot while it shows"
             ))
         };
         let caller_secure = !mask.is_empty();

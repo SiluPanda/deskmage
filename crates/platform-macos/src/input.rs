@@ -1,18 +1,18 @@
 //! [`PlatformInput`] over CGEvent, and the physical-input tap.
 //!
-//! Every event posted here carries opendive's synthetic tag. The tap hands
+//! Every event posted here carries deskmage's synthetic tag. The tap hands
 //! every raw event to the watchdog on the tap's own thread, synchronously,
 //! marking whether it carried that tag, so the Esc×2 kill switch and the
 //! pointer yield react to the human only.
 
-use opendive_core::action::MouseButton;
-use opendive_core::geometry::Point;
-use opendive_core::keys::{Key, NamedKey};
-use opendive_core::platform::{
+use deskmage_core::action::MouseButton;
+use deskmage_core::geometry::Point;
+use deskmage_core::keys::{Key, NamedKey};
+use deskmage_core::platform::{
     KeyDest, MouseEvent, MouseEventKind, PlatformError, PlatformInput, PlatformResult,
     RawEventHandler, StreamHandle,
 };
-use opendive_core::sovereignty::{RawInputEvent, RawInputKind};
+use deskmage_core::sovereignty::{RawInputEvent, RawInputKind};
 
 use crate::ffi;
 use crate::keymap;
@@ -163,7 +163,7 @@ fn raw_event(ev: ffi::TapEvent) -> Option<RawInputEvent> {
     })
 }
 
-/// Test support: post `key` to `pid` *without* opendive's synthetic tag,
+/// Test support: post `key` to `pid` *without* deskmage's synthetic tag,
 /// as the hardware or another process would.
 #[doc(hidden)]
 pub fn post_untagged_key(key: Key, down: bool, pid: i32) -> PlatformResult<()> {
