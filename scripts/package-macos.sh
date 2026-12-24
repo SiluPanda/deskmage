@@ -135,7 +135,9 @@ cat >"$APP/Contents/Info.plist" <<EOF
 	<key>NSHumanReadableCopyright</key>
 	<string>Dual-licensed MIT OR Apache-2.0</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Deskmage listens for your voice commands while voice mode is on.</string>
+	<string>Deskmage listens while you hold its shortcut to speak, and while voice mode is on.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Deskmage turns what you say into text on this Mac while you hold its shortcut. The audio is not sent anywhere.</string>
 	<key>NSSupportsSuddenTermination</key>
 	<false/>
 	<key>DeskmageCommit</key>

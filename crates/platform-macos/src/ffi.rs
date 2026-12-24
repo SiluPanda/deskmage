@@ -143,6 +143,9 @@ unsafe extern "C" {
 
     fn od_audio_now_ns() -> u64;
     fn od_audio_mic_status() -> i32;
+    fn od_speech_status() -> i32;
+    #[cfg(test)]
+    fn od_speech_test_words(lines: *const c_char, len: *mut isize) -> *mut u8;
     fn od_audio_request_mic(timeout_ms: i32) -> i32;
     fn od_audio_output_muted() -> i32;
     fn od_audio_set_output_muted(muted: bool) -> i32;
@@ -991,6 +994,23 @@ pub(crate) fn audio_now_ns() -> u64 {
 pub(crate) fn audio_mic_status() -> i32 {
     // SAFETY: no arguments; reads the TCC status.
     unsafe { od_audio_mic_status() }
+}
+
+/// 0 not determined, 1 denied, 2 restricted, 3 granted. Never prompts.
+pub(crate) fn speech_status() -> i32 {
+    // SAFETY: no arguments; reads the TCC status.
+    unsafe { od_speech_status() }
+}
+
+/// Test support: what a run of speech results, one per line, adds up to.
+#[cfg(test)]
+pub(crate) fn speech_words(lines: &str) -> String {
+    let lines = CString::new(lines).expect("no NUL in a test");
+    let mut len = 0;
+    // SAFETY: a NUL-terminated string that outlives the call, and a length
+    // the bridge writes.
+    let p = unsafe { od_speech_test_words(lines.as_ptr(), &raw mut len) };
+    String::from_utf8(take(p, len).expect("a buffer")).expect("UTF-8")
 }
 
 /// Prompts only while the permission is undetermined; blocks this thread

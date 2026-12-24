@@ -671,6 +671,10 @@ final class KeyablePanel: NSPanel {
 @MainActor final class CommandBar: NSObject, NSTextFieldDelegate {
     let panel: KeyablePanel
     let field = NSTextField()
+    private let microphone = NSImageView()
+    private let hearing = Hearing()
+    /// What is typed or said answers a question.
+    private var answering = false
 
     override init() {
         let size = NSSize(width: 580, height: 54)
@@ -697,17 +701,59 @@ final class KeyablePanel: NSPanel {
         field.focusRingType = .none
         field.font = NSFont.systemFont(ofSize: 20)
         field.textColor = .white
-        field.placeholderString = "Ask Deskmage…"
         field.delegate = self
         fx.addSubview(field)
+        microphone.frame = NSRect(x: size.width - 40, y: 15, width: 24, height: 24)
+        microphone.image = NSImage(systemSymbolName: "mic.fill", accessibilityDescription: "Listening")
+        microphone.contentTintColor = .systemRed
+        microphone.isHidden = true
+        fx.addSubview(microphone)
         panel.contentView = fx
+        invite()
     }
 
     var isShown: Bool { panel.isVisible }
 
-    /// Whether what is typed answers a question.
+    /// Whether what is typed or said answers a question.
     func setAnswering(_ yes: Bool) {
-        field.placeholderString = yes ? "Your answer…" : "Ask Deskmage…"
+        answering = yes
+        invite()
+    }
+
+    /// What the empty field says.
+    private func invite() {
+        field.placeholderString = answering ? "Your answer, typed or spoken…" : "Type, or hold ⌃⌥Space and speak…"
+    }
+
+    /// The shortcut is still held: listen until it is let go.
+    func listen() {
+        guard isShown, !hearing.isOn else { return }
+        let missing = hearing.start { [weak self] text, done in self?.heard(text, done) }
+        field.placeholderString = missing ?? "Listening…"
+        microphone.isHidden = missing != nil
+    }
+
+    /// The shortcut was let go: what was said counts as typed.
+    func letGo() {
+        guard hearing.isOn else { return }
+        microphone.isHidden = true
+        hearing.finish()
+    }
+
+    private func heard(_ text: String, _ done: Bool) {
+        field.stringValue = text
+        guard done else { return }
+        if text.isEmpty {
+            field.placeholderString = "I heard nothing. Hold ⌃⌥Space while you speak."
+        } else {
+            submit()
+        }
+    }
+
+    private func submit() {
+        let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !text.isEmpty { notify(.command, 0, text) }
+        hide()
     }
 
     func show() {
@@ -721,6 +767,9 @@ final class KeyablePanel: NSPanel {
 
     func hide() {
         guard panel.isVisible else { return }
+        hearing.cancel()
+        microphone.isHidden = true
+        invite()
         field.stringValue = ""
         panel.orderOut(nil)
         notify(.commandBarHidden)
@@ -730,9 +779,7 @@ final class KeyablePanel: NSPanel {
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
         if sel == #selector(NSResponder.insertNewline(_:)) {
-            let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !text.isEmpty { notify(.command, 0, text) }
-            hide()
+            submit()
             return true
         }
         if sel == #selector(NSResponder.cancelOperation(_:)) {
@@ -813,6 +860,10 @@ final class KeyablePanel: NSPanel {
     var status: StatusMenu?
     var link: CADisplayLink?
     private var lastStamp: CFTimeInterval = 0
+    /// Held this long, the shortcut means talking, not opening the bar.
+    private static let hold: TimeInterval = 0.25
+    /// How often the shortcut went down or up.
+    private var shortcuts = 0
     private var hotKey: EventHotKeyRef?
     private var hotKeyHandler: EventHandlerRef?
     private var screenObserver: NSObjectProtocol?
@@ -928,16 +979,34 @@ final class KeyablePanel: NSPanel {
         }
     }
 
+    /// ⌃⌥Space opens the command bar, or closes it. While it stays down,
+    /// the bar listens.
+    func shortcut(down: Bool) {
+        shortcuts += 1
+        guard down else { return bar.letGo() }
+        bar.toggle()
+        let this = shortcuts
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.hold) {
+            MainActor.assumeIsolated {
+                if let o = Overlay.shared, o.shortcuts == this { o.bar.listen() }
+            }
+        }
+    }
+
     func registerHotKey() {
-        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        let keyboard = OSType(kEventClassKeyboard)
+        let specs = [kEventHotKeyPressed, kEventHotKeyReleased].map {
+            EventTypeSpec(eventClass: keyboard, eventKind: UInt32($0))
+        }
         if InstallEventHandler(
             GetApplicationEventTarget(),
-            { _, _, _ -> OSStatus in
+            { _, event, _ -> OSStatus in
+                let down = GetEventKind(event) == UInt32(kEventHotKeyPressed)
                 DispatchQueue.main.async {
-                    MainActor.assumeIsolated { Overlay.shared?.bar.toggle() }
+                    MainActor.assumeIsolated { Overlay.shared?.shortcut(down: down) }
                 }
                 return noErr
-            }, 1, &spec, nil, &hotKeyHandler) == noErr
+            }, specs.count, specs, nil, &hotKeyHandler) == noErr
         {
             registrations.with { $0 += 1 }
         }

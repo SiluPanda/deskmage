@@ -234,6 +234,18 @@ that only your user can reach. [PROTOCOL.md](PROTOCOL.md) documents every messag
 
 ### Talking to it
 
+**One request at a time, on your Mac.** With the Deskmage app open, hold ⌃⌥Space, say
+what you want, and let go. macOS turns it into text on the device, and it runs as if you
+had typed it in the command bar.
+
+- The microphone is on only while you hold the keys. The audio is not sent anywhere.
+- macOS asks once for the Microphone and Speech Recognition permissions.
+- If your Mac cannot recognize your language by itself yet, turn on Dictation in
+  System Settings › Keyboard. Deskmage never falls back to a server.
+
+**A conversation, with a model in the cloud.** It hears you, answers aloud, and you can
+interrupt it.
+
 ```sh
 security add-generic-password -s dev.deskmage.app -a gemini \
     -T "$PWD/target/release/deskmage" -w           # asks for your Gemini key
@@ -326,9 +338,18 @@ it must.
    not asked to find another way. Esc×2 and Ctrl-C stop it at once, the planner's
    request included.
 
-Planners: `anthropic`, `openai`, `gemini`, `ollama`, or `compat` (any OpenAI-compatible
-server). The command bar (⌃⌥Space) replays playbooks too: a request no instant command
-covers runs the playbook that matches it, with no model.
+Planners: `local` (a model that `deskmage models pull` got, which deskmage runs itself),
+`ollama`, `compat` (any OpenAI-compatible server), `anthropic`, `openai` or `gemini`.
+Small models do better with `--planner-prompt compact`: a short prompt, and one step per
+line.
+
+If something is missing, `deskmage task` asks in the terminal and goes on with your
+answer.
+
+The command bar (⌃⌥Space) takes requests too, typed or spoken. An instant command runs at
+once. Otherwise a playbook that matches is replayed, and if there is none, the planner of
+`deskmage daemon --planner …` works it out: the local model, if you have one. The bar says
+what it is doing at each step, and what you type next is the answer when it asks.
 
 ### Muscle memory
 
@@ -495,9 +516,9 @@ synthetic audio, so treat the ratios as indicative.
 **Not there yet:**
 
 - Linux and Windows have not run on a real desktop.
-- Voice needs a live model in the cloud (Gemini Live or OpenAI Realtime) and your key.
-  There is no local speech path yet. Planning can be local (Ollama, or any
-  OpenAI-compatible server).
+- A spoken conversation needs a live model in the cloud (Gemini Live or OpenAI Realtime)
+  and your key. Hold-to-talk stays on the Mac, but takes one request at a time, and
+  answers in writing.
 - The local decision model runs behind a llama.cpp server that you start. The weights of
   the other local models download only when you ask, and the benchmarks use stand-ins
   for them.

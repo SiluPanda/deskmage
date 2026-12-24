@@ -106,6 +106,7 @@ fn main() {
         "QuartzCore",
         "ScreenCaptureKit",
         "Security",
+        "Speech",
         "Vision",
     ] {
         println!("cargo:rustc-link-lib=framework={fw}");

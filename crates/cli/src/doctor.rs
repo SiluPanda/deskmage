@@ -157,6 +157,7 @@ pub fn gather_with(env: Environment, keys: Vec<KeyStatus>, local_models: Install
         let p = system::Permissions::current();
         let audio = MacAudio::new();
         let mic = audio.microphone_access();
+        let speech = audio.speech_access();
         for (name, granted, grant_in) in [
             (
                 "Accessibility",
@@ -182,9 +183,18 @@ pub fn gather_with(env: Environment, keys: Vec<KeyStatus>, local_models: Install
                 "Microphone",
                 mic == MicAccess::Granted,
                 if mic == MicAccess::NotDetermined {
-                    "asked the first time voice mode starts"
+                    "asked the first time voice mode or hold-to-talk starts"
                 } else {
                     "Privacy & Security › Microphone"
+                },
+            ),
+            (
+                "Speech Recognition",
+                speech == MicAccess::Granted,
+                if speech == MicAccess::NotDetermined {
+                    "asked the first time you hold ⌃⌥Space to talk to the app"
+                } else {
+                    "Privacy & Security › Speech Recognition"
                 },
             ),
         ] {
@@ -417,8 +427,8 @@ mod tests {
         );
         assert_eq!(r.version, deskmage_core::VERSION);
         if cfg!(target_os = "macos") {
-            assert_eq!(r.permissions.len(), 5);
-            assert_eq!(r.permissions[4].name, "Microphone");
+            let names: Vec<&str> = r.permissions.iter().map(|p| p.name).collect();
+            assert_eq!(names[4..], ["Microphone", "Speech Recognition"]);
             assert!(!r.displays.is_empty());
         }
         let text = render(&r);

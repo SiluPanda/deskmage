@@ -37,6 +37,16 @@ impl MacAudio {
         Self
     }
 
+    /// Whether macOS lets deskmage recognize speech, which hold-to-talk
+    /// needs besides the microphone. Never prompts.
+    pub fn speech_access(&self) -> MicAccess {
+        match ffi::speech_status() {
+            0 => MicAccess::NotDetermined,
+            3 => MicAccess::Granted,
+            _ => MicAccess::Denied,
+        }
+    }
+
     /// Ask for the microphone, waiting at most `timeout` for the user.
     /// macOS prompts only while the permission is undetermined; otherwise
     /// this returns at once. Never call it on the main thread.
@@ -218,6 +228,52 @@ impl PlatformAudio for MacAudio {
             _ => Err(PlatformError::Backend(
                 "CoreAudio refused to change the mute".into(),
             )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ffi::speech_words;
+
+    /// One result per line; "|" marks those that ended an utterance.
+    #[test]
+    fn hold_to_talk_keeps_what_was_said_before_a_pause() {
+        for (results, words) in [
+            ("", ""),
+            ("open\nopen male\nopen mail", "open mail"),
+            // A pause: the recognizer starts its text over.
+            (
+                "add milk\nadd milk and eggs\n|add milk and eggs\nto\nto my groceries",
+                "add milk and eggs to my groceries",
+            ),
+            // The same without a word about the pause.
+            (
+                "text Anna that\ntext Anna that I'm late\nand\nand call Ben",
+                "text Anna that I'm late and call Ben",
+            ),
+            // The last result has all of it again, or just the end.
+            (
+                "|open notes\nthen\n|then type hello\nopen notes then type hello",
+                "open notes then type hello",
+            ),
+            (
+                "|open notes\nthen\n|then type hello\n|then type hello",
+                "open notes then type hello",
+            ),
+            // It thinks again about what it has heard.
+            (
+                "wreck a nice\nwreck a nice beach\nrecognize speech",
+                "recognize speech",
+            ),
+            ("all right\nalright", "alright"),
+            (
+                "|set a timer\nset a timer for five minutes",
+                "set a timer for five minutes",
+            ),
+            ("stop\n\n", "stop"),
+        ] {
+            assert_eq!(speech_words(results), words, "{results:?}");
         }
     }
 }
