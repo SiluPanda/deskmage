@@ -15,6 +15,9 @@ All notable changes to `deskmage` are documented in this file.
 - `deskmage task` asks its question in the terminal too, and goes on with your answer.
 - `--planner local`: a model that deskmage runs itself. It loads when it is needed, and is
   unloaded after ten quiet minutes.
+- **A model of our own, `deskmage-e2b`.** `deskmage models pull` gets Google's Gemma 4 E2B
+  (3.35 GB) and a small file with what we taught it: to read a screen's outline and write the
+  next steps. `deskmage task` and the command bar then use it by themselves.
 - `deskmage models pull` also gets `llama-server`, which runs the models, on Macs with Apple
   silicon and on Linux: llama.cpp's own build, pinned by size and SHA-256. A download that
   breaks goes on where it stopped, also on the next try.

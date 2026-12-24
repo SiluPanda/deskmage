@@ -99,3 +99,4 @@ case ":$PATH:" in
 	;;
 esac
 say "try it, with no key and no permission: $RUN demo"
+say "get the model that runs on this computer (3.4 GB, it asks first): $RUN models pull"

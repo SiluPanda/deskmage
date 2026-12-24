@@ -107,6 +107,10 @@ reported with how to allow it, in Keychain Access or by storing the key again.
 it must.
 
 ```sh
+# The model that runs on this computer: 3.4 GB, asks first. Tasks then use it by themselves.
+deskmage models pull
+deskmage task "add Anna Silva to my contacts, her number is 555 0142"
+
 # Claude plans (its key from the keychain or $ANTHROPIC_API_KEY, or `ant auth login`).
 # A local model checks each "done". Another model gives advice, only when it is stuck.
 deskmage task "find my Q4 revenue deck note" --record \
@@ -133,8 +137,9 @@ deskmage task "find my Trip ideas note"
    not asked to find another way. Esc×2 and Ctrl-C stop it at once, the planner's
    request included.
 
-Planners: `local` (a model that `deskmage models pull` got, which deskmage runs itself),
-`ollama`, `compat` (any OpenAI-compatible server), `anthropic`, `openai` or `gemini`.
+Planners: `local` (the model that `deskmage models pull` got, which deskmage runs itself;
+the default once it is there), `ollama`, `compat` (any OpenAI-compatible server),
+`anthropic`, `openai`, `gemini`, or `none`.
 Small models do better with `--planner-prompt compact`: a short prompt, and one step per
 line.
 

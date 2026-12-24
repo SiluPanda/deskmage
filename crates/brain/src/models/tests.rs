@@ -48,7 +48,7 @@ fn every_catalog_model_is_pinned_to_a_commit_a_size_and_a_hash() {
     }
     let first = |job| catalog::for_job(job).next().unwrap().id;
     assert_eq!(first(Job::Point), "deixis-0.8b", "the default first");
-    assert_eq!(first(Job::Plan), "gemma-4-e2b");
+    assert_eq!(first(Job::Plan), "deskmage-e2b");
     assert_eq!(
         catalog::find("Deixis-0.8B").map(|m| m.id),
         Some("deixis-0.8b")

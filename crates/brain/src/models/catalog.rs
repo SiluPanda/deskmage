@@ -121,7 +121,7 @@ impl CatalogModel {
 /// The recommended model for each [`Job`] comes before the others.
 pub const CATALOG: &[CatalogModel] = &[
     CatalogModel {
-        id: "gemma-4-e2b",
+        id: "deskmage-e2b",
         job: Job::Plan,
         repo: "google/gemma-4-E2B-it-qat-q4_0-gguf",
         revision: "675cff42a74c774d6cb76f76d8eacb49b48c9b93",
@@ -129,14 +129,26 @@ pub const CATALOG: &[CatalogModel] = &[
         params: "E2B (Q4_0)",
         runtime: Runtime::LlamaServer,
         style: None,
-        files: &[CatalogFile {
-            path: "gemma-4-E2B_q4_0-it.gguf",
-            size: 3_349_516_256,
-            sha256: "fa401b55b07ee70a54c6dae3903c783a6e65064312529ea57175cb5f8dec6634",
-            role: FileRole::Model,
-            release: None,
-        }],
-        summary: "Google's Gemma 4 E2B, as published: plans simple tasks. The default.",
+        files: &[
+            CatalogFile {
+                path: "gemma-4-E2B_q4_0-it.gguf",
+                size: 3_349_516_256,
+                sha256: "fa401b55b07ee70a54c6dae3903c783a6e65064312529ea57175cb5f8dec6634",
+                role: FileRole::Model,
+                release: None,
+            },
+            CatalogFile {
+                path: "deskmage-e2b.gguf",
+                size: 48_344_960,
+                sha256: "87192d27a15850cd82dd5715a888f352eb8884e174342b74b09b474b75a32a2c",
+                role: FileRole::Adapter,
+                release: Some(Release {
+                    repo: "SiluPanda/deskmage",
+                    tag: "deskmage-e2b-1",
+                }),
+            },
+        ],
+        summary: "Google's Gemma 4 E2B with our own training for desktop work. The default.",
     },
     CatalogModel {
         id: "deixis-0.8b",

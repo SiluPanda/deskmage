@@ -67,7 +67,8 @@ pub fn list(store: &ModelStore) -> String {
         }
     }
     out.push_str(
-        "\n* recommended. `deskmage models pull <model>` downloads one (it asks first).\n",
+        "\n* recommended. `deskmage models pull` downloads the first, and `deskmage models pull \
+         <model>`\nanother one (it asks first).\n",
     );
     out.push_str(&match (find_llama_server(store), build_to_get(store)) {
         (Some(p), _) => format!("They run in llama-server: {}\n", p.display()),
@@ -127,10 +128,16 @@ fn entry(store: &ModelStore, m: &CatalogModel, first: bool) -> String {
     )
 }
 
-/// Download `id`, and llama-server if there is none, after the user agrees
-/// (or with `yes`). Never without a terminal to ask on, unless `yes`.
-pub fn pull(store: &ModelStore, id: &str, yes: bool) -> Result<String, String> {
-    let m = model(id)?;
+/// Download `id` (or the first planning model), and llama-server if there
+/// is none, after the user agrees (or with `yes`). Never without a terminal
+/// to ask on, unless `yes`.
+pub fn pull(store: &ModelStore, id: Option<&str>, yes: bool) -> Result<String, String> {
+    let m = match id {
+        Some(id) => model(id)?,
+        None => catalog::for_job(Job::Plan)
+            .next()
+            .ok_or("deskmage knows no planning model")?,
+    };
     let wanted: Vec<&CatalogFile> = m
         .files
         .iter()
@@ -353,8 +360,7 @@ pub fn installed(store: &ModelStore) -> Installed {
 pub fn get_planner() -> Option<String> {
     let m = catalog::for_job(Job::Plan).next()?;
     Some(format!(
-        "`deskmage models pull {}` gets one that runs on this computer ({})",
-        m.id,
+        "`deskmage models pull` gets one that runs on this computer ({})",
         bytes(m.total_size())
     ))
 }

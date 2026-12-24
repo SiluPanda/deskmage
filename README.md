@@ -56,6 +56,12 @@ You need Rust 1.94.1 or later, a C compiler, and on a Mac the Swift 6.3 toolchai
 
 ## Use it
 
+First get a model that runs on your computer, or [choose another brain](#choose-the-brain):
+
+```sh
+deskmage models pull      # 3.4 GB; it asks first
+```
+
 **On a Mac,** open Deskmage and press ⌃⌥Space anywhere. Type what you want, or hold the keys
 and say it: your Mac turns it into text by itself, and no audio leaves it.
 
@@ -76,7 +82,8 @@ Deskmage names each step as it does it, and asks when something is missing.
 | Brain | You need | Good for |
 |---|---|---|
 | **Built-in rules** | nothing | Everyday commands, at once: "new tab", "scroll down", "open github.com". Tasks you have saved, with new values. |
-| **Any local model** | [Ollama](https://ollama.com), or a server that speaks OpenAI's API | Requests in plain words, on your computer. |
+| **Our local model** | `deskmage models pull` | Short requests in plain words, worked out on your computer, also offline. |
+| **Another local model** | [Ollama](https://ollama.com), or a server that speaks OpenAI's API | Trying what a bigger model can do on your computer. |
 | **A cloud model** | a key from Anthropic, OpenAI or Google | Long tasks with many steps. |
 | **Your AI agent** | Claude Code, Codex, Cursor or another MCP client | Letting an agent you already use work your computer, under your rules. |
 
