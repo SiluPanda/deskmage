@@ -1035,6 +1035,61 @@ async fn a_gtk4_field_that_draws_dots_is_a_password_field_and_is_not_read() {
     }
 }
 
+/// On GNOME another program draws the title bars of some apps, and says
+/// that they are the active windows.
+#[tokio::test]
+async fn what_draws_the_title_bar_is_not_the_app_in_front() {
+    const BARS: &str = ":1.3";
+    let desk = desktop();
+    {
+        let mut d = desk.lock().unwrap();
+        d.app(BARS, 4_000_003, "mutter-x11-frames");
+        let bar = Node::new(role::FRAME, "Sign in — Demo").at(100, 63, 400, 337);
+        d.add(BARS, &p(1), ROOT_PATH, bar.state(state::ACTIVE));
+        // It answers first.
+        d.node(REGISTRY, ROOT_PATH).children.rotate_right(1);
+        d.node(APP, &p(4)).states.push(state::FOCUSED);
+    }
+    let (ax, _server) = backend(&desk, None);
+    for _ in 0..20 {
+        assert_eq!(ax.frontmost().await.unwrap().name, "Login Demo");
+        assert_eq!(ax.focused().await.unwrap().unwrap().label, "Email");
+    }
+}
+
+/// Two apps say that they are in front: the display server knows.
+#[tokio::test]
+async fn of_two_active_windows_the_one_that_gets_the_keys_is_in_front() {
+    let desk = desktop();
+    let active = Node::new(role::FRAME, "top").at(600, 100, 300, 200);
+    desk.lock()
+        .unwrap()
+        .add(OTHER, &p(3), ROOT_PATH, active.state(state::ACTIVE));
+    let window = |id, pid| Window {
+        id,
+        pid: Some(pid),
+        shown: true,
+        ..Window::default()
+    };
+    let own = std::process::id();
+    let screen = Arc::new(Screen::with(vec![window(1, own), window(2, OTHER_PID)]));
+    let (ax, _server) = backend_on(&desk, None, Some(screen.clone()));
+    for _ in 0..10 {
+        for (id, name) in [(1, "Login Demo"), (2, "Terminal")] {
+            screen.front(Some(id));
+            assert_eq!(ax.frontmost().await.unwrap().name, name);
+        }
+    }
+    // An app in a sandbox calls itself by another pid: its own word counts.
+    screen.windows.lock().unwrap()[0].pid = Some(2);
+    screen.front(Some(1));
+    {
+        let mut d = desk.lock().unwrap();
+        d.node(OTHER, &p(3)).states.retain(|s| *s != state::ACTIVE);
+    }
+    assert_eq!(ax.frontmost().await.unwrap().name, "Login Demo");
+}
+
 #[tokio::test]
 async fn an_app_that_accessibility_does_not_know_is_still_the_one_in_front() {
     let desk = desktop();

@@ -14,7 +14,7 @@ use tokio::time::Instant;
 use zbus::Connection;
 
 use super::apps::{self, DesktopApp, Installed};
-use super::{Inner, ROOT_PATH, active_window};
+use super::{Inner, ROOT_PATH};
 use crate::dbus::{from_zbus, next_message};
 use crate::windows::Window;
 
@@ -205,7 +205,7 @@ impl Opening<'_> {
     async fn front(&self) -> Front {
         let new = |f: &dyn Fn(&Before) -> bool| self.before.as_ref().is_some_and(f);
         let mut keyboard = None;
-        if let Ok(Some((w, info))) = active_window(self.conn).await {
+        if let Ok(Some((w, info))) = self.inner.active_window(self.conn).await {
             let a = self.inner.app(self.conn, &w.bus).await;
             let named = [a.identity.as_deref(), Some(a.name.as_str())];
             if named.into_iter().flatten().any(|n| self.app.goes_by(n))

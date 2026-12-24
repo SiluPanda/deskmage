@@ -40,6 +40,11 @@ All notable changes to `deskmage` are documented in this file.
   keys on a button in focus did. Words are not typed into a button at all now, letters while
   a menu is open ask first, and text is judged again if the focus moves to another field just
   before it is typed.
+- **GNOME** (on X11): the app in front is told from the program that draws its title bar.
+  An approved step could fail there with "target changed".
+- After you take the mouse and click the pill to go on, deskmage waits until the mouse is
+  still. Moving it off the pill paused it again before, and on X11 the click itself could.
+  The pill keeps saying how to go on.
 - Buttons that show only a symbol (`+`, `=`, `×`) are found by it.
 - `open_app` also takes what an app is ("file manager") on Linux, and works when no app is
   open.

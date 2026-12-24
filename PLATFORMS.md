@@ -104,8 +104,8 @@ stand-in C tools.
 
 ### Run live on X11
 
-On Ubuntu 24.04 with openbox and the picom compositor, on a virtual screen (Xvfb), in
-December 2026:
+On Ubuntu 24.04, on a virtual screen, in December 2026. With openbox and the picom
+compositor (Xvfb):
 
 - AT-SPI2 with GTK 3 apps (gedit, Mousepad, Thunar) and GTK 4 ones (Calculator, Text
   Editor, Contacts, Calendar). Windows of 31 to 99 elements were read in 15 to 46 ms, and
@@ -119,8 +119,18 @@ December 2026:
   screen was seen to settle after 100 to 370 ms.
 - Password fields: all three kinds of GTK 4 are blacked out in the screenshot a model gets,
   exactly where they are.
-- The overlay above other windows, with its review card. Nobody could click it there: a
-  virtual screen has no mouse of its own, and deskmage's clicks do not count.
+
+With GNOME Shell 46 as Ubuntu sets it up, on the screen of a VNC server (TigerVNC). Its
+mouse and keyboard are devices of their own, so they can play the user:
+
+- Opening the same GNOME apps and Files, clicks on their controls, and text.
+- The overlay above the other windows. The user's click on a review card's Continue lets
+  the step go on, and one on Cancel ends it. The same click made with XTEST does nothing.
+- The kill switch: the user's Esc, twice, stops a batch and nothing runs until the user
+  clicks the pill. Esc sent twice with XTEST does nothing, nor does an XTEST click on the
+  pill.
+- The mouse yield: the agent stopped within a step of the user moving the mouse, and went
+  on after a click on the pill, once the mouse was still.
 
 ### Awaiting a live Linux desktop
 
@@ -128,10 +138,8 @@ None of the following has run on a real Linux desktop yet:
 
 - AT-SPI2 against Qt and Chromium apps and Firefox;
 - the portal dialogs of GNOME and KDE, and what they allow;
-- XInput2 with a real keyboard and mouse: the kill switch, mouse yield, and the user's
-  click on a review card;
-- the overlay stacking above other windows under GNOME Shell and KWin, and through
-  XWayland;
+- XInput2 with a keyboard and mouse that are not a VNC server's;
+- the overlay stacking above other windows under KWin, and through XWayland;
 - whether a given PipeWire or PulseAudio install ships `module-echo-cancel`, and how
   well it cancels;
 - the Secret Service of GNOME Keyring and KWallet.
@@ -149,6 +157,9 @@ None of the following has run on a real Linux desktop yet:
     it cannot be armed, the session does not start.
   - The overlay needs XWayland. There is no native layer-shell overlay yet.
 - **Both**:
+  - The title bars that GNOME draws for apps that have none of their own (LibreOffice,
+    many Qt apps) belong to another program, `mutter-x11-frames`. Their buttons are not
+    among the app's elements.
   - GTK 4 does not say which button of a dialog Return presses. Its dialogs start with the
     focus on that button, which is judged then. With the focus in a text field, Return
     counts as a key like any other. GTK 3 and web pages do say.

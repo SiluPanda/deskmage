@@ -42,7 +42,7 @@ deskmage demo
 - **It uses what the OS already knows.** deskmage reads the accessibility tree and Chrome DevTools before it looks at pixels. A semantic click takes 10.9 ms (p50, Apple M4).
 - **You stay in charge.** Press Esc twice to stop everything. Move your mouse and it lets go. Password fields are blacked out before a screenshot leaves the capture layer.
 
-> **Where it stands.** macOS on Apple Silicon is tested on a real Mac. The Linux build has worked real GTK apps on an X11 desktop, on a virtual screen: GNOME, KDE and Wayland are still untried. The Windows build passes its tests, but **has not run on a real desktop yet**. If you try one, please [tell us how it went](https://github.com/SiluPanda/deskmage/issues).
+> **Where it stands.** macOS on Apple Silicon is tested on a real Mac. The Linux build has worked real GTK apps on X11, under GNOME too, on a virtual screen: KDE and Wayland are still untried. The Windows build passes its tests, but **has not run on a real desktop yet**. If you try one, please [tell us how it went](https://github.com/SiluPanda/deskmage/issues).
 
 > **Where it's going.** The goal is one small model, fine-tuned for desktop work, that runs on your computer and can do what Skydive does. It will be optional, and it isn't out yet. Today you connect a model you choose, and voice still needs a cloud one.
 
@@ -101,7 +101,7 @@ deskmage demo
 | `deskmage-platform-macos` | **Phase 2, tested on real macOS.** The Swift 6.3 bridge. Accessibility snapshots and semantic actions. Input scoped to one app and tagged as synthetic. The event-tap kill switch and mouse yield. ScreenCaptureKit capture that blacks out secure fields before the pixels leave it. Vision OCR. The click-through overlay with its review card. Voice audio through VoiceProcessingIO (echo cancellation, noise suppression), with playback that a barge-in silences. The keychain, read-only, for API keys. |
 | `deskmage-cdp` | **Phase 2, tested on Chrome 159.** A live DevTools client and page backend: accessibility snapshots, hit-tested trusted clicks, text input, and keys (Return, Tab, shortcuts) as DevTools key events, never OS input. A browser-wide backend follows the tab the user is looking at; its refs name their tab, and a tab switch voids them. Page events void refs in wire order, before any reply that came after them is handled. It attaches only to a validated loopback endpoint the user turned on, or to a disposable headless Chrome that it launches with a temporary profile. |
 | `deskmage-mcp` | **Phase 1.** An MCP server and client over stdio, speaking the current revision (2026-07-28) and the 2025 revisions, with cancellation and progress. |
-| `deskmage-platform-linux` | **Phase 4: run live on X11 with GTK 3 and GTK 4 apps; Wayland, GNOME and KDE await a live desktop.** Safe Rust, with no C library linked. AT-SPI2 accessibility, with password fields never read. XTEST input on X11, and the RemoteDesktop portal on Wayland. The kill switch and mouse yield: XInput2 on X11, `/dev/input` on Wayland. Server-scaled, damage-driven frames and masked screenshots on X11; portal screenshots on Wayland. Echo-cancelled voice through the PulseAudio tools, which PipeWire also serves. The overlay with its review card and a clickable resume pill. The Secret Service, read only. `deskmage doctor`. Each part is tested against a fake that speaks its real protocol: see [PLATFORMS.md](PLATFORMS.md). |
+| `deskmage-platform-linux` | **Phase 4: run live on X11 and GNOME with GTK 3 and GTK 4 apps; Wayland and KDE await a live desktop.** Safe Rust, with no C library linked. AT-SPI2 accessibility, with password fields never read. XTEST input on X11, and the RemoteDesktop portal on Wayland. The kill switch and mouse yield: XInput2 on X11, `/dev/input` on Wayland. Server-scaled, damage-driven frames and masked screenshots on X11; portal screenshots on Wayland. Echo-cancelled voice through the PulseAudio tools, which PipeWire also serves. The overlay with its review card and a clickable resume pill. The Secret Service, read only. `deskmage doctor`. Each part is tested against a fake that speaks its real protocol: see [PLATFORMS.md](PLATFORMS.md). |
 | `deskmage-platform-win` | **Phase 4: cross-compiled and unit-tested, awaiting a real Windows machine.** UI Automation accessibility, with password fields never read. `SendInput` tagged as synthetic. The kill switch and mouse yield through low-level hooks. Desktop Duplication frames, scaled on the GPU and driven by Windows' dirty rectangles, and masked screenshots. Windows OCR. Voice through WASAPI communications streams. The overlay with its review card and a clickable resume pill, kept out of capture. Credential Manager, read only. The daemon on a named pipe only the user may open. `deskmage doctor`. See [PLATFORMS.md](PLATFORMS.md). |
 
 ### Inside `deskmage-core`
@@ -520,8 +520,8 @@ synthetic audio, so treat the ratios as indicative.
 
 **Not there yet:**
 
-- Windows has not run on a real desktop. Linux has, on X11 with GTK apps and a virtual
-  screen, but not under GNOME, KDE or Wayland, nor with Qt apps or a browser.
+- Windows has not run on a real desktop. Linux has, on X11 and GNOME with GTK apps and a
+  virtual screen, but not under KDE or Wayland, nor with Qt apps or a browser.
 - A spoken conversation needs a live model in the cloud (Gemini Live or OpenAI Realtime)
   and your key. Hold-to-talk stays on the Mac, but takes one request at a time, and
   answers in writing.

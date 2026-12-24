@@ -636,31 +636,66 @@ fn nothing_active() -> PlatformError {
     PlatformError::NotFound("no window is active".into())
 }
 
-/// The active window (a top-level with the ACTIVE state) and what it
-/// says about itself.
-pub async fn active_window(conn: &Connection) -> PlatformResult<Option<(ObjRef, NodeInfo)>> {
+/// GNOME (mutter 43 and later) has this program draw the title bars of the
+/// X11 apps that draw none themselves. Each bar is a window that says it
+/// is active whenever the app's own is.
+const TITLE_BARS: &str = "mutter-x11-frames";
+
+/// Once a window says it is active, how long to wait for the one that the
+/// display server has in front to say so too.
+const FRONT_WITHIN: Duration = Duration::from_millis(100);
+
+/// The active window (a top-level with the ACTIVE state) of `apps`. Where
+/// several say they are, it is the one of the process `front`; if that one
+/// does not say so (a sandboxed app has another pid here), the first.
+async fn active_window(
+    conn: &Connection,
+    apps: Vec<ObjRef>,
+    front: Option<u32>,
+) -> PlatformResult<Option<(ObjRef, NodeInfo)>> {
     let mut set = JoinSet::new();
-    for app in apps(conn).await? {
+    for app in apps {
         let conn = conn.clone();
         set.spawn(async move {
             for w in children(&conn, &app).await.unwrap_or_default() {
                 let st: PlatformResult<Vec<u32>> =
                     call(&conn, &w.bus, &w.path, ACCESSIBLE, "GetState", &()).await;
                 if st.is_ok_and(|s| States::from_words(&s).has(state::ACTIVE)) {
-                    return Some(w);
+                    let (name, pid) = tokio::join!(
+                        property::<String>(&conn, &app.bus, &app.path, ACCESSIBLE, "Name"),
+                        pid_of(&conn, &app.bus),
+                    );
+                    let bar = name.is_ok_and(|n| n == TITLE_BARS);
+                    return (!bar).then_some((w, pid.ok()));
                 }
             }
             None
         });
     }
-    while let Some(r) = set.join_next().await {
-        if let Ok(Some(w)) = r {
-            set.abort_all();
-            let info = read_node(conn, &w, false).await?;
-            return Ok(Some((w, info)));
+    let mut found = None;
+    let mut until = None;
+    loop {
+        let next = match until {
+            Some(t) => tokio::time::timeout_at(t, set.join_next())
+                .await
+                .unwrap_or_default(),
+            None => set.join_next().await,
+        };
+        let Some(answer) = next else { break };
+        let Ok(Some((w, pid))) = answer else { continue };
+        if front.is_none() || pid == front {
+            found = Some(w);
+            break;
+        }
+        if found.is_none() {
+            found = Some(w);
+            until = Some(tokio::time::Instant::now() + FRONT_WITHIN);
         }
     }
-    Ok(None)
+    set.abort_all();
+    let Some(w) = found else { return Ok(None) };
+    let info = read_node(conn, &w, false).await?;
+    Ok(Some((w, info)))
 }
 
 /// The best action to press with among an object's action names.
@@ -1066,6 +1101,13 @@ impl Inner {
         self.windows().await?.into_iter().find(|w| w.active)
     }
 
+    /// The window in front, as the accessibility bus has it, and what it
+    /// says about itself.
+    async fn active_window(&self, conn: &Connection) -> PlatformResult<Option<(ObjRef, NodeInfo)>> {
+        let (apps, front) = tokio::join!(apps(conn), self.active());
+        active_window(conn, apps?, front.and_then(|w| w.pid)).await
+    }
+
     async fn activate(&self, id: u32) -> PlatformResult<()> {
         let Some(w) = self.windows.clone() else {
             return Err(PlatformError::unsupported("raising a window on Wayland"));
@@ -1198,7 +1240,7 @@ impl Inner {
                     .map_err(|_| PlatformError::NotFound(format!("pid {pid}")))?;
                 (app_for_pid(&conn, pid).await?, None)
             }
-            None => match active_window(&conn).await? {
+            None => match self.active_window(&conn).await? {
                 Some((w, info)) => (w.app_root(), Some(info.name)),
                 None => {
                     let w = self.active().await.ok_or_else(nothing_active)?;
@@ -1270,7 +1312,7 @@ impl Inner {
     async fn focused(&self) -> PlatformResult<Option<LiveElement>> {
         let conn = self.conn().await?;
         let tracked = lock(&self.focus).clone();
-        let (window, tracked) = tokio::join!(active_window(&conn), async {
+        let (window, tracked) = tokio::join!(self.active_window(&conn), async {
             let obj = tracked?;
             let el = self.live(&conn, &obj).await.ok()?;
             el.focused.then_some((obj, el))
@@ -1297,7 +1339,7 @@ impl Inner {
     /// it is: its dialogs start with the focus on it.
     async fn default_button(&self) -> PlatformResult<Option<LiveElement>> {
         let conn = self.conn().await?;
-        let Some((window, _)) = active_window(&conn).await? else {
+        let Some((window, _)) = self.active_window(&conn).await? else {
             return Ok(None);
         };
         if self.app(&conn, &window.bus).await.gtk4()? {
@@ -1316,7 +1358,7 @@ impl Inner {
 
     async fn hit_test(&self, at: Point) -> PlatformResult<Option<LiveElement>> {
         let conn = self.conn().await?;
-        let Some((window, info)) = active_window(&conn).await? else {
+        let Some((window, info)) = self.active_window(&conn).await? else {
             return Ok(None);
         };
         let a = self.app(&conn, &window.bus).await;
@@ -1341,7 +1383,7 @@ impl Inner {
 
     async fn frontmost(&self) -> PlatformResult<AppContext> {
         let conn = self.conn().await?;
-        if let Some((window, info)) = active_window(&conn).await? {
+        if let Some((window, info)) = self.active_window(&conn).await? {
             self.watch_app(&window.bus);
             return Ok(self.context(&conn, &window.bus, Some(info.name)).await);
         }
