@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
 
-use super::catalog::{self, CatalogFile, CatalogModel, FileRole, Job, Runtime};
+use super::catalog::{self, CatalogFile, CatalogModel, FileRole, Job, Release, Runtime};
 use super::runtime::{self, Build};
 use super::store::{FileState, ModelStore, StoreError};
 use crate::grounder::PromptStyle;
@@ -26,7 +26,9 @@ fn every_catalog_model_is_pinned_to_a_commit_a_size_and_a_hash() {
         assert!(!m.files.is_empty());
         for f in m.files {
             assert!(hex(f.sha256, 64), "{}", f.path);
-            assert!(f.size > 100_000_000, "{}", f.path);
+            assert!(f.size > 10_000_000, "{}", f.path);
+            // What was added to a model is published where that was done.
+            assert_eq!(f.release.is_some(), f.role == FileRole::Adapter);
         }
         assert!(m.file(FileRole::Model).is_some());
         match (m.job, m.runtime) {
@@ -81,6 +83,7 @@ fn test_model(files: &[(&str, &[u8])]) -> CatalogModel {
             size: data.len() as u64,
             sha256: sha(data),
             role: FileRole::Model,
+            release: None,
         })
         .collect();
     CatalogModel {
@@ -209,7 +212,14 @@ fn every_llama_server_build_is_pinned() {
     for b in runtime::BUILDS {
         assert!(hex(b.sha256, 64), "{}", b.archive);
         assert!(b.size > 10_000_000 && b.archive.contains(b.version));
-        assert!(b.folder.contains(b.version) && b.page().ends_with(b.version));
+        assert!(b.folder.contains(b.version));
+        assert_eq!(
+            b.release().page(),
+            format!(
+                "https://github.com/ggml-org/llama.cpp/releases/tag/{}",
+                b.version
+            )
+        );
     }
     assert_eq!(
         Build::here().is_some(),
@@ -275,7 +285,8 @@ async fn llama_server_comes_with_the_models_and_is_unpacked_whole() {
         let st = store.clone();
         let pull = tokio::spawn(async move { st.pull_runtime(&b, &mut |_| {}).await });
         let req = server.request().await;
-        assert_eq!(req.path, format!("/{}/{}", b.version, b.archive));
+        let from = "/ggml-org/llama.cpp/releases/download";
+        assert_eq!(req.path, format!("{from}/{}/{}", b.version, b.archive));
         req.respond_bytes(200, "application/octet-stream", data)
             .await;
         pull.await.unwrap()
@@ -405,6 +416,51 @@ async fn a_pull_streams_each_file_through_its_pinned_hash() {
     assert!(store.remove(&m).unwrap());
     assert!(!store.remove(&m).unwrap());
     assert!(!store.installed(&m));
+}
+
+#[tokio::test]
+async fn what_was_added_to_a_model_comes_from_where_it_was_published() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut m = test_model(&[("model.gguf", b"weights"), ("added.gguf", b"more")]);
+    let mut files = m.files.to_vec();
+    files[1] = CatalogFile {
+        path: "added.gguf",
+        role: FileRole::Adapter,
+        release: Some(Release {
+            repo: "acme/desk",
+            tag: "model-1",
+        }),
+        ..files[1]
+    };
+    m.files = Box::leak(files.into_boxed_slice());
+    let mut server = MockHttp::start().await;
+    let store = Arc::new(
+        ModelStore::with_source(dir.path(), &server.url(""))
+            .unwrap()
+            .with_headroom(0),
+    );
+    let st = store.clone();
+    let pull = tokio::spawn(async move { st.pull(&m, &mut |_| {}).await });
+    for (path, data) in [
+        (
+            format!("/acme/test-GGUF/resolve/{REV}/sub/model.gguf"),
+            &b"weights"[..],
+        ),
+        (
+            "/acme/desk/releases/download/model-1/added.gguf".into(),
+            b"more",
+        ),
+    ] {
+        let req = server.request().await;
+        assert_eq!(req.path, path);
+        req.respond_bytes(200, "application/octet-stream", data)
+            .await;
+    }
+    let r = pull.await.unwrap().unwrap();
+    assert_eq!(r.downloaded, ["model.gguf", "added.gguf"]);
+    // Side by side, however far apart they were.
+    let paths = store.ready(&m).unwrap();
+    assert_eq!(paths[0].parent(), paths[1].parent());
 }
 
 #[tokio::test]

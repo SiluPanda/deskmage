@@ -4,6 +4,8 @@
 //! with the first model, and it stays in the models' folder: nothing is
 //! installed in the system.
 
+use super::catalog::Release;
+
 /// One release of llama.cpp for one kind of computer.
 #[derive(Clone, Copy, Debug)]
 pub struct Build {
@@ -27,8 +29,8 @@ pub const PROGRAM: &str = "llama-server";
 
 pub const LICENSE: &str = "MIT";
 
-/// Where the builds come from: `<here>/<version>/<archive>`.
-pub const SOURCE: &str = "https://github.com/ggml-org/llama.cpp/releases/download";
+/// Where the builds come from.
+pub const REPO: &str = "ggml-org/llama.cpp";
 
 const VERSION: &str = "b13681";
 const FOLDER: &str = "llama-b13681";
@@ -73,11 +75,10 @@ impl Build {
             .find(|b| b.os == std::env::consts::OS && b.arch == std::env::consts::ARCH)
     }
 
-    /// Its page.
-    pub fn page(&self) -> String {
-        format!(
-            "https://github.com/ggml-org/llama.cpp/releases/tag/{}",
-            self.version
-        )
+    pub fn release(&self) -> Release {
+        Release {
+            repo: REPO,
+            tag: self.version,
+        }
     }
 }

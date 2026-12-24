@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use deskmage_bench::rig::Rig;
 use deskmage_bench::sim::SimConfig;
-use deskmage_brain::models::catalog::{CatalogFile, CatalogModel, FileRole, Job, Runtime};
+use deskmage_brain::models::catalog::{CatalogFile, CatalogModel, FileRole, Job, Release, Runtime};
 use deskmage_brain::models::store::{ModelStore, hash_file};
 use deskmage_brain::planner::Planner;
 use deskmage_brain::task::{Task, TaskConfig, TaskOutcome};
@@ -23,8 +23,9 @@ use serde_json::Value;
 #[test]
 fn llama_server() {
     if let Ok(port) = std::env::var("DESKMAGE_LLAMA_PORT") {
-        let model = std::env::var("DESKMAGE_LLAMA_MODEL").unwrap();
-        assert_eq!(std::fs::read(model).unwrap(), WEIGHTS);
+        let file = |name| std::fs::read(std::env::var(name).unwrap()).unwrap();
+        assert_eq!(file("DESKMAGE_LLAMA_MODEL"), WEIGHTS);
+        assert_eq!(file("DESKMAGE_LLAMA_LORA"), ADDED);
         let listener = TcpListener::bind(format!("127.0.0.1:{port}")).unwrap();
         println!("main: model loaded");
         for conn in listener.incoming().flatten() {
@@ -34,6 +35,7 @@ fn llama_server() {
 }
 
 const WEIGHTS: &[u8] = b"all that a tiny model knows";
+const ADDED: &[u8] = b"and what it learned about desktops";
 
 /// What the tiny model does: it presses the note's row, and once it sees
 /// that it did, says so.
@@ -80,7 +82,7 @@ fn answer(mut conn: TcpStream) {
     );
 }
 
-/// A `llama-server` in `dir`: this binary, given the port and the model it
+/// A `llama-server` in `dir`: this binary, given the port and the files it
 /// was told of.
 fn program(dir: &Path) -> PathBuf {
     let me = std::env::current_exe().unwrap();
@@ -93,10 +95,11 @@ fn program(dir: &Path) -> PathBuf {
              case \"$1\" in\n\
              --port) DESKMAGE_LLAMA_PORT=$2 ;;\n\
              --model) DESKMAGE_LLAMA_MODEL=$2 ;;\n\
+             --lora) DESKMAGE_LLAMA_LORA=$2 ;;\n\
              esac\n\
              shift\n\
              done\n\
-             export DESKMAGE_LLAMA_PORT DESKMAGE_LLAMA_MODEL\n\
+             export DESKMAGE_LLAMA_PORT DESKMAGE_LLAMA_MODEL DESKMAGE_LLAMA_LORA\n\
              exec '{}' llama_server --exact --nocapture\n",
             me.display()
         ),
@@ -106,12 +109,25 @@ fn program(dir: &Path) -> PathBuf {
     path
 }
 
-/// The tiny model's catalog entry, its file already in `store`.
+/// The tiny model's catalog entry, its files already in `store`.
 fn installed(store: &ModelStore) -> CatalogModel {
     let folder = store.dir().join("tiny");
     std::fs::create_dir_all(&folder).unwrap();
-    let file = folder.join("tiny.gguf");
-    std::fs::write(&file, WEIGHTS).unwrap();
+    let file = |name: &'static str, data: &[u8], role, release| {
+        let path = folder.join(name);
+        std::fs::write(&path, data).unwrap();
+        CatalogFile {
+            path: name,
+            size: data.len() as u64,
+            sha256: Box::leak(hash_file(&path).unwrap().into_boxed_str()),
+            role,
+            release,
+        }
+    };
+    let added = Release {
+        repo: "acme/tiny-desktops",
+        tag: "v1",
+    };
     CatalogModel {
         id: "tiny",
         job: Job::Plan,
@@ -121,12 +137,10 @@ fn installed(store: &ModelStore) -> CatalogModel {
         params: "tiny",
         runtime: Runtime::LlamaServer,
         style: None,
-        files: Box::leak(Box::new([CatalogFile {
-            path: "tiny.gguf",
-            size: WEIGHTS.len() as u64,
-            sha256: Box::leak(hash_file(&file).unwrap().into_boxed_str()),
-            role: FileRole::Model,
-        }])),
+        files: Box::leak(Box::new([
+            file("tiny.gguf", WEIGHTS, FileRole::Model, None),
+            file("desktops.gguf", ADDED, FileRole::Adapter, Some(added)),
+        ])),
         summary: "",
     }
 }

@@ -12,7 +12,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use deskmage_brain::grounder::{HttpGrounder, HttpGrounderConfig, PromptStyle};
-use deskmage_brain::models::catalog::{self, CATALOG, CatalogModel, FileRole, Job, Runtime};
+use deskmage_brain::models::catalog::{
+    self, CATALOG, CatalogFile, CatalogModel, FileRole, Job, Runtime,
+};
 use deskmage_brain::models::runtime::{self, Build};
 use deskmage_brain::models::store::{FileState, ModelStore, Progress, bytes};
 use deskmage_brain::models::{ModelServer, ServerSpec, find_program};
@@ -129,12 +131,12 @@ fn entry(store: &ModelStore, m: &CatalogModel, first: bool) -> String {
 /// (or with `yes`). Never without a terminal to ask on, unless `yes`.
 pub fn pull(store: &ModelStore, id: &str, yes: bool) -> Result<String, String> {
     let m = model(id)?;
-    let missing: u64 = m
+    let wanted: Vec<&CatalogFile> = m
         .files
         .iter()
         .filter(|f| store.state(m, f) != FileState::Present)
-        .map(|f| f.size)
-        .sum();
+        .collect();
+    let missing: u64 = wanted.iter().map(|f| f.size).sum();
     let here = missing == 0 && store.ready(m).is_ok();
     let build = build_to_get(store).filter(|_| m.runtime == Runtime::LlamaServer);
     if here && build.is_none() {
@@ -143,23 +145,15 @@ pub fn pull(store: &ModelStore, id: &str, yes: bool) -> Result<String, String> {
     let free = store.free_space().map_err(|e| e.to_string())?;
     eprintln!("{}: {}", m.id, m.summary);
     if !here {
-        eprintln!(
-            "  {}, {} from {} ({}, commit {})",
-            match m.files.len() {
-                1 => "1 file".to_string(),
-                n => format!("{n} files"),
-            },
-            bytes(missing.max(1)),
-            m.page(),
-            m.license,
-            &m.revision[..12],
-        );
+        for line in sources(m, &wanted) {
+            eprintln!("  {line}");
+        }
     }
     if let Some(b) = build {
         eprintln!(
             "  llama-server, which runs it, {} from {} ({})",
             bytes(b.size),
-            b.page(),
+            b.release().page(),
             runtime::LICENSE
         );
     }
@@ -234,6 +228,35 @@ pub fn pull(store: &ModelStore, id: &str, yes: bool) -> Result<String, String> {
         Job::Point => format!("{} is installed: use it with {}\n", m.id, flags(m)),
     });
     Ok(out)
+}
+
+/// What of `m` is to come from where: a line for its repository, and one
+/// for each file that is published elsewhere. All of it, if every file is
+/// here and one of them is not what it should be.
+fn sources(m: &CatalogModel, wanted: &[&CatalogFile]) -> Vec<String> {
+    let all: Vec<&CatalogFile> = m.files.iter().collect();
+    let files = if wanted.is_empty() { &all } else { wanted };
+    let (elsewhere, own): (Vec<&CatalogFile>, Vec<&CatalogFile>) =
+        files.iter().partition(|f| f.release.is_some());
+    let mut out = Vec::new();
+    if !own.is_empty() {
+        out.push(format!(
+            "{}, {} from {} ({}, commit {})",
+            match own.len() {
+                1 => "1 file".to_string(),
+                n => format!("{n} files"),
+            },
+            bytes(own.iter().map(|f| f.size).sum()),
+            m.page(),
+            m.license,
+            &m.revision[..12],
+        ));
+    }
+    out.extend(elsewhere.into_iter().filter_map(|f| {
+        let page = f.release?.page();
+        Some(format!("{}, {} from {page}", f.name(), bytes(f.size)))
+    }));
+    out
 }
 
 /// Read installed files again and check them; every installed model, or
@@ -384,15 +407,16 @@ pub fn local_planner(
     let paths = store.ready(m).map_err(|e| e.to_string())?;
     let weights = path_of(m, &paths, FileRole::Model)?;
     let program = llama_server(store, m, program)?;
+    let mut spec = ServerSpec::llama_text(program.clone(), &weights, CONTEXT);
+    if m.file(FileRole::Adapter).is_some() {
+        spec = spec.with_adapter(&path_of(m, &paths, FileRole::Adapter)?);
+    }
     eprintln!(
         "deskmage: planning with {} on this computer ({})",
         m.id,
         program.display()
     );
-    Ok(LocalPlanner::new(
-        m.id,
-        ServerSpec::llama_text(program, &weights, CONTEXT),
-    ))
+    Ok(LocalPlanner::new(m.id, spec))
 }
 
 /// Where a session's grounding model comes from.

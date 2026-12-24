@@ -71,6 +71,14 @@ impl ServerSpec {
         s
     }
 
+    /// The model with what more training added to it, from a file made for
+    /// exactly these weights.
+    pub fn with_adapter(mut self, adapter: &Path) -> Self {
+        self.args
+            .extend(["--lora".into(), adapter.to_string_lossy().into_owned()]);
+        self
+    }
+
     fn llama(program: PathBuf, model: &Path, context: u32) -> Self {
         let args = [
             "--model",

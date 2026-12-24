@@ -14,13 +14,16 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
-use super::catalog::{CatalogFile, CatalogModel};
+use super::catalog::{CatalogFile, CatalogModel, Release};
 use super::runtime::{self, Build};
 use super::server::find_program;
 use crate::planner::http::is_loopback;
 
 /// Where models come from.
 pub const DEFAULT_SOURCE: &str = "https://huggingface.co";
+
+/// Where the files of a [`Release`] come from.
+const RELEASES: &str = "https://github.com";
 
 /// Disk space a download leaves free.
 pub const HEADROOM: u64 = 2 * 1024 * 1024 * 1024;
@@ -120,7 +123,7 @@ struct Seen {
 pub struct ModelStore {
     dir: PathBuf,
     source: Url,
-    /// Where [`runtime`]'s builds come from.
+    /// Where the files of a [`Release`] come from.
     releases: Url,
     headroom: u64,
 }
@@ -146,7 +149,7 @@ impl ModelStore {
         ModelStore {
             dir: dir.into(),
             source: Url::parse(DEFAULT_SOURCE).expect("a valid URL"),
-            releases: Url::parse(runtime::SOURCE).expect("a valid URL"),
+            releases: Url::parse(RELEASES).expect("a valid URL"),
             headroom: HEADROOM,
         }
     }
@@ -357,13 +360,16 @@ impl ModelStore {
             .into_iter()
             .map(|f| Pinned {
                 name: f.name(),
-                url: format!(
-                    "{}/{}/resolve/{}/{}",
-                    self.source.as_str().trim_end_matches('/'),
-                    m.repo,
-                    m.revision,
-                    f.path
-                ),
+                url: match f.release {
+                    Some(r) => self.in_release(r, f.path),
+                    None => format!(
+                        "{}/{}/resolve/{}/{}",
+                        self.source.as_str().trim_end_matches('/'),
+                        m.repo,
+                        m.revision,
+                        f.path
+                    ),
+                },
                 size: f.size,
                 sha256: f.sha256,
             })
@@ -384,6 +390,16 @@ impl ModelStore {
             report.downloaded.push(f.name.into());
         }
         Ok(report)
+    }
+
+    /// The address of the file `name` in `r`.
+    fn in_release(&self, r: Release, name: &str) -> String {
+        format!(
+            "{}/{}/releases/download/{}/{name}",
+            self.releases.as_str().trim_end_matches('/'),
+            r.repo,
+            r.tag
+        )
     }
 
     /// Whether the disk has room for what is still to come of `files`,
@@ -613,12 +629,7 @@ impl ModelStore {
         std::fs::create_dir_all(&folder).map_err(io(&folder))?;
         let f = Pinned {
             name: b.archive,
-            url: format!(
-                "{}/{}/{}",
-                self.releases.as_str().trim_end_matches('/'),
-                b.version,
-                b.archive
-            ),
+            url: self.in_release(b.release(), b.archive),
             size: b.size,
             sha256: b.sha256,
         };
