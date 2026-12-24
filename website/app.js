@@ -1,4 +1,11 @@
 (() => {
+  // The film starts by itself, except for people who asked for less motion
+  const film = document.getElementById('film');
+  if (film && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    film.removeAttribute('autoplay');
+    film.pause();
+  }
+
   // Tab switching (supports multiple independent tab groups)
   document.querySelectorAll('[data-tabs]').forEach((group) => {
     const buttons = group.querySelectorAll('.tab-btn');

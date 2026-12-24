@@ -5,7 +5,7 @@ on:
     branches: [main]
     paths:
       - "website/**"
-      - "docs/assets/demo.gif"
+      - "docs/assets/desktop.*"
       - "docs/assets/social.png"
       - "scripts/deskmage.svg"
       - ".github/workflows/pages.yml"
@@ -30,7 +30,7 @@ jobs:
         run: |
           mkdir -p _site/assets
           cp -R website/* _site/
-          cp docs/assets/demo.gif _site/assets/demo.gif
+          cp docs/assets/desktop.mp4 docs/assets/desktop.jpg _site/assets/
           cp scripts/deskmage.svg _site/assets/deskmage.svg
           cp docs/assets/social.png _site/assets/social.png
           touch _site/.nojekyll

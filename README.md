@@ -22,11 +22,11 @@
 </div>
 
 <p align="center">
-  <img src="docs/assets/demo.gif" alt="deskmage demo: instant commands, the risk firewall, a saved task repeated with new values, and aim checks" width="900" />
+  <img src="docs/assets/desktop.gif" alt="Deskmage on an Ubuntu desktop: it adds a contact, makes a folder and moves a file into it, and shows a card that asks before it puts a file in the trash" width="900" />
 </p>
 
 <p align="center">
-  <sub>Real output of <code>deskmage demo</code>, slowed down for reading. It runs on a simulated desktop, so it needs no API key and no permission.</sub>
+  <sub>Real apps on Ubuntu 24.04, in real time. Our local model does the thinking, on a server's processor and without a graphics card. The last request would delete a file, so it waits for a click.</sub>
 </p>
 
 ## Install
@@ -37,7 +37,7 @@ deskmage demo      # a short tour on a simulated desktop: no key, no permission
 ```
 
 This is for macOS 14 or later on Apple silicon, and Linux on x86_64 (glibc 2.35 or newer:
-Ubuntu 22.04, Debian 12, Fedora 36 and later). The download is about 9 MB. The
+Ubuntu 22.04, Debian 12, Fedora 36 and later). The download is about 10 MB. The
 [script](scripts/install.sh) checks it against the release's `SHA256SUMS` and needs no
 sudo. On macOS it puts `Deskmage.app` in `~/Applications`. On both it adds a `deskmage`
 command in `~/.local/bin`.
@@ -48,6 +48,14 @@ on your `PATH`.
 
 The macOS app is not notarized yet. If you download the disk image in a browser, macOS
 blocks the first open: allow it in System Settings › Privacy & Security.
+
+<details>
+<summary>What <code>deskmage demo</code> looks like</summary>
+<br />
+<img src="docs/assets/demo.gif" alt="deskmage demo: instant commands, the risk firewall, a saved task repeated with new values, and aim checks" width="900" />
+<br />
+<sub>Its real output, slowed down for reading.</sub>
+</details>
 
 ### Build from source
 
@@ -156,13 +164,15 @@ alternatives.
 |---|---|
 | **macOS** (14 or later, Apple silicon) | Tested on a real Mac. |
 | **Linux** | Works with real GTK apps on X11, under GNOME too, on a virtual screen. KDE, Wayland and Qt apps are untried. |
-| **Windows** | Passes its tests, but has **not run on a real desktop yet**. |
+| **Windows** | Works with Notepad, Calculator, File Explorer and a browser on Windows Server 2025, on a virtual screen. Windows 10 and 11 are untried. |
 
 If you try one of the untried ones, please
 [tell us how it went](https://github.com/SiluPanda/deskmage/issues).
 
 **Not there yet:**
 
+- The local model gets things wrong. It did 25 of 30 everyday requests in real apps on a GNOME
+  desktop: [which ones](docs/MODEL.md#how-well-it-works). For long tasks, use a cloud model.
 - A spoken conversation needs a live model in the cloud (Gemini Live or OpenAI Realtime)
   and your key. Holding ⌃⌥Space to speak stays on the Mac, but takes one request at a time
   and answers in writing.
@@ -175,6 +185,7 @@ If you try one of the untried ones, please
 
 - [Using deskmage](docs/GUIDE.md): every command, voice, tasks, saved tasks, local models.
 - [Connecting agents](docs/AGENTS.md): setup for each client, and tips.
+- [Our local model](docs/MODEL.md): how well it works, what it can't do, how it was trained.
 - [Safety](docs/SAFETY.md) and [reporting a hole in it](SECURITY.md).
 - [Inside deskmage](docs/INTERNALS.md): what each part does, and how fast.
 - [Building and packaging](docs/BUILDING.md), and [what each OS needs](PLATFORMS.md).

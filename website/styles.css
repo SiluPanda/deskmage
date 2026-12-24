@@ -249,7 +249,7 @@ code, pre {
   box-shadow: var(--shadow), 0 0 0 1px rgba(11, 95, 255, 0.16);
 }
 
-.terminal-frame img {
+.terminal-frame video {
   display: block;
   width: 100%;
   height: auto;

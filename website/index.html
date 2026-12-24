@@ -51,11 +51,15 @@
         </div>
 
         <div class="terminal-frame">
-          <img src="assets/demo.gif" alt="Real output of deskmage demo: instant commands, the risk firewall, a saved task repeated with new values, and aim checks" />
+          <video id="film" autoplay muted loop playsinline controls poster="assets/desktop.jpg" width="1280" height="800"
+            aria-label="Deskmage on an Ubuntu desktop: it adds a contact, makes a folder and moves a file into it, and shows a card that asks before it puts a file in the trash">
+            <source src="assets/desktop.mp4" type="video/mp4" />
+          </video>
         </div>
         <p class="terminal-caption">
-          Real output of <code>deskmage demo</code>, slowed down for reading. It runs on a simulated
-          desktop, so it needs no key and no permission.
+          Real apps on Ubuntu 24.04, in real time. Our local model does the thinking, on a server's
+          processor and without a graphics card. The last request would delete a file, so it waits
+          for a click.
         </p>
       </div>
     </section>
@@ -157,7 +161,7 @@
             <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="windows">Windows</button>
           </div>
           <div class="tab-panel active" data-panel="macos">
-            <p class="tab-panel-note">macOS 14 or later on Apple silicon. Tested on a real Mac. The download is about 9 MB, is checked against the release's checksums, and needs no sudo.</p>
+            <p class="tab-panel-note">macOS 14 or later on Apple silicon. Tested on a real Mac. The download is about 10 MB, is checked against the release's checksums, and needs no sudo.</p>
             <div class="code-block">
               <div class="code-head"><span>Terminal</span><button class="copy-btn" type="button" data-copy>Copy</button></div>
               <pre>curl -fsSL https://raw.githubusercontent.com/SiluPanda/deskmage/main/scripts/install.sh | sh
@@ -173,7 +177,7 @@ deskmage demo</pre>
             </div>
           </div>
           <div class="tab-panel" data-panel="windows">
-            <p class="tab-panel-note">Preview: it passes its tests, but has not run on a real desktop yet. Unzip the file from the <a href="https://github.com/SiluPanda/deskmage/releases/latest">latest release</a> and put its folder on your <code>PATH</code>.</p>
+            <p class="tab-panel-note">Works with Notepad, Calculator, File Explorer and a browser on Windows Server 2025, on a virtual screen. Windows 10 and 11 are untried. Unzip the file from the <a href="https://github.com/SiluPanda/deskmage/releases/latest">latest release</a> and put its folder on your <code>PATH</code>.</p>
             <div class="code-block">
               <div class="code-head"><span>PowerShell</span><button class="copy-btn" type="button" data-copy>Copy</button></div>
               <pre>deskmage demo</pre>
