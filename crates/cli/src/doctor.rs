@@ -5,6 +5,8 @@ use deskmage_core::geometry::DisplayInfo;
 use deskmage_core::secret::{KEYCHAIN_SERVICE, KeySource, Provider, SecretStore, find_key};
 use serde::Serialize;
 
+use crate::models::{self, Installed};
+
 #[derive(Clone, Debug, Serialize)]
 pub struct PermissionStatus {
     pub name: &'static str,
@@ -29,6 +31,8 @@ pub struct Report {
     pub displays: Vec<DisplayInfo>,
     /// Chromium-family browsers found (candidates for the CDP fast path).
     pub browsers: Vec<&'static str>,
+    /// The models on this computer, and the program that runs them.
+    pub local_models: Installed,
     /// Where each model provider's API key is (never the key).
     pub keys: Vec<KeyStatus>,
     pub notes: Vec<String>,
@@ -128,12 +132,15 @@ pub fn gather() -> Report {
     gather_with(
         Environment::detect(),
         key_statuses(deskmage_core::secret::process_env, crate::keychain()),
+        models::store()
+            .map(|s| models::installed(&s))
+            .unwrap_or_default(),
     )
 }
 
-/// [`gather`] with the toolchain/OS facts and the keys supplied
-/// (`Environment::detect` spawns `sysctl`, `sw_vers` and `rustc`).
-pub fn gather_with(env: Environment, keys: Vec<KeyStatus>) -> Report {
+/// [`gather`] with the toolchain/OS facts, the keys and the models
+/// supplied (`Environment::detect` spawns `sysctl`, `sw_vers` and `rustc`).
+pub fn gather_with(env: Environment, keys: Vec<KeyStatus>, local_models: Installed) -> Report {
     let mut notes = Vec::new();
     #[allow(unused_mut)]
     let mut permissions: Vec<PermissionStatus> = Vec::new();
@@ -282,6 +289,7 @@ pub fn gather_with(env: Environment, keys: Vec<KeyStatus>) -> Report {
         sound_muted,
         displays,
         browsers,
+        local_models,
         keys,
         notes,
     }
@@ -325,6 +333,30 @@ pub fn render(r: &Report) -> String {
             r.browsers.join(", ")
         }
     ));
+    let local = &r.local_models;
+    let planning = match local.planning {
+        Some(id) => id.to_string(),
+        None => format!(
+            "none{}",
+            models::get_planner()
+                .map(|g| format!(": {g}"))
+                .unwrap_or_default()
+        ),
+    };
+    let grounding = if local.grounding.is_empty() {
+        "none".into()
+    } else {
+        local.grounding.join(", ")
+    };
+    out.push_str(&format!(
+        "\nlocal models (`deskmage models`)\n  planning  {planning}\n  grounding {grounding}\n"
+    ));
+    let any = local.planning.is_some() || !local.grounding.is_empty();
+    match &local.llama_server {
+        Some(p) => out.push_str(&format!("  run by    {}\n", p.display())),
+        None if any => out.push_str("  run by    MISSING: llama-server (`deskmage models`)\n"),
+        None => {}
+    }
     if !r.keys.is_empty() {
         out.push_str("\nmodel keys (never shown)\n");
         for k in &r.keys {
@@ -373,7 +405,12 @@ mod tests {
             found: Some(KeySource::Env("GEMINI_API_KEY")),
             problem: None,
         }];
-        let r = gather_with(env, keys);
+        let local = Installed {
+            planning: Some("tiny"),
+            grounding: Vec::new(),
+            llama_server: Some("/opt/llama-server".into()),
+        };
+        let r = gather_with(env, keys, local);
         assert_eq!(
             (r.machine.as_str(), r.os.as_str()),
             ("Test Mac", "macOS 26.0")
@@ -389,6 +426,9 @@ mod tests {
         let json = serde_json::to_value(&r).unwrap();
         assert!(json["permissions"].is_array() && json["notes"].is_array());
         assert!(text.contains("gemini    GEMINI_API_KEY"), "{text}");
+        assert!(text.contains("planning  tiny\n"), "{text}");
+        assert!(text.contains("run by    /opt/llama-server\n"), "{text}");
+        assert_eq!(json["local_models"]["planning"], "tiny");
     }
 
     #[test]
@@ -431,7 +471,12 @@ mod tests {
             profile: "debug",
             date: "d".into(),
         };
-        let r = gather_with(env, keys);
+        let r = gather_with(env, keys, Installed::default());
+        assert!(
+            render(&r).contains("planning  none: `deskmage models pull"),
+            "{}",
+            render(&r)
+        );
         let shown = format!("{}{}", render(&r), serde_json::to_string(&r).unwrap());
         for secret in ["g-from-env-7", "sk-from-keychain-9", "ts-from-env-5"] {
             assert!(!shown.contains(secret), "{shown}");

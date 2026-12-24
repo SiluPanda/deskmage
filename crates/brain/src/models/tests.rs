@@ -5,17 +5,19 @@ use std::time::{Duration, SystemTime};
 use sha2::{Digest, Sha256};
 
 use super::catalog::{self, CatalogFile, CatalogModel, FileRole, Job, Runtime};
+use super::runtime::{self, Build};
 use super::store::{FileState, ModelStore, StoreError};
 use crate::grounder::PromptStyle;
 use crate::planner::mock::MockHttp;
 
+fn hex(s: &str, n: usize) -> bool {
+    s.len() == n
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 #[test]
 fn every_catalog_model_is_pinned_to_a_commit_a_size_and_a_hash() {
-    let hex = |s: &str, n: usize| {
-        s.len() == n
-            && s.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    };
     let mut ids = HashSet::new();
     for m in catalog::CATALOG {
         assert!(ids.insert(m.id), "{} twice", m.id);
@@ -93,6 +95,228 @@ fn test_model(files: &[(&str, &[u8])]) -> CatalogModel {
         files: Box::leak(files.into_boxed_slice()),
         summary: "",
     }
+}
+
+/// Pull from `server`, which answers each request it gets with the next of
+/// `answers`: the header lines (the first one is the status) and the body.
+/// What came of it, and the `Range` of each request.
+async fn pull_with(
+    store: &Arc<ModelStore>,
+    m: CatalogModel,
+    server: &mut MockHttp,
+    answers: &[(String, &[u8])],
+) -> (Result<Vec<String>, String>, Vec<Option<String>>) {
+    let st = store.clone();
+    let pull = tokio::spawn(async move { st.pull(&m, &mut |_| {}).await });
+    let mut ranges = Vec::new();
+    for (head, body) in answers {
+        let req = server.request().await;
+        ranges.push(req.header("range").map(str::to_string));
+        req.respond_raw(&format!("HTTP/1.1 {head}"), body).await;
+    }
+    let r = pull.await.unwrap();
+    (r.map(|r| r.downloaded).map_err(|e| e.to_string()), ranges)
+}
+
+#[tokio::test]
+async fn a_download_goes_on_where_the_connection_broke() {
+    let dir = tempfile::tempdir().unwrap();
+    let real: Vec<u8> = (0..200_000u32).flat_map(u32::to_le_bytes).collect();
+    let all = real.len();
+    let m = test_model(&[("model.gguf", &real)]);
+    let mut server = MockHttp::start().await;
+    let store = Arc::new(
+        ModelStore::with_source(dir.path(), &server.url(""))
+            .unwrap()
+            .with_headroom(0),
+    );
+    let whole = || format!("200 OK\r\ncontent-length: {all}");
+    let rest = |from: usize| {
+        format!(
+            "206 Partial Content\r\ncontent-length: {}\r\ncontent-range: bytes {from}-{}/{all}",
+            all - from,
+            all - 1
+        )
+    };
+    let range = |from: usize| Some(format!("bytes={from}-"));
+
+    // Broken twice, and each time taken up again; then nothing more comes.
+    let (r, ranges) = pull_with(
+        &store,
+        m,
+        &mut server,
+        &[
+            (whole(), &real[..300_000]),
+            (rest(300_000), &real[300_000..500_000]),
+            ("503 Service Unavailable\r\ncontent-length: 0".into(), b""),
+        ],
+    )
+    .await;
+    assert_eq!(ranges, [None, range(300_000), range(500_000)]);
+    let e = r.unwrap_err();
+    assert!(
+        e.contains("503") && e.contains("500 KB of it is kept"),
+        "{e}"
+    );
+    assert_eq!(parts_left(dir.path()).len(), 1);
+    assert!(store.partly(&m) && !store.installed(&m));
+
+    // The next pull goes on from there. A server that sends something else
+    // is not believed.
+    let (r, ranges) = pull_with(&store, m, &mut server, &[(rest(0), &real)]).await;
+    assert_eq!(ranges, [range(500_000)]);
+    assert!(r.unwrap_err().contains("another part"));
+    let (r, ranges) = pull_with(&store, m, &mut server, &[(rest(500_000), &real[500_000..])]).await;
+    assert_eq!(ranges, [range(500_000)]);
+    assert_eq!(r.unwrap(), ["model.gguf"]);
+    assert_eq!(std::fs::read(store.path(&m, &m.files[0])).unwrap(), real);
+    assert!(store.ready(&m).is_ok() && !store.partly(&m));
+    assert!(parts_left(dir.path()).is_empty());
+
+    // A server that knows no ranges sends all of it: that is all there is
+    // then, from the start.
+    store.remove(&m).unwrap();
+    let (r, _) = pull_with(
+        &store,
+        m,
+        &mut server,
+        &[(whole(), &real[..1000]), (whole(), &real)],
+    )
+    .await;
+    assert_eq!(r.unwrap(), ["model.gguf"]);
+    assert!(store.ready(&m).is_ok());
+
+    // What was kept of another version of the file is of no use for this
+    // one.
+    let other = vec![5u8; 4096];
+    let newer = test_model(&[("model.gguf", &other)]);
+    store.remove(&m).unwrap();
+    let broken = (whole(), &real[..1000]);
+    let none = (
+        "503 Service Unavailable\r\ncontent-length: 0".into(),
+        &b""[..],
+    );
+    let (r, _) = pull_with(&store, m, &mut server, &[broken, none]).await;
+    assert!(r.is_err());
+    let head = format!("200 OK\r\ncontent-length: {}", other.len());
+    let (r, ranges) = pull_with(&store, newer, &mut server, &[(head, &other)]).await;
+    assert_eq!((r.unwrap().len(), ranges), (1, vec![None]));
+    assert!(parts_left(dir.path()).is_empty());
+}
+
+#[test]
+fn every_llama_server_build_is_pinned() {
+    for b in runtime::BUILDS {
+        assert!(hex(b.sha256, 64), "{}", b.archive);
+        assert!(b.size > 10_000_000 && b.archive.contains(b.version));
+        assert!(b.folder.contains(b.version) && b.page().ends_with(b.version));
+    }
+    assert_eq!(
+        Build::here().is_some(),
+        cfg!(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))
+    );
+}
+
+/// An archive as llama.cpp publishes them, with a program that says `says`.
+#[cfg(unix)]
+fn build(dir: &std::path::Path, version: &str, says: &str) -> (Build, Vec<u8>) {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let folder = format!("llama-{version}");
+    let inside = dir.join(&folder);
+    std::fs::create_dir_all(&inside).unwrap();
+    let program = inside.join(runtime::PROGRAM);
+    std::fs::write(&program, format!("#!/bin/sh\necho {says}\n")).unwrap();
+    std::fs::set_permissions(&program, PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::write(inside.join("libllama.1.dylib"), "code").unwrap();
+    symlink("libllama.1.dylib", inside.join("libllama.dylib")).unwrap();
+    let archive = dir.join(format!("{folder}.tar.gz"));
+    let made = std::process::Command::new("tar")
+        .arg("-czf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(dir)
+        .arg(&folder)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let data = std::fs::read(&archive).unwrap();
+    let b = Build {
+        os: "",
+        arch: "",
+        version: leak(version.into()),
+        archive: leak(format!("{folder}.tar.gz")),
+        size: data.len() as u64,
+        sha256: sha(&data),
+        folder: leak(folder),
+    };
+    (b, data)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn llama_server_comes_with_the_models_and_is_unpacked_whole() {
+    let (dir, made) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut server = MockHttp::start().await;
+    let store = Arc::new(
+        ModelStore::with_source(dir.path(), &server.url(""))
+            .unwrap()
+            .with_headroom(0),
+    );
+    assert_eq!(store.llama_server(None), None);
+    let (old, old_data) = build(made.path(), "b9999", "old");
+    let (new, new_data) = build(made.path(), "b10000", "new");
+    let mut pull = async |b: Build, data: &[u8]| {
+        let st = store.clone();
+        let pull = tokio::spawn(async move { st.pull_runtime(&b, &mut |_| {}).await });
+        let req = server.request().await;
+        assert_eq!(req.path, format!("/{}/{}", b.version, b.archive));
+        req.respond_bytes(200, "application/octet-stream", data)
+            .await;
+        pull.await.unwrap()
+    };
+    let says = |program: &std::path::Path| {
+        let out = std::process::Command::new(program).output().unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let program = pull(old, &old_data).await.unwrap();
+    assert_eq!(program, dir.path().join("llama.cpp/b9999/llama-server"));
+    assert_eq!(says(&program), "old\n");
+    // The archive is gone, and its links came with it.
+    let folder = program.parent().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(folder.join("libllama.dylib")).unwrap(),
+        "code"
+    );
+    assert_eq!(walk(&dir.path().join("llama.cpp")).len(), 3);
+    // Here already: nothing is asked for.
+    let again = store.pull_runtime(&old, &mut |_| {}).await.unwrap();
+    assert_eq!(again, program);
+
+    // A newer deskmage uses it until it gets its own, which is checked
+    // like a model.
+    assert_eq!(store.llama_server(Some(&new)), Some(program.clone()));
+    let mut tampered = new_data.clone();
+    tampered[40] ^= 1;
+    let e = pull(new, &tampered).await.unwrap_err();
+    assert!(matches!(e, StoreError::Mismatch { .. }), "{e}");
+    assert_eq!(store.llama_server(Some(&new)), Some(program));
+    let program = pull(new, &new_data).await.unwrap();
+    assert_eq!(says(&program), "new\n");
+    assert_eq!(store.llama_server(Some(&new)), Some(program.clone()));
+    assert_eq!(store.llama_server(None), Some(program));
+    assert_eq!(
+        walk(&dir.path().join("llama.cpp")).len(),
+        3,
+        "the old one is gone"
+    );
+    assert!(store.remove_runtime().unwrap());
+    assert_eq!(store.llama_server(Some(&new)), None);
 }
 
 fn parts_left(dir: &std::path::Path) -> Vec<String> {

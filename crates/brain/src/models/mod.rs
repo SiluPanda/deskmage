@@ -6,10 +6,13 @@
 //!   models that plan a task's steps ([`crate::planner::local`]).
 //! * [`store::ModelStore`] downloads (only when asked: `deskmage models
 //!   pull`), verifies and removes them.
-//! * [`ModelServer`] runs one in llama.cpp's `llama-server`, on a free
-//!   loopback port, until it is dropped.
+//! * [`runtime`] is llama.cpp's `llama-server` for computers that have
+//!   none, pinned and downloaded in the same way.
+//! * [`ModelServer`] runs a model in it, on a free loopback port, until it
+//!   is dropped.
 
 pub mod catalog;
+pub mod runtime;
 mod server;
 pub mod store;
 #[cfg(test)]

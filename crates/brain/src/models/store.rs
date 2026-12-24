@@ -1,7 +1,8 @@
-//! Where grounding models live on disk, and how they get there: only when
-//! someone asks (`deskmage models pull`), never during a test or a
-//! session. A session finds a model's files already here, checked against
-//! their pinned SHA-256, or does not start with it.
+//! Where local models live on disk, with the program that runs them, and
+//! how they get there: only when someone asks (`deskmage models pull`),
+//! never during a test or a session. A session finds a model's files
+//! already here, checked against their pinned SHA-256, or does not start
+//! with it.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -14,6 +15,8 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
 use super::catalog::{CatalogFile, CatalogModel};
+use super::runtime::{self, Build};
+use super::server::find_program;
 use crate::planner::http::is_loopback;
 
 /// Where models come from.
@@ -24,6 +27,9 @@ pub const HEADROOM: u64 = 2 * 1024 * 1024 * 1024;
 
 /// The file, in a model's folder, that remembers which files were checked.
 const SEEN: &str = ".verified.json";
+
+/// The folder for [`runtime`]'s builds, beside the models'.
+const RUNTIME: &str = "llama.cpp";
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -39,8 +45,13 @@ pub enum StoreError {
         headroom: String,
         free: String,
     },
-    #[error("downloading {file}: {error}")]
-    Download { file: String, error: String },
+    #[error("downloading {file}: {error}{}", next_try(*.kept))]
+    Download {
+        file: String,
+        error: String,
+        /// How much of it is kept, for the next try.
+        kept: u64,
+    },
     #[error(
         "{file} is not the pinned file (expected {expected_size} bytes with SHA-256 \
          {expected}, got {size} bytes with SHA-256 {got}); it was not kept"
@@ -56,6 +67,16 @@ pub enum StoreError {
     Config(String),
     #[error("{id} is not installed ({why}): `deskmage models pull {id}` downloads it")]
     NotInstalled { id: String, why: String },
+}
+
+fn next_try(n: u64) -> String {
+    if n == 0 {
+        return String::new();
+    }
+    format!(
+        "; {} of it is kept, and the next try goes on from there",
+        bytes(n)
+    )
 }
 
 fn io(what: &Path) -> impl Fn(std::io::Error) -> StoreError + '_ {
@@ -99,7 +120,25 @@ struct Seen {
 pub struct ModelStore {
     dir: PathBuf,
     source: Url,
+    /// Where [`runtime`]'s builds come from.
+    releases: Url,
     headroom: u64,
+}
+
+/// A pinned file on the web.
+struct Pinned<'a> {
+    name: &'a str,
+    url: String,
+    size: u64,
+    sha256: &'a str,
+}
+
+/// Why a download stopped.
+enum Stop {
+    /// The connection: another may go on from there.
+    Broken(String),
+    /// It is not the pinned file, or it cannot be kept.
+    Failed(StoreError),
 }
 
 impl ModelStore {
@@ -107,12 +146,13 @@ impl ModelStore {
         ModelStore {
             dir: dir.into(),
             source: Url::parse(DEFAULT_SOURCE).expect("a valid URL"),
+            releases: Url::parse(runtime::SOURCE).expect("a valid URL"),
             headroom: HEADROOM,
         }
     }
 
-    /// Downloads from `source` instead of Hugging Face: https, or http to
-    /// this machine.
+    /// Downloads from `source` instead of Hugging Face and GitHub: https,
+    /// or http to this machine.
     pub fn with_source(dir: impl Into<PathBuf>, source: &str) -> Result<Self, StoreError> {
         let u = Url::parse(source.trim_end_matches('/'))
             .map_err(|e| StoreError::Config(format!("bad model source {source:?}: {e}")))?;
@@ -127,6 +167,7 @@ impl ModelStore {
         }
         Ok(ModelStore {
             dir: dir.into(),
+            releases: u.clone(),
             source: u,
             headroom: HEADROOM,
         })
@@ -312,95 +353,208 @@ impl ModelStore {
         if changed {
             self.write_seen(m, &seen)?;
         }
-        let need: u64 = todo.iter().map(|f| f.size).sum();
-        if need > 0 {
-            let free = self.free_space()?;
-            if free < need.saturating_add(self.headroom) {
-                return Err(StoreError::Space {
-                    dir: self.dir.display().to_string(),
-                    need: bytes(need),
-                    headroom: bytes(self.headroom),
-                    free: bytes(free),
-                });
-            }
-        }
+        let todo: Vec<Pinned<'_>> = todo
+            .into_iter()
+            .map(|f| Pinned {
+                name: f.name(),
+                url: format!(
+                    "{}/{}/resolve/{}/{}",
+                    self.source.as_str().trim_end_matches('/'),
+                    m.repo,
+                    m.revision,
+                    f.path
+                ),
+                size: f.size,
+                sha256: f.sha256,
+            })
+            .collect();
+        self.space_for(&folder, &todo)?;
         for f in todo {
-            self.download(m, f, progress).await?;
-            report.downloaded.push(f.name().into());
+            let path = folder.join(f.name);
+            self.download(&f, &path, progress).await?;
+            let mut seen = self.read_seen(m);
+            seen.insert(
+                f.name.into(),
+                Seen {
+                    sha256: f.sha256.into(),
+                    ..describe(&path)?
+                },
+            );
+            self.write_seen(m, &seen)?;
+            report.downloaded.push(f.name.into());
         }
         Ok(report)
     }
 
-    async fn download(
-        &self,
-        m: &CatalogModel,
-        f: &CatalogFile,
-        progress: &mut (dyn FnMut(Progress<'_>) + Send),
-    ) -> Result<(), StoreError> {
-        let failed = |error: String| StoreError::Download {
-            file: f.name().into(),
-            error,
-        };
-        let path = self.path(m, f);
-        let part = Part(path.with_file_name(format!("{}.part", f.name())));
-        let _ = std::fs::remove_file(&part.0);
-        let url = format!(
-            "{}/{}/resolve/{}/{}",
-            self.source.as_str().trim_end_matches('/'),
-            m.repo,
-            m.revision,
-            f.path
-        );
-        let mut resp = self
-            .client()?
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| failed(e.to_string()))?;
-        if !resp.status().is_success() {
-            return Err(failed(format!("the server answered {}", resp.status())));
+    /// Whether the disk has room for what is still to come of `files`,
+    /// which go in `folder`.
+    fn space_for(&self, folder: &Path, files: &[Pinned<'_>]) -> Result<(), StoreError> {
+        let need: u64 = files
+            .iter()
+            .map(|f| f.size.saturating_sub(have(&f.part(folder))))
+            .sum();
+        if need == 0 {
+            return Ok(());
         }
-        let mut file = tokio::fs::File::create(&part.0)
-            .await
-            .map_err(io(&part.0))?;
-        let mut hasher = Sha256::new();
-        let mut done = 0u64;
-        while let Some(chunk) = resp.chunk().await.map_err(|e| failed(e.to_string()))? {
-            done += chunk.len() as u64;
-            if done > f.size {
-                return Err(mismatch(f, done, "(more bytes than the file has)".into()));
-            }
-            hasher.update(&chunk);
-            file.write_all(&chunk).await.map_err(io(&part.0))?;
-            progress(Progress {
-                file: f.name(),
-                done,
-                total: f.size,
+        let free = self.free_space()?;
+        if free < need.saturating_add(self.headroom) {
+            return Err(StoreError::Space {
+                dir: self.dir.display().to_string(),
+                need: bytes(need),
+                headroom: bytes(self.headroom),
+                free: bytes(free),
             });
         }
-        file.sync_all().await.map_err(io(&part.0))?;
+        Ok(())
+    }
+
+    /// Download `f` to `path`, checked as it streams in. A connection that
+    /// breaks is taken up where it broke, as long as each new one brings
+    /// more; what there is by then is kept, and the next download goes on
+    /// from there.
+    async fn download(
+        &self,
+        f: &Pinned<'_>,
+        path: &Path,
+        progress: &mut (dyn FnMut(Progress<'_>) + Send),
+    ) -> Result<(), StoreError> {
+        let folder = path.parent().unwrap_or(Path::new("."));
+        let part = f.part(folder);
+        // Parts of what this file was in an earlier version.
+        for old in parts(folder, f.name) {
+            if old != part {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+        let mut hasher = Sha256::new();
+        let mut done = 0;
+        if have(&part) > 0 {
+            let at = part.clone();
+            (hasher, done) = tokio::task::spawn_blocking(move || {
+                let mut h = Sha256::new();
+                read_into(&at, &mut h).map(|n| (h, n))
+            })
+            .await
+            .map_err(|e| StoreError::Io(e.to_string()))??;
+        }
+        let mut file = tokio::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(&part)
+            .await
+            .map_err(io(&part))?;
+        let client = self.client(&f.url)?;
+        while done < f.size {
+            let before = done;
+            let r = self
+                .stream(
+                    &client,
+                    f,
+                    &part,
+                    &mut file,
+                    &mut hasher,
+                    &mut done,
+                    progress,
+                )
+                .await;
+            match r {
+                Ok(()) => break,
+                Err(Stop::Broken(_)) if done > before => {}
+                Err(Stop::Broken(error)) => {
+                    file.sync_all().await.map_err(io(&part))?;
+                    if done == 0 {
+                        let _ = std::fs::remove_file(&part);
+                    }
+                    return Err(StoreError::Download {
+                        file: f.name.into(),
+                        error,
+                        kept: done,
+                    });
+                }
+                Err(Stop::Failed(e)) => {
+                    let _ = std::fs::remove_file(&part);
+                    return Err(e);
+                }
+            }
+        }
+        file.sync_all().await.map_err(io(&part))?;
         drop(file);
         let sha256 = hex(&hasher.finalize());
         if done != f.size || sha256 != f.sha256 {
-            return Err(mismatch(f, done, sha256));
+            let _ = std::fs::remove_file(&part);
+            return Err(f.mismatch(done, sha256));
         }
-        std::fs::rename(&part.0, &path).map_err(io(&path))?;
-        part.keep();
-        let mut seen = self.read_seen(m);
-        seen.insert(
-            f.name().into(),
-            Seen {
-                sha256,
-                ..describe(&path)?
-            },
-        );
-        self.write_seen(m, &seen)
+        std::fs::rename(&part, path).map_err(io(path))
     }
 
-    fn client(&self) -> Result<Client, StoreError> {
-        let local = self.source.host_str().is_some_and(is_loopback);
+    /// One connection's worth of `f`, from its byte `done` on.
+    #[allow(clippy::too_many_arguments)]
+    async fn stream(
+        &self,
+        client: &Client,
+        f: &Pinned<'_>,
+        part: &Path,
+        file: &mut tokio::fs::File,
+        hasher: &mut Sha256,
+        done: &mut u64,
+        progress: &mut (dyn FnMut(Progress<'_>) + Send),
+    ) -> Result<(), Stop> {
+        let broken = |e: reqwest::Error| Stop::Broken(e.to_string());
+        let disk = |e: std::io::Error| Stop::Failed(io(part)(e));
+        let mut ask = client.get(&f.url);
+        if *done > 0 {
+            ask = ask.header(reqwest::header::RANGE, format!("bytes={done}-"));
+        }
+        let mut resp = ask.send().await.map_err(broken)?;
+        match resp.status().as_u16() {
+            206 if *done > 0 => {
+                let from = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok()?.strip_prefix("bytes ")?.split('-').next())
+                    .and_then(|n| n.trim().parse::<u64>().ok());
+                if from != Some(*done) {
+                    return Err(Stop::Broken(
+                        "the server sent another part than it was asked for".into(),
+                    ));
+                }
+            }
+            // All of it, whatever was asked for.
+            200 => {
+                if *done > 0 {
+                    file.set_len(0).await.map_err(disk)?;
+                    *hasher = Sha256::new();
+                    *done = 0;
+                }
+            }
+            _ => {
+                return Err(Stop::Broken(format!(
+                    "the server answered {}",
+                    resp.status()
+                )));
+            }
+        }
+        while let Some(chunk) = resp.chunk().await.map_err(broken)? {
+            *done += chunk.len() as u64;
+            if *done > f.size {
+                let more = "(more bytes than the file has)".into();
+                return Err(Stop::Failed(f.mismatch(*done, more)));
+            }
+            hasher.update(&chunk);
+            file.write_all(&chunk).await.map_err(disk)?;
+            progress(Progress {
+                file: f.name,
+                done: *done,
+                total: f.size,
+            });
+        }
+        Ok(())
+    }
+
+    fn client(&self, url: &str) -> Result<Client, StoreError> {
+        let local = Url::parse(url).is_ok_and(|u| u.host_str().is_some_and(is_loopback));
         let mut b = Client::builder()
-            // Hugging Face sends the file from its CDN.
+            // Hugging Face and GitHub send the file from their CDNs.
             .redirect(reqwest::redirect::Policy::limited(10))
             .connect_timeout(Duration::from_secs(15))
             .read_timeout(Duration::from_secs(60))
@@ -414,14 +568,111 @@ impl ModelStore {
             .map_err(|e| StoreError::Config(format!("HTTP client: {e}")))
     }
 
+    /// The llama-server that came with a model, if one did: `b`'s, or the
+    /// newest there is (an earlier deskmage got another).
+    pub fn llama_server(&self, b: Option<&Build>) -> Option<PathBuf> {
+        let folder = self.dir.join(RUNTIME);
+        let program = |version: &str| {
+            let p = folder.join(version).join(runtime::PROGRAM);
+            p.is_file().then_some(p)
+        };
+        if let Some(p) = b.and_then(|b| program(b.version)) {
+            return Some(p);
+        }
+        let mut versions: Vec<String> = std::fs::read_dir(&folder)
+            .ok()?
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        // b9999 comes before b10000.
+        versions.sort_by_key(|v| (v.len(), v.clone()));
+        versions.iter().rev().find_map(|v| program(v))
+    }
+
+    /// Whether `b` itself is here.
+    pub fn has_runtime(&self, b: &Build) -> bool {
+        self.dir
+            .join(RUNTIME)
+            .join(b.version)
+            .join(runtime::PROGRAM)
+            .is_file()
+    }
+
+    /// Download and unpack `b`, unless it is here. The program's path.
+    pub async fn pull_runtime(
+        &self,
+        b: &Build,
+        progress: &mut (dyn FnMut(Progress<'_>) + Send),
+    ) -> Result<PathBuf, StoreError> {
+        let folder = self.dir.join(RUNTIME);
+        let place = folder.join(b.version);
+        let program = place.join(runtime::PROGRAM);
+        if program.is_file() {
+            return Ok(program);
+        }
+        std::fs::create_dir_all(&folder).map_err(io(&folder))?;
+        let f = Pinned {
+            name: b.archive,
+            url: format!(
+                "{}/{}/{}",
+                self.releases.as_str().trim_end_matches('/'),
+                b.version,
+                b.archive
+            ),
+            size: b.size,
+            sha256: b.sha256,
+        };
+        let archive = folder.join(b.archive);
+        self.space_for(&folder, std::slice::from_ref(&f))?;
+        self.download(&f, &archive, progress).await?;
+        // Unpacked beside its place, then moved there: never half of it.
+        let unpacked = folder.join(format!("{}.unpacking", b.version));
+        let (from, to) = (archive.clone(), unpacked.clone());
+        let r = tokio::task::spawn_blocking(move || unpack(&from, &to))
+            .await
+            .map_err(|e| StoreError::Io(e.to_string()))?
+            .and_then(|()| {
+                let inside = unpacked.join(b.folder);
+                if !inside.join(runtime::PROGRAM).is_file() {
+                    return Err(StoreError::Io(format!(
+                        "there is no {} in {}",
+                        runtime::PROGRAM,
+                        b.archive
+                    )));
+                }
+                let _ = std::fs::remove_dir_all(&place);
+                std::fs::rename(&inside, &place).map_err(io(&place))
+            });
+        let _ = std::fs::remove_dir_all(&unpacked);
+        let _ = std::fs::remove_file(&archive);
+        r?;
+        // What an earlier deskmage got.
+        for old in std::fs::read_dir(&folder).map_err(io(&folder))?.flatten() {
+            if old.path() != place {
+                let _ = std::fs::remove_dir_all(old.path());
+            }
+        }
+        Ok(program)
+    }
+
+    /// Delete the llama-server that came with a model. True if there was
+    /// one.
+    pub fn remove_runtime(&self) -> Result<bool, StoreError> {
+        remove_folder(&self.dir.join(RUNTIME))
+    }
+
     /// Delete the model's folder. True if there was one.
     pub fn remove(&self, m: &CatalogModel) -> Result<bool, StoreError> {
-        let folder = self.model_dir(m);
-        match std::fs::remove_dir_all(&folder) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(io(&folder)(e)),
-        }
+        remove_folder(&self.model_dir(m))
+    }
+
+    /// Some of the model is here, but not all: a file, or part of one.
+    pub fn partly(&self, m: &CatalogModel) -> bool {
+        !self.installed(m)
+            && m.files.iter().any(|f| {
+                self.state(m, f) != FileState::Missing
+                    || !parts(&self.model_dir(m), f.name()).is_empty()
+            })
     }
 
     fn read_seen(&self, m: &CatalogModel) -> BTreeMap<String, Seen> {
@@ -442,21 +693,71 @@ impl ModelStore {
     }
 }
 
-/// A partial download, removed unless kept (also when the download is
-/// cancelled: its future dropped).
-struct Part(PathBuf);
+impl Pinned<'_> {
+    /// Where it is in `folder` until all of it is there. Its hash is in the
+    /// name, so that part of another file is never taken for part of it.
+    fn part(&self, folder: &Path) -> PathBuf {
+        let hash = self.sha256.get(..12).unwrap_or(self.sha256);
+        folder.join(format!("{}.{hash}.part", self.name))
+    }
 
-impl Part {
-    fn keep(mut self) {
-        self.0 = PathBuf::new();
+    fn mismatch(&self, size: u64, got: String) -> StoreError {
+        StoreError::Mismatch {
+            file: self.name.into(),
+            expected_size: self.size,
+            expected: self.sha256.into(),
+            size,
+            got,
+        }
     }
 }
 
-impl Drop for Part {
-    fn drop(&mut self) {
-        if !self.0.as_os_str().is_empty() {
-            let _ = std::fs::remove_file(&self.0);
-        }
+/// The unfinished downloads of files called `name` in `folder`.
+fn parts(folder: &Path, name: &str) -> Vec<PathBuf> {
+    let part = |f: &str| f.starts_with(name) && f.ends_with(".part");
+    std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(part))
+        .map(|e| e.path())
+        .collect()
+}
+
+/// How many bytes of a file there are.
+fn have(path: &Path) -> u64 {
+    std::fs::metadata(path).map_or(0, |m| m.len())
+}
+
+/// Unpack `archive` into the new folder `to`. Blocking.
+fn unpack(archive: &Path, to: &Path) -> Result<(), StoreError> {
+    let _ = std::fs::remove_dir_all(to);
+    std::fs::create_dir_all(to).map_err(io(to))?;
+    let tar = find_program("tar")
+        .ok_or_else(|| StoreError::Io(format!("no tar program to unpack {}", archive.display())))?;
+    let out = std::process::Command::new(&tar)
+        .arg("-xf")
+        .arg(archive)
+        .arg("-C")
+        .arg(to)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(io(&tar))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(StoreError::Io(format!(
+        "unpacking {}: {}",
+        archive.display(),
+        String::from_utf8_lossy(&out.stderr).trim()
+    )))
+}
+
+fn remove_folder(folder: &Path) -> Result<bool, StoreError> {
+    match std::fs::remove_dir_all(folder) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(io(folder)(e)),
     }
 }
 
@@ -488,17 +789,24 @@ fn describe(path: &Path) -> Result<Seen, StoreError> {
 
 /// SHA-256 of a file, read in 1 MiB pieces. Blocking.
 pub fn hash_file(path: &Path) -> Result<String, StoreError> {
-    let mut file = std::fs::File::open(path).map_err(io(path))?;
     let mut hasher = Sha256::new();
+    read_into(path, &mut hasher)?;
+    Ok(hex(&hasher.finalize()))
+}
+
+/// Hash a file's bytes. How many there are.
+fn read_into(path: &Path, hasher: &mut Sha256) -> Result<u64, StoreError> {
+    let mut file = std::fs::File::open(path).map_err(io(path))?;
     let mut buf = vec![0u8; 1 << 20];
+    let mut total = 0;
     loop {
         let n = file.read(&mut buf).map_err(io(path))?;
         if n == 0 {
-            break;
+            return Ok(total);
         }
         hasher.update(&buf[..n]);
+        total += n as u64;
     }
-    Ok(hex(&hasher.finalize()))
 }
 
 fn hex(bytes: &[u8]) -> String {

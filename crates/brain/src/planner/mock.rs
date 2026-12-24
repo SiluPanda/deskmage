@@ -219,6 +219,16 @@ impl MockRequest {
         let _ = self.stream.shutdown().await;
     }
 
+    /// Send `head` (its lines, without the blank one) and `body` as they
+    /// are, then close: for answers that break off, or have headers of
+    /// their own.
+    pub async fn respond_raw(mut self, head: &str, body: &[u8]) {
+        let head = format!("{head}\r\nconnection: close\r\n\r\n");
+        let _ = self.stream.write_all(head.as_bytes()).await;
+        let _ = self.stream.write_all(body).await;
+        let _ = self.stream.shutdown().await;
+    }
+
     /// Start a chunked body, sent piece by piece.
     pub async fn stream(mut self, status: u16, content_type: &str) -> MockStream {
         let head = format!(

@@ -3,8 +3,9 @@
 //! describes (`--grounder`).
 //!
 //! Models are downloaded only here, by `deskmage models pull`, after the
-//! user says yes. A session finds its model already on disk and checked
-//! against its pinned SHA-256, or does not start.
+//! user says yes, and with the first one llama-server, which runs them,
+//! where the computer has none. A session finds its model already on disk
+//! and checked against its pinned SHA-256, or does not start.
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
@@ -12,10 +13,12 @@ use std::sync::Arc;
 
 use deskmage_brain::grounder::{HttpGrounder, HttpGrounderConfig, PromptStyle};
 use deskmage_brain::models::catalog::{self, CATALOG, CatalogModel, FileRole, Job, Runtime};
+use deskmage_brain::models::runtime::{self, Build};
 use deskmage_brain::models::store::{FileState, ModelStore, Progress, bytes};
 use deskmage_brain::models::{ModelServer, ServerSpec, find_program};
 use deskmage_brain::planner::local::{CONTEXT, LocalPlanner};
 use deskmage_core::ground::Grounder;
+use serde::Serialize;
 
 /// The store in the default folder (`$DESKMAGE_MODELS`, or the user's
 /// Application Support).
@@ -62,22 +65,49 @@ pub fn list(store: &ModelStore) -> String {
         }
     }
     out.push_str(
-        "\n* recommended. `deskmage models pull <model>` downloads one (it asks first).\n\
-         They run in llama.cpp's llama-server: `brew install llama.cpp`, or\n\
-         https://github.com/ggml-org/llama.cpp/releases\n",
+        "\n* recommended. `deskmage models pull <model>` downloads one (it asks first).\n",
     );
+    out.push_str(&match (find_llama_server(store), build_to_get(store)) {
+        (Some(p), _) => format!("They run in llama-server: {}\n", p.display()),
+        (None, Some(b)) => format!(
+            "They run in llama.cpp's llama-server, which comes with the first one ({}).\n",
+            bytes(b.size)
+        ),
+        (None, None) => format!("They run in llama.cpp's llama-server: {INSTALL}\n"),
+    });
     out
+}
+
+/// How to get llama-server where it does not come with a model.
+const INSTALL: &str = if cfg!(target_os = "macos") {
+    "`brew install llama.cpp`, or https://github.com/ggml-org/llama.cpp/releases"
+} else if cfg!(windows) {
+    "`winget install llama.cpp`, or https://github.com/ggml-org/llama.cpp/releases"
+} else {
+    "https://github.com/ggml-org/llama.cpp/releases"
+};
+
+/// The llama-server a model here runs in: the one that came with it, else
+/// the one on this computer.
+pub fn find_llama_server(store: &ModelStore) -> Option<PathBuf> {
+    store
+        .llama_server(Build::here())
+        .or_else(|| find_program(runtime::PROGRAM))
+}
+
+/// The llama-server build a pull gets: this version's, unless the computer
+/// has a llama-server of its own.
+fn build_to_get(store: &ModelStore) -> Option<&'static Build> {
+    let b = Build::here().filter(|b| !store.has_runtime(b))?;
+    let ours = store.llama_server(None).is_some();
+    (ours || find_program(runtime::PROGRAM).is_none()).then_some(b)
 }
 
 fn entry(store: &ModelStore, m: &CatalogModel, first: bool) -> String {
     let state = if store.installed(m) {
         "installed"
-    } else if m
-        .files
-        .iter()
-        .any(|f| store.state(m, f) != FileState::Missing)
-    {
-        "partly installed"
+    } else if store.partly(m) {
+        "partly downloaded"
     } else {
         "not installed"
     };
@@ -95,8 +125,8 @@ fn entry(store: &ModelStore, m: &CatalogModel, first: bool) -> String {
     )
 }
 
-/// Download `id` after the user agrees (or with `yes`). Never without a
-/// terminal to ask on, unless `yes`.
+/// Download `id`, and llama-server if there is none, after the user agrees
+/// (or with `yes`). Never without a terminal to ask on, unless `yes`.
 pub fn pull(store: &ModelStore, id: &str, yes: bool) -> Result<String, String> {
     let m = model(id)?;
     let missing: u64 = m
@@ -105,25 +135,35 @@ pub fn pull(store: &ModelStore, id: &str, yes: bool) -> Result<String, String> {
         .filter(|f| store.state(m, f) != FileState::Present)
         .map(|f| f.size)
         .sum();
-    if missing == 0 && store.ready(m).is_ok() {
+    let here = missing == 0 && store.ready(m).is_ok();
+    let build = build_to_get(store).filter(|_| m.runtime == Runtime::LlamaServer);
+    if here && build.is_none() {
         return Ok(format!("{} is already installed and verified\n", m.id));
     }
     let free = store.free_space().map_err(|e| e.to_string())?;
-    eprintln!(
-        "{}: {}\n  {}, {} from {} ({}, commit {})\n  into {} ({} free)",
-        m.id,
-        m.summary,
-        match m.files.len() {
-            1 => "1 file".to_string(),
-            n => format!("{n} files"),
-        },
-        bytes(missing.max(1)),
-        m.page(),
-        m.license,
-        &m.revision[..12],
-        store.model_dir(m).display(),
-        bytes(free),
-    );
+    eprintln!("{}: {}", m.id, m.summary);
+    if !here {
+        eprintln!(
+            "  {}, {} from {} ({}, commit {})",
+            match m.files.len() {
+                1 => "1 file".to_string(),
+                n => format!("{n} files"),
+            },
+            bytes(missing.max(1)),
+            m.page(),
+            m.license,
+            &m.revision[..12],
+        );
+    }
+    if let Some(b) = build {
+        eprintln!(
+            "  llama-server, which runs it, {} from {} ({})",
+            bytes(b.size),
+            b.page(),
+            runtime::LICENSE
+        );
+    }
+    eprintln!("  into {} ({} free)", store.dir().display(), bytes(free));
     if !yes {
         let stdin = std::io::stdin();
         if !stdin.is_terminal() {
@@ -161,21 +201,38 @@ pub fn pull(store: &ModelStore, id: &str, yes: bool) -> Result<String, String> {
         }
         shown = (p.file.to_string(), pct);
     };
+    let mut out = String::new();
+    // The small one first: what cannot be had ends it before gigabytes are.
+    if let Some(b) = build {
+        rt.block_on(store.pull_runtime(b, &mut progress))
+            .map_err(|e| e.to_string())?;
+        out.push_str(&format!(
+            "downloaded and verified llama-server ({})\n",
+            b.version
+        ));
+    }
     let report = rt
         .block_on(store.pull(m, &mut progress))
         .map_err(|e| e.to_string())?;
-    let mut out = String::new();
     for f in &report.downloaded {
         out.push_str(&format!("downloaded and verified {f}\n"));
     }
     for f in &report.kept {
         out.push_str(&format!("already here and verified: {f}\n"));
     }
-    out.push_str(&format!(
-        "{} is installed: use it with {}\n",
-        m.id,
-        flags(m)
-    ));
+    out.push_str(&match m.job {
+        Job::Plan => format!(
+            "{} is installed: `deskmage task \"<what to do>\"`{} now use{} it\n",
+            m.id,
+            if cfg!(target_os = "macos") {
+                " and the command bar"
+            } else {
+                ""
+            },
+            if cfg!(target_os = "macos") { "" } else { "s" },
+        ),
+        Job::Point => format!("{} is installed: use it with {}\n", m.id, flags(m)),
+    });
     Ok(out)
 }
 
@@ -207,11 +264,15 @@ pub fn verify(store: &ModelStore, id: Option<&str>) -> Result<String, String> {
 
 pub fn remove(store: &ModelStore, id: &str) -> Result<String, String> {
     let m = model(id)?;
-    Ok(if store.remove(m).map_err(|e| e.to_string())? {
-        format!("removed {}\n", m.id)
-    } else {
-        format!("{} was not installed\n", m.id)
-    })
+    if !store.remove(m).map_err(|e| e.to_string())? {
+        return Ok(format!("{} was not installed\n", m.id));
+    }
+    let mut out = format!("removed {}\n", m.id);
+    let left = |m: &CatalogModel| m.runtime == Runtime::LlamaServer && store.installed(m);
+    if !CATALOG.iter().any(left) && store.remove_runtime().map_err(|e| e.to_string())? {
+        out.push_str("removed llama-server, which nothing here runs in any more\n");
+    }
+    Ok(out)
 }
 
 /// Where the file with `role` is, given the paths of `m`'s files.
@@ -223,30 +284,61 @@ fn path_of(m: &CatalogModel, paths: &[PathBuf], role: FileRole) -> Result<PathBu
         .ok_or_else(|| format!("{} has no {role:?} file", m.id))
 }
 
-/// `chosen`, or the llama-server found on this machine.
-fn llama_server(chosen: Option<&PathBuf>) -> Result<PathBuf, String> {
-    chosen
-        .cloned()
-        .or_else(|| find_program("llama-server"))
-        .ok_or_else(|| {
-            "llama-server is not installed: `brew install llama.cpp` (or \
-             https://github.com/ggml-org/llama.cpp/releases), or pass --llama-server <path>"
-                .into()
-        })
+/// `chosen`, or the llama-server found for `m`.
+fn llama_server(
+    store: &ModelStore,
+    m: &CatalogModel,
+    chosen: Option<&PathBuf>,
+) -> Result<PathBuf, String> {
+    if let Some(p) = chosen.cloned().or_else(|| find_llama_server(store)) {
+        return Ok(p);
+    }
+    let get = match build_to_get(store) {
+        Some(b) => format!(
+            "`deskmage models pull {}` gets it ({})",
+            m.id,
+            bytes(b.size)
+        ),
+        None => format!("{INSTALL}, or pass --llama-server <path>"),
+    };
+    Err(format!("llama-server, which runs it, is not: {get}"))
+}
+
+/// The models on this computer, and the program that runs them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Installed {
+    /// The one that carries out requests in words.
+    pub planning: Option<&'static str>,
+    /// The ones that find a control by its description (`--grounder`).
+    pub grounding: Vec<&'static str>,
+    pub llama_server: Option<PathBuf>,
+}
+
+/// What of the catalog is in `store`.
+pub fn installed(store: &ModelStore) -> Installed {
+    Installed {
+        planning: installed_planner(store).map(|m| m.id),
+        grounding: catalog::for_job(Job::Point)
+            .filter(|m| store.installed(m))
+            .map(|m| m.id)
+            .collect(),
+        llama_server: find_llama_server(store),
+    }
+}
+
+/// How to get a planning model: the command, and its size.
+pub fn get_planner() -> Option<String> {
+    let m = catalog::for_job(Job::Plan).next()?;
+    Some(format!(
+        "`deskmage models pull {}` gets one that runs on this computer ({})",
+        m.id,
+        bytes(m.total_size())
+    ))
 }
 
 /// What to tell a user whose request needs a planner when there is none.
 pub fn no_planner() -> String {
-    let get = catalog::for_job(Job::Plan)
-        .next()
-        .map(|m| {
-            format!(
-                "`deskmage models pull {}` gets one that runs on this computer ({}). ",
-                m.id,
-                bytes(m.total_size())
-            )
-        })
-        .unwrap_or_default();
+    let get = get_planner().map(|g| g + ". ").unwrap_or_default();
     format!("that needs a planning model. {get}Or choose one with --planner.")
 }
 
@@ -291,7 +383,7 @@ pub fn local_planner(
 ) -> Result<LocalPlanner, String> {
     let paths = store.ready(m).map_err(|e| e.to_string())?;
     let weights = path_of(m, &paths, FileRole::Model)?;
-    let program = llama_server(program)?;
+    let program = llama_server(store, m, program)?;
     eprintln!(
         "deskmage: planning with {} on this computer ({})",
         m.id,
@@ -350,7 +442,8 @@ pub fn open_grounder(choice: &GrounderChoice) -> Result<Grounding, String> {
             path_of(m, &paths, FileRole::Model)?,
             path_of(m, &paths, FileRole::Projector)?,
         );
-        let program = llama_server(choice.llama_server.as_ref())?;
+        let program = llama_server(&store, m, choice.llama_server.as_ref())
+            .map_err(|e| format!("{} is installed, but {e}", m.id))?;
         eprintln!("deskmage: loading {} in {} …", m.id, program.display());
         let server = ModelServer::start(&ServerSpec::llama_vision(program, &weights, &projector))
             .map_err(|e| e.to_string())?;
