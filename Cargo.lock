@@ -477,7 +477,7 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "deskmage-bench"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "base64",
  "clap",
@@ -495,7 +495,7 @@ dependencies = [
 
 [[package]]
 name = "deskmage-brain"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "anthropic",
  "base64",
@@ -527,7 +527,7 @@ dependencies = [
 
 [[package]]
 name = "deskmage-cdp"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "deskmage-core",
  "futures-util",
@@ -540,7 +540,7 @@ dependencies = [
 
 [[package]]
 name = "deskmage-cli"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "clap",
  "deskmage-bench",
@@ -561,7 +561,7 @@ dependencies = [
 
 [[package]]
 name = "deskmage-core"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "ab_glyph",
  "cap-std",
@@ -584,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "deskmage-mcp"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -595,7 +595,7 @@ dependencies = [
 
 [[package]]
 name = "deskmage-platform-linux"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "deskmage-core",
  "mio",
@@ -610,7 +610,7 @@ dependencies = [
 
 [[package]]
 name = "deskmage-platform-macos"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "deskmage-core",
  "serde",
@@ -621,7 +621,7 @@ dependencies = [
 
 [[package]]
 name = "deskmage-platform-win"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "deskmage-core",
  "tempfile",

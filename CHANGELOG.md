@@ -2,17 +2,19 @@
 
 All notable changes to `deskmage` are documented in this file.
 
-## [Unreleased]
+## [0.2.0] — 2026-12-24
 
 **In short**
 
 - **A model of our own that runs on your computer.** `deskmage models pull` gets Google's
   Gemma 4 E2B (3.35 GB) and `deskmage-e2b`, a small file with what we taught it: to read a
-  screen's outline and write the next steps.
+  screen's outline and write the next steps. It did 25 of 30 everyday requests in real apps:
+  [which ones](https://github.com/SiluPanda/deskmage/blob/main/docs/MODEL.md).
 - **Ask in your own words**, in the command bar or with `deskmage task`. On a Mac you can
   hold ⌃⌥Space and say it.
 - **Several safety holes are closed.** If you use 0.1.0 or 0.1.1, please update: see Safety below.
-- **The Linux and Windows downloads start now,** and Linux has run on a live X11 desktop.
+- **The Linux and Windows downloads start now,** and both have run in real apps: under GNOME, and
+  on Windows Server 2025.
 
 **Safety**
 

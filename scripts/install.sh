@@ -10,7 +10,7 @@
 #   Linux (x86_64)         the tarball's files under ~/.local (needs glibc 2.35)
 #
 # Environment:
-#   DESKMAGE_VERSION   a release to install, such as v0.1.2 (default: the latest)
+#   DESKMAGE_VERSION   a release to install, such as v0.2.0 (default: the latest)
 #   DESKMAGE_PREFIX    where bin/ goes (default: ~/.local)
 #   DESKMAGE_APPS      where Deskmage.app goes on macOS (default: ~/Applications)
 #   DESKMAGE_BASE_URL  a mirror holding the release files (used by the tests)
