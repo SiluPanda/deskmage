@@ -53,7 +53,7 @@ use tokio_util::sync::CancellationToken;
 
 pub use glob::{glob_match, glob_valid};
 pub use paths::{RESERVED, credentials_kind};
-pub use shell::{Sandbox, landlock_available, lsm_has_landlock};
+pub use shell::{Sandbox, bwrap, landlock_available, lsm_has_landlock};
 use table::{RowFilter, SortKey};
 
 /// The longest path a call may name.

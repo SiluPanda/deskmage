@@ -57,6 +57,9 @@ Linux and Windows have no such grants:
   you run read your keyboard. A session on Xorg, if your login screen offers one, does without it.
 - The first time on Wayland, the desktop asks whether deskmage may use your keyboard and mouse. In
   GNOME, turn on "Allow Remote Interaction", then click "Share". It remembers your answer.
+- On Linux, browsers and Qt apps tell what they show only once your desktop's accessibility is on:
+  `gsettings set org.gnome.desktop.interface toolkit-accessibility true`, then restart them. GNOME's
+  own apps always do.
 - On Windows, apps running as administrator stay out of reach.
 
 `deskmage doctor` shows what is missing on each OS, and [PLATFORMS.md](../PLATFORMS.md)
@@ -82,6 +85,7 @@ had typed it in the command bar.
   to Apple. It says so for every app; Deskmage lets only your Mac do it. Siri or Dictation must be
   on: see System Settings › Keyboard.
 - If Deskmage cannot understand you, the bar says why.
+- We tried it on macOS 15 and 26, with voices that macOS itself speaks. On macOS 27 it is untried.
 
 **A conversation, with a model in the cloud.** It hears you, answers aloud, and you can
 interrupt it.

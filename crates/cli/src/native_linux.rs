@@ -34,6 +34,7 @@ use deskmage_core::sovereignty::{AbortCause, SovereigntySignal};
 use deskmage_platform_linux::a11y::LinuxAccessibility;
 use deskmage_platform_linux::audio::PulseAudio;
 use deskmage_platform_linux::capture::{PortalCapture, X11Capture, stream_displays};
+use deskmage_platform_linux::doctor::accessibility_is_on;
 use deskmage_platform_linux::input::watch::hears_keyboard;
 use deskmage_platform_linux::input::{ActivePid, PortalInput, X11Input};
 use deskmage_platform_linux::overlay::X11Overlay;
@@ -207,6 +208,10 @@ const NO_DESKTOP: &str = "no graphical session: neither WAYLAND_DISPLAY nor DISP
 const ASKING: &str = "your desktop asks now whether deskmage may use your keyboard and mouse. \
      In GNOME, turn on “Allow Remote Interaction”, then click “Share”. If you have more than one \
      screen, choose one there first.";
+/// While the desktop's accessibility is off, as Ubuntu has it.
+const UNTOLD: &str = "browsers and Qt apps do not tell what they show, because your desktop's \
+     accessibility is off. To turn it on, run `gsettings set org.gnome.desktop.interface \
+     toolkit-accessibility true`, then restart them.";
 const NO_SCREEN: &str = "the desktop's dialog shared no screen. Try again, and choose your screen \
      there before “Share”";
 
@@ -230,6 +235,9 @@ async fn session<T>(opts: NativeOptions, work: Work<T>) -> Result<T, String> {
         }
         .map_err(|e| format!("accessibility: {e}"))?,
     );
+    if accessibility_is_on().await == Ok(false) {
+        eprintln!("deskmage: {UNTOLD}");
+    }
     let parts = parts(&desktop, &ax, &opts)?;
     let screen = parts.screens.first().map(|d| d.frame).ok_or("no display")?;
     let tabs = match &opts.browser {

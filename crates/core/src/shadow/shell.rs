@@ -68,10 +68,7 @@ impl Sandbox {
             }
         }
         #[cfg(target_os = "linux")]
-        if let Some(exe) = ["/usr/bin/bwrap", "/usr/local/bin/bwrap", "/bin/bwrap"]
-            .iter()
-            .map(Path::new)
-            .find(|p| p.is_file())
+        if let Some(exe) = bwrap()
             && bwrap_works(exe)
         {
             return Sandbox::Bubblewrap(exe.to_path_buf());
@@ -91,6 +88,14 @@ impl Sandbox {
             Sandbox::Unsandboxed => "nothing",
         }
     }
+}
+
+/// Linux's `bwrap`, if it is installed, whether it works here or not.
+pub fn bwrap() -> Option<&'static Path> {
+    ["/usr/bin/bwrap", "/usr/local/bin/bwrap", "/bin/bwrap"]
+        .into_iter()
+        .map(Path::new)
+        .find(|p| p.is_file())
 }
 
 /// Whether `bwrap` can make its namespaces here: some kernels and

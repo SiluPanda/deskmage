@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use deskmage_core::overlay::Font;
-use deskmage_core::shadow::{Sandbox, landlock_available};
+use deskmage_core::shadow::{Sandbox, bwrap, landlock_available};
 
 use crate::audio::Tools;
 use crate::dbus::{BusThread, call, property};
@@ -59,6 +59,8 @@ pub struct Facts {
     pub secrets: Option<&'static str>,
     pub sandbox: String,
     pub sandboxed: bool,
+    /// bubblewrap is installed, whether it works here or not.
+    pub bwrap: bool,
     pub landlock: Option<bool>,
     pub font: Option<String>,
 }
@@ -86,7 +88,7 @@ impl Facts {
         let a11y = match &bus {
             None => Err("no D-Bus".to_string()),
             Some(b) => b
-                .block(async { Ok(a11y_enabled().await) })
+                .block(async { Ok(accessibility_is_on().await) })
                 .unwrap_or_else(|e| Err(e.to_string())),
         };
         let secrets = bus.as_ref().and_then(|b| {
@@ -143,6 +145,7 @@ impl Facts {
             secrets,
             sandbox: sandbox.describe().to_string(),
             sandboxed: sandbox.is_sandboxed(),
+            bwrap: bwrap().is_some(),
             landlock: landlock_available(),
             font: Font::find(&Font::system_dirs())
                 .and_then(|(r, _)| r.file_name().map(|n| n.to_string_lossy().to_string())),
@@ -159,7 +162,9 @@ pub fn displays() -> Vec<deskmage_core::geometry::DisplayInfo> {
         .unwrap_or_default()
 }
 
-async fn a11y_enabled() -> Result<bool, String> {
+/// Whether the desktop's accessibility is on. GTK apps tell what they show
+/// either way; browsers and Qt apps look at this when they start.
+pub async fn accessibility_is_on() -> Result<bool, String> {
     let c = zbus::Connection::session()
         .await
         .map_err(|e| e.to_string())?;
@@ -229,10 +234,10 @@ pub fn judge(f: &Facts) -> Vec<Check> {
         ok: f.a11y == Ok(true),
         found: match &f.a11y {
             Ok(true) => "AT-SPI2 on".into(),
-            Ok(false) => "AT-SPI2 off: apps do not publish their controls".into(),
+            Ok(false) => "AT-SPI2 off: browsers and Qt apps do not tell what they show".into(),
             Err(e) => format!("no AT-SPI2 bus: {e}"),
         },
-        fix: "gsettings set org.gnome.desktop.interface toolkit-accessibility true, then restart your apps",
+        fix: "gsettings set org.gnome.desktop.interface toolkit-accessibility true, then restart them",
     });
     if wayland {
         out.push(Check {
@@ -330,19 +335,28 @@ pub fn judge(f: &Facts) -> Vec<Check> {
         found: f.secrets.unwrap_or("none on the session bus").into(),
         fix: "install gnome-keyring or KWallet, or set the key in the environment",
     });
+    let blocked = f.bwrap && !f.sandboxed;
     out.push(Check {
         name: "Shell sandbox",
         ok: f.sandboxed,
         found: format!(
             "{}{}",
-            f.sandbox,
+            if blocked {
+                "bubblewrap is installed, but may not start here"
+            } else {
+                &f.sandbox
+            },
             match f.landlock {
                 Some(true) => "; kernel has Landlock",
                 Some(false) => "; kernel has no Landlock",
                 None => "",
             }
         ),
-        fix: "install bubblewrap (bwrap); without it shell commands run unconfined (each still needs your yes)",
+        fix: if blocked {
+            "Ubuntu's AppArmor needs a profile for it (bwrap-userns-restrict, in the package apparmor-profiles); without it shell commands run unconfined (each still needs your yes)"
+        } else {
+            "install bubblewrap (bwrap); without it shell commands run unconfined (each still needs your yes)"
+        },
     });
     out
 }
@@ -373,6 +387,7 @@ mod tests {
             secrets: Some("running"),
             sandbox: "bubblewrap".into(),
             sandboxed: true,
+            bwrap: true,
             landlock: Some(true),
             font: Some("DejaVuSans.ttf".into()),
         }
@@ -426,6 +441,7 @@ mod tests {
         f.audio = Err("pactl, parec or pacat is not installed".into());
         f.secrets = None;
         f.sandboxed = false;
+        f.bwrap = false;
         f.sandbox = "nothing".into();
         f.landlock = Some(false);
         f.session.display = DisplayKind::None;
@@ -443,6 +459,13 @@ mod tests {
         assert_eq!(
             check(&c, "Shell sandbox").found,
             "nothing; kernel has no Landlock"
+        );
+        // Installing what is there would not help.
+        f.bwrap = true;
+        let c = judge(&f);
+        let c = check(&c, "Shell sandbox");
+        assert!(
+            !c.ok && c.found.starts_with("bubblewrap is installed") && !c.fix.contains("install ")
         );
         assert_eq!(
             pactl_server("Server String: x\nServer Name: PulseAudio (on PipeWire 1.2.7)\n"),
