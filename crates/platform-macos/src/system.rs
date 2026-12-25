@@ -6,6 +6,10 @@ use serde::Serialize;
 
 use crate::ffi;
 
+/// Where the user grants accessibility, by its older name and its new one.
+pub const ACCESSIBILITY_PANE: &str =
+    "Privacy & Security › Accessibility (macOS 27: Device Control and Data Access)";
+
 /// The privacy permissions deskmage needs, from a non-prompting preflight.
 /// macOS attributes them to the *responsible* process: the app that
 /// launched deskmage (e.g. the terminal) when run from a shell.
@@ -46,11 +50,7 @@ impl Permissions {
     /// Missing permissions with the System Settings pane that grants each.
     pub fn missing(&self) -> Vec<(&'static str, &'static str)> {
         [
-            (
-                self.accessibility,
-                "Accessibility",
-                "Privacy & Security › Accessibility",
-            ),
+            (self.accessibility, "Accessibility", ACCESSIBILITY_PANE),
             (
                 self.screen_recording,
                 "Screen Recording",
@@ -61,11 +61,7 @@ impl Permissions {
                 "Input Monitoring",
                 "Privacy & Security › Input Monitoring",
             ),
-            (
-                self.post_events,
-                "Synthetic input",
-                "Privacy & Security › Accessibility",
-            ),
+            (self.post_events, "Synthetic input", ACCESSIBILITY_PANE),
         ]
         .into_iter()
         .filter(|(granted, ..)| !granted)

@@ -155,7 +155,8 @@ All notable changes to `deskmage` are documented in this file.
 
 - The app asks for its permissions in a window. Each has a button that leads to its switch in
   System Settings and is ticked off once it is on, and then Deskmage starts by itself. Before, it
-  said that it "could not start", and had to be opened again.
+  said that it "could not start", and had to be opened again. macOS 27 calls Accessibility "Device
+  Control and Data Access", and so does the window there.
 - The command bar offers to download the model when a request needs one. Nothing is downloaded
   before you type "yes", you can ask for other things meanwhile, and Esc twice stops it.
 - Deskmage says that it is ready, and how to ask. Opening it again while it runs shows the command

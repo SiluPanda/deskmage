@@ -21,10 +21,15 @@ private struct Needed {
     let pane: String
 }
 
+/// Its name is a new one since macOS 27.
+private var accessibility: String {
+    if #available(macOS 27, *) { "Device Control and Data Access" } else { "Accessibility" }
+}
+
 private let everyPermission = [
     Needed(
         // Posting events comes with it.
-        bits: 1 << 0 | 1 << 3, name: "Accessibility",
+        bits: 1 << 0 | 1 << 3, name: accessibility,
         why: "To read what is in a window, and to click and type for you.",
         pane: "Privacy_Accessibility"),
     Needed(

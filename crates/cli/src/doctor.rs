@@ -199,11 +199,7 @@ pub fn gather_with(env: Environment, keys: Vec<KeyStatus>, local_models: Install
             )
         });
         for (name, granted, grant_in) in [
-            (
-                "Accessibility",
-                p.accessibility,
-                "Privacy & Security › Accessibility",
-            ),
+            ("Accessibility", p.accessibility, system::ACCESSIBILITY_PANE),
             (
                 "Screen Recording",
                 p.screen_recording,
@@ -214,11 +210,7 @@ pub fn gather_with(env: Environment, keys: Vec<KeyStatus>, local_models: Install
                 p.input_monitoring,
                 "Privacy & Security › Input Monitoring",
             ),
-            (
-                "Synthetic input",
-                p.post_events,
-                "Privacy & Security › Accessibility",
-            ),
+            ("Synthetic input", p.post_events, system::ACCESSIBILITY_PANE),
             (
                 "Microphone",
                 mic == MicAccess::Granted,

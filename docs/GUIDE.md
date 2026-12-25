@@ -40,7 +40,7 @@ keyboard or sound. `deskmage demo aim` runs one act.
 
 On macOS, `deskmage daemon` needs three permissions:
 
-- Accessibility;
+- Accessibility (macOS 27 calls it Device Control and Data Access);
 - Input Monitoring, for the kill switch. The daemon does not run without it.
 - Screen Recording. `--no-capture` runs without it, minus frame-diff waits.
 
