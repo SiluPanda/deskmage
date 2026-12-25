@@ -187,7 +187,17 @@ pub fn gather_with(env: Environment, keys: Vec<KeyStatus>, local_models: Install
         let p = system::Permissions::current();
         let audio = MacAudio::new();
         let mic = audio.microphone_access();
-        let speech = audio.speech_access();
+        let speech = audio.speech_access().map(|speech| {
+            (
+                "Speech Recognition",
+                speech == MicAccess::Granted,
+                if speech == MicAccess::NotDetermined {
+                    "asked the first time you hold ⌃⌥Space to talk to the app"
+                } else {
+                    "Privacy & Security › Speech Recognition"
+                },
+            )
+        });
         for (name, granted, grant_in) in [
             (
                 "Accessibility",
@@ -218,16 +228,10 @@ pub fn gather_with(env: Environment, keys: Vec<KeyStatus>, local_models: Install
                     "Privacy & Security › Microphone"
                 },
             ),
-            (
-                "Speech Recognition",
-                speech == MicAccess::Granted,
-                if speech == MicAccess::NotDetermined {
-                    "asked the first time you hold ⌃⌥Space to talk to the app"
-                } else {
-                    "Privacy & Security › Speech Recognition"
-                },
-            ),
-        ] {
+        ]
+        .into_iter()
+        .chain(speech)
+        {
             permissions.push(PermissionStatus {
                 name,
                 granted,
@@ -481,7 +485,9 @@ mod tests {
         assert_eq!(r.version, deskmage_core::VERSION);
         if cfg!(target_os = "macos") {
             let names: Vec<&str> = r.permissions.iter().map(|p| p.name).collect();
-            assert_eq!(names[4..], ["Microphone", "Speech Recognition"]);
+            assert_eq!(names[4], "Microphone");
+            // Not needed any more from macOS 26 on.
+            assert!(names[5..].iter().all(|n| *n == "Speech Recognition"));
             assert!(!r.displays.is_empty());
         }
         let text = render(&r);

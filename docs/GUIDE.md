@@ -71,11 +71,14 @@ that only your user can reach. [PROTOCOL.md](../PROTOCOL.md) documents every mes
 what you want, and let go. macOS turns it into text on the device, and it runs as if you
 had typed it in the command bar.
 
-- The microphone is on only while you hold the keys. The audio is not sent anywhere.
-- macOS asks once for the Microphone and Speech Recognition permissions. Its question says that
-  speech data is sent to Apple. It says so for every app; Deskmage lets only your Mac do it.
-- If your Mac cannot recognize your language by itself yet, turn on Dictation in
-  System Settings › Keyboard. Deskmage never falls back to a server.
+- The microphone is on only while you hold the keys. The audio is not sent anywhere, and Deskmage
+  never falls back to a server.
+- **macOS 26 or later** asks once for the Microphone. The first time, it may also fetch its own
+  speech model for your language.
+- **macOS 14 and 15** ask for Speech Recognition too. The question says that speech data is sent
+  to Apple. It says so for every app; Deskmage lets only your Mac do it. Siri or Dictation must be
+  on: see System Settings › Keyboard.
+- If Deskmage cannot understand you, the bar says why.
 
 **A conversation, with a model in the cloud.** It hears you, answers aloud, and you can
 interrupt it.

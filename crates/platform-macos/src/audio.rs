@@ -38,12 +38,14 @@ impl MacAudio {
     }
 
     /// Whether macOS lets deskmage recognize speech, which hold-to-talk
-    /// needs besides the microphone. Never prompts.
-    pub fn speech_access(&self) -> MicAccess {
+    /// needs besides the microphone. `None`: it does not on this macOS (26
+    /// and later). Never prompts.
+    pub fn speech_access(&self) -> Option<MicAccess> {
         match ffi::speech_status() {
-            0 => MicAccess::NotDetermined,
-            3 => MicAccess::Granted,
-            _ => MicAccess::Denied,
+            0 => Some(MicAccess::NotDetermined),
+            3 => Some(MicAccess::Granted),
+            4 => None,
+            _ => Some(MicAccess::Denied),
         }
     }
 

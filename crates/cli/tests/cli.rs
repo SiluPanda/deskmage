@@ -612,7 +612,11 @@ fn doctor_reports_the_real_machine() {
     assert_eq!(r["version"], env!("CARGO_PKG_VERSION"));
     assert!(r["machine"].as_str().is_some_and(|m| !m.is_empty()));
     if cfg!(target_os = "macos") {
-        assert_eq!(r["permissions"].as_array().map(Vec::len), Some(6));
+        // Speech Recognition is not needed any more from macOS 26 on.
+        assert!(matches!(
+            r["permissions"].as_array().map(Vec::len),
+            Some(5 | 6)
+        ));
         assert!(r["displays"].as_array().is_some_and(|d| !d.is_empty()));
     }
     // Windows: every check of the backend's judge, each saying what it found.

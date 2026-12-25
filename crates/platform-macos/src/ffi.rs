@@ -1023,7 +1023,8 @@ pub(crate) fn audio_mic_status() -> i32 {
     unsafe { od_audio_mic_status() }
 }
 
-/// 0 not determined, 1 denied, 2 restricted, 3 granted. Never prompts.
+/// 0 not determined, 1 denied, 2 restricted, 3 granted, 4 not needed. Never
+/// prompts.
 pub(crate) fn speech_status() -> i32 {
     // SAFETY: no arguments; reads the TCC status.
     unsafe { od_speech_status() }

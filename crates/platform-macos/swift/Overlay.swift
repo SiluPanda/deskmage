@@ -653,13 +653,31 @@ final class KeyablePanel: NSPanel {
                 x: screen.frame.midX - size.width / 2, y: top - size.height, width: size.width,
                 height: size.height), display: false)
         panel.orderFrontRegardless()
-        guard mode == "idle" else { return }
-        let this = shown
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.readingTime(text)) { [weak self] in
+        if mode == "idle" { leave(shown, after: Self.readingTime(text)) }
+    }
+
+    /// Take the message `this` away after `time`. What macOS asks in a box
+    /// of its own ("… is requesting to bypass the system private window
+    /// picker") is read first, so the time starts anew when that is gone.
+    private func leave(_ this: Int, after time: TimeInterval, asked: Bool = false) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + (asked ? 1 : time)) { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, self.shown == this else { return }
-                self.panel.orderOut(nil)
+                if Self.macOSAsks() {
+                    self.leave(this, after: time, asked: true)
+                } else if asked {
+                    self.leave(this, after: time)
+                } else {
+                    self.panel.orderOut(nil)
+                }
             }
+        }
+    }
+
+    private static func macOSAsks() -> Bool {
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+        return (windows as? [[String: Any]] ?? []).contains {
+            $0[kCGWindowOwnerName as String] as? String == "UserNotificationCenter"
         }
     }
 
@@ -727,6 +745,7 @@ final class KeyablePanel: NSPanel {
         fx.addSubview(microphone)
         panel.contentView = fx
         invite()
+        Hearing.prepare()
     }
 
     var isShown: Bool { panel.isVisible }
@@ -739,14 +758,15 @@ final class KeyablePanel: NSPanel {
 
     /// What the empty field says.
     private func invite() {
-        field.placeholderString = answering ? "Your answer, typed or spoken…" : "Type, or hold ⌃⌥Space and speak…"
+        hint(answering ? "Your answer, typed or spoken…" : "Type, or hold ⌃⌥Space and speak…")
     }
 
     /// The shortcut is still held: listen until it is let go.
     func listen() {
         guard isShown, !hearing.isOn else { return }
-        let missing = hearing.start { [weak self] text, done in self?.heard(text, done) }
-        field.placeholderString = missing ?? "Listening…"
+        let missing = hearing.start { [weak self] news in self?.heard(news) }
+        field.stringValue = ""
+        if let missing { tell(missing) } else { hint("Listening…") }
         microphone.isHidden = missing != nil
     }
 
@@ -754,17 +774,45 @@ final class KeyablePanel: NSPanel {
     func letGo() {
         guard hearing.isOn else { return }
         microphone.isHidden = true
+        hint("One moment…")
         hearing.finish()
     }
 
-    private func heard(_ text: String, _ done: Bool) {
-        field.stringValue = text
-        guard done else { return }
-        if text.isEmpty {
-            field.placeholderString = "I heard nothing. Hold ⌃⌥Space while you speak."
-        } else {
+    private func heard(_ news: Hearing.News) {
+        switch news {
+        case .words(let text): field.stringValue = text
+        case .end(let text):
+            field.stringValue = text
             submit()
+        case .nothing(let why):
+            microphone.isHidden = true
+            tell(why)
         }
+    }
+
+    /// What the empty field is for.
+    private func hint(_ text: String) { fill(text, .placeholderTextColor) }
+
+    /// What the user should read.
+    func tell(_ text: String) { fill(text, NSColor(white: 1, alpha: 0.85)) }
+
+    /// Show `text` while the field is empty, in letters that let all of it
+    /// fit.
+    private func fill(_ text: String, _ color: NSColor) {
+        let most: CGFloat = 20
+        var size = most
+        let width = field.frame.width - 24
+        while size > 12,
+            (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: size)]).width > width
+        {
+            size -= 1
+        }
+        field.placeholderAttributedString = NSAttributedString(
+            string: text,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: size), .foregroundColor: color,
+                .baselineOffset: (size - most) / 2,
+            ])
     }
 
     private func submit() {
@@ -779,6 +827,7 @@ final class KeyablePanel: NSPanel {
         panel.setFrameOrigin(NSPoint(x: screen.frame.midX - s.width / 2, y: screen.visibleFrame.maxY - 180))
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(field)
+        Hearing.prepare()
         notify(.commandBarShown)
     }
 

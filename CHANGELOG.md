@@ -61,8 +61,8 @@ All notable changes to `deskmage` are documented in this file.
   type as the answer.
 - Hold ⌃⌥Space and speak (macOS). What you say becomes text on the Mac itself, with Apple's
   on-device recognition, and runs as if you had typed it. The microphone is on only while you
-  hold the keys. It needs the app, which macOS asks for the Microphone and Speech Recognition
-  permissions once.
+  hold the keys. It needs the app, and on macOS 26 no permission but the Microphone. macOS 14
+  and 15 ask for Speech Recognition too, and Siri or Dictation must be on there.
 - `deskmage task` names each step in the terminal, as it is done, and says how it ended. It
   asks its question there too, and goes on with your answer. The report as JSON is for scripts
   now (the output of a pipe), and for `--json`.
@@ -110,7 +110,7 @@ All notable changes to `deskmage` are documented in this file.
 - It understands models that were not trained on its steps better: `click 7`,
   `- press "Send"` or `press Return` count too. A sentence is still no step.
 - `deskmage doctor` lists the local models and what runs them, and the Speech Recognition
-  permission.
+  permission where macOS wants one.
 
 **Working with apps**
 
