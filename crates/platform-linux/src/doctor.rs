@@ -8,10 +8,11 @@
 use std::path::Path;
 
 use deskmage_core::overlay::Font;
+use deskmage_core::platform::PlatformResult;
 use deskmage_core::shadow::{Sandbox, bwrap, landlock_available};
 
 use crate::audio::Tools;
-use crate::dbus::{BusThread, call, property};
+use crate::dbus::{BusThread, call, from_zbus, property};
 use crate::input::watch::event_devices;
 use crate::portal;
 use crate::session::{DisplayKind, Session};
@@ -48,6 +49,8 @@ pub struct Facts {
     /// The portal interfaces' versions.
     pub screenshot_portal: Option<u32>,
     pub remote_desktop_portal: Option<u32>,
+    /// GNOME's shell runs, which tells where windows are on Wayland.
+    pub gnome_shell: bool,
     /// The X display (XWayland's on Wayland), if one answers.
     pub x11: Option<X11Facts>,
     /// Keyboards among the event devices, and how many of them deskmage
@@ -91,22 +94,21 @@ impl Facts {
                 .block(async { Ok(accessibility_is_on().await) })
                 .unwrap_or_else(|e| Err(e.to_string())),
         };
+        let gnome_shell = bus
+            .as_ref()
+            .and_then(|b| {
+                b.block(async { runs(&on_the_bus().await?, "org.gnome.Shell").await })
+                    .ok()
+            })
+            .unwrap_or(false);
         let secrets = bus.as_ref().and_then(|b| {
             b.block(async {
-                let c = zbus::Connection::session()
-                    .await
-                    .map_err(|e| crate::dbus::from_zbus(e, "the session bus"))?;
-                let (d, p, i) = (
-                    "org.freedesktop.DBus",
-                    "/org/freedesktop/DBus",
-                    "org.freedesktop.DBus",
-                );
-                let running: bool =
-                    call(&c, d, p, i, "NameHasOwner", &("org.freedesktop.secrets",)).await?;
-                if running {
+                let c = on_the_bus().await?;
+                if runs(&c, "org.freedesktop.secrets").await? {
                     return Ok(Some("running"));
                 }
-                let names: Vec<String> = call(&c, d, p, i, "ListActivatableNames", &()).await?;
+                let names: Vec<String> =
+                    call(&c, DBUS, DBUS_PATH, DBUS, "ListActivatableNames", &()).await?;
                 Ok(names
                     .iter()
                     .any(|n| n == "org.freedesktop.secrets")
@@ -140,6 +142,7 @@ impl Facts {
             a11y,
             screenshot_portal,
             remote_desktop_portal,
+            gnome_shell,
             keyboards: (keyboards.len(), readable),
             audio,
             secrets,
@@ -177,6 +180,21 @@ pub async fn accessibility_is_on() -> Result<bool, String> {
     )
     .await
     .map_err(|e| e.to_string())
+}
+
+/// The session bus's own name and interface, and its object.
+const DBUS: &str = "org.freedesktop.DBus";
+const DBUS_PATH: &str = "/org/freedesktop/DBus";
+
+async fn on_the_bus() -> PlatformResult<zbus::Connection> {
+    zbus::Connection::session()
+        .await
+        .map_err(|e| from_zbus(e, "the session bus"))
+}
+
+/// Whether something answers to `name` on the bus. It starts nothing.
+async fn runs(c: &zbus::Connection, name: &str) -> PlatformResult<bool> {
+    call(c, DBUS, DBUS_PATH, DBUS, "NameHasOwner", &(name,)).await
 }
 
 async fn portal_version(iface: &'static str) -> Result<u32, String> {
@@ -244,7 +262,9 @@ pub fn judge(f: &Facts) -> Vec<Check> {
             name: "Screen",
             ok: f.screenshot_portal.is_some() && f.remote_desktop_portal.is_some(),
             found: match (f.screenshot_portal, f.remote_desktop_portal) {
-                (Some(_), Some(_)) => "portal screenshots; no live frames on Wayland".into(),
+                (Some(_), Some(_)) => {
+                    "portal screenshots, if you allow them; no live frames on Wayland".into()
+                }
                 (Some(_), None) => "portal screenshots, but no RemoteDesktop to place them".into(),
                 _ => "no Screenshot portal".into(),
             },
@@ -262,12 +282,10 @@ pub fn judge(f: &Facts) -> Vec<Check> {
             ),
             fix: "a portal backend with RemoteDesktop: GNOME or KDE (wlroots has none)",
         });
-        let desktop = f.session.desktop.as_deref().unwrap_or_default();
-        let gnome = desktop.split(':').any(|d| d.eq_ignore_ascii_case("gnome"));
         out.push(Check {
             name: "Clicks",
-            ok: gnome,
-            found: if gnome {
+            ok: f.gnome_shell,
+            found: if f.gnome_shell {
                 "GNOME tells where the window in front is".into()
             } else {
                 "this desktop does not tell where windows are: controls are pressed through \
@@ -389,6 +407,7 @@ mod tests {
             a11y: Ok(true),
             screenshot_portal: Some(1),
             remote_desktop_portal: Some(2),
+            gnome_shell: true,
             x11: Some(X11Facts {
                 xtest: true,
                 xinput: Some((2, 3)),
@@ -446,11 +465,13 @@ mod tests {
         assert!(!check(&c, "Synthetic input").ok && !check(&c, "Screen").ok);
         f.x11 = None;
         assert_eq!(check(&judge(&f), "Overlay").found, "no XWayland display");
-        // Only GNOME tells where windows are.
-        for (desktop, ok) in [("GNOME", true), ("ubuntu:GNOME", true), ("KDE", false)] {
-            f.session.desktop = Some(desktop.into());
-            assert_eq!(check(&judge(&f), "Clicks").ok, ok, "{desktop}");
-        }
+        // Only GNOME's shell tells where windows are.
+        assert!(check(&judge(&f), "Clicks").ok);
+        f.gnome_shell = false;
+        let c = judge(&f);
+        assert!(
+            !check(&c, "Clicks").ok && check(&c, "Clicks").found.contains("nothing is clicked")
+        );
     }
 
     #[test]
