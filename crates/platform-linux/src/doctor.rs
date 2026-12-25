@@ -262,6 +262,20 @@ pub fn judge(f: &Facts) -> Vec<Check> {
             ),
             fix: "a portal backend with RemoteDesktop: GNOME or KDE (wlroots has none)",
         });
+        let desktop = f.session.desktop.as_deref().unwrap_or_default();
+        let gnome = desktop.split(':').any(|d| d.eq_ignore_ascii_case("gnome"));
+        out.push(Check {
+            name: "Clicks",
+            ok: gnome,
+            found: if gnome {
+                "GNOME tells where the window in front is".into()
+            } else {
+                "this desktop does not tell where windows are: controls are pressed through \
+                 accessibility, and nothing is clicked"
+                    .into()
+            },
+            fix: "log in to GNOME, or to an X11 session if your desktop has one",
+        });
         let (all, readable) = f.keyboards;
         out.push(Check {
             name: "Kill switch",
@@ -432,6 +446,11 @@ mod tests {
         assert!(!check(&c, "Synthetic input").ok && !check(&c, "Screen").ok);
         f.x11 = None;
         assert_eq!(check(&judge(&f), "Overlay").found, "no XWayland display");
+        // Only GNOME tells where windows are.
+        for (desktop, ok) in [("GNOME", true), ("ubuntu:GNOME", true), ("KDE", false)] {
+            f.session.desktop = Some(desktop.into());
+            assert_eq!(check(&judge(&f), "Clicks").ok, ok, "{desktop}");
+        }
     }
 
     #[test]
