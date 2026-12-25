@@ -98,7 +98,8 @@ All notable changes to `deskmage` are documented in this file.
   command bar use it by themselves.
 - `deskmage models pull` also gets `llama-server`, which runs the models, on Macs with Apple
   silicon, on Linux and on Windows: llama.cpp's own build, pinned by size and SHA-256. A
-  download that breaks goes on where it stopped, also on the next try.
+  download that breaks goes on where it stopped, also on the next try, or starts anew when the
+  server asks for that.
 - `--planner-prompt compact`: a short prompt for small models, with one step per line. When a
   screen is too long, the elements that fit the task come first. Behind an open dialog
   nothing is listed. A step after which the screen was the same is marked "nothing changed",
@@ -172,8 +173,7 @@ All notable changes to `deskmage` are documented in this file.
 - A plan of more than two steps no longer loses its elements. deskmage forgot them after it had
   looked at the screen twice, and the planner was asked again.
 - Commands in an app's menus: "Export as PDF…" or "Sort By Name" is pressed by its name, and no
-  menu opens for it. Planners are shown the commands that share a word with the task. Tried
-  only against stand-ins so far, not on a live Mac desktop.
+  menu opens for it. Planners are shown the commands that share a word with the task.
 
 **Linux**
 
@@ -230,7 +230,6 @@ All notable changes to `deskmage` are documented in this file.
   - A file is selected alone before its menu opens, as with a right-click. File Explorer added it
     to the files that were selected, so "Delete" would have been for all of them.
   - `deskmage doctor` found no browser. It looked on `PATH` only, where none is.
-- A model's download can start anew when the server asks for that.
 
 ## [0.1.1] — 2026-12-23
 
