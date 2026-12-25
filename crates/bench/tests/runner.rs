@@ -1246,6 +1246,24 @@ async fn the_pill_names_each_step_and_never_what_is_typed() {
     ));
 }
 
+/// While a model thinks about the next batch, the pill says so.
+#[tokio::test(start_paused = true)]
+async fn between_batches_the_pill_says_what_it_is_told() {
+    let r = rig();
+    let last = || r.sim.overlay_log().last().unwrap().1.clone();
+    r.engine.say_meanwhile("Thinking…");
+    assert_eq!(pill_lines(&r), [(PillMode::Thinking, "Thinking…".into())]);
+    let press = batch(ExecMode::Background, vec![press("New Note")]);
+    assert!(r.engine.run_batch(press, None, None).await.is_completed());
+    let gone =
+        |c| matches!(c, OverlayCommand::Pill { mode: PillMode::Idle, text } if text.is_empty());
+    assert!(gone(last()));
+    r.engine.say_meanwhile("Thinking…");
+    assert!(!gone(last()));
+    r.engine.say_meanwhile("");
+    assert!(gone(last()));
+}
+
 /// A step that did not run is not announced as if it had: a declined one
 /// ends with the question, a dry run says nothing.
 #[tokio::test(start_paused = true)]

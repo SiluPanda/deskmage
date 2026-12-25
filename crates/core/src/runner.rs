@@ -1458,6 +1458,21 @@ impl Engine {
         );
     }
 
+    /// Say on the pill what goes on between batches: that a model thinks.
+    /// The next batch has the pill to itself. With no text it goes.
+    pub fn say_meanwhile(&self, text: &str) {
+        let Some(o) = &self.overlay else { return };
+        let mode = if text.is_empty() {
+            PillMode::Idle
+        } else {
+            PillMode::Thinking
+        };
+        let _ = o.apply(OverlayCommand::Pill {
+            mode,
+            text: text.into(),
+        });
+    }
+
     fn overlay(&self, run: &Run, cmd: OverlayCommand) {
         let Some(o) = &self.overlay else { return };
         let is_pill = matches!(cmd, OverlayCommand::Pill { .. });

@@ -23,6 +23,16 @@ pub fn own_words(report: &TaskReport) -> Option<&str> {
     }
 }
 
+/// What to say while the planner is at work. `loading`: it has its model to
+/// load first.
+pub fn thinking(loading: bool) -> &'static str {
+    if loading {
+        "Loading the model…"
+    } else {
+        "Thinking…"
+    }
+}
+
 /// Whether a playbook did all of it.
 fn replayed(report: &TaskReport) -> bool {
     report.playbook.is_some() && report.turns.is_empty()
@@ -140,8 +150,7 @@ impl<W: Write> Teller<W> {
     pub fn progress(&mut self, p: &Progress, loading: bool) -> io::Result<()> {
         match p {
             Progress::Playbook { name } => self.line(&format!("  Repeating playbook {name}")),
-            Progress::Planning { .. } if loading => self.passing("Loading the model…"),
-            Progress::Planning { .. } => self.passing("Thinking…"),
+            Progress::Planning { .. } => self.passing(thinking(loading)),
             Progress::Note { text } if compact::aside(text) || is_verdict(text) => Ok(()),
             Progress::Note { text } => {
                 let said = self.style.dim(text.trim());

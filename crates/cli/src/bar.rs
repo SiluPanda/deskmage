@@ -33,7 +33,7 @@ use tokio::sync::{mpsc, watch};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::models::PlanningModel;
-use crate::told::{ending, lacked_a_planner, own_words};
+use crate::told::{ending, lacked_a_planner, own_words, thinking};
 
 /// What the pill says while everything is stopped, until the user resumes.
 pub const STOPPED: &str = "Stopped. Choose Resume in the menu bar to continue.";
@@ -514,7 +514,7 @@ impl Bar {
     }
 
     async fn task(&self, typed: &Typed, stop: &TaskStop) {
-        self.view.pill(PillMode::Thinking, "Thinking…");
+        self.view.pill(PillMode::Thinking, thinking(false));
         let planning = self.planning.clone();
         let planner = tokio::task::spawn_blocking(move || planning.planner())
             .await
@@ -558,10 +558,7 @@ impl Bar {
     /// What the task is doing, besides the steps (the engine names those).
     fn follow(&self, p: &Progress, planner: Option<&dyn Planner>) {
         let line = match p {
-            Progress::Planning { .. } if planner.is_some_and(|p| !p.ready()) => {
-                "Loading the model…"
-            }
-            Progress::Planning { .. } => "Thinking…",
+            Progress::Planning { .. } => thinking(planner.is_some_and(|p| !p.ready())),
             Progress::Note { text } if compact::aside(text) || is_verdict(text) => return,
             Progress::Note { text } => text,
             Progress::Checking => "Checking that it is done…",

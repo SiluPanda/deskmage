@@ -1568,10 +1568,10 @@ fn playbook_cmd(cmd: PlaybookCmd) -> Result<ExitCode, String> {
 
 fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
     use deskmage_brain::advisor::Advisor;
-    use deskmage_brain::task::{Task, TaskConfig, TaskOutcome, TaskReport, with_answer};
+    use deskmage_brain::task::{Progress, Task, TaskConfig, TaskOutcome, TaskReport, with_answer};
     use deskmage_brain::voice::JpegOptions;
     use deskmage_cli::demo::Style;
-    use deskmage_cli::told::Teller;
+    use deskmage_cli::told::{Teller, thinking};
 
     let mode = t
         .mode
@@ -1634,6 +1634,7 @@ fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
                     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
                     let (steps, mut step) = tokio::sync::mpsc::unbounded_channel();
                     let loads = planner.clone();
+                    let screen = engine.clone();
                     let mut logged = log.clone().map(|log| task::log_steps(log, &request));
                     let printer = tokio::spawn(async move {
                         let mut teller =
@@ -1652,6 +1653,10 @@ fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
                                 }
                                 Some(p) = rx.recv() => {
                                     let loading = loads.as_ref().is_some_and(|p| !p.ready());
+                                    // The terminal may be behind the app by now.
+                                    if matches!(p, Progress::Planning { .. }) {
+                                        screen.say_meanwhile(thinking(loading));
+                                    }
                                     match &mut teller {
                                         Some(t) => {
                                             let _ = t.progress(&p, loading);
@@ -1681,6 +1686,7 @@ fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
                     .run(&request)
                     .await;
                     let (mut teller, logged) = printer.await.unwrap_or_default();
+                    engine.say_meanwhile("");
                     if let Some(mut l) = logged {
                         let _ = l.ended(&report, why_none.as_deref());
                     }
