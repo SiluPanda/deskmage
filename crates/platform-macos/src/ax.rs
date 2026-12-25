@@ -121,6 +121,7 @@ impl ElementJson {
             label: self.label,
             value: if self.secure { None } else { self.value },
             frame,
+            placed: true,
             enabled: self.enabled,
             focused: self.focused,
             secure: self.secure,

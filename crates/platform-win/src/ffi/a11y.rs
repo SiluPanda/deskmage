@@ -671,6 +671,7 @@ impl Uia {
             label: n.name,
             value,
             frame: n.frame,
+            placed: true,
             enabled: n.enabled,
             focused: n.focused,
             secure: n.secure,

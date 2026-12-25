@@ -55,7 +55,7 @@ pub async fn attach_browser(
     choice: &BrowserChoice,
     profiles: fn(&Path) -> Vec<PathBuf>,
     app: impl AsyncFnOnce(i32) -> Result<AppContext, String>,
-) -> Result<Arc<BrowserTabs>, String> {
+) -> Result<BrowserTabs, String> {
     const TIMEOUT: Duration = Duration::from_secs(2);
     let endpoint = match choice {
         BrowserChoice::Profile(dir) => discovery::discover(dir, TIMEOUT)
@@ -91,5 +91,5 @@ pub async fn attach_browser(
         "deskmage: attached to {} (pid {pid}) at {}",
         app.name, endpoint.addr
     );
-    Ok(Arc::new(BrowserTabs::new(browser, endpoint, app)))
+    Ok(BrowserTabs::new(browser, endpoint, app))
 }

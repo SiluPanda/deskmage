@@ -207,7 +207,7 @@ const NO_DESKTOP: &str = "no graphical session: neither WAYLAND_DISPLAY nor DISP
 /// While the desktop's own dialog waits.
 const ASKING: &str = "your desktop asks now whether deskmage may use your keyboard and mouse. \
      In GNOME, turn on “Allow Remote Interaction”, then click “Share”. If you have more than one \
-     screen, choose one there first.";
+     screen, first choose all that deskmage may use.";
 /// While the desktop's accessibility is off, as Ubuntu has it.
 const UNTOLD: &str = "browsers and Qt apps do not tell what they show, because your desktop's \
      accessibility is off. To turn it on, run `gsettings set org.gnome.desktop.interface \
@@ -241,13 +241,18 @@ async fn session<T>(opts: NativeOptions, work: Work<T>) -> Result<T, String> {
     let parts = parts(&desktop, &ax, &opts)?;
     let screen = parts.screens.first().map(|d| d.frame).ok_or("no display")?;
     let tabs = match &opts.browser {
-        Some(choice) => Some(
-            crate::session::attach_browser(choice, known_browser_profiles, async |pid| {
-                let ax = LinuxAccessibility::scoped_to(pid).map_err(|e| e.to_string())?;
-                ax.frontmost().await.map_err(|e| e.to_string())
-            })
-            .await?,
-        ),
+        Some(choice) => {
+            let tabs =
+                crate::session::attach_browser(choice, known_browser_profiles, async |pid| {
+                    let ax = LinuxAccessibility::scoped_to(pid).map_err(|e| e.to_string())?;
+                    ax.frontmost().await.map_err(|e| e.to_string())
+                })
+                .await?;
+            Some(Arc::new(match desktop.display {
+                DisplayKind::Wayland => tabs.without_places(),
+                _ => tabs,
+            }))
+        }
         None => None,
     };
     let extra: Vec<(ElementSource, Arc<dyn PlatformAccessibility>)> = tabs

@@ -3,7 +3,7 @@
 //! signatures. Objects are found by (destination bus name, path), as on a
 //! real bus where each app is its own connection.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use zbus::message::Header;
@@ -12,7 +12,7 @@ use zbus::{OwnedObjectPath, fdo};
 use super::roles::{States, role, state};
 use super::{
     ACCESSIBLE, ACTION, APPLICATION, COMPONENT, COORD_SCREEN, COORD_WINDOW, DOCUMENT,
-    EDITABLE_TEXT, NULL_PATH, REGISTRY, ROOT_PATH, TEXT, VALUE,
+    EDITABLE_TEXT, NULL_PATH, REGISTRY, ROOT_PATH, TEXT, VALUE, shell,
 };
 
 /// An AT-SPI relation: its type and the objects it points to.
@@ -20,13 +20,26 @@ type Relation = (u32, Vec<(String, OwnedObjectPath)>);
 
 pub type Key = (String, String);
 
+/// What is drawn for a window, as the shell has it.
+pub type Drawn = (i32, i32, i32, i32);
+
+/// The shell's bus name, and the objects in its tree that hold the windows.
+pub const SHELL: &str = ":1.2";
+pub const STAGE: &str = "/org/a11y/atspi/accessible/stage";
+pub const WINDOWS: &str = "/org/a11y/atspi/accessible/windows";
+/// Where the shell says that what is not shown is.
+const NOWHERE: Drawn = (i32::MIN, i32::MIN, i32::MIN, i32::MIN);
+
 #[derive(Clone, Debug, Default)]
 pub struct Node {
     pub role: u32,
     pub name: String,
     pub states: Vec<u32>,
-    /// On the screen; in the window for a GTK 4 app.
+    /// On the screen; in the window for a GTK 4 app, and on Wayland.
     pub extents: (i32, i32, i32, i32),
+    /// For GTK 3 and Chromium on Wayland: the corner of the menu or popover
+    /// that it is in. "In the window" counts from that.
+    pub corner: (i32, i32),
     /// `ATSPI_COMPONENT_LAYER_…`.
     pub layer: u32,
     pub interfaces: Vec<&'static str>,
@@ -70,6 +83,11 @@ impl Node {
         self
     }
 
+    pub fn from(mut self, x: i32, y: i32) -> Node {
+        self.corner = (x, y);
+        self
+    }
+
     pub fn with(mut self, iface: &'static str) -> Node {
         self.interfaces.push(iface);
         self
@@ -105,8 +123,22 @@ pub struct Desktop {
     pub pids: HashMap<String, u32>,
     /// The apps (bus names) made with GTK 4.
     pub gtk4: Vec<String>,
+    /// Those made with Chromium. The others are made with GTK 3.
+    pub chromium: Vec<String>,
+    /// How many pixels a unit is of those made with Chromium, which are
+    /// asked for points in pixels.
+    pub pixels: f64,
+    /// What one of these found in a page the last time, and how many more
+    /// questions it answers with that, before it has looked again.
+    pub found: Option<Key>,
+    pub slow: u32,
     /// Those too early in their start to say so.
     pub starting: Vec<String>,
+    /// No app knows where its windows are.
+    pub wayland: bool,
+    /// What the shell draws the next times that it is asked, one after the
+    /// other.
+    pub next_drawn: VecDeque<Vec<Drawn>>,
     /// Calls that change something, in order.
     pub log: Vec<String>,
     /// Objects whose text was read.
@@ -129,7 +161,13 @@ impl Desktop {
             nodes,
             pids: HashMap::new(),
             gtk4: Vec::new(),
+            chromium: Vec::new(),
+            pixels: 1.0,
+            found: None,
+            slow: 0,
             starting: Vec::new(),
+            wayland: false,
+            next_drawn: VecDeque::new(),
             log: Vec::new(),
             texts_read: Vec::new(),
             registered: Vec::new(),
@@ -159,10 +197,89 @@ impl Desktop {
         self.nodes.insert((bus.into(), path.into()), node);
     }
 
+    /// Make this GNOME's Wayland, with `drawn` on the screen (1920×1080).
+    pub fn gnome_wayland(&mut self, drawn: &[Drawn]) {
+        self.wayland = true;
+        self.app(SHELL, 4_000_002, shell::NAME);
+        let group = |at: Drawn| Node::new(role::PANEL, "").at(at.0, at.1, at.2, at.3);
+        let stage = Node::new(role::WINDOW, "").at(0, 54, 88, 55);
+        let (all, bar) = (&format!("{STAGE}/all"), &format!("{STAGE}/bar"));
+        self.add(SHELL, STAGE, ROOT_PATH, stage);
+        self.add(SHELL, all, STAGE, group((0, 0, 1920, 1080)));
+        // The group of the windows has no size of its own.
+        self.add(SHELL, WINDOWS, all, group((0, 0, 0, 0)));
+        self.add(SHELL, bar, all, group((0, 0, 1920, 32)));
+        self.add(
+            SHELL,
+            &format!("{bar}/clock"),
+            bar,
+            group((900, 0, 120, 32)),
+        );
+        let wallpaper = &format!("{WINDOWS}/wallpaper");
+        self.add(SHELL, wallpaper, WINDOWS, group((0, 0, 1920, 1080)));
+        self.draw(drawn);
+    }
+
+    /// The shell draws these windows now, the topmost last, and has one more
+    /// that is minimized.
+    pub fn draw(&mut self, drawn: &[Drawn]) {
+        self.node(SHELL, WINDOWS).children.truncate(1);
+        for (i, at) in drawn.iter().chain([&NOWHERE]).enumerate() {
+            let mut node = Node::new(role::PANEL, "").at(at.0, at.1, at.2, at.3);
+            if *at == NOWHERE {
+                node = node.without(state::SHOWING);
+            }
+            self.add(SHELL, &format!("{WINDOWS}/{i}"), WINDOWS, node);
+        }
+    }
+
     pub fn node(&mut self, bus: &str, path: &str) -> &mut Node {
         self.nodes
             .get_mut(&(bus.to_string(), path.to_string()))
             .unwrap_or_else(|| panic!("no node {bus} {path}"))
+    }
+
+    /// Whether the app on `bus` has to be asked for positions in its
+    /// windows. The others take their window for the screen on Wayland.
+    fn in_windows(&self, bus: &str) -> bool {
+        self.gtk4.iter().any(|b| b == bus)
+    }
+
+    /// What Chromium says is at a point in `from`. In a page it answers with
+    /// what it found the last time, if that is there too, and looks then.
+    fn chromium_at(&mut self, from: &Key, x: i32, y: i32) -> Option<Key> {
+        let is_page = |k: &Key| self.nodes[k].role == role::DOCUMENT_WEB;
+        let there = |k: &Key, in_page: bool| {
+            let pixels = if in_page { 1.0 } else { self.pixels };
+            let at = |v: i32| f64::from(v) / pixels;
+            let (left, top, w, h) = self.nodes[k].extents;
+            let within =
+                |v: f64, from: i32, size: i32| v >= f64::from(from) && v < f64::from(from + size);
+            self.nodes[k].states.contains(&state::SHOWING)
+                && within(at(x), left, w)
+                && within(at(y), top, h)
+        };
+        let mut up = std::iter::successors(Some(from), |k| self.nodes[*k].parent.as_ref());
+        let mut in_page = up.any(is_page);
+        let mut now = from.clone();
+        while let Some(next) = self.nodes[&now]
+            .children
+            .iter()
+            .rev()
+            .find(|k| there(k, in_page || is_page(k)))
+        {
+            in_page |= is_page(next);
+            now = next.clone();
+        }
+        if in_page {
+            let last = self.found.clone().filter(|k| there(k, true));
+            match self.slow {
+                0 => self.found = Some(now.clone()),
+                _ => self.slow -= 1,
+            }
+            now = last.unwrap_or(now);
+        }
+        (now != *from).then_some(now)
     }
 
     pub fn shared(self) -> Shared {
@@ -245,6 +362,11 @@ impl Accessible {
             if d.nodes[k].broken_children {
                 return Err(no_reply(k));
             }
+            if k.1 == WINDOWS
+                && let Some(next) = d.next_drawn.pop_front()
+            {
+                d.draw(&next);
+            }
             Ok(d.nodes[k].children.iter().map(wire).collect())
         })
     }
@@ -291,7 +413,8 @@ impl Application {
                 // What GLib answers for an object that is not there yet.
                 return Err(fdo::Error::UnknownMethod("no such object".into()));
             }
-            Ok("GTK".into())
+            let chromium = d.chromium.contains(&k.0);
+            Ok(if chromium { "Chromium" } else { "GTK" }.into())
         })
     }
 
@@ -315,9 +438,11 @@ impl Component {
     ) -> fdo::Result<((i32, i32, i32, i32),)> {
         on(&self.0, key(&h), COMPONENT, |d, k| {
             let (x, y, w, h) = d.nodes[k].extents;
-            match (d.gtk4.contains(&k.0), coord_type) {
+            let (left, top) = d.nodes[k].corner;
+            match (d.in_windows(&k.0), coord_type) {
                 (true, COORD_WINDOW) | (false, COORD_SCREEN) => Ok(((x, y, w, h),)),
                 (true, COORD_SCREEN) => Ok(((0, 0, w, h),)),
+                (false, COORD_WINDOW) if d.wayland => Ok(((x - left, y - top, w, h),)),
                 (_, other) => panic!("{} asked for coordinates of type {other}", k.0),
             }
         })
@@ -331,10 +456,17 @@ impl Component {
         &self,
         x: i32,
         y: i32,
-        _coord_type: u32,
+        coord_type: u32,
         #[zbus(header)] h: Header<'_>,
     ) -> fdo::Result<((String, OwnedObjectPath),)> {
         on(&self.0, key(&h), COMPONENT, |d, k| {
+            let in_window = coord_type == COORD_WINDOW;
+            assert_eq!(in_window, d.in_windows(&k.0), "a point for {}", k.0);
+            let nothing = || (k.0.clone(), OwnedObjectPath::try_from(NULL_PATH).unwrap());
+            if d.chromium.contains(&k.0) {
+                let hit = d.chromium_at(k, x, y);
+                return Ok((hit.as_ref().map_or_else(nothing, wire),));
+            }
             let inside = |n: &Node| {
                 let (nx, ny, w, h) = n.extents;
                 x >= nx && y >= ny && x < nx + w && y < ny + h
@@ -343,8 +475,7 @@ impl Component {
                 .children
                 .iter()
                 .find(|c| d.nodes.get(*c).is_some_and(inside))
-                .map(wire)
-                .unwrap_or((k.0.clone(), OwnedObjectPath::try_from(NULL_PATH).unwrap()));
+                .map_or_else(nothing, wire);
             Ok((hit,))
         })
     }
@@ -370,10 +501,14 @@ impl Action {
         #[zbus(header)] h: Header<'_>,
     ) -> fdo::Result<Vec<(String, String, String)>> {
         on(&self.0, key(&h), ACTION, |d, k| {
-            Ok(d.nodes[k]
-                .actions
-                .iter()
-                .map(|a| (a.to_string(), String::new(), String::new()))
+            // Chromium only names them one by one.
+            let name = |a: &&str| match d.chromium.contains(&k.0) {
+                true => String::new(),
+                false => a.to_string(),
+            };
+            let actions = d.nodes[k].actions.iter();
+            Ok(actions
+                .map(|a| (name(a), String::new(), String::new()))
                 .collect())
         })
     }
@@ -393,6 +528,13 @@ impl Action {
                     node.states.retain(|s| *s != state::CHECKED);
                 } else {
                     node.states.push(state::CHECKED);
+                }
+            }
+            // A list of a page in Chromium.
+            if name == "open" && node.role == role::COMBO_BOX {
+                match node.states.iter().position(|s| *s == state::EXPANDED) {
+                    Some(i) => _ = node.states.remove(i),
+                    None => node.states.push(state::EXPANDED),
                 }
             }
             d.log.push(format!("DoAction {} {name}", k.1));

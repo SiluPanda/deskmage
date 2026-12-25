@@ -4,6 +4,9 @@
 //! placed at a position on screen (`NotifyPointerMotionAbsolute` needs a
 //! stream); its video is never read.
 //!
+//! On a scaled screen, GNOME (46 to 50) puts the pointer somewhere else:
+//! see [`RemoteSession::move_to`].
+//!
 //! A portal call returns a Request object at once and answers later with
 //! its `Response` signal, after any dialog. deskmage subscribes to the
 //! path the answer will come on before calling (the path is the caller's
@@ -12,6 +15,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -231,6 +235,10 @@ impl Remembered {
         Remembered(path)
     }
 
+    pub fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
     pub fn read(&self) -> Option<String> {
         let s = std::fs::read_to_string(&self.0).ok()?;
         Some(s.trim().to_string())
@@ -347,6 +355,64 @@ pub fn streams(r: &Results) -> Vec<Stream> {
         .collect()
 }
 
+const DISPLAYS: &str = "org.gnome.Mutter.DisplayConfig";
+const DISPLAYS_PATH: &str = "/org/gnome/Mutter/DisplayConfig";
+/// `layout-mode`: the desktop is as large as its screens have pixels.
+const PHYSICAL: u32 = 2;
+
+/// A connector and what is on it, a mode of that, and a screen of the
+/// desktop, as `GetCurrentState` has them.
+type Monitor = (String, String, String, String);
+type Mode = (String, i32, i32, f64, f64, Vec<f64>, Results);
+type Logical = (i32, i32, f64, u32, bool, Vec<Monitor>, Results);
+type Displays = (
+    u32,
+    Vec<(Monitor, Vec<Mode>, Results)>,
+    Vec<Logical>,
+    Results,
+);
+
+/// One of GNOME's screens: where it begins, and what GNOME divides a
+/// position in it by.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Screen {
+    x: i32,
+    y: i32,
+    scale: f64,
+}
+
+/// GNOME's screens as they are now. `None`: this is another desktop.
+async fn screens(conn: &Connection) -> PlatformResult<Option<Vec<Screen>>> {
+    let state = call(
+        conn,
+        DISPLAYS,
+        DISPLAYS_PATH,
+        DISPLAYS,
+        "GetCurrentState",
+        &(),
+    );
+    let (_, _, all, about): Displays = match state.await {
+        Err(PlatformError::ElementGone | PlatformError::Unsupported(_)) => return Ok(None),
+        state => state?,
+    };
+    let physical = get::<u32>(&about, "layout-mode") == Some(PHYSICAL);
+    let screen = |(x, y, scale, ..): Logical| Screen {
+        x,
+        y,
+        scale: if physical { 1.0 } else { scale },
+    };
+    Ok(Some(all.into_iter().map(screen).collect()))
+}
+
+/// The pointer, as far as deskmage knows.
+#[derive(Clone, Copy, Debug, Default)]
+struct Pointer {
+    /// Where it was put last.
+    at: Option<(f64, f64)>,
+    /// A button is down since.
+    held: bool,
+}
+
 /// A RemoteDesktop session: input the user allowed in the desktop's
 /// dialog, until it is closed.
 pub struct RemoteSession {
@@ -354,8 +420,13 @@ pub struct RemoteSession {
     session: OwnedObjectPath,
     pub devices: u32,
     pub streams: Vec<Stream>,
+    /// GNOME's screens when the streams were given.
+    screens: Option<Vec<Screen>>,
+    pointer: Mutex<Pointer>,
     /// Starts the next session without a dialog, once.
     pub restore: Option<String>,
+    /// The file that holds `restore`: without it, the desktop asks again.
+    pub kept: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for RemoteSession {
@@ -434,7 +505,10 @@ impl RemoteSession {
             session,
             devices,
             streams: streams(&r),
+            screens: screens(conn).await?,
+            pointer: Mutex::default(),
             restore: get(&r, "restore_token"),
+            kept: None,
         })
     }
 
@@ -467,9 +541,36 @@ impl RemoteSession {
         .await
     }
 
+    /// What the desktop divides a position in `s` by.
+    async fn scale_of(&self, s: &Stream) -> PlatformResult<f64> {
+        let Some(then) = &self.screens else {
+            return Ok(1.0);
+        };
+        if screens(&self.conn).await?.as_ref() != Some(then) {
+            return Err(PlatformError::Unsupported(
+                "the screens have changed since deskmage started, so it cannot tell where the \
+                 pointer would go: start it again"
+                    .into(),
+            ));
+        }
+        let screen = then.iter().find(|n| (n.x, n.y) == (s.x, s.y));
+        screen.map(|n| n.scale).ok_or_else(|| {
+            PlatformError::Unsupported("the desktop shared a screen that it does not have".into())
+        })
+    }
+
     /// Put the pointer at a desktop position.
+    ///
+    /// The portal takes one in the units that apps count in, and GNOME takes
+    /// it for one in pixels. On a screen that is scaled, and laid out in the
+    /// apps' units, the pointer lands too near to the corner by that scale;
+    /// and a position scaled up first is refused, if it is then off the
+    /// screen. Motion by a distance is right there. So the pointer goes to
+    /// the corner, where the scale is no matter, and the way from there. With
+    /// a button down it only goes on from where it is: anything else would
+    /// be a drag.
     pub async fn move_to(&self, x: f64, y: f64) -> PlatformResult<()> {
-        self.pointer()?;
+        self.permits_pointer()?;
         let s = self
             .streams
             .iter()
@@ -480,24 +581,58 @@ impl RemoteSession {
                      relatively"
                         .to_string()
                 } else {
-                    format!("({x}, {y}) is on no screen the desktop shared")
+                    let mut why =
+                        format!("({x}, {y}) is on a screen that is not shared with deskmage");
+                    if let Some(file) = &self.kept {
+                        let file = file.display();
+                        why += &format!(
+                            ". To choose your screens again, delete {file}, then start deskmage \
+                             again"
+                        );
+                    }
+                    why
                 })
             })?;
+        let scale = self.scale_of(s).await?;
+        let (left, top) = (f64::from(s.x), f64::from(s.y));
+        if scale == 1.0 {
+            self.place(s, x - left, y - top).await?;
+        } else {
+            let now = *self.pointer();
+            let from = match now.at.filter(|_| now.held) {
+                Some(at) => at,
+                None => {
+                    self.place(s, 1.0, 1.0).await?;
+                    (left + 1.0 / scale, top + 1.0 / scale)
+                }
+            };
+            if from != (x, y) {
+                self.notify(
+                    "NotifyPointerMotion",
+                    &(&self.session, Self::no_options(), x - from.0, y - from.1),
+                )
+                .await?;
+            }
+        }
+        self.pointer().at = Some((x, y));
+        Ok(())
+    }
+
+    async fn place(&self, s: &Stream, x: f64, y: f64) -> PlatformResult<()> {
         self.notify(
             "NotifyPointerMotionAbsolute",
-            &(
-                &self.session,
-                Self::no_options(),
-                s.node,
-                x - f64::from(s.x),
-                y - f64::from(s.y),
-            ),
+            &(&self.session, Self::no_options(), s.node, x, y),
         )
         .await
     }
 
+    fn pointer(&self) -> std::sync::MutexGuard<'_, Pointer> {
+        self.pointer.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub async fn button(&self, button: i32, down: bool) -> PlatformResult<()> {
-        self.pointer()?;
+        self.permits_pointer()?;
+        self.pointer().held = down;
         self.notify(
             "NotifyPointerButton",
             &(&self.session, Self::no_options(), button, u32::from(down)),
@@ -505,16 +640,23 @@ impl RemoteSession {
         .await
     }
 
-    /// Smooth scrolling, in pixels (`dy > 0` down).
-    pub async fn scroll(&self, dx: f64, dy: f64) -> PlatformResult<()> {
-        self.pointer()?;
-        let mut o = Self::no_options();
-        o.insert("finish", Variant::from(true));
-        self.notify("NotifyPointerAxis", &(&self.session, o, dx, dy))
-            .await
+    /// Turn the wheel by so many clicks (`dy > 0` down). The portal can
+    /// scroll by pixels too, as a touchpad does; but GTK 4 then scrolls 2.5
+    /// times as far as it is told, and other apps by a measure of their own.
+    pub async fn scroll(&self, dx: i32, dy: i32) -> PlatformResult<()> {
+        const VERTICAL: u32 = 0;
+        const HORIZONTAL: u32 = 1;
+        self.permits_pointer()?;
+        for (axis, clicks) in [(VERTICAL, dy), (HORIZONTAL, dx)] {
+            if clicks != 0 {
+                let body = (&self.session, Self::no_options(), axis, clicks);
+                self.notify("NotifyPointerAxisDiscrete", &body).await?;
+            }
+        }
+        Ok(())
     }
 
-    fn pointer(&self) -> PlatformResult<()> {
+    fn permits_pointer(&self) -> PlatformResult<()> {
         if self.devices & POINTER == 0 {
             return Err(PlatformError::PermissionDenied(
                 "pointer control was not allowed".into(),

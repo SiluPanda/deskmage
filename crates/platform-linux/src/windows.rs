@@ -5,12 +5,13 @@
 //! its window, and never where the window is. And an app that already runs
 //! is to come to the front, not to be started again.
 //!
-//! Wayland tells no app any of this, so there it goes without.
+//! Wayland tells no app any of this. GNOME's shell tells some of it there
+//! ([`crate::a11y::shell`]).
 
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
 
-use deskmage_core::geometry::Rect;
+use deskmage_core::geometry::{Point, Rect};
 use deskmage_core::platform::{PlatformError, PlatformResult, StreamHandle};
 use x11rb::connection::Connection as _;
 use x11rb::protocol::Event;
@@ -31,6 +32,8 @@ pub struct Window {
     pub class: Vec<String>,
     /// Where it is on the screen, without the shadow its app draws.
     pub frame: Rect,
+    /// The same with the shadow. (Told on X11.)
+    pub outer: Rect,
     /// On the screen now (not minimized, nor on another workspace).
     pub shown: bool,
     /// The one that takes the keys.
@@ -45,6 +48,10 @@ pub struct Window {
 pub trait Windows: Send + Sync {
     /// All of them, the topmost last.
     fn list(&self) -> PlatformResult<Vec<Window>>;
+    /// How much larger than usual the desktop has its apps draw.
+    fn scale(&self) -> f64 {
+        1.0
+    }
     /// Ask the window manager to bring `id` to the front.
     fn activate(&self, id: u32) -> PlatformResult<()>;
     /// Call `changed` whenever a window opens or closes, or another one
@@ -62,6 +69,25 @@ pub struct Place {
 }
 
 impl Place {
+    /// The place of all of an app that gives positions on the screen, in
+    /// units of so many pixels.
+    pub fn in_units_of(pixels: f64) -> Place {
+        Place {
+            scale: pixels,
+            x: 0.0,
+            y: 0.0,
+        }
+    }
+
+    /// The place of something in it that counts from the same corner, in
+    /// units so many times smaller.
+    pub fn finer(self, times: f64) -> Place {
+        Place {
+            scale: self.scale / times,
+            ..self
+        }
+    }
+
     pub fn put(&self, r: Rect) -> Rect {
         Rect::new(
             r.x * self.scale + self.x,
@@ -69,6 +95,21 @@ impl Place {
             r.w * self.scale,
             r.h * self.scale,
         )
+    }
+
+    /// What `p`, a point on the screen, is in the app's own coordinates.
+    pub fn own(&self, p: Point) -> Point {
+        Point::new((p.x - self.x) / self.scale, (p.y - self.y) / self.scale)
+    }
+
+    /// The place of what its app gives the frame `own`, and is at `frame`
+    /// on the screen. `None`: it is not as large there.
+    pub fn between(own: Rect, frame: Rect) -> Option<Place> {
+        fits(frame, own).map(|k| Place {
+            scale: k,
+            x: frame.x - own.x * k,
+            y: frame.y - own.y * k,
+        })
     }
 
     /// The place of the window (or, with `popup`, the popup) that an app
@@ -87,11 +128,11 @@ impl Place {
         // known by its title alone.
         let known = |w: &&Window| pid.is_some() && w.pid == pid;
         let by_pid = windows.iter().any(|w| known(&w));
-        let mut found: Vec<(&Window, f64)> = windows
+        let mut found: Vec<(&Window, Place)> = windows
             .iter()
             .filter(|w| w.shown && w.popup == popup)
             .filter(|w| known(w) || (!by_pid && !title.is_empty() && w.title == title))
-            .filter_map(|w| fits(w.frame, own).map(|k| (w, k)))
+            .filter_map(|w| Place::between(own, w.frame).map(|p| (w, p)))
             .collect();
         if popup {
             // The one opened last is on top.
@@ -105,15 +146,9 @@ impl Place {
                 found.retain(|(w, _)| tell(w));
             }
         }
-        let (w, k) = found.first()?;
-        if found.iter().any(|(o, _)| o.frame != w.frame) {
-            return None;
-        }
-        Some(Place {
-            scale: *k,
-            x: w.frame.x - own.x * k,
-            y: w.frame.y - own.y * k,
-        })
+        let (w, place) = found.first()?;
+        let same = found.iter().all(|(o, _)| o.frame == w.frame);
+        same.then_some(*place)
     }
 }
 
@@ -124,6 +159,37 @@ pub fn fits(frame: Rect, own: Rect) -> Option<f64> {
         let near = |a: f64, b: f64| (a - b * k).abs() <= *k;
         own.w > 0.0 && near(frame.w, own.w) && near(frame.h, own.h)
     })
+}
+
+/// How many pixels the unit of an app is that gives positions on the screen,
+/// and says that a window of its is at `own`. GTK 3, Qt 6, Firefox and
+/// Chromium use larger ones on an X11 screen that is scaled by `scale`.
+/// `None`: `own` is none of `windows`, in any of them.
+pub fn unit(windows: &[Window], own: Rect, scale: f64) -> Option<f64> {
+    [1.0, 2.0, 3.0, 4.0, scale].into_iter().find(|k| {
+        let near = |a: f64, b: f64| (a - b * k).abs() <= *k;
+        let is =
+            |r: Rect| near(r.x, own.x) && near(r.y, own.y) && near(r.w, own.w) && near(r.h, own.h);
+        let shown = windows.iter().filter(|w| w.shown);
+        !own.is_empty() && shown.into_iter().any(|w| is(w.frame) || is(w.outer))
+    })
+}
+
+/// The scale that the X resources `text` ask for: `Xft.dpi`, of which 96 is
+/// the usual.
+fn scale_in(text: &str) -> Option<f64> {
+    let dpi = text.lines().find_map(|l| l.strip_prefix("Xft.dpi:"))?;
+    let scale = dpi.trim().parse::<f64>().ok()? / 96.0;
+    (1.0..=8.0).contains(&scale).then_some(scale)
+}
+
+/// How much larger than usual the desktop at `root` has its apps draw.
+pub fn apps_scale(conn: &RustConnection, root: u32) -> f64 {
+    let (name, kind) = (AtomEnum::RESOURCE_MANAGER, AtomEnum::STRING);
+    let asked = conn.get_property(false, root, name, kind, 0, 65536);
+    let text = asked.ok().and_then(|r| r.reply().ok());
+    let text = text.map(|r| first_text(&r.value)).unwrap_or_default();
+    scale_in(&text).unwrap_or(1.0)
 }
 
 x11rb::atom_manager! {
@@ -253,17 +319,24 @@ impl Windows for X11Windows {
             let [left, right, over, under] = <[u32; 4]>::try_from(shadow)
                 .unwrap_or_default()
                 .map(f64::from);
+            let outer = Rect::new(
+                at.dst_x.into(),
+                at.dst_y.into(),
+                size.width.into(),
+                size.height.into(),
+            );
             out.push(Window {
                 id,
                 pid,
                 title,
                 class,
                 frame: Rect::new(
-                    f64::from(at.dst_x) + left,
-                    f64::from(at.dst_y) + over,
-                    (f64::from(size.width) - left - right).max(0.0),
-                    (f64::from(size.height) - over - under).max(0.0),
+                    outer.x + left,
+                    outer.y + over,
+                    (outer.w - left - right).max(0.0),
+                    (outer.h - over - under).max(0.0),
                 ),
+                outer,
                 shown: attrs.map_state == xproto::MapState::VIEWABLE,
                 active: active == Some(id),
                 popup,
@@ -271,6 +344,10 @@ impl Windows for X11Windows {
             });
         }
         Ok(out)
+    }
+
+    fn scale(&self) -> f64 {
+        apps_scale(&self.conn, self.root)
     }
 
     fn activate(&self, id: u32) -> PlatformResult<()> {
@@ -425,6 +502,62 @@ mod tests {
             place.put(Rect::new(10.0, 20.0, 30.0, 40.0)),
             Rect::new(120.0, 80.0, 60.0, 80.0)
         );
+        assert_eq!(place.own(Point::new(120.0, 80.0)), Point::new(10.0, 20.0));
+    }
+
+    /// Measured with gedit and Chrome, on GNOME's X11 desktop at 200%.
+    #[test]
+    fn the_unit_of_an_app_shows_in_what_it_says_of_its_window() {
+        let at = |outer: Rect, frame: Rect| Window {
+            outer,
+            ..window(1, "One", frame)
+        };
+        let gedit = at(
+            Rect::new(80.0, 18.0, 1904.0, 1598.0),
+            Rect::new(132.0, 64.0, 1800.0, 1494.0),
+        );
+        let own = Rect::new(40.0, 9.0, 952.0, 799.0);
+        let all = [gedit.clone()];
+        assert_eq!(unit(&all, own, 2.0), Some(2.0));
+        assert_eq!(unit(&all, gedit.outer, 2.0), Some(1.0));
+        assert_eq!(unit(&all, gedit.frame, 1.0), Some(1.0));
+        // Qt 6.4 adds the place of its window to the size.
+        let wrong = Rect::new(40.0, 9.0, 992.0, 808.0);
+        assert_eq!(unit(&all, wrong, 2.0), None);
+        assert_eq!(unit(&all, Rect::default(), 2.0), None);
+        // One that is not on the screen says nothing.
+        let hidden = Window {
+            shown: false,
+            ..gedit
+        };
+        assert_eq!(unit(&[hidden], own, 2.0), None);
+        let frame = Rect::new(150.0, 75.0, 600.0, 450.0);
+        let odd = [at(frame, frame)];
+        let own = Rect::new(100.0, 50.0, 400.0, 300.0);
+        assert_eq!(unit(&odd, own, 1.5), Some(1.5));
+        assert_eq!(unit(&odd, own, 1.0), None);
+    }
+
+    #[test]
+    fn the_scale_of_a_desktop_is_in_its_resources() {
+        assert_eq!(scale_in("Xcursor.size:\t48\nXft.dpi:\t192\n"), Some(2.0));
+        assert_eq!(scale_in("Xft.dpi: 120"), Some(1.25));
+        assert_eq!(scale_in("Xft.antialias:\t1"), None);
+        assert_eq!(scale_in("Xft.dpi:\t0"), None);
+        assert_eq!(scale_in("Xft.dpi:\tmany"), None);
+    }
+
+    #[test]
+    fn a_page_in_smaller_units_counts_from_the_same_corner() {
+        let own = Rect::new(0.0, 0.0, 1050.0, 880.0);
+        let place = Place::between(own, Rect::new(467.0, 125.0, 1050.0, 880.0)).unwrap();
+        let page = place.finer(1.5);
+        // Chrome's button "Top", at (10, 39) in its window, at 150%.
+        assert_eq!(
+            page.put(Rect::new(15.0, 58.5, 57.0, 31.5)),
+            Rect::new(477.0, 164.0, 38.0, 21.0)
+        );
+        assert_eq!(page.own(Point::new(477.0, 164.0)), Point::new(15.0, 58.5));
     }
 
     #[test]

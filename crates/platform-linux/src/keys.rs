@@ -165,15 +165,25 @@ pub fn x11_key(keycode: u8) -> Key {
     evdev_key(u16::from(keycode).saturating_sub(8))
 }
 
-/// Wheel clicks for a scroll of `pixels` (deskmage scrolls in pixels, as
-/// on macOS; one X11 wheel click scrolls about this far in GTK and Qt).
-pub const PIXELS_PER_CLICK: i32 = 50;
+/// How far a click of the wheel scrolls at least, about: in Qt and
+/// Chromium, and in a small view of GTK.
+const PIXELS_PER_CLICK: f64 = 50.0;
+/// How much of the view a long scroll is for, mostly.
+const OF_A_PAGE: f64 = 0.7;
 
+/// Wheel clicks for a scroll of `pixels` (deskmage scrolls in pixels, as on
+/// macOS). GTK 3 and 4 scroll by the height of the view to the power of 2/3
+/// for each, which is not known here. A long scroll tells how high the view
+/// is, though, and must not be longer than that: nobody would see what it
+/// passes over.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub fn wheel_clicks(pixels: i32) -> u32 {
     if pixels == 0 {
         return 0;
     }
-    ((pixels.unsigned_abs() + (PIXELS_PER_CLICK as u32) / 2) / PIXELS_PER_CLICK as u32).max(1)
+    let far = f64::from(pixels.unsigned_abs());
+    let click = (far / OF_A_PAGE).powf(2.0 / 3.0).max(PIXELS_PER_CLICK);
+    (far / click).round().max(1.0) as u32
 }
 
 #[cfg(test)]
@@ -239,6 +249,15 @@ mod tests {
         assert_eq!(wheel_clicks(10), 1, "any scroll moves");
         assert_eq!(wheel_clicks(-50), 1);
         assert_eq!(wheel_clicks(120), 2);
-        assert_eq!(wheel_clicks(-300), 6);
+        assert_eq!(wheel_clicks(-300), 5);
+    }
+
+    #[test]
+    fn a_long_scroll_stays_within_a_page_of_gtk() {
+        for page in [200.0, 400.0, 900.0, 1600.0, 2800.0] {
+            let clicks = f64::from(wheel_clicks((page * OF_A_PAGE) as i32));
+            let scrolled = clicks * f64::powf(page, 2.0 / 3.0) / page;
+            assert!((0.5..0.85).contains(&scrolled), "{page}: {scrolled}");
+        }
     }
 }

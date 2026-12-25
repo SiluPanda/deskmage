@@ -51,6 +51,10 @@ pub enum PlatformError {
     /// By this app. Another window can be in front and still get no keys.
     #[error("{0} keeps the keyboard, as an app with an open menu does: close it first (Escape)")]
     KeyboardHeld(String),
+    /// Wayland tells no app where a window is, nor what covers it: a click
+    /// there would be blind.
+    #[error("nobody can tell what is at that place of the screen")]
+    Blind,
     /// A field takes no such value: what it does take. Small models are told
     /// it word for word, so nothing that an app says belongs in it.
     #[error("{0}")]
@@ -137,6 +141,11 @@ pub struct LiveElement {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
     pub frame: Rect,
+    /// `frame` is a place on the screen. Not so where the desktop does not
+    /// tell where a window is (Wayland): it is one in the window then, and
+    /// the pointer goes to no such element.
+    #[serde(default = "yes", skip_serializing_if = "Clone::clone")]
+    pub placed: bool,
     pub enabled: bool,
     pub focused: bool,
     pub secure: bool,
@@ -151,6 +160,10 @@ pub struct LiveElement {
     pub identity: u64,
     pub handle: NativeHandle,
     pub app: AppContext,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl LiveElement {
@@ -253,8 +266,17 @@ pub trait PlatformAccessibility: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
-    /// The element under a global point.
+    /// The element under a point, a place as the frames of its elements
+    /// are. `None`: none that is known. [`PlatformError::Blind`]: there may
+    /// be one, and it cannot be told.
     fn hit_test(&self, at: Point) -> PlatformFuture<'_, Option<LiveElement>>;
+
+    /// Whether the frames of the last snapshot are places on the screen.
+    /// Not so where the desktop does not tell where a window is (Wayland):
+    /// they are places in their windows then.
+    fn sees_places(&self) -> PlatformFuture<'_, bool> {
+        Box::pin(async { Ok(true) })
+    }
 
     /// The frontmost application (and page, for browser backends).
     fn frontmost(&self) -> PlatformFuture<'_, AppContext>;

@@ -892,6 +892,105 @@ async fn keys_for_a_field_that_takes_no_focus_follow_a_click_into_it() {
     assert_eq!(clicks(&r), 0);
 }
 
+/// Where a desktop does not tell where its windows are (Wayland), the place
+/// of an element is one in its window. The pointer goes to none of them: it
+/// would click something else. What an element does when it is asked still
+/// works.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_clicked_where_windows_have_no_known_place() {
+    let used_pointer = |r: &Rig| {
+        let pointer = |l: &SimLog| matches!(l, SimLog::Mouse(_) | SimLog::Scroll { .. });
+        r.sim.log().iter().any(pointer)
+    };
+    let hidden = SimConfig {
+        hides_places: true,
+        ..SimConfig::default()
+    };
+    let deaf = SimConfig {
+        presses_nothing: true,
+        focuses_nothing: true,
+        ..hidden.clone()
+    };
+    let click = |target: Target| Action::Click {
+        target,
+        button: MouseButton::Left,
+        count: 1,
+        modifiers: vec![],
+    };
+    let scroll = |target: Target| Action::Scroll {
+        target: Some(target),
+        dx: 0,
+        dy: 5,
+    };
+    let bare = || at_point((400.0, 300.0));
+    let both = [ExecMode::Auto, ExecMode::Drive];
+    let unknown_window = "does not tell where its window is";
+    let unknown_place = "does not tell what is at a place";
+    let steps = [
+        (click(Target::label("New Note")), &both[..], unknown_window),
+        (press("New Note"), &both[..], unknown_window),
+        (
+            Action::Type {
+                text: "Groceries".into(),
+                clear_first: false,
+                target: Some(Target::label("Search")),
+            },
+            &both[..],
+            unknown_window,
+        ),
+        (
+            Action::Drag {
+                from: Target::label("New Note"),
+                to: Target::label("Search"),
+                modifiers: vec![],
+                duration_ms: 100,
+            },
+            &both[..],
+            unknown_window,
+        ),
+        (scroll(Target::label("Search")), &both[..], unknown_window),
+        (click(bare()), &both[..], unknown_place),
+        (
+            Action::Highlight {
+                target: Target::label("Search"),
+                label: None,
+            },
+            &both[..],
+            unknown_window,
+        ),
+    ];
+    for (step, modes, why) in steps {
+        for &mode in modes {
+            let r = Rig::new(deaf.clone(), EngineConfig::default(), Arc::new(DenyAllGate));
+            r.engine.observe().await.unwrap();
+            let todo = batch(mode, vec![step.clone()]);
+            let res = r.engine.run_batch(todo, None, None).await;
+            let BatchStatus::Failed { error, .. } = &res.status else {
+                panic!("{mode:?} {step:?}: {:?}", res.status);
+            };
+            assert!(error.to_string().contains(why), "{step:?}: {error}");
+            assert!(!used_pointer(&r), "{mode:?} {step:?}");
+            assert!(pressed(&r).is_empty(), "{mode:?} {step:?}");
+        }
+    }
+
+    // An element that can be asked needs no place, and the card that asks
+    // about it frames nothing.
+    let gate = Arc::new(ScriptedGate::new([Scripted::Approve]));
+    let r = Rig::new(hidden, EngineConfig::default(), gate.clone());
+    r.engine.observe().await.unwrap();
+    let todo = batch(ExecMode::Auto, vec![press("New Note"), press("Delete")]);
+    let res = r.engine.run_batch(todo, None, None).await;
+    assert!(res.is_completed(), "{:?}", res.status);
+    assert_eq!(pressed(&r), ["New Note", "Delete"]);
+    assert!(!used_pointer(&r));
+    assert_eq!(gate.requests().len(), 1);
+    let framed = r.sim.overlay_log().into_iter().any(
+        |(_, c)| matches!(c, OverlayCommand::Review { card: Some(card) } if card.target.is_some()),
+    );
+    assert!(!framed, "the frame would be drawn somewhere else");
+}
+
 fn esc(at_ns: u64) -> RawInputEvent {
     RawInputEvent {
         kind: RawInputKind::KeyDown {

@@ -735,6 +735,7 @@ impl CdpAccessibility {
             },
             value: value_of(node, secure),
             frame: vp.to_global(rect.unwrap_or_default()),
+            placed: true,
             enabled: !node.prop_true("disabled"),
             focused: node.prop_true("focused"),
             secure,

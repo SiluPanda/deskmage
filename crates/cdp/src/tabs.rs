@@ -114,6 +114,8 @@ pub struct BrowserTabs {
     browser: Browser,
     endpoint: LocalEndpoint,
     app: AppContext,
+    /// What a page tells of its window's place is so.
+    placed: bool,
     router: Mutex<Option<Arc<EventRouter>>>,
     slots: Mutex<HashMap<u32, Slot>>,
     /// Finding the tab in front is serialized.
@@ -159,12 +161,6 @@ fn untag(h: NativeHandle) -> (u32, u64) {
     ((h.0 >> 32) as u32, h.0 & 0xffff_ffff)
 }
 
-fn tag_live(slot: u32, mut e: LiveElement) -> PlatformResult<LiveElement> {
-    e.handle = NativeHandle(tag(slot, e.handle.0)?);
-    e.identity = tag(slot, e.identity)?;
-    Ok(e)
-}
-
 impl BrowserTabs {
     /// Drive the browser behind `endpoint`. `app` names it (name, bundle
     /// id, and the pid the OS knows it by, so that it joins the snapshot
@@ -174,10 +170,18 @@ impl BrowserTabs {
             browser,
             endpoint,
             app,
+            placed: true,
             router: Mutex::new(None),
             slots: Mutex::new(HashMap::new()),
             front: tokio::sync::Mutex::new(Front::default()),
         }
+    }
+
+    /// For a desktop that tells no window where it is (Wayland). A page
+    /// takes its window to be in the screen's corner there.
+    pub fn without_places(mut self) -> Self {
+        self.placed = false;
+        self
     }
 
     pub fn app(&self) -> &AppContext {
@@ -387,6 +391,14 @@ impl BrowserTabs {
         }
     }
 
+    /// An element of the tab in `slot`, for the engine.
+    fn tag_live(&self, slot: u32, mut e: LiveElement) -> PlatformResult<LiveElement> {
+        e.handle = NativeHandle(tag(slot, e.handle.0)?);
+        e.identity = tag(slot, e.identity)?;
+        e.placed &= self.placed;
+        Ok(e)
+    }
+
     /// The tab a handle came from.
     fn tab_of(
         &self,
@@ -429,7 +441,7 @@ impl PlatformAccessibility for BrowserTabs {
     fn read_live(&self, handle: NativeHandle) -> PlatformFuture<'_, LiveElement> {
         Box::pin(async move {
             let (slot, page, raw) = self.tab_of(handle)?;
-            tag_live(slot, page.read_live(raw).await?)
+            self.tag_live(slot, page.read_live(raw).await?)
         })
     }
 
@@ -443,7 +455,10 @@ impl PlatformAccessibility for BrowserTabs {
     fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {
         Box::pin(async move {
             let (slot, page) = self.front().await?;
-            page.focused().await?.map(|e| tag_live(slot, e)).transpose()
+            page.focused()
+                .await?
+                .map(|e| self.tag_live(slot, e))
+                .transpose()
         })
     }
 
@@ -457,7 +472,7 @@ impl PlatformAccessibility for BrowserTabs {
             let (slot, page, raw) = self.tab_of(h)?;
             page.default_button(Some(raw), pid)
                 .await?
-                .map(|e| tag_live(slot, e))
+                .map(|e| self.tag_live(slot, e))
                 .transpose()
         })
     }
@@ -482,9 +497,13 @@ impl PlatformAccessibility for BrowserTabs {
             let (slot, page) = self.front().await?;
             page.hit_test(at)
                 .await?
-                .map(|e| tag_live(slot, e))
+                .map(|e| self.tag_live(slot, e))
                 .transpose()
         })
+    }
+
+    fn sees_places(&self) -> PlatformFuture<'_, bool> {
+        Box::pin(async { Ok(self.placed) })
     }
 
     fn frontmost(&self) -> PlatformFuture<'_, AppContext> {

@@ -558,6 +558,8 @@ struct Resolved {
     recognized: Option<String>,
     /// The description a grounding model found the target by.
     described: Option<String>,
+    /// What is at `point` cannot be told ([`PlatformError::Blind`]).
+    blind: bool,
 }
 
 impl Resolved {
@@ -578,20 +580,79 @@ impl Resolved {
         self.live.as_ref().map(|l| l.handle)
     }
 
-    /// Where the pointer goes for it. Nowhere for a command of a closed
-    /// menu, which is only asked to do its work.
+    /// Where the pointer goes for it, if that is known. Nowhere for a
+    /// command of a closed menu, which is only asked to do its work.
     fn place(&self) -> Option<Point> {
-        let nowhere = self.source != ElementSource::Cdp
-            && self.live.as_ref().is_some_and(|l| {
-                l.role == Role::MenuItem && (l.frame.w <= 0.0 || l.frame.h <= 0.0)
-            });
-        (!nowhere).then_some(self.point)
+        let known = match &self.live {
+            Some(l) => l.placed && !self.blind && !self.in_closed_menu(),
+            None => !self.blind || self.recognized.is_some(),
+        };
+        known.then_some(self.point)
+    }
+
+    /// It is on the screen, and nobody knows where.
+    fn lost(&self) -> bool {
+        self.place().is_none() && !self.in_closed_menu()
+    }
+
+    /// Is it a command that no open menu shows?
+    fn in_closed_menu(&self) -> bool {
+        self.source != ElementSource::Cdp
+            && self
+                .live
+                .as_ref()
+                .is_some_and(|l| l.role == Role::MenuItem && (l.frame.w <= 0.0 || l.frame.h <= 0.0))
+    }
+
+    /// Why the pointer does not go there, where [`Self::place`] is `None`.
+    fn nowhere(&self) -> StepError {
+        StepError::Unsupported(match &self.live {
+            Some(l) if l.placed => format!(
+                "the {} {:?} is not clicked: this desktop does not tell what is in front of it",
+                l.role, l.label
+            ),
+            Some(l) => format!(
+                "the {} {:?} is not clicked: this desktop does not tell where its window is",
+                l.role, l.label
+            ),
+            None => "this desktop does not tell what is at a place of the screen: name the \
+                     target instead"
+                .into(),
+        })
     }
 
     fn identity(&self) -> Option<TargetIdentity> {
         self.live.as_ref().map(|l| {
             TargetIdentity::new(self.source, l.identity, l.role.as_str(), &l.label, &l.frame)
         })
+    }
+}
+
+/// What a source has at a place of the screen.
+struct Hit {
+    source: ElementSource,
+    live: Option<LiveElement>,
+    /// There may be something, and it cannot be told what.
+    blind: bool,
+}
+
+/// What is on top at the place of a target.
+enum Cover {
+    /// The target, as far as is known.
+    Nothing,
+    /// A window of this app.
+    App(String),
+    /// Something that cannot be told. If it is a tooltip, it goes.
+    Unknown,
+}
+
+impl Cover {
+    fn refusal(self) -> Option<StepError> {
+        match self {
+            Cover::Nothing => None,
+            Cover::App(name) => Some(StepError::Covered(name)),
+            Cover::Unknown => Some(StepError::Covered("another window".into())),
+        }
     }
 }
 
@@ -1647,19 +1708,38 @@ impl Engine {
         self.aim.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The element under `at`, if a source reports one.
-    async fn hit(&self, at: Point) -> (ElementSource, Option<LiveElement>) {
-        for (src, b) in self
+    /// The element under `at`, a place of the screen, if a source reports
+    /// one.
+    async fn hit(&self, at: Point) -> Hit {
+        let mut blind = false;
+        for (source, b) in self
             .extra
             .iter()
             .map(|(s, b)| (*s, b))
             .chain(std::iter::once((self.primary_source, &self.primary)))
         {
-            if let Ok(Some(l)) = b.hit_test(at).await {
-                return (src, Some(l));
+            // A page that does not know where its window is knows only its
+            // own places.
+            if source != self.primary_source && !b.sees_places().await.unwrap_or(false) {
+                continue;
+            }
+            match b.hit_test(at).await {
+                Ok(Some(l)) => {
+                    return Hit {
+                        source,
+                        live: Some(l),
+                        blind: false,
+                    };
+                }
+                Err(PlatformError::Blind) => blind = true,
+                Ok(None) | Err(_) => {}
             }
         }
-        (self.primary_source, None)
+        Hit {
+            source: self.primary_source,
+            live: None,
+            blind,
+        }
     }
 
     /// What a click in the middle of `t` lands on: `t`, or a control inside
@@ -1670,8 +1750,22 @@ impl Engine {
         let Some(live) = t.live.as_ref().filter(|l| !takes_clicks(&l.role)) else {
             return t;
         };
-        let (source, Some(hit)) = self.hit(t.point).await else {
-            return t;
+        // A page is clicked in, not the screen: only it is asked.
+        let hit = match self.backend(t.source) {
+            Some(page) if t.source == ElementSource::Cdp => Hit {
+                source: t.source,
+                live: page.hit_test(t.point).await.ok().flatten(),
+                blind: false,
+            },
+            _ => self.hit(t.point).await,
+        };
+        let Hit {
+            source,
+            live: hit,
+            blind,
+        } = hit;
+        let Some(hit) = hit else {
+            return Resolved { blind, ..t };
         };
         if hit.app.pid != live.app.pid || (source == t.source && hit.identity == live.identity) {
             return t;
@@ -1748,10 +1842,12 @@ impl Engine {
         if t.element.is_some() || t.label.is_some() {
             match self.resolve_named(run, t, aimed, menus).await {
                 Ok((r, how)) => {
-                    if let Some(a) = aimed {
-                        run.aim = Some(AimReport::found(how, a, r.point));
+                    // How far off the point was shows only where the place
+                    // of what was meant is known.
+                    if let (Some(a), Some(at)) = (aimed, r.place()) {
+                        run.aim = Some(AimReport::found(how, a, at));
                         if let Some(k) = self.screen_key() {
-                            self.calibration().record(&k, a, r.point);
+                            self.calibration().record(&k, a, at);
                         }
                     }
                     return Ok(r);
@@ -1784,14 +1880,25 @@ impl Engine {
             }
             None => a,
         };
-        let (source, live) = self.hit(at).await;
+        let hit = self.hit(at).await;
         Resolved {
-            source,
-            live,
+            source: hit.source,
+            live: hit.live,
             point: at,
             recognized: None,
             described: None,
+            blind: hit.blind,
         }
+    }
+
+    /// Do all sources know where on the screen their elements are?
+    async fn sees_places(&self) -> bool {
+        for b in std::iter::once(&self.primary).chain(self.extra.iter().map(|(_, b)| b)) {
+            if !b.sees_places().await.unwrap_or(false) {
+                return false;
+            }
+        }
+        true
     }
 
     /// A described target (`vla_hint`), found by the grounding model; else
@@ -1964,20 +2071,21 @@ impl Engine {
                     GroundError::BadAnswer(format!("({:.0}, {:.0}) is off the screen", at.x, at.y));
                 continue;
             }
-            let (source, live) = self.hit(at).await;
+            let hit = self.hit(at).await;
             let (max_w, max_h) = self.cfg.ground_snap_max;
-            let point = match &live {
+            let point = match &hit.live {
                 Some(l) if l.frame.contains(at) && l.frame.w <= max_w && l.frame.h <= max_h => {
                     l.frame.center()
                 }
                 _ => at,
             };
             return Ok(Resolved {
-                source,
-                live,
+                source: hit.source,
+                live: hit.live,
                 point,
                 recognized: None,
                 described: Some(hint.to_string()),
+                blind: hit.blind,
             });
         }
         Err(miss)
@@ -2021,12 +2129,18 @@ impl Engine {
                 live: Some(live),
                 recognized: None,
                 described: None,
+                blind: false,
             };
             return Ok((r, AimHow::Snapped));
         }
         let label = t.label.as_deref().unwrap_or_default();
         let role = t.role.as_deref().map(Role::from_name);
-        let aim = aimed.map(|p| (p, self.aim_reach()));
+        let on_screen = aimed.map(|p| (p, self.aim_reach()));
+        // It chooses between elements only where their places are known.
+        let aim = match on_screen {
+            Some(a) if self.sees_places().await => Some(a),
+            _ => None,
+        };
         let how = |picked: bool| {
             if picked {
                 AimHow::Picked
@@ -2045,6 +2159,7 @@ impl Engine {
                         live: Some(live),
                         recognized: None,
                         described: None,
+                        blind: false,
                     };
                     return Ok((r, how(picked)));
                 }
@@ -2075,6 +2190,7 @@ impl Engine {
                 live: Some(live),
                 recognized: None,
                 described: None,
+                blind: false,
             };
             return Ok((r, how(picked)));
         }
@@ -2090,7 +2206,7 @@ impl Engine {
         //    A role cannot be checked on pixels, so a target with one is
         //    never found this way.
         if role.is_none()
-            && let Some(r) = self.find_text(label, aim, &parts).await?
+            && let Some(r) = self.find_text(label, on_screen, &parts).await?
         {
             return Ok((r, AimHow::Ocr));
         }
@@ -2138,6 +2254,7 @@ impl Engine {
             live: Some(live),
             recognized: None,
             described: None,
+            blind: false,
         }))
     }
 
@@ -2205,13 +2322,14 @@ impl Engine {
             }
         };
         let at = text.frame.center();
-        let (source, live) = self.hit(at).await;
+        let hit = self.hit(at).await;
         Ok(Some(Resolved {
-            source,
-            live,
+            source: hit.source,
+            live: hit.live,
             point: at,
             recognized: Some(text.text.clone()),
             described: None,
+            blind: hit.blind,
         }))
     }
 
@@ -2665,6 +2783,7 @@ impl Engine {
             live: Some(live),
             recognized: None,
             described: None,
+            blind: false,
         };
         let again = match lands_in_the_middle(action, mode, t.source) {
             true => self.landing(again).await,
@@ -2929,9 +3048,10 @@ impl Engine {
     }
 
     async fn perform(&self, r: &Resolved, op: ElementOp) -> Result<(), StepError> {
-        let handle = r
-            .backend_handle()
-            .ok_or_else(|| StepError::Unsupported("no element at that point".into()))?;
+        let handle = r.backend_handle().ok_or_else(|| match r.blind {
+            true => r.nowhere(),
+            false => StepError::Unsupported("no element at that point".into()),
+        })?;
         let b = self
             .backend(r.source)
             .ok_or(StepError::NoBackend(r.source))?;
@@ -3133,14 +3253,22 @@ impl Engine {
 
     /// Is another app's window on top at `t`'s point (one that opened over
     /// the target, or came up while a human reviewed the step)? Only an
-    /// element of a known other process counts: no answer, or our own
-    /// overlay, is no evidence.
-    async fn covered(&self, t: &Resolved) -> Option<StepError> {
-        let want = t.live.as_ref()?.app.pid?;
-        let hit = self.primary.hit_test(t.point).await.ok().flatten()?;
-        let got = hit.app.pid?;
+    /// element of a known other process counts, or one that cannot be told:
+    /// no answer, or our own overlay, is no evidence.
+    async fn covered(&self, t: &Resolved) -> Cover {
+        let Some(want) = t.live.as_ref().and_then(|l| l.app.pid) else {
+            return Cover::Nothing;
+        };
+        let app = match self.primary.hit_test(t.point).await {
+            Ok(Some(hit)) => hit.app,
+            Err(PlatformError::Blind) => return Cover::Unknown,
+            Ok(None) | Err(_) => return Cover::Nothing,
+        };
         let ours = i32::try_from(std::process::id()).ok();
-        (got != want && Some(got) != ours).then_some(StepError::Covered(hit.app.name))
+        match app.pid {
+            Some(got) if got != want && Some(got) != ours => Cover::App(app.name),
+            _ => Cover::Nothing,
+        }
     }
 
     /// Wait, on accessibility events (never a timer), until `want` is the
@@ -3380,7 +3508,8 @@ impl Engine {
             return Err(fail(refused));
         };
         if !may_point(run, t) {
-            return Err(fail(refused));
+            let lost = would_point(run) && t.lost();
+            return Err(fail(if lost { t.nowhere() } else { refused }));
         }
         if !field.enabled {
             return Err(fail(StepError::Disabled));
@@ -3406,14 +3535,19 @@ impl Engine {
     async fn click_in(&self, run: &Run, index: usize, t: &Resolved) -> Result<(), StepEnd> {
         let fail = |error| StepEnd::Stop(BatchStatus::Failed { step: index, error });
         self.wait_resumed(run, index).await?;
-        if let Some(e) = self.covered(t).await {
+        let mut cover = self.covered(t).await;
+        if matches!(cover, Cover::Unknown) {
+            self.uncover(run, index, t).await?;
+            cover = self.covered(t).await;
+        }
+        if let Some(e) = cover.refusal() {
             return Err(fail(e));
         }
-        let (_, hit) = self.hit(t.point).await;
-        if let Some(l) = hit.filter(|l| l.role.is_activatable()) {
+        let hit = self.hit(t.point).await;
+        if let Some(l) = hit.live.filter(|l| l.role.is_activatable()) {
             return Err(fail(StepError::Covered(l.label)));
         }
-        self.point_at(run, index, t).await?;
+        self.point_at(run, index, t, Cover::Nothing).await?;
         self.input
             .click(
                 t.point,
@@ -3425,9 +3559,23 @@ impl Engine {
             .map_err(|e| fail(e.into()))
     }
 
+    /// Bring the pointer to `t`, which something covers that cannot be
+    /// told, and wait for that to go.
+    async fn uncover(&self, run: &Run, index: usize, t: &Resolved) -> Result<(), StepEnd> {
+        self.wait_resumed(run, index).await?;
+        self.point_at(run, index, t, Cover::Unknown).await
+    }
+
     /// Bring the pointer to `t`, and wait for a tooltip of the place it
-    /// comes from to go: if it covers `t`, it would get the click.
-    async fn point_at(&self, run: &Run, index: usize, t: &Resolved) -> Result<(), StepEnd> {
+    /// comes from to go: if it covers `t`, it would get the click. So may
+    /// be what covers it now, `cover`, if that cannot be told.
+    async fn point_at(
+        &self,
+        run: &Run,
+        index: usize,
+        t: &Resolved,
+        mut cover: Cover,
+    ) -> Result<(), StepEnd> {
         let fail = |error| StepEnd::Stop(BatchStatus::Failed { step: index, error });
         let mut rx = self.router.bus().subscribe();
         self.input.mouse_move(t.point).map_err(|e| fail(e.into()))?;
@@ -3437,7 +3585,10 @@ impl Engine {
             let most = match self.input.backend().tooltip_here() {
                 Ok(TooltipHere::Yes) => TOOLTIP_GOES_WITHIN,
                 Ok(TooltipHere::Perhaps) => POPUP_GOES_WITHIN,
-                Ok(TooltipHere::No) | Err(_) => break,
+                Ok(TooltipHere::No) | Err(_) => match cover {
+                    Cover::Unknown => TOOLTIP_GOES_WITHIN,
+                    Cover::Nothing | Cover::App(_) => break,
+                },
             };
             let end = since + most;
             if Instant::now() >= end {
@@ -3450,11 +3601,14 @@ impl Engine {
                 _ = rx.recv() => {}
                 _ = tokio::time::sleep_until(end.min(Instant::now() + TOOLTIP_LOOK)) => {}
             }
+            if matches!(cover, Cover::Unknown) {
+                cover = self.covered(t).await;
+            }
         }
         if waited {
             // Meanwhile a person may have taken the mouse, or a window come.
             self.wait_resumed(run, index).await?;
-            if let Some(e) = self.covered(t).await {
+            if let Some(e) = self.covered(t).await.refusal() {
                 return Err(fail(e));
             }
         }
@@ -3497,6 +3651,9 @@ impl Engine {
             self.wait_resumed(run, index).await?;
         }
         let drive = run.mode == ExecMode::Drive;
+        if let Some(t) = target.filter(|t| takes_the_pointer(action, run.mode, t) && t.lost()) {
+            return Err(fail(t.nowhere()));
+        }
         // Drive-mode pointer input lands on whatever is on top at its
         // point, read last thing before it is sent.
         if drive {
@@ -3509,14 +3666,22 @@ impl Engine {
                 Action::Drag { .. } => target.into_iter().chain(drop_target).collect(),
                 _ => Vec::new(),
             };
-            let landing = landing.into_iter().filter(|t| t.place().is_some());
-            for t in landing.clone() {
-                if let Some(e) = self.covered(t).await {
-                    return Err(fail(e));
+            let mut first = None;
+            for t in landing.into_iter().filter(|t| t.place().is_some()) {
+                match self.covered(t).await {
+                    // The pointer comes here first, and may clear it away.
+                    c @ (Cover::Nothing | Cover::Unknown) if first.is_none() => {
+                        first = Some((t, c));
+                    }
+                    c => {
+                        if let Some(e) = c.refusal() {
+                            return Err(fail(e));
+                        }
+                    }
                 }
             }
-            if let Some(first) = landing.into_iter().next() {
-                self.point_at(run, index, first).await?;
+            if let Some((t, cover)) = first {
+                self.point_at(run, index, t, cover).await?;
             }
         }
         if let Action::Drag {
@@ -3560,6 +3725,9 @@ impl Engine {
                 }
                 Action::Highlight { label, .. } => {
                     let t = target.expect("highlight has a target");
+                    if t.live.as_ref().is_some_and(|l| !l.placed) {
+                        return Err(t.nowhere());
+                    }
                     let rect = t.live.as_ref().map_or(
                         Rect::new(t.point.x - 12.0, t.point.y - 12.0, 24.0, 24.0),
                         |l| l.frame,
@@ -3659,6 +3827,7 @@ impl Engine {
                             live: Some(l),
                             recognized: None,
                             described: None,
+                            blind: false,
                         }),
                     };
                     let dest = self.key_dest(run, app)?;
@@ -3694,7 +3863,8 @@ impl Engine {
                                 .await
                             {
                                 Err(StepError::Platform(PlatformError::Unsupported(_))) => {
-                                    self.input.scroll(t.point, *dx, *dy)?
+                                    let at = t.place().ok_or_else(|| t.nowhere())?;
+                                    self.input.scroll(at, *dx, *dy)?
                                 }
                                 r => r?,
                             }
@@ -4080,11 +4250,17 @@ impl Engine {
             None => None,
         };
         if let Some(t) = &target
-            && t.place().is_none()
+            && t.in_closed_menu()
             && !presses(action)
         {
             let e = StepError::Unsupported("a command in a closed menu is only pressed".into());
             return stop_with(run, err_end(e), None, String::new());
+        }
+        if let Some(t) = &target
+            && takes_the_pointer(action, run.mode, t)
+            && t.lost()
+        {
+            return stop_with(run, err_end(t.nowhere()), None, String::new());
         }
         // Known before anyone is asked about the step: the pointer goes to
         // what is in the middle, which may be something else.
@@ -4098,13 +4274,34 @@ impl Engine {
         }
         // From here on, a click is what it lands on.
         let mut target = match target {
-            Some(t) if t.place().is_some() && lands_in_the_middle(action, run.mode, t.source) => {
-                Some(self.landing(t).await)
+            Some(t)
+                if (t.place().is_some() || t.source == ElementSource::Cdp)
+                    && lands_in_the_middle(action, run.mode, t.source) =>
+            {
+                let landed = self.landing(t.clone()).await;
+                if landed.blind {
+                    // A tooltip goes once the pointer is there.
+                    match self.uncover(run, index, &t).await {
+                        Ok(()) => Some(self.landing(t).await),
+                        Err(end) => return stop_with(run, end, None, String::new()),
+                    }
+                } else {
+                    Some(landed)
+                }
             }
             t => t,
         };
+        if let Some(t) = &target
+            && takes_the_pointer(action, run.mode, t)
+            && t.lost()
+        {
+            return stop_with(run, err_end(t.nowhere()), None, String::new());
+        }
         let drop_target = match action {
             Action::Drag { to, .. } => match self.resolve_until_stopped(run, to, false).await {
+                Some(Ok(r)) if r.place().is_none() => {
+                    return stop_with(run, err_end(r.nowhere()), None, String::new());
+                }
                 Some(Ok(r)) => Some(r),
                 Some(Err(e)) => return stop_with(run, err_end(e), None, String::new()),
                 None => {
@@ -4432,6 +4629,22 @@ impl Engine {
             }
             Err(end) => {
                 run.again = false;
+                // Nor can it be clicked, where nobody knows where it is.
+                let end = match (&end, &target) {
+                    (
+                        StepEnd::Stop(BatchStatus::Failed {
+                            error: StepError::Platform(PlatformError::Unsupported(_)),
+                            ..
+                        }),
+                        Some(t),
+                    ) if would_point(run)
+                        && t.lost()
+                        && asks_for(action, run.mode, t).is_some() =>
+                    {
+                        err_end(t.nowhere())
+                    }
+                    _ => end,
+                };
                 stop_with(run, end, tier, reason)
             }
         }
@@ -4704,11 +4917,30 @@ fn takes_clicks(role: &Role) -> bool {
     role.is_activatable() || role.is_text_input() || *role == Role::Slider
 }
 
+/// Does the step take the pointer to `t`? Something may be scrolled at a
+/// place where nobody knows what it is.
+fn takes_the_pointer(action: &Action, mode: ExecMode, t: &Resolved) -> bool {
+    mode == ExecMode::Drive
+        && match action {
+            Action::Click { .. } => !t.in_closed_menu(),
+            Action::FocusOrClick { .. } | Action::Scroll { .. } if t.live.is_none() => {
+                presses(action)
+            }
+            Action::Scroll { .. } | Action::Drag { .. } => true,
+            _ => false,
+        }
+}
+
 /// May the current step be done with the pointer, although it would first
 /// ask the element? A press in Drive mode is, too, where nothing else is
 /// left.
 fn may_point(run: &Run, t: &Resolved) -> bool {
-    (run.auto || run.mode == ExecMode::Drive) && t.place().is_some()
+    would_point(run) && t.place().is_some()
+}
+
+/// The same, if the place is known.
+fn would_point(run: &Run) -> bool {
+    run.auto || run.mode == ExecMode::Drive
 }
 
 /// Is the action a right-click?
@@ -4742,7 +4974,7 @@ fn presses(action: &Action) -> bool {
 /// with the pointer, and for all other actions.
 fn asks_for(action: &Action, mode: ExecMode, t: &Resolved) -> Option<ElementOp> {
     let text = || t.live.as_ref().is_some_and(|l| l.role.is_text_input());
-    if t.place().is_none() {
+    if t.in_closed_menu() {
         return presses(action).then_some(ElementOp::Press);
     }
     Some(match action {
@@ -5064,6 +5296,7 @@ mod doing_tests {
             label: format!("Send\n  to {}", "everyone ".repeat(20)),
             value: Some("a value".into()),
             frame: Rect::new(0.0, 0.0, 10.0, 10.0),
+            placed: true,
             enabled: true,
             focused: false,
             secure: false,
@@ -5274,6 +5507,7 @@ mod page_backend_tests {
                 label: e.label.clone(),
                 value: None,
                 frame: e.frame,
+                placed: true,
                 enabled: true,
                 focused: false,
                 secure: false,
@@ -5457,6 +5691,7 @@ mod page_backend_tests {
                 label: e.label.clone(),
                 value: None,
                 frame: e.frame,
+                placed: true,
                 enabled: true,
                 focused: false,
                 secure: false,
@@ -5780,6 +6015,10 @@ mod page_backend_tests {
         on_top: Mutex<i32>,
         /// Or one of its own elements, by handle.
         shows: Mutex<Option<u64>>,
+        /// How many more looks cannot tell what it is.
+        blind: Mutex<usize>,
+        /// Its places are not the screen's.
+        placeless: AtomicBool,
         /// The element that has the focus.
         focus: Mutex<Option<u64>>,
         done: Mutex<Vec<(u64, ElementOp)>>,
@@ -5797,6 +6036,8 @@ mod page_backend_tests {
                 parts,
                 on_top: Mutex::new(on_top),
                 shows: Mutex::default(),
+                blind: Mutex::default(),
+                placeless: AtomicBool::default(),
                 focus: Mutex::default(),
                 done: Mutex::default(),
                 lacks: Mutex::default(),
@@ -5833,6 +6074,7 @@ mod page_backend_tests {
                     label: c.label.clone(),
                     value: None,
                     frame: Rect::default(),
+                    placed: true,
                     enabled: c.enabled,
                     focused: false,
                     secure: false,
@@ -5854,6 +6096,7 @@ mod page_backend_tests {
                     label: e.label.clone(),
                     value: None,
                     frame: e.frame,
+                    placed: !self.placeless.load(Ordering::SeqCst),
                     enabled: true,
                     focused: false,
                     secure: false,
@@ -5890,6 +6133,11 @@ mod page_backend_tests {
             })
         }
         fn hit_test(&self, at: Point) -> PlatformFuture<'_, Option<LiveElement>> {
+            let mut blind = self.blind.lock().unwrap();
+            if *blind > 0 {
+                *blind -= 1;
+                return Box::pin(async { Err(PlatformError::Blind) });
+            }
             if let Some(h) = *self.shows.lock().unwrap() {
                 return Box::pin(async move { self.read_live(NativeHandle(h)).await.map(Some) });
             }
@@ -5899,6 +6147,7 @@ mod page_backend_tests {
                 label: "Popup".into(),
                 value: None,
                 frame: Rect::new(at.x - 50.0, at.y - 50.0, 100.0, 100.0),
+                placed: true,
                 enabled: true,
                 focused: false,
                 secure: false,
@@ -5910,6 +6159,9 @@ mod page_backend_tests {
                 app: app(if pid == 7 { "Browser" } else { "Popup" }, pid),
             };
             Box::pin(async move { Ok(Some(hit)) })
+        }
+        fn sees_places(&self) -> PlatformFuture<'_, bool> {
+            Box::pin(async { Ok(!self.placeless.load(Ordering::SeqCst)) })
         }
         fn frontmost(&self) -> PlatformFuture<'_, AppContext> {
             let app = self.parts[0].app.clone();
@@ -6174,6 +6426,52 @@ mod page_backend_tests {
             });
             let sent = sent.collect::<Vec<_>>();
             assert_eq!(sent, [Move, Move, Down(left), Up(left)], "{finds:?}");
+        }
+    }
+
+    /// Something is over the target, and the desktop does not tell what
+    /// (Wayland). A tooltip goes once the pointer has left its place;
+    /// anything else would get the click.
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_clicked_through_what_nobody_can_name() {
+        use crate::platform::MouseEventKind::{Down, Move, Up};
+        let left = crate::action::MouseButton::Left;
+        let press = |label: &str| Action::Press {
+            target: Target::label(label),
+        };
+        let clicked = [Move, Down(left), Up(left)];
+        for (label, looks, sent, why) in [
+            ("Documents", 0, &clicked[..], ""),
+            ("Documents", 1, &clicked, ""),
+            ("Documents", 5, &clicked, ""),
+            ("Documents", usize::MAX, &[Move], "another window covers"),
+            ("Toolbar", usize::MAX, &[Move], "another window covers"),
+        ] {
+            let (desk, input) = files();
+            let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+            *desk.shows.lock().unwrap() = Some(2);
+            e.observe().await.unwrap();
+            *desk.blind.lock().unwrap() = looks;
+            let start = Instant::now();
+            let res = e
+                .run_batch(one(ExecMode::Auto, press(label)), None, None)
+                .await;
+            match &res.status {
+                BatchStatus::Completed => assert_eq!(why, "", "{label}"),
+                BatchStatus::Failed { error, .. } | BatchStatus::Diverged { error, .. } => {
+                    let error = error.to_string();
+                    assert!(!why.is_empty() && error.contains(why), "{label}: {error}");
+                }
+                other => panic!("{label}: {other:?}"),
+            }
+            assert!(start.elapsed() < Duration::from_secs(1), "{label}");
+            let posted = input.posted().into_iter().map(|p| match p {
+                Posted::Mouse(m) => m.kind,
+                other => panic!("{other:?}"),
+            });
+            let mut posted: Vec<_> = posted.collect();
+            posted.dedup();
+            assert_eq!(posted, sent, "{label}, {looks} looks");
         }
     }
 
@@ -6536,6 +6834,7 @@ mod page_backend_tests {
                 label: e.label,
                 value: None,
                 frame: e.frame,
+                placed: true,
                 enabled: true,
                 focused: false,
                 secure: false,
@@ -6878,6 +7177,77 @@ mod page_backend_tests {
         assert!(!input.posted().is_empty());
     }
 
+    /// Where the desktop does not tell where the browser is (Wayland), a
+    /// page still tells what a click in it lands on. It says nothing of a
+    /// place on the screen.
+    #[tokio::test]
+    async fn a_page_without_a_place_on_the_screen_is_judged_by_its_own() {
+        let page = Covering::new(
+            vec![RawSnapshot {
+                source: ElementSource::Cdp,
+                app: app("Browser", 7),
+                elements: vec![
+                    el(1, Role::Group, "Toolbar", None),
+                    el(2, Role::Button, "Send", Some(0)),
+                    el(3, Role::Group, "Pages", None),
+                    el(4, Role::Button, "Next", Some(2)),
+                ],
+            }],
+            7,
+        );
+        page.placeless.store(true, Ordering::SeqCst);
+        let desk = Covering::new(vec![browser_ax(7)], 7);
+        *desk.blind.lock().unwrap() = usize::MAX;
+        let input = Arc::new(RecordingInput::default());
+        let e = Engine::new(EngineParts {
+            primary: desk,
+            primary_source: ElementSource::Ax,
+            extra: vec![(ElementSource::Cdp, page.clone())],
+            input: input.clone(),
+            overlay: None,
+            audio: None,
+            capture: None,
+            tools: None,
+            grounder: None,
+            decisions: None,
+            gate: Arc::new(DenyAllGate),
+            firewall: Firewall::default(),
+            config: EngineConfig::default(),
+        });
+        e.observe().await.unwrap();
+        for mode in [ExecMode::Background, ExecMode::Auto] {
+            let press = |label: &str| {
+                let target = Target::label(label);
+                one(mode, Action::Press { target })
+            };
+            *page.shows.lock().unwrap() = Some(2);
+            let res = e.run_batch(press("Toolbar"), None, None).await;
+            let denied = matches!(res.status, BatchStatus::Denied { step: 0 });
+            assert!(denied, "{mode:?}: {:?}", res.status);
+            assert!(res.steps[0].reason.contains("Send"), "{:?}", res.steps[0]);
+            *page.shows.lock().unwrap() = Some(4);
+            let res = e.run_batch(press("Pages"), None, None).await;
+            assert!(res.is_completed(), "{mode:?}: {:?}", res.status);
+        }
+        let pressed = [(4, ElementOp::Press), (4, ElementOp::Press)];
+        assert_eq!(*page.done.lock().unwrap(), pressed);
+        let bare = Action::Click {
+            target: Target {
+                point: Some(crate::action::PointSpec::Global { x: 10.0, y: 10.0 }),
+                ..Target::default()
+            },
+            button: crate::action::MouseButton::Left,
+            count: 1,
+            modifiers: Vec::new(),
+        };
+        let res = e.run_batch(one(ExecMode::Auto, bare), None, None).await;
+        let BatchStatus::Failed { error, .. } = &res.status else {
+            panic!("{:?}", res.status);
+        };
+        assert!(error.to_string().contains("name the target"), "{error}");
+        assert!(input.posted().is_empty());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn text_after_a_click_waits_for_the_focus_to_arrive() {
         let sign_in = RawSnapshot {
@@ -7039,6 +7409,7 @@ mod page_backend_tests {
             role,
             value: None,
             frame: Rect::new(0.0, 0.0, 10.0, 10.0),
+            placed: true,
             enabled: true,
             focused: true,
             parent_label: None,

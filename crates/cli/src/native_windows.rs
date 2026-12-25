@@ -156,7 +156,8 @@ async fn session<T>(opts: NativeOptions, work: Work<T>) -> Result<T, String> {
                 let ax = WinAccessibility::scoped_to(pid).map_err(|e| e.to_string())?;
                 ax.frontmost().await.map_err(|e| e.to_string())
             })
-            .await?,
+            .await
+            .map(Arc::new)?,
         ),
         None => None,
     };

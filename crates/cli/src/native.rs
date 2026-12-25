@@ -352,6 +352,7 @@ async fn attach_browser(choice: &BrowserChoice) -> Result<Arc<BrowserTabs>, Stri
             .map_err(|e| e.to_string())
     })
     .await
+    .map(Arc::new)
 }
 
 fn pill(overlay: &MacOverlay, mode: PillMode, text: impl Into<String>) {

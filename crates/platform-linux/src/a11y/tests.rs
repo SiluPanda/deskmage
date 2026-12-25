@@ -145,12 +145,14 @@ fn backend_on(
     scope: Option<i32>,
     windows: Option<Arc<dyn Windows>>,
 ) -> (LinuxAccessibility, Connection) {
+    let shell = desktop.lock().unwrap().wayland;
+    let shell = shell.then(|| Shell::raising(true));
     let bus = BusThread::start("test-atspi").unwrap();
     let d = desktop.clone();
     let (client, server) = bus
         .block(async move { Ok(pair(move |b| fake::serve(b, &d)).await) })
         .unwrap();
-    let mut ax = LinuxAccessibility::with_bus(bus, Some(client), windows);
+    let mut ax = LinuxAccessibility::with_bus(bus, Some(client), windows, shell);
     ax.scope = scope;
     (ax, server)
 }
@@ -913,6 +915,8 @@ fn numbers_read_as_people_write_them() {
 #[derive(Default)]
 struct Screen {
     windows: Mutex<Vec<Window>>,
+    /// How much larger than usual the apps draw, if they do.
+    scale: f64,
     raised: Mutex<Vec<u32>>,
     /// What bringing a window to the front does to its app.
     on_raise: Option<Box<dyn Fn(u32) + Send + Sync>>,
@@ -947,6 +951,10 @@ impl Screen {
 impl Windows for Screen {
     fn list(&self) -> PlatformResult<Vec<Window>> {
         Ok(self.windows.lock().unwrap().clone())
+    }
+
+    fn scale(&self) -> f64 {
+        self.scale.max(1.0)
     }
 
     fn activate(&self, id: u32) -> PlatformResult<()> {
@@ -1077,6 +1085,811 @@ async fn a_gtk4_apps_controls_are_where_its_window_is() {
     assert_eq!(find(s, "7").frame, Rect::default());
     let live = ax.read_live(find(s, "7").handle).await.unwrap();
     assert_eq!(live.frame, Rect::default());
+}
+
+/// The way down a menu of GNOME's text editor, as GTK 4.14 has it: the sixth
+/// is the page of a stack. (Pictures of it show the item at (536, 46). It
+/// says where its text begins, which is 12 further.)
+#[test]
+fn a_page_says_for_its_own_place_where_the_widget_on_it_is() {
+    let said = [
+        (506, 6, 258, 386),
+        (530, 40, 212, 328),
+        (530, 40, 210, 326),
+        (530, 40, 210, 326),
+        (530, 40, 210, 326),
+        (536, 46, 210, 326),
+        (542, 52, 210, 326),
+        (542, 52, 198, 314),
+        (554, 52, 198, 32),
+    ];
+    let rect = |(x, y, w, h): (i32, i32, i32, i32)| {
+        Rect::new(f64::from(x), f64::from(y), f64::from(w), f64::from(h))
+    };
+    let mut above = Above::default();
+    let is = said.map(|r| {
+        let mut own = Some(rect(r));
+        above = above.down_to(&mut own);
+        own.unwrap()
+    });
+    assert_eq!(is[..6], said.map(rect)[..6]);
+    assert_eq!(is[6], rect((536, 46, 210, 326)));
+    assert_eq!(is[8], rect((548, 46, 198, 32)));
+}
+
+#[tokio::test]
+async fn what_is_on_a_page_of_a_stack_is_not_counted_twice_as_far_in() {
+    let (mut d, windows) = calculator();
+    let mut add = |n, parent, node| d.add(CALCULATOR, &p(n), &p(parent), node);
+    let panel = |x, y, w, h| Node::new(role::PANEL, "").at(x, y, w, h);
+    // In the middle of the stack: 30 from its left, and 24 from its top.
+    add(20, 2, panel(0, 100, 360, 400));
+    add(21, 20, panel(30, 124, 300, 350));
+    add(22, 21, panel(60, 148, 300, 350));
+    let done = Node::new(role::BUTTON, "Done").at(70, 160, 40, 30);
+    add(23, 22, done.state(state::FOCUSED));
+    let desk = d.shared();
+    let screen = || Some(Arc::new(Screen::with(windows.clone())) as Arc<dyn Windows>);
+    let at = Rect::new(840.0, 200.0, 40.0, 30.0);
+    let (ax, _server) = backend_on(&desk, None, screen());
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    assert_eq!(find(s, "Done").frame, at);
+    assert_eq!(placed(&ax, find(s, "Done").handle).await, (at, true));
+    assert_eq!(hit(&ax, 850.0, 210.0).await, Ok(Some("Done".into())));
+    assert_eq!(hit(&ax, 810.0, 370.0).await, Ok(Some("7".into())));
+    // One that no walk has seen.
+    let (ax, _server) = backend_on(&desk, None, screen());
+    let focused = ax.focused().await.unwrap().unwrap();
+    assert_eq!((focused.label.as_str(), focused.frame), ("Done", at));
+}
+
+/// The calculator with its shadow, and its menu, as GNOME's shell draws
+/// them: its window is at (800, 64), the menu at (1160, 80).
+const DRAWN: [fake::Drawn; 2] = [(739, 9, 482, 622), (1160, 80, 274, 418)];
+/// Another app's window, larger, that lies under it.
+const UNDER: fake::Drawn = (66, 32, 1374, 868);
+
+fn over(under: &[fake::Drawn], more: &[fake::Drawn]) -> Vec<fake::Drawn> {
+    [under, &DRAWN, more].concat()
+}
+
+async fn placed(ax: &LinuxAccessibility, h: NativeHandle) -> (Rect, bool) {
+    let live = ax.read_live(h).await.unwrap();
+    (live.frame, live.placed)
+}
+
+/// What a click at (`x`, `y`) would go to: `Err` if that cannot be told.
+async fn hit(ax: &LinuxAccessibility, x: f64, y: f64) -> Result<Option<String>, ()> {
+    match ax.hit_test(Point::new(x, y)).await {
+        Ok(hit) => Ok(hit.map(|l| {
+            assert!(l.placed && l.frame.contains(Point::new(x, y)), "{l:?}");
+            l.label
+        })),
+        Err(PlatformError::Blind) => Err(()),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+#[tokio::test]
+async fn on_gnomes_wayland_the_window_in_front_is_where_the_shell_draws_it() {
+    let (mut d, _) = calculator();
+    d.gnome_wayland(&over(&[UNDER], &[]));
+    let desk = d.shared();
+    let (ax, _server) = backend(&desk, None);
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let seven = (Rect::new(810.0, 364.0, 80.0, 40.0), true);
+    let item = (Rect::new(1170.0, 100.0, 254.0, 32.0), true);
+    for (label, at) in [("7", seven), ("New Window", item)] {
+        let e = find(s, label);
+        assert_eq!(e.frame, at.0, "{label}");
+        assert_eq!(placed(&ax, e.handle).await, at, "{label}");
+    }
+    assert!(ax.sees_places().await.unwrap());
+
+    let named = |l: &str| Ok(Some(l.to_string()));
+    assert_eq!(hit(&ax, 850.0, 380.0).await, named("7"));
+    assert_eq!(hit(&ax, 1200.0, 110.0).await, named("New Window"));
+    // The wallpaper, or the bar on top.
+    assert_eq!(hit(&ax, 1700.0, 900.0).await, Ok(None));
+    // The window under it, and its own shadow, over that.
+    assert_eq!(hit(&ax, 200.0, 380.0).await, Err(()));
+    assert_eq!(hit(&ax, 760.0, 380.0).await, Err(()));
+    // The apps that are open; the desktop is none.
+    assert_eq!(ax.apps().await.unwrap(), ["gnome-calculator"]);
+
+    // A tooltip, or another app's window that stays on top, covers what is
+    // under it, and nothing else.
+    desk.lock()
+        .unwrap()
+        .draw(&over(&[UNDER], &[(820, 370, 90, 31)]));
+    assert_eq!(hit(&ax, 850.0, 380.0).await, Err(()));
+    assert_eq!(hit(&ax, 815.0, 366.0).await, named("7"));
+    assert_eq!(placed(&ax, find(s, "7").handle).await, seven);
+}
+
+/// What an app says of its window is right only if the shell draws that. A
+/// wrong place would be clicked.
+#[tokio::test]
+async fn on_wayland_a_place_that_nobody_tells_is_not_made_up() {
+    let own = Rect::new(10.0, 300.0, 80.0, 40.0);
+    let screen = Rect::new(810.0, 364.0, 80.0, 40.0);
+    type Change = fn(&mut Desktop);
+    let cases: [(&str, Change); 5] = [
+        ("another desktop than GNOME's", |d| {
+            d.node(fake::SHELL, ROOT_PATH).name = "plasmashell".into();
+        }),
+        ("the overview, or the lock screen", |d| {
+            let windows = d.node(fake::SHELL, fake::WINDOWS);
+            windows.states.retain(|s| *s != state::SHOWING);
+        }),
+        ("a shadow that is not known", |d| {
+            d.draw(&[(700, 0, 520, 640)]);
+        }),
+        ("a larger window on top of it", |d| {
+            d.draw(&over(&[], &[UNDER]));
+        }),
+        ("it is not in front", |d| {
+            let window = d.node(CALCULATOR, &p(1));
+            window.states.retain(|s| *s != state::ACTIVE);
+        }),
+    ];
+    for (why, change) in cases {
+        let scope = ObserveScope {
+            pid: Some(CALCULATOR_PID as i32),
+            ..visible()
+        };
+        // From the start: it is told in its window, and can be pressed.
+        let (mut d, _) = calculator();
+        d.gnome_wayland(&over(&[], &[]));
+        change(&mut d);
+        let desk = d.shared();
+        let (ax, _server) = backend(&desk, None);
+        let s = &ax.snapshot(&scope).await.unwrap()[0];
+        assert_eq!(find(s, "7").frame, own, "{why}");
+        assert_eq!(placed(&ax, find(s, "7").handle).await, (own, false));
+        assert!(!ax.sees_places().await.unwrap(), "{why}");
+        assert_eq!(hit(&ax, 850.0, 380.0).await, Err(()), "{why}");
+        let seven = find(s, "7").handle;
+        ax.perform(seven, ElementOp::Press).await.unwrap();
+        assert_eq!(
+            desk.lock().unwrap().log,
+            ["DoAction /org/a11y/atspi/accessible/3 click"]
+        );
+
+        // Later: it is the same element, and has not moved, but there is no
+        // place to click any more.
+        let (mut d, _) = calculator();
+        d.gnome_wayland(&over(&[], &[]));
+        let desk = d.shared();
+        let (ax, _server) = backend(&desk, None);
+        let s = &ax.snapshot(&scope).await.unwrap()[0];
+        assert_eq!(find(s, "7").frame, screen, "{why}");
+        change(&mut desk.lock().unwrap());
+        if why.starts_with("another") {
+            continue;
+        }
+        let seven = find(s, "7").handle;
+        assert_eq!(placed(&ax, seven).await, (screen, false), "{why}");
+        assert_eq!(hit(&ax, 850.0, 380.0).await, Err(()), "{why}");
+    }
+}
+
+/// A window grows into its place as it opens. Meanwhile it would be taken
+/// for the one of the same size that lies under it.
+#[tokio::test]
+async fn a_window_that_opens_is_placed_once_it_has_grown() {
+    let old: fake::Drawn = (100, 200, 482, 622);
+    let (mut d, _) = calculator();
+    d.gnome_wayland(&[old]);
+    d.next_drawn.extend([
+        vec![old, (977, 626, 5, 31)],
+        vec![old, (820, 300, 320, 420)],
+        vec![old, (742, 14, 476, 614)],
+    ]);
+    d.next_drawn.push_back([&[old][..], &DRAWN].concat());
+    let (ax, _server) = backend(&d.shared(), None);
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    assert_eq!(find(s, "7").frame, Rect::new(810.0, 364.0, 80.0, 40.0));
+}
+
+/// The shell has a menu of its own open: then the windows are not the first
+/// thing in its tree.
+#[tokio::test]
+async fn the_windows_are_found_past_a_menu_of_the_shell() {
+    let (mut d, _) = calculator();
+    d.gnome_wayland(&DRAWN);
+    let empty = Node::new(role::PANEL, "").at(0, 0, 0, 0);
+    d.add(fake::SHELL, &p(99), fake::STAGE, empty);
+    d.node(fake::SHELL, fake::STAGE).children.reverse();
+    let (ax, _server) = backend(&d.shared(), None);
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    assert_eq!(find(s, "7").frame, Rect::new(810.0, 364.0, 80.0, 40.0));
+}
+
+/// GTK 4 before 4.18 does not say of a dialog that it is the active window.
+/// Something in it has the focus then. (In Chrome that is no sign.)
+#[tokio::test]
+async fn a_dialog_of_gtk_4_is_in_front_if_something_in_it_has_the_focus() {
+    // Where it is drawn, with its shadow.
+    let drawn: fake::Drawn = (578, 278, 348, 244);
+    let at = Rect::new(752.0, 450.0, 152.0, 50.0);
+    let scene = |role: u32, focused: bool| {
+        let (mut d, windows) = calculator();
+        browser(&mut d, 1.0, (0, 0), (1374, 868));
+        d.node(BROWSER, &p(5)).states.push(state::FOCUSED);
+        for bus in [CALCULATOR, BROWSER] {
+            let states = &mut d.node(bus, &p(1)).states;
+            states.retain(|s| *s != state::ACTIVE);
+        }
+        let dialog = Node::new(role, "Question").at(0, 0, 304, 200);
+        d.add(CALCULATOR, &p(30), ROOT_PATH, dialog);
+        let mut yes = Node::new(role::BUTTON, "Yes please").at(152, 150, 152, 50);
+        yes.states.extend(focused.then_some(state::FOCUSED));
+        d.add(CALCULATOR, &p(31), &p(30), yes.actions(&["click"]));
+        (d, windows)
+    };
+    // (One of keyboard shortcuts is said to be nothing in particular.)
+    for role in [role::DIALOG, role::ALERT, role::FILLER] {
+        let (mut d, _) = scene(role, true);
+        d.gnome_wayland(&[UNDER, DRAWN[0], drawn]);
+        let (ax, _server) = backend(&d.shared(), None);
+        let s = &ax.snapshot(&visible()).await.unwrap()[0];
+        assert_eq!(find(s, "Yes please").frame, at);
+        assert_eq!(placed(&ax, find(s, "Yes please").handle).await, (at, true));
+        assert_eq!(hit(&ax, 800.0, 470.0).await, Ok(Some("Yes please".into())));
+        let focused = ax.focused().await.unwrap().unwrap();
+        assert_eq!((focused.label.as_str(), focused.frame), ("Yes please", at));
+        // The window behind it.
+        assert!(!placed(&ax, find(s, "7").handle).await.1);
+        assert_eq!(hit(&ax, 850.0, 260.0).await, Err(()));
+    }
+
+    // Nothing has the focus: nobody says what is in front.
+    let (mut d, _) = scene(role::DIALOG, false);
+    d.gnome_wayland(&[UNDER, DRAWN[0], drawn]);
+    let (ax, _server) = backend(&d.shared(), None);
+    match ax.snapshot(&visible()).await {
+        Err(PlatformError::NotFound(why)) => assert_eq!(why, "no window is active"),
+        other => panic!("{other:?}"),
+    }
+
+    // On X11 too.
+    let (d, mut windows) = scene(role::DIALOG, true);
+    windows.iter_mut().for_each(|w| w.active = false);
+    windows.push(Window {
+        id: 9,
+        pid: Some(CALCULATOR_PID),
+        title: "Question".into(),
+        frame: Rect::new(600.0, 300.0, 304.0, 200.0),
+        shown: true,
+        active: true,
+        ..Window::default()
+    });
+    let screen = Arc::new(Screen::with(windows)) as Arc<dyn Windows>;
+    let (ax, _server) = backend_on(&d.shared(), None, Some(screen));
+    let focused = ax.focused().await.unwrap().unwrap();
+    assert_eq!((focused.label.as_str(), focused.frame), ("Yes please", at));
+    assert_eq!(hit(&ax, 800.0, 470.0).await, Ok(Some("Yes please".into())));
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    assert_eq!(s.app.window_title.as_deref(), Some("Question"));
+}
+
+/// GTK 3 and Chromium say where things are in their windows too, there. A
+/// menu of theirs is a window of its own, and the active one.
+#[tokio::test]
+async fn an_app_without_gtk_4_is_asked_by_points_in_its_window() {
+    for chromium in [false, true] {
+        asked_by_points_in_its_window(chromium).await;
+    }
+}
+
+const EDITOR: &str = ":1.30";
+
+async fn asked_by_points_in_its_window(chromium: bool) {
+    let mut d = Desktop::new();
+    d.app(EDITOR, 4_000_030, "gedit");
+    // GTK 3 opens the menu at a place of the window, as it has it.
+    let mut opened = (309, 222);
+    if chromium {
+        d.chromium.push(EDITOR.into());
+        // Chromium knows where in the window it is.
+        opened = (680, 70);
+    }
+    let mut add = |n: u32, parent: &str, node: Node| d.add(EDITOR, &p(n), parent, node);
+    // Its window has a shadow of 26 to 29, and counts it in.
+    let frame = Node::new(role::FRAME, "Notes").at(0, 0, 952, 652);
+    add(1, ROOT_PATH, frame.state(state::ACTIVE));
+    let save = Node::new(role::BUTTON, "Save").at(700, 30, 60, 34);
+    add(2, &p(1), save.actions(&["click"]));
+    d.gnome_wayland(&[UNDER, (300, 100, 952, 652)]);
+    let desk = d.shared();
+    let (ax, _server) = backend(&desk, None);
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let save = Rect::new(1000.0, 130.0, 60.0, 34.0);
+    assert_eq!(find(s, "Save").frame, save);
+    let before = find(s, "Save").handle;
+    assert_eq!(placed(&ax, before).await, (save, true));
+    assert_eq!(hit(&ax, 1010.0, 140.0).await, Ok(Some("Save".into())));
+    assert_eq!(hit(&ax, 280.0, 140.0).await, Err(()));
+
+    {
+        let mut d = desk.lock().unwrap();
+        let window = d.node(EDITOR, &p(1));
+        window.states.retain(|s| *s != state::ACTIVE);
+        let (x, y) = opened;
+        let menu = Node::new(role::WINDOW, "").at(x, y, 220, 300).from(x, y);
+        d.add(EDITOR, &p(3), ROOT_PATH, menu.state(state::ACTIVE));
+        let item = Node::new(role::MENU_ITEM, "Print").at(x + 8, y + 40, 204, 30);
+        d.add(EDITOR, &p(4), &p(3), item.from(x, y).actions(&["click"]));
+        d.draw(&[UNDER, (300, 100, 952, 652), (980, 170, 220, 300)]);
+    }
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let print = (Rect::new(988.0, 210.0, 204.0, 30.0), true);
+    assert_eq!(placed(&ax, find(s, "Print").handle).await, print);
+    assert_eq!(hit(&ax, 1000.0, 220.0).await, Ok(Some("Print".into())));
+    // Under the menu nothing can be clicked: that would only close it.
+    assert_eq!(hit(&ax, 1010.0, 140.0).await, Err(()));
+    let (_, there) = placed(&ax, find(s, "Save").handle).await;
+    assert!(!there && !ax.sees_places().await.unwrap());
+}
+
+/// A popover of GTK 3 belongs to the button that opened it, and the window
+/// lists it after what it covers. On Wayland it is drawn as a part of the
+/// window, and can stick out of it.
+#[tokio::test]
+async fn a_popover_of_gtk_3_is_where_it_is_over_its_window() {
+    let app = |wayland: bool| {
+        // On X11 positions are the screen's: the window's shadow is not at 0.
+        let (x, y) = if wayland { (0, 0) } else { (300, 100) };
+        let mut d = Desktop::new();
+        d.app(EDITOR, 4_000_030, "gedit");
+        let mut add = |n: u32, parent: &str, node: Node| d.add(EDITOR, &p(n), parent, node);
+        let frame = Node::new(role::FRAME, "Notes").at(x, y, 952, 499);
+        add(1, ROOT_PATH, frame.state(state::ACTIVE));
+        let text = Node::new(role::TEXT, "Letter").at(x + 26, y + 70, 900, 400);
+        add(2, &p(1), text.text("Dear Ada"));
+        let bar = Node::new(role::PANEL, "").at(x + 26, y + 23, 900, 47);
+        add(3, &p(1), bar);
+        let button = Node::new(role::TOGGLE_BUTTON, "Menu").at(x + 757, y + 23, 36, 46);
+        add(4, &p(3), button.actions(&["click"]));
+        let (left, top) = (x + 641, y + 69);
+        let popover = Node::new(role::PANEL, "").at(left, top, 268, 467);
+        add(5, &p(1), popover.from(left, top));
+        for (n, name, down) in [(6, "Save As...", 118), (7, "About gedit", 440)] {
+            let item = Node::new(role::BUTTON, name).at(left + 25, top + down, 218, 26);
+            add(n, &p(5), item.from(left, top).actions(&["click"]));
+        }
+        d.node(EDITOR, &p(5)).parent = Some((EDITOR.into(), p(4)));
+        if wayland {
+            d.gnome_wayland(&[UNDER, (300, 100, 952, 499)]);
+        }
+        d.shared()
+    };
+    let is = |down: f64| Rect::new(966.0, 169.0 + down, 218.0, 26.0);
+    for wayland in [true, false] {
+        let screen = Arc::new(Screen::default()) as Arc<dyn Windows>;
+        let (ax, _server) = backend_on(&app(wayland), None, (!wayland).then_some(screen));
+        let s = &ax.snapshot(&visible()).await.unwrap()[0];
+        let save = find(s, "Save As...");
+        assert_eq!(save.frame, is(118.0), "wayland: {wayland}");
+        assert_eq!(placed(&ax, save.handle).await, (is(118.0), true));
+        assert_eq!(
+            hit(&ax, 1000.0, 300.0).await,
+            Ok(Some("Save As...".into())),
+            "wayland: {wayland}"
+        );
+        // Beside it, what it lies on.
+        assert_eq!(hit(&ax, 500.0, 300.0).await, Ok(Some("Letter".into())));
+        // The last one sticks out of the window, which X11 does not show.
+        let about = s.elements.iter().find(|e| e.label == "About gedit");
+        assert_eq!(about.map(|e| e.frame), wayland.then_some(is(440.0)));
+    }
+}
+
+const BROWSER: &str = ":1.31";
+
+/// Chrome with a page: a frame, a button of its own, the panel that the page
+/// is in, the page, and a button in it. It counts `k` pixels for a unit in
+/// the page, from (`x`, `y`) of the screen in all else.
+fn browser(d: &mut Desktop, k: f64, (x, y): (i32, i32), (w, h): (i32, i32)) {
+    d.app(BROWSER, 4_000_031, "Google Chrome");
+    d.chromium.push(BROWSER.into());
+    d.pixels = k;
+    let mut add = |n: u32, parent: &str, node: Node| d.add(BROWSER, &p(n), parent, node);
+    let button = |name| Node::new(role::BUTTON, name).actions(&["click"]);
+    let frame = Node::new(role::FRAME, "Shop").at(x, y, w, h);
+    add(1, ROOT_PATH, frame.state(state::ACTIVE));
+    add(2, &p(1), button("Reload").at(x + 90, y + 60, 28, 28));
+    let panel = Node::new(role::PANEL, "").at(x + 10, y + 153, w - 20, h - 166);
+    add(3, &p(1), panel);
+    let px = |v: i32| (f64::from(v) * k).round() as i32;
+    let at = |n: Node, l: i32, t: i32, w: i32, h: i32| n.at(px(x + l), px(y + t), px(w), px(h));
+    let page = Node::new(role::DOCUMENT_WEB, "Shop");
+    add(4, &p(3), at(page, 10, 153, w - 20, h - 166));
+    add(5, &p(4), at(button("Go"), 40, 300, 80, 30));
+    if k > 1.0 {
+        // Here looks who takes the pixels for units, or the units for pixels.
+        add(6, &p(1), button("Back").at(x + 45, y + 30, 42, 30));
+        add(7, &p(4), button("Leave").at(x + 40, y + 300, 80, 30));
+    }
+}
+
+/// Where Chrome's window is in the tests on Wayland.
+const SHOP: fake::Drawn = (467, 125, 1050, 880);
+
+/// Chromium counts in the units of apps, and in a page in pixels.
+#[tokio::test]
+async fn a_page_of_chromium_is_where_it_is_on_a_scaled_screen() {
+    for k in [1.0, 1.25, 1.5, 2.0] {
+        let mut d = Desktop::new();
+        browser(&mut d, k, (0, 0), (1050, 880));
+        d.gnome_wayland(&[UNDER, SHOP]);
+        let desk = d.shared();
+        let (ax, _server) = backend(&desk, None);
+        // The page itself. It is what Chrome answers for the next point,
+        // too, before it has looked there.
+        for slow in [0, 3, 100] {
+            assert_eq!(hit(&ax, 1000.0, 900.0).await, Ok(Some("Shop".into())));
+            desk.lock().unwrap().slow = slow;
+            let there = hit(&ax, 520.0, 440.0).await;
+            assert_eq!(there, Ok(Some("Go".into())), "{k}, {slow}");
+            desk.lock().unwrap().slow = 0;
+        }
+        let s = &ax.snapshot(&visible()).await.unwrap()[0];
+        assert!(ax.sees_places().await.unwrap());
+        for (label, at) in [
+            ("Go", Rect::new(507.0, 425.0, 80.0, 30.0)),
+            ("Reload", Rect::new(557.0, 185.0, 28.0, 28.0)),
+        ] {
+            let e = find(s, label);
+            assert!(e.frame.approx_eq(&at, 1.0), "{label} at {k}: {:?}", e.frame);
+            let (is, told) = placed(&ax, e.handle).await;
+            assert!(told && is.approx_eq(&at, 1.0), "{label} at {k}: {is:?}");
+            let Point { x, y } = at.center();
+            assert_eq!(hit(&ax, x, y).await, Ok(Some(label.into())), "{k}");
+        }
+    }
+}
+
+/// The developer tools take a part of a page's place, and two pages side by
+/// side have a frame. What does not tell how it counts does as the others.
+#[tokio::test]
+async fn pages_that_do_not_fill_their_panel_are_placed_if_one_tells() {
+    let mut d = Desktop::new();
+    browser(&mut d, 2.0, (0, 0), (1050, 880));
+    let mut add = |n: u32, parent: &str, node: Node| d.add(BROWSER, &p(n), parent, node);
+    let button = |name| Node::new(role::BUTTON, name).actions(&["click"]);
+    let page = |name| Node::new(role::DOCUMENT_WEB, name);
+    add(8, &p(3), page("DevTools").at(20, 306, 2060, 1428));
+    add(9, &p(8), button("Clear").at(1100, 400, 60, 40));
+    // Out of the window, for one who takes the pixels for units.
+    add(10, &p(1), Node::new(role::PANEL, "").at(740, 153, 300, 714));
+    add(11, &p(10), page("Reading list").at(1490, 316, 580, 1408));
+    add(12, &p(11), button("First").at(1500, 400, 200, 60));
+    d.node(BROWSER, &p(4)).extents = (20, 306, 1000, 1428);
+    // The page is drawn over the tools.
+    d.node(BROWSER, &p(3)).children.reverse();
+    d.gnome_wayland(&[UNDER, SHOP]);
+    let desk = d.shared();
+    let (ax, _server) = backend(&desk, None);
+    let all = [
+        ("Go", Rect::new(507.0, 425.0, 80.0, 30.0)),
+        ("Clear", Rect::new(1017.0, 325.0, 30.0, 20.0)),
+        ("First", Rect::new(1217.0, 325.0, 100.0, 30.0)),
+    ];
+    let check = async || {
+        let s = &ax.snapshot(&visible()).await.unwrap()[0];
+        for (label, at) in all {
+            assert_eq!(find(s, label).frame, at);
+            assert_eq!(placed(&ax, find(s, label).handle).await, (at, true));
+            let Point { x, y } = at.center();
+            assert_eq!(hit(&ax, x, y).await, Ok(Some(label.into())));
+        }
+    };
+    check().await;
+    // As the developer tools show a phone: small, and somewhere.
+    let set = |n, at| desk.lock().unwrap().node(BROWSER, &p(n)).extents = at;
+    set(4, (60, 340, 700, 600));
+    check().await;
+
+    // Now no page tells.
+    set(8, (60, 340, 1300, 600));
+    set(11, (1490, 390, 300, 600));
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    assert!(!ax.sees_places().await.unwrap());
+    let go = find(s, "Go").handle;
+    assert!(!placed(&ax, go).await.1);
+    assert_eq!(hit(&ax, 520.0, 440.0).await, Err(()));
+    let reload = Rect::new(557.0, 185.0, 28.0, 28.0);
+    assert_eq!(placed(&ax, find(s, "Reload").handle).await, (reload, true));
+    assert_eq!(hit(&ax, 570.0, 200.0).await, Ok(Some("Reload".into())));
+    // It can still be pressed.
+    ax.perform(go, ElementOp::Press).await.unwrap();
+    assert_eq!(
+        desk.lock().unwrap().log,
+        [format!("DoAction {} click", p(5))]
+    );
+}
+
+/// Chrome's find bar has a corner of its own, that "in the window" counts
+/// from. While one types in it, Chrome tells of nothing else.
+#[tokio::test]
+async fn chromes_find_bar_is_where_it_is_over_the_page() {
+    let mut d = Desktop::new();
+    browser(&mut d, 2.0, (0, 0), (1050, 880));
+    let mut add = |n: u32, parent: &str, node: Node| d.add(BROWSER, &p(n), parent, node);
+    let bar = Node::new(role::FRAME, "Find in page").at(484, 82, 487, 86);
+    add(20, &p(1), bar.from(484, 82));
+    let next = Node::new(role::BUTTON, "Next").at(871, 98, 32, 38);
+    add(21, &p(20), next.from(484, 82).actions(&["click"]));
+    d.gnome_wayland(&[UNDER, SHOP]);
+    let desk = d.shared();
+    let (ax, _server) = backend(&desk, None);
+    let next = Rect::new(1338.0, 223.0, 32.0, 38.0);
+    for alone in [false, true] {
+        if alone {
+            let mut d = desk.lock().unwrap();
+            d.node(BROWSER, &p(1)).children.retain(|c| c.1 == p(20));
+        }
+        let s = &ax.snapshot(&visible()).await.unwrap()[0];
+        let e = find(s, "Next");
+        assert_eq!((e.frame, alone), (next, s.elements.len() == 4));
+        assert_eq!(placed(&ax, e.handle).await, (next, true));
+        assert_eq!(hit(&ax, 1350.0, 240.0).await, Ok(Some("Next".into())));
+    }
+}
+
+/// A list box in Chrome's page, with its list open. There are three things
+/// in it, and one has to scroll to the last. Chrome says that they are below
+/// the box, and that those below the page do not show.
+fn open_list(d: &mut Desktop, k: f64) {
+    let px = |v: i32| (f64::from(v) * k) as i32;
+    let at = |n: Node, l: i32, t: i32, w: i32, h: i32| n.at(px(l), px(t), px(w), px(h));
+    let of = Node::new(role::COMBO_BOX, "Fruit").state(state::EXPANDED);
+    let of = at(of, 60, 800, 72, 20).actions(&["open", "showContextMenu"]);
+    d.add(BROWSER, &p(20), &p(4), of);
+    let list = Node::new(role::MENU, "");
+    d.add(BROWSER, &p(21), &p(20), at(list, 60, 800, 72, 5));
+    for (n, name, top) in [(22, "Pear", 820), (23, "Plum", 844), (24, "Quince", 1084)] {
+        let mut item = Node::new(role::MENU_ITEM, name).actions(&["select", "showContextMenu"]);
+        if n > 22 {
+            item = item.without(state::SHOWING);
+        }
+        d.add(BROWSER, &p(n), &p(21), at(item, 61, top, 55, 24));
+    }
+}
+
+/// An open list has a window of its own. That is above its box if there is
+/// no room below, and Chrome says nothing of it.
+#[tokio::test]
+async fn what_is_in_an_open_list_has_a_place_if_the_list_is_where_it_is_told_to_be() {
+    let check = async |ax: &LinuxAccessibility, below: bool, first: Rect| {
+        let s = &ax.snapshot(&visible()).await.unwrap()[0];
+        for (i, label) in ["Pear", "Plum", "Quince"].into_iter().enumerate() {
+            let e = find(s, label);
+            let (at, told) = placed(ax, e.handle).await;
+            assert_eq!(told, below && label != "Quince", "{label}: {at:?}");
+            // One without a place has not moved either.
+            assert_eq!(e.frame, at, "{label}");
+            if told {
+                let down = i as f64 * first.h;
+                assert_eq!(at, Rect::new(first.x, first.y + down, first.w, first.h));
+            }
+        }
+        find(s, "Pear").handle
+    };
+    for below in [true, false] {
+        // Wayland, at 200%.
+        let mut d = Desktop::new();
+        browser(&mut d, 2.0, (0, 0), (1050, 880));
+        open_list(&mut d, 2.0);
+        d.gnome_wayland(&[UNDER, SHOP, (527, if below { 944 } else { 828 }, 72, 97)]);
+        let desk = d.shared();
+        let (ax, _server) = backend(&desk, None);
+        let pear = check(&ax, below, Rect::new(528.0, 945.0, 55.0, 24.0)).await;
+        // The list, and a part of the page.
+        assert_eq!(hit(&ax, 550.0, 850.0).await.is_err(), !below);
+        assert_eq!(hit(&ax, 550.0, 960.0).await.is_err(), below);
+        assert_eq!(hit(&ax, 520.0, 440.0).await, Ok(Some("Go".into())));
+
+        // It can be chosen in any case, and the list is closed then. One
+        // that is closed stays so.
+        ax.perform(pear, ElementOp::Press).await.unwrap();
+        ax.perform(pear, ElementOp::Press).await.unwrap();
+        let select = format!("DoAction {} select", p(22));
+        let open = format!("DoAction {} open", p(20));
+        let log = desk.lock().unwrap().log.clone();
+        assert_eq!(log, [select.clone(), open, select]);
+
+        // X11, also at 100%.
+        for k in [1.0, 2.0] {
+            let mut d = Desktop::new();
+            browser(&mut d, k, (0, 0), (1050, 880));
+            open_list(&mut d, k);
+            let on = |x: f64, y: f64, w: f64, h: f64| Rect::new(x * k, y * k, w * k, h * k);
+            let window = |id, frame, popup| Window {
+                id,
+                pid: Some(4_000_031),
+                frame,
+                outer: frame,
+                shown: true,
+                popup,
+                ..Window::default()
+            };
+            let list = on(60.0, if below { 819.0 } else { 703.0 }, 72.0, 97.0);
+            let windows = vec![
+                window(1, on(0.0, 0.0, 1050.0, 880.0), false),
+                window(2, list, true),
+            ];
+            let screen = Screen {
+                scale: k,
+                ..Screen::with(windows)
+            };
+            let (ax, _server) = backend_on(&d.shared(), None, Some(Arc::new(screen)));
+            check(&ax, below, on(61.0, 820.0, 55.0, 24.0)).await;
+        }
+    }
+}
+
+/// On an X11 screen that is scaled, all but GTK 4 and Chromium's pages count
+/// in units of so many pixels. (Measured with GNOME at 200%.)
+#[tokio::test]
+async fn on_a_scaled_x11_screen_apps_do_not_count_in_pixels() {
+    let window = |id: u32, pid: u32, outer: Rect, shadow: f64| Window {
+        id,
+        pid: Some(pid),
+        frame: Rect::new(
+            outer.x + shadow,
+            outer.y + shadow,
+            outer.w - 2.0 * shadow,
+            outer.h - 2.0 * shadow,
+        ),
+        outer,
+        shown: true,
+        ..Window::default()
+    };
+    let gedit = window(1, 4_000_030, Rect::new(80.0, 18.0, 1904.0, 1598.0), 52.0);
+    let chrome = window(2, 4_000_031, Rect::new(1440.0, 64.0, 1440.0, 1736.0), 0.0);
+    let desk = |front: &str| {
+        let mut d = Desktop::new();
+        d.app(EDITOR, 4_000_030, "gedit");
+        let mut add = |n: u32, parent: &str, node: Node| d.add(EDITOR, &p(n), parent, node);
+        add(
+            1,
+            ROOT_PATH,
+            Node::new(role::FRAME, "Notes").at(40, 9, 952, 799),
+        );
+        let save = Node::new(role::BUTTON, "Save").at(726, 32, 65, 46);
+        add(2, &p(1), save.actions(&["click"]));
+        let secret = Node::new(role::PASSWORD_TEXT, "Password").at(100, 200, 300, 40);
+        add(3, &p(1), secret.text("hunter2").state(state::FOCUSED));
+        browser(&mut d, 2.0, (720, 32), (720, 868));
+        d.node(BROWSER, &p(1))
+            .states
+            .retain(|s| *s != state::ACTIVE);
+        d.node(front, &p(1)).states.push(state::ACTIVE);
+        d.shared()
+    };
+    let on = |windows: &[Window], scale: f64| {
+        Some(Arc::new(Screen {
+            scale,
+            ..Screen::with(windows.to_vec())
+        }) as Arc<dyn Windows>)
+    };
+    let both = [gedit, chrome];
+    let save = Rect::new(1452.0, 64.0, 130.0, 92.0);
+    let secret = Rect::new(200.0, 400.0, 600.0, 80.0);
+    let all = Rect::new(0.0, 0.0, 2880.0, 1800.0);
+
+    let (ax, _server) = backend_on(&desk(EDITOR), None, on(&both, 2.0));
+    // Before any snapshot, too.
+    let field = ax.focused().await.unwrap().unwrap();
+    assert_eq!((field.frame, field.placed), (secret, true));
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    assert_eq!(find(s, "Save").frame, save);
+    assert_eq!(placed(&ax, find(s, "Save").handle).await, (save, true));
+    assert_eq!(hit(&ax, 1500.0, 100.0).await, Ok(Some("Save".into())));
+    // Where the app says that it is.
+    assert_eq!(hit(&ax, 750.0, 50.0).await, Ok(Some("Notes".into())));
+    assert_eq!(ax.secure_fields(all, true).await.unwrap(), [secret]);
+
+    let (ax, _server) = backend_on(&desk(BROWSER), None, on(&both, 2.0));
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    for (label, at) in [
+        ("Go", Rect::new(1520.0, 664.0, 160.0, 60.0)),
+        ("Reload", Rect::new(1620.0, 184.0, 56.0, 56.0)),
+    ] {
+        let e = find(s, label);
+        assert_eq!(e.frame, at);
+        assert_eq!(placed(&ax, e.handle).await, (at, true));
+        let Point { x, y } = at.center();
+        assert_eq!(hit(&ax, x, y).await, Ok(Some(label.into())));
+    }
+
+    // What says something else of its window (as Qt 6.4 does there) is not
+    // where it says: that is not a place to click at, nor all to mask.
+    let mut other = both.clone();
+    other[0].outer.w += 90.0;
+    other[0].frame.w += 90.0;
+    let (ax, _server) = backend_on(&desk(EDITOR), None, on(&other, 2.0));
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let handle = find(s, "Save").handle;
+    assert!(!placed(&ax, handle).await.1);
+    assert_eq!(hit(&ax, 1500.0, 100.0).await, Err(()));
+    assert!(ax.secure_fields(all, true).await.is_err());
+    ax.perform(handle, ElementOp::Press).await.unwrap();
+    // On a screen that is not scaled it is believed.
+    let (ax, _server) = backend_on(&desk(EDITOR), None, on(&other, 1.0));
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let as_told = Rect::new(726.0, 32.0, 65.0, 46.0);
+    assert_eq!(placed(&ax, find(s, "Save").handle).await, (as_told, true));
+    assert_eq!(hit(&ax, 750.0, 50.0).await, Ok(Some("Save".into())));
+}
+
+/// While a menu of GTK 3's menu bar is open on Wayland, no window says that
+/// it is active, and none is told for the menu. What GTK says of places in
+/// it is wrong: it can be pressed, and not clicked.
+#[tokio::test]
+async fn a_window_with_an_open_menu_is_in_front_on_wayland() {
+    let mut d = Desktop::new();
+    d.app(":1.29", 4_000_029, "another");
+    let other = Node::new(role::FRAME, "Other").at(0, 0, 500, 300);
+    d.add(":1.29", &p(1), ROOT_PATH, other);
+    d.app(EDITOR, 4_000_030, "gimp");
+    let mut add = |n: u32, parent: &str, node: Node| d.add(EDITOR, &p(n), parent, node);
+    let frame = Node::new(role::FRAME, "Drawing").at(0, 0, 652, 489);
+    add(1, ROOT_PATH, frame.state(state::ACTIVE));
+    let bar = Node::new(role::MENU_BAR, "").at(26, 60, 600, 25);
+    add(2, &p(1), bar);
+    let title = Node::new(role::MENU, "File").at(26, 60, 40, 25);
+    add(3, &p(2), title.actions(&["click"]));
+    let closed = |n| Node::new(role::MENU_ITEM, n).without(state::SHOWING);
+    let print = closed("Print").at(7, 56, 150, 25).from(0, 25);
+    add(4, &p(3), print.actions(&["click"]));
+    let window = (190, 159, 652, 489);
+    d.gnome_wayland(&[UNDER, window]);
+    let desk = d.shared();
+    let (ax, _server) = backend(&desk, None);
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let file = (Rect::new(216.0, 219.0, 40.0, 25.0), true);
+    assert_eq!(placed(&ax, find(s, "File").handle).await, file);
+    assert!(s.elements.iter().all(|e| e.label != "Print"));
+
+    let open = |active: bool| {
+        let mut d = desk.lock().unwrap();
+        let window = d.node(EDITOR, &p(1));
+        window.states.retain(|s| *s != state::ACTIVE);
+        if active {
+            window.states.push(state::ACTIVE);
+        }
+        let item = d.node(EDITOR, &p(4));
+        item.states.retain(|s| *s != state::SHOWING);
+        item.states.push(state::SHOWING);
+        d.draw(&[UNDER, (190, 159, 652, 489), (209, 238, 164, 114)]);
+    };
+    // Active: as it is for a moment while the menu opens.
+    for active in [false, true] {
+        open(active);
+        assert_eq!(ax.frontmost().await.unwrap().name, "gimp");
+        let s = &ax.snapshot(&visible()).await.unwrap()[0];
+        assert_eq!(s.app.window_title.as_deref(), Some("Drawing"));
+        let print = find(s, "Print").handle;
+        assert!(!placed(&ax, print).await.1, "active: {active}");
+        assert_eq!(hit(&ax, 230.0, 280.0).await, Err(()), "active: {active}");
+        ax.perform(print, ElementOp::Press).await.unwrap();
+        // The title is where it was, whether that is told or not.
+        let (at, told) = placed(&ax, find(s, "File").handle).await;
+        assert_eq!((at.w, told), (40.0, active));
+    }
+    assert_eq!(desk.lock().unwrap().log.len(), 2);
+
+    // Nothing is in front: a window that no app tells of may be.
+    for (n, state) in [(1, state::ACTIVE), (4, state::SHOWING)] {
+        let mut d = desk.lock().unwrap();
+        d.node(EDITOR, &p(n)).states.retain(|s| *s != state);
+    }
+    let err = ax.snapshot(&visible()).await.unwrap_err();
+    assert!(matches!(err, PlatformError::NotFound(_)), "{err:?}");
 }
 
 /// What GTK 4 says of a calendar's views, a file and a button that is down.

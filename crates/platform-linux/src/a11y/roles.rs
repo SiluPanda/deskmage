@@ -103,6 +103,7 @@ pub mod state {
     pub const DEFUNCT: u32 = 6;
     pub const EDITABLE: u32 = 7;
     pub const ENABLED: u32 = 8;
+    pub const EXPANDED: u32 = 10;
     pub const FOCUSABLE: u32 = 11;
     pub const FOCUSED: u32 = 12;
     pub const ICONIFIED: u32 = 15;
@@ -142,6 +143,11 @@ impl States {
 
     pub fn has(self, bit: u32) -> bool {
         bit < 64 && self.0 & (1 << bit) != 0
+    }
+
+    /// These, and `bit`.
+    pub fn with(self, bit: u32) -> States {
+        States(self.0 | (1 << bit))
     }
 
     /// Usable: neither greyed out (toolkits drop ENABLED, SENSITIVE or

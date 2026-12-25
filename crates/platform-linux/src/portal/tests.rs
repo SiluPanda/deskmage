@@ -86,6 +86,7 @@ struct Remote {
     answered: Option<Arc<tokio::sync::Notify>>,
     /// The next session starts with this token.
     next: Mutex<Option<&'static str>>,
+    screens: Screens,
 }
 
 fn session_of(options: &HashMap<String, OwnedVariant>) -> String {
@@ -194,6 +195,16 @@ impl Remote {
             .push(format!("MotionAbsolute {stream} {x} {y}"));
     }
 
+    fn notify_pointer_motion(
+        &self,
+        _session: OwnedObjectPath,
+        _options: HashMap<String, OwnedVariant>,
+        dx: f64,
+        dy: f64,
+    ) {
+        self.log.lock().unwrap().push(format!("Motion {dx} {dy}"));
+    }
+
     fn notify_pointer_button(
         &self,
         _session: OwnedObjectPath,
@@ -207,20 +218,15 @@ impl Remote {
             .push(format!("Button {button:#x} {state}"));
     }
 
-    fn notify_pointer_axis(
+    fn notify_pointer_axis_discrete(
         &self,
         _session: OwnedObjectPath,
-        options: HashMap<String, OwnedVariant>,
-        dx: f64,
-        dy: f64,
+        _options: HashMap<String, OwnedVariant>,
+        axis: u32,
+        steps: i32,
     ) {
-        let finish = options
-            .get("finish")
-            .and_then(|v| bool::try_from(v.clone()).ok());
-        self.log
-            .lock()
-            .unwrap()
-            .push(format!("Axis {dx} {dy} finish={finish:?}"));
+        let step = format!("Wheel {axis} {steps}");
+        self.log.lock().unwrap().push(step);
     }
 }
 
@@ -244,6 +250,37 @@ impl Cast {
             .unwrap()
             .push(format!("SelectSources {types:?}"));
         answer(conn, &options, 0, HashMap::new()).await
+    }
+}
+
+/// GNOME's screens: their corner and scale. `None`: another desktop.
+type Screens = Arc<Mutex<Option<(u32, Vec<(i32, i32, f64)>)>>>;
+
+struct Displays(Screens);
+
+#[zbus::interface(name = "org.gnome.Mutter.DisplayConfig")]
+impl Displays {
+    fn get_current_state(&self) -> fdo::Result<super::Displays> {
+        let screens = self.0.lock().unwrap().clone();
+        let (layout, all) =
+            screens.ok_or_else(|| fdo::Error::ServiceUnknown("no such name".into()))?;
+        let monitor = |i: usize| (format!("DP-{i}"), String::new(), String::new(), "0".into());
+        let mode = (
+            "2880x1800@60".to_string(),
+            2880,
+            1800,
+            60.0,
+            2.0,
+            vec![1.0, 1.5, 2.0],
+            HashMap::from([("is-current".to_string(), owned(Variant::from(true)))]),
+        );
+        let connected = (0..all.len()).map(|i| (monitor(i), vec![mode.clone()], HashMap::new()));
+        let laid_out = all
+            .iter()
+            .enumerate()
+            .map(|(i, &(x, y, scale))| (x, y, scale, 0, i == 0, vec![monitor(i)], HashMap::new()));
+        let about = HashMap::from([("layout-mode".to_string(), owned(Variant::from(layout)))]);
+        Ok((7, connected.collect(), laid_out.collect(), about))
     }
 }
 
@@ -274,8 +311,10 @@ async fn portal_with(
         nothing_allowed: false,
         answered: None,
         next: Mutex::new(None),
+        screens: Arc::default(),
     };
     set(&mut remote);
+    let screens = Displays(remote.screens.clone());
     let l = log.clone();
     let (client, server) = pair(move |b| {
         b.serve_at(
@@ -288,6 +327,7 @@ async fn portal_with(
         .serve_at(PATH, remote)
         .serve_at(PATH, Cast { log: l.clone() })
         .serve_at_fallback(format!("{PATH}/session"), Session { log: l })
+        .serve_at(DISPLAYS_PATH, screens)
     })
     .await;
     (client, server, log)
@@ -327,7 +367,7 @@ async fn a_screenshot_is_read_as_bgra_and_its_file_deleted() {
 #[tokio::test]
 async fn a_remote_desktop_session_places_the_pointer_on_the_right_screen() {
     let (client, _server, log) = portal(PathBuf::new(), 0).await;
-    let s = RemoteSession::start(&client, None, || {}).await.unwrap();
+    let mut s = RemoteSession::start(&client, None, || {}).await.unwrap();
     assert_eq!(s.devices, KEYBOARD | POINTER);
     assert_eq!(s.streams.len(), 2);
     s.move_to(100.0, 200.0).await.unwrap();
@@ -336,12 +376,20 @@ async fn a_remote_desktop_session_places_the_pointer_on_the_right_screen() {
     s.button(BTN_LEFT, false).await.unwrap();
     s.key(0xff0d, true).await.unwrap();
     s.key(0xff0d, false).await.unwrap();
-    s.scroll(0.0, 120.0).await.unwrap();
-    // Off every screen: refused, not sent somewhere else.
-    assert!(matches!(
-        s.move_to(-5.0, 5.0).await,
-        Err(PlatformError::Unsupported(_))
-    ));
+    s.scroll(-1, 3).await.unwrap();
+    // On none that the user chose: refused, not sent somewhere else. The way
+    // to choose again is said.
+    let off = s.move_to(-5.0, 5.0).await;
+    assert!(
+        matches!(&off, Err(PlatformError::Unsupported(m)) if m.ends_with("not shared with deskmage")),
+        "{off:?}"
+    );
+    s.kept = Some("/data/remote-desktop".into());
+    let off = s.move_to(-5.0, 5.0).await;
+    assert!(
+        matches!(&off, Err(PlatformError::Unsupported(m)) if m.contains("delete /data/remote-desktop,")),
+        "{off:?}"
+    );
     s.close().await.unwrap();
     let log = log.lock().unwrap().clone();
     let session_token = log[1].split(' ').nth(1).unwrap().to_string();
@@ -359,10 +407,62 @@ async fn a_remote_desktop_session_places_the_pointer_on_the_right_screen() {
             "Button 0x110 0".into(),
             "Keysym 0xff0d 1".into(),
             "Keysym 0xff0d 0".into(),
-            "Axis 0 120 finish=Some(true)".into(),
+            "Wheel 0 3".into(),
+            "Wheel 1 -1".into(),
             "Close".into(),
         ]
     );
+}
+
+/// GNOME divides the position by the scale, so it is not told one there.
+#[tokio::test]
+async fn on_a_scaled_screen_the_pointer_goes_the_way_from_the_corner() {
+    let screens: Screens = Arc::default();
+    let set = |layout, first| {
+        *screens.lock().unwrap() = Some((layout, vec![(0, 0, first), (1920, 0, 2.0)]));
+    };
+    set(1, 1.0);
+    let theirs = screens.clone();
+    let (client, _server, log) = portal_with(PathBuf::new(), 0, move |r| r.screens = theirs).await;
+    let take = || std::mem::take(&mut *log.lock().unwrap());
+    let s = RemoteSession::start(&client, None, || {}).await.unwrap();
+    take();
+    // The first one is not scaled.
+    s.move_to(100.0, 200.0).await.unwrap();
+    assert_eq!(take(), ["MotionAbsolute 42 100 200"]);
+    // The other is. A click does not move with the button down, and a drag
+    // goes straight on.
+    s.move_to(2000.0, 10.5).await.unwrap();
+    s.button(BTN_LEFT, true).await.unwrap();
+    s.move_to(2000.0, 10.5).await.unwrap();
+    s.button(BTN_LEFT, false).await.unwrap();
+    let there = ["MotionAbsolute 43 1 1", "Motion 79.5 10"];
+    let click = [there[0], there[1], "Button 0x110 1", "Button 0x110 0"];
+    assert_eq!(take(), click);
+    s.move_to(2000.0, 10.5).await.unwrap();
+    s.button(BTN_LEFT, true).await.unwrap();
+    s.move_to(2100.0, 50.0).await.unwrap();
+    s.move_to(2110.0, 50.0).await.unwrap();
+    s.button(BTN_LEFT, false).await.unwrap();
+    let drag = ["Motion 100 39.5", "Motion 10 0"];
+    let drag = [click[0], click[1], click[2], drag[0], drag[1], click[3]];
+    assert_eq!(take(), drag);
+
+    // Another scale: what is known of the screens is not right any more.
+    set(1, 1.5);
+    let changed = s.move_to(100.0, 200.0).await;
+    assert!(
+        matches!(&changed, Err(PlatformError::Unsupported(m)) if m.contains("changed")),
+        "{changed:?}"
+    );
+    assert_eq!(take(), [""; 0]);
+
+    // Laid out in pixels, there is nothing to divide by.
+    set(PHYSICAL, 1.0);
+    let s = RemoteSession::start(&client, None, || {}).await.unwrap();
+    take();
+    s.move_to(2000.0, 10.5).await.unwrap();
+    assert_eq!(take(), ["MotionAbsolute 43 80 10.5"]);
 }
 
 #[tokio::test]

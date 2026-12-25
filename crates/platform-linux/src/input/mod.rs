@@ -22,7 +22,7 @@ use deskmage_core::platform::{
 };
 
 use crate::dbus::{BusThread, from_zbus};
-use crate::keys::{char_keysym, key_keysym};
+use crate::keys::{char_keysym, key_keysym, wheel_clicks};
 use crate::portal::{self, Remembered, RemoteSession};
 
 pub use x11::X11Input;
@@ -133,7 +133,7 @@ impl PortalInput {
     ) -> PlatformResult<Self> {
         let bus = BusThread::start("deskmage-portal")?;
         let restore = remembered.as_ref().and_then(Remembered::read);
-        let session = bus.block(async {
+        let mut session = bus.block(async {
             let conn = zbus::Connection::session()
                 .await
                 .map_err(|e| from_zbus(e, "the session bus"))?;
@@ -142,6 +142,7 @@ impl PortalInput {
         if let Some(r) = remembered {
             // Failing that, the desktop asks again next time.
             let _ = r.keep(session.restore.as_deref());
+            session.kept = Some(r.path().into());
         }
         Ok(Self::over(bus, session, scope, active))
     }
@@ -232,7 +233,8 @@ impl PlatformInput for PortalInput {
         let s = self.session.clone();
         self.bus.block(async move {
             s.move_to(at.x, at.y).await?;
-            s.scroll(f64::from(dx), f64::from(dy)).await
+            let clicks = |by: i32| wheel_clicks(by).cast_signed() * by.signum();
+            s.scroll(clicks(dx), clicks(dy)).await
         })?;
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
         Ok(())
@@ -415,7 +417,7 @@ mod tests {
                 "Keysym 0xff0d 0",
                 "Keysym 0xff1b 1",
                 "MotionAbsolute 42 10 10",
-                "Axis 0 -100 finish=Some(true)",
+                "Wheel 0 -2",
             ]
         );
         // Another app is active: nothing is typed.

@@ -90,6 +90,13 @@ pub struct SimConfig {
     /// The apps focus nothing when asked, like those made with GTK 4. A
     /// click does.
     pub focuses_nothing: bool,
+    /// Nothing can be asked to press itself, like the rows of a list in
+    /// GTK 4. A click does it.
+    pub presses_nothing: bool,
+    /// The desktop does not tell where windows are, as on Wayland: elements
+    /// tell their places in the window, and nobody can say what is at a
+    /// place of the screen.
+    pub hides_places: bool,
     pub screen: Rect,
     /// Analysis frame width in pixels (height follows the aspect ratio).
     pub frame_width: u32,
@@ -108,6 +115,8 @@ impl Default for SimConfig {
             busy_banner: false,
             closed_menus: false,
             focuses_nothing: false,
+            presses_nothing: false,
+            hides_places: false,
             screen: Rect::new(0.0, 0.0, 1470.0, 956.0),
             frame_width: 256,
         }
@@ -705,6 +714,7 @@ impl SimDesktop {
             label: e.label.clone(),
             value: if e.secure { None } else { e.value.clone() },
             frame: e.frame,
+            placed: true,
             enabled: e.enabled,
             focused: w.focus == Some(id),
             secure: e.secure,
@@ -715,6 +725,24 @@ impl SimDesktop {
             handle: NativeHandle(e.id),
             app: Self::app_ctx(&w.model, e.pid),
         })
+    }
+
+    /// The same, as this desktop tells it.
+    fn told(&self, w: &World, id: u64) -> Option<LiveElement> {
+        let mut l = Self::live(w, id)?;
+        if self.cfg.hides_places {
+            l.frame = Self::in_window(l.frame, l.app.pid);
+            l.placed = false;
+        }
+        Some(l)
+    }
+
+    fn in_window(f: Rect, pid: Option<i32>) -> Rect {
+        let window = match pid {
+            Some(TERM_PID) => TERM_WINDOW,
+            _ => NOTES_WINDOW,
+        };
+        Rect::new(f.x - window.x, f.y - window.y, f.w, f.h)
     }
 
     fn hit(w: &World, p: Point) -> Option<u64> {
@@ -1264,7 +1292,10 @@ impl PlatformAccessibility for SimDesktop {
                     role: e.role.clone(),
                     label: e.label.clone(),
                     value: e.value.clone(),
-                    frame: e.frame,
+                    frame: match self.cfg.hides_places {
+                        true => Self::in_window(e.frame, Some(pid)),
+                        false => e.frame,
+                    },
                     enabled: e.enabled,
                     focused: w.focus == Some(e.id),
                     selected: false,
@@ -1291,7 +1322,8 @@ impl PlatformAccessibility for SimDesktop {
     fn read_live(&self, handle: NativeHandle) -> PlatformFuture<'_, LiveElement> {
         Box::pin(async move {
             self.delay(self.cfg.ax_call).await;
-            Self::live(&self.w(), handle.0).ok_or(PlatformError::ElementGone)
+            self.told(&self.w(), handle.0)
+                .ok_or(PlatformError::ElementGone)
         })
     }
 
@@ -1305,6 +1337,9 @@ impl PlatformAccessibility for SimDesktop {
                     return Err(PlatformError::ElementGone);
                 }
                 match op {
+                    ElementOp::Press | ElementOp::Open if self.cfg.presses_nothing => {
+                        return Err(PlatformError::unsupported("this app presses nothing"));
+                    }
                     // Opening a note is selecting it.
                     ElementOp::Press | ElementOp::Open => self.press_locked(&mut w, id)?,
                     ElementOp::ShowMenu => {
@@ -1352,7 +1387,7 @@ impl PlatformAccessibility for SimDesktop {
         Box::pin(async move {
             self.delay(self.cfg.ax_call).await;
             let w = self.w();
-            Ok(Self::focused_in(&w, KeyDest::Hid).and_then(|f| Self::live(&w, f)))
+            Ok(Self::focused_in(&w, KeyDest::Hid).and_then(|f| self.told(&w, f)))
         })
     }
 
@@ -1360,8 +1395,15 @@ impl PlatformAccessibility for SimDesktop {
         Box::pin(async move {
             self.delay(self.cfg.ax_call).await;
             let w = self.w();
+            if self.cfg.hides_places {
+                return Err(PlatformError::Blind);
+            }
             Ok(Self::hit(&w, at).and_then(|id| Self::live(&w, id)))
         })
+    }
+
+    fn sees_places(&self) -> PlatformFuture<'_, bool> {
+        Box::pin(async { Ok(!self.cfg.hides_places) })
     }
 
     fn frontmost(&self) -> PlatformFuture<'_, AppContext> {
