@@ -272,6 +272,15 @@ impl Role {
         )
     }
 
+    /// Lists and what is in them: all there is, there, are things and no
+    /// text.
+    pub fn is_of_a_list(&self) -> bool {
+        matches!(
+            self,
+            Role::List | Role::Table | Role::Row | Role::Cell | Role::Image
+        )
+    }
+
     /// Roles a person acts on (rather than reads): activatable controls,
     /// text inputs, sliders, and the rows and cells of lists and tables.
     pub fn is_interactive(&self) -> bool {

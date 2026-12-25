@@ -843,7 +843,7 @@ fn key_rules() {
     assert_eq!(
         key(
             &app("com.apple.TextEdit"),
-            None,
+            Some(ElementInfo::new(Role::TextArea, "")),
             "cmd+Delete",
             TerminalLine::Unknown
         )
@@ -1110,6 +1110,112 @@ fn a_letter_in_an_open_menu_may_pick_anything() {
     for combo in ["Down", "Escape"] {
         assert_eq!(on(Role::MenuItem, &key(combo)).tier, RiskTier::Green);
     }
+}
+
+/// Delete in a list deletes a file, a message or a reminder, as the button
+/// of that name does, which asks.
+#[test]
+fn the_delete_key_asks_unless_it_takes_away_text() {
+    use RiskTier::{Red, Yellow};
+    let on = |bundle: &str, role: Option<Role>, combo: &str| {
+        let has = role.map(|r| ElementInfo::new(r, "Groceries"));
+        key(&app(bundle), has, combo, TerminalLine::Unknown)
+    };
+    let lists = [
+        ("org.gnome.Nautilus", Role::Cell),
+        ("explorer.exe", Role::Row),
+        ("com.apple.mail", Role::Table),
+        ("com.apple.reminders", Role::Row),
+        ("com.apple.iCal", Role::Group),
+        ("com.example.app", Role::WebArea),
+    ];
+    for (bundle, role) in lists {
+        for combo in ["Delete", "ForwardDelete", "shift+ForwardDelete"] {
+            let v = on(bundle, Some(role.clone()), combo);
+            assert_eq!(v.tier, Red, "{combo} in {bundle}: {v:?}");
+            assert_eq!(v.explain(), "This deletes something.");
+        }
+        assert_eq!(on(bundle, None, "Delete").tier, Red, "{bundle}");
+        for text in [Role::TextField, Role::TextArea, Role::SearchField] {
+            let v = on(bundle, Some(text), "Delete");
+            assert_eq!(v.tier, Yellow, "{bundle}: {v:?}");
+        }
+    }
+    // A paragraph of an editor, a terminal's line, a digit.
+    assert_eq!(on("soffice", Some(Role::StaticText), "Delete").tier, Yellow);
+    assert_eq!(on("gnome-terminal-server", None, "Delete").tier, Yellow);
+    for has in [None, Some(Role::Button)] {
+        assert_eq!(on("com.apple.calculator", has, "Delete").tier, Yellow);
+    }
+    // Ctrl+D is the same key to some, and a bookmark to others.
+    for combo in ["ctrl+d", "cmd+d"] {
+        assert_eq!(on("explorer.exe", Some(Role::Row), combo).tier, Red);
+        assert_eq!(
+            on("explorer.exe", Some(Role::TextField), combo).tier,
+            Yellow
+        );
+        assert_eq!(on("firefox", Some(Role::Row), combo).tier, Yellow);
+    }
+}
+
+/// Text that is typed must not do what a key would be asked about.
+#[test]
+fn typed_text_does_not_press_or_delete_unasked() {
+    use RiskTier::{Red, Yellow};
+    let typed = |app: &AppContext, has: Option<Role>, text: &str, clear_first: bool| {
+        let a = Action::Type {
+            text: text.into(),
+            clear_first,
+            target: None,
+        };
+        let has = has.map(|r| ElementInfo::new(r, "Name"));
+        let c = ctx(&a, app, None, has.as_ref(), &TerminalLine::Unknown);
+        Firewall::default().classify(&c)
+    };
+    let mail = app("com.apple.mail");
+    let notes = app("com.apple.Notes");
+    let page = web("https://example.com/form");
+    // What a field had goes first. In a list that is all there is.
+    for has in [None, Some(Role::Table), Some(Role::Row), Some(Role::Group)] {
+        let v = typed(&mail, has.clone(), "hello", true);
+        assert_eq!(v.tier, Red, "{has:?}: {v:?}");
+        assert_eq!(typed(&mail, has, "hello", false).tier, Yellow);
+    }
+    assert_eq!(
+        typed(&mail, Some(Role::SearchField), "hello", true).tier,
+        Yellow
+    );
+    let calc = app("org.gnome.Calculator");
+    assert_eq!(typed(&calc, None, "12+30", true).tier, Yellow);
+    // Control codes and a Mac's function keys are keys to an app.
+    for code in ["\u{7f}", "\u{8}", "\u{3}", "\u{1b}", "\u{f728}"] {
+        let v = typed(&mail, Some(Role::TextField), &format!("a{code}b"), false);
+        assert_eq!(v.tier, Red, "{code:?}: {v:?}");
+        assert_eq!(
+            v.explain(),
+            "The text has a character in it that works like a key."
+        );
+    }
+    let fine = "a – b\u{a0}“c” 😀 e\u{301} \u{f8ff}";
+    assert_eq!(
+        typed(&mail, Some(Role::TextField), fine, false).tier,
+        Yellow
+    );
+    // After a Tab the keys go to something else.
+    for text in ["Sam\t ", "Sam\tLee\t\n", "Sam\tNew York"] {
+        let v = typed(&page, Some(Role::TextField), text, false);
+        assert_eq!(v.tier, Red, "{text:?}: {v:?}");
+        assert_eq!(v.explain(), "After its Tab, this text can press a button.");
+        assert_eq!(typed(&page, Some(Role::TextArea), text, false).tier, Red);
+        assert_eq!(
+            typed(&notes, Some(Role::TextArea), text, false).tier,
+            Yellow
+        );
+    }
+    assert_eq!(
+        typed(&page, Some(Role::TextField), "Sam\tLee", false).tier,
+        Yellow
+    );
 }
 
 #[test]

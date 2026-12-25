@@ -263,7 +263,7 @@ pub enum StepError {
         name: String,
         installed: Vec<String>,
     },
-    /// Words were to be typed into a control that is only pressed.
+    /// Text was to be typed, and what has the focus is no text field.
     #[error("the {role} {label:?} takes no text: put the focus in a text field first")]
     NoTextField { role: String, label: String },
 }
@@ -1393,8 +1393,8 @@ impl Engine {
     /// The element that gets the keys of `action`. The step before may
     /// still be moving the focus, so this waits a little, on events, for it
     /// to reach the field that was clicked, or to leave a button if there
-    /// are words to type. The field that was clicked stands in where the
-    /// app does not tell the focus.
+    /// are words to type, or a list if it is cleared first. The field that
+    /// was clicked stands in where the app does not tell the focus.
     async fn focus_for(
         &self,
         run: &Run,
@@ -1404,7 +1404,7 @@ impl Engine {
         use tokio::sync::broadcast::error::RecvError;
         let arrived = |f: Option<&LiveElement>| match &run.clicked {
             Some((at, _)) => f.is_some_and(|l| l.role.is_text_input() && l.frame.contains(*at)),
-            None => !f.is_some_and(|l| loses_words(action, l)),
+            None => !f.is_some_and(|l| is_no_field_for(action, l)),
         };
         // Subscribe before looking: a move between the two is seen.
         let mut rx = self.router.bus().subscribe();
@@ -4382,7 +4382,7 @@ impl Engine {
             .as_ref()
             .and_then(|t| t.live.as_ref())
             .or(focused.as_ref());
-        if let Some(l) = line_field.filter(|l| loses_words(action, l)) {
+        if let Some(l) = line_field.filter(|l| is_no_field_for(action, l)) {
             let e = StepError::NoTextField {
                 role: l.role.as_str().replace('_', " "),
                 label: l.label.clone(),
@@ -5042,11 +5042,19 @@ const TOOLTIP_LOOK: Duration = Duration::from_millis(10);
 /// How long the focus may take to move after a click.
 const FOCUS_MOVES_WITHIN: Duration = Duration::from_millis(400);
 
-/// Words typed into a control that is only pressed: they are lost, and may
-/// press it. Digits and signs may be for its window (a calculator).
-fn loses_words(action: &Action, control: &LiveElement) -> bool {
-    let words = |t: &str| t.chars().any(|c| c.is_alphabetic() || c.is_whitespace());
-    control.role.takes_no_text() && matches!(action, Action::Type { text, .. } if words(text))
+/// Is `action` text for a field, and `control`, which has the focus, none?
+/// Words typed into what is only pressed are lost, and may press it. (Digits
+/// and signs may be for its window: a calculator.) To clear a list first is
+/// to delete all that is in it.
+fn is_no_field_for(action: &Action, control: &LiveElement) -> bool {
+    let Action::Type {
+        text, clear_first, ..
+    } = action
+    else {
+        return false;
+    };
+    let words = text.chars().any(|c| c.is_alphabetic() || c.is_whitespace());
+    words && control.role.takes_no_text() || *clear_first && control.role.is_of_a_list()
 }
 
 /// The text field that a click with the pointer goes to, and where.
@@ -5114,14 +5122,22 @@ fn describe_about(
         Action::Click { .. } | Action::Press { .. } | Action::FocusOrClick { .. } => {
             format!("Click {what}")
         }
-        Action::Type { text, .. } => match text.trim_end_matches(['\n', '\r']) {
-            "" if !text.is_empty() => "Press Return".into(),
-            line if line.len() < text.len() => {
-                // Short enough for the card to show the rest of it too.
-                format!("Type {:?} and press Return", truncate(line, 44))
+        Action::Type {
+            text, clear_first, ..
+        } => {
+            // Short enough for the card to show the rest of it too.
+            let (types, less) = match clear_first {
+                true => ("Delete what is there and type", 24),
+                false => ("Type", 0),
+            };
+            match text.trim_end_matches(['\n', '\r']) {
+                "" if !text.is_empty() && !clear_first => "Press Return".into(),
+                line if line.len() < text.len() => {
+                    format!("{types} {:?} and press Return", truncate(line, 44 - less))
+                }
+                line => format!("{types} {:?}", truncate(line, 60 - less)),
             }
-            line => format!("Type {:?}", truncate(line, 60)),
-        },
+        }
         Action::SetValue { value, .. } => format!("Set {what} to {:?}", truncate(value, 60)),
         Action::Key { combo, .. } => format!("Press {combo}"),
         Action::Drag { .. } => format!("Drag {what}"),
@@ -7362,6 +7378,13 @@ mod page_backend_tests {
         done: Mutex<Vec<(u64, ElementOp)>>,
     }
 
+    impl Refocusing {
+        /// The fields that were written to, in turn.
+        fn written(&self) -> Vec<u64> {
+            self.done.lock().unwrap().iter().map(|d| d.0).collect()
+        }
+    }
+
     impl PlatformAccessibility for Refocusing {
         fn name(&self) -> &'static str {
             "refocusing"
@@ -7426,7 +7449,20 @@ mod page_backend_tests {
         button: Option<&str>,
         action: Action,
     ) -> (BatchResult, Vec<u64>, Vec<Posted>) {
-        let field = |(id, role): (u64, Role)| LiveElement {
+        let (e, desk, input) = refocusing(focus, button);
+        let batch = Batch {
+            id: None,
+            mode: ExecMode::Background,
+            actions: vec![action],
+        };
+        let res = e.run_batch(batch, None, None).await;
+        assert_eq!(res.steps.len(), 1, "{:?}", res.steps);
+        (res, desk.written(), input.posted())
+    }
+
+    /// What has the focus: `id`, a `role`.
+    fn holder((id, role): (u64, Role)) -> LiveElement {
+        LiveElement {
             secure: role == Role::SecureTextField,
             label: role.as_str().into(),
             role,
@@ -7441,13 +7477,20 @@ mod page_backend_tests {
             identity: id,
             handle: NativeHandle(id),
             app: app("Notes", 7),
-        };
+        }
+    }
+
+    /// An engine for a [`Refocusing`] app.
+    fn refocusing(
+        focus: Vec<(u64, Role)>,
+        button: Option<&str>,
+    ) -> (Arc<Engine>, Arc<Refocusing>, Arc<RecordingInput>) {
         let button = button.map(|label| LiveElement {
             label: label.into(),
-            ..field((9, Role::Button))
+            ..holder((9, Role::Button))
         });
         let desk = Arc::new(Refocusing {
-            focus: Mutex::new(focus.into_iter().map(field).collect()),
+            focus: Mutex::new(focus.into_iter().map(holder).collect()),
             button,
             done: Mutex::default(),
         });
@@ -7467,15 +7510,7 @@ mod page_backend_tests {
             firewall: Firewall::default(),
             config: EngineConfig::default(),
         });
-        let batch = Batch {
-            id: None,
-            mode: ExecMode::Background,
-            actions: vec![action],
-        };
-        let res = e.run_batch(batch, None, None).await;
-        assert_eq!(res.steps.len(), 1, "{:?}", res.steps);
-        let done = desk.done.lock().unwrap().iter().map(|d| d.0).collect();
-        (res, done, input.posted())
+        (e, desk, input)
     }
 
     #[tokio::test]
@@ -7551,6 +7586,59 @@ mod page_backend_tests {
         assert_eq!(status, BatchStatus::Completed);
     }
 
+    /// "All" in a list are its things, and Delete is for them then.
+    #[tokio::test]
+    async fn only_a_field_is_cleared() {
+        let type_over = Action::Type {
+            text: "Summer".into(),
+            clear_first: true,
+            target: None,
+        };
+        for role in [Role::List, Role::Table, Role::Row, Role::Cell, Role::Image] {
+            let on = vec![(3, role)];
+            let (res, done, posted) = act_while_focus_moves(on, None, type_over.clone()).await;
+            let BatchStatus::Diverged { step: 0, error } = res.status else {
+                panic!("{:?}", res.status)
+            };
+            assert_eq!(error.kind(), "no_text_field");
+            assert!(done.is_empty() && posted.is_empty(), "{done:?} {posted:?}");
+        }
+        // What it is cannot be told: a person says whether.
+        let on = vec![(3, Role::Group)];
+        let (res, done, posted) = act_while_focus_moves(on, None, type_over.clone()).await;
+        assert_eq!(res.status, BatchStatus::Denied { step: 0 });
+        assert!(done.is_empty() && posted.is_empty(), "{done:?} {posted:?}");
+        // The step before opens a box to type the new name in, which is not
+        // there at once.
+        let rename = Action::Key {
+            combo: "F2".parse().unwrap(),
+            target: None,
+        };
+        let (e, desk, input) = refocusing(vec![(3, Role::Cell)], None);
+        let batch = Batch {
+            id: None,
+            mode: ExecMode::Background,
+            actions: vec![rename, type_over],
+        };
+        let running = tokio::spawn({
+            let e = e.clone();
+            async move { e.run_batch(batch, None, None).await }
+        });
+        while input.posted().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        *desk.focus.lock().unwrap() = [holder((4, Role::TextField))].into();
+        e.router().ax_notification(
+            ElementSource::Ax,
+            crate::events::AxNotification::FocusedElementChanged,
+            None,
+            Some(7),
+        );
+        let res = running.await.unwrap();
+        assert!(res.is_completed(), "{:?}", res.status);
+        assert_eq!(desk.written(), [4, 4], "cleared, and written to");
+    }
+
     #[test]
     fn the_card_says_that_return_is_pressed() {
         let says = |text: &str| {
@@ -7569,9 +7657,22 @@ mod page_backend_tests {
         assert_eq!(says("\n"), "Press Return in Mail");
         assert_eq!(says(""), "Type \"\" in Mail");
         // A long text leaves room for what the answer depends on.
-        let long = says(&format!("{}\n", "Thanks, see you there. ".repeat(9)));
+        let text = format!("{}\n", "Thanks, see you there. ".repeat(9));
+        let long = says(&text);
         assert!(long.ends_with("…\" and press Return in Mail"), "{long}");
         assert!(long.chars().count() <= 80, "{long}");
+        let over = |text: &str| {
+            let action = Action::Type {
+                text: text.into(),
+                clear_first: true,
+                target: None,
+            };
+            describe(&action, None, &app("Mail", 7))
+        };
+        assert_eq!(over("Hi"), "Delete what is there and type \"Hi\" in Mail");
+        let long = over(&text);
+        assert!(long.ends_with("…\" and press Return in Mail"), "{long}");
+        assert!(long.chars().count() <= 82, "{long}");
     }
 
     #[tokio::test]

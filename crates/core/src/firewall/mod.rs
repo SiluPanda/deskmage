@@ -386,6 +386,21 @@ fn picks_from_menu(focused: Option<&ElementInfo>, v: &mut Verdict) {
     }
 }
 
+/// Whether the Delete keys take away text here, or a digit. Anywhere else
+/// they delete what is selected: a file, a message, an appointment. (To
+/// some editors a paragraph is plain text, also when the caret is in it.)
+fn takes_away_text(focused: Option<&ElementInfo>, cats: &AppCategories) -> bool {
+    let text = |f: &ElementInfo| f.role.is_text_input() || f.role == Role::StaticText;
+    cats.terminal || cats.calculator || focused.is_some_and(text)
+}
+
+/// A character of typed text that apps take for a key: Backspace, Enter or
+/// Escape by their control codes, and on a Mac the keys without a character
+/// of their own (from U+F700).
+fn acts_as_key(c: char) -> bool {
+    (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) || ('\u{f700}'..='\u{f7ff}').contains(&c)
+}
+
 /// Whether `combo` may be the access key of some control: the systems and
 /// pages that have them press the control at once, and do not say which
 /// letter is whose.
@@ -630,6 +645,8 @@ pub const FILE_MANAGER_APPS: &[&str] = &[
     "caja",
     "explorer.exe",
 ];
+/// Ctrl+D deletes what is selected in these.
+const CTRL_D_DELETES_APPS: &[&str] = &["explorer.exe", "outlook.exe", "olk.exe"];
 /// To-do lists, calendars, notes and text editors (and file managers):
 /// nothing can be bought in them, and a row is called what a person called
 /// it. "Buy milk" there is a thing to do, not a purchase.
@@ -1375,7 +1392,33 @@ impl Firewall {
                 None => v.add(RiskTier::Yellow, "terminal_typing", "text without newline"),
             }
         }
-        if matches!(ctx.action, Action::Type { .. }) {
+        if let Action::Type { clear_first, .. } = ctx.action {
+            if *clear_first && !takes_away_text(field, cats) {
+                v.add(
+                    RiskTier::Red,
+                    "delete_data",
+                    "all that is there, and no text field has the focus",
+                );
+            }
+            if !cats.terminal
+                && let Some(c) = text.chars().find(|c| acts_as_key(*c))
+            {
+                v.add(
+                    RiskTier::Red,
+                    "control_char",
+                    format!("U+{:04X}", u32::from(c)),
+                );
+            }
+            // Only in a text of several lines a Tab is a character, and not
+            // in a page's.
+            let holds_tabs = cats.terminal
+                || ctx.app.url.is_none() && field.is_some_and(|f| f.role == Role::TextArea);
+            if !holds_tabs
+                && let Some((_, next)) = text.split_once('\t')
+                && next.contains([' ', '\n', '\r'])
+            {
+                v.add(RiskTier::Red, "press_after_tab", "");
+            }
             // The control that has the focus gets these as keys.
             let returns = presses_return(ctx.action);
             if returns || text.contains(' ') {
@@ -1497,6 +1540,18 @@ impl Firewall {
                 if cats.file_manager && m.contains(Modifier::Command) =>
             {
                 v.add(RiskTier::Red, "delete_data", format!("{combo} in Finder"));
+            }
+            Key::Named(NamedKey::Delete | NamedKey::ForwardDelete)
+                if !takes_away_text(focused, cats) =>
+            {
+                v.add(RiskTier::Red, "delete_data", combo.to_string());
+            }
+            Key::Char('d')
+                if (only(&[Modifier::Command]) || only(&[Modifier::Control]))
+                    && bundle_in(ctx.app, CTRL_D_DELETES_APPS)
+                    && !takes_away_text(focused, cats) =>
+            {
+                v.add(RiskTier::Red, "delete_data", combo.to_string());
             }
             Key::Char('d')
                 if only(&[Modifier::Command, Modifier::Shift])
