@@ -828,6 +828,11 @@ pub fn is_calculator(app: &AppContext) -> bool {
     bundle_in(app, CALCULATOR_APPS)
 }
 
+/// Does this app show the folders and files of this computer?
+pub fn is_file_manager(app: &AppContext) -> bool {
+    bundle_in(app, FILE_MANAGER_APPS)
+}
+
 fn bundle_in(app: &AppContext, list: &[&str]) -> bool {
     app.bundle_id
         .as_deref()
@@ -953,8 +958,8 @@ impl AppCategories {
             security_prompt: bundle_in(app, SECURITY_PROMPT_APPS),
             credential_store: bundle_in(app, CREDENTIAL_STORE_APPS),
             finance: false,
-            file_manager: bundle_in(app, FILE_MANAGER_APPS),
-            own_words: bundle_in(app, OWN_WORDS_APPS) || bundle_in(app, FILE_MANAGER_APPS),
+            file_manager: is_file_manager(app),
+            own_words: bundle_in(app, OWN_WORDS_APPS) || is_file_manager(app),
             calculator: is_calculator(app),
         };
         if let Some((host, path)) = app.url.as_deref().and_then(url_parts) {

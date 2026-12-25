@@ -82,6 +82,25 @@ fn snapshot(text: &str) -> Snapshot {
     }
 }
 
+fn element(role: Role, label: &str) -> deskmage_core::snapshot::Element {
+    use deskmage_core::geometry::Rect;
+    use deskmage_core::snapshot::{Element, ElementSource};
+    Element {
+        token: ElementToken::new(7, 0),
+        source: ElementSource::Ax,
+        identity: 0,
+        role,
+        label: label.into(),
+        value: None,
+        frame: Rect::new(0.0, 0.0, 10.0, 10.0),
+        enabled: true,
+        focused: false,
+        selected: false,
+        secure: false,
+        parent: None,
+    }
+}
+
 #[test]
 fn the_done_question_shows_the_goal_the_claim_and_the_screen() {
     let q = done_question("find my Q4 note", "it is open", &snapshot("Q4 numbers"));
@@ -239,6 +258,95 @@ fn a_cut_off_reply_keeps_exactly_what_was_taken() {
     assert!(r.text.starts_with("Searching.\n"));
     assert_eq!(parse_plan(&r.text).unwrap(), actions);
     assert!(r.native.is_none());
+}
+
+#[test]
+fn the_way_leads_to_the_folder_that_a_new_one_goes_into() {
+    for (request, place) in [
+        (
+            "Make a new folder called Trip in Documents",
+            Some("Documents"),
+        ),
+        (
+            "please create a folder in my downloads folder named X",
+            Some("Downloads"),
+        ),
+        ("New folder Taxes on the desktop.", Some("Desktop")),
+        (
+            "make a folder called Made in China in Pictures and open it",
+            Some("Pictures"),
+        ),
+        ("make a new folder called Trip", None),
+        ("make a folder called Trip in Projects", None),
+        ("rename draft.txt in Documents to plan.txt", None),
+        (
+            "write a note and save it in the folder Trip in Documents",
+            None,
+        ),
+        ("open Documents", None),
+        ("folder", None),
+    ] {
+        assert_eq!(new_folder_in(request), place, "{request}");
+    }
+
+    let finder = |title: &str, items: &[(Role, &str)]| {
+        let mut s = snapshot(title);
+        s.apps[0].1.bundle_id = Some("com.apple.finder".into());
+        s.elements = items.iter().map(|(r, l)| element(r.clone(), l)).collect();
+        s
+    };
+    let step = |label: &str, failed| Did::Step {
+        action: Box::new(Action::Press {
+            target: Target {
+                label: Some(label.into()),
+                ..Target::default()
+            },
+        }),
+        failed,
+        idle: false,
+    };
+    let trip = "make a new folder called Trip in Documents";
+    let taxes = "make a new folder called Taxes on the desktop";
+    let rows = [
+        (Role::Image, "Documents"),
+        (Role::Row, "Documents old"),
+        (Role::Row, "Documents"),
+        (Role::MenuItem, "Desktop"),
+    ];
+    let home = finder("anna", &rows);
+    let to = |place: &str| Some(format!("Press “{place}”."));
+    assert_eq!(way_there(trip, &[], Some(&home)), to("Documents"));
+    assert_eq!(way_there(taxes, &[], Some(&home)), to("Desktop"));
+    // It is there, or has been.
+    assert_eq!(way_there(taxes, &[], Some(&finder("", &rows))), None);
+    assert_eq!(
+        way_there(trip, &[], Some(&finder("", &rows))),
+        to("Documents")
+    );
+    let there = finder("Documents", &rows);
+    assert_eq!(way_there(trip, &[], Some(&there)), None);
+    assert_eq!(
+        way_there(trip, &[step("Documents", None)], Some(&home)),
+        None
+    );
+    let failed = step("Documents", Some(StepError::NotFound("Documents".into())));
+    assert_eq!(way_there(trip, &[failed], Some(&home)), to("Documents"));
+    // Windows says more in its names.
+    let mut explorer = finder("Home - File Explorer", &[(Role::Row, "Documents (pinned)")]);
+    explorer.apps[0].1.bundle_id = Some("explorer.exe".into());
+    assert_eq!(
+        way_there(trip, &[], Some(&explorer)),
+        to("Documents (pinned)")
+    );
+    explorer.apps[0].1.window_title = Some("Documents - File Explorer".into());
+    assert_eq!(way_there(trip, &[], Some(&explorer)), None);
+    // Nothing leads there, or this is another app.
+    let bare = finder("anna", &rows[..2]);
+    assert_eq!(way_there(trip, &[], Some(&bare)), None);
+    let mut other = home;
+    other.apps[0].1.bundle_id = Some("com.apple.TextEdit".into());
+    assert_eq!(way_there(trip, &[], Some(&other)), None);
+    assert_eq!(way_there(trip, &[], None), None);
 }
 
 #[test]

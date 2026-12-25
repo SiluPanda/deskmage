@@ -106,6 +106,8 @@ All notable changes to `deskmage` are documented in this file.
   and after the second one on an icon or in a list, the model is told to double-click.
 - An app is named to small models as this computer names it. Asked for "To Do", the desktop may
   open "Endeavour", and a small model then opened "To Do" again and again.
+- Asked for a new folder "in Documents" while the file manager shows another one, a small model is
+  told the way there. On macOS 15 and 27 it made the folder where it was, and said that it was done.
 - A key right after a field was filled in goes to that field. Filling in moves no cursor, so
   Return could go to the list around the field instead.
 - It understands models that were not trained on its steps better: `click 7`,

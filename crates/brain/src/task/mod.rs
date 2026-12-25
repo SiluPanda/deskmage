@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use deskmage_core::action::{Action, Batch, ExecMode, MAX_BATCH_LEN, MouseButton, Target};
 use deskmage_core::decide::{Choice, DecisionGate, Question, QuestionKind};
-use deskmage_core::firewall::{is_terminal, names_terminal};
+use deskmage_core::firewall::{is_file_manager, is_terminal, names_terminal};
 use deskmage_core::playbook::{
     Args, Drift, Playbook, PlaybookStore, Recorder, Replay, ReplayOutcome, replay, slug_of,
 };
@@ -656,7 +656,9 @@ impl<'a> Task<'a> {
                     today: today.clone(),
                     apps: self.engine.open_apps().await,
                     did: did.clone(),
-                    hint: hint.take(),
+                    hint: hint
+                        .take()
+                        .or_else(|| way_there(request, &did, shown.as_deref())),
                     screen: shown.clone(),
                 }),
             };
@@ -1689,21 +1691,29 @@ fn attempt_line(turn: u32, a: &Action, outcome: Option<String>) -> String {
     )
 }
 
+/// What a step presses, once or twice.
+fn pressed(action: &Action) -> Option<&Target> {
+    match action {
+        Action::Click {
+            target,
+            button: MouseButton::Left,
+            ..
+        }
+        | Action::Press { target }
+        | Action::FocusOrClick { target } => Some(target),
+        _ => None,
+    }
+}
+
 /// What to try after steps that twice changed nothing, where the reason is
 /// plain: among icons and in lists, one press only selects. (After the first
 /// time, the thing may well be open already.)
 fn way_out(actions: &[Action], screen: Option<&Snapshot>) -> Option<String> {
-    let target = match actions.last()? {
-        Action::Click {
-            target,
-            button: MouseButton::Left,
-            count: 0..=1,
-            ..
-        }
-        | Action::Press { target }
-        | Action::FocusOrClick { target } => target,
-        _ => return None,
-    };
+    let last = actions.last()?;
+    if matches!(last, Action::Click { count: 2.., .. }) {
+        return None;
+    }
+    let target = pressed(last)?;
     let screen = screen?;
     let pressed = match (target.element, &target.label) {
         (Some(t), _) => screen.get(t.index)?,
@@ -1718,6 +1728,94 @@ fn way_out(actions: &[Action], screen: Option<&Snapshot>) -> Option<String> {
     let name: Vec<&str> = pressed.label.split_whitespace().take(8).collect();
     (opens && !name.is_empty())
         .then(|| format!("Double-click “{}”.", truncate(&name.join(" "), 80)))
+}
+
+/// The folders that file managers list beside every other one.
+const PLACES: &[&str] = &[
+    "Documents",
+    "Downloads",
+    "Desktop",
+    "Pictures",
+    "Music",
+    "Movies",
+    "Videos",
+];
+
+/// What leads to the folder that a new one goes into ("make a new folder
+/// called Trip in Documents"), while the file manager shows another. A small
+/// model may make it right where it is, and say that it is done.
+fn way_there(request: &str, did: &[Did], screen: Option<&Snapshot>) -> Option<String> {
+    let screen = screen?;
+    let (_, app) = screen.apps.first()?;
+    if !is_file_manager(app) {
+        return None;
+    }
+    let place = new_folder_in(request)?;
+    // Also "Documents - File Explorer" and "Documents (pinned)".
+    let is = |name: &str| {
+        let (n, rest) = name.split_at_checked(place.len()).unwrap_or_default();
+        n.eq_ignore_ascii_case(place)
+            && (rest.is_empty() || rest.starts_with(" - ") || rest.starts_with(" ("))
+    };
+    let been = |d: &Did| match d {
+        Did::Step { action, failed, .. } => {
+            failed.is_none() && pressed(action).is_some_and(|t| t.label.as_deref().is_some_and(is))
+        }
+        _ => false,
+    };
+    // The Finder without a window is the desktop.
+    let shows = match app.window_title.as_deref().unwrap_or_default() {
+        "" => place == "Desktop",
+        title => is(title),
+    };
+    if shows || did.iter().any(been) {
+        return None;
+    }
+    let way = screen.elements.iter().find(|e| {
+        let leads = match &e.role {
+            Role::Row | Role::Cell | Role::MenuItem | Role::Link => true,
+            Role::Other(r) => matches!(r.as_str(), "list_item" | "tree_item"),
+            _ => false,
+        };
+        leads && e.enabled && is(&e.label)
+    })?;
+    Some(format!("Press “{}”.", way.label))
+}
+
+/// Which of [`PLACES`] a request wants a new folder in.
+fn new_folder_in(request: &str) -> Option<&'static str> {
+    let words: Vec<String> = request
+        .split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .collect();
+    let folder = words
+        .windows(2)
+        .position(|w| w[1] == "folder" && w[0] != "the")?
+        + 1;
+    let made = ["make", "create", "add", "new"];
+    if !words[..folder]
+        .iter()
+        .rev()
+        .take(4)
+        .any(|w| made.contains(&w.as_str()))
+    {
+        return None;
+    }
+    let mut after = words[folder + 1..].iter().peekable();
+    while let Some(w) = after.next() {
+        if !["in", "inside", "into", "within", "on"].contains(&w.as_str()) {
+            continue;
+        }
+        after.next_if(|w| ["my", "the", "your"].contains(&w.as_str()));
+        let next = after.peek()?;
+        if let Some(p) = PLACES.iter().find(|p| p.eq_ignore_ascii_case(next)) {
+            return Some(p);
+        }
+    }
+    None
 }
 
 /// Whether a batch was meant to change the screen.

@@ -108,6 +108,12 @@ private typealias Hear = @MainActor @Sendable (Said) -> Void
 
 private let turnOnDictation = "To speak, turn on Dictation in System Settings › Keyboard."
 
+/// Where files are, as people say it.
+private let places = [
+    "in Documents", "in Downloads", "from Documents", "from Downloads", "to Documents", "to Downloads",
+    "on the desktop", "in the Trash",
+]
+
 /// Those of `locales` that are in the language of `own`, the usual one first:
 /// American English understands British. In Chinese it is not so: none.
 private func near(_ own: Locale, _ locales: some Sequence<Locale>) -> [Locale] {
@@ -540,9 +546,11 @@ private final class Fitting {
 
     /// What makes text of the audio, on this macOS and in this language.
     private static func scribe(_ hear: @escaping Hear) throws(Not) -> any Scribe {
-        // Names of apps are not everyday words.
+        // Names of apps are not everyday words. And without the places,
+        // "Trip in Documents" is easily heard as "tripping documents".
+        let english = Locale.preferredLanguages.first?.hasPrefix("en") == true
         let names =
-            ["Deskmage"]
+            ["Deskmage"] + (english ? places : [])
             + NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
             .compactMap(\.localizedName).prefix(60)
         if #available(macOS 26, *) {
