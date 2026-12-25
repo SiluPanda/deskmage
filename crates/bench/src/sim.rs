@@ -97,6 +97,9 @@ pub struct SimConfig {
     /// tell their places in the window, and nobody can say what is at a
     /// place of the screen.
     pub hides_places: bool,
+    /// Text on the screen can be read off a picture, as on macOS and
+    /// Windows.
+    pub reads_text: bool,
     pub screen: Rect,
     /// Analysis frame width in pixels (height follows the aspect ratio).
     pub frame_width: u32,
@@ -117,6 +120,7 @@ impl Default for SimConfig {
             focuses_nothing: false,
             presses_nothing: false,
             hides_places: false,
+            reads_text: true,
             screen: Rect::new(0.0, 0.0, 1470.0, 956.0),
             frame_width: 256,
         }
@@ -210,6 +214,8 @@ struct World {
     /// The simulated sound output: muted, and how often it was changed.
     muted: bool,
     mute_changes: u32,
+    /// How many screenshots were taken.
+    pictures: u32,
     /// Text drawn on the screen that no element carries (a canvas, a
     /// game): only text recognition can find it.
     painted: Vec<(String, Rect)>,
@@ -525,6 +531,7 @@ impl SimDesktop {
                 pending: Vec::new(),
                 muted: false,
                 mute_changes: 0,
+                pictures: 0,
                 painted: Vec::new(),
             }),
             router: OnceLock::new(),
@@ -1164,6 +1171,11 @@ impl SimDesktop {
         self.w().painted.push((text.to_string(), frame));
     }
 
+    /// How many screenshots were taken so far.
+    pub fn pictures_taken(&self) -> u32 {
+        self.w().pictures
+    }
+
     pub fn frame_size(&self) -> (u32, u32) {
         let w = self.cfg.frame_width.max(16);
         let h = ((f64::from(w) * self.cfg.screen.h / self.cfg.screen.w).round() as u32).max(16);
@@ -1657,6 +1669,7 @@ impl PlatformCapture for SimDesktop {
         mask: &'a SecureFieldMask,
     ) -> PlatformFuture<'a, MaskedFrame> {
         Box::pin(async move {
+            self.w().pictures += 1;
             let (fw, fh) = self.frame_size();
             let mut buf = vec![0u8; (fw * fh) as usize];
             self.render(&mut buf, fw, fh);
@@ -1676,6 +1689,10 @@ impl PlatformCapture for SimDesktop {
             full.crop(px)
                 .ok_or_else(|| PlatformError::NotFound("empty region".into()))
         })
+    }
+
+    fn reads_text(&self) -> bool {
+        self.cfg.reads_text
     }
 
     /// Perfect recognition of the text drawn in `frame`: the front app's

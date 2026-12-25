@@ -186,8 +186,10 @@ fn parts(
             }
             let capture = if opts.capture {
                 Some(Arc::new(
-                    PortalCapture::new(ax.clone(), screens.clone())
-                        .map_err(|e| format!("portal capture: {e}"))?,
+                    PortalCapture::new(ax.clone(), screens.clone(), || {
+                        eprintln!("deskmage: {LOOKING}");
+                    })
+                    .map_err(|e| format!("portal capture: {e}"))?,
                 ) as Arc<dyn PlatformCapture>)
             } else {
                 None
@@ -208,6 +210,9 @@ const NO_DESKTOP: &str = "no graphical session: neither WAYLAND_DISPLAY nor DISP
 const ASKING: &str = "your desktop asks now whether deskmage may use your keyboard and mouse. \
      In GNOME, turn on “Allow Remote Interaction”, then click “Share”. If you have more than one \
      screen, first choose all that deskmage may use.";
+/// While it asks about pictures, which only a model that looks at them needs.
+const LOOKING: &str = "your desktop asks now whether apps may take screenshots. The model you chose \
+     wants to see the screen: click “Allow”, or “Deny” to let it work without pictures.";
 /// While the desktop's accessibility is off, as Ubuntu has it.
 const UNTOLD: &str = "browsers and Qt apps do not tell what they show, because your desktop's \
      accessibility is off. To turn it on, run `gsettings set org.gnome.desktop.interface \

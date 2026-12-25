@@ -226,6 +226,26 @@ async fn text_no_element_carries_is_found_by_recognition_of_masked_pixels() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn no_picture_is_taken_where_text_cannot_be_read_off_it() {
+    // On GNOME's Wayland the first one brings a question for the user, which
+    // nothing gets past until it is answered.
+    for reads_text in [true, false] {
+        let r = Rig::basic(SimConfig {
+            reads_text,
+            ..SimConfig::default()
+        });
+        r.engine.observe().await.unwrap();
+        let res = run(&r, vec![click(Target::label("Not there"))]).await;
+        assert!(
+            matches!(failed_with(&res), StepError::NotFound(l) if l == "Not there"),
+            "{:?}",
+            res.status
+        );
+        assert_eq!(r.sim.pictures_taken() > 0, reads_text);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_firewall_judges_text_found_by_recognition() {
     let r = Rig::basic(SimConfig::default());
     let danger = Rect::new(420.0, 560.0, 140.0, 24.0);

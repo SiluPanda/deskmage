@@ -18,6 +18,7 @@
 //!   rests on accessibility events.
 
 use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -790,6 +791,9 @@ pub struct PortalCapture {
     a11y: Arc<LinuxAccessibility>,
     displays: Vec<DisplayInfo>,
     exclude: Vec<String>,
+    /// Tells the user, once, why the desktop asks about screenshots.
+    asking: Arc<dyn Fn() + Send + Sync>,
+    told: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for PortalCapture {
@@ -802,13 +806,19 @@ impl std::fmt::Debug for PortalCapture {
 
 impl PortalCapture {
     /// `displays`: the desktop's monitors in its own coordinates (those of
-    /// the input session's streams), primary first.
-    pub fn new(a11y: Arc<LinuxAccessibility>, displays: Vec<DisplayInfo>) -> PlatformResult<Self> {
+    /// the input session's streams), primary first. `asking` is called when
+    /// the desktop asks the user whether apps may take screenshots.
+    pub fn new(
+        a11y: Arc<LinuxAccessibility>,
+        displays: Vec<DisplayInfo>,
+        asking: impl Fn() + Send + Sync + 'static,
+    ) -> PlatformResult<Self> {
         Ok(Self::over(
             BusThread::start("deskmage-screenshot")?,
             None,
             a11y,
             displays,
+            Arc::new(asking),
         ))
     }
 
@@ -818,6 +828,7 @@ impl PortalCapture {
         conn: Option<Connection>,
         a11y: Arc<LinuxAccessibility>,
         displays: Vec<DisplayInfo>,
+        asking: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         PortalCapture {
             bus,
@@ -825,6 +836,8 @@ impl PortalCapture {
             a11y,
             displays,
             exclude: exclusions(&[]),
+            asking,
+            told: Arc::default(),
         }
     }
 
@@ -902,6 +915,7 @@ impl PlatformCapture for PortalCapture {
                 return Err(refused(&format!("{app} (a password manager) is open")));
             }
             let conn = self.conn.clone();
+            let (asking, told) = (self.asking.clone(), self.told.clone());
             let img = self
                 .bus
                 .run(async move {
@@ -912,7 +926,12 @@ impl PlatformCapture for PortalCapture {
                                 .map_err(|e| from_zbus(e, "the session bus"))
                         })
                         .await?;
-                    portal::screenshot(conn).await
+                    portal::screenshot(conn, || {
+                        if !told.swap(true, Ordering::Relaxed) {
+                            asking();
+                        }
+                    })
+                    .await
                 })
                 .await?;
             let bounds = self.bounds().unwrap_or(Rect::new(

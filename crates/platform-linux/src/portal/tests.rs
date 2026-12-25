@@ -46,6 +46,8 @@ fn owned(v: Variant<'_>) -> OwnedVariant {
 struct Screenshot {
     file: PathBuf,
     log: Log,
+    /// The desktop asks whether apps may take one, until then.
+    answered: Option<Arc<tokio::sync::Notify>>,
 }
 
 #[zbus::interface(name = "org.freedesktop.portal.Screenshot")]
@@ -63,6 +65,9 @@ impl Screenshot {
             .lock()
             .unwrap()
             .push(format!("Screenshot interactive={interactive:?}"));
+        if let Some(a) = &self.answered {
+            a.notified().await;
+        }
         // A space in the name, as GNOME's "Screenshot from …" has.
         let uri = format!(
             "file://{}",
@@ -84,6 +89,8 @@ struct Remote {
     nothing_allowed: bool,
     /// The dialog is open until then.
     answered: Option<Arc<tokio::sync::Notify>>,
+    /// The same for the question about screenshots.
+    pictures_allowed: Option<Arc<tokio::sync::Notify>>,
     /// The next session starts with this token.
     next: Mutex<Option<&'static str>>,
     screens: Screens,
@@ -299,6 +306,14 @@ pub(crate) async fn portal(file: PathBuf, start_code: u32) -> (Connection, Conne
     portal_with(file, start_code, |_| {}).await
 }
 
+/// One that asks the user about each screenshot, until it is notified.
+pub(crate) async fn portal_that_asks(
+    file: PathBuf,
+    allowed: Arc<tokio::sync::Notify>,
+) -> (Connection, Connection, Log) {
+    portal_with(file, 0, |r| r.pictures_allowed = Some(allowed)).await
+}
+
 async fn portal_with(
     file: PathBuf,
     start_code: u32,
@@ -310,6 +325,7 @@ async fn portal_with(
         start_code,
         nothing_allowed: false,
         answered: None,
+        pictures_allowed: None,
         next: Mutex::new(None),
         screens: Arc::default(),
     };
@@ -322,6 +338,7 @@ async fn portal_with(
             Screenshot {
                 file,
                 log: l.clone(),
+                answered: remote.pictures_allowed.clone(),
             },
         )
         .serve_at(PATH, remote)
@@ -355,7 +372,9 @@ fn png_file(name: &str) -> PathBuf {
 async fn a_screenshot_is_read_as_bgra_and_its_file_deleted() {
     let file = png_file("Screenshot from today.png");
     let (client, _server, log) = portal(file.clone(), 0).await;
-    let img = screenshot(&client).await.unwrap();
+    let img = screenshot(&client, || panic!("nobody was asked"))
+        .await
+        .unwrap();
     assert_eq!((img.width, img.height), (2, 1));
     assert_eq!(img.bgra, [0, 0, 255, 255, 255, 0, 0, 128]);
     assert!(!file.exists(), "the unmasked picture stays on disk");

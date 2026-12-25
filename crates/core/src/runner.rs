@@ -2270,7 +2270,7 @@ impl Engine {
     ) -> Result<Option<Resolved>, StepError> {
         /// Recognitions less sure than this are ignored.
         const MIN_CONFIDENCE: f32 = 0.5;
-        let Some(capture) = &self.capture else {
+        let Some(capture) = self.capture.as_ref().filter(|c| c.reads_text()) else {
             return Ok(None);
         };
         let want = label_key(label);

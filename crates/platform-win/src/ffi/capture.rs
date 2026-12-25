@@ -775,6 +775,10 @@ impl PlatformCapture for WinCapture {
         }))
     }
 
+    fn reads_text(&self) -> bool {
+        true
+    }
+
     fn recognize_text<'a>(&'a self, frame: &'a MaskedFrame) -> PlatformFuture<'a, Vec<OcrText>> {
         let input = OcrInput::of(frame);
         Box::pin(async move { off_thread("deskmage-ocr", move || ocr(input?)).await })

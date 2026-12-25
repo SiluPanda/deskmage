@@ -444,6 +444,13 @@ pub trait PlatformCapture: Send + Sync {
         mask: &'a SecureFieldMask,
     ) -> PlatformFuture<'a, MaskedFrame>;
 
+    /// Whether [`recognize_text`](Self::recognize_text) works here. Where it
+    /// does not, no picture is taken for it: on Wayland the desktop may ask
+    /// the user about each app that takes one, in the middle of a task.
+    fn reads_text(&self) -> bool {
+        false
+    }
+
     /// On-device OCR over an already-masked frame.
     fn recognize_text<'a>(&'a self, _frame: &'a MaskedFrame) -> PlatformFuture<'a, Vec<OcrText>> {
         Box::pin(async { Err(PlatformError::unsupported("ocr")) })

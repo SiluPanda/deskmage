@@ -546,10 +546,29 @@ fn portal_capture(
     desk: &crate::a11y::fake::Shared,
     file: PathBuf,
 ) -> (PortalCapture, zbus::Connection) {
+    capture_over(
+        desk,
+        |bus| {
+            bus.block(async move { Ok(crate::portal::tests::portal(file, 0).await) })
+                .unwrap()
+        },
+        || panic!("the desktop asked nobody"),
+    )
+}
+
+fn capture_over(
+    desk: &crate::a11y::fake::Shared,
+    portal: impl FnOnce(
+        &BusThread,
+    ) -> (
+        zbus::Connection,
+        zbus::Connection,
+        crate::portal::tests::Log,
+    ),
+    asking: impl Fn() + Send + Sync + 'static,
+) -> (PortalCapture, zbus::Connection) {
     let bus = BusThread::start("test-screenshot").unwrap();
-    let (client, server, _log) = bus
-        .block(async move { Ok(crate::portal::tests::portal(file, 0).await) })
-        .unwrap();
+    let (client, server, _log) = portal(&bus);
     let (ax, ax_server) = backend(desk, None);
     std::mem::forget(ax_server);
     let displays = vec![DisplayInfo {
@@ -559,9 +578,45 @@ fn portal_capture(
         max_fps: 60,
     }];
     (
-        PortalCapture::over(bus, Some(client), Arc::new(ax), displays),
+        PortalCapture::over(bus, Some(client), Arc::new(ax), displays, Arc::new(asking)),
         server,
     )
+}
+
+#[tokio::test]
+async fn the_user_is_told_once_why_the_desktop_asks_about_screenshots() {
+    let dir = std::env::temp_dir().join(format!("deskmage-ask-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("shot.png");
+    let (allowed, told) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(Mutex::new(0)),
+    );
+    let (f, a) = (file.clone(), allowed.clone());
+    let portal = |bus: &BusThread| {
+        bus.block(async move { Ok(crate::portal::tests::portal_that_asks(f, a).await) })
+            .unwrap()
+    };
+    let (n, a) = (told.clone(), allowed.clone());
+    // The user reads it, and then allows it.
+    let (cap, _server) = capture_over(&plain_desktop("Text Editor"), portal, move || {
+        *n.lock().unwrap() += 1;
+        a.notify_one();
+    });
+    let whole = Rect::new(0.0, 0.0, 2.0, 1.0);
+    png(&file);
+    cap.screenshot(whole, &SecureFieldMask::new())
+        .await
+        .unwrap();
+    assert_eq!(*told.lock().unwrap(), 1);
+    // It asks again, and nobody answers. The user has been told already.
+    png(&file);
+    let nothing = SecureFieldMask::new();
+    let again = cap.screenshot(whole, &nothing);
+    let end = Duration::from_millis(500);
+    assert!(tokio::time::timeout(end, again).await.is_err());
+    assert_eq!(*told.lock().unwrap(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

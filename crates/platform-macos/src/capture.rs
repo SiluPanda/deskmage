@@ -304,6 +304,10 @@ impl PlatformCapture for MacCapture {
         }))
     }
 
+    fn reads_text(&self) -> bool {
+        true
+    }
+
     fn recognize_text<'a>(&'a self, frame: &'a MaskedFrame) -> PlatformFuture<'a, Vec<OcrText>> {
         let level = self.ocr;
         // Vision blocks for milliseconds: run it on the blocking pool, on a

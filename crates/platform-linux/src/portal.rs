@@ -46,6 +46,8 @@ pub const BTN_MIDDLE: i32 = 0x112;
 pub const USER_TIMEOUT: Duration = Duration::from_secs(120);
 /// The desktop answers sooner than this when it asks nobody.
 const UNASKED: Duration = Duration::from_millis(700);
+/// The same for a picture, which takes longer to make and to save.
+const TAKEN: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 2000 });
 /// The permission holds until the user takes it back (`SelectDevices`).
 const UNTIL_REVOKED: u32 = 2;
 
@@ -157,6 +159,23 @@ where
         .deserialize()
         .map_err(|e| PlatformError::Backend(format!("{method} response: {e}")))?;
     outcome(method, code, results)
+}
+
+/// What `request` answers. If that takes longer than `unasked`, the desktop
+/// is asking the user, and `asking` tells them why.
+async fn answer<T>(
+    request: impl Future<Output = T>,
+    unasked: Duration,
+    asking: impl FnOnce(),
+) -> T {
+    let mut request = std::pin::pin!(request);
+    tokio::select! {
+        r = &mut request => r,
+        () = tokio::time::sleep_until(tokio::time::Instant::now() + unasked) => {
+            asking();
+            request.await
+        }
+    }
 }
 
 fn options(token: String) -> HashMap<&'static str, Variant<'static>> {
@@ -301,16 +320,18 @@ pub fn file_uri_path(uri: &str) -> PlatformResult<PathBuf> {
 }
 
 /// Take a screenshot of the whole desktop without a dialog
-/// (`interactive` off). The desktop writes it to a file; deskmage reads
-/// it and deletes it, so the unmasked picture does not stay on disk.
-pub async fn screenshot(conn: &Connection) -> PlatformResult<Image> {
-    let results = request(conn, SCREENSHOT, "Screenshot", |t| {
+/// (`interactive` off), but the first time the desktop may ask whether
+/// apps may do that at all: then `asking` is called. The desktop writes
+/// the picture to a file; deskmage reads it and deletes it, so the unmasked
+/// one does not stay on disk.
+pub async fn screenshot(conn: &Connection, asking: impl FnOnce()) -> PlatformResult<Image> {
+    let take = request(conn, SCREENSHOT, "Screenshot", |t| {
         let mut o = options(t);
         o.insert("modal", Variant::from(false));
         o.insert("interactive", Variant::from(false));
         ("", o)
-    })
-    .await?;
+    });
+    let results = answer(take, TAKEN, asking).await?;
     let uri: String = get(&results, "uri")
         .ok_or_else(|| PlatformError::Backend("the screenshot portal gave no file".into()))?;
     let path = file_uri_path(&uri)?;
@@ -480,18 +501,10 @@ impl RemoteSession {
             (&session, o)
         })
         .await;
-        let r = {
-            let mut start = std::pin::pin!(request(conn, REMOTE_DESKTOP, "Start", |t| {
-                (&session, "", options(t))
-            }));
-            tokio::select! {
-                r = &mut start => r,
-                () = tokio::time::sleep_until(tokio::time::Instant::now() + UNASKED) => {
-                    asking();
-                    start.await
-                }
-            }?
-        };
+        let start = request(conn, REMOTE_DESKTOP, "Start", |t| {
+            (&session, "", options(t))
+        });
+        let r = answer(start, UNASKED, asking).await?;
         let devices = get::<u32>(&r, "devices").unwrap_or(0);
         if devices & (KEYBOARD | POINTER) == 0 {
             return Err(PlatformError::PermissionDenied(
