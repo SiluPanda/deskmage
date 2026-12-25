@@ -5,6 +5,8 @@ All notable changes to `deskmage` are documented in this file.
 ## [Unreleased]
 
 - `deskmage demo | head` ends quietly. It looked like a crash before.
+- After an update, the Mac app's permission window works at once. Before, System Settings could
+  show a switch that was on and did nothing, until you removed Deskmage from the list by hand.
 
 ## [0.2.0] — 2026-12-25
 

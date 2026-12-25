@@ -19,6 +19,8 @@ private struct Needed {
     let why: String
     /// Where its switch is.
     let pane: String
+    /// What `tccutil` calls the entries behind it.
+    let entries: [String]
 }
 
 /// Its name is a new one since macOS 27.
@@ -31,15 +33,15 @@ private let everyPermission = [
         // Posting events comes with it.
         bits: 1 << 0 | 1 << 3, name: accessibility,
         why: "To read what is in a window, and to click and type for you.",
-        pane: "Privacy_Accessibility"),
+        pane: "Privacy_Accessibility", entries: ["Accessibility", "PostEvent"]),
     Needed(
         bits: 1 << 1, name: "Screen & System Audio Recording",
         why: "To see your screen. macOS may ask once more when Deskmage starts: click Allow.",
-        pane: "Privacy_ScreenCapture"),
+        pane: "Privacy_ScreenCapture", entries: ["ScreenCapture"]),
     Needed(
         bits: 1 << 2, name: "Input Monitoring",
         why: "To notice when you press Esc twice, which stops everything.",
-        pane: "Privacy_ListenEvent"),
+        pane: "Privacy_ListenEvent", entries: ["ListenEvent"]),
 ]
 
 /// A button that also counts the click that brings its window to the front.
@@ -66,6 +68,8 @@ private final class EagerButton: NSButton {
     private var looking = false
     /// Looks since the user last went to turn one on.
     private var looks: Int?
+    /// The permissions whose old entries are cleared.
+    private var cleared: UInt32 = 0
     /// After so many, it seems not to work: say what may help.
     private static let patience = 20
     static let width: CGFloat = 500
@@ -175,11 +179,35 @@ private final class EagerButton: NSButton {
     /// and shows a window of its own about it the first time.
     @objc private func turnOn(_ sender: NSButton) {
         let needed = rows[sender.tag].needed
+        clearOldEntries(of: needed)
         _ = od_request_permissions(needed.bits & 0b111)
         if let pane = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(needed.pane)") {
             NSWorkspace.shared.open(pane)
         }
         looks = 0
+    }
+
+    /// What another build of Deskmage was allowed does not count for this
+    /// one, if macOS cannot tell that they belong together. Its entry stays all
+    /// the same: a switch that is on, and does nothing. So it goes first, and
+    /// the system lists this build afresh.
+    ///
+    /// Once for each permission, as the next click may come just after the user
+    /// has turned it on. And only in the app as the system starts it: under a
+    /// terminal, the permission looked for is the terminal's.
+    private func clearOldEntries(of needed: Needed) {
+        guard cleared & needed.bits == 0, getppid() == 1, let app = Bundle.main.bundleIdentifier
+        else { return }
+        cleared |= needed.bits
+        for entry in needed.entries {
+            let reset = Process()
+            reset.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+            reset.arguments = ["reset", entry, app]
+            reset.standardOutput = FileHandle.nullDevice
+            reset.standardError = FileHandle.nullDevice
+            // Without it the hint says what to do by hand.
+            if (try? reset.run()) != nil { reset.waitUntilExit() }
+        }
     }
 
     @objc private func leave() { stop() }
