@@ -168,6 +168,8 @@ All notable changes to `deskmage` are documented in this file.
 - Pages in Chrome and in Electron apps such as VS Code and Slack can be read and used without
   DevTools, and the page's address is known, so sites that send messages or handle money are
   recognized there too.
+- The first look at Safari on macOS 27 shows its page. A page answers there only a moment after it
+  is first asked, and that look had only Safari's own buttons.
 - `navigate` opens the default browser when no browser is in front, and sliders and check boxes
   can be set by value ("40", "50%", "on").
 - Opening an app that is running without a window gives it one, as a click in the Dock does.
