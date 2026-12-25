@@ -436,10 +436,16 @@ private func isChromium(_ pid: pid_t) -> Bool {
         }
 }
 
-/// Apps that have shown a window: a Chromium one's page was waited for then.
+/// Do the app's web pages tell what is on them only a moment after they are
+/// first asked? Safari's do too, since macOS 27.
+private func pagesComeLate(_ pid: pid_t) -> Bool {
+    appIdentity(pid).bundleId == "com.apple.Safari" || isChromium(pid)
+}
+
+/// Apps that have shown a window: a browser's page was waited for then.
 private let metPids = Locked<Set<pid_t>>([])
 
-/// How long the first look at a Chromium app's windows waits for its page.
+/// How long the first look at a browser's windows waits for its page.
 private let pageWait = DispatchTimeInterval.milliseconds(1500)
 /// How often it looks for it, unless told sooner: Chromium announces pages
 /// it loads, but not the tree it makes for one that was there already.
@@ -499,7 +505,7 @@ public func od_ax_snapshot(
     }
     var (found, err) = look()
     if let first = found, !first.records.isEmpty, metPids.with({ $0.insert(pid).inserted }),
-        !first.pageIsThere, isChromium(pid)
+        !first.pageIsThere, pagesComeLate(pid)
     {
         // It has only just been asked: its page comes in a moment.
         let changes = Changes(in: pid)

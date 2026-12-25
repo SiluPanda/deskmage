@@ -8,9 +8,10 @@ import Foundation
 import Vision
 
 /// Recognize text in a BGRA (`format` 0) or 8-bit gray (`format` 1) image.
-/// `fast` selects Vision's fast recognizer (no language model). Returns
-/// JSON `[{"text","confidence","x","y","w","h"}]` with boxes normalized to
-/// the image, origin top-left; or a JSON error.
+/// `fast` selects Vision's fast recognizer (no language model), which also
+/// steps in where the accurate one cannot run. Returns JSON
+/// `[{"text","confidence","x","y","w","h"}]` with boxes normalized to the
+/// image, origin top-left; or a JSON error.
 @_cdecl("od_ocr_recognize")
 public func od_ocr_recognize(
     _ pixels: UnsafePointer<UInt8>?, _ width: Int32, _ height: Int32, _ stride: Int,
@@ -34,18 +35,29 @@ public func od_ocr_recognize(
         intent: .defaultIntent)
     else { return odError("backend", "could not make an image", len) }
 
-    let request = VNRecognizeTextRequest()
-    request.recognitionLevel = fast ? .fast : .accurate
-    request.usesLanguageCorrection = !fast
     let handler = VNImageRequestHandler(cgImage: image, options: [:])
-    do {
+    func read(_ level: VNRequestTextRecognitionLevel) throws -> [VNRecognizedTextObservation] {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = level
+        request.usesLanguageCorrection = level == .accurate
         try handler.perform([request])
+        return request.results ?? []
+    }
+    let found: [VNRecognizedTextObservation]
+    do {
+        // Not every Mac can run the accurate one: a virtual one with macOS
+        // 27 could not.
+        if !fast, let accurate = try? read(.accurate) {
+            found = accurate
+        } else {
+            found = try read(.fast)
+        }
     } catch {
         return odError("backend", "text recognition failed: \(error.localizedDescription)", len)
     }
     var out = JSONWriter()
     out.beginArray()
-    for obs in request.results ?? [] {
+    for obs in found {
         guard let best = obs.topCandidates(1).first else { continue }
         let b = obs.boundingBox  // normalized, origin bottom-left
         out.beginObject()

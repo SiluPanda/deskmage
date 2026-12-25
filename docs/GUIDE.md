@@ -53,9 +53,10 @@ choose a window each time: click Allow.
 Linux and Windows have no such grants:
 
 - On Wayland, Esc twice is heard only if you are in the `input` group, and without that deskmage
-  does not start: `sudo usermod -aG input $USER`, then log out and in again. The first time, the
-  desktop asks whether deskmage may use your keyboard and mouse. In GNOME, turn on "Allow Remote
-  Interaction", then click "Share". It remembers your answer.
+  does not start: `sudo usermod -aG input $USER`, then log out and in again. This lets every program
+  you run read your keyboard. A session on Xorg, if your login screen offers one, does without it.
+- The first time on Wayland, the desktop asks whether deskmage may use your keyboard and mouse. In
+  GNOME, turn on "Allow Remote Interaction", then click "Share". It remembers your answer.
 - On Windows, apps running as administrator stay out of reach.
 
 `deskmage doctor` shows what is missing on each OS, and [PLATFORMS.md](../PLATFORMS.md)

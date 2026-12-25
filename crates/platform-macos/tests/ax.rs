@@ -261,9 +261,14 @@ async fn commands_of_closed_menus_are_listed_for_a_request_and_pressed() {
     let name = find(s, "Name", Role::TextField).handle;
     let ada = ElementOp::SetValue("Ada".into());
     ax.perform(name, ada).await.unwrap();
-    let (enabled, handle) = clear().await;
-    assert!(enabled);
-    assert!(ax.read_live(handle).await.unwrap().enabled);
+    // macOS 27 tells it up to a third of a second later.
+    let set = Instant::now();
+    let mut now = clear().await;
+    while !now.0 && set.elapsed() < WAIT {
+        now = clear().await;
+    }
+    assert!(now.0);
+    assert!(ax.read_live(now.1).await.unwrap().enabled);
     let seen = f.sync();
     let opened = |l: &String| l.starts_with("event menu") || l.starts_with("event mouse");
     assert!(!seen.iter().any(opened), "nothing opens for it: {seen:?}");
@@ -334,8 +339,14 @@ async fn a_web_page_gives_its_address() {
     let f = Fixture::launch(0.0, 30.0, &["--no-banner", "--page"]).unwrap();
     assert!(f.expect(|l| l == "event loaded", WAIT).is_some());
     let ax = MacAccessibility::scoped_to(f.pid);
-    let s = &ax.snapshot(&visible()).await.unwrap()[0];
     let page = Some("https://fixture.example/inbox");
+    // On macOS 27 a page answers only some time after it is first asked.
+    let asked = Instant::now();
+    let mut s = ax.snapshot(&visible()).await.unwrap().remove(0);
+    while s.app.url.is_none() && asked.elapsed() < WAIT {
+        s = ax.snapshot(&visible()).await.unwrap().remove(0);
+    }
+    let s = &s;
     assert_eq!(s.app.url.as_deref(), page);
     let reply = find(s, "Reply", Role::Button);
     let live = ax.read_live(reply.handle).await.unwrap();
