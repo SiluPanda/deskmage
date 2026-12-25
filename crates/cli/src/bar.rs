@@ -227,19 +227,27 @@ enum Asker {
 
 /// Whether `text` is a yes or a no. `None`: neither.
 fn agrees(text: &str) -> Option<bool> {
-    let words: Vec<String> = text
+    let mut words: Vec<String> = text
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .map(str::to_lowercase)
         .collect();
-    match words.join(" ").as_str() {
-        "y" | "yes" | "yes please" | "yeah" | "yep" | "ok" | "okay" | "sure" | "please"
+    // "Yes, yes."
+    words.dedup();
+    let is = |words: &[String]| match words.join(" ").as_str() {
+        "y" | "yes" | "yeah" | "yep" | "ok" | "okay" | "sure" | "please" | "please do"
         | "do it" | "do it now" | "get it" | "go" | "go ahead" | "go on" | "download"
         | "download it" => Some(true),
-        "n" | "no" | "no thanks" | "no thank you" | "nope" | "not now" | "later" | "never mind"
+        "n" | "no" | "nope" | "no thanks" | "no thank you" | "not now" | "later" | "never mind"
         | "nevermind" => Some(false),
         _ => None,
-    }
+    };
+    // "Yes, go ahead."
+    is(&words).or_else(|| {
+        let (first, rest) = words.split_first()?;
+        let answer = is(std::slice::from_ref(first))?;
+        (is(rest)? == answer).then_some(answer)
+    })
 }
 
 /// What runs the command bar's commands. One runs at a time: the shell
@@ -1013,6 +1021,25 @@ mod tests {
         type_in(&bar, "yes").await;
         assert_eq!(desk.last().1, OFFER);
         assert!(!parcel.was(|p| &p.asked_for));
+    }
+
+    #[test]
+    fn a_yes_and_a_no_are_known_however_they_are_said() {
+        for (answer, said) in [
+            (
+                Some(true),
+                "yes|Yes.|yes please|Yes, yes|OK|sure, go ahead|please do",
+            ),
+            (Some(false), "no|No, no.|no thanks|No, not now|never mind"),
+            (
+                None,
+                "|yes and no|no, yes|please open Notes|go to github.com|yes I said",
+            ),
+        ] {
+            for text in said.split('|') {
+                assert_eq!(super::agrees(text), answer, "{text:?}");
+            }
+        }
     }
 
     #[tokio::test]

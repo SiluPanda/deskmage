@@ -301,6 +301,17 @@ mod tests {
             ),
             // It thinks again, and there was no word.
             ("0 1|0 .5 Yes|.5 1  uh\n.5 1", "Yes"),
+            // The first results begin with the recording, and the exact one
+            // where the voice does: here after a second and a half.
+            (
+                "0 2.2|0 2.2 Yes\n1.7 3.1|1.7 2.1 Yes\n1.7 3.1|1.7 2.1  Yes",
+                "Yes",
+            ),
+            (
+                "0 1.9|0 1.9 Scroll\n0 2.4|0 2.4 Scroll down\n\
+                 1.5 3|1.5 1.9 Scroll|1.9 2.3  down",
+                "Scroll down",
+            ),
             // All of it again at the end.
             (
                 "0 1|0 1 open\n1 2|1 2 notes\n0 2|0 1 Open|1 2  Notes",

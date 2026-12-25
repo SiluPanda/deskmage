@@ -53,15 +53,21 @@ struct HeardWords {
 /// for its part of the audio, and what was heard before and after it stays:
 /// macOS need not say again what has become final, and the next result may
 /// begin in the middle of an earlier one.
+///
+/// What it reaches into goes, however little that is. The first results are
+/// rough: all their words in one piece, which begins with the recording. The
+/// exact one begins where the first word does, after most of a piece that is
+/// a long silence and a short "yes".
 struct TimedWords {
     struct Word {
         /// With the space that belongs to it.
         var text: String
         let from: Double
         let to: Double
-        /// A word is where its middle is.
-        var middle: Double { (from + to) / 2 }
     }
+
+    /// Two times this close are the same. No word is this short.
+    private static let same = 0.01
 
     private var words: [(word: Word, result: Int)] = []
     private var results = 0
@@ -69,8 +75,8 @@ struct TimedWords {
     /// A result: its words, for the audio between `from` and `to`.
     mutating func take(_ new: [Word], from: Double, to: Double) {
         results += 1
-        let before = words.filter { $0.word.middle < from }
-        let after = words.filter { $0.word.middle >= to }
+        let before = words.filter { $0.word.to <= from + Self.same }
+        let after = words.filter { $0.word.from >= to - Self.same }
         words = before + new.map { ($0, results) } + after
     }
 
