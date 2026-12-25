@@ -241,7 +241,7 @@ private final class Dictation: Scribe {
 
     /// How long macOS may take to fetch it, before the next try goes the
     /// older way.
-    private static let patience: TimeInterval = 60
+    private static let patience: TimeInterval = 120
 
     /// See whether it is here, or cannot be had. Fetches nothing.
     static func look() {
@@ -353,6 +353,8 @@ private final class Fitting {
     enum News {
         /// The words so far.
         case words(String)
+        /// It takes longer. Why, for the user to read.
+        case slow(String)
         /// All the words.
         case end(String)
         /// There are none. Why, for the user to read.
@@ -381,10 +383,14 @@ private final class Fitting {
     private var run = 0
 
     /// The last words may take a moment. After this long, what there is
-    /// counts. If there is nothing yet, the model may still be loading.
-    private static let patience: (some: TimeInterval, none: TimeInterval) = (1.5, 8)
+    /// counts.
+    private static let moment: TimeInterval = 1.5
+    /// The first time, macOS may have to fetch and load its model. What was
+    /// said waits for it, but not longer than this.
+    private static let patience: TimeInterval = 30
 
-    var isOn: Bool { scribe != nil }
+    /// The microphone is on.
+    var isListening: Bool { scribe != nil && !released }
 
     /// See what this Mac has, before it is needed. Asks for nothing.
     static func prepare() {
@@ -431,13 +437,19 @@ private final class Fitting {
         silence()
         scribe.finish()
         if over { return end() }
+        after(Self.moment) { hearing in
+            guard hearing.text.isEmpty else { return hearing.end() }
+            hearing.report?(.slow("macOS is loading its speech model…"))
+        }
+        after(Self.patience) { $0.end() }
+    }
+
+    /// Do `then` after `time`, if this is still the same run.
+    private func after(_ time: TimeInterval, _ then: @escaping @MainActor (Hearing) -> Void) {
         let this = run
-        for (after, some) in [(Self.patience.some, true), (Self.patience.none, false)] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + after) { [weak self] in
-                MainActor.assumeIsolated {
-                    guard let self, self.run == this, !some || !self.text.isEmpty else { return }
-                    self.end()
-                }
+        DispatchQueue.main.asyncAfter(deadline: .now() + time) { [weak self] in
+            MainActor.assumeIsolated {
+                if let self, self.run == this { then(self) }
             }
         }
     }
@@ -469,9 +481,7 @@ private final class Fitting {
     }
 
     private func whyNothing() -> String {
-        if #available(macOS 26, *), scribe is Dictation, case .coming = SpeechModel.state {
-            return "macOS is getting its speech model. Try again in a minute."
-        }
+        if !over { return "macOS is getting its speech model. Try again in a minute." }
         if let trouble { return trouble }
         if loudest.with({ $0 }) < 0.0001 {
             return "Your microphone gives no sound. See System Settings › Sound."

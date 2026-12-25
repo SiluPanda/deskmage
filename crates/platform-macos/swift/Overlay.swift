@@ -763,7 +763,7 @@ final class KeyablePanel: NSPanel {
 
     /// The shortcut is still held: listen until it is let go.
     func listen() {
-        guard isShown, !hearing.isOn else { return }
+        guard isShown, !hearing.isListening else { return }
         let missing = hearing.start { [weak self] news in self?.heard(news) }
         field.stringValue = ""
         if let missing { tell(missing) } else { hint("Listening…") }
@@ -772,7 +772,7 @@ final class KeyablePanel: NSPanel {
 
     /// The shortcut was let go: what was said counts as typed.
     func letGo() {
-        guard hearing.isOn else { return }
+        guard hearing.isListening else { return }
         microphone.isHidden = true
         hint("One moment…")
         hearing.finish()
@@ -781,6 +781,7 @@ final class KeyablePanel: NSPanel {
     private func heard(_ news: Hearing.News) {
         switch news {
         case .words(let text): field.stringValue = text
+        case .slow(let why): hint(why)
         case .end(let text):
             field.stringValue = text
             submit()
@@ -839,6 +840,14 @@ final class KeyablePanel: NSPanel {
         field.stringValue = ""
         panel.orderOut(nil)
         notify(.commandBarHidden)
+    }
+
+    /// The user types: that counts, and not what they said before, whose
+    /// words may still come.
+    func controlTextDidChange(_ note: Notification) {
+        hearing.cancel()
+        microphone.isHidden = true
+        invite()
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
