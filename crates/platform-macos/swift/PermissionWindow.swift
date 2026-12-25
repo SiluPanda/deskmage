@@ -29,7 +29,7 @@ private let everyPermission = [
         pane: "Privacy_Accessibility"),
     Needed(
         bits: 1 << 1, name: "Screen & System Audio Recording",
-        why: "To see your screen.",
+        why: "To see your screen. macOS may ask once more when Deskmage starts: click Allow.",
         pane: "Privacy_ScreenCapture"),
     Needed(
         bits: 1 << 2, name: "Input Monitoring",
