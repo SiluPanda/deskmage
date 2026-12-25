@@ -161,6 +161,15 @@ None of the following has run on a real Linux desktop yet:
     it cannot be armed, the session does not start.
   - The overlay needs XWayland. There is no native layer-shell overlay yet.
 - **Both**:
+  - Ubuntu 24.04 does not let bubblewrap start. Shell commands then run without a sandbox,
+    and each still needs your yes. To allow it:
+
+    ```sh
+    sudo apt install apparmor-profiles
+    sudo ln -s /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/
+    sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+    ```
+
   - The title bars that GNOME draws for apps that have none of their own (LibreOffice,
     many Qt apps) belong to another program, `mutter-x11-frames`. Their buttons are not
     among the app's elements.
