@@ -122,7 +122,8 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 /// front does (`[true, true]`) and a tab behind it (`[false, false]`). A
 /// tab switch is done in the browser when its call returns, but each page
 /// hears of it over its own channel, and on a busy machine a DevTools call
-/// can reach the page first. The page's own events say when it has heard.
+/// can reach the page first. The page's own events say when it has heard,
+/// and it is asked again each second, in case one of them never comes.
 async fn until_state(page: &Page, visible: bool, focused: bool) {
     let js = format!(
         "new Promise(done => {{ \
@@ -138,11 +139,28 @@ async fn until_state(page: &Page, visible: bool, focused: bool) {
            check(); \
          }})"
     );
-    let heard = tokio::time::timeout(Duration::from_secs(10), page.evaluate(&js)).await;
-    assert!(
-        matches!(heard, Ok(Ok(Value::Bool(true)))),
-        "the page never reported visible {visible}, focused {focused}: {heard:?}"
-    );
+    let mut heard = None;
+    for _ in 0..30 {
+        let answer = tokio::time::timeout(Duration::from_secs(1), page.evaluate(&js)).await;
+        if matches!(answer, Ok(Ok(Value::Bool(true)))) {
+            return;
+        }
+        heard = Some(answer);
+    }
+    panic!("the page never reported visible {visible}, focused {focused}: {heard:?}");
+}
+
+/// Ask the browser to put the tab of `page` in front.
+async fn put_in_front(browser: &Browser, page: &Page) {
+    browser
+        .connection()
+        .call(
+            "Target.activateTarget",
+            serde_json::json!({ "targetId": page.target_id() }),
+            None,
+        )
+        .await
+        .unwrap();
 }
 
 /// A page served from loopback whose answer is held back until `answer`
@@ -723,16 +741,9 @@ async fn the_tab_in_front_is_followed_and_handles_stay_with_their_tab() {
     let b = browser.new_page(&tab("Beta")).await.unwrap();
     // `to` in front of `from`, once both tabs have heard.
     let activate = |to: &Page, from: &Page| {
-        let conn = browser.connection().clone();
-        let (to, from) = (to.clone(), from.clone());
+        let (browser, to, from) = (&browser, to.clone(), from.clone());
         async move {
-            conn.call(
-                "Target.activateTarget",
-                serde_json::json!({ "targetId": to.target_id() }),
-                None,
-            )
-            .await
-            .unwrap();
+            put_in_front(browser, &to).await;
             until_state(&to, true, true).await;
             until_state(&from, false, false).await;
         }
@@ -982,6 +993,7 @@ async fn keys_reach_headless_and_background_tabs_without_os_input() {
     s.cdp.navigate(&data_url(KEYS)).await.unwrap();
     let browser = Browser::connect(s.chrome.endpoint()).await.unwrap();
     let front = browser.new_page("about:blank").await.unwrap();
+    put_in_front(&browser, &front).await;
     until_state(&s.page, false, false).await;
     run(&engine, vec![key("Escape", None)]).await;
     let escape = input.posted().len();
