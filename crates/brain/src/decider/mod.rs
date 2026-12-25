@@ -1,4 +1,4 @@
-//! The decision gate's models: [`Decider`]s over the wire.
+//! The decision gate's models: [`deskmage_core::decide::Decider`]s over the wire.
 //!
 //! - [`LogprobDecider`]: any instruct model behind an OpenAI-compatible
 //!   chat server that returns log-probabilities: llama.cpp's

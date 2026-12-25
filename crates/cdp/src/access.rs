@@ -14,7 +14,7 @@
 //!   - `SetValue` and `InsertText` go through `Input.insertText`, which
 //!     fires real `beforeinput` / `input` events.
 //!   - Keys (Return, Tab, shortcuts) are trusted `Input.dispatchKeyEvent`s
-//!     (see [`keys`](crate::keys)), so a headless tab or one behind others
+//!     (see [`crate::keys`]), so a headless tab or one behind others
 //!     takes them. Reload, back and forward run only if the page leaves
 //!     the key alone. Keys for "wherever focus is" go to the page only
 //!     while it has focus. The browser's own shortcuts are refused.

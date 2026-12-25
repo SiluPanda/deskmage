@@ -2,7 +2,7 @@
 //!
 //! The macOS backend: a thin Swift 6 bridge, compiled by `build.rs` into a
 //! static library of plain C functions and wrapped here in safe Rust.
-//! `unsafe` is confined to the [`ffi`] module.
+//! `unsafe` is confined to the `ffi` module.
 //!
 //! * [`system`] — TCC permission preflight and display enumeration.
 //! * [`audio`] — [`deskmage_core::platform::PlatformAudio`] over

@@ -5,7 +5,7 @@
 //!   The model's voice goes through a playback ring the audio device
 //!   renders, one item per reply.
 //! * **Barge-in.** When the user starts speaking, the endpointer flushes
-//!   the agent's speech on the capture thread itself (see [`mic`]). The
+//!   the agent's speech on the capture thread itself (see `mic`). The
 //!   session then tells the model how much of its reply the user heard,
 //!   and stops the agent's running batch, so the user can steer. The
 //!   stopped batch's result goes back into the model's context without a
@@ -25,7 +25,7 @@
 //!   twice. Whichever comes first, an utterance's actions run once.
 //!
 //! Every time here is on the audio clock
-//! ([`PlatformAudio::clock_ns`](deskmage_core::platform::PlatformAudio::clock_ns)),
+//! ([`PlatformAudio::clock_ns`]),
 //! so the barge-in and reply latencies are measured on the clock the
 //! speaker runs on.
 

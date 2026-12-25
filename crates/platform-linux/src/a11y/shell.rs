@@ -13,7 +13,7 @@
 //!
 //! A window is drawn with the shadow that its app puts around it, and most
 //! apps do not count that as a part of the window. How wide it is depends
-//! on the toolkit ([`SHADOWS`]). A window with another one has no known
+//! on the toolkit (`SHADOWS`). A window with another one has no known
 //! place: better none than a wrong one, which would be clicked.
 
 use std::process::{Command, Stdio};

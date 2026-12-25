@@ -296,7 +296,7 @@ impl PlaybackWriter {
     }
 
     /// Mark the start of utterance `id` (e.g. a model response item) at
-    /// the current end of the queue, for [`Playback::played_of`].
+    /// the current end of the queue, for [`Playback::played_ms`].
     pub fn begin_item(&mut self, id: u64) {
         let mut items = self.shared.items.lock().expect("items lock");
         let start = self.shared.ring.write.load(Ordering::Acquire);
