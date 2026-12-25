@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::events::AxNotification;
+use crate::firewall::is_calculator;
 use crate::firewall::normalize::label_key;
 use crate::geometry::Rect;
 use crate::menus::in_closed_menu;
@@ -425,6 +426,12 @@ impl Snapshot {
         self.apps.iter().find(|(s, _)| *s == source).map(|(_, a)| a)
     }
 
+    /// Is `e` a key of a calculator? It is what it says, whatever is beside
+    /// it, and however often it is pressed.
+    pub fn is_key(&self, e: &Element) -> bool {
+        e.role == Role::Button && self.app_for(e.source).is_some_and(is_calculator)
+    }
+
     /// Compact, model-facing text rendering (one element per line).
     pub fn to_compact_text(&self) -> String {
         self.text(true)
@@ -590,7 +597,9 @@ impl<'a> Look<'a> {
     }
 
     /// Is the element at `i` what it was, where it was, in the same things,
-    /// with the same names beside it? Then it is this one of `seen`.
+    /// with the same names beside it? Then it is this one of `seen`. What is
+    /// beside a calculator's key does not matter: on macOS 15, "All Clear"
+    /// is "Delete" while there is a digit to take back.
     fn untouched(&self, i: usize) -> Option<usize> {
         let all = &self.snap.elements;
         let in_place = |k: usize| {
@@ -612,13 +621,19 @@ impl<'a> Look<'a> {
             |k| !self.seen[k].1.label.trim().is_empty(),
         )?;
         let still = |of: &[usize]| of.iter().map(|k| self.is[*k]).collect::<Option<Vec<_>>>();
+        if still(&was.within)? != now.within {
+            return None;
+        }
+        if self.snap.is_key(&all[i]) {
+            return Some(n);
+        }
         let mut beside: Vec<usize> = was
             .beside
             .iter()
             .map(|k| in_place(*k))
             .collect::<Option<_>>()?;
         beside.sort_unstable();
-        (still(&was.within)? == now.within && beside == now.beside).then_some(n)
+        (beside == now.beside).then_some(n)
     }
 
     /// Did text that grew push the element at `i`, which is gone, out of

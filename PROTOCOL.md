@@ -137,7 +137,8 @@ beside it, must be the same ones in the same place and in the same parts of the 
 nothing may have come up. So pressing a day in a calendar and then "Add Event" is one batch,
 although the list of the day's events changes in between. This is not so for a step that a
 person must approve, nor for one that uses the element of the step before it again: these
-end the batch with `invalidated_ref`.
+end the batch with `invalidated_ref`. A calculator's keys are what they say, whatever changes
+beside them, and may come twice in a row.
 
 It never clicks remembered coordinates. Each `observe` starts a new generation, so
 while a batch runs (this session's or another's) `observe` is refused with `busy`: a

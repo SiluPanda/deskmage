@@ -1424,6 +1424,41 @@ fn app_categories_cover_linux_and_windows_apps() {
 }
 
 #[test]
+fn a_calculators_delete_key_deletes_nothing() {
+    for bundle in [
+        "com.apple.calculator",
+        "org.gnome.Calculator",
+        "CalculatorApp.exe",
+    ] {
+        let calculator = app(bundle);
+        for label in ["Delete", "Löschen", "All Clear", "7"] {
+            let v = press(&calculator, Role::Button, label);
+            assert_eq!(v.tier, RiskTier::Yellow, "{bundle} {label:?} {v:?}");
+        }
+        // Its history is something else.
+        for (role, label) in [
+            (Role::Button, "Clear History"),
+            (Role::Button, "Delete All"),
+            (Role::MenuItem, "Delete"),
+            (Role::Button, "Send"),
+        ] {
+            let v = press(&calculator, role.clone(), label);
+            assert_eq!(v.tier, RiskTier::Red, "{bundle} {role} {label:?}");
+        }
+    }
+    for other in [
+        "com.apple.finder",
+        "com.apple.Notes",
+        "com.example.calculator",
+    ] {
+        assert_eq!(
+            press(&app(other), Role::Button, "Delete").tier,
+            RiskTier::Red
+        );
+    }
+}
+
+#[test]
 fn a_thing_to_buy_on_a_list_is_no_purchase() {
     let entries = [
         Role::Row,

@@ -433,6 +433,7 @@ pub struct AppCategories {
     /// Nothing is sold in this app, and its rows are called what a person
     /// called them ([`OWN_WORDS_APPS`]).
     pub own_words: bool,
+    pub calculator: bool,
 }
 
 pub const MESSAGING_APPS: &[&str] = &[
@@ -675,6 +676,21 @@ pub const OWN_WORDS_APPS: &[&str] = &[
     "microsoft.notes.exe",
     "obsidian.exe",
 ];
+/// Calculators: a key called "Delete" there takes back a digit.
+pub const CALCULATOR_APPS: &[&str] = &[
+    "com.apple.calculator",
+    // Linux and Windows.
+    "gnome-calculator",
+    "org.gnome.Calculator",
+    "kcalc",
+    "org.kde.kcalc",
+    "mate-calc",
+    "galculator",
+    "qalculate-gtk",
+    "calculatorapp.exe",
+    "win32calc.exe",
+    "calc.exe",
+];
 pub const SECURITY_PROMPT_APPS: &[&str] = &[
     "com.apple.SecurityAgent",
     "com.apple.coreservices.uiagent",
@@ -807,6 +823,11 @@ pub fn names_terminal(name: &str) -> bool {
         || TERMINAL_APPS.iter().any(|t| t.eq_ignore_ascii_case(name))
 }
 
+/// Is this a calculator? Its keys are what they say, whatever else is there.
+pub fn is_calculator(app: &AppContext) -> bool {
+    bundle_in(app, CALCULATOR_APPS)
+}
+
 fn bundle_in(app: &AppContext, list: &[&str]) -> bool {
     app.bundle_id
         .as_deref()
@@ -934,6 +955,7 @@ impl AppCategories {
             finance: false,
             file_manager: bundle_in(app, FILE_MANAGER_APPS),
             own_words: bundle_in(app, OWN_WORDS_APPS) || bundle_in(app, FILE_MANAGER_APPS),
+            calculator: is_calculator(app),
         };
         if let Some((host, path)) = app.url.as_deref().and_then(url_parts) {
             if MESSAGING_HOSTS.iter().any(|h| host_is(&host, h)) {
@@ -1186,11 +1208,24 @@ impl Firewall {
 
     /// `own`: the label is a person's own words in an app that sells
     /// nothing, so words of buying are no purchase.
-    fn red_label(&self, label: &str, cats: &AppCategories, own: bool, v: &mut Verdict) {
+    /// One of the names of `of`, or one that was read or described where no
+    /// element is known.
+    fn red_label(
+        &self,
+        label: &str,
+        cats: &AppCategories,
+        of: Option<&ElementInfo>,
+        v: &mut Verdict,
+    ) {
+        let own = cats.own_words && of.is_some_and(ElementInfo::is_entry);
+        // "Delete", but not "Clear History".
+        let key = cats.calculator
+            && of.is_some_and(|t| t.role == Role::Button)
+            && label.split_whitespace().count() == 1;
         if any_phrase(label, SEND_WORDS) || lexicon::SEND_LABELS.matches(label) {
             v.add(RiskTier::Red, "send_message", format!("{label:?}"));
         }
-        if any_phrase(label, DELETE_WORDS) || lexicon::DELETE_LABELS.matches(label) {
+        if !key && (any_phrase(label, DELETE_WORDS) || lexicon::DELETE_LABELS.matches(label)) {
             v.add(RiskTier::Red, "delete_data", format!("{label:?}"));
         }
         if !own && (any_phrase(label, FINANCE_WORDS) || lexicon::FINANCE_LABELS.matches(label)) {
@@ -1240,13 +1275,12 @@ impl Firewall {
             }
             // What was read there, or described, still counts.
             for l in target.map(ElementInfo::labels).unwrap_or_default() {
-                self.red_label(l, cats, false, v);
+                self.red_label(l, cats, None, v);
             }
             return;
         };
-        let own = cats.own_words && t.is_entry();
         for l in t.labels() {
-            self.red_label(l, cats, own, v);
+            self.red_label(l, cats, Some(t), v);
         }
         if t.role.is_text_input() {
             v.add(
@@ -1374,7 +1408,7 @@ impl Firewall {
         };
         let known = v.reasons.len();
         for l in c.labels() {
-            self.red_label(l, cats, cats.own_words && c.is_entry(), v);
+            self.red_label(l, cats, Some(c), v);
         }
         // Nothing else about the step names the control.
         if v.reasons.len() > known

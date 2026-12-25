@@ -912,9 +912,10 @@ struct Run {
 
 impl Run {
     /// Has a step before this one done something, and to another element
-    /// than `el`? Then the plan knew that the screen would change.
-    fn goes_on_with(&self, el: &Element) -> bool {
-        self.inputs > 0 && self.used != Some((el.source, el.identity))
+    /// than `el`? Then the plan knew that the screen would change. The same
+    /// `key` of a calculator may come twice.
+    fn goes_on_with(&self, el: &Element, key: bool) -> bool {
+        self.inputs > 0 && (key || self.used != Some((el.source, el.identity)))
     }
 
     fn emit(&self, e: BatchEvent) {
@@ -1994,7 +1995,11 @@ impl Engine {
             let (label, role) = (t.label.as_deref(), t.role.as_deref());
             let (mut el, mut handle, void) = self.element_amid(tok).await?;
             if let Some(void) = void {
-                if !run.goes_on_with(&el) {
+                let key = {
+                    let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                    reg.current().is_some_and(|s| s.is_key(&el))
+                };
+                if !run.goes_on_with(&el, key) {
                     return Err(void);
                 }
                 run.amid = Some(void);
@@ -5661,6 +5666,46 @@ mod page_backend_tests {
                 let res = e.run_batch(batch(vec![press(4)]), None, None).await;
                 assert!(!res.is_completed(), "{res:?}");
             }
+        }
+    }
+
+    /// A calculator's "All Clear" becomes "Delete" with the first digit. Its
+    /// other keys are what they were, also pressed twice.
+    #[tokio::test]
+    async fn a_calculators_keys_are_what_they_say() {
+        for (bundle, plan, done) in [
+            ("com.apple.calculator", vec![1, 3, 3, 1], vec![2, 4, 4, 2]),
+            // This key is another one now.
+            ("com.apple.calculator", vec![1, 2], vec![2]),
+            ("com.example.lift", vec![1, 3, 3, 1], vec![2]),
+        ] {
+            let desk = Arc::new(Lively {
+                renames: Some("Delete"),
+                ..Lively::of(Role::Button)
+            });
+            {
+                let mut now = desk.now.lock().unwrap();
+                now.app.bundle_id = Some(bundle.into());
+                now.elements = vec![
+                    el(1, Role::Window, "Calculator", None),
+                    el(2, Role::Button, "1", Some(0)),
+                    el(3, Role::Button, "All Clear", Some(0)),
+                    el(4, Role::Button, "8", Some(0)),
+                ];
+            }
+            let e = desk.engine();
+            let s = e.observe().await.unwrap();
+            let press = |i: &usize| Action::Press {
+                target: Target::token(s.elements[*i].token),
+            };
+            let batch = Batch {
+                id: None,
+                mode: ExecMode::Background,
+                actions: plan.iter().map(press).collect(),
+            };
+            let res = e.run_batch(batch, None, None).await;
+            assert_eq!(*desk.pressed.lock().unwrap(), done, "{bundle}: {res:?}");
+            assert_eq!(res.is_completed(), done.len() == plan.len(), "{res:?}");
         }
     }
 
