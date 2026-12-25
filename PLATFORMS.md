@@ -23,7 +23,7 @@ through `zbus`, X11 through `x11rb`. Building needs no `cmake` and no `-dev` pac
 | capability | X11 | Wayland |
 |---|---|---|
 | accessibility | AT-SPI2 on the accessibility bus | same, but positions are relative to the window (below) |
-| synthetic input | XTEST, with a spare keycode for characters the keymap lacks | the RemoteDesktop portal; the desktop asks the user once a session |
+| synthetic input | XTEST, with a spare keycode for characters the keymap lacks | the RemoteDesktop portal; the desktop asks the user, and remembers the answer if the user lets it |
 | the user's own input (mouse yield, Esc×2) | XInput2 raw events; XTEST devices are synthetic | the kernel's `/dev/input` devices (the `input` group) |
 | capture | frames scaled by the server (XRender), damage-driven, with a keyframe a second; screenshots | portal screenshots only |
 | voice audio | `pactl`, `parec` and `pacat` (PulseAudio's tools, which PipeWire's pulse server serves too), with a `module-echo-cancel` loaded per voice stream and unloaded after | same |

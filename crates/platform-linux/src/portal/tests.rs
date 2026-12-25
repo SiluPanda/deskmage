@@ -73,9 +73,19 @@ impl Screenshot {
     }
 }
 
+/// What the fake remembers its first answer by, and its second.
+const FIRST: &str = "0b7e5a4c-54a1-4b5e-9d4b-6f1f0f6d2a11";
+const SECOND: &str = "0b7e5a4c-54a1-4b5e-9d4b-6f1f0f6d2a12";
+
 struct Remote {
     log: Log,
     start_code: u32,
+    /// The user turned on nothing in the dialog.
+    nothing_allowed: bool,
+    /// The dialog is open until then.
+    answered: Option<Arc<tokio::sync::Notify>>,
+    /// The next session starts with this token.
+    next: Mutex<Option<&'static str>>,
 }
 
 fn session_of(options: &HashMap<String, OwnedVariant>) -> String {
@@ -102,13 +112,19 @@ impl Remote {
         options: HashMap<String, OwnedVariant>,
         #[zbus(connection)] conn: &Connection,
     ) -> fdo::Result<OwnedObjectPath> {
-        let types = options
-            .get("types")
-            .and_then(|v| u32::try_from(v.clone()).ok());
+        let number = |k: &str| options.get(k).and_then(|v| u32::try_from(v.clone()).ok());
         self.log.lock().unwrap().push(format!(
-            "SelectDevices {} {types:?}",
-            session.as_str().rsplit('/').nth(1).unwrap()
+            "SelectDevices {} {:?} persist={:?} restore={}",
+            session.as_str().rsplit('/').nth(1).unwrap(),
+            number("types"),
+            number("persist_mode"),
+            opt_str(&options, "restore_token"),
         ));
+        *self.next.lock().unwrap() = match opt_str(&options, "restore_token").as_str() {
+            "" => Some(FIRST),
+            FIRST => Some(SECOND),
+            _ => None,
+        };
         answer(conn, &options, 0, HashMap::new()).await
     }
 
@@ -120,6 +136,9 @@ impl Remote {
         #[zbus(connection)] conn: &Connection,
     ) -> fdo::Result<OwnedObjectPath> {
         self.log.lock().unwrap().push("Start".into());
+        if let Some(a) = &self.answered {
+            a.notified().await;
+        }
         let stream = |node: u32, x: i32, y: i32, w: i32, h: i32| {
             (
                 node,
@@ -133,13 +152,18 @@ impl Remote {
             stream(42, 0, 0, 1920, 1080),
             stream(43, 1920, 0, 1280, 1024),
         ];
-        let results = HashMap::from([
-            (
-                "devices".to_string(),
-                owned(Variant::from(KEYBOARD | POINTER)),
-            ),
+        let devices = if self.nothing_allowed {
+            0
+        } else {
+            KEYBOARD | POINTER
+        };
+        let mut results = HashMap::from([
+            ("devices".to_string(), owned(Variant::from(devices))),
             ("streams".to_string(), owned(Variant::from(streams))),
         ]);
+        if let Some(t) = *self.next.lock().unwrap() {
+            results.insert("restore_token".into(), owned(Variant::from(t)));
+        }
         answer(conn, &options, self.start_code, results).await
     }
 
@@ -235,7 +259,23 @@ impl Session {
 }
 
 pub(crate) async fn portal(file: PathBuf, start_code: u32) -> (Connection, Connection, Log) {
+    portal_with(file, start_code, |_| {}).await
+}
+
+async fn portal_with(
+    file: PathBuf,
+    start_code: u32,
+    set: impl FnOnce(&mut Remote),
+) -> (Connection, Connection, Log) {
     let log: Log = Arc::default();
+    let mut remote = Remote {
+        log: log.clone(),
+        start_code,
+        nothing_allowed: false,
+        answered: None,
+        next: Mutex::new(None),
+    };
+    set(&mut remote);
     let l = log.clone();
     let (client, server) = pair(move |b| {
         b.serve_at(
@@ -245,13 +285,7 @@ pub(crate) async fn portal(file: PathBuf, start_code: u32) -> (Connection, Conne
                 log: l.clone(),
             },
         )
-        .serve_at(
-            PATH,
-            Remote {
-                log: l.clone(),
-                start_code,
-            },
-        )
+        .serve_at(PATH, remote)
         .serve_at(PATH, Cast { log: l.clone() })
         .serve_at_fallback(format!("{PATH}/session"), Session { log: l })
     })
@@ -293,7 +327,7 @@ async fn a_screenshot_is_read_as_bgra_and_its_file_deleted() {
 #[tokio::test]
 async fn a_remote_desktop_session_places_the_pointer_on_the_right_screen() {
     let (client, _server, log) = portal(PathBuf::new(), 0).await;
-    let s = RemoteSession::start(&client).await.unwrap();
+    let s = RemoteSession::start(&client, None, || {}).await.unwrap();
     assert_eq!(s.devices, KEYBOARD | POINTER);
     assert_eq!(s.streams.len(), 2);
     s.move_to(100.0, 200.0).await.unwrap();
@@ -316,7 +350,7 @@ async fn a_remote_desktop_session_places_the_pointer_on_the_right_screen() {
         log,
         [
             "CreateSession".to_string(),
-            format!("SelectDevices {session_token} Some(3)"),
+            format!("SelectDevices {session_token} Some(3) persist=Some(2) restore="),
             "SelectSources Some(1)".into(),
             "Start".into(),
             "MotionAbsolute 42 100 200".into(),
@@ -334,7 +368,7 @@ async fn a_remote_desktop_session_places_the_pointer_on_the_right_screen() {
 #[tokio::test]
 async fn a_cancelled_dialog_is_a_refusal() {
     let (client, _server, _log) = portal(PathBuf::new(), 1).await;
-    match RemoteSession::start(&client).await {
+    match RemoteSession::start(&client, None, || {}).await {
         Err(PlatformError::PermissionDenied(m)) => assert!(m.contains("cancelled"), "{m}"),
         other => panic!("{other:?}"),
     }
@@ -404,4 +438,63 @@ fn every_png_kind_decodes_to_bgra() {
     assert_eq!(px(png::ColorType::Grayscale, &[7]), [7, 7, 7, 255]);
     assert_eq!(px(png::ColorType::GrayscaleAlpha, &[7, 9]), [7, 7, 7, 9]);
     assert!(decode_png(b"not a png").is_err());
+}
+
+/// The desktop asks once. Its answer stands for one more session, which
+/// gives the next: each token is good for one.
+#[tokio::test]
+async fn the_answer_to_the_dialog_is_remembered_from_session_to_session() {
+    let dir = std::env::temp_dir().join(format!("deskmage-remembered-{}", std::process::id()));
+    let file = dir.join("deskmage/remote-desktop");
+    let remembered = Remembered::at(file.clone());
+    assert_eq!(remembered.read(), None);
+    let (client, _server, log) = portal(PathBuf::new(), 0).await;
+    let start = async |restore| {
+        let s = RemoteSession::start(&client, restore, || {}).await.unwrap();
+        let asked = log.lock().unwrap().drain(..).nth(1).unwrap();
+        (s.restore, asked.rsplit_once(' ').unwrap().1.to_string())
+    };
+    let (next, sent) = start(remembered.read()).await;
+    assert_eq!((next.as_deref(), sent.as_str()), (Some(FIRST), "restore="));
+    remembered.keep(next.as_deref()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let (next, sent) = start(remembered.read()).await;
+    assert_eq!(next.as_deref(), Some(SECOND));
+    assert_eq!(sent, format!("restore={FIRST}"));
+    remembered.keep(next.as_deref()).unwrap();
+    assert_eq!(remembered.read().as_deref(), Some(SECOND));
+    // The desktop did not remember it this time: the file goes.
+    let (next, _) = start(remembered.read()).await;
+    assert_eq!(next, None);
+    remembered.keep(None).unwrap();
+    assert!(!file.exists());
+    remembered.keep(None).unwrap();
+    // What is no token would fail the call.
+    let (_, sent) = start(Some("not a token".into())).await;
+    assert_eq!(sent, "restore=");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn an_open_dialog_is_explained_and_one_without_the_switch_says_which() {
+    let answered = Arc::new(tokio::sync::Notify::new());
+    let gate = answered.clone();
+    let (client, _server, _log) = portal_with(PathBuf::new(), 0, move |r| {
+        r.answered = Some(gate);
+        r.nothing_allowed = true;
+    })
+    .await;
+    // The user reads the explanation, then answers.
+    let s = RemoteSession::start(&client, None, move || answered.notify_one()).await;
+    match s {
+        Err(PlatformError::PermissionDenied(m)) => {
+            assert!(m.contains("Allow Remote Interaction"), "{m}");
+        }
+        other => panic!("{other:?}"),
+    }
 }

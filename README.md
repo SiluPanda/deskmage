@@ -161,7 +161,7 @@ alternatives.
 
 | | |
 |---|---|
-| **macOS** (14 or later, Apple silicon) | Tested on a real Mac. In Apple's own apps on macOS 26, our model got [11 of 11 everyday requests](docs/MODEL.md#how-well-it-works) right. |
+| **macOS** (14 or later, Apple silicon) | Tested on a real Mac. In Apple's own apps on macOS 15, 26 and 27, our model got [11 of 11 everyday requests](docs/MODEL.md#how-well-it-works) right. |
 | **Linux** | Works with real GTK apps on X11, under GNOME too, on a virtual screen. KDE, Wayland and Qt apps are untried. |
 | **Windows** | Works with Notepad, Calculator, File Explorer and a browser on Windows Server 2025, on a virtual screen. Windows 10 and 11 are untried. |
 

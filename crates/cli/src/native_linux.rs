@@ -5,11 +5,11 @@
 //!
 //! * on X11, the X server throughout: XTEST input, XInput2 for the user's
 //!   own keys and mouse, XRender-scaled frames;
-//! * on Wayland, the desktop portal, which asks the user once a session
-//!   for remote control, and the kernel's input devices for the kill
-//!   switch and for the review card, whose clicks count only with a
-//!   physical press (the `input` group). There are no live frames on
-//!   Wayland: waits rest on accessibility events.
+//! * on Wayland, the desktop portal, which asks the user for remote
+//!   control and remembers the answer if they let it, and the kernel's
+//!   input devices for the kill switch and for the review card, whose
+//!   clicks count only with a physical press (the `input` group). There
+//!   are no live frames on Wayland: waits rest on accessibility events.
 //!
 //! There is no menu bar: after Esc Esc or a yield to the user's mouse,
 //! the pill says so, and a click on it (the user's own, never synthetic
@@ -34,8 +34,10 @@ use deskmage_core::sovereignty::{AbortCause, SovereigntySignal};
 use deskmage_platform_linux::a11y::LinuxAccessibility;
 use deskmage_platform_linux::audio::PulseAudio;
 use deskmage_platform_linux::capture::{PortalCapture, X11Capture, stream_displays};
+use deskmage_platform_linux::input::watch::hears_keyboard;
 use deskmage_platform_linux::input::{ActivePid, PortalInput, X11Input};
 use deskmage_platform_linux::overlay::X11Overlay;
+use deskmage_platform_linux::portal::Remembered;
 use deskmage_platform_linux::session::{DisplayKind, Session};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -168,11 +170,19 @@ fn parts(
             })
         }
         DisplayKind::Wayland => {
+            // Before the desktop asks for anything that would be in vain.
+            hears_keyboard().map_err(|e| format!("the kill switch could not be armed: {e}"))?;
             let a = ax.clone();
             let active: ActivePid = Arc::new(move || a.active_pid_blocking());
-            let input = PortalInput::start(opts.scope_pid, active)
-                .map_err(|e| format!("the desktop portal's remote control: {e}"))?;
+            let remembered = deskmage_core::dirs::data_dir("remote-desktop").map(Remembered::at);
+            let input = PortalInput::start(opts.scope_pid, active, remembered, || {
+                eprintln!("deskmage: {ASKING}");
+            })
+            .map_err(|e| format!("the desktop portal's remote control: {e}"))?;
             let screens = stream_displays(&input.streams());
+            if screens.is_empty() {
+                return Err(NO_SCREEN.into());
+            }
             let capture = if opts.capture {
                 Some(Arc::new(
                     PortalCapture::new(ax.clone(), screens.clone())
@@ -193,6 +203,11 @@ fn parts(
 }
 
 const NO_DESKTOP: &str = "no graphical session: neither WAYLAND_DISPLAY nor DISPLAY is set";
+/// While the desktop's own dialog waits.
+const ASKING: &str = "your desktop asks now whether deskmage may use your keyboard and mouse. \
+     In GNOME, turn on “Allow Remote Interaction”, click your screen, and then “Share”.";
+const NO_SCREEN: &str = "the desktop's dialog shared no screen. Try again, and click your screen \
+     there before “Share”";
 
 fn pill(overlay: &dyn PlatformOverlay, mode: PillMode, text: &str) {
     let _ = overlay.apply(OverlayCommand::Pill {

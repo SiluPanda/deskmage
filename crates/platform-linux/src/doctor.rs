@@ -250,7 +250,10 @@ pub fn judge(f: &Facts) -> Vec<Check> {
             ok: f.remote_desktop_portal.is_some(),
             found: f.remote_desktop_portal.map_or_else(
                 || "no RemoteDesktop portal".into(),
-                |v| format!("RemoteDesktop portal v{v}: asks you once a session"),
+                |v| {
+                    let asks = if v < 2 { "each time" } else { "the first time" };
+                    format!("RemoteDesktop portal v{v}: asks you {asks}")
+                },
             ),
             fix: "a portal backend with RemoteDesktop: GNOME or KDE (wlroots has none)",
         });

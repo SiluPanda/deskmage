@@ -227,11 +227,17 @@ impl<T: Read + AsRawFd + Send> Device for T {}
 /// Opens the devices that appeared since: given the nodes already open.
 pub type Rescan = Box<dyn FnMut(&HashSet<PathBuf>) -> Vec<(PathBuf, Box<dyn Device>)> + Send>;
 
-/// Watch the kernel's event devices. Refused when no keyboard can be read
-/// (Esc Esc would go unheard).
-pub fn watch_evdev(handler: RawEventHandler) -> PlatformResult<StreamHandle> {
-    const SYS: &str = "/sys/class/input";
-    const DEV: &str = "/dev/input";
+const SYS: &str = "/sys/class/input";
+const DEV: &str = "/dev/input";
+
+/// Whether [`watch_evdev`] can hear Esc Esc, before anything else is asked
+/// of the user.
+pub fn hears_keyboard() -> PlatformResult<()> {
+    open_devices().map(drop)
+}
+
+/// The kernel's event devices that can be read, a keyboard among them.
+fn open_devices() -> PlatformResult<Vec<(PathBuf, Box<dyn Device>)>> {
     let mut opened: Vec<(PathBuf, Box<dyn Device>)> = Vec::new();
     let (mut denied, mut keyboard) = (0, false);
     for d in event_devices(Path::new(SYS), Path::new(DEV)) {
@@ -254,6 +260,13 @@ pub fn watch_evdev(handler: RawEventHandler) -> PlatformResult<StreamHandle> {
             "no keyboard found to hear Esc Esc on".into()
         }));
     }
+    Ok(opened)
+}
+
+/// Watch the kernel's event devices. Refused when no keyboard can be read
+/// (Esc Esc would go unheard).
+pub fn watch_evdev(handler: RawEventHandler) -> PlatformResult<StreamHandle> {
+    let opened = open_devices()?;
     let rescan: Rescan = Box::new(|open| {
         event_devices(Path::new(SYS), Path::new(DEV))
             .into_iter()
@@ -278,8 +291,6 @@ pub fn is_physical_press(e: &InputEvent) -> bool {
 /// Call `on_press` at each physical press of the kernel's pointing
 /// devices (see [`is_physical_press`]). Refused when none can be read.
 pub fn watch_evdev_presses(on_press: Box<dyn FnMut() + Send>) -> PlatformResult<StreamHandle> {
-    const SYS: &str = "/sys/class/input";
-    const DEV: &str = "/dev/input";
     let open = |known: &HashSet<PathBuf>| {
         event_devices(Path::new(SYS), Path::new(DEV))
             .into_iter()

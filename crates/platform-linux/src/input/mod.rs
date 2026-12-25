@@ -23,7 +23,7 @@ use deskmage_core::platform::{
 
 use crate::dbus::{BusThread, from_zbus};
 use crate::keys::{char_keysym, key_keysym};
-use crate::portal::{self, RemoteSession};
+use crate::portal::{self, Remembered, RemoteSession};
 
 pub use x11::X11Input;
 
@@ -122,16 +122,27 @@ impl std::fmt::Debug for PortalInput {
 }
 
 impl PortalInput {
-    /// Ask the desktop for keyboard and pointer control: it shows its
-    /// dialog the first time.
-    pub fn start(scope: Option<i32>, active: ActivePid) -> PlatformResult<Self> {
+    /// Ask the desktop for keyboard and pointer control. It shows its
+    /// dialog the first time (`asking` is called then), and later on if the
+    /// user did not let it remember the answer.
+    pub fn start(
+        scope: Option<i32>,
+        active: ActivePid,
+        remembered: Option<Remembered>,
+        asking: impl FnOnce() + Send + 'static,
+    ) -> PlatformResult<Self> {
         let bus = BusThread::start("deskmage-portal")?;
+        let restore = remembered.as_ref().and_then(Remembered::read);
         let session = bus.block(async {
             let conn = zbus::Connection::session()
                 .await
                 .map_err(|e| from_zbus(e, "the session bus"))?;
-            RemoteSession::start(&conn).await
+            RemoteSession::start(&conn, restore, asking).await
         })?;
+        if let Some(r) = remembered {
+            // Failing that, the desktop asks again next time.
+            let _ = r.keep(session.restore.as_deref());
+        }
         Ok(Self::over(bus, session, scope, active))
     }
 
@@ -274,7 +285,7 @@ mod tests {
             .block(async { Ok(portal(PathBuf::new(), 0).await) })
             .unwrap();
         let session = bus
-            .block(async move { RemoteSession::start(&client).await })
+            .block(async move { RemoteSession::start(&client, None, || {}).await })
             .unwrap();
         log.lock().unwrap().clear();
         let input = PortalInput::over(bus, session, scope, active);

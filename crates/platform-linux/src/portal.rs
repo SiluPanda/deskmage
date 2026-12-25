@@ -40,6 +40,10 @@ pub const BTN_MIDDLE: i32 = 0x112;
 
 /// How long a request may wait on the user (a permission dialog).
 pub const USER_TIMEOUT: Duration = Duration::from_secs(120);
+/// The desktop answers sooner than this when it asks nobody.
+const UNASKED: Duration = Duration::from_millis(700);
+/// The permission holds until the user takes it back (`SelectDevices`).
+const UNTIL_REVOKED: u32 = 2;
 
 /// A request's results.
 pub type Results = HashMap<String, OwnedVariant>;
@@ -209,6 +213,50 @@ pub fn decode_png(bytes: &[u8]) -> PlatformResult<Image> {
     })
 }
 
+fn is_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+/// What stands for the answer that the desktop remembers, in a file that
+/// only the user can read. It is good for one session, which gives the next.
+#[derive(Clone, Debug)]
+pub struct Remembered(PathBuf);
+
+impl Remembered {
+    pub fn at(path: PathBuf) -> Self {
+        Remembered(path)
+    }
+
+    pub fn read(&self) -> Option<String> {
+        let s = std::fs::read_to_string(&self.0).ok()?;
+        Some(s.trim().to_string())
+    }
+
+    /// Keep `token` for the next session, or forget the last one.
+    pub fn keep(&self, token: Option<&str>) -> std::io::Result<()> {
+        if let Err(e) = std::fs::remove_file(&self.0)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e);
+        }
+        let Some(token) = token else {
+            return Ok(());
+        };
+        if let Some(dir) = self.0.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut how = std::fs::OpenOptions::new();
+        how.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut how, 0o600);
+        std::io::Write::write_all(&mut how.open(&self.0)?, token.as_bytes())
+    }
+}
+
 /// The local path of a `file://` URI, percent-decoded.
 pub fn file_uri_path(uri: &str) -> PlatformResult<PathBuf> {
     let rest = uri
@@ -306,6 +354,8 @@ pub struct RemoteSession {
     session: OwnedObjectPath,
     pub devices: u32,
     pub streams: Vec<Stream>,
+    /// Starts the next session without a dialog, once.
+    pub restore: Option<String>,
 }
 
 impl std::fmt::Debug for RemoteSession {
@@ -319,8 +369,14 @@ impl std::fmt::Debug for RemoteSession {
 }
 
 impl RemoteSession {
-    /// Ask for keyboard and pointer (the desktop shows its dialog).
-    pub async fn start(conn: &Connection) -> PlatformResult<RemoteSession> {
+    /// Ask for keyboard and pointer. The desktop shows its dialog, unless
+    /// `restore` stands for an answer that it remembers; `asking` is called
+    /// when it does.
+    pub async fn start(
+        conn: &Connection,
+        restore: Option<String>,
+        asking: impl FnOnce(),
+    ) -> PlatformResult<RemoteSession> {
         let session_token = token("session");
         let r = request(conn, REMOTE_DESKTOP, "CreateSession", |t| {
             let mut o = options(t);
@@ -335,6 +391,12 @@ impl RemoteSession {
         request(conn, REMOTE_DESKTOP, "SelectDevices", |t| {
             let mut o = options(t);
             o.insert("types", Variant::from(KEYBOARD | POINTER));
+            // A portal older than version 2 knows neither, and asks each time.
+            o.insert("persist_mode", Variant::from(UNTIL_REVOKED));
+            // Anything else than a UUID would fail the call.
+            if let Some(r) = restore.filter(|r| is_uuid(r)) {
+                o.insert("restore_token", Variant::from(r));
+            }
             (&session, o)
         })
         .await?;
@@ -347,14 +409,24 @@ impl RemoteSession {
             (&session, o)
         })
         .await;
-        let r = request(conn, REMOTE_DESKTOP, "Start", |t| {
-            (&session, "", options(t))
-        })
-        .await?;
+        let r = {
+            let mut start = std::pin::pin!(request(conn, REMOTE_DESKTOP, "Start", |t| {
+                (&session, "", options(t))
+            }));
+            tokio::select! {
+                r = &mut start => r,
+                () = tokio::time::sleep_until(tokio::time::Instant::now() + UNASKED) => {
+                    asking();
+                    start.await
+                }
+            }?
+        };
         let devices = get::<u32>(&r, "devices").unwrap_or(0);
         if devices & (KEYBOARD | POINTER) == 0 {
             return Err(PlatformError::PermissionDenied(
-                "the desktop allowed no keyboard or pointer control".into(),
+                "the desktop's dialog allowed no keyboard or mouse. Try again, and turn on \
+                 “Allow Remote Interaction” there"
+                    .into(),
             ));
         }
         Ok(RemoteSession {
@@ -362,6 +434,7 @@ impl RemoteSession {
             session,
             devices,
             streams: streams(&r),
+            restore: get(&r, "restore_token"),
         })
     }
 
