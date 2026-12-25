@@ -17,6 +17,7 @@ use deskmage_core::gate::{
     ApprovalProof, ConfirmationGate, ConfirmationRequest, DenyAllGate, HumanDecision, Scripted,
     ScriptedGate,
 };
+use deskmage_core::geometry::Point;
 use deskmage_core::keys::{Key, KeyCombo, Modifier, NamedKey};
 use deskmage_core::platform::{
     KeyDest, MouseEventKind, OverlayCommand, PillMode, PlatformAccessibility, PlatformInput,
@@ -685,6 +686,75 @@ async fn target_that_moves_while_awaiting_approval_is_not_acted_on() {
         res.status
     );
     assert!(r.sim.note_titles().contains(&"Groceries".to_string()));
+}
+
+/// The user answers a card with the mouse, which the agent then needs. That
+/// is no reason to stop: it clicks as soon as their hand has left the mouse.
+/// Whoever takes it after that wants it.
+#[tokio::test(start_paused = true)]
+async fn the_hand_that_approves_a_click_does_not_stop_it() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let r = rig_with_gate(Arc::new(ManualGate(Mutex::new(tx))));
+    let click = |label: &str, role: &str| Action::Click {
+        target: Target::label_role(label, role),
+        button: MouseButton::Left,
+        count: 1,
+        modifiers: vec![],
+    };
+    let steps = vec![
+        click("Groceries", "row"),
+        click("Delete", "button"),
+        Action::WaitFor {
+            any: vec![exists("never there")],
+            all: vec![],
+            timeout_ms: 5_000,
+        },
+    ];
+    let mut watchdog = r.engine.watchdog();
+    let began = Instant::now();
+    let mut hand = |x: f64, clicks: bool| {
+        let at = Point::new(x, 500.0);
+        watchdog.on_event(&RawInputEvent {
+            kind: match clicks {
+                true => RawInputKind::MouseDown { at },
+                false => RawInputKind::MouseMoved { at },
+            },
+            at_ns: began.elapsed().as_nanos() as u64,
+            synthetic: false,
+        })
+    };
+    let there = |r: &Rig| r.sim.note_titles().contains(&"Groceries".to_string());
+    let ms = std::time::Duration::from_millis;
+    let engine = r.engine.clone();
+    let task = tokio::spawn(async move {
+        engine
+            .run_batch(batch(ExecMode::Drive, steps), None, None)
+            .await
+    });
+    let (req, answer) = rx.recv().await.expect("confirmation requested");
+    // To the card, a moment to read it, and its click, which the watchdog
+    // may be the last to see.
+    for x in [0.0, 200.0, 400.0] {
+        assert!(hand(x, false).is_none(), "on its way to the card");
+        tokio::time::advance(ms(20)).await;
+    }
+    tokio::time::advance(ms(2_000)).await;
+    let _ = answer.send(HumanDecision::Approve(ApprovalProof::for_request(&req)));
+    tokio::time::advance(ms(5)).await;
+    assert!(hand(400.0, true).is_none(), "the click on the card");
+    for x in [500.0, 600.0, 700.0] {
+        tokio::time::advance(ms(100)).await;
+        assert!(hand(x, false).is_none(), "on its way from the card");
+        assert!(there(&r), "the mouse was taken out of a moving hand");
+    }
+    for _ in 0..100 {
+        tokio::time::advance(ms(10)).await;
+    }
+    assert!(!there(&r), "approved, and not done");
+    assert!(hand(0.0, false).is_none());
+    tokio::time::advance(ms(20)).await;
+    assert!(matches!(hand(300.0, false), Some(SovereigntySignal::Yield)));
+    task.await.unwrap();
 }
 
 /// A Return with no target runs the terminal's line: the approval covers

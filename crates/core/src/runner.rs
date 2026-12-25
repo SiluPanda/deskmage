@@ -2499,6 +2499,8 @@ impl Engine {
         if let Some(o) = &self.overlay {
             self.input.set_guard_rects(o.guard_rects());
         }
+        // The user answers with the mouse: it is theirs meanwhile.
+        let drives = self.pointer_active.swap(false, Ordering::SeqCst);
         let deadline = Instant::now() + self.cfg.confirm_timeout;
         // Biased: a stop always beats a simultaneous approval, and an
         // approval that lands exactly at the deadline is too late.
@@ -2515,6 +2517,12 @@ impl Engine {
             }
             d = rx => d.ok(),
         };
+        if drives {
+            // Their click may be seen only now, and their hand has yet to
+            // leave the card.
+            self.yield_ctl.used();
+            self.pointer_active.store(true, Ordering::SeqCst);
+        }
         self.overlay(run, OverlayCommand::Review { card: None });
         // The card is gone: its region no longer refuses the approved action.
         if let Some(o) = &self.overlay {

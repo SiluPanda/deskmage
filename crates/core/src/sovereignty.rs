@@ -342,8 +342,9 @@ impl YieldControl {
         self.hand.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The user uses the mouse, which is not the agent's now.
-    fn used(&self) {
+    /// The user uses the mouse, which is not the agent's now, or has just
+    /// answered a card with it.
+    pub fn used(&self) {
         *self.hand() = Some(tokio::time::Instant::now());
     }
 
