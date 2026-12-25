@@ -205,8 +205,9 @@ fn parts(
 const NO_DESKTOP: &str = "no graphical session: neither WAYLAND_DISPLAY nor DISPLAY is set";
 /// While the desktop's own dialog waits.
 const ASKING: &str = "your desktop asks now whether deskmage may use your keyboard and mouse. \
-     In GNOME, turn on “Allow Remote Interaction”, click your screen, and then “Share”.";
-const NO_SCREEN: &str = "the desktop's dialog shared no screen. Try again, and click your screen \
+     In GNOME, turn on “Allow Remote Interaction”, then click “Share”. If you have more than one \
+     screen, choose one there first.";
+const NO_SCREEN: &str = "the desktop's dialog shared no screen. Try again, and choose your screen \
      there before “Share”";
 
 fn pill(overlay: &dyn PlatformOverlay, mode: PillMode, text: &str) {

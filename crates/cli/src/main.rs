@@ -1568,7 +1568,7 @@ fn playbook_cmd(cmd: PlaybookCmd) -> Result<ExitCode, String> {
 
 fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
     use deskmage_brain::advisor::Advisor;
-    use deskmage_brain::task::{Task, TaskConfig, TaskOutcome, with_answer};
+    use deskmage_brain::task::{Task, TaskConfig, TaskOutcome, TaskReport, with_answer};
     use deskmage_brain::voice::JpegOptions;
     use deskmage_cli::demo::Style;
     use deskmage_cli::told::Teller;
@@ -1605,6 +1605,11 @@ fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
     if let (Some(why), None) = (&no_planner, &store) {
         return Err(format!("with --no-playbooks, {why}"));
     }
+    // Said before the desktop is asked for its permissions, which would be
+    // for nothing.
+    let fits = |s: &deskmage_core::playbook::PlaybookStore| s.find(&t.request, None).is_some();
+    let nothing_fits = (planner.is_none() && !store.as_ref().is_some_and(fits))
+        .then(|| TaskReport::nothing_fits(&t.request));
     let secrets = task::secrets_from(std::env::vars());
     let cfg = TaskConfig {
         mode,
@@ -1702,7 +1707,13 @@ fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
                 }
             })
         };
-    let report = if t.sim {
+    let report = if let Some(report) = nothing_fits {
+        if person {
+            let mut teller = Teller::new(std::io::stdout(), Style::detect());
+            let _ = teller.ended(&report, no_planner.as_deref());
+        }
+        report
+    } else if t.sim {
         sim_session(parts, move |rig| work(rig.engine.clone(), TaskStop::new()))?
     } else {
         native_session(&t.native, parts, work)?

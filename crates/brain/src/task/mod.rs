@@ -347,7 +347,37 @@ fn millis(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
+/// Why a request came to nothing with neither a playbook nor a planner.
+const NOTHING_FITS: &str = "no playbook matches, and no planner is set";
+
 impl TaskReport {
+    fn new(request: &str) -> TaskReport {
+        TaskReport {
+            request: request.trim().to_string(),
+            outcome: TaskOutcome::GaveUp {
+                reason: String::new(),
+            },
+            playbook: None,
+            turns: Vec::new(),
+            checks: Vec::new(),
+            advice: Vec::new(),
+            saved: None,
+            usage: TaskUsage::default(),
+            elapsed: Duration::ZERO,
+        }
+    }
+
+    /// For a request that no playbook fits, with no planner either: what
+    /// [`Task::run`] would come to, without a look at the desktop.
+    pub fn nothing_fits(request: &str) -> TaskReport {
+        TaskReport {
+            outcome: TaskOutcome::GaveUp {
+                reason: NOTHING_FITS.into(),
+            },
+            ..TaskReport::new(request)
+        }
+    }
+
     pub fn is_done(&self) -> bool {
         matches!(self.outcome, TaskOutcome::Done { .. })
     }
@@ -403,19 +433,7 @@ impl<'a> Task<'a> {
     pub async fn run(&self, request: &str) -> TaskReport {
         let started = Instant::now();
         let request = request.trim();
-        let mut report = TaskReport {
-            request: request.to_string(),
-            outcome: TaskOutcome::GaveUp {
-                reason: String::new(),
-            },
-            playbook: None,
-            turns: Vec::new(),
-            checks: Vec::new(),
-            advice: Vec::new(),
-            saved: None,
-            usage: TaskUsage::default(),
-            elapsed: Duration::ZERO,
-        };
+        let mut report = TaskReport::new(request);
         let outcome = self.cascade(request, &mut report).await;
         report.outcome = outcome;
         report.elapsed = started.elapsed();
@@ -523,7 +541,7 @@ impl<'a> Task<'a> {
                     (None, Some((name, why))) => {
                         format!("playbook {name} was not replayed ({why}), and no planner is set")
                     }
-                    (None, None) => "no playbook matches, and no planner is set".into(),
+                    (None, None) => NOTHING_FITS.into(),
                 },
             };
         };
