@@ -54,6 +54,9 @@ on your `PATH`.
 The macOS app is not notarized yet. If you download the disk image in a browser, macOS
 blocks the first open: allow it in System Settings › Privacy & Security.
 
+To update, run the same line again. The guide says
+[how to remove it, and what it sends](docs/GUIDE.md#updates-removal-and-your-data).
+
 <details>
 <summary>What <code>deskmage demo</code> looks like</summary>
 <br />
@@ -112,6 +115,8 @@ in the instructions to a model:
   a shell command that changes something.
 - **Red waits for you.** An agent cannot approve its own steps: the protocol has no message
   for it, and a click made by software on the red card counts for nothing.
+- **Nothing leaves your computer** unless you choose a cloud model. There is no account, no
+  telemetry and no check for updates.
 - **Passwords stay private.** What is in a password field is left out of what a model gets to
   read, and the field is blacked out before a screenshot leaves the capture layer.
 - **You always win.** Esc twice stops everything and lets go of every key. Your mouse is yours
@@ -167,7 +172,7 @@ alternatives.
 
 | | |
 |---|---|
-| **macOS** (14 or later, Apple silicon) | Tested on a real Mac. In Apple's own apps on macOS 15, 26 and 27, our model got [11 of 11 everyday requests](docs/MODEL.md#how-well-it-works) right. |
+| **macOS** (14 or later, Apple silicon) | Clicking and typing are tested on a real Mac. Our model is tested on GitHub's virtual ones: in Apple's own apps on macOS 15, 26 and 27 it got [11 of 11 everyday requests](docs/MODEL.md#how-well-it-works) right. |
 | **Linux** | Works with GNOME's own apps and Chrome, on X11 and on Wayland (Ubuntu 24.04), on virtual screens. On Wayland it needs GNOME to click. KDE is untried. |
 | **Windows** | Works with Notepad, File Explorer and a browser on Windows 11 and Windows Server 2025, on virtual screens. Windows 10 is untried. |
 

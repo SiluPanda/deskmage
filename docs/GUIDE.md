@@ -11,6 +11,7 @@ source it is `./target/release/deskmage`.
 - [Muscle memory](#muscle-memory): tasks it repeats without a model
 - [Finding what has no name](#finding-what-has-no-name)
 - [A second opinion in one pass](#a-second-opinion-in-one-pass)
+- [Updates, removal and your data](#updates-removal-and-your-data)
 
 ## First steps
 
@@ -288,3 +289,43 @@ deskmage decide ask "Is this the sign-in page?" \
   fits a temperature per kind of question to recorded decisions, and prints the expected
   calibration error, Brier score and log loss before and after. Pass the file with
   `--decider-calibration`; it applies only to the model it was fitted for.
+
+## Updates, removal and your data
+
+**What leaves your computer.** With the built-in rules or a local model, nothing. There is no
+account and no telemetry, and Deskmage does not check for updates. It goes online only for what
+you choose:
+
+- **Downloading a model** gets files from huggingface.co and github.com.
+- **A cloud model** gets your request, the names and texts in the window in front, and a picture
+  of the screen, again after each step. What is in a password field is left out of the text, and
+  the field is black in the picture.
+- **`deskmage voice`** sends what the microphone hears to Google or OpenAI, and the same pictures.
+
+The apps it uses for you, such as your browser, go online as they always do.
+
+**Update.** Quit Deskmage, run the [install line](../README.md#install) again, and open it. On
+Windows, put the new files in place of the old ones. Your models and saved tasks stay.
+
+**Remove it from a Mac.** Quit Deskmage first (the icon in the menu bar has Quit Deskmage).
+
+```sh
+tccutil reset All dev.deskmage.app                  # its permissions
+rm -rf ~/Applications/Deskmage.app ~/.local/bin/deskmage
+rm -rf ~/Library/Application\ Support/Deskmage      # models and saved tasks
+```
+
+**Remove it from Linux.**
+
+```sh
+rm -rf ~/.local/bin/deskmage ~/.local/share/doc/deskmage
+rm -f ~/.local/share/applications/deskmage.desktop
+rm -f ~/.local/share/icons/hicolor/scalable/apps/deskmage.svg
+rm -rf ~/.local/share/deskmage                      # models and saved tasks
+```
+
+**Remove it from Windows.** Delete the folder you unzipped, and `%LOCALAPPDATA%\Deskmage`, which
+holds models and saved tasks.
+
+If you gave it a key for a cloud model, delete that too: in Keychain Access, in your password
+manager on Linux, or in Windows' Credential Manager, look for `dev.deskmage.app`.
