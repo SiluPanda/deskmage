@@ -2,6 +2,10 @@
 
 All notable changes to `deskmage` are documented in this file.
 
+## [Unreleased]
+
+- `deskmage demo | head` ends quietly. It looked like a crash before.
+
 ## [0.2.0] — 2026-12-25
 
 **In short**

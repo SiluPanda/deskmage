@@ -181,6 +181,45 @@ fn the_demo_runs_the_acts_it_is_named() {
     );
 }
 
+/// `deskmage demo | head -1`: the reader leaves after its line. The demo
+/// ends too, takes its files with it, and does not look like a crash.
+#[test]
+fn the_demo_ends_quietly_when_its_reader_leaves() {
+    use std::io::{BufRead, BufReader, Read};
+    let scratch = Path::new(env!("CARGO_TARGET_TMPDIR")).join("demo-unread");
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(&scratch).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_deskmage"))
+        .args(["demo", "--no-input"])
+        .env("DESKMAGE_MODELS", NO_MODELS)
+        // Where its temporary folder goes: Unix, then Windows.
+        .env("TMPDIR", &scratch)
+        .env("TMP", &scratch)
+        .env("TEMP", &scratch)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut first = String::new();
+    // The reader goes at the end of this line, and its end of the pipe.
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let mut said = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut said)
+        .unwrap();
+    let ended = child.wait().unwrap();
+    assert!(!ended.success(), "it had more to say than one line");
+    assert_eq!(said, "");
+    let left: Vec<_> = std::fs::read_dir(&scratch).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
 #[test]
 fn run_sim_executes_and_reports_six_clocks() {
     let out = deskmage(&["run", "--sim"], PLAN);

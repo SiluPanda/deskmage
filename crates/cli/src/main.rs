@@ -848,9 +848,31 @@ fn main() -> ExitCode {
     }
 }
 
+/// `deskmage demo | head` closes the pipe once it has its lines. The next one
+/// ends the demo, and that is no crash to report. (Only for the demo, which
+/// touches nothing real: elsewhere, a result that could not be printed is
+/// worth a word.)
+fn quiet_once_no_one_reads() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // What `println!` says: 32 is EPIPE, 109 and 232 are Windows' words
+        // for a pipe that has ended and for one that is being closed.
+        let no_one_reads = info.payload_as_str().is_some_and(|said| {
+            said.starts_with("failed printing to stdout")
+                && ["(os error 32)", "(os error 109)", "(os error 232)"]
+                    .iter()
+                    .any(|code| said.ends_with(code))
+        });
+        if !no_one_reads {
+            report(info);
+        }
+    }));
+}
+
 fn run(cmd: Cmd) -> Result<ExitCode, String> {
     match cmd {
         Cmd::Demo { acts, no_input } => {
+            quiet_once_no_one_reads();
             let asks =
                 !no_input && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
             let human: Arc<dyn demo::Human> = if asks {
