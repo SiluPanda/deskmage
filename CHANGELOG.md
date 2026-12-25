@@ -9,6 +9,8 @@ All notable changes to `deskmage` are documented in this file.
   show a switch that was on and did nothing, until you removed Deskmage from the list by hand.
 - The guide says how to update and remove Deskmage, and what it sends: nothing, unless you choose
   a cloud model.
+- The Mac app is signed with a key of our own. From the next update on, macOS keeps the
+  permissions you gave it.
 
 ## [0.2.0] — 2026-12-25
 

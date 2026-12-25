@@ -18,7 +18,8 @@
 #                      keychain, such as a self-signed certificate made once in
 #                      Keychain Access (Certificate Assistant › Create a Certificate,
 #                      type Code Signing). macOS privacy grants then survive
-#                      rebuilds.
+#                      rebuilds. Our releases are signed this way, with a key that
+#                      scripts/signing-key.sh takes from the repository's secrets.
 #   (none of these)    Ad-hoc signing. The app runs on this Mac. To macOS privacy
 #                      settings each rebuild is a new app, and Gatekeeper on other
 #                      Macs refuses it.
@@ -176,6 +177,12 @@ codesign --force --options runtime "$TIMESTAMP" --entitlements scripts/Deskmage.
 codesign --verify --strict --deep --verbose=1 "$APP"
 codesign -d --entitlements - --xml "$APP" 2>/dev/null | grep -q "com.apple.security.device.audio-input" ||
 	die "the app is missing the microphone entitlement"
+# How macOS will know the app again, and with it what the user allowed.
+known="$(codesign -d -r- "$APP" 2>/dev/null | sed -nE 's/^(# )?designated => //p')"
+echo "known by: $known"
+if [[ "$IDENTITY" != "-" && "$known" != *certificate* && "$known" != *anchor* ]]; then
+	die "the next version would not be known as the same app"
+fi
 
 step "checking that the bundled binary runs"
 doctor="$("$APP/Contents/MacOS/Deskmage" doctor --json)" || die "the bundled binary does not run"

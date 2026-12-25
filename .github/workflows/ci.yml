@@ -212,7 +212,23 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends desktop-file-utils
 
-      # Ad-hoc signed: set DEVELOPER_ID and NOTARY_PROFILE (from secrets) to ship.
+      # What a user allows an app, macOS keeps for the next version only if both
+      # are signed with the same key. Ours is a secret of this repository. In a
+      # fork there is none: the app is then signed ad hoc, and each update has to
+      # be allowed again.
+      - name: The signing key
+        if: runner.os == 'macOS'
+        env:
+          SIGNING_KEY: ${{ secrets.MACOS_SIGNING_KEY }}
+          SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
+        run: |
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "no key here: the app is signed ad hoc"
+            exit 0
+          fi
+          identity="$(scripts/signing-key.sh)"
+          echo "CODESIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+
       - name: Deskmage.app and the disk image
         if: runner.os == 'macOS'
         run: scripts/package-macos.sh
