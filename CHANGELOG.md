@@ -2,7 +2,7 @@
 
 All notable changes to `deskmage` are documented in this file.
 
-## [0.2.0] — 2026-12-24
+## [0.2.0] — 2026-12-25
 
 **In short**
 
