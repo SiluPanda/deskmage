@@ -29,11 +29,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use deskmage_core::geometry::{IRect, Rect};
+use deskmage_core::geometry::{IRect, Point, Rect};
 use deskmage_core::overlay::{Click, Font, Scene};
 use deskmage_core::platform::{
-    OverlayCommand, PlatformError, PlatformOverlay, PlatformResult, ReviewDecision, ReviewHandler,
-    StreamHandle,
+    OverlayCommand, PlatformError, PlatformOverlay, PlatformResult, ReviewCard, ReviewDecision,
+    ReviewHandler, StreamHandle,
 };
 use mio::unix::SourceFd;
 use mio::{Events, Interest, Poll, Token, Waker};
@@ -46,6 +46,7 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::capture::{atom, connect_display, x_err, x11_displays};
 use crate::input::watch::{watch_evdev_presses, xtest_devices};
+use crate::windows::apps_scale;
 
 const CONN: Token = Token(0);
 const WAKE: Token = Token(1);
@@ -59,8 +60,11 @@ type ResumeHandler = Arc<dyn Fn() + Send + Sync>;
 
 struct Shared {
     scene: Mutex<Scene>,
+    /// The desktop's points to one of the scene's, which grow with the text
+    /// of the desktop's apps.
+    zoom: f64,
     font: Font,
-    /// What to repaint (global points).
+    /// What to repaint (the scene's points).
     dirty: Mutex<Option<Rect>>,
     handlers: Mutex<Vec<Handler>>,
     resume: Mutex<Vec<ResumeHandler>>,
@@ -198,9 +202,7 @@ impl X11Overlay {
             )
         })?;
         let (conn, screen) = connect_display()?;
-        let s = &conn.setup().roots[screen];
-        let scale = xwayland_scale((s.width_in_pixels, s.height_in_pixels), logical);
-        let ov = Self::paired(conn, screen, font, scale)?;
+        let ov = Self::paired(conn, screen, font, logical)?;
         let shared = Arc::downgrade(&ov.shared);
         let heard = watch_evdev_presses(Box::new(move || {
             if let Some(s) = shared.upgrade() {
@@ -216,14 +218,20 @@ impl X11Overlay {
         Self::build(conn, screen, font, 1.0, false)
     }
 
-    /// The XWayland overlay, `scale` pixels to a point, its card's clicks
-    /// paired with the presses given to [`X11Overlay::press`].
+    /// The XWayland overlay, laid out as [`X11Overlay::on_xwayland`] says,
+    /// its card's clicks paired with the presses given to
+    /// [`X11Overlay::press`].
     pub fn paired(
         conn: RustConnection,
         screen: usize,
         font: Font,
-        scale: f64,
+        logical: &[Rect],
     ) -> PlatformResult<Self> {
+        let theirs: Vec<Rect> = x11_displays(&conn, screen)?
+            .iter()
+            .map(|d| d.frame)
+            .collect();
+        let scale = xwayland_scale(&theirs, logical);
         Self::build(conn, screen, font, scale, true)
     }
 
@@ -236,6 +244,8 @@ impl X11Overlay {
     ) -> PlatformResult<Self> {
         let w = create(&conn, screen)?;
         let s = &conn.setup().roots[screen];
+        let zoom = (apps_scale(&conn, s.root) / scale).max(1.0);
+        let scale = scale * zoom;
         let surface = Rect::new(
             0.0,
             0.0,
@@ -254,6 +264,7 @@ impl X11Overlay {
         let waker = Waker::new(poll.registry(), WAKE).map_err(io)?;
         let shared = Arc::new(Shared {
             scene: Mutex::new(Scene::new(surface, scale, screens)),
+            zoom,
             font,
             dirty: Mutex::new(None),
             handlers: Mutex::new(Vec::new()),
@@ -293,11 +304,47 @@ impl X11Overlay {
         self.shared.resume.lock().unwrap().push(Arc::new(handler));
     }
 
+    fn on_the_desktop(&self, in_scene: Vec<Rect>) -> Vec<Rect> {
+        in_scene
+            .into_iter()
+            .map(|r| times(r, self.shared.zoom))
+            .collect()
+    }
+
     /// Everything drawn now (global points), for readers of the screen
     /// that should not mistake it for the desktop's.
     pub fn drawn(&self) -> Vec<Rect> {
-        self.shared.scene.lock().unwrap().drawn(&self.shared.font)
+        let drawn = self.shared.scene.lock().unwrap().drawn(&self.shared.font);
+        self.on_the_desktop(drawn)
     }
+}
+
+/// `cmd` for a scene that takes so many of the desktop's points for one.
+fn in_the_scene(cmd: OverlayCommand, points: f64) -> OverlayCommand {
+    match cmd {
+        OverlayCommand::Cursor { at, visible } => OverlayCommand::Cursor {
+            at: Point::new(at.x / points, at.y / points),
+            visible,
+        },
+        OverlayCommand::Highlight { id, rect, label } => OverlayCommand::Highlight {
+            id,
+            rect: times(rect, 1.0 / points),
+            label,
+        },
+        OverlayCommand::Review { card: Some(card) } => OverlayCommand::Review {
+            card: Some(ReviewCard {
+                target: card.target.map(|r| times(r, 1.0 / points)),
+                ..card
+            }),
+        },
+        OverlayCommand::Pill { .. }
+        | OverlayCommand::ClearHighlights
+        | OverlayCommand::Review { card: None } => cmd,
+    }
+}
+
+fn times(r: Rect, by: f64) -> Rect {
+    Rect::new(r.x * by, r.y * by, r.w * by, r.h * by)
 }
 
 impl Shared {
@@ -308,22 +355,20 @@ impl Shared {
     }
 }
 
-/// XWayland's pixels to a logical point: its screen's width over the
-/// logical desktop's (the portal's displays), 1 where they agree or
-/// either is unknown.
-pub fn xwayland_scale(pixels: (u16, u16), logical: &[Rect]) -> f64 {
-    let Some(extent) = logical.iter().copied().reduce(|a, b| a.union(&b)) else {
-        return 1.0;
+/// XWayland's pixels to a point of the desktop. `logical` are displays of
+/// the desktop, as the portal gives them (those that the user chose): each is
+/// one of `theirs`, so many times as large, and as far from the corner. 1
+/// where none is.
+pub fn xwayland_scale(theirs: &[Rect], logical: &[Rect]) -> f64 {
+    let scale_of = |l: &Rect| {
+        theirs.iter().find_map(|t| {
+            let s = t.w / l.w;
+            let there = Rect::new(l.x * s, l.y * s, l.w * s, l.h * s);
+            ((0.25..=8.0).contains(&s) && there.approx_eq(t, 2.0)).then_some(s)
+        })
     };
-    if extent.max_x() <= 0.0 || pixels.0 == 0 {
-        return 1.0;
-    }
-    let s = f64::from(pixels.0) / extent.max_x();
-    if (s - 1.0).abs() < 0.01 || !(0.25..=8.0).contains(&s) {
-        1.0
-    } else {
-        s
-    }
+    let s = logical.iter().find_map(scale_of).unwrap_or(1.0);
+    if (s - 1.0).abs() < 0.01 { 1.0 } else { s }
 }
 
 impl Drop for X11Overlay {
@@ -349,12 +394,11 @@ impl PlatformOverlay for X11Overlay {
         }
         // The scene changes now, so a card guards itself from this moment
         // (guard_rects reads it); the pixels follow on the overlay's thread.
-        let dirty = self
-            .shared
-            .scene
-            .lock()
-            .unwrap()
-            .apply(cmd, Instant::now(), &self.shared.font);
+        let dirty = self.shared.scene.lock().unwrap().apply(
+            in_the_scene(cmd, self.shared.zoom),
+            Instant::now(),
+            &self.shared.font,
+        );
         if dirty.is_some() {
             self.shared.mark(dirty);
             let _ = self.shared.waker.wake();
@@ -363,7 +407,8 @@ impl PlatformOverlay for X11Overlay {
     }
 
     fn guard_rects(&self) -> Vec<Rect> {
-        self.shared.scene.lock().unwrap().guard_rects()
+        let guarded = self.shared.scene.lock().unwrap().guard_rects();
+        self.on_the_desktop(guarded)
     }
 
     fn on_review(&self, handler: ReviewHandler) -> PlatformResult<()> {
@@ -846,7 +891,7 @@ mod tests {
     use deskmage_core::platform::{PillMode, ReviewCard};
 
     use super::*;
-    use crate::x11fake::{ARGB_VISUAL, FakeX, ROOT_VISUAL, State};
+    use crate::x11fake::{ARGB_VISUAL, FakeX, HEIGHT, ROOT, ROOT_VISUAL, State, WIDTH};
 
     fn font() -> Font {
         Font::system().expect("a desktop font: DejaVu, Noto, Liberation, Segoe UI or Arial")
@@ -1049,16 +1094,70 @@ mod tests {
 
     #[test]
     fn xwaylands_pixels_are_scaled_to_the_portals_points() {
-        let one = [Rect::new(0.0, 0.0, 1440.0, 900.0)];
-        assert_eq!(xwayland_scale((2880, 1800), &one), 2.0);
-        assert_eq!(xwayland_scale((1440, 900), &one), 1.0);
-        let two = [
-            Rect::new(0.0, 0.0, 1440.0, 900.0),
-            Rect::new(1440.0, 0.0, 1280.0, 1024.0),
-        ];
-        assert_eq!(xwayland_scale((4080, 2048), &two), 1.5);
-        assert_eq!(xwayland_scale((1920, 1080), &[]), 1.0);
-        assert_eq!(xwayland_scale((0, 0), &one), 1.0);
+        let at = |s: f64, x: f64, w: f64, h: f64| Rect::new(x * s, 0.0, w * s, h * s);
+        // A laptop, and a screen to its right.
+        let both = |s| [at(s, 0.0, 1440.0, 900.0), at(s, 1440.0, 1280.0, 800.0)];
+        let [laptop, other] = both(1.0);
+        for s in [1.0, 1.5, 2.0] {
+            let theirs = both(s);
+            assert_eq!(xwayland_scale(&theirs[..1], &[laptop]), s);
+            // The user need not share all of them.
+            for logical in [&[laptop, other][..], &[laptop], &[other]] {
+                assert_eq!(xwayland_scale(&theirs, logical), s, "{logical:?}");
+            }
+        }
+        // Nothing is known, or it does not fit.
+        for logical in [&[][..], &[Rect::default()], &[at(1.0, 0.0, 1024.0, 768.0)]] {
+            assert_eq!(xwayland_scale(&both(2.0), logical), 1.0, "{logical:?}");
+        }
+        assert_eq!(xwayland_scale(&[], &[laptop]), 1.0);
+    }
+
+    /// On a HiDPI screen the desktop has its apps draw everything larger. The
+    /// card does too, and is still at its target.
+    #[test]
+    fn the_card_grows_with_what_the_apps_draw() {
+        let target = Rect::new(800.0, 400.0, 80.0, 44.0);
+        let show = |text: Option<&str>, logical: Option<Rect>| {
+            let mut st = State::default();
+            st.cm_owner = 0x77;
+            if let Some(text) = text {
+                st.set_text(ROOT, "RESOURCE_MANAGER", text);
+            }
+            let (_fake, conn) = FakeX::start(st);
+            let ov = match logical {
+                Some(all) => X11Overlay::paired(conn, 0, font(), &[all]),
+                None => X11Overlay::over(conn, 0, font()),
+            }
+            .unwrap();
+            let card = ReviewCard {
+                request_id: 1,
+                title: "Send the email?".into(),
+                detail: "To 3 people".into(),
+                target: Some(target),
+            };
+            ov.apply(OverlayCommand::Review { card: Some(card) })
+                .unwrap();
+            let [card] = ov.guard_rects()[..] else {
+                panic!("one card");
+            };
+            card
+        };
+        let hidpi = "Xft.antialias:\t1\nXft.dpi:\t192\n";
+        let usual = show(None, None);
+        assert_eq!((usual.w, usual.h), (380.0, 168.0));
+        let large = show(Some(hidpi), None);
+        assert_eq!((large.w, large.h), (760.0, 336.0));
+        for card in [usual, large] {
+            assert_eq!(card.center().x, target.center().x);
+            let below = card.y - target.max_y();
+            assert!((0.0..=80.0).contains(&below), "{card:?}");
+        }
+        // XWayland's pixels are finer than the desktop's points: that is all
+        // the apps are to make up for.
+        let half = Rect::new(0.0, 0.0, f64::from(WIDTH) / 2.0, f64::from(HEIGHT) / 2.0);
+        let finer = show(Some(hidpi), Some(half));
+        assert_eq!((finer.w, finer.h), (380.0, 168.0));
     }
 
     /// On XWayland, a program's click through the portal comes from the
@@ -1073,7 +1172,9 @@ mod tests {
             (9, "xwayland-pointer:13".into()),
         ];
         let (fake, conn) = FakeX::start(st);
-        let ov = X11Overlay::paired(conn, 0, font(), 2.0).unwrap();
+        let half = |n: u16| f64::from(n) / 2.0;
+        let logical = [Rect::new(0.0, 0.0, half(WIDTH), half(HEIGHT))];
+        let ov = X11Overlay::paired(conn, 0, font(), &logical).unwrap();
         ov.shared.scene.lock().unwrap().set_dwell(Duration::ZERO);
         let (tx, rx) = std::sync::mpsc::channel();
         ov.on_review(Box::new(move |d| {
@@ -1091,7 +1192,7 @@ mod tests {
         let c = ov.shared.scene.lock().unwrap().card().unwrap().clone();
         // In points: half XWayland's pixels.
         assert_eq!(ov.guard_rects(), [c.frame]);
-        assert!(c.frame.max_x() <= f64::from(crate::x11fake::WIDTH) / 2.0);
+        assert!(c.frame.max_x() <= half(WIDTH));
         let px = |r: Rect| ((r.center().x * 2.0) as i16, (r.center().y * 2.0) as i16);
         let (go, stop) = (px(c.proceed), px(c.cancel));
         fake.wait_for("the card to take clicks", |s| s.shaped(2, go.0, go.1));

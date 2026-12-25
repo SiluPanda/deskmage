@@ -187,8 +187,9 @@ impl State {
 
     pub fn atom(&mut self, name: &str) -> u32 {
         // The predefined atoms deskmage uses keep their numbers.
-        const PREDEFINED: [(&str, u32); 5] = [
+        const PREDEFINED: [(&str, u32); 6] = [
             ("CARDINAL", 6),
+            ("RESOURCE_MANAGER", 23),
             ("STRING", 31),
             ("WINDOW", 33),
             ("WM_NAME", 39),
