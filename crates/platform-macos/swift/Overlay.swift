@@ -792,8 +792,6 @@ final class KeyablePanel: NSPanel {
         notify(.commandBarHidden)
     }
 
-    func toggle() { isShown ? hide() : show() }
-
     func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
         if sel == #selector(NSResponder.insertNewline(_:)) {
             submit()
@@ -881,6 +879,8 @@ final class KeyablePanel: NSPanel {
     private static let hold: TimeInterval = 0.25
     /// How often the shortcut went down or up.
     private var shortcuts = 0
+    /// Letting go of the shortcut closes the bar.
+    private var closes = false
     private var hotKey: EventHotKeyRef?
     private var hotKeyHandler: EventHandlerRef?
     private var screenObserver: NSObjectProtocol?
@@ -1006,16 +1006,24 @@ final class KeyablePanel: NSPanel {
         }
     }
 
-    /// ⌃⌥Space opens the command bar, or closes it. While it stays down,
-    /// the bar listens.
+    /// ⌃⌥Space opens the command bar, and closes one that is open. While it
+    /// stays down, the bar listens, also one that was open: it may just have
+    /// said to hold the shortcut again.
     func shortcut(down: Bool) {
         shortcuts += 1
-        guard down else { return bar.letGo() }
-        bar.toggle()
+        guard down else {
+            if closes { bar.hide() } else { bar.letGo() }
+            closes = false
+            return
+        }
+        closes = bar.isShown
+        if !closes { bar.show() }
         let this = shortcuts
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.hold) {
             MainActor.assumeIsolated {
-                if let o = Overlay.shared, o.shortcuts == this { o.bar.listen() }
+                guard let o = Overlay.shared, o.shortcuts == this else { return }
+                o.closes = false
+                o.bar.listen()
             }
         }
     }
@@ -1242,6 +1250,14 @@ public func od_overlay_test_menu(_ index: Int32) {
             guard let m = Overlay.shared?.status?.menu, Int(index) < m.numberOfItems else { return }
             m.performActionForItem(at: Int(index))
         }
+    }
+}
+
+/// Test support: the command bar's shortcut goes down, or up.
+@_cdecl("od_overlay_test_shortcut")
+public func od_overlay_test_shortcut(_ down: Bool) {
+    DispatchQueue.main.async {
+        MainActor.assumeIsolated { Overlay.shared?.shortcut(down: down) }
     }
 }
 

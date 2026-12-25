@@ -129,6 +129,7 @@ unsafe extern "C" {
     fn od_overlay_set_paused(paused: bool);
     fn od_overlay_status_item_present() -> bool;
     fn od_overlay_test_menu(index: i32);
+    fn od_overlay_test_shortcut(down: bool);
     fn od_overlay_test_click(which: i32, tagged: bool) -> bool;
     fn od_overlay_canvas_window() -> u32;
     fn od_overlay_test_screen_change();
@@ -980,6 +981,11 @@ pub(crate) fn overlay_status_item_present() -> bool {
 pub(crate) fn overlay_test_menu(index: i32) {
     // SAFETY: scalar argument; out-of-range indices are ignored.
     unsafe { od_overlay_test_menu(index) }
+}
+
+pub(crate) fn overlay_test_shortcut(down: bool) {
+    // SAFETY: scalar argument.
+    unsafe { od_overlay_test_shortcut(down) }
 }
 
 pub(crate) fn overlay_test_click(which: i32, tagged: bool) -> bool {

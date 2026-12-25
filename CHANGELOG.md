@@ -157,6 +157,8 @@ All notable changes to `deskmage` are documented in this file.
   bar. Before, neither showed anything.
 - The command bar and the approval card can be read in light mode. Their letters were white on
   light grey.
+- The installer says how to start the app. If your shell would not find `deskmage`, it prints the
+  line that changes that, on Linux too.
 - Pages in Chrome and in Electron apps such as VS Code and Slack can be read and used without
   DevTools, and the page's address is known, so sites that send messages or handle money are
   recognized there too.

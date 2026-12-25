@@ -265,6 +265,12 @@ pub fn test_menu(index: i32) {
     ffi::overlay_test_menu(index);
 }
 
+/// Test support: the command bar's shortcut goes down, or up.
+#[doc(hidden)]
+pub fn test_shortcut(down: bool) {
+    ffi::overlay_test_shortcut(down);
+}
+
 impl PlatformOverlay for MacOverlay {
     /// Review cards are on screen (or gone) when this returns, so
     /// [`guard_rects`](PlatformOverlay::guard_rects) right after is exact;

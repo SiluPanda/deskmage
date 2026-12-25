@@ -72,7 +72,8 @@ what you want, and let go. macOS turns it into text on the device, and it runs a
 had typed it in the command bar.
 
 - The microphone is on only while you hold the keys. The audio is not sent anywhere.
-- macOS asks once for the Microphone and Speech Recognition permissions.
+- macOS asks once for the Microphone and Speech Recognition permissions. Its question says that
+  speech data is sent to Apple. It says so for every app; Deskmage lets only your Mac do it.
 - If your Mac cannot recognize your language by itself yet, turn on Dictation in
   System Settings › Keyboard. Deskmage never falls back to a server.
 

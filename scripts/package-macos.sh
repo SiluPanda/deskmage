@@ -137,7 +137,7 @@ cat >"$APP/Contents/Info.plist" <<EOF
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Deskmage listens while you hold its shortcut to speak, and while voice mode is on.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>Deskmage turns what you say into text on this Mac while you hold its shortcut. The audio is not sent anywhere.</string>
+	<string>macOS says this about every app. Deskmage lets only this Mac turn what you say into text, while you hold its shortcut, and sends the audio nowhere.</string>
 	<key>NSSupportsSuddenTermination</key>
 	<false/>
 	<key>DeskmageCommit</key>

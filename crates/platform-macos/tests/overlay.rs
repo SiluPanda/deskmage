@@ -39,7 +39,7 @@ mod macos {
     use deskmage_platform_macos::input::{MacInput, post_untagged_key};
     use deskmage_platform_macos::overlay::{
         self, MacOverlay, OverlayEvent, OverlayFeatures, run_main_loop, test_canvas_window,
-        test_click_review, test_menu, test_registrations, test_screen_change,
+        test_click_review, test_menu, test_registrations, test_screen_change, test_shortcut,
     };
     use deskmage_platform_macos::system;
 
@@ -57,6 +57,19 @@ mod macos {
                     Ok(e) if pred(&e) => return e,
                     Ok(_) => {}
                     Err(_) => panic!("timed out waiting for {what}"),
+                }
+            }
+        }
+
+        /// Nothing that matches `pred` comes for twice as long as it takes
+        /// until a shortcut counts as held.
+        fn none(&self, what: &str, pred: impl Fn(&OverlayEvent) -> bool) {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                match self.0.recv_timeout(left) {
+                    Ok(e) => assert!(!pred(&e), "{what}"),
+                    Err(_) => return,
                 }
             }
         }
@@ -320,6 +333,26 @@ mod macos {
             *e == OverlayEvent::CommandBarHidden
         });
         println!("ok   command bar: typed text submitted");
+
+        // The shortcut opens the bar, and closes it if it is open. Held, it
+        // speaks into the bar, which stays: it may just have asked for that.
+        let hidden = |e: &OverlayEvent| *e == OverlayEvent::CommandBarHidden;
+        let tap = || {
+            test_shortcut(true);
+            test_shortcut(false);
+        };
+        tap();
+        events.wait("a tap to open the bar", |e| {
+            *e == OverlayEvent::CommandBarShown
+        });
+        events.none("a tap opens the bar and closes it again", hidden);
+        test_shortcut(true);
+        events.none("holding the shortcut closes the bar", hidden);
+        test_shortcut(false);
+        events.none("letting go of it closes the bar", hidden);
+        tap();
+        events.wait("a tap to close the bar", hidden);
+        println!("ok   command bar: a tap opens and closes it, holding keeps it open");
 
         // --- End to end: a Red action approved on the real card ------------
         red_action_needs_a_physical_click(events, &rt, screen);

@@ -33,14 +33,14 @@
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/SiluPanda/deskmage/main/scripts/install.sh | sh
-deskmage demo      # a short tour on a simulated desktop: no key, no permission
+~/.local/bin/deskmage demo      # a short tour on a simulated desktop: no key, no permission
 ```
 
 This is for macOS 14 or later on Apple silicon, and Linux on x86_64 (glibc 2.35 or newer:
 Ubuntu 22.04, Debian 12, Fedora 36 and later). The download is about 10 MB. The
 [script](scripts/install.sh) checks it against the release's `SHA256SUMS` and needs no
 sudo. On macOS it puts `Deskmage.app` in `~/Applications`. On both it adds a `deskmage`
-command in `~/.local/bin`.
+command in `~/.local/bin`, and says how to put that folder on your `PATH` if it is not.
 
 **Windows (preview):** unzip the file from the
 [latest release](https://github.com/SiluPanda/deskmage/releases/latest) and put its folder

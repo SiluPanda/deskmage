@@ -95,7 +95,18 @@ case ":$PATH:" in
 *":$PREFIX/bin:"*) RUN=deskmage ;;
 *)
 	RUN="$PREFIX/bin/deskmage"
-	say "$PREFIX/bin is not on your PATH; add it, or use the full path"
+	SHELL_NAME="${SHELL:-sh}"
+	ADD=""
+	case "${SHELL_NAME##*/}/$OS" in
+	fish/*) ADD="fish_add_path '$PREFIX/bin'" ;;
+	zsh/*) PROFILE=.zshrc ;;
+	bash/Darwin) PROFILE=.bash_profile ;;
+	bash/*) PROFILE=.bashrc ;;
+	*) PROFILE=.profile ;;
+	esac
+	say "$PREFIX/bin is not on your PATH yet. This adds it, for the next terminal you open:"
+	[ -n "$ADD" ] || ADD="echo 'export PATH=\"$PREFIX/bin:\$PATH\"' >> ~/$PROFILE"
+	printf '\n    %s\n\n' "$ADD"
 	;;
 esac
 say "try it, with no key and no permission: $RUN demo"
