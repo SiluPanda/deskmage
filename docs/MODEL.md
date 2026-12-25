@@ -1,0 +1,144 @@
+# Our local model
+
+`deskmage-e2b` is a 48 MB add-on (a LoRA adapter) for Google's
+[Gemma 4 E2B](https://huggingface.co/google/gemma-4-E2B-it-qat-q4_0-gguf). It teaches that
+model to work a computer: it reads your request and the text outline of the screen, and
+answers with the next steps.
+
+It never sees pixels, and it never acts by itself. Deskmage carries out the steps, and its
+own rules decide which ones wait for your click.
+
+```sh
+deskmage models pull      # Google's 3.35 GB file and the add-on; it asks first
+deskmage task "what is 12 times 31? use the calculator"
+```
+
+## What it reads and writes
+
+```
+Task: tell Anna I'm late
+OS: macOS
+Apps: Finder, Safari, Mail
+Did:
+- open "Mail"
+- press "New Message"
+Screen: "Mail" "New Message"
+0 window "New Message"
+1 text_field "To:" focused
+2 text_field "Subject:"
+3 text_area "Message body"
+4 button "Send"
+```
+
+```
+set 1 "To:" = "Anna"
+set 3 "Message body" = "I'm late"
+press 4 "Send"
+```
+
+The last step is a Red one, so it waits for your click.
+
+## How well it works
+
+Requests carried out to the end, on requests and screens it was not trained on:
+
+| | Our model | Gemma 4 E2B with six solved examples |
+|---|---|---|
+| A simulated computer, 1,000 requests | **95%** | 5% (of 300) |
+| The same, with slow loads, failed steps and pop-ups, 600 requests | **96%** | not tried |
+| One step on a real macOS screen, 1,326 of them | **97%** | 44% |
+
+The simulated computer is ours, and so are its requests: it shows what the training did, not
+how well the model does on your computer. So we also asked for 30 everyday things in real
+apps on a GNOME desktop (Ubuntu 24.04). A script checked each one afterwards, in the files, in
+the app's own data or in what the app showed:
+
+**It did 25 of 30.** Done means that the file, the event or the setting is as asked, and that
+Deskmage said so.
+
+| App | Done | Not done |
+|---|---|---|
+| **Files** | make a new folder called Trips in Documents<br>rename Groceries.txt in Documents to Shopping.txt<br>open the file Trip ideas in my Documents folder<br>move report.pdf from Downloads to Documents<br>copy Groceries.txt from Documents to the Desktop folder<br>show me my Downloads folder<br>make a folder called Receipts in Documents and move invoice-042.pdf from Downloads into it<br>put Old notes.txt from Documents in the trash | |
+| **Text Editor** | open Text Editor and write Buy milk and eggs<br>add butter to the end of Groceries.txt in Documents and save it<br>write a note that says Call the plumber on Monday and save it as plumber.txt in Documents<br>what does my Groceries file in Documents say?<br>turn on line numbers in Text Editor | in Trip ideas.txt in Documents, change Oslo to Bergen and save it |
+| **Calculator** | work out 12 times 31 with the calculator<br>what is 15% of 240? use the calculator<br>put the calculator in programming mode | switch the calculator to scientific mode |
+| **Calendar** | show my calendar for the whole month<br>what is in my calendar tomorrow? | add an event called Dentist tomorrow at 10 am to my calendar<br>put Lunch with Sam in my calendar on Friday at 1 pm |
+| **Contacts** | add Anna Silva to my contacts, her number is 555 0142<br>what is Ben Okafor's phone number?<br>delete Maria Lopez from my contacts | |
+| **To-dos, clock** | add buy stamps to my to-do list<br>set an alarm for 7:30 in the morning<br>start a 5 minute timer | mark water the plants as done in my to-do list |
+| **No such app** | open Photoshop (it says that it is not on this computer) | |
+
+What went wrong:
+
+- **Oslo and Bergen:** it changed the word in the open file, did not save it, and said that it was
+  done.
+- **Dentist, and lunch with Sam:** the event is on the right day, but its time is only in the title.
+  It said so. Repeated on a Friday, "on Friday" became Saturday. And its answer can name the day
+  after, because GNOME's calendar shows that as the end of an all-day event.
+- **Scientific mode:** GNOME's calculator calls it "Advanced". It pressed that, did not see that this
+  was it, and went round the menu until it ran out of turns.
+- **Water the plants:** the to-do app (Endeavour) does not tell anyone what its to-dos are called. It
+  tried a few things and gave up.
+
+Please read the number with this in mind:
+
+- We saw where our first version failed on the same 30 requests before we trained this one (it did
+  7), and we fixed bugs in Deskmage that they showed. New requests would go a little worse.
+- Three of the requests are in the training data, word for word: the two calculator modes and "open
+  Photoshop". The other 27 are not.
+- Two need a click on the red card: the trash, and deleting a contact. A script gave it here.
+
+Each request was typed into a terminal window, and there was no graphics card. On 24 cores of a server
+processor (AMD EPYC 9B45) a request took 2 to 12 s. On 8 threads of an older one (Intel Xeon at 2.2 GHz,
+a design from 2016) it took 8 to 94 s, half of them less than 35 s, and it did the same 25.
+
+**On other systems** we tried less, on the machines that GitHub lends out:
+
+- **Windows Server 2025:** 6 of 6. It wrote in Notepad, worked out 18 times 7, made a folder and
+  renamed a file in File Explorer, opened github.com, and waited for a click before deleting a file.
+  Nobody clicked, and the file stayed. A turn took 2 to 14 s on that machine's 4 virtual processors.
+- **macOS 26:** 11 of 11, on each of two Macs. It worked out 18 times 7 in the calculator, wrote in
+  TextEdit, made a folder and renamed a file in the Finder, set a reminder, saved a contact with its
+  number, put an appointment at 3 pm in the calendar, wrote a note and opened github.com. "Empty the
+  Trash" and "Turn on dark mode" waited for a click that nobody gave, as they should. In the round
+  before, the contact went wrong, and we fixed that in Deskmage. These Macs are small virtual
+  machines, and a request took 32 to 206 s there.
+
+**Speed.** It needs no graphics card, and about 4.4 GB of memory while it works. One turn (reading
+a file manager's window and answering with a step) took 0.6 to 2.3 s on 4 threads of the newer
+processor, and 0.4 to 1.3 s on 8. On the older one, turns in all those apps took 1.6 to 16 s, half
+of them less than 5 s. We have not timed it on a laptop.
+
+## What it cannot do
+
+- It gets things wrong, and it can say it is done when it is not. Look at the result.
+- It reads text outlines only. Canvases, games and icons without a name are not for it.
+- It was trained on requests in English.
+- It has not been scored on OSWorld or another public benchmark.
+
+For long tasks, use a [cloud model](GUIDE.md). The rules in front of it stay the same.
+
+## How it was trained
+
+- **The base** is the weights of Google's own 4-bit file, loaded into PyTorch as they are. So
+  the add-on was trained on top of exactly what it runs on.
+- **A simulated computer.** A program plays mail, chat, a calendar, files, settings, a browser
+  and other apps, with slow loads, failed steps and pop-ups. A second program solves each
+  request on it. Both were written with the help of an AI coding assistant.
+- **Real macOS screens.** The outlines in
+  [Screen2AX-Tree](https://huggingface.co/datasets/MacPaw/Screen2AX-Tree) (Apache-2.0) and
+  UiPad (MIT). For each, an element was picked first, and then a request was written for it.
+- **Variety.** Bigger Gemma 4 models wrote names, button labels and requests.
+- **The right answers** come from the solving program, or from the element that was picked. No
+  answer was written by a chat assistant.
+- **Its own mistakes.** In a second round the model worked on the simulated computer by itself,
+  and the solving program said what the right step was at each point.
+
+The add-on has the same license as the base model: Apache-2.0.
+
+## Without Deskmage
+
+```sh
+llama-server -m gemma-4-E2B_q4_0-it.gguf --lora deskmage-e2b.gguf --jinja
+```
+
+Turn thinking off and use temperature 0. The instructions it was trained with are `SYSTEM` in
+[`compact.rs`](../crates/brain/src/planner/compact.rs).

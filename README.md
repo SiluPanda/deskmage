@@ -112,8 +112,8 @@ in the instructions to a model:
   read, and the field is blacked out before a screenshot leaves the capture layer.
 - **You always win.** Esc twice stops everything and lets go of every key. Your mouse is yours
   the moment you move it.
-- **It checks its aim.** If the screen changed since the agent looked, the step is refused
-  and not guessed.
+- **It checks its aim.** If the button, or what is next to it, changed since the agent looked,
+  the step is refused and not guessed.
 
 [docs/SAFETY.md](docs/SAFETY.md) has the whole list. Each promise has tests that fail if it
 breaks.
@@ -162,7 +162,7 @@ alternatives.
 
 | | |
 |---|---|
-| **macOS** (14 or later, Apple silicon) | Tested on a real Mac. |
+| **macOS** (14 or later, Apple silicon) | Tested on a real Mac. In Apple's own apps on macOS 26, our model got [11 of 11 everyday requests](docs/MODEL.md#how-well-it-works) right. |
 | **Linux** | Works with real GTK apps on X11, under GNOME too, on a virtual screen. KDE, Wayland and Qt apps are untried. |
 | **Windows** | Works with Notepad, Calculator, File Explorer and a browser on Windows Server 2025, on a virtual screen. Windows 10 and 11 are untried. |
 

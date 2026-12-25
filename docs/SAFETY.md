@@ -36,9 +36,13 @@ breaks.
 **Acting on the right thing**
 
 - **Targets must still be what the agent saw.** An element token from an old snapshot,
-  or an element that moved or changed, is rejected. The one exception: text that deskmage
-  fills in makes some fields grow, and pushes aside what is next to them. A target that
-  moved then still counts if everything with a name is the same, and in the same order.
+  or an element that moved or changed, is rejected. There are two exceptions. Text that
+  deskmage filled in itself may push things aside: what moved then still counts if
+  everything with a name is the same, and in the same order. And a step may change another
+  part of the screen than the next step of the same plan is about, like a press on a day in
+  a calendar before one on "Add Event". The next step then goes on if its element and all
+  beside it are what they were, and no window or menu came up. A Red step never does: you
+  are asked about it only on the screen it was planned on.
 - **Text goes to the field it was judged for.** If the focus moves just before the keys,
   the step is judged again. Words are never typed into a button, where a space would press
   it.
