@@ -188,6 +188,17 @@ impl Remote {
             .push(format!("Keysym {keysym:#x} {state}"));
     }
 
+    fn notify_keyboard_keycode(
+        &self,
+        _session: OwnedObjectPath,
+        _options: HashMap<String, OwnedVariant>,
+        keycode: i32,
+        state: u32,
+    ) {
+        let line = format!("Keycode {keycode} {state}");
+        self.log.lock().unwrap().push(line);
+    }
+
     fn notify_pointer_motion_absolute(
         &self,
         _session: OwnedObjectPath,

@@ -16,7 +16,7 @@
 //!   to go on, the runner waits for the mouse to come to rest first.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -320,15 +320,28 @@ pub struct YieldControl {
     /// When the user last used the mouse: before the agent took it, or
     /// since they said to go on.
     hand: Mutex<Option<tokio::time::Instant>>,
+    uses: AtomicU64,
 }
 
 impl YieldControl {
+    /// How often the user was seen to use the mouse. Where that is not what
+    /// it was, they may have changed anything on the screen since.
+    pub fn uses(&self) -> u64 {
+        self.uses.load(Ordering::SeqCst)
+    }
+
+    fn count(&self) {
+        self.uses.fetch_add(1, Ordering::SeqCst);
+    }
+
     pub fn request_yield(&self) {
+        self.count();
         *self.hand() = None;
         self.yielded.store(true, Ordering::SeqCst);
     }
 
     pub fn resume(&self) {
+        self.count();
         *self.hand() = Some(tokio::time::Instant::now());
         self.yielded.store(false, Ordering::SeqCst);
         self.resumed.notify_waiters();
@@ -345,6 +358,7 @@ impl YieldControl {
     /// The user uses the mouse, which is not the agent's now, or has just
     /// answered a card with it.
     pub fn used(&self) {
+        self.count();
         *self.hand() = Some(tokio::time::Instant::now());
     }
 
@@ -358,6 +372,7 @@ impl YieldControl {
     /// hand that had it before, or that just said to go on? Then it has yet
     /// to rest from now on.
     fn still_leaving(&self) -> bool {
+        self.count();
         let leaving = self.rests_at().is_some();
         *self.hand() = leaving.then(tokio::time::Instant::now);
         leaving

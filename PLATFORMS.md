@@ -8,7 +8,7 @@ logic) is the same everywhere. Each OS plugs in behind six traits:
 | OS | backend | state |
 |---|---|---|
 | macOS 14+ (Apple Silicon) | `deskmage-platform-macos`, a Swift bridge | Tested on a real Mac (Phases 1–3). |
-| Linux (X11, Wayland) | `deskmage-platform-linux`, safe Rust | Unit-tested against protocol fakes, and run live on X11 with GTK 3 and GTK 4 apps ([what was tried](#run-live-on-x11)). GNOME works on X11 too. **Wayland and KDE are awaiting validation.** |
+| Linux (X11, Wayland) | `deskmage-platform-linux`, safe Rust | Unit-tested against protocol fakes, and run live under GNOME [on X11](#run-live-on-x11) and [on Wayland](#run-live-on-wayland), with GTK 3, GTK 4 and Qt 6 apps and Chrome. **KDE is awaiting validation.** |
 | Windows 10 1809+ / 11 | `deskmage-platform-win`, the `windows` crate | Unit-tested, and run live on Windows Server 2025 ([what was tried](#run-live-on-windows)). **Windows 10 and 11 themselves are awaiting validation.** |
 
 `--sim` (the simulated desktop) works on every OS.
@@ -22,8 +22,8 @@ through `zbus`, X11 through `x11rb`. Building needs no `cmake` and no `-dev` pac
 
 | capability | X11 | Wayland |
 |---|---|---|
-| accessibility | AT-SPI2 on the accessibility bus | same, but positions are relative to the window (below) |
-| synthetic input | XTEST, with a spare keycode for characters the keymap lacks | the RemoteDesktop portal; the desktop asks the user, and remembers the answer if the user lets it |
+| accessibility | AT-SPI2 on the accessibility bus | same; positions come from GNOME's shell (below) |
+| synthetic input | XTEST: the keys of the layout in use, and spare ones for what it lacks | the RemoteDesktop portal; the desktop asks the user, and remembers the answer if the user lets it |
 | the user's own input (mouse yield, Esc×2) | XInput2 raw events; XTEST devices are synthetic | the kernel's `/dev/input` devices (the `input` group) |
 | capture | frames scaled by the server (XRender), damage-driven, with a keyframe a second; screenshots | portal screenshots only |
 | voice audio | `pactl`, `parec` and `pacat` (PulseAudio's tools, which PipeWire's pulse server serves too), with a `module-echo-cancel` loaded per voice stream and unloaded after | same |
@@ -36,11 +36,50 @@ On X11 deskmage takes the window's place from the X server, and that of an open 
 which is a window of its own there. GTK draws its shadows inside its windows, and that
 margin is allowed for.
 
+On Wayland no app knows where its window is. GNOME's shell does: it is an app on the
+accessibility bus too, and its tree has every window where it is drawn, shadow included.
+deskmage finds the window in front there by its size and by a table of the shadows that
+toolkits draw. If nothing in the table fits, or another window lies on top, or the desktop is not GNOME,
+the place counts as unknown. Then nothing is clicked: a control is still pressed
+through accessibility, and a step that needs the mouse fails and says why.
+
+On a screen scaled to 150% or 200%, apps count positions in different units: GTK 3, Qt and
+Chrome's own buttons in points, a page in Chrome in pixels. deskmage works out which from the
+window's size, on X11 and on Wayland.
+
+
 Opening an app raises the window it has, or starts it from its desktop entry, and is done
 once the window is in front. An app that accessibility does not know (xterm) counts too:
 it can be typed into, but not read. If another app keeps the keyboard, as one with an open
 menu does, deskmage closes the menu with Escape first. An app gets keys while its window is
 the active one, or while its open menu holds the keyboard.
+
+On X11 a letter is typed as you would type it: with the key that has it in the layout in use, and
+with Shift or AltGr held if it wants that. Caps Lock is allowed for. A letter without a key is put
+on a keycode that has nothing on it. An app looks up what is on a key only when it comes to that
+press, so the letter stays there until the app has read it: deskmage asks the window whether it is
+alive (`_NET_WM_PING`, as window managers do), which toolkits answer after the keys before it. A
+window that does not know the question gets 100 ms. The keycodes are emptied when the batch ends;
+those of an app that hangs keep their letters until it has read them, or until deskmage runs the
+next time. If all of them are lent and the app does not answer within five seconds, typing stops
+with an error. Esc Esc does not have to wait for that.
+
+On Wayland GNOME looks for the key itself, in the layout in use, and drops a letter that is not
+there. So text goes into fields through accessibility in every mode. Where only keys work, as in
+Chrome and in terminals, deskmage reads the layouts from XWayland first, and refuses a text with a
+letter that none of them has. A shortcut whose letter one of your layouts lacks (Ctrl+C with a
+Russian one) goes out as the key itself, as you would press it. With Shift as well, GTK 4 apps do
+not find it while that layout is in use, for you neither.
+
+A click on Wayland keeps the button down for 80 ms. GNOME 46 to 48 can overlook a press that is
+over before they draw their next frame. They refuse the menu that the app opens for it, and Files,
+for one, then opened no menu any more until it was closed.
+
+GNOME lets an app open a menu only in answer to a key or a click. And it forgets a key as soon as
+the keyboard goes elsewhere: up to GNOME 49 that is each time a menu opens or closes, too. Menus and
+lists that deskmage opened through accessibility then did not come up until you clicked or typed in
+the app, and those of Qt 6 apps never did before. So deskmage first sends the app in front a key
+that means nothing (the kernel's code for unknown ones), and presses 50 ms later.
 
 GTK 3 runs a dialog inside the accessibility action that opens it, and answers nothing until
 the dialog is closed. So a button or menu item whose name ends in "…" is clicked there, in
@@ -54,14 +93,15 @@ other: a field that draws dots, or whose label says password, counts as one too.
   app whose accessibility tree cannot be read in full has its windows blacked out whole.
   If a password field shows and cannot be located, or an app does not answer, no
   screenshot is taken.
-- On Wayland, where no app learns where windows are, no screenshot is taken while one
-  shows. An app that does not say whether it shows counts as showing.
+- On Wayland no screenshot is taken while one shows. An app that does not say whether it
+  shows counts as showing.
 
 The frames for change detection are scaled-down brightness only. They never leave the
 process.
 
 There is no menu bar. After Esc Esc, or after the user takes the mouse, the pill says
-so, and the user's own click on it resumes. A synthetic click never does. A review card
+so, and the user's own click on it resumes. A synthetic click never does. (Esc Esc ends
+`deskmage task` and `deskmage run`: there is nothing to resume then.) A review card
 also counts only the user's clicks, and only once it has been on screen for 350 ms.
 Through XWayland, whose X server cannot tell the portal's clicks from the user's, a click
 on the overlay counts only if the kernel's input devices saw a button press or a touch at
@@ -136,14 +176,41 @@ mouse and keyboard are devices of their own, so they can play the user:
 - The mouse yield: the agent stopped within a step of the user moving the mouse, and went
   on after a click on the pill, once the mouse was still.
 
+### Run live on Wayland
+
+In December 2026, with GNOME 46 as Ubuntu 24.04 has it, in a virtual PC (QEMU) with a
+keyboard and a mouse of its own, which play the user:
+
+- GNOME's question about remote control comes the first time. If you let it remember your
+  answer, it does not come again, not even after a restart.
+- 30 everyday requests to the small local model, typed into a terminal window: 24 went right.
+  [docs/MODEL.md](docs/MODEL.md) lists the same 30 on X11.
+- Esc, twice, on the PC's own keyboard stops a batch. A step is approved, and another refused, with
+  the PC's own mouse on the review card.
+- With a message of the desktop over a button, the click is refused. Once it is gone, it lands.
+- A file dragged into a folder, a menu opened with the right button, and dialogs of GTK 4 apps.
+
+With GNOME 46 and GNOME 50 on virtual screens, places were compared with what the apps
+themselves draw, or with what a page felt when it was clicked:
+
+- 336 controls in eight of GNOME 46's own apps, and 147 in five of GNOME 50's: a click in the
+  middle would hit each of them. Menus, and maximized and tiled windows, were tried too.
+- The same in four of these apps with the screen scaled to 150% and 200%.
+- Chrome 159: 34 of 34 clicks on a test page, at 100%, 150% and 200%, and on two screens of which
+  one is scaled. Its own buttons, the find bar, menus and split view.
+- GTK 3 (gedit), with its pop-overs and right-click menus.
+- A small Qt 6 app. Qt 5 apps such as Ubuntu's KCalc do not show themselves to
+  accessibility there.
+- Double-clicks, right-clicks, drag-and-drop, and scrolling by most of a page.
+
 ### Awaiting a live Linux desktop
 
 None of the following has run on a real Linux desktop yet:
 
-- AT-SPI2 against Qt and Chromium apps and Firefox;
-- the portal dialogs of GNOME and KDE, and what they allow;
+- Firefox beyond its first screen, and large Qt apps;
+- the portal dialogs of KDE, and what they allow;
 - XInput2 with a keyboard and mouse that are not a VNC server's;
-- the overlay stacking above other windows under KWin, and through XWayland;
+- the overlay stacking above other windows under KWin;
 - whether a given PipeWire or PulseAudio install ships `module-echo-cancel`, and how
   well it cancels;
 - the Secret Service of GNOME Keyring and KWallet.
@@ -153,10 +220,17 @@ None of the following has run on a real Linux desktop yet:
 - **Wayland**:
   - There are no live frames. Streaming the screen needs PipeWire, which deskmage does
     not link. Waits rest on accessibility events.
-  - Element frames are right within a window, not on the screen. Semantic actions
-    (press, set a value, insert text, focus) work; hit-testing and pointer actions are
-    unreliable.
+  - Outside GNOME nothing tells where a window is, so nothing is clicked there. Controls are
+    pressed, filled in and focused through accessibility.
+  - Under GNOME, only the window in front has a place, and its open menus. These have none:
+    submenus of GTK 3 apps, a menu opened from a GTK 3 menu bar, Chrome's list of suggestions
+    under the address bar, windows of Qt 6.8 and later that fill half of the screen, and any
+    toolkit whose shadow is not in the table. They are pressed, not clicked.
+  - If the screens change while deskmage runs (another scale, another screen), it stops using
+    the mouse until it is started again.
   - The pointer's position is only where deskmage last put it.
+  - Nothing tells which of several keyboard layouts is in use. Where only keys work, a letter that
+    only another one has is lost.
   - The kill switch reads `/dev/input`, so the user must be in the `input` group. If
     it cannot be armed, the session does not start.
   - The overlay needs XWayland. There is no native layer-shell overlay yet.
@@ -224,9 +298,9 @@ overlay lays itself out at the primary monitor's scale, so its text is as large 
 apps'.
 
 There is no menu bar. After Esc Esc, or after the user takes the mouse, the pill says
-so, and the user's own click on it resumes. Windows says where each click came from, and
-a synthetic click never resumes or decides a review card. The card also counts a click
-only once it has been on screen for 350 ms.
+so, and the user's own click on it resumes, as on Linux. Windows says where each click
+came from, and a synthetic click never resumes or decides a review card. The card also
+counts a click only once it has been on screen for 350 ms.
 
 `deskmage doctor` reports, without changing anything:
 

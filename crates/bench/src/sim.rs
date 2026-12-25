@@ -25,7 +25,7 @@ use deskmage_core::audio::PlaybackReader;
 use deskmage_core::events::{AxNotification, EventRouter};
 use deskmage_core::frame::LumaView;
 use deskmage_core::geometry::{DisplayInfo, Point, Rect};
-use deskmage_core::keys::{Key, Modifier, NamedKey};
+use deskmage_core::keys::{Key, KeyCombo, Modifier, Modifiers, NamedKey};
 use deskmage_core::menus::{Command, Menu, MenuBar, add_commands};
 use deskmage_core::platform::{
     AudioConfig, AudioSink, AudioStream, AudioStreamInfo, CaptureConfig, ElementOp, Holder,
@@ -1294,6 +1294,9 @@ impl PlatformAccessibility for SimDesktop {
                 .await;
             let w = self.w();
             let pid = scope.pid.unwrap_or(w.model.front);
+            if pid == 0 {
+                return Err(PlatformError::NotFound("no window is active".into()));
+            }
             let els: Vec<&El> = w.els.iter().filter(|e| e.pid == pid).collect();
             let index_of = |id: u64| els.iter().position(|e| e.id == id).map(|i| i as u32);
             let mut elements: Vec<RawElement> = els
@@ -1493,6 +1496,10 @@ fn name_for(pid: i32) -> &'static str {
 }
 
 impl PlatformInput for SimDesktop {
+    fn select_all(&self) -> KeyCombo {
+        KeyCombo::new(Modifiers::from_list(&[Modifier::Command]), Key::Char('a'))
+    }
+
     fn post_key(&self, key: Key, down: bool, dest: KeyDest) -> PlatformResult<()> {
         let notes = {
             let mut w = self.w();

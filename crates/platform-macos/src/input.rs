@@ -7,7 +7,7 @@
 
 use deskmage_core::action::MouseButton;
 use deskmage_core::geometry::Point;
-use deskmage_core::keys::{Key, NamedKey};
+use deskmage_core::keys::{Key, KeyCombo, Modifier, Modifiers, NamedKey};
 use deskmage_core::platform::{
     KeyDest, MouseEvent, MouseEventKind, PlatformError, PlatformInput, PlatformResult,
     RawEventHandler, StreamHandle,
@@ -79,6 +79,10 @@ fn button_code(b: MouseButton) -> i32 {
 }
 
 impl PlatformInput for MacInput {
+    fn select_all(&self) -> KeyCombo {
+        KeyCombo::new(Modifiers::from_list(&[Modifier::Command]), Key::Char('a'))
+    }
+
     fn post_key(&self, key: Key, down: bool, dest: KeyDest) -> PlatformResult<()> {
         let code = keymap::keycode(key)
             .ok_or_else(|| PlatformError::Unsupported(format!("no macOS key code for {key}")))?;
@@ -189,6 +193,12 @@ mod tests {
             at_ns: 7,
             synthetic: false,
         }
+    }
+
+    #[test]
+    fn a_mac_selects_all_with_command() {
+        let keys = MacInput::scoped_to(1).select_all();
+        assert_eq!(keys.to_string(), "cmd+a");
     }
 
     #[test]

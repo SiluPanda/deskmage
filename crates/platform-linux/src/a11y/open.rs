@@ -111,36 +111,24 @@ pub(super) async fn open(
             Front::Other => untold_since = None,
         }
         tokio::select! {
-            () = news.bell.notified() => {}
+            () = news.signals.rung() => {}
             () = tokio::time::sleep_until(until) => {}
         }
     }
 }
 
-/// Rings when an app joins the accessibility bus or says that its window is
-/// the active one, and when the desktop's windows change.
-struct News {
+/// Rings when the accessibility bus brings a signal that was asked for.
+pub(super) struct Bell {
     bell: Arc<Notify>,
     _signals: JoinSet<()>,
-    _windows: Option<StreamHandle>,
 }
 
-impl News {
-    async fn of(inner: &Inner, conn: &Connection) -> PlatformResult<News> {
-        inner.register(conn).await;
+impl Bell {
+    async fn of<'r>(
+        conn: &Connection,
+        rules: impl IntoIterator<Item = zbus::match_rule::Builder<'r>>,
+    ) -> PlatformResult<Bell> {
         let bell = Arc::new(Notify::new());
-        let signal = |iface: &'static str, member: &'static str| {
-            zbus::MatchRule::builder()
-                .msg_type(zbus::message::Type::Signal)
-                .interface(iface)
-                .member(member)
-        };
-        const OBJECT: &str = "org.a11y.atspi.Event.Object";
-        let rules = [
-            signal(OBJECT, "ChildrenChanged").path(ROOT_PATH),
-            signal(OBJECT, "StateChanged").arg(0, "active"),
-            signal("org.a11y.atspi.Event.Window", "Activate"),
-        ];
         let mut signals = JoinSet::new();
         for rule in rules {
             let rule = rule
@@ -156,13 +144,76 @@ impl News {
                 }
             });
         }
+        Ok(Bell {
+            bell,
+            _signals: signals,
+        })
+    }
+
+    /// For what the app on `bus` tells of itself. Without the bus it does
+    /// not ring.
+    pub(super) async fn of_app(conn: &Connection, bus: &str) -> Bell {
+        let rule = zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal);
+        let bell = Bell::of(conn, [rule.sender(bus)]).await;
+        bell.unwrap_or_else(|_| Bell::silent())
+    }
+
+    /// For apps that say that their window is the active one, or is not.
+    /// Without the bus it does not ring.
+    pub(super) async fn of_windows(conn: &Connection) -> Bell {
+        let bell = Bell::of(conn, says_active()).await;
+        bell.unwrap_or_else(|_| Bell::silent())
+    }
+
+    fn silent() -> Bell {
+        Bell {
+            bell: Arc::default(),
+            _signals: JoinSet::new(),
+        }
+    }
+
+    /// Returns when it rings next, or has since the last time.
+    pub(super) async fn rung(&self) {
+        self.bell.notified().await;
+    }
+}
+
+const OBJECT: &str = "org.a11y.atspi.Event.Object";
+
+fn signal(iface: &'static str, member: &'static str) -> zbus::match_rule::Builder<'static> {
+    zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface(iface)
+        .member(member)
+}
+
+/// What apps send when their window becomes the active one, or no longer is.
+fn says_active() -> [zbus::match_rule::Builder<'static>; 2] {
+    [
+        signal(OBJECT, "StateChanged").arg(0, "active"),
+        signal("org.a11y.atspi.Event.Window", "Activate"),
+    ]
+}
+
+/// Rings when an app joins the accessibility bus or says that its window is
+/// the active one, and when the desktop's windows change.
+struct News {
+    signals: Bell,
+    _windows: Option<StreamHandle>,
+}
+
+impl News {
+    async fn of(inner: &Inner, conn: &Connection) -> PlatformResult<News> {
+        inner.register(conn).await;
+        let joins = signal(OBJECT, "ChildrenChanged").path(ROOT_PATH);
+        let [changes, activates] = says_active();
+        let signals = Bell::of(conn, [joins, changes, activates]).await?;
         let windows = inner.windows.as_ref().and_then(|w| {
-            let bell = bell.clone();
+            let bell = signals.bell.clone();
             w.watch(Box::new(move || bell.notify_one())).ok()
         });
         Ok(News {
-            bell,
-            _signals: signals,
+            signals,
             _windows: windows,
         })
     }
@@ -202,7 +253,7 @@ impl Opening<'_> {
     async fn front(&self) -> Front {
         let new = |f: &dyn Fn(&Before) -> bool| self.before.as_ref().is_some_and(f);
         let mut keyboard = None;
-        if let Ok(Some((w, info))) = self.inner.active_window(self.conn).await {
+        if let Ok(Some((w, info))) = self.inner.active_window_now(self.conn).await {
             let a = self.inner.app(self.conn, &w.bus).await;
             let named = [a.identity.as_deref(), Some(a.name.as_str())];
             if named.into_iter().flatten().any(|n| self.app.goes_by(n))

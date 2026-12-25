@@ -53,6 +53,8 @@ pub struct Node {
     /// The least and the greatest value. The same: it does not say.
     pub range: (f64, f64),
     pub caret: i32,
+    /// The part of the text that is selected.
+    pub selected: Option<(i32, i32)>,
     pub labelled_by: Option<Key>,
     pub attributes: HashMap<String, String>,
     /// Every call on it fails, as an app that does not answer in time.
@@ -132,8 +134,17 @@ pub struct Desktop {
     /// questions it answers with that, before it has looked again.
     pub found: Option<Key>,
     pub slow: u32,
+    /// Those of them that tell of nothing in their windows, until they are
+    /// asked for attributes; and how many more times a page is empty then,
+    /// before it has its tree.
+    pub asleep: Vec<String>,
+    pub late: u32,
+    /// The apps that were asked for attributes, each time.
+    pub asked: Vec<String>,
     /// Those too early in their start to say so.
     pub starting: Vec<String>,
+    /// How many more times the active window says that it is not.
+    pub takes_back: u32,
     /// No app knows where its windows are.
     pub wayland: bool,
     /// What the shell draws the next times that it is asked, one after the
@@ -165,7 +176,11 @@ impl Desktop {
             pixels: 1.0,
             found: None,
             slow: 0,
+            asleep: Vec::new(),
+            late: 0,
+            asked: Vec::new(),
             starting: Vec::new(),
+            takes_back: 0,
             wayland: false,
             next_drawn: VecDeque::new(),
             log: Vec::new(),
@@ -350,7 +365,12 @@ impl Accessible {
 
     fn get_state(&self, #[zbus(header)] h: Header<'_>) -> fdo::Result<Vec<u32>> {
         on(&self.0, key(&h), ACCESSIBLE, |d, k| {
-            Ok(States::of(&d.nodes[k].states).to_words().to_vec())
+            let mut states = d.nodes[k].states.clone();
+            if d.takes_back > 0 && states.contains(&state::ACTIVE) {
+                d.takes_back -= 1;
+                states.retain(|s| *s != state::ACTIVE);
+            }
+            Ok(States::of(&states).to_words().to_vec())
         })
     }
 
@@ -377,7 +397,26 @@ impl Accessible {
             {
                 d.draw(&next);
             }
+            if d.asleep.contains(&k.0) && k.1 != ROOT_PATH {
+                let nothing = OwnedObjectPath::try_from(NULL_PATH).unwrap();
+                return Ok(vec![(k.0.clone(), nothing)]);
+            }
+            if d.late > 0 && d.nodes[k].role == role::DOCUMENT_WEB {
+                d.late -= 1;
+                return Ok(Vec::new());
+            }
             Ok(d.nodes[k].children.iter().map(wire).collect())
+        })
+    }
+
+    fn get_attributes(
+        &self,
+        #[zbus(header)] h: Header<'_>,
+    ) -> fdo::Result<HashMap<String, String>> {
+        on(&self.0, key(&h), ACCESSIBLE, |d, k| {
+            d.asleep.retain(|b| *b != k.0);
+            d.asked.push(k.0.clone());
+            Ok(HashMap::from([("explicit-name".into(), "true".into())]))
         })
     }
 
@@ -601,6 +640,23 @@ impl Text {
         })
     }
 
+    /// GTK 4 answers with an error if nothing is selected.
+    fn get_selection(&self, num: i32, #[zbus(header)] h: Header<'_>) -> fdo::Result<(i32, i32)> {
+        on(&self.0, key(&h), TEXT, |d, k| {
+            let part = d.nodes[k].selected.filter(|_| num == 0);
+            part.ok_or_else(|| fdo::Error::InvalidArgs(format!("Not a valid selection: {num}")))
+        })
+    }
+
+    fn set_caret_offset(&self, offset: i32, #[zbus(header)] h: Header<'_>) -> fdo::Result<bool> {
+        on(&self.0, key(&h), TEXT, |d, k| {
+            let node = d.nodes.get_mut(k).unwrap();
+            (node.caret, node.selected) = (offset, None);
+            d.log.push(format!("SetCaretOffset {} {offset}", k.1));
+            Ok(true)
+        })
+    }
+
     #[zbus(property)]
     fn caret_offset(&self, #[zbus(header)] h: Option<Header<'_>>) -> fdo::Result<i32> {
         on(&self.0, prop_key(h), TEXT, |d, k| Ok(d.nodes[k].caret))
@@ -646,7 +702,29 @@ impl EditableText {
             let at = (position.max(0) as usize).min(chars.len());
             chars.splice(at..at, take.chars());
             node.text = chars.into_iter().collect();
+            // A caret that is right there stays before the text, as GTK 4's.
+            if node.caret > position {
+                node.caret += take.chars().count() as i32;
+            }
             d.log.push(format!("InsertText {} {position} {take}", k.1));
+            Ok(true)
+        })
+    }
+
+    fn delete_text(
+        &self,
+        start: i32,
+        end: i32,
+        #[zbus(header)] h: Header<'_>,
+    ) -> fdo::Result<bool> {
+        on(&self.0, key(&h), EDITABLE_TEXT, |d, k| {
+            let node = d.nodes.get_mut(k).unwrap();
+            let mut chars: Vec<char> = node.text.chars().collect();
+            let end_at = (end.max(0) as usize).min(chars.len());
+            chars.drain((start.max(0) as usize).min(end_at)..end_at);
+            node.text = chars.into_iter().collect();
+            (node.caret, node.selected) = (start, None);
+            d.log.push(format!("DeleteText {} {start} {end}", k.1));
             Ok(true)
         })
     }

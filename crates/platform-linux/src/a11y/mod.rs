@@ -27,6 +27,11 @@
 //! **GTK 4** gives positions in the window only. The window's own is added
 //! to them ([`layout`]).
 //!
+//! **Chromium** (Chrome, and what is made with Electron) tells only which
+//! windows it has, until somebody asks for an object's attributes. It takes
+//! that for the sign of a screen reader, and tells of everything then. So
+//! an app that is made with it is asked for them before it is looked at.
+//!
 //! **Wayland.** No app learns where its windows are, so all positions are
 //! taken in the window there. GNOME's shell tells where the window in front
 //! is ([`shell`]). What is in another window, or on another desktop, has no
@@ -540,13 +545,8 @@ pub async fn walk(
     reads: Reads,
 ) -> PlatformResult<Vec<Walked>> {
     let reach = Reach {
-        max_depth,
-        max,
         visible_only,
-        in_view: None,
-        at: None,
-        probe_beyond: false,
-        reads,
+        ..Reach::all(max_depth, max, reads)
     };
     walk_tree(conn, root, reach).await.map(|w| w.nodes)
 }
@@ -561,62 +561,11 @@ async fn walk_at(
     reads: Reads,
 ) -> PlatformResult<Vec<Walked>> {
     let reach = Reach {
-        max_depth: 64,
-        max,
         visible_only: true,
-        in_view: None,
         at: Some(Rect::new(at.x, at.y, 1.0, 1.0)),
-        probe_beyond: false,
-        reads,
+        ..Reach::all(64, max, reads)
     };
     walk_tree(conn, root, reach).await.map(|w| w.nodes)
-}
-
-/// The on-screen objects under `root` that are in view: without those
-/// scrolled out of their window or scroll area, which GTK says are on the
-/// screen too. (A calendar has a year of them.) `popups` are the app's open
-/// popups. GTK 4 gives positions in one as if it lay over the control that
-/// opened it, so it may seem to stick out of the window.
-pub async fn walk_in_view(
-    conn: &Connection,
-    root: ObjRef,
-    max_depth: u32,
-    max: usize,
-    reads: Reads,
-    popups: &[Rect],
-) -> PlatformResult<Vec<Walked>> {
-    let reach = Reach {
-        max_depth,
-        max,
-        visible_only: true,
-        in_view: Some(popups),
-        at: None,
-        probe_beyond: false,
-        reads,
-    };
-    walk_tree(conn, root, reach).await.map(|w| w.nodes)
-}
-
-/// The on-screen objects under `root`, and whether that is all of them:
-/// for finding password fields, where an object that could not be seen
-/// must not pass for one that is not there.
-pub async fn walk_whole(
-    conn: &Connection,
-    root: ObjRef,
-    max_depth: u32,
-    max: usize,
-    reads: Reads,
-) -> PlatformResult<Walk> {
-    let reach = Reach {
-        max_depth,
-        max,
-        visible_only: true,
-        in_view: None,
-        at: None,
-        probe_beyond: true,
-        reads,
-    };
-    walk_tree(conn, root, reach).await
 }
 
 /// How far a walk goes.
@@ -625,7 +574,11 @@ struct Reach<'a> {
     max_depth: u32,
     max: usize,
     visible_only: bool,
-    /// Only what is in view, and the popups that are open.
+    /// Only what is in view: without what is scrolled out of its window or
+    /// scroll area, which GTK says is on the screen too. (A calendar has a
+    /// year of it.) These are the app's open popups. GTK 4 gives positions
+    /// in one as if it lay over the control that opened it, so it may seem
+    /// to stick out of the window.
     in_view: Option<&'a [Rect]>,
     /// Only what is here.
     at: Option<Rect>,
@@ -633,6 +586,20 @@ struct Reach<'a> {
     /// any were left out.
     probe_beyond: bool,
     reads: Reads,
+}
+
+impl Reach<'_> {
+    fn all(max_depth: u32, max: usize, reads: Reads) -> Self {
+        Reach {
+            max_depth,
+            max,
+            visible_only: false,
+            in_view: None,
+            at: None,
+            probe_beyond: false,
+            reads,
+        }
+    }
 }
 
 /// What a walk saw.
@@ -985,9 +952,18 @@ pub async fn app_for_pid(conn: &Connection, pid: u32) -> PlatformResult<ObjRef> 
 
 fn not_on_the_bus(app: &str) -> PlatformError {
     PlatformError::NotFound(format!(
-        "{app} is not on the accessibility bus (Qt apps need \
-         QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1, Chromium --force-renderer-accessibility)"
+        "{app} is not on the accessibility bus. Browsers and Qt apps are only if the desktop's \
+         accessibility is on when they start: `gsettings set org.gnome.desktop.interface \
+         toolkit-accessibility true`"
     ))
+}
+
+/// Whether something of a web page is told.
+fn tells_of_a_page(nodes: &[Walked]) -> bool {
+    let page = |n: &Walked| n.info.role == role::DOCUMENT_WEB;
+    nodes
+        .iter()
+        .any(|n| n.parent.is_some_and(|p| page(&nodes[p as usize])))
 }
 
 fn nothing_active() -> PlatformError {
@@ -1002,6 +978,17 @@ const TITLE_BARS: &str = "mutter-x11-frames";
 /// Once a window says it is active, how long to wait for the one that the
 /// display server has in front to say so too.
 const FRONT_WITHIN: Duration = Duration::from_millis(100);
+
+/// How long to look for the window in front if none says that it is. An app
+/// made with GTK 4 takes that back for some milliseconds on Wayland each time
+/// a menu of it opens or closes.
+const BACK_WITHIN: Duration = Duration::from_millis(100);
+
+/// How long the first look at an app made with Chromium waits for its page.
+/// (A very long one took half a second.)
+const PAGE_WITHIN: Duration = Duration::from_millis(1500);
+/// How often it looks for that, unless the app tells sooner of a change.
+const PAGE_LOOK: Duration = Duration::from_millis(100);
 
 /// The active window (a top-level with the ACTIVE state) of `apps`. Where
 /// several say they are, it is the one of the process `front`; if that one
@@ -1332,15 +1319,24 @@ pub async fn perform(
                     "this element is not editable text",
                 ));
             }
-            let caret = if info.has(TEXT) {
-                property::<i32>(conn, b, p, TEXT, "CaretOffset")
-                    .await
-                    .unwrap_or(-1)
-            } else {
-                -1
+            let readable = info.has(TEXT);
+            let caret = async || {
+                let at = property::<i32>(conn, b, p, TEXT, "CaretOffset").await;
+                at.ok().filter(|at| *at >= 0)
             };
-            let at = if caret >= 0 {
-                caret
+            // As when it is typed, what is selected gives way.
+            let selected = match readable {
+                true => selection(conn, obj).await,
+                false => None,
+            };
+            let at = if let Some((from, to)) = selected {
+                let gone: bool = call(conn, b, p, EDITABLE_TEXT, "DeleteText", &(from, to)).await?;
+                if !gone {
+                    return Err(refused("replace the selected text"));
+                }
+                from
+            } else if readable && let Some(at) = caret().await {
+                at
             } else {
                 property::<i32>(conn, b, p, TEXT, "CharacterCount")
                     .await
@@ -1359,6 +1355,17 @@ pub async fn perform(
                 &(at, t.as_str(), len),
             )
             .await?;
+            // GTK 4 leaves the caret before the text: the next one would go
+            // in front of it. What an app has completed and selected stays.
+            let after = at.saturating_add(i32::try_from(t.chars().count()).unwrap_or(i32::MAX));
+            if done
+                && readable
+                && caret().await.is_some_and(|c| c != after)
+                && selection(conn, obj).await.is_none()
+            {
+                let _: PlatformResult<bool> =
+                    call(conn, b, p, TEXT, "SetCaretOffset", &(after,)).await;
+            }
             if done
                 && number_box
                 && let Some(now) = read_value(conn, obj, &info).await
@@ -1374,6 +1381,16 @@ pub async fn perform(
             "AT-SPI cannot raise a window; it is brought forward with input",
         )),
     }
+}
+
+/// The part of a field's text that is selected, from where to where. Some
+/// apps answer with an empty one, others with an error, if there is none.
+async fn selection(conn: &Connection, field: &ObjRef) -> Option<(i32, i32)> {
+    let (b, p) = (field.bus.as_str(), field.path.as_str());
+    let part: PlatformResult<(i32, i32)> = call(conn, b, p, TEXT, "GetSelection", &(0i32,)).await;
+    part.ok()
+        .map(|(a, z)| (a.min(z), a.max(z)))
+        .filter(|(a, z)| *a >= 0 && z > a)
 }
 
 /// Close the open list that `item`, of a Chromium app and just chosen, is
@@ -1701,6 +1718,9 @@ struct Inner {
     watched: Mutex<Vec<String>>,
     /// The object that last gained focus, from events.
     focus: Mutex<Option<ObjRef>>,
+    /// The apps made with Chromium (bus names) that were asked to tell of
+    /// what is in their windows.
+    woken: Mutex<HashSet<String>>,
     max_depth: u32,
     max_elements: usize,
 }
@@ -1803,6 +1823,55 @@ impl Inner {
         }
     }
 
+    /// A walk of the app `a` from its `root`. One made with Chromium is
+    /// asked first to tell of what is in its windows. If it had not been
+    /// before, it makes its own controls known at once, and its page in a
+    /// moment.
+    async fn walk_app(
+        &self,
+        conn: &Connection,
+        a: &AppInfo,
+        root: &ObjRef,
+        reach: Reach<'_>,
+    ) -> PlatformResult<Walk> {
+        if !a.chromium || lock(&self.woken).contains(&root.bus) {
+            return walk_tree(conn, root.clone(), reach).await;
+        }
+        let news = open::Bell::of_app(conn, &root.bus).await;
+        let asked: PlatformResult<HashMap<String, String>> = call(
+            conn,
+            &root.bus,
+            &root.path,
+            ACCESSIBLE,
+            "GetAttributes",
+            &(),
+        )
+        .await;
+        if asked.is_err() {
+            return walk_tree(conn, root.clone(), reach).await;
+        }
+        {
+            let mut woken = lock(&self.woken);
+            if woken.len() > 256 {
+                woken.clear();
+            }
+            woken.insert(root.bus.clone());
+        }
+        let deadline = tokio::time::Instant::now() + PAGE_WITHIN;
+        loop {
+            let seen = walk_tree(conn, root.clone(), reach).await?;
+            let now = tokio::time::Instant::now();
+            if tells_of_a_page(&seen.nodes) || now >= deadline {
+                return Ok(seen);
+            }
+            let until = deadline.min(now + PAGE_LOOK);
+            tokio::select! {
+                () = news.rung() => {}
+                () = tokio::time::sleep_until(until) => {}
+            }
+        }
+    }
+
     fn watch_app(&self, bus: &str) {
         let mut w = lock(&self.watched);
         w.retain(|b| b != bus);
@@ -1859,8 +1928,32 @@ impl Inner {
     }
 
     /// The window in front, as the accessibility bus has it, and what it
-    /// says about itself.
+    /// says about itself. Where nothing else tells which one that is, it gets
+    /// a moment to say so.
     async fn active_window(&self, conn: &Connection) -> PlatformResult<Option<(ObjRef, NodeInfo)>> {
+        let found = self.active_window_now(conn).await?;
+        if found.is_some() || self.active().await.is_some() {
+            return Ok(found);
+        }
+        let news = open::Bell::of_windows(conn).await;
+        let until = tokio::time::Instant::now() + BACK_WITHIN;
+        loop {
+            let late = tokio::time::Instant::now() >= until;
+            let found = self.active_window_now(conn).await?;
+            if late || found.is_some() {
+                return Ok(found);
+            }
+            tokio::select! {
+                () = news.rung() => {}
+                () = tokio::time::sleep_until(until) => {}
+            }
+        }
+    }
+
+    async fn active_window_now(
+        &self,
+        conn: &Connection,
+    ) -> PlatformResult<Option<(ObjRef, NodeInfo)>> {
         let (apps, front) = tokio::join!(apps(conn), self.active());
         let (apps, reads) = (apps?, self.reads_any());
         let front = front.and_then(|w| w.pid);
@@ -2334,6 +2427,9 @@ impl Inner {
         pinned: Option<i32>,
     ) -> PlatformResult<Vec<RawSnapshot>> {
         let conn = self.conn().await?;
+        // Chromium does not say that its window is the active one before
+        // somebody wants to hear of such things.
+        self.register(&conn).await;
         let pid = scope.pid.or(pinned);
         let mut front = None;
         let (root, active) = match pid {
@@ -2386,11 +2482,13 @@ impl Inner {
         } else {
             Some(Vec::new())
         };
-        let walked = match popups.filter(|_| scope.visible_only) {
-            Some(p) => walk_in_view(&conn, root.clone(), depth, max, reads, &p).await,
-            None => walk(&conn, root.clone(), depth, max, scope.visible_only, reads).await,
+        let reach = Reach {
+            visible_only: scope.visible_only,
+            in_view: popups.as_deref().filter(|_| scope.visible_only),
+            ..Reach::all(depth, max, reads)
         };
-        let mut walked = self.told(&root.bus, walked)?;
+        let walked = self.walk_app(&conn, &a, &root, reach).await;
+        let mut walked = self.told(&root.bus, walked)?.nodes;
         let placed = self.place(&conn, &a, &mut walked).await;
         let all_placed = placed.all || self.windows.is_some();
         self.all_placed.store(all_placed, Ordering::SeqCst);
@@ -2508,6 +2606,11 @@ impl Inner {
         }
         if a.gtk4()? {
             let (nodes, placed) = self.walk_placed(&conn, &a, window).await?;
+            let there = |i: &usize| nodes[*i].info.extents.is_some_and(|r| r.contains(at));
+            // The app does not tell of all that pops up: not of a tooltip.
+            if popup.is_some() && !placed.popups.iter().any(there) {
+                return Err(PlatformError::Blind);
+            }
             return self.hit_among(&conn, &nodes, &placed, at).await;
         }
         let unit = match self.windows {
@@ -2546,11 +2649,18 @@ impl Inner {
         let there = there.ok().and_then(Result::ok).and_then(Result::ok);
         let there = there.ok_or(PlatformError::Blind)?;
         let open = self.windows().await.unwrap_or_default();
-        let Some(front) = open.iter().find(|w| w.active && w.frame.contains(at)) else {
+        let Some(front) = open.iter().find(|w| w.active) else {
             return Ok(OnTop::Front);
         };
         let known = |id: &u32| open.iter().find(|w| w.id == *id);
-        let top = there.iter().find_map(known).ok_or(PlatformError::Blind)?;
+        let Some(top) = there.iter().find_map(known) else {
+            // Beside the window in front, the desktop's own is where it
+            // always is.
+            return match front.frame.contains(at) {
+                true => Err(PlatformError::Blind),
+                false => Ok(OnTop::Front),
+            };
+        };
         let ours = Some(std::process::id());
         let its = top.pid == front.pid;
         Ok(if top.id == front.id || top.pid == ours {
@@ -3025,6 +3135,7 @@ impl LinuxAccessibility {
                 silent: Mutex::new(HashMap::new()),
                 watched: Mutex::new(Vec::new()),
                 focus: Mutex::new(None),
+                woken: Mutex::default(),
                 max_depth: 64,
                 max_elements: 5000,
             }),
@@ -3092,7 +3203,21 @@ impl LinuxAccessibility {
                             in_window: true,
                             ..Reads::default()
                         });
-                        let mut walked = walk_whole(&conn, app, depth, max, hides).await;
+                        // What could not be seen must not pass for what is
+                        // not there.
+                        let whole = Reach {
+                            visible_only: true,
+                            probe_beyond: true,
+                            ..Reach::all(depth, max, hides)
+                        };
+                        let mut walked = inner.walk_app(&conn, &a, &app, whole).await;
+                        if let Ok(w) = &mut walked
+                            && a.chromium
+                            && w.nodes.iter().all(|n| n.parent.unwrap_or_default() == 0)
+                        {
+                            // It keeps to itself what is in its windows.
+                            w.miss(2);
+                        }
                         if let Ok(w) = &mut walked
                             && screen_coords
                         {

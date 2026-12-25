@@ -6,7 +6,9 @@
 //! runtime beside it. The overlay shell is wired up as follows:
 //! * the menu-bar item's Stop Now panics the engine, as Esc×2 does;
 //! * after a stop, a panic or a yield to the user's mouse, the item
-//!   offers Resume, which re-arms;
+//!   offers Resume, which re-arms, and a click on the pill does the same;
+//!   a run that ends by itself (`deskmage task`, `deskmage run`) has no
+//!   such item, and only the yield can be taken back in it;
 //! * the ⌃⌥Space command bar runs instant commands, and carries out
 //!   requests in words ([`crate::bar`]).
 //!
@@ -44,6 +46,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::bar::{Bar, Planning, STOPPED, Typed, View};
 pub use crate::session::{BrowserChoice, HushSlot, WorkFuture};
+use crate::session::{PAUSED, go_on, stopped_text};
 
 #[derive(Clone)]
 pub struct NativeOptions {
@@ -53,7 +56,8 @@ pub struct NativeOptions {
     /// Observe and act only in this process (tests; "work in this app").
     /// Capture, if on, still covers the display.
     pub scope_pid: Option<i32>,
-    /// The menu-bar item and the ⌃⌥Space command bar.
+    /// The menu-bar item and the ⌃⌥Space command bar. It stays for more than
+    /// one run then: after Esc Esc, the user can let it act again.
     pub shell: bool,
     /// Started as Deskmage.app: nothing else tells the user that it runs.
     pub app: bool,
@@ -302,7 +306,13 @@ async fn session<T>(
         .with_planning(opts.planning.clone())
         .with_gate(opts.decisions.clone());
     let shell = tokio::spawn(shell(
-        Shell::new(engine.clone(), overlay.clone(), bar, quit.clone()),
+        Shell::new(
+            engine.clone(),
+            overlay.clone(),
+            bar,
+            quit.clone(),
+            opts.shell,
+        ),
         events,
         signals,
         shell_done.clone(),
@@ -402,6 +412,8 @@ pub struct Shell {
     overlay: Arc<MacOverlay>,
     bar: Arc<Bar>,
     quit: CancellationToken,
+    /// Whether there is anything to go on with after Esc Esc.
+    stays: bool,
     /// A command runs once the bar is gone and the user's app has the
     /// keys again: `Command` arrives just before `CommandBarHidden`.
     submitted: Option<String>,
@@ -416,18 +428,21 @@ struct Running {
 }
 
 impl Shell {
-    /// `bar` runs the command bar's commands, on `engine`.
+    /// `bar` runs the command bar's commands, on `engine`. `stays`: for more
+    /// than one run.
     pub fn new(
         engine: Arc<Engine>,
         overlay: Arc<MacOverlay>,
         bar: Bar,
         quit: CancellationToken,
+        stays: bool,
     ) -> Self {
         Self {
             engine,
             overlay,
             bar: Arc::new(bar),
             quit,
+            stays,
             submitted: None,
             running: None,
         }
@@ -443,9 +458,9 @@ impl Shell {
             }
             OverlayEvent::MenuPause => {
                 self.engine.yield_control().request_yield();
-                pill(&self.overlay, PillMode::Paused, "Paused");
+                pill(&self.overlay, PillMode::Paused, ASKED_TO_PAUSE);
             }
-            OverlayEvent::MenuResume => resume(&self.engine, &self.overlay),
+            OverlayEvent::MenuResume => self.resume(),
             OverlayEvent::MenuQuit => self.quit.cancel(),
             OverlayEvent::Command(text) => self.submitted = Some(text),
             OverlayEvent::CommandBarShown => {
@@ -477,9 +492,9 @@ impl Shell {
                     Route::Pause => {
                         self.engine.yield_control().request_yield();
                         self.overlay.set_paused(true);
-                        pill(&self.overlay, PillMode::Paused, "Paused");
+                        pill(&self.overlay, PillMode::Paused, ASKED_TO_PAUSE);
                     }
-                    Route::Resume => resume(&self.engine, &self.overlay),
+                    Route::Resume => self.resume(),
                     Route::Run { .. } | Route::Planner => {
                         self.start(typed);
                         return true;
@@ -508,6 +523,14 @@ impl Shell {
             bar.run(typed, stopped).await;
         });
         self.running = Some(Running { stop, task });
+    }
+
+    /// The user clicked the pill, or chose Resume.
+    fn resume(&self) {
+        if go_on(&self.engine, self.stays) {
+            self.overlay.set_paused(false);
+            pill(&self.overlay, PillMode::Idle, "");
+        }
     }
 
     fn is_running(&self) -> bool {
@@ -543,11 +566,9 @@ impl Shell {
         }
         self.overlay.set_paused(true);
         match s {
-            SovereigntySignal::Abort(_) => pill(
-                &self.overlay,
-                PillMode::Stopped,
-                "Stopped by Esc Esc. Choose Resume in the menu bar to continue.",
-            ),
+            SovereigntySignal::Abort(_) => {
+                pill(&self.overlay, PillMode::Stopped, stopped_text(self.stays));
+            }
             SovereigntySignal::Yield => pill(&self.overlay, PillMode::Paused, PAUSED),
             SovereigntySignal::Hush => {}
         }
@@ -557,17 +578,8 @@ impl Shell {
 /// What the app says once it runs: it has no window.
 const READY: &str = "Deskmage is ready. Press ⌃⌥Space and type what you want.";
 
-/// What the pill says while the user has the mouse.
-const PAUSED: &str = "You have the mouse. Choose Resume in the menu bar to continue.";
-
-fn resume(engine: &Engine, overlay: &MacOverlay) {
-    if engine.kill_switch().is_latched() {
-        engine.kill_switch().rearm();
-    }
-    engine.yield_control().resume();
-    overlay.set_paused(false);
-    pill(overlay, PillMode::Idle, "");
-}
+/// What the pill says after the user paused it.
+const ASKED_TO_PAUSE: &str = "Paused. Click here to go on.";
 
 #[cfg(test)]
 mod tests {
@@ -607,7 +619,7 @@ mod tests {
     ) -> Shell {
         let overlay = MacOverlay::shared();
         let bar = Bar::new(rig.engine.clone(), overlay.clone()).with_playbooks(playbooks);
-        Shell::new(rig.engine.clone(), overlay, bar, quit.clone())
+        Shell::new(rig.engine.clone(), overlay, bar, quit.clone(), true)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

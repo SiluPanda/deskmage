@@ -3,6 +3,9 @@
 //! answers the requests deskmage makes (keyboard map, XTEST, XInput2,
 //! EWMH properties, images) from a shared [`State`]; anything else gets
 //! a `BadRequest` error, so a test fails instead of hanging.
+//!
+//! One app has the focus. As real ones do, it looks up what a pressed key
+//! types only when it comes to it ([`State::read`]).
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -17,6 +20,9 @@ use x11rb_protocol::x11_utils::{
     ExtInfoProvider, ExtensionInformation, RequestHeader, Serialize, TryParse,
 };
 
+use crate::keys::keysym;
+use crate::layout::keysyms;
+
 pub const ROOT: u32 = 0x100;
 pub const ROOT_VISUAL: u32 = 0x21;
 /// A 32-bit visual, for translucent windows.
@@ -26,6 +32,10 @@ pub const HEIGHT: u16 = 1080;
 pub const MIN_KEYCODE: u8 = 8;
 pub const MAX_KEYCODE: u8 = 255;
 pub const PER: u8 = 2;
+/// Modifiers, as X11 counts them.
+pub const SHIFT: u16 = 1;
+pub const CAPS_LOCK: u16 = 2;
+const MOD5: u16 = 0x80;
 /// First atom id handed out (the predefined ones are below 69).
 const FIRST_ATOM: u32 = 1000;
 
@@ -77,8 +87,33 @@ pub fn xinput_opcode() -> u8 {
 pub struct State {
     /// What deskmage asked for, in order (input and the like).
     pub log: Vec<String>,
-    /// `PER` keysyms a keycode, from `MIN_KEYCODE`.
-    pub keymap: Vec<u32>,
+    /// What is on each key from `MIN_KEYCODE` on, by layout and level.
+    pub keys: Vec<Vec<Vec<u32>>>,
+    /// Without it, the server has only the old kind of keyboard map.
+    pub xkb: bool,
+    /// Has the client turned it on, and which changes of the keyboard has it
+    /// asked to hear of since: one of a key, another layout?
+    xkb_used: bool,
+    pub hears_keys: bool,
+    hears_layouts: bool,
+    /// The modifiers that are locked.
+    pub locked: u16,
+    /// The keys that are down.
+    down: Vec<u8>,
+    /// Presses that the app has not come to: the key, the modifiers and the
+    /// layout.
+    presses: Vec<(u8, u16, u8)>,
+    /// What the app has read, by what was on the keys when it did (`∅`:
+    /// nothing).
+    pub read: String,
+    /// The windows that do not answer when they are asked whether they are
+    /// alive. Any other has read everything before the question then.
+    pub hangs: Vec<u32>,
+    /// What they will say once they come to it ([`FakeX::comes_round`]).
+    unanswered: Vec<Vec<u8>>,
+    /// Answers go out as Qt sends them: to who hears of the root window
+    /// itself, and not of its children.
+    pub answers_as_qt: bool,
     /// 32-bit properties: (window, atom) → (type, values).
     pub props: HashMap<(u32, u32), (u32, Vec<u32>)>,
     atoms: Vec<String>,
@@ -112,6 +147,8 @@ pub struct State {
     damage_to: Option<Client>,
     /// The one that asked for the root window's property changes.
     properties_to: Option<Client>,
+    /// The one that hears what is sent to the root window, and what it hears.
+    answers_to: Option<(Client, xproto::EventMask)>,
 }
 
 /// A client's end of the socket, for events, and its last request number.
@@ -128,7 +165,18 @@ impl Default for State {
     fn default() -> Self {
         State {
             log: Vec::new(),
-            keymap: vec![0; (usize::from(MAX_KEYCODE - MIN_KEYCODE) + 1) * usize::from(PER)],
+            keys: vec![Vec::new(); usize::from(MAX_KEYCODE - MIN_KEYCODE) + 1],
+            xkb: true,
+            xkb_used: false,
+            hears_keys: false,
+            hears_layouts: false,
+            locked: 0,
+            down: Vec::new(),
+            presses: Vec::new(),
+            read: String::new(),
+            hangs: Vec::new(),
+            unanswered: Vec::new(),
+            answers_as_qt: false,
             props: HashMap::new(),
             atoms: Vec::new(),
             pointer: (0, 0),
@@ -146,11 +194,85 @@ impl Default for State {
             shapes: HashMap::new(),
             damage_to: None,
             properties_to: None,
+            answers_to: None,
         }
     }
 }
 
+/// The kinds of key: which modifiers count, and the levels they give. As XKB
+/// has them for one, two and four levels, and for letters, on which Caps Lock
+/// is as Shift.
+const KINDS: [(u16, &[(u16, u8)]); 5] = [
+    (0, &[]),
+    (SHIFT, &[(SHIFT, 1)]),
+    (SHIFT | CAPS_LOCK, &[(SHIFT, 1), (CAPS_LOCK, 1)]),
+    (SHIFT | MOD5, &[(SHIFT, 1), (MOD5, 2), (SHIFT | MOD5, 3)]),
+    (
+        SHIFT | CAPS_LOCK | MOD5,
+        &[
+            (SHIFT, 1),
+            (CAPS_LOCK, 1),
+            (MOD5, 2),
+            (SHIFT | MOD5, 3),
+            (CAPS_LOCK | MOD5, 2),
+            (SHIFT | CAPS_LOCK | MOD5, 3),
+        ],
+    ),
+];
+
+fn kind(levels: &[u32]) -> usize {
+    let small = levels
+        .first()
+        .map(|s| letter(*s).to_uppercase().to_string());
+    let both = small == levels.get(1).map(|s| letter(*s).to_string());
+    let both = both && levels.first() != levels.get(1);
+    match (levels.len(), both) {
+        (0 | 1, _) => 0,
+        (2, false) => 1,
+        (2, true) => 2,
+        (_, false) => 3,
+        (_, true) => 4,
+    }
+}
+
+/// What the keysym `sym` types.
+fn letter(sym: u32) -> char {
+    match sym {
+        0 => '∅',
+        keysym::RETURN => '\n',
+        0x20..=0xff => char::from(sym as u8),
+        0x0100_0000.. => char::from_u32(sym - 0x0100_0000).unwrap(),
+        0x100..=0x20ff => ('\u{100}'..='\u{2fff}')
+            .find(|c| keysyms(*c).any(|s| s == sym))
+            .unwrap_or('?'),
+        _ => '?',
+    }
+}
+
+/// The modifier that a key with `sym` is.
+fn modifier(sym: u32) -> u16 {
+    match sym {
+        keysym::SHIFT_L => SHIFT,
+        keysym::CONTROL_L => 4,
+        keysym::ALT_L => 8,
+        keysym::SUPER_L => 0x40,
+        keysym::LEVEL3_SHIFT => MOD5,
+        _ => 0,
+    }
+}
+
 impl State {
+    /// An app has sent this to the root window.
+    fn answer(&self, event: Vec<u8>) {
+        let hears = match self.answers_as_qt {
+            true => xproto::EventMask::STRUCTURE_NOTIFY,
+            false => xproto::EventMask::SUBSTRUCTURE_NOTIFY,
+        };
+        if let Some((to, _)) = self.answers_to.as_ref().filter(|a| a.1.contains(hears)) {
+            send_to(to, event);
+        }
+    }
+
     /// The pixel last put at (x, y), if any.
     pub fn drawn(&self, x: i16, y: i16) -> Option<[u8; 4]> {
         self.images.iter().rev().find_map(|(ix, iy, w, h, data)| {
@@ -192,8 +314,51 @@ impl State {
 
     /// Keycode `kc` produces `syms` (unshifted, shifted).
     pub fn map_key(&mut self, kc: u8, syms: [u32; 2]) {
-        let i = usize::from(kc - MIN_KEYCODE) * usize::from(PER);
-        self.keymap[i..i + 2].copy_from_slice(&syms);
+        self.keys[usize::from(kc - MIN_KEYCODE)] = match syms {
+            [0, 0] => Vec::new(),
+            [plain, 0] => vec![vec![plain]],
+            both => vec![both.to_vec()],
+        };
+    }
+
+    /// Keycode `kc` has in each of `layouts` these letters, from level to
+    /// level, by the names that layouts use. `⇧`, `⌃` and `⇮` are Shift,
+    /// Control and AltGr, and `·` is nothing.
+    pub fn map_letters(&mut self, kc: u8, layouts: &[&str]) {
+        let sym = |c| match c {
+            '⇧' => keysym::SHIFT_L,
+            '⌃' => keysym::CONTROL_L,
+            '⌘' => keysym::SUPER_L,
+            '⇮' => keysym::LEVEL3_SHIFT,
+            '·' => 0,
+            c => keysyms(c).last().unwrap(),
+        };
+        let of = |l: &&str| l.chars().map(sym).collect();
+        self.keys[usize::from(kc - MIN_KEYCODE)] = layouts.iter().map(of).collect();
+    }
+
+    /// What a key has in the layout `group`.
+    fn on(&self, kc: u8, group: u8) -> &[u32] {
+        let layouts = &self.keys[usize::from(kc - MIN_KEYCODE)];
+        let at = usize::from(group).checked_rem(layouts.len());
+        at.map_or(&[], |at| &layouts[at])
+    }
+
+    fn held(&self) -> u16 {
+        let which = |kc: &u8| self.on(*kc, self.group).first().map_or(0, |s| modifier(*s));
+        self.down.iter().map(which).fold(self.locked, |a, m| a | m)
+    }
+
+    /// The app comes to the keys that were pressed, and looks up what is on
+    /// them.
+    pub fn reads(&mut self) {
+        for (kc, held, group) in std::mem::take(&mut self.presses) {
+            let syms = self.on(kc, group);
+            let (counts, levels) = KINDS[kind(syms)];
+            let level = levels.iter().find(|(m, _)| *m == held & counts);
+            let sym = syms.get(level.map_or(0, |(_, l)| usize::from(*l)));
+            self.read.push(letter(sym.copied().unwrap_or(0)));
+        }
     }
 
     pub fn atom(&mut self, name: &str) -> u32 {
@@ -288,10 +453,10 @@ impl FakeX {
             .changed
             .wait_timeout_while(st, std::time::Duration::from_secs(10), |s| !ok(s))
             .unwrap();
-        assert!(
-            !timeout.timed_out() || ok(&st),
-            "timed out waiting for {what}"
-        );
+        let there = !timeout.timed_out() || ok(&st);
+        // The server goes on when the test fails here.
+        drop(st);
+        assert!(there, "timed out waiting for {what}");
     }
 
     pub fn take_log(&self) -> Vec<String> {
@@ -303,9 +468,29 @@ impl FakeX {
         send_to(&(self.writer.clone(), self.seq.clone()), event);
     }
 
-    /// The server's keyboard map changed (a layout switch).
+    /// The windows that hung come to their events, and answer all that they
+    /// were asked.
+    pub fn comes_round(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.hangs.clear();
+        st.reads();
+        for answer in std::mem::take(&mut st.unanswered) {
+            st.answer(answer);
+        }
+    }
+
+    /// Someone has set another layout (`setxkbmap`). A client that has turned
+    /// on XKB hears of it only if it has asked for that, and in no other way.
     pub fn mapping_changed(&self) {
-        self.send(mapping_notify());
+        let (xkb, hears) = {
+            let st = self.state.lock().unwrap();
+            (st.xkb_used, st.hears_layouts)
+        };
+        match (xkb, hears) {
+            (false, _) => self.send(mapping_notify()),
+            (true, true) => self.send(new_keyboard_notify()),
+            (true, false) => {}
+        }
     }
 
     /// An XInput2 raw key event (13 press, 14 release) from `source`.
@@ -578,8 +763,9 @@ fn serve(
         };
         let n = seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         let mut st = state.lock().unwrap();
-        // As a real server does, a changed keyboard map is announced, to
-        // the client that changed it too.
+        // As a real server does, a changed key is announced, to the client
+        // that changed it too: to one that has turned on XKB only if it has
+        // asked for that.
         let mut remapped = false;
         let reply = match Request::parse(header, &body, &mut Vec::new(), &Ext) {
             Ok(r) => {
@@ -592,7 +778,14 @@ fn serve(
                 {
                     st.properties_to = Some((writer.clone(), seq.clone()));
                 }
-                remapped = matches!(r, Request::ChangeKeyboardMapping(_));
+                if let Request::ChangeWindowAttributes(c) = &r
+                    && c.window == ROOT
+                    && let Some(mask) = c.value_list.event_mask
+                {
+                    st.answers_to = Some(((writer.clone(), seq.clone()), mask));
+                }
+                let hears = !st.xkb_used || st.hears_keys;
+                remapped = matches!(r, Request::ChangeKeyboardMapping(_)) && hears;
                 answer(&mut st, r, n)
             }
             Err(e) => {
@@ -614,7 +807,27 @@ fn serve(
     }
 }
 
-/// The event a server sends every client when its keyboard map changes.
+/// What a server says of another layout in the words of XKB.
+fn new_keyboard_notify() -> Vec<u8> {
+    let e = xkb::NewKeyboardNotifyEvent {
+        response_type: info(&EXTENSIONS[4]).1.first_event,
+        xkb_type: xkb::NEW_KEYBOARD_NOTIFY_EVENT,
+        sequence: 0,
+        time: 0,
+        device_id: 3,
+        old_device_id: 3,
+        min_key_code: MIN_KEYCODE,
+        max_key_code: MAX_KEYCODE,
+        old_min_key_code: MIN_KEYCODE,
+        old_max_key_code: MAX_KEYCODE,
+        request_major: 0,
+        request_minor: 0,
+        changed: xkb::NKNDetail::KEYCODES,
+    };
+    <[u8; 32]>::from(e).to_vec()
+}
+
+/// The event a server sends when what is on the keys changes.
 fn mapping_notify() -> Vec<u8> {
     let e = xproto::MappingNotifyEvent {
         response_type: xproto::MAPPING_NOTIFY_EVENT,
@@ -691,22 +904,24 @@ fn answer(st: &mut State, r: Request<'_>, sequence: u16) -> Option<Vec<u8>> {
         .serialize()
         .to_vec(),
         Request::GetKeyboardMapping(k) => {
-            let from = usize::from(k.first_keycode - MIN_KEYCODE) * usize::from(PER);
-            let to = from + usize::from(k.count) * usize::from(PER);
+            let from = usize::from(k.first_keycode - MIN_KEYCODE);
+            let keys = st.keys.iter().skip(from).take(usize::from(k.count));
+            let first = |k: &Vec<Vec<u32>>| {
+                let on = |level: usize| k.first()?.get(level).copied();
+                [on(0).unwrap_or(0), on(1).unwrap_or(0)]
+            };
             xproto::GetKeyboardMappingReply {
                 keysyms_per_keycode: PER,
                 sequence,
-                keysyms: st.keymap[from..to.min(st.keymap.len())].to_vec(),
+                keysyms: keys.flat_map(first).collect(),
             }
             .serialize()
         }
         Request::ChangeKeyboardMapping(c) => {
-            let from = usize::from(c.first_keycode - MIN_KEYCODE) * usize::from(PER);
             let syms: Cow<'_, [u32]> = c.keysyms;
-            let n = usize::from(c.keysyms_per_keycode.min(PER));
-            for (i, s) in syms.iter().take(n).enumerate() {
-                st.keymap[from + i] = *s;
-            }
+            // One that is the same with Shift is on the key once.
+            let one = syms[1] == syms[0];
+            st.map_key(c.first_keycode, [syms[0], if one { 0 } else { syms[1] }]);
             st.log.push(format!(
                 "ChangeKeyboardMapping {} {:#x}",
                 c.first_keycode, syms[0]
@@ -737,8 +952,21 @@ fn answer(st: &mut State, r: Request<'_>, sequence: u16) -> Option<Vec<u8>> {
             return None;
         }
         Request::SendEvent(s) => {
-            let (e, _) = xproto::ClientMessageEvent::try_parse(&s.event[..]).unwrap();
+            let (mut e, _) = xproto::ClientMessageEvent::try_parse(&s.event[..]).unwrap();
             let to = s.destination;
+            if e.data.as_data32()[0] == st.atom("_NET_WM_PING") {
+                st.log.push(format!("Ping {to:#x}"));
+                // It sends the question back, by way of the root window.
+                (e.response_type, e.window) = (0x80 | e.response_type, ROOT);
+                let answer = <[u8; 32]>::from(e).to_vec();
+                if st.hangs.contains(&to) {
+                    st.unanswered.push(answer);
+                    return None;
+                }
+                st.reads();
+                st.answer(answer);
+                return None;
+            }
             let name = &st.atoms[(e.type_ - FIRST_ATOM) as usize];
             let line = format!(
                 "{name} {:#x} {} to {to:#x}",
@@ -1077,6 +1305,20 @@ fn answer(st: &mut State, r: Request<'_>, sequence: u16) -> Option<Vec<u8>> {
                 xproto::MOTION_NOTIFY_EVENT => "Motion",
                 _ => "?",
             };
+            if f.type_ == xproto::KEY_PRESS_EVENT {
+                let is = st
+                    .on(f.detail, st.group)
+                    .first()
+                    .map_or(0, |s| modifier(*s));
+                if is == 0 {
+                    let press = (f.detail, st.held(), st.group);
+                    st.presses.push(press);
+                }
+                st.down.push(f.detail);
+            } else if f.type_ == xproto::KEY_RELEASE_EVENT {
+                let at = st.down.iter().position(|kc| *kc == f.detail);
+                at.map(|at| st.down.remove(at));
+            }
             if f.type_ == xproto::MOTION_NOTIFY_EVENT {
                 st.pointer = (f.root_x, f.root_y);
                 st.log.push(format!("Motion {} {}", f.root_x, f.root_y));
@@ -1085,25 +1327,36 @@ fn answer(st: &mut State, r: Request<'_>, sequence: u16) -> Option<Vec<u8>> {
             }
             return None;
         }
-        Request::XkbUseExtension(_) => xkb::UseExtensionReply {
-            supported: true,
-            sequence,
-            length: 0,
-            server_major: 1,
-            server_minor: 0,
+        Request::XkbUseExtension(_) => {
+            st.xkb_used = st.xkb;
+            xkb::UseExtensionReply {
+                supported: st.xkb,
+                sequence,
+                length: 0,
+                server_major: 1,
+                server_minor: 0,
+            }
+            .serialize()
+            .to_vec()
         }
-        .serialize()
-        .to_vec(),
+        Request::XkbSelectEvents(s) => {
+            let all = s.select_all;
+            let keys = s.affect_map & s.map;
+            st.hears_keys =
+                all.contains(xkb::EventType::MAP_NOTIFY) && keys.contains(xkb::MapPart::KEY_SYMS);
+            st.hears_layouts = all.contains(xkb::EventType::NEW_KEYBOARD_NOTIFY);
+            return None;
+        }
         Request::XkbGetState(_) => {
             let none = xproto::ModMask::from(0u16);
             xkb::GetStateReply {
                 device_id: 3,
                 sequence,
                 length: 0,
-                mods: none,
+                mods: st.held().into(),
                 base_mods: none,
                 latched_mods: none,
-                locked_mods: none,
+                locked_mods: st.locked.into(),
                 group: xkb::Group::from(st.group),
                 locked_group: xkb::Group::from(st.group),
                 base_group: 0,
@@ -1117,6 +1370,72 @@ fn answer(st: &mut State, r: Request<'_>, sequence: u16) -> Option<Vec<u8>> {
             }
             .serialize()
             .to_vec()
+        }
+        Request::XkbGetMap(_) => {
+            let types = KINDS.iter().map(|(counts, levels)| xkb::KeyType {
+                mods_mask: (*counts).into(),
+                num_levels: levels.iter().map(|l| l.1 + 1).max().unwrap_or(1),
+                map: levels
+                    .iter()
+                    .map(|(mods, level)| xkb::KTMapEntry {
+                        active: true,
+                        mods_mask: (*mods).into(),
+                        level: *level,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            });
+            let syms: Vec<xkb::KeySymMap> = st.keys.iter().map(on_key).collect();
+            let is =
+                |k: &Vec<Vec<u32>>| modifier(k.first().and_then(|l| l.first()).map_or(0, |s| *s));
+            let mods = (MIN_KEYCODE..=MAX_KEYCODE).zip(&st.keys);
+            let mods = mods
+                .map(|(keycode, k)| (keycode, is(k)))
+                .filter(|m| m.1 != 0);
+            let mods: Vec<xkb::KeyModMap> = mods
+                .map(|(keycode, which)| xkb::KeyModMap {
+                    keycode,
+                    mods: which.into(),
+                })
+                .collect();
+            let all = MAX_KEYCODE - MIN_KEYCODE + 1;
+            xkb::GetMapReply {
+                device_id: 3,
+                sequence,
+                length: 0,
+                min_key_code: MIN_KEYCODE,
+                max_key_code: MAX_KEYCODE,
+                first_type: 0,
+                n_types: KINDS.len() as u8,
+                total_types: KINDS.len() as u8,
+                first_key_sym: MIN_KEYCODE,
+                total_syms: syms.iter().map(|s| s.syms.len() as u16).sum(),
+                n_key_syms: all,
+                first_key_action: 0,
+                total_actions: 0,
+                n_key_actions: 0,
+                first_key_behavior: 0,
+                n_key_behaviors: 0,
+                total_key_behaviors: 0,
+                first_key_explicit: 0,
+                n_key_explicit: 0,
+                total_key_explicit: 0,
+                first_mod_map_key: MIN_KEYCODE,
+                n_mod_map_keys: all,
+                total_mod_map_keys: mods.len() as u8,
+                first_v_mod_map_key: 0,
+                n_v_mod_map_keys: 0,
+                total_v_mod_map_keys: 0,
+                virtual_mods: xkb::VMod::default(),
+                map: xkb::GetMapMap {
+                    types_rtrn: Some(types.collect()),
+                    syms_rtrn: Some(syms),
+                    modmap_rtrn: Some(mods),
+                    ..Default::default()
+                },
+            }
+            .serialize()
         }
         Request::XinputXIQueryVersion(_) => xinput::XIQueryVersionReply {
             sequence,
@@ -1152,4 +1471,23 @@ fn answer(st: &mut State, r: Request<'_>, sequence: u16) -> Option<Vec<u8>> {
             return Some(error(sequence, 0, 0));
         }
     })
+}
+
+/// A key as the XKB extension tells of it.
+fn on_key(layouts: &Vec<Vec<u32>>) -> xkb::KeySymMap {
+    let width = layouts.iter().map(Vec::len).max().unwrap_or(0);
+    let full = |l: &Vec<u32>| {
+        let syms = l.iter().copied().chain(std::iter::repeat(0));
+        syms.take(width).collect::<Vec<_>>()
+    };
+    let mut kt_index = [0; 4];
+    for (at, l) in kt_index.iter_mut().zip(layouts) {
+        *at = kind(l) as u8;
+    }
+    xkb::KeySymMap {
+        kt_index,
+        group_info: layouts.len() as u8,
+        width: width as u8,
+        syms: layouts.iter().flat_map(full).collect(),
+    }
 }

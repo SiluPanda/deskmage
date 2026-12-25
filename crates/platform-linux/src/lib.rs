@@ -40,6 +40,8 @@ pub mod doctor;
 pub mod input;
 pub mod keys;
 #[cfg(unix)]
+pub mod layout;
+#[cfg(unix)]
 pub mod overlay;
 #[cfg(unix)]
 mod poll_stop;

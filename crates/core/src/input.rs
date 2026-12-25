@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
+use tokio_util::sync::CancellationToken;
 
 use crate::action::MouseButton;
 use crate::geometry::{Point, Rect};
@@ -258,19 +259,21 @@ impl SafeInput {
     }
 
     /// Click at a point, holding `modifiers` (as real key-downs, so apps that
-    /// read the modifier state see them) for the duration of the click.
-    pub fn click(
+    /// read the modifier state see them) for the duration of the click. Each
+    /// press lasts as long as it has to here, unless `stop` comes first.
+    pub async fn click(
         &self,
         at: Point,
         button: MouseButton,
         count: u8,
         modifiers: &[Modifier],
-        dest: KeyDest,
+        stop: &CancellationToken,
     ) -> Result<(), InputError> {
         self.check_guard(at)?;
-        let mods = Modifiers::from_list(modifiers);
+        let (mods, dest) = (Modifiers::from_list(modifiers), KeyDest::Hid);
+        let lasts = self.backend.press_lasts();
         let mut pressed: Vec<Modifier> = Vec::new();
-        let result = (|| {
+        let result = async {
             for m in mods.iter() {
                 self.key_down(Key::Modifier(m), dest)?;
                 pressed.push(m);
@@ -278,12 +281,29 @@ impl SafeInput {
             self.mouse_move(at)?;
             for n in 1..=count.max(1) {
                 self.mouse_down(button, at, n, mods)?;
+                if !lasts.is_zero() {
+                    let over = tokio::time::Instant::now() + lasts;
+                    tokio::select! {
+                        () = stop.cancelled() => {}
+                        () = tokio::time::sleep_until(over) => {}
+                    }
+                }
                 self.mouse_up(button, at, n, mods)?;
             }
             Ok(())
-        })();
+        }
+        .await;
         let up = self.keys_up(pressed.into_iter().rev().map(Key::Modifier), dest);
         result.and(up)
+    }
+
+    /// [`PlatformInput::knock`], unless all input is stopped.
+    pub fn knock(&self, dest: KeyDest) -> Result<Duration, InputError> {
+        let _held = self.lock();
+        if self.is_fused() {
+            return Err(InputError::Fused);
+        }
+        Ok(self.backend.knock(dest)?)
     }
 
     pub fn scroll(&self, at: Point, dx: i32, dy: i32) -> Result<(), InputError> {
@@ -370,10 +390,20 @@ pub mod recording {
 
     #[derive(Clone, Debug, PartialEq)]
     pub enum Posted {
-        Key { key: Key, down: bool, dest: KeyDest },
+        Key {
+            key: Key,
+            down: bool,
+            dest: KeyDest,
+        },
         Text(String),
         Mouse(MouseEvent),
-        Scroll { at: Point, dx: i32, dy: i32 },
+        Scroll {
+            at: Point,
+            dx: i32,
+            dy: i32,
+        },
+        /// A key that means nothing.
+        Knock(KeyDest),
     }
 
     #[derive(Debug, Default)]
@@ -387,6 +417,10 @@ pub mod recording {
         pub tooltips: Mutex<Vec<TooltipHere>>,
         /// How many of the next releases fail: the key or button stays down.
         pub stuck: Mutex<usize>,
+        /// How long a button has to be down here.
+        pub lasts: Duration,
+        /// How long a knock takes to arrive here.
+        pub knock: Duration,
     }
 
     impl RecordingInput {
@@ -475,6 +509,16 @@ pub mod recording {
                 .push((Instant::now(), Posted::Scroll { at, dx, dy }));
             Ok(())
         }
+        fn press_lasts(&self) -> Duration {
+            self.lasts
+        }
+        fn knock(&self, dest: KeyDest) -> Result<Duration, PlatformError> {
+            if !self.knock.is_zero() {
+                let mut log = self.log.lock().unwrap();
+                log.push((Instant::now(), Posted::Knock(dest)));
+            }
+            Ok(self.knock)
+        }
         fn cursor_position(&self) -> Result<Point, PlatformError> {
             Ok(Point::default())
         }
@@ -501,6 +545,8 @@ pub mod recording {
 
 #[cfg(test)]
 mod tests {
+    use std::task::{Context, Poll, Waker};
+
     use super::recording::*;
     use super::*;
     use crate::keys::NamedKey;
@@ -509,6 +555,16 @@ mod tests {
         let rec = Arc::new(RecordingInput::default());
         let input = SafeInput::new(rec.clone());
         (rec, input)
+    }
+
+    /// One click where no press has to last: it is over at once.
+    fn click(input: &SafeInput, at: Point, mods: &[Modifier]) -> Result<(), InputError> {
+        let stop = CancellationToken::new();
+        let click = std::pin::pin!(input.click(at, MouseButton::Left, 1, mods, &stop));
+        match click.poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(clicked) => clicked,
+            Poll::Pending => panic!("the click waits"),
+        }
     }
 
     #[test]
@@ -604,7 +660,7 @@ mod tests {
         let (rec, input) = setup();
         *rec.stuck.lock().unwrap() = 2;
         let at = Point::new(5.0, 5.0);
-        let click = input.click(at, MouseButton::Left, 1, &[Modifier::Command], KeyDest::Hid);
+        let click = click(&input, at, &[Modifier::Command]);
         assert!(click.is_err());
         assert_eq!(rec.os_held_buttons(), [MouseButton::Left]);
         assert_eq!(input.held_keys(), [Key::Modifier(Modifier::Command)]);
@@ -632,26 +688,59 @@ mod tests {
     fn guarded_regions_reject_synthetic_clicks() {
         let (rec, input) = setup();
         input.set_guard_rects(vec![Rect::new(100.0, 100.0, 50.0, 20.0)]);
-        let r = input.click(
-            Point::new(110.0, 105.0),
-            MouseButton::Left,
-            1,
-            &[Modifier::Command],
-            KeyDest::Hid,
-        );
+        let r = click(&input, Point::new(110.0, 105.0), &[Modifier::Command]);
         assert!(matches!(r, Err(InputError::Guarded(_))));
         assert!(rec.posted().is_empty());
-        assert!(
-            input
-                .click(
-                    Point::new(10.0, 10.0),
-                    MouseButton::Left,
-                    1,
-                    &[],
-                    KeyDest::Hid
-                )
-                .is_ok()
-        );
+        assert!(click(&input, Point::new(10.0, 10.0), &[]).is_ok());
+    }
+
+    /// Where a press that is too short counts for nothing, the button stays
+    /// down for long enough, each time. A stop does not wait for that.
+    #[tokio::test(start_paused = true)]
+    async fn a_press_lasts_as_long_as_it_has_to() {
+        let lasts = Duration::from_millis(60);
+        let (at, mods) = (Point::new(5.0, 5.0), [Modifier::Command]);
+        for (stops, fused) in [(false, false), (true, false), (true, true)] {
+            let rec = Arc::new(RecordingInput {
+                lasts,
+                ..Default::default()
+            });
+            let input = SafeInput::new(rec.clone());
+            let stop = CancellationToken::new();
+            let started = tokio::time::Instant::now();
+            let when = started + lasts / 3;
+            let halt = async {
+                tokio::time::sleep_until(when).await;
+                assert_eq!(rec.os_held_buttons(), [MouseButton::Left]);
+                assert_eq!(rec.os_held_keys(), [Key::Modifier(Modifier::Command)]);
+                if fused {
+                    input.emergency_release();
+                }
+                if stops {
+                    stop.cancel();
+                }
+            };
+            let click = input.click(at, MouseButton::Left, 2, &mods, &stop);
+            let (clicked, ()) = tokio::join!(click, halt);
+            let took = started.elapsed();
+            assert!(rec.os_held_buttons().is_empty() && rec.os_held_keys().is_empty());
+            let presses = rec.posted().into_iter().filter(|p| {
+                let Posted::Mouse(m) = p else { return false };
+                matches!(m.kind, MouseEventKind::Down(_))
+            });
+            let presses = presses.count();
+            match (stops, fused) {
+                (false, _) => {
+                    assert_eq!((clicked, presses), (Ok(()), 2));
+                    assert!(took >= lasts * 2 && took < lasts * 3, "{took:?}");
+                }
+                (_, true) => assert_eq!((clicked, presses), (Err(InputError::Fused), 1)),
+                (_, false) => assert_eq!((clicked, presses), (Ok(()), 2)),
+            }
+            if stops {
+                assert!(took < lasts, "{took:?}");
+            }
+        }
     }
 
     /// Race the kill switch against a thread hammering combos and typing:
@@ -674,16 +763,7 @@ mod tests {
                         if input.tap(&combo, KeyDest::Hid).is_err() {
                             break;
                         }
-                        if input
-                            .click(
-                                Point::new(1.0, 1.0),
-                                MouseButton::Left,
-                                1,
-                                &[Modifier::Shift],
-                                KeyDest::Hid,
-                            )
-                            .is_err()
-                        {
+                        if click(&input, Point::new(1.0, 1.0), &[Modifier::Shift]).is_err() {
                             break;
                         }
                     }

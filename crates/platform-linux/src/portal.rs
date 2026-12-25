@@ -539,22 +539,26 @@ impl RemoteSession {
         HashMap::new()
     }
 
+    /// A key, by what it types in the layout in use.
     pub async fn key(&self, keysym: u32, down: bool) -> PlatformResult<()> {
+        self.keyboard("NotifyKeyboardKeysym", keysym as i32, down)
+            .await
+    }
+
+    /// A key by its evdev code, whatever it types.
+    pub async fn key_code(&self, code: i32, down: bool) -> PlatformResult<()> {
+        self.keyboard("NotifyKeyboardKeycode", code, down).await
+    }
+
+    async fn keyboard(&self, method: &str, key: i32, down: bool) -> PlatformResult<()> {
         if self.devices & KEYBOARD == 0 {
             return Err(PlatformError::PermissionDenied(
                 "keyboard control was not allowed".into(),
             ));
         }
-        self.notify(
-            "NotifyKeyboardKeysym",
-            &(
-                &self.session,
-                Self::no_options(),
-                keysym as i32,
-                u32::from(down),
-            ),
-        )
-        .await
+        let state = u32::from(down);
+        self.notify(method, &(&self.session, Self::no_options(), key, state))
+            .await
     }
 
     /// Can the pointer go to a desktop position?

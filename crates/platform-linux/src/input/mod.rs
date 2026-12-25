@@ -11,7 +11,8 @@
 pub mod watch;
 pub mod x11;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use deskmage_core::action::MouseButton;
 use deskmage_core::geometry::Point;
@@ -22,7 +23,8 @@ use deskmage_core::platform::{
 };
 
 use crate::dbus::{BusThread, from_zbus};
-use crate::keys::{char_keysym, key_keysym, wheel_clicks};
+use crate::keys::{key_keysym, wheel_clicks};
+use crate::layout::{self, Layouts};
 use crate::portal::{self, Remembered, RemoteSession};
 
 pub use x11::X11Input;
@@ -91,6 +93,15 @@ pub fn modifier_keysyms(mods: Modifiers, down: bool) -> Vec<u32> {
         .collect()
 }
 
+/// The evdev code of an X11 keycode.
+fn evdev_key(keycode: u8) -> i32 {
+    i32::from(keycode) - 8
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The evdev code of a mouse button (the portal's buttons).
 pub fn evdev_button(b: MouseButton) -> i32 {
     match b {
@@ -99,6 +110,30 @@ pub fn evdev_button(b: MouseButton) -> i32 {
         MouseButton::Middle => portal::BTN_MIDDLE,
     }
 }
+
+/// How the desktop is told which key to press.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Way {
+    /// By what it types in the layout in use.
+    Sym(u32),
+    /// By its X11 keycode, whatever it types.
+    Code(u8),
+}
+
+/// How long the button stays down in a click. GNOME deals once per frame
+/// with what came in, and 46 to 48 count the buttons that are down as soon as
+/// they change: a press that is over by its frame is none to them. The menu
+/// that an app opens for it is refused then, and an app made with GTK 4
+/// opens no other one after that. (20 ms do, where a frame takes 17.)
+const PRESS_LASTS: Duration = Duration::from_millis(80);
+
+/// The kernel's code for keys that nobody knows. It types nothing, and no
+/// app or layout does anything with it.
+const KEY_UNKNOWN: i32 = 240;
+
+/// How long a key may take until its app has it: it goes out with the next
+/// frame, which can take 33 ms.
+const HEARD_WITHIN: Duration = Duration::from_millis(50);
 
 /// Input through the desktop portal's RemoteDesktop session (Wayland).
 pub struct PortalInput {
@@ -109,6 +144,11 @@ pub struct PortalInput {
     /// Where deskmage last put the pointer: Wayland tells no app where it
     /// is.
     last: Mutex<Option<Point>>,
+    /// What the keyboard's layouts have, as last read, and how to read it.
+    layouts: Mutex<Option<Layouts>>,
+    read_layouts: fn() -> Option<Layouts>,
+    /// The keys that are down.
+    down: Mutex<Vec<(Key, Way)>>,
 }
 
 impl std::fmt::Debug for PortalInput {
@@ -159,6 +199,39 @@ impl PortalInput {
             scope,
             active,
             last: Mutex::new(None),
+            layouts: Mutex::new(None),
+            read_layouts: Layouts::read,
+            down: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// How to press `key` while `held` are down. The desktop drops a letter
+    /// that the layout in use does not have, and which one that is it does not
+    /// tell. So a shortcut takes the key itself then, as a person does.
+    fn way(&self, key: Key, held: &[(Key, Way)]) -> PlatformResult<Way> {
+        let Key::Char(c) = key else {
+            let none = || PlatformError::unsupported(format!("{key:?} has no Linux key"));
+            return key_keysym(key).map(Way::Sym).ok_or_else(none);
+        };
+        let of_shortcuts = [Modifier::Command, Modifier::Control, Modifier::Alt];
+        let of_shortcuts = of_shortcuts.map(Key::Modifier);
+        if held.iter().any(|(k, _)| of_shortcuts.contains(k)) {
+            let there = (self.read_layouts)();
+            let code = there.as_ref().and_then(|l| l.shortcut(c));
+            *lock(&self.layouts) = there;
+            if let Some(code) = code {
+                return Ok(Way::Code(code));
+            }
+        }
+        Ok(Way::Sym(self.keysym(c)))
+    }
+
+    /// The keysym that types `c`: the one that a layout has, or, if nothing
+    /// is known of them, the one that most would.
+    fn keysym(&self, c: char) -> u32 {
+        match &*lock(&self.layouts) {
+            Some(there) => there.keysym(c),
+            None => layout::keysyms(c).last().expect("each has one"),
         }
     }
 
@@ -184,9 +257,23 @@ impl PortalInput {
 impl PlatformInput for PortalInput {
     fn post_key(&self, key: Key, down: bool, dest: KeyDest) -> PlatformResult<()> {
         key_event_allowed(down, dest, self.scope, |p| self.goes_to(p))?;
-        let sym = key_keysym(key)
-            .ok_or_else(|| PlatformError::unsupported(format!("{key:?} has no Linux key")))?;
-        self.keys(vec![(sym, down)])
+        let mut held = lock(&self.down);
+        let was = held.iter().position(|(k, _)| *k == key);
+        // The very one that was pressed is let go.
+        let way = was.map_or_else(|| self.way(key, &held), |i| Ok(held[i].1))?;
+        let s = self.session.clone();
+        self.bus.block(async move {
+            match way {
+                Way::Sym(sym) => s.key(sym, down).await,
+                Way::Code(code) => s.key_code(evdev_key(code), down).await,
+            }
+        })?;
+        match (down, was) {
+            (true, None) => held.push((key, way)),
+            (false, Some(i)) => drop(held.remove(i)),
+            _ => {}
+        }
+        Ok(())
     }
 
     fn post_text(&self, text: &str, dest: KeyDest) -> PlatformResult<()> {
@@ -194,11 +281,26 @@ impl PlatformInput for PortalInput {
         let syms = text
             .chars()
             .flat_map(|c| {
-                let sym = char_keysym(c);
+                let sym = self.keysym(c);
                 [(sym, true), (sym, false)]
             })
             .collect();
         self.keys(syms)
+    }
+
+    /// The desktop drops a letter that the layout in use does not have. And
+    /// while a pop-over is open, GNOME (up to 49) tells its app of Shift at
+    /// once, but of the letters only with the next frame: some that were
+    /// typed as capitals arrive as small ones.
+    fn types_exactly(&self) -> bool {
+        false
+    }
+
+    fn has_no_key_for(&self, text: &str) -> Option<char> {
+        let there = (self.read_layouts)();
+        let lacks = there.as_ref().and_then(|l| l.lacks(text));
+        *lock(&self.layouts) = there;
+        lacks
     }
 
     fn post_mouse(&self, ev: MouseEvent) -> PlatformResult<()> {
@@ -209,13 +311,23 @@ impl PlatformInput for PortalInput {
             match ev.kind {
                 MouseEventKind::Move | MouseEventKind::Drag(_) => s.move_to(x, y).await,
                 MouseEventKind::Down(b) => {
-                    for sym in modifier_keysyms(ev.modifiers, true) {
-                        s.key(sym, true).await?;
+                    let press = async {
+                        for sym in modifier_keysyms(ev.modifiers, true) {
+                            s.key(sym, true).await?;
+                        }
+                        // The move comes last: a hand on the mouse may have
+                        // taken the pointer elsewhere.
+                        s.move_to(x, y).await?;
+                        s.button(evdev_button(b), true).await
+                    };
+                    let pressed = press.await;
+                    if pressed.is_err() {
+                        // There will be no release that lets go of these.
+                        for sym in modifier_keysyms(ev.modifiers, false) {
+                            let _ = s.key(sym, false).await;
+                        }
                     }
-                    // The move comes last: a hand on the mouse may have
-                    // taken the pointer elsewhere.
-                    s.move_to(x, y).await?;
-                    s.button(evdev_button(b), true).await
+                    pressed
                 }
                 MouseEventKind::Up(b) => {
                     // The button comes up wherever the pointer is, and so do
@@ -231,6 +343,24 @@ impl PlatformInput for PortalInput {
         })?;
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(ev.at);
         Ok(())
+    }
+
+    fn press_lasts(&self) -> Duration {
+        PRESS_LASTS
+    }
+
+    /// GNOME lets a window open a menu that takes the keyboard only if the
+    /// app names the last key or click that it got. The one that it knows of
+    /// may be long out of date: up to GNOME 49, keys are forgotten each time
+    /// that a menu of the app opens or closes.
+    fn knock(&self, dest: KeyDest) -> PlatformResult<Duration> {
+        self.check_keys(dest)?;
+        let s = self.session.clone();
+        self.bus.block(async move {
+            let down = s.key_code(KEY_UNKNOWN, true).await;
+            down.and(s.key_code(KEY_UNKNOWN, false).await)
+        })?;
+        Ok(HEARD_WITHIN)
     }
 
     fn reaches(&self, at: Point) -> PlatformResult<()> {
@@ -286,6 +416,7 @@ mod tests {
     use deskmage_core::keys::NamedKey;
 
     use super::*;
+    use crate::layout::tests::{by_number, layouts};
     use crate::portal::tests::{Log, portal};
 
     fn input(scope: Option<i32>, active: Option<i32>) -> (PortalInput, Log, zbus::Connection) {
@@ -421,8 +552,8 @@ mod tests {
             [
                 "Keysym 0x61 1",
                 "Keysym 0x61 0",
-                "Keysym 0x10020ac 1",
-                "Keysym 0x10020ac 0",
+                "Keysym 0x20ac 1",
+                "Keysym 0x20ac 0",
                 "Keysym 0xff0d 1",
                 "Keysym 0xff0d 0",
                 "Keysym 0xff1b 1",
@@ -433,6 +564,80 @@ mod tests {
         // Another app is active: nothing is typed.
         assert!(input.post_text("x", KeyDest::Pid(1)).is_err());
         assert!(take(&log).is_empty());
+    }
+
+    /// The desktop finds a letter only by the keysym that the layout has for
+    /// it, and drops the others without a word.
+    #[test]
+    fn letters_go_out_as_the_layout_has_them() {
+        let (mut input, log, _server) = input(None, None);
+        assert!(!input.types_exactly());
+        // Nobody to ask: it is tried.
+        input.read_layouts = || None;
+        assert_eq!(input.has_no_key_for("5 €"), None);
+        input.read_layouts = || Some(layouts(&[&["eE€"], &["aA"]]));
+        assert_eq!(input.has_no_key_for("a€"), None);
+        input.post_text("a€", KeyDest::Hid).unwrap();
+        // One that knows letters by their numbers only.
+        input.read_layouts = || Some(by_number("a€"));
+        assert_eq!(input.has_no_key_for("a€"), None);
+        input.post_text("€", KeyDest::Hid).unwrap();
+        for down in [true, false] {
+            let key = Key::Char('€');
+            input.post_key(key, down, KeyDest::Hid).unwrap();
+        }
+        assert_eq!(input.has_no_key_for("aß"), Some('ß'));
+        assert_eq!(
+            take(&log),
+            [
+                "Keysym 0x61 1",
+                "Keysym 0x61 0",
+                "Keysym 0x20ac 1",
+                "Keysym 0x20ac 0",
+                "Keysym 0x10020ac 1",
+                "Keysym 0x10020ac 0",
+                "Keysym 0x10020ac 1",
+                "Keysym 0x10020ac 0",
+            ]
+        );
+    }
+
+    /// While a Russian layout is in use, the desktop finds no key for "a".
+    /// Which layout that is it does not tell.
+    #[test]
+    fn a_shortcut_goes_out_as_the_key_itself_where_a_layout_lacks_the_letter() {
+        let (mut input, log, _server) = input(None, None);
+        input.read_layouts = || Some(layouts(&[&["aA", "фФ"], &["1!", "1!"]]));
+        for (key, down) in [
+            (Key::Modifier(Modifier::Control), true),
+            (Key::Char('a'), true),
+            (Key::Modifier(Modifier::Control), false),
+            (Key::Char('a'), false),
+        ] {
+            input.post_key(key, down, KeyDest::Hid).unwrap();
+        }
+        // The first key has X11's number 10, and the kernel's 2.
+        let ctrl = ["Keysym 0xffe3 1", "Keysym 0xffe3 0"];
+        assert_eq!(take(&log), [ctrl[0], "Keycode 2 1", ctrl[1], "Keycode 2 0"]);
+        // Every layout has this one, and a letter is not a shortcut.
+        let input = Arc::new(input);
+        let safe = SafeInput::new(input.clone());
+        safe.tap(&"ctrl+1".parse().unwrap(), KeyDest::Hid).unwrap();
+        safe.tap(&"a".parse().unwrap(), KeyDest::Hid).unwrap();
+        let one = [ctrl[0], "Keysym 0x31 1", "Keysym 0x31 0", ctrl[1]];
+        assert_eq!(take(&log)[..4], one);
+        assert!(lock(&input.down).is_empty());
+    }
+
+    /// A layout can know a letter by its number only, in a shortcut too.
+    #[test]
+    fn a_shortcut_has_the_letter_as_the_layout_has_it() {
+        let (mut input, log, _server) = input(None, None);
+        input.read_layouts = || Some(by_number("€"));
+        for key in [Key::Modifier(Modifier::Control), Key::Char('€')] {
+            input.post_key(key, true, KeyDest::Hid).unwrap();
+        }
+        assert_eq!(take(&log), ["Keysym 0xffe3 1", "Keysym 0x10020ac 1"]);
     }
 
     #[test]
@@ -448,6 +653,30 @@ mod tests {
         assert!(input.post_scroll(Point::new(5.0, 5.0), 0, 10).is_err());
         input.post_text("ok", KeyDest::Hid).unwrap();
         assert_eq!(take(&log).len(), 4);
+    }
+
+    /// Than two frames, at 30 a second. The second click of a double-click
+    /// has to come within 400 ms of the first.
+    #[test]
+    fn a_press_lasts_longer_than_a_frame() {
+        let (input, _log, _server) = input(None, None);
+        let lasts = input.press_lasts().as_millis();
+        assert!(lasts > 67 && lasts * 2 < 200, "{lasts} ms");
+    }
+
+    /// The app that is to open a menu gets a key that means nothing, and no
+    /// other app does.
+    #[test]
+    fn an_app_hears_of_a_key_before_it_is_asked_to_open_a_menu() {
+        let (input, log, _server) = input(None, Some(4242));
+        let safe = SafeInput::new(Arc::new(input));
+        let arrives = safe.knock(KeyDest::Pid(4242)).unwrap();
+        assert!(arrives.as_millis() > 33 && arrives.as_millis() < 100);
+        assert_eq!(take(&log), ["Keycode 240 1", "Keycode 240 0"]);
+        assert!(safe.knock(KeyDest::Pid(999)).is_err());
+        safe.fuse();
+        assert!(safe.knock(KeyDest::Pid(4242)).is_err());
+        assert!(take(&log).is_empty());
     }
 
     /// Between the press and the release the place has gone, with its
@@ -481,6 +710,18 @@ mod tests {
         assert_eq!(safe.release_held().buttons, [left]);
         assert_eq!(take(&log), ["MotionAbsolute 43 80 30", "Button 0x110 0"]);
         assert!(safe.held_buttons().is_empty());
+    }
+
+    /// The place has gone before the press that holds Control.
+    #[test]
+    fn a_press_that_fails_leaves_no_key_down() {
+        let (input, log, _server) = input(None, None);
+        let safe = SafeInput::new(Arc::new(input));
+        let control = Modifiers::NONE.with(Modifier::Control);
+        let gone = Point::new(-50.0, 30.0);
+        let press = safe.mouse_down(MouseButton::Left, gone, 1, control);
+        assert!(press.is_err());
+        assert_eq!(take(&log), ["Keysym 0xffe3 1", "Keysym 0xffe3 0"]);
     }
 
     #[test]

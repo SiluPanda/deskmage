@@ -14,8 +14,8 @@ All notable changes to `deskmage` are documented in this file.
 - **Ask in your own words**, in the command bar or with `deskmage task`. On a Mac you can
   hold ⌃⌥Space and say it.
 - **Several safety holes are closed.** If you use 0.1.0 or 0.1.1, please update: see Safety below.
-- **The Linux and Windows downloads start now,** and both have run in real apps: under GNOME, and
-  on Windows Server 2025.
+- **The Linux and Windows downloads start now,** and both have run in real apps: under GNOME on X11
+  and on Wayland, and on Windows Server 2025.
 
 **Safety**
 
@@ -25,6 +25,23 @@ All notable changes to `deskmage` are documented in this file.
   button in focus did. Words are not typed into a button at all now, letters while a menu is
   open ask first, and text is judged again if the focus moves to another field just before it
   is typed.
+- The Delete key asks first, unless it takes away text in a field. In a list it moves files to the
+  trash, and deletes messages and appointments, and nobody was asked. To clear a field before
+  typing only works in a field now: in a list, "all" was everything in it.
+- Text to be typed can't work as a key any more. A Backspace or an Escape hidden in it, or a Tab and
+  then a space that presses the next button, asks first.
+- A click lands on its target or nowhere. Just before the mouse button goes down, deskmage asks
+  what would get the click. If that is another control, a tooltip, a window that stays on top or a
+  message of the desktop, it waits a moment for that to go, and then refuses and says what covers
+  the target. The same goes for scrolling and dragging, and inside web pages.
+- In chat, banking and terminal apps a click asks first where only the window is known, and not what
+  is at that place in it.
+- Keys and text without a target go where the planner saw them go. If another field or another app
+  has the keyboard by the time it has decided, the step is refused, and the planner looks again.
+- If you use the mouse while a step waits, the step is judged again before it goes on. When the
+  button has become another one, it is not clicked, and an earlier "yes" does not count for it.
+- Keys and mouse buttons do not stay pressed. One that could not be let go is let go as soon as that
+  works again, and at the end of the plan at the latest.
 - Linux and Windows: Alt and a letter ask first. They press the button that has this letter
   underlined, "Send" too, and the system does not say which one it is.
 - Linux: a press or a click on a text field only puts the cursor in it. In GTK 3 apps it did what
@@ -46,6 +63,8 @@ All notable changes to `deskmage` are documented in this file.
   closes the menu before it asks, and the card names what the menu was about ("Move to Trash"
   for "Old notes.txt"). After your yes it opens the menu again and presses the command, if both
   are still the same.
+- You can approve a click with your mouse. The hand that pressed Continue counted as "You took the
+  mouse", so deskmage paused, and the approved click waited for another one on the pill.
 - When other files are selected too, a menu's command is for all of them, and the card says so:
   "Move to Trash" for "Old notes.txt" and 2 more. If the selection changes while you decide, the
   approval is void.
@@ -73,9 +92,12 @@ All notable changes to `deskmage` are documented in this file.
   drag, or opening a file in GNOME's file manager. deskmage waits until your hand has left the
   mouse before it takes it, and gives it back after the step. A step that asks for your
   approval is judged by what the click would land on.
-- After you take the mouse and click the pill to go on, deskmage waits until the mouse is
-  still. Moving it off the pill paused it again before, and on X11 the click itself could.
-  The pill keeps saying how to go on.
+- The pill says "Thinking…" while the model works out the next step. Before, nothing told that
+  deskmage was still at it.
+- After you take the mouse, a click on the pill at the top of the screen lets deskmage go on, also
+  in `deskmage task` and `deskmage run`, and on the Mac. There was no way to go on in those two: the
+  pill took no click, or sent you to a menu that was not there. deskmage then waits until the
+  mouse is still. Moving it off the pill paused it again before, and on X11 the click itself could.
 - Planners and the live voice are told today's date, so that "tomorrow" and "next Friday" mean
   something.
 - After a step, deskmage waits for what it set off (1.2 s at most) before it shows a planner
@@ -150,6 +172,20 @@ All notable changes to `deskmage` are documented in this file.
 - Which row, file or tab is selected is told (`selected`), and selecting one counts as a change
   on the screen.
 - Buttons that show only a symbol (`+`, `=`, `×`) are found by it.
+- Pages in your own Chrome (`--cdp`) are clicked in the page itself when their place on the screen
+  is not certain: when they are zoomed, when a panel is open beside them, or on a scaled Windows or
+  X11 screen. The mouse could miss there.
+- In a page, a button that lies under a bar which stays at the top is moved out from under it, and
+  then clicked. It was refused before.
+- In `drive` mode a field is really empty before something else is typed into it. On Linux and
+  Windows deskmage pressed a Mac's keys for "Select All" there. They open GNOME's list of apps or
+  Windows' quick settings, and the text went there, or was added to what the field held.
+- Planners, voice models and MCP clients are told which system it is, and that the shortcuts of
+  apps take Ctrl on Linux and Windows, and not Command.
+- A drag rests on its target for a moment before it lets go. On a busy computer a file was let go
+  before the folder had said that it takes it, and stayed where it was.
+- `wait_for` keeps waiting while no window is in front, as when one closes and the next is yet to
+  come, and when something goes just as it looks. It failed at that moment.
 
 **macOS**
 
@@ -200,6 +236,13 @@ All notable changes to `deskmage` are documented in this file.
   down.
 - Typing and keys aimed at a field work in GTK 4 apps: in `auto` and `drive` mode the field is
   clicked first. GTK 4 focuses nothing when it is asked, so these steps failed.
+- Every letter arrives, whatever your keyboard layout is. Keys on X11 typed only what the first
+  layout has by itself or with Shift. With a German one, `@`, `€` and `{` were lost, with a Polish
+  one all of its own letters, and with a Russian one everything else. Now each letter is typed with
+  its own key, AltGr included. One that has no key gets a spare one until the app has read it.
+- Shortcuts such as Ctrl+C work while a layout is on that has no such letter.
+- Text typed into a field replaces what is selected there, and a second one comes after the first.
+  In GTK 4 apps it came before it.
 - Number boxes, such as the hour and the minute of an alarm, keep what is filled in. GTK takes a
   box's text only when the focus leaves it, so the app went on with the old number although the
   box showed the new one. What is no number, or out of range, is refused with the range.
@@ -217,10 +260,39 @@ All notable changes to `deskmage` are documented in this file.
   file went to another folder.
 - A list's headings are told above their rows. GTK 4 names them after all the rows, so nothing said
   which events in a calendar are for today.
+- Wayland: clicks, drags and scrolling go to where a control is. No app knows there where its
+  window is, and deskmage took a place in the window for a place on the screen, so a click could
+  land on something else. Now it asks GNOME's shell. Where nothing tells the place, as on KDE,
+  controls are pressed through accessibility and nothing is clicked. `deskmage doctor` says which
+  it is.
+- Wayland: text no longer loses letters without a word. GNOME drops those that the keyboard layout
+  in use does not have, and made small letters of capitals in its pop-overs, such as the one that
+  renames a file. Now text goes into a field through accessibility. Where an app takes only keys, a
+  text with a letter that none of your layouts has is refused, and the letter is named.
+- Wayland: a click lasts as long as yours. GNOME 46 to 48 can overlook one that is over at once.
+  They refused the menu that it opened, and Files then opened no menu at all until it was closed.
+- Wayland: menus and lists open each time through accessibility. GNOME lets an app open one only in
+  answer to a key or a click, and forgets the last key when a menu closes. Then nothing opened until
+  you clicked or typed in the app. Now the app first gets a key that means nothing.
+- Wayland: GNOME no longer asks "Allow Applications to Take Screenshots?" in the middle of a task.
+  It did when a name was not found at once, and everything stood still until someone answered.
 - Wayland: the desktop's question, whether deskmage may use your keyboard and mouse, comes once if
   you let the desktop remember your answer, and the terminal says what to click. Before, it came
   each time. If deskmage may not hear the keyboard (the `input` group), it says so before the
   desktop asks anything.
+- Screens scaled to 150% or 200%, and several screens of which one is scaled: clicks land where
+  they should, on X11 and on Wayland, in GTK, Qt 6 and Chrome. The approval card is as large as the
+  text of other apps; at 200% it had half that size.
+- What is on the second page of a GTK 4 window, or in its second tab, was looked for in the wrong
+  place: GTK 4 counts the page's offset twice.
+- Dialogs of GTK 4 apps, such as "Save Changes?", are known to be in front. On Ubuntu 24.04 GTK does
+  not say so, and deskmage found "no active window".
+- Scrolling goes by most of a page. It could go one and a half pages and more, and what was between
+  was never seen.
+- Chrome can be read however it was started, once your desktop's accessibility is on. Until a
+  program asks for more, it tells only which windows it has, and deskmage did not ask.
+- Choosing from a list in a web page closes the list, as a click does. It stayed open, so the next
+  Return could choose something else. What is in the list beyond the edge of the page is found too.
 
 **Windows**
 
@@ -239,6 +311,8 @@ All notable changes to `deskmage` are documented in this file.
   - A file is selected alone before its menu opens, as with a right-click. File Explorer added it
     to the files that were selected, so "Delete" would have been for all of them.
   - `deskmage doctor` found no browser. It looked on `PATH` only, where none is.
+  - A new minute on the taskbar's clock counted as a change in File Explorer, which belongs to the
+    same program, and could stop a step there.
 
 ## [0.1.1] — 2026-12-23
 

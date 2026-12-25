@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use deskmage_brain::planner::compact::OS;
 use deskmage_core::snapshot::Snapshot;
 use deskmage_mcp::lines::{self, Line};
 use deskmage_mcp::server::{CallContext, ServerConfig, ToolFuture, ToolHost};
@@ -66,7 +67,8 @@ approve them on screen; this tool cannot approve them. Modes: background (defaul
 actions and never moves the pointer; auto does too, but uses the real pointer for a step that an \
 app offers no other way for; drive uses the real pointer and keyboard; dry_run only \
 classifies. Ops: click, focus_or_click, press, focus, set_value, type, key (combo like \
-\"cmd+shift+t\"), scroll (dy > 0 is down), drag, wait_for / expect (any/all conditions such as \
+\"ctrl+shift+t\"; the shortcuts of apps take cmd on macOS and ctrl on Linux and Windows, where cmd \
+is the Super or Windows key), scroll (dy > 0 is down), drag, wait_for / expect (any/all conditions such as \
 {\"title_contains\": \"Inbox\"}, {\"element_exists\": {\"label\": \"Save\"}}, {\"ax_changed\": true}), \
 navigate, open_app, mute (muted: true/false, the sound output), observe, highlight, and tool: \
 one call to a file or data tool in the daemon's workspace folder, if it has one (read_file, \
@@ -721,7 +723,7 @@ pub fn server_config() -> ServerConfig {
             version: env!("CARGO_PKG_VERSION").into(),
             title: Some("Deskmage".into()),
         },
-        instructions: Some(INSTRUCTIONS.into()),
+        instructions: Some(format!("{INSTRUCTIONS} This computer runs {OS}.")),
         ttl_ms: 3_600_000,
     }
 }

@@ -22,6 +22,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -30,7 +31,7 @@ use crate::action::MouseButton;
 use crate::audio::PlaybackReader;
 use crate::events::EventRouter;
 use crate::geometry::{DisplayInfo, Point, Rect};
-use crate::keys::{Key, KeyCombo, Modifiers};
+use crate::keys::{Key, KeyCombo, Modifier, Modifiers};
 use crate::menus::MenuLook;
 use crate::privacy::{MaskedFrame, SecureFieldMask};
 use crate::snapshot::{AppContext, NativeHandle, RawSnapshot, Role};
@@ -59,6 +60,10 @@ pub enum PlatformError {
     /// it word for word, so nothing that an app says belongs in it.
     #[error("{0}")]
     NotTaken(String),
+    /// It has yet to read keys that were pressed before. Nothing was pressed
+    /// now: try again after [`PlatformInput::caught_up`].
+    #[error("the app in front does not keep up with what is typed")]
+    Behind,
     #[error("backend error: {0}")]
     Backend(String),
 }
@@ -293,6 +298,25 @@ pub trait PlatformAccessibility: Send + Sync {
         })
     }
 
+    /// Bring the element into view, clear of what covers the edges of its
+    /// page, before a click in its middle is judged. Has it moved? (Only a
+    /// page does this: what is out of view in an app is not listed.)
+    fn bring_into_view(&self, _handle: NativeHandle) -> PlatformFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
+
+    /// What gets a click at `at` instead of the element, if its app knows all
+    /// that it draws, and what lies over what: a page does, down to an empty
+    /// box that no accessibility tells of. `None`: nothing, as far as is
+    /// known ([`Self::hit_test`] and [`Self::holders`] tell the rest).
+    fn clicked_instead(
+        &self,
+        _handle: NativeHandle,
+        _at: Point,
+    ) -> PlatformFuture<'_, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Whether the frames of the last snapshot are places on the screen.
     /// Not so where the desktop does not tell where a window is (Wayland):
     /// they are places in their windows then.
@@ -398,6 +422,50 @@ pub trait PlatformInput: Send + Sync {
     fn post_mouse(&self, ev: MouseEvent) -> PlatformResult<()>;
     fn post_scroll(&self, at: Point, dx: i32, dy: i32) -> PlatformResult<()>;
     fn cursor_position(&self) -> PlatformResult<Point>;
+
+    /// Wait until an app that is [`PlatformError::Behind`] has read what was
+    /// typed. The same error: it does not come to it.
+    fn caught_up(&self) -> PlatformFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// The batch is over: what was changed on the keyboard to type for it is
+    /// put back, once the app has read the keys.
+    fn put_back(&self) -> PlatformFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// The keys for "Select All". On a Mac they are others: Command and A.
+    /// Elsewhere those belong to the desktop, which opens its own things.
+    fn select_all(&self) -> KeyCombo {
+        KeyCombo::new(Modifiers::from_list(&[Modifier::Control]), Key::Char('a'))
+    }
+
+    /// Does a field get exactly the letters that are typed with keys? Not on
+    /// Wayland. There, text goes in through accessibility wherever a field
+    /// takes it, in every mode.
+    fn types_exactly(&self) -> bool {
+        true
+    }
+
+    /// The first letter of `text` that no key types here, where that is
+    /// known. It would be lost without a word.
+    fn has_no_key_for(&self, _text: &str) -> Option<char> {
+        None
+    }
+
+    /// How long a button has to be down for its press to count.
+    fn press_lasts(&self) -> Duration {
+        Duration::ZERO
+    }
+
+    /// Before something in the window of `dest` is pressed without a key or
+    /// a click: some desktops let an app open a menu only in answer to one.
+    /// There, a key that means nothing to anybody goes to the app, if it has
+    /// the keyboard. The answer is how long that may take to arrive.
+    fn knock(&self, _dest: KeyDest) -> PlatformResult<Duration> {
+        Ok(Duration::ZERO)
+    }
 
     /// Can the pointer go to `at`? Not to each screen, on Wayland: only to
     /// those that the person shares. A drag asks for both its ends before it

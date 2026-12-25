@@ -363,6 +363,7 @@ async fn presses_values_text_and_focus_reach_the_app() {
             format!("DoAction {} toggle", p(6)),
             format!("SetTextContents {} you@example.org", p(4)),
             format!("InsertText {} 2 XY", p(4)),
+            format!("SetCaretOffset {} 4", p(4)),
             format!("CurrentValue {} 0.75", p(8)),
             format!("GrabFocus {}", p(4)),
         ]
@@ -442,6 +443,7 @@ async fn a_number_box_is_set_by_its_number() {
             format!("CurrentValue {m} 7"),
             format!("SetTextContents {m} "),
             format!("InsertText {m} 0 45"),
+            format!("SetCaretOffset {m} 2"),
             format!("CurrentValue {m} 45"),
         ]
     );
@@ -462,10 +464,46 @@ async fn the_focused_field_takes_text_before_any_snapshot() {
     ax.perform(field.handle, ElementOp::InsertText("XY".into()))
         .await
         .unwrap();
-    assert_eq!(
-        desk.lock().unwrap().log,
-        [format!("InsertText {} 2 XY", p(4))]
-    );
+    let log = &desk.lock().unwrap().log;
+    let field = p(4);
+    let inserted = format!("InsertText {field} 2 XY");
+    assert_eq!(*log, [inserted, format!("SetCaretOffset {field} 4")]);
+}
+
+/// What a person would see who typed it: one text after the other, and the
+/// selected part replaced.
+#[tokio::test]
+async fn inserted_text_goes_where_typed_text_would() {
+    let desk = desktop();
+    let name = Node::new(role::ENTRY, "Name")
+        .at(180, 400, 200, 24)
+        .text("")
+        .with(EDITABLE_TEXT);
+    let name = Node { caret: 0, ..name };
+    desk.lock().unwrap().add(APP, &p(41), &p(2), name);
+    let (ax, _server) = backend(&desk, None);
+    let s = ax.snapshot(&visible()).await.unwrap().remove(0);
+    let field = find(&s, "Name").handle;
+    let says = |select: Option<(i32, i32)>| {
+        let mut d = desk.lock().unwrap();
+        let node = d.node(APP, &p(41));
+        node.selected = select;
+        (node.text.clone(), node.caret)
+    };
+    let insert = async |t: &str| {
+        let done = ax.perform(field, ElementOp::InsertText(t.into())).await;
+        done.unwrap();
+    };
+    insert("Köln ").await;
+    insert("trip").await;
+    assert_eq!(says(Some((0, 4))), ("Köln trip".into(), 9));
+    insert("Zürich").await;
+    assert_eq!(says(None), ("Zürich trip".into(), 6));
+    insert(" and Bern").await;
+    // A selection made backwards.
+    assert_eq!(says(Some((20, 0))), ("Zürich and Bern trip".into(), 15));
+    insert("Home").await;
+    assert_eq!(says(None), ("Home".into(), 4));
 }
 
 #[tokio::test]
@@ -1146,6 +1184,33 @@ async fn what_lies_over_the_window_in_front_gets_the_click_on_x11() {
     // Beside the window in front, nothing is told.
     assert_eq!(hit(&ax, 700.0, 380.0).await, Ok(None));
 
+    // Another window of its app is there, or was: something is over it.
+    let at = |id, frame, pid, title: &str| Window {
+        id,
+        frame,
+        ..over(title, pid)
+    };
+    let beside = at(9, Rect::new(100.0, 600.0, 200.0, 150.0), its, "Preferences");
+    let reset = Ok(Some("Reset".to_string()));
+    let bank = Rect::new(50.0, 550.0, 500.0, 300.0);
+    // This one does not say whose it is.
+    let bank = [at(10, bank, None, "Bank")];
+    for (over, want) in [(&[][..], reset), (&bank[..], Ok(Some("Bank".into())))] {
+        let all = [&windows[..], std::slice::from_ref(&beside), over].concat();
+        let (ax, _server) = backend_on(&desk, None, Some(Arc::new(Screen::with(all))));
+        assert_eq!(hit(&ax, 150.0, 630.0).await, want);
+    }
+    // A tooltip is a pop-up that the app does not tell of.
+    let tip = Window {
+        popup: true,
+        ..at(9, Rect::new(840.0, 354.0, 80.0, 30.0), its, "")
+    };
+    let all = [&windows[..], &[tip]].concat();
+    let (ax, _server) = backend_on(&desk, None, Some(Arc::new(Screen::with(all))));
+    assert_eq!(hit(&ax, 860.0, 380.0).await, Err(()));
+    assert_eq!(hit(&ax, 815.0, 380.0).await, seven());
+    assert_eq!(hit(&ax, 1200.0, 110.0).await, Ok(Some("New Window".into())));
+
     // A message of GNOME's shell, which is no app's window.
     let screen = Screen {
         message: Some(Rect::new(700.0, 350.0, 400.0, 80.0)),
@@ -1734,6 +1799,61 @@ fn browser(d: &mut Desktop, k: f64, (x, y): (i32, i32), (w, h): (i32, i32)) {
 
 /// Where Chrome's window is in the tests on Wayland.
 const SHOP: fake::Drawn = (467, 125, 1050, 880);
+
+/// Chrome tells of nothing in its windows until somebody asks for what only
+/// screen readers want to know. Its page takes a moment longer than its own
+/// controls, and is waited for at the first look.
+#[tokio::test]
+async fn chrome_is_asked_to_tell_of_its_page() {
+    for late in [0, 1, 3] {
+        let mut d = Desktop::new();
+        browser(&mut d, 1.0, (0, 0), (1050, 880));
+        d.gnome_wayland(&[UNDER, SHOP]);
+        (d.asleep, d.late) = (vec![BROWSER.into()], late);
+        let desk = d.shared();
+        let (ax, _server) = backend(&desk, None);
+        let s = &ax.snapshot(&visible()).await.unwrap()[0];
+        for label in ["Reload", "Shop", "Go"] {
+            let told = s.elements.iter().any(|e| e.label == label);
+            assert!(told, "{label}, {late} times too early");
+        }
+        // Nobody is asked twice, nor who tells of all of it anyway.
+        ax.snapshot(&visible()).await.unwrap();
+        assert_eq!(desk.lock().unwrap().asked, [BROWSER]);
+    }
+    let desk = desktop();
+    let (ax, _server) = backend(&desk, None);
+    ax.snapshot(&visible()).await.unwrap();
+    assert!(desk.lock().unwrap().asked.is_empty());
+}
+
+/// A password field in a page of Chrome is masked, though nobody has looked
+/// at that before. Where Chrome was told to keep its pages to itself, all of
+/// its window is.
+#[tokio::test]
+async fn a_page_that_nobody_has_asked_for_hides_no_password_field() {
+    let desk = |tells: bool| {
+        let mut d = Desktop::new();
+        browser(&mut d, 1.0, (100, 100), (1050, 800));
+        let field = Node::new(role::PASSWORD_TEXT, "Password").at(300, 400, 200, 24);
+        d.add(BROWSER, &p(9), &p(4), field.text("hunter2"));
+        match tells {
+            true => (d.asleep, d.late) = (vec![BROWSER.into()], 1),
+            false => d.node(BROWSER, &p(1)).children.clear(),
+        }
+        d.shared()
+    };
+    let field = Rect::new(300.0, 400.0, 200.0, 24.0);
+    let window = Rect::new(100.0, 100.0, 1050.0, 800.0);
+    for (tells, masked) in [(true, field), (false, window)] {
+        let desk = desk(tells);
+        let (ax, _server) = backend(&desk, None);
+        assert_eq!(ax.secure_fields(SCREEN, true).await.unwrap(), [masked]);
+        // And none is taken where it is not known where that is.
+        assert!(ax.secure_fields(SCREEN, false).await.is_err());
+        assert!(desk.lock().unwrap().texts_read.is_empty());
+    }
+}
 
 /// Chromium counts in the units of apps, and in a page in pixels.
 #[tokio::test]
@@ -2570,6 +2690,66 @@ async fn of_two_active_windows_the_one_that_gets_the_keys_is_in_front() {
     assert_eq!(ax.frontmost().await.unwrap().name, "Login Demo");
 }
 
+/// An app says something about the object at `path`.
+async fn say(server: &Connection, path: String, member: &str, detail: &str) {
+    let none = HashMap::<String, zbus::Variant<'_>>::new();
+    let body = (detail, 1i32, 0i32, zbus::Variant::from(""), none);
+    let iface = "org.a11y.atspi.Event.Object";
+    let said = server.emit_signal(None::<&str>, path, iface, member, &body);
+    said.await.unwrap();
+}
+
+/// GTK 4 takes it back for a moment that its window is the active one, each
+/// time a menu opens or closes.
+#[tokio::test]
+async fn a_window_in_front_may_say_for_a_moment_that_it_is_not() {
+    let desk = desktop();
+    let (ax, server) = backend(&desk, None);
+    let takes_back = |times| desk.lock().unwrap().takes_back = times;
+    // It comes back without a word.
+    for times in [0, 1, 2] {
+        takes_back(times);
+        assert_eq!(ax.frontmost().await.unwrap().name, "Login Demo");
+        takes_back(times);
+        assert_eq!(
+            ax.snapshot(&visible()).await.unwrap()[0].app.name,
+            "Login Demo"
+        );
+        takes_back(times);
+        assert!(hit(&ax, 200.0, 270.0).await.unwrap().is_some());
+        assert_eq!(desk.lock().unwrap().takes_back, 0);
+    }
+    // It is asked again each time that it says something of it.
+    takes_back(6);
+    let (front, ()) = tokio::join!(ax.frontmost(), async {
+        while desk.lock().unwrap().takes_back > 0 {
+            say(&server, p(1), "StateChanged", "active").await;
+            tokio::task::yield_now().await;
+        }
+    });
+    assert_eq!(front.unwrap().name, "Login Demo");
+    // It does not come back.
+    takes_back(u32::MAX);
+    match ax.frontmost().await {
+        Err(PlatformError::NotFound(why)) => assert_eq!(why, "no window is active"),
+        other => panic!("{other:?}"),
+    }
+
+    // Where the display server tells which one is in front, nobody waits.
+    let window = Window {
+        id: 5,
+        pid: Some(4_000_050),
+        class: vec!["kitty".into()],
+        shown: true,
+        ..Window::default()
+    };
+    let screen = Arc::new(Screen::with(vec![window]));
+    screen.front(Some(5));
+    let (ax, _server) = backend_on(&desk, None, Some(screen));
+    takes_back(1);
+    assert_eq!(ax.frontmost().await.unwrap().name, "kitty");
+}
+
 #[tokio::test]
 async fn an_app_that_accessibility_does_not_know_is_still_the_one_in_front() {
     let desk = desktop();
@@ -2711,16 +2891,9 @@ async fn an_app_is_open_once_its_window_is_in_front_whatever_it_calls_itself() {
                 let frame = Node::new(role::FRAME, "Untitled 1").at(0, 0, 500, 500);
                 d.add(OFFICE, &p(1), ROOT_PATH, frame);
             }
-            let say = async |path: String, member: &str, detail: &str| {
-                let none = HashMap::<String, zbus::Variant<'_>>::new();
-                let body = (detail, 1i32, 0i32, zbus::Variant::from(""), none);
-                let iface = "org.a11y.atspi.Event.Object";
-                let said = bus.emit_signal(None::<&str>, path, iface, member, &body);
-                said.await.unwrap();
-            };
-            say(ROOT_PATH.into(), "ChildrenChanged", "add").await;
+            say(&bus, ROOT_PATH.into(), "ChildrenChanged", "add").await;
             bring(&d, OFFICE, &p(1));
-            say(p(1), "StateChanged", "active").await;
+            say(&bus, p(1), "StateChanged", "active").await;
         });
     })
     .await

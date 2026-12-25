@@ -175,9 +175,8 @@ impl<W: Write> Teller<W> {
                 self.line(&format!("  ! {ask} ({reason})"))?;
                 self.line("    The red card on your screen waits for your answer.")
             }
-            BatchEvent::Yielded { .. } => {
-                self.line("  ! You took the mouse. Click the pill on your screen to go on.")
-            }
+            BatchEvent::Yielded { .. } => self
+                .line("  ! You took the mouse. Click the note at the top of your screen to go on."),
             BatchEvent::ConfirmResolved { .. } | BatchEvent::Resumed { .. } => Ok(()),
         }
     }

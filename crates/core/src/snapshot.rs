@@ -1020,18 +1020,28 @@ impl SnapshotRegistry {
         token: ElementToken,
         parts: &[RawSnapshot],
     ) -> Option<(Element, NativeHandle)> {
+        let (e, _) = self.voided(token)?;
         let snap = self.current.as_deref()?;
-        match self.resolve(token) {
-            Err(TokenError::Invalidated { cause, .. }) if cause.may_not_matter() => {}
-            _ => return None,
-        }
-        if self.invalid_all.is_some() || self.came_up(snap, parts) {
+        if self.came_up(snap, parts) {
             return None;
         }
         let look = Look::of(snap, parts, false);
         let n = look.untouched(token.index as usize)?;
-        let e = snap.get(token.index)?.clone();
         Some((e, look.seen[n].1.handle))
+    }
+
+    /// An element as the current snapshot has it, if its token is void by
+    /// now, and the error that says so. Not one of another page.
+    pub fn voided(&self, token: ElementToken) -> Option<(Element, TokenError)> {
+        let void = self.resolve(token).err()?;
+        let TokenError::Invalidated { cause, .. } = &void else {
+            return None;
+        };
+        if self.invalid_all.is_some() || !cause.may_not_matter() {
+            return None;
+        }
+        let e = self.current.as_deref()?.get(token.index)?.clone();
+        Some((e, void))
     }
 
     /// How often something was voided so far, for [`Self::reaffirm`].

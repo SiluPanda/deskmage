@@ -55,6 +55,7 @@ use crate::live::{
     Attachment, ClientMsg, INPUT_RATE, LiveBackend, LiveError, LiveEvent, LiveSender, LiveSession,
     LiveSetup, OUTPUT_RATE, Scheduling, ToolCall, ToolResult,
 };
+use crate::planner::compact::OS;
 use crate::planner::prompt::live_instructions;
 
 pub use mic::Hush;
@@ -317,8 +318,10 @@ impl VoiceSession {
                 cfg.audio.sample_rate
             )));
         }
-        // A model cannot know what day "tomorrow" is.
+        // A model cannot know what day "tomorrow" is, nor which shortcuts
+        // apps have here.
         let mut extra = cfg.instructions.clone().unwrap_or_default();
+        extra = format!("The computer runs {OS}.\n{extra}");
         if let Some(d) = parts.engine.today().await {
             extra = format!("Today is {d}.\n{extra}");
         }

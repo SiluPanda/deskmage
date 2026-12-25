@@ -68,6 +68,9 @@ pub struct Viewport {
     pub known: bool,
     /// Pixels of the screen per CSS pixel (its scale, times the page's zoom).
     pub pixels: f64,
+    /// How far the page is scrolled: what of it, in CSS pixels, is at the
+    /// viewport's top-left corner.
+    pub scrolled: Point,
 }
 
 /// Where the page of a browser's window begins: `[screenX, screenY,
@@ -141,8 +144,6 @@ const DEFAULT_BUTTON_JS: &str = "function () { \
        .find(b => b.form === el.form && (b.type === 'submit' || b.type === 'image')); \
      return b && !b.disabled ? b : null; }";
 
-/// Bring the node into view and check that a click at its centre would
-/// reach it (or its label). Returns `{ok, x, y, reason}` in viewport CSS px.
 /// Arms a one-shot look at the next keydown, which says whether the page
 /// consumed it (a capture listener keeps the event, whose
 /// `defaultPrevented` is final once dispatch is over).
@@ -155,32 +156,74 @@ const KEY_PROBE_READ_JS: &str = "(() => { const o = window[Symbol.for('deskmage.
     if (!o) return null; removeEventListener('keydown', o.f, true); \
     const e = o.ev; o.ev = null; return e ? e.defaultPrevented : null; })()";
 
-const PRESS_JS: &str = r#"function () {
+/// A function of a node, for [`CdpAccessibility::call_on`]. `el` is the node
+/// (of a text: what it is in), `at(x, y)` what a click there goes to, and
+/// `gets(hit)` whether that is a click on `el`: on itself, on something in it
+/// (what is drawn in its shadow tree is), or on its label. Places are CSS
+/// pixels of the viewport.
+macro_rules! on_node {
+    ($body:literal) => {
+        concat!(
+            r#"function (...args) {
   const el = this.nodeType === 1 ? this : this.parentElement;
-  if (!el || !el.isConnected) return { ok: false, reason: 'detached' };
+  if (!el || !el.isConnected) return { ok: false, by: 'detached' };
+  const at = (x, y) => {
+    let hit = document.elementFromPoint(x, y);
+    while (hit && hit.shadowRoot) {
+      const inner = hit.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    return hit;
+  };
+  const holds = (a, n) => {
+    for (; n; n = n.assignedSlot || n.parentNode || n.host) if (n === a) return true;
+    return false;
+  };
+  const gets = hit => !!hit && (holds(el, hit) || Array.from(el.labels || []).some(l => holds(l, hit)));
+  const name = hit => hit ? '<' + hit.tagName.toLowerCase() + '>' : 'nothing';
+"#,
+            $body,
+            "}"
+        )
+    };
+}
+
+/// Bring the middle of the node into view, clear of what the page keeps at
+/// its edges (a bar at the top, say). Returns where it is, `{ok, x, y, by,
+/// moved}`, and whether a click there goes to the node, or `by` what.
+const PRESS_JS: &str = on_node!(
+    r#"
   const box = () => {
     if (this.nodeType === 1) return el.getBoundingClientRect();
     const r = document.createRange(); r.selectNodeContents(this); return r.getBoundingClientRect();
   };
-  let r = box();
-  if (r.width === 0 && r.height === 0) return { ok: false, reason: 'not rendered' };
   const vw = window.innerWidth, vh = window.innerHeight;
-  if (r.top < 0 || r.left < 0 || r.bottom > vh || r.right > vw) {
+  const middle = r => [r.left + r.width / 2, r.top + r.height / 2];
+  let r = box();
+  if (r.width === 0 && r.height === 0) return { ok: false, by: 'not rendered' };
+  let [x, y] = middle(r), moved = false;
+  if (x < 0 || y < 0 || x >= vw || y >= vh || !gets(at(x, y))) {
     el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-    r = box();
+    const now = box();
+    moved = now.left !== r.left || now.top !== r.top;
+    [x, y] = middle(now);
+    x = Math.min(Math.max(x, 0), vw - 1);
+    y = Math.min(Math.max(y, 0), vh - 1);
   }
-  const x = Math.min(Math.max(r.left + r.width / 2, 0), vw - 1);
-  const y = Math.min(Math.max(r.top + r.height / 2, 0), vh - 1);
-  let hit = document.elementFromPoint(x, y);
-  while (hit && hit.shadowRoot) {
-    const inner = hit.shadowRoot.elementFromPoint(x, y);
-    if (!inner || inner === hit) break;
-    hit = inner;
-  }
-  const ok = !!hit && (hit === el || el.contains(hit) ||
-    Array.from(el.labels || []).some(l => l === hit || l.contains(hit)));
-  return { ok, x, y, reason: ok ? '' : 'covered by <' + (hit ? hit.tagName.toLowerCase() : 'nothing') + '>' };
-}"#;
+  const hit = at(x, y), ok = gets(hit);
+  return { ok, x, y, moved, by: ok ? '' : 'covered by ' + name(hit) };
+"#
+);
+
+/// Whether a click at a place (its `args`) goes to the node, or `by` what.
+/// What the node itself is in does not lie over it.
+const OVER_JS: &str = on_node!(
+    r#"
+  const hit = at(args[0], args[1]);
+  return { ok: gets(hit) || (!!hit && holds(hit, el)), by: name(hit) };
+"#
+);
 
 /// Prepare a value change: pick a `<select>` option outright, or focus the
 /// field and select its contents for the text that follows.
@@ -466,7 +509,8 @@ impl CdpAccessibility {
         *self.pinned.lock().unwrap_or_else(|e| e.into_inner()) = Some((origin, scale));
     }
 
-    /// The viewport as of the last snapshot or lookup.
+    /// The viewport as of the last snapshot or lookup. A window can be moved
+    /// at any time, and a page scrolled.
     pub fn viewport(&self) -> Option<Viewport> {
         *self.viewport.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -526,22 +570,27 @@ impl CdpAccessibility {
             Some((origin, scale)) => ((origin, true), scale),
             None => (origin_in(ctx.window), 1.0),
         };
+        // Two fingers on a trackpad make it larger, and its window tells
+        // nothing of that.
+        let pinched = css["scale"]
+            .as_f64()
+            .is_some_and(|k| (k - 1.0).abs() > 0.01);
+        let at = |k: &str| css[k].as_f64().unwrap_or(0.0);
         let vp = Viewport {
             origin,
             scale,
             width,
             height,
-            known,
+            known: known && !pinched,
             pixels: ctx.pixels,
+            scrolled: Point::new(at("pageX"), at("pageY")),
         };
         *self.viewport.lock().unwrap_or_else(|e| e.into_inner()) = Some(vp);
         vp
     }
 
+    /// Where the viewport is now.
     pub(crate) async fn current_viewport(&self) -> PlatformResult<Viewport> {
-        if let Some(vp) = self.viewport() {
-            return Ok(vp);
-        }
         let (metrics, ctx) = tokio::join!(
             self.page.call("Page.getLayoutMetrics", json!({})),
             self.context_call()
@@ -882,7 +931,7 @@ impl CdpAccessibility {
         self.release(object);
         let r = r?;
         if r["ok"] != true {
-            let reason = r["reason"].as_str().unwrap_or("unreachable");
+            let reason = r["by"].as_str().unwrap_or("unreachable");
             return Err(PlatformError::Backend(format!(
                 "refusing to click: the element is {reason}"
             )));
@@ -900,6 +949,31 @@ impl CdpAccessibility {
             }
         }
         self.mouse(&events).await
+    }
+
+    /// Bring the element into view. Has it moved?
+    async fn show_node(&self, backend: u64) -> PlatformResult<bool> {
+        let object = self.resolve(backend).await?;
+        let r = self.call_on(&object, PRESS_JS, Vec::new()).await;
+        self.release(object);
+        Ok(r?["moved"] == true)
+    }
+
+    /// What gets a click at `at` instead of the element, if something does.
+    async fn over(&self, backend: u64, at: Point) -> PlatformResult<Option<String>> {
+        let Some((x, y)) = self.current_viewport().await?.to_css(at) else {
+            return Ok(Some("what is around the page".into()));
+        };
+        let object = self.resolve(backend).await?;
+        let r = self
+            .call_on(&object, OVER_JS, vec![json!(x), json!(y)])
+            .await;
+        self.release(object);
+        let r = r?;
+        Ok((r["ok"] != true).then(|| {
+            let by = r["by"].as_str().unwrap_or_default();
+            format!("another part of the page ({by})")
+        }))
     }
 
     async fn insert_text(&self, text: &str) -> PlatformResult<()> {
@@ -937,11 +1011,6 @@ impl CdpAccessibility {
                 r["detail"].as_str().unwrap_or("not editable")
             ))),
         }
-    }
-
-    /// The page's layout may have changed under the cached viewport.
-    fn forget_viewport(&self) {
-        *self.viewport.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     async fn send_key(&self, near: Option<u64>, combo: KeyCombo) -> PlatformResult<()> {
@@ -1021,7 +1090,6 @@ impl CdpAccessibility {
             BrowserAction::Back => self.go_history(-1).await?,
             BrowserAction::Forward => self.go_history(1).await?,
         }
-        self.forget_viewport();
         Ok(())
     }
 
@@ -1140,6 +1208,9 @@ impl CdpAccessibility {
         let Some((x, y)) = vp.to_css(at) else {
             return Ok(None);
         };
+        // The protocol counts from the top of the document here, however far
+        // it is scrolled.
+        let (x, y) = (x + vp.scrolled.x, y + vp.scrolled.y);
         let hit = self
             .page
             .call(
@@ -1251,6 +1322,18 @@ impl PlatformAccessibility for CdpAccessibility {
         Box::pin(self.holders_of(handle.0))
     }
 
+    fn bring_into_view(&self, handle: NativeHandle) -> PlatformFuture<'_, bool> {
+        Box::pin(self.show_node(handle.0))
+    }
+
+    fn clicked_instead(
+        &self,
+        handle: NativeHandle,
+        at: Point,
+    ) -> PlatformFuture<'_, Option<String>> {
+        Box::pin(self.over(handle.0, at))
+    }
+
     fn hit_test(&self, at: Point) -> PlatformFuture<'_, Option<LiveElement>> {
         Box::pin(self.element_at(at))
     }
@@ -1272,8 +1355,6 @@ impl PlatformAccessibility for CdpAccessibility {
                 .navigate(url, Duration::from_secs(30))
                 .await
                 .map_err(map_err)?;
-            // A new document: positions and the viewport are recomputed.
-            self.forget_viewport();
             Ok(None)
         })
     }
@@ -1431,6 +1512,7 @@ mod tests {
             height: 600.0,
             known: true,
             pixels: 4.0,
+            scrolled: Point::default(),
         };
         assert_eq!(vp.to_global(r), Rect::new(120.0, 240.0, 200.0, 100.0));
         assert_eq!(vp.to_css(Point::new(120.0, 240.0)), Some((10.0, 20.0)));

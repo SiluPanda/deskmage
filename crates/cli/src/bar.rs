@@ -36,7 +36,7 @@ use crate::models::PlanningModel;
 use crate::told::{ending, lacked_a_planner, own_words, thinking};
 
 /// What the pill says while everything is stopped, until the user resumes.
-pub const STOPPED: &str = "Stopped. Choose Resume in the menu bar to continue.";
+pub const STOPPED: &str = "Stopped. Click here to go on.";
 
 /// How much of a request a line about it quotes.
 const QUOTED: usize = 60;

@@ -87,6 +87,33 @@
       </div>
     </section>
 
+    <section id="model" class="band">
+      <div class="container">
+        <div class="section-head">
+          <h2>A small model of our own</h2>
+          <p>
+            A 48 MB add-on teaches Google's Gemma 4 E2B to use a computer, offline and without a graphics
+            card. It reads the names of buttons and fields, not pictures.
+          </p>
+        </div>
+        <div class="cards three stats">
+          <div class="card">
+            <h3>5% → 95%</h3>
+            <p>Tasks finished in our simulator, without the add-on and with it.</p>
+          </div>
+          <div class="card">
+            <h3>25 of 30</h3>
+            <p>Everyday requests in real apps on Ubuntu, such as moving a file or adding a contact.</p>
+          </div>
+          <div class="card">
+            <h3>11 of 11</h3>
+            <p>Everyday requests in Apple's own apps, on each of macOS 15, 26 and 27.</p>
+          </div>
+        </div>
+        <p class="more"><a href="https://github.com/SiluPanda/deskmage/blob/main/docs/MODEL.md">The numbers, and what it gets wrong</a></p>
+      </div>
+    </section>
+
     <section id="brain" class="band">
       <div class="container">
         <div class="section-head">
@@ -127,6 +154,7 @@
             <div class="verdict-row"><span>Press “New Note”, or type into it</span><span class="pill pill-yellow">Yellow: runs</span></div>
             <div class="verdict-row"><span>Press “Send”, “Delete” or “Buy”, in 18 languages, also spelled “Sénd”</span><span class="pill pill-red">Red: asks you</span></div>
             <div class="verdict-row"><span>Press Return when that would press “Send”</span><span class="pill pill-red">Red: asks you</span></div>
+            <div class="verdict-row"><span>Press the Delete key on a file or a message</span><span class="pill pill-red">Red: asks you</span></div>
             <div class="verdict-row"><span>Run <code>rm -rf</code> in a terminal, however it is written</span><span class="pill pill-red">Red: asks you</span></div>
           </div>
           <div class="cards">
@@ -169,7 +197,7 @@
             </div>
           </div>
           <div class="tab-panel" data-panel="linux">
-            <p class="tab-panel-note">x86_64 with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36). Works with real GTK apps on X11, under GNOME too, on a virtual screen. KDE, Wayland and Qt apps are untried.</p>
+            <p class="tab-panel-note">x86_64 with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36). Works with GNOME's own apps and Chrome, on X11 and on Wayland (Ubuntu 24.04), on virtual screens. On Wayland it needs GNOME to click. KDE is untried.</p>
             <div class="code-block">
               <div class="code-head"><span>Terminal</span><button class="copy-btn" type="button" data-copy>Copy</button></div>
               <pre>curl -fsSL https://raw.githubusercontent.com/SiluPanda/deskmage/main/scripts/install.sh | sh

@@ -533,6 +533,24 @@ impl PlatformAccessibility for BrowserTabs {
         })
     }
 
+    fn bring_into_view(&self, handle: NativeHandle) -> PlatformFuture<'_, bool> {
+        Box::pin(async move {
+            let (_, page, raw) = self.tab_of(handle)?;
+            page.bring_into_view(raw).await
+        })
+    }
+
+    fn clicked_instead(
+        &self,
+        handle: NativeHandle,
+        at: Point,
+    ) -> PlatformFuture<'_, Option<String>> {
+        Box::pin(async move {
+            let (_, page, raw) = self.tab_of(handle)?;
+            page.clicked_instead(raw, at).await
+        })
+    }
+
     fn hit_test(&self, at: Point) -> PlatformFuture<'_, Option<LiveElement>> {
         Box::pin(async move {
             let (slot, page) = self.front().await?;
@@ -582,6 +600,7 @@ mod tests {
             height: 813.0,
             known,
             pixels,
+            scrolled: Point::default(),
         };
         let on = |s: Screen| [vp(true, 1.0), vp(true, 2.0), vp(false, 1.0)].map(|vp| s.has(&vp));
         assert_eq!(on(Screen::Points), [true, true, false]);

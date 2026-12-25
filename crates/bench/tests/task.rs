@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use deskmage_bench::rig::Rig;
-use deskmage_bench::sim::{ID_SHELL, SimConfig, SimLog, TERM_PID};
+use deskmage_bench::sim::{ID_BODY, ID_SEARCH, ID_SHELL, SimConfig, SimLog, TERM_PID};
 use deskmage_brain::advisor::{Advisor, EscalationPolicy};
-use deskmage_brain::planner::compact::CompactPlanner;
+use deskmage_brain::planner::compact::{CompactPlanner, OS};
 use deskmage_brain::planner::mock::ScriptedPlanner;
 use deskmage_brain::planner::{Part, PlanFuture, PlanRequest, Planner, StopReason, Turn};
 use deskmage_brain::task::{Progress, Saved, Task, TaskConfig, TaskOutcome, TaskStop};
@@ -940,10 +940,8 @@ async fn a_planner_is_told_what_day_it_is() {
     };
     assert!(task.run("what day is it?").await.is_done());
     let first = last_user_text(&large.requests()[0]);
-    assert!(
-        first.starts_with("Task: what day is it?\nToday: Thursday, December 24, 2026\n"),
-        "{first}"
-    );
+    let told = format!("Task: what day is it?\nSystem: {OS}\nToday: Thursday, December 24, 2026\n");
+    assert!(first.starts_with(&told), "{first}");
 }
 
 /// Which apps there are, a planner learns when it asks for one there is not.
@@ -1094,6 +1092,49 @@ async fn a_task_does_not_wait_for_the_lines_it_prints() {
         own + Duration::from_millis(500) < other,
         "{own:?} {other:?}"
     );
+}
+
+/// A small model on a slow computer thinks for a minute. If a box closes in
+/// that time, the Return that was for it would open something else.
+#[tokio::test(start_paused = true)]
+async fn a_key_is_not_sent_when_the_focus_went_elsewhere_while_the_model_thought() {
+    for (goes, app) in [(ID_BODY, 0), (ID_SEARCH, 0), (ID_SHELL, TERM_PID)] {
+        let r = ready().await;
+        r.sim.set_focus(ID_SEARCH);
+        let sim = r.sim.clone();
+        let small = Arc::new(ScriptedPlanner::new("small", move |req| {
+            if last_user_text(req).contains("Did:") {
+                return Ok("done It is there.".into());
+            }
+            if app != 0 {
+                sim.set_front(app);
+            }
+            sim.set_focus(goes);
+            Ok("key Return\nkey Tab".into())
+        }));
+        let planner = CompactPlanner::new(small.clone());
+        let cfg = config();
+        let secrets = Args::new();
+        let task = Task {
+            planner: Some(&planner),
+            ..Task::new(&r.engine, &cfg, &secrets)
+        };
+        let report = task.run("look for it").await;
+        assert!(report.is_done(), "{report:#?}");
+        let log = r.sim.log();
+        let keys = log
+            .iter()
+            .filter(|l| matches!(l, SimLog::Key { down: true, .. }));
+        let asked: Vec<String> = small.requests().iter().map(last_user_text).collect();
+        if goes == ID_SEARCH {
+            assert_eq!(keys.count(), 2);
+            assert!(asked[1].contains("- key Return\n"), "{}", asked[1]);
+        } else {
+            assert_eq!(keys.count(), 0);
+            let told = "Did:\n- key Return -> failed: the screen changed\n";
+            assert!(asked[1].contains(told), "{}", asked[1]);
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

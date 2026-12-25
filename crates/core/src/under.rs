@@ -64,6 +64,11 @@ pub fn under(hit: &[Holder], target: &[Holder]) -> Under {
     };
     let (whole, hit, own) = (hit, in_its_layer(hit), in_its_layer(target));
     if let Some(at) = hit.iter().position(|h| is(h, t)) {
+        // An open folder of a tree has the files in it: they are not it.
+        let nested = |h: &&Holder| h.role == Role::Row && t.role == Role::Row;
+        if let Some(row) = hit[..at].iter().find(nested) {
+            return Under::Other(row.clone());
+        }
         // A box to choose from has a field in it, and that is the box, too.
         let same = |h: &Holder| h.role.is_text_input() && t.role.is_text_input();
         let mut inside = hit[..at].iter();
@@ -157,6 +162,23 @@ mod tests {
     }
 
     const WINDOW: (u64, Role) = (1, Role::Window);
+
+    /// The middle of a folder that is open in a tree is one of its files.
+    #[test]
+    fn a_file_is_not_the_folder_it_is_in() {
+        let folder = [(5, Role::Row), (4, Role::List), WINDOW];
+        let name = [
+            (9, Role::StaticText),
+            (5, Role::Row),
+            (4, Role::List),
+            WINDOW,
+        ];
+        let mut file = vec![(8, Role::StaticText), (7, Role::Row), (6, Role::Group)];
+        file.extend(folder.clone());
+        assert_eq!(gets(&name, &folder), ("target", 0));
+        assert_eq!(gets(&file, &folder), ("other", 7));
+        assert_eq!(gets(&file, &file[1..]), ("target", 0));
+    }
 
     #[test]
     fn the_text_on_a_button_is_the_button() {

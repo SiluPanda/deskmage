@@ -16,8 +16,10 @@ use deskmage_core::action::{Action, Batch, Condition, ElementQuerySpec, ExecMode
 use deskmage_core::firewall::Firewall;
 use deskmage_core::gate::DenyAllGate;
 use deskmage_core::geometry::Rect;
-use deskmage_core::input::recording::RecordingInput;
-use deskmage_core::platform::{ElementOp, ObserveScope, PlatformAccessibility, PlatformError};
+use deskmage_core::input::recording::{Posted, RecordingInput};
+use deskmage_core::platform::{
+    ElementOp, MouseEventKind, ObserveScope, PlatformAccessibility, PlatformError,
+};
 use deskmage_core::runner::{BatchStatus, Engine, EngineConfig, EngineParts, StepError};
 use deskmage_core::snapshot::{AppContext, ElementSource, RawSnapshot, Role};
 use serde_json::Value;
@@ -629,12 +631,236 @@ async fn the_pointer_clicks_what_is_asked_for_or_nothing() {
     }
 }
 
+/// One left click on what is called `label`, in `mode`.
+async fn click_on(engine: &Engine, mode: &str, label: &str) -> BatchStatus {
+    let click = serde_json::json!({ "mode": mode, "actions": [
+        { "op": "click", "target": { "label": label } }] });
+    let click: Batch = serde_json::from_value(click).unwrap();
+    engine.run_batch(click, None, None).await.status
+}
+
+/// Where the pointer pressed, in whole units.
+fn pressed(input: &RecordingInput) -> Vec<(i64, i64)> {
+    let down = |p: Posted| match p {
+        Posted::Mouse(m) if matches!(m.kind, MouseEventKind::Down(_)) => {
+            Some((m.at.x.round() as i64, m.at.y.round() as i64))
+        }
+        _ => None,
+    };
+    input.posted().into_iter().filter_map(down).collect()
+}
+
+/// Where the middle of `#b` is on the screen, as the page has it now. A click
+/// there has to go to it.
+async fn middle(page: &Page) -> (i64, i64) {
+    let js = "(() => { const r = document.getElementById('b').getBoundingClientRect(); \
+        const x = r.x + r.width / 2, y = r.y + r.height / 2; \
+        return [screenX + (outerWidth - innerWidth) / 2 + x, \
+                screenY + outerHeight - innerHeight + y, \
+                (document.elementFromPoint(x, y) || {}).id]; })()";
+    let at = page.evaluate(js).await.unwrap();
+    assert_eq!(at[2], "b", "something else gets a click at {at}");
+    let whole = |v: &Value| v.as_f64().unwrap().round() as i64;
+    (whole(&at[0]), whole(&at[1]))
+}
+
+/// A page is as long as it is, and a window shows a part of it. What is on
+/// top is asked for at the place where that part has it now: "Archive" is as
+/// far above "Next" as the page is scrolled.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_that_is_scrolled_is_clicked_where_things_are_now() {
+    const PAGE: &str = r##"<!doctype html><title>Long</title>
+<style>body { height: 3000px; margin: 0 }
+  a, button { position: absolute; left: 40px; width: 100px; height: 30px }</style>
+<a href="#a" style="top: 300px">Archive</a>
+<button id="b" style="top: 600px" onclick="document.title = 'Pressed'">Next</button>
+<button style="top: 2400px" onclick="document.title = 'Far'">Last</button>"##;
+    let Some(s) = session(PAGE).await else { return };
+    let (engine, input) = engine_for(&s.cdp);
+    // It was scrolled before the look, or after it, or not to there yet.
+    for (before, after) in [(300, 300), (0, 300), (300, 100), (1500, 1500)] {
+        s.page.evaluate("document.title = 'Long'").await.unwrap();
+        for mode in ["background", "drive"] {
+            let to = |y: i32| format!("scrollTo(0, {y})");
+            s.page.evaluate(&to(before)).await.unwrap();
+            engine.observe().await.unwrap();
+            s.page.evaluate(&to(after)).await.unwrap();
+            let had = pressed(&input).len();
+            let status = click_on(&engine, mode, "Next").await;
+            let why = format!("{before}, {after}, {mode}: {status:?}");
+            assert!(matches!(status, BatchStatus::Completed), "{why}");
+            let done = pressed(&input).split_off(had);
+            match mode {
+                "drive" => assert_eq!(done, [middle(&s.page).await], "{why}"),
+                _ => assert!(done.is_empty(), "{why}"),
+            }
+        }
+        // The pointer's clicks are only recorded here.
+        let title = s.page.evaluate("document.title").await.unwrap();
+        assert_eq!(title, "Pressed", "{before}, {after}");
+    }
+    // A look only: the page stays where it is.
+    s.page.evaluate("scrollTo(0, 0)").await.unwrap();
+    engine.observe().await.unwrap();
+    let status = click_on(&engine, "dry_run", "Last").await;
+    assert!(matches!(status, BatchStatus::Completed), "{status:?}");
+    assert_eq!(s.page.evaluate("scrollY").await.unwrap(), 0);
+
+    // The window was moved since the look.
+    let window = s
+        .page
+        .call("Browser.getWindowForTarget", serde_json::json!({}));
+    let window = window.await.unwrap();
+    let to = serde_json::json!({
+        "windowId": window["windowId"], "bounds": { "left": 60, "top": 70 } });
+    s.page.call("Browser.setWindowBounds", to).await.unwrap();
+    let had = pressed(&input).len();
+    let status = click_on(&engine, "drive", "Next").await;
+    assert!(matches!(status, BatchStatus::Completed), "{status:?}");
+    let at = s.page.evaluate("[screenX, screenY]").await.unwrap();
+    assert_eq!(at, serde_json::json!([60, 70]));
+    assert_eq!(pressed(&input)[had..], [middle(&s.page).await]);
+}
+
+/// Accessibility does not tell of all that a page draws. What takes the click
+/// is something else than the button all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_covers_a_button_and_is_no_control_gets_no_click() {
+    const PAGE: &str = r#"<!doctype html><title>Shop</title>
+<style>button, #over > * { position: absolute; left: 40px; top: 40px; width: 160px; height: 30px;
+  border: 0; margin: 0 }</style>
+<button id="b" onclick="document.title = 'Bought'">Add</button><div id="over"></div>"#;
+    let Some(s) = session(PAGE).await else { return };
+    let (engine, input) = engine_for(&s.cdp);
+    for (over, by) in [
+        (
+            "<iframe srcdoc='<p>An advert</p>'></iframe>",
+            Some("<iframe>"),
+        ),
+        ("<canvas></canvas>", Some("<canvas>")),
+        ("<video></video>", Some("<video>")),
+        ("<div></div>", Some("<div>")),
+        // These let it through.
+        ("<div style='pointer-events: none'></div>", None),
+        ("", None),
+    ] {
+        let js = format!("document.getElementById('over').innerHTML = {over:?}; 0");
+        s.page.evaluate(&js).await.unwrap();
+        for mode in ["background", "auto", "drive"] {
+            s.page.evaluate("document.title = 'Shop'").await.unwrap();
+            engine.observe().await.unwrap();
+            let had = input.posted().len();
+            let status = click_on(&engine, mode, "Add").await;
+            let why = format!("{over}, {mode}: {status:?}");
+            let title = s.page.evaluate("document.title").await.unwrap();
+            let Some(by) = by else {
+                assert!(matches!(status, BatchStatus::Completed), "{why}");
+                assert_eq!(title == "Bought", mode != "drive", "{why}");
+                continue;
+            };
+            let BatchStatus::Diverged { error, .. } = &status else {
+                panic!("{why}");
+            };
+            assert!(
+                matches!(error, StepError::Covered(w) if w.contains(by)),
+                "{why}"
+            );
+            assert_eq!((title, input.posted().len()), ("Shop".into(), had), "{why}");
+        }
+    }
+}
+
+/// A page that keeps a bar at its top scrolls under it. The page is moved
+/// until the button is clear of that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_button_under_the_bar_of_a_page_comes_out_first() {
+    const PAGE: &str = r##"<!doctype html><title>News</title>
+<style>body { height: 3000px; margin: 0 }
+  nav { position: fixed; z-index: 1; top: 0; left: 0; right: 0; height: 90px; background: #eee }
+  nav a { position: absolute; left: 0; top: 0; width: 400px; height: 90px }
+  button { position: absolute; left: 40px; top: 500px; width: 100px; height: 30px }</style>
+<nav><a href="#home">Home</a></nav>
+<button id="b" onclick="document.title = 'Shared'">Share</button>"##;
+    let Some(s) = session(PAGE).await else { return };
+    let (engine, input) = engine_for(&s.cdp);
+    for mode in ["background", "auto", "drive"] {
+        s.page
+            .evaluate("document.title = 'News'; scrollTo(0, 460)")
+            .await
+            .unwrap();
+        engine.observe().await.unwrap();
+        let had = pressed(&input).len();
+        let status = click_on(&engine, mode, "Share").await;
+        assert!(
+            matches!(status, BatchStatus::Completed),
+            "{mode}: {status:?}"
+        );
+        match mode {
+            "drive" => assert_eq!(pressed(&input)[had..], [middle(&s.page).await]),
+            _ => assert_eq!(s.page.evaluate("document.title").await.unwrap(), "Shared"),
+        }
+    }
+}
+
+/// A component's button is drawn in a tree of its own, and an open folder has
+/// its files in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_an_element_is_made_of_is_told_from_what_is_in_it() {
+    const PAGE: &str = r#"<!doctype html><title>Files</title>
+<style>* { margin: 0 } x-button { display: inline-block }</style>
+<x-button role="button" aria-label="Save" tabindex="0"></x-button>
+<label for="x">Backups</label><input id="x" type="checkbox" style="position:absolute;left:-999px">
+<ul role="tree"><li role="treeitem" aria-label="src" aria-expanded="true">src
+  <ul role="group"><li role="treeitem" aria-label="main.rs">main.rs</li>
+    <li role="treeitem" aria-label="lib.rs">lib.rs</li></ul></li></ul>
+<script>
+  window.done = [];
+  customElements.define('x-button', class extends HTMLElement {
+    constructor() {
+      super();
+      this.attachShadow({ mode: 'open' }).innerHTML = '<div style="padding: 20px"><b>Save</b></div>';
+      this.addEventListener('click', () => done.push('Save'));
+    }
+  });
+  for (const li of document.querySelectorAll('li'))
+    li.addEventListener('click', e => { done.push(li.ariaLabel); e.stopPropagation(); });
+</script>"#;
+    let Some(s) = session(PAGE).await else { return };
+    let (engine, input) = engine_for(&s.cdp);
+    for mode in ["background", "drive"] {
+        for (label, over) in [("Save", None), ("lib.rs", None), ("src", Some(".rs"))] {
+            engine.observe().await.unwrap();
+            let had = input.posted().len();
+            let status = click_on(&engine, mode, label).await;
+            let why = format!("{label}, {mode}: {status:?}");
+            let done = s.page.evaluate("done.splice(0).join()").await.unwrap();
+            match (over, &status) {
+                (None, BatchStatus::Completed) => {
+                    assert_eq!(done == label, mode == "background", "{why}");
+                }
+                (
+                    Some(it),
+                    BatchStatus::Diverged {
+                        error: StepError::Covered(w),
+                        ..
+                    },
+                ) => {
+                    assert!(w.contains(it) && done == "", "{why}");
+                    assert_eq!(input.posted().len(), had, "{why}");
+                }
+                _ => panic!("{why}"),
+            }
+        }
+    }
+}
+
 /// With something beside it, a page cannot know where on the screen it is:
 /// the click is then done in the page, and not with the pointer.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_page_that_cannot_tell_its_place_is_clicked_in_without_the_pointer() {
     const PAGE: &str = "<!doctype html><title>Count</title> \
-        <button onclick='document.title = \"One\"'>Add</button>";
+        <button onclick='document.title = \"One\"' \
+                style='position:absolute; left:300px; top:150px'>Add</button>";
     let Some(s) = session(PAGE).await else { return };
     let (engine, input) = engine_for(&s.cdp);
     assert!(s.cdp.sees_places().await.unwrap());
@@ -652,6 +878,27 @@ async fn a_page_that_cannot_tell_its_place_is_clicked_in_without_the_pointer() {
     let click: Batch = serde_json::from_value(click).unwrap();
     let r = engine.run_batch(click, None, None).await;
     assert!(r.is_completed(), "{:#?}", r.status);
+    assert_eq!(s.page.evaluate("document.title").await.unwrap(), "One");
+    assert!(input.posted().is_empty(), "{:?}", input.posted());
+
+    // Larger by two fingers on a trackpad, which its window does not know.
+    let none = serde_json::json!({});
+    s.page
+        .call("Emulation.clearDeviceMetricsOverride", none)
+        .await
+        .unwrap();
+    assert!(s.cdp.sees_places().await.unwrap());
+    let twice = serde_json::json!({ "pageScaleFactor": 2 });
+    s.page
+        .call("Emulation.setPageScaleFactor", twice)
+        .await
+        .unwrap();
+    let scale = s.page.evaluate("visualViewport.scale").await.unwrap();
+    assert_eq!(scale, 2);
+    assert!(!s.cdp.sees_places().await.unwrap());
+    s.page.evaluate("document.title = 'Count'").await.unwrap();
+    let status = click_on(&engine, "drive", "Add").await;
+    assert!(matches!(status, BatchStatus::Completed), "{status:?}");
     assert_eq!(s.page.evaluate("document.title").await.unwrap(), "One");
     assert!(input.posted().is_empty(), "{:?}", input.posted());
 }

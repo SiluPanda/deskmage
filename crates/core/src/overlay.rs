@@ -13,9 +13,9 @@
 //! in flight is not a decision), and the backend passes only physical
 //! clicks. Its frame is a guard rect: synthetic input never clicks it.
 //!
-//! Where there is no menu bar to resume from (Linux, Windows), a paused or
-//! stopped pill is the resume control, on the same terms: a physical
-//! click, after the dwell, on a rectangle synthetic input never clicks.
+//! A paused or stopped pill lets the agent go on, on the same terms: a
+//! physical click, after the dwell, on a rectangle synthetic input never
+//! clicks. (On macOS too, where the menu bar offers it as well.)
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

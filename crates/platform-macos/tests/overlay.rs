@@ -26,9 +26,9 @@ mod macos {
     use deskmage_core::gate::OverlayGate;
     use deskmage_core::geometry::{Point, Rect};
     use deskmage_core::input::{InputError, SafeInput};
-    use deskmage_core::keys::{Key, NamedKey};
+    use deskmage_core::keys::{Key, Modifiers, NamedKey};
     use deskmage_core::platform::{
-        KeyDest, OverlayCommand, PillMode, PlatformCapture, PlatformOverlay, ReviewCard,
+        OverlayCommand, PillMode, PlatformCapture, PlatformOverlay, ReviewCard,
     };
     use deskmage_core::privacy::SecureFieldMask;
     use deskmage_core::runner::{BatchStatus, Engine, EngineConfig, EngineParts};
@@ -39,7 +39,8 @@ mod macos {
     use deskmage_platform_macos::input::{MacInput, post_untagged_key};
     use deskmage_platform_macos::overlay::{
         self, MacOverlay, OverlayEvent, OverlayFeatures, run_main_loop, test_canvas_window,
-        test_click_review, test_menu, test_registrations, test_screen_change, test_shortcut,
+        test_click_pill, test_click_review, test_menu, test_registrations, test_screen_change,
+        test_shortcut,
     };
     use deskmage_platform_macos::system;
 
@@ -49,7 +50,7 @@ mod macos {
 
     impl Events {
         /// The next event matching `pred` (others are skipped).
-        fn wait(&self, what: &str, pred: impl Fn(&OverlayEvent) -> bool) -> OverlayEvent {
+        fn wait(&self, what: &str, mut pred: impl FnMut(&OverlayEvent) -> bool) -> OverlayEvent {
             let deadline = Instant::now() + WAIT;
             loop {
                 let left = deadline.saturating_duration_since(Instant::now());
@@ -167,12 +168,33 @@ mod macos {
         events.wait("stop", |e| *e == OverlayEvent::MenuStop);
         println!("ok   menu-bar item: pause / resume / stop");
 
-        // --- Pill ------------------------------------------------------------
-        o.apply(OverlayCommand::Pill {
-            mode: PillMode::Act,
-            text: "Acting in Deskmage Fixture".into(),
-        })
-        .unwrap();
+        // --- Pill: while deskmage is paused, the user's click on it resumes --
+        let say = |mode, text: &str| {
+            let text = text.into();
+            o.apply(OverlayCommand::Pill { mode, text }).unwrap();
+        };
+        say(PillMode::Paused, "You took the mouse. Click here to go on.");
+        o.apply(card(39, None)).unwrap();
+        // It has only just come: this click was meant for something else.
+        assert!(test_click_pill(false));
+        // The card takes clicks as late as the pill does.
+        events.wait("card 39 armed", |e| *e == OverlayEvent::ReviewArmed(39));
+        assert!(test_click_pill(true));
+        assert!(test_click_pill(false));
+        events.wait("the click on the pill", |e| *e == OverlayEvent::MenuResume);
+        // Back at work, it takes none.
+        say(PillMode::Act, "Acting in Deskmage Fixture");
+        o.apply(card(40, None)).unwrap();
+        events.wait("card 40 armed", |e| *e == OverlayEvent::ReviewArmed(40));
+        assert!(test_click_pill(false));
+        assert!(test_click_review(false, false));
+        let mut resumed = 0;
+        events.wait("the end of the clicks", |e| {
+            resumed += usize::from(*e == OverlayEvent::MenuResume);
+            *e == OverlayEvent::ReviewCancel(40)
+        });
+        assert_eq!(resumed, 0, "clicks that do not count resumed it");
+        println!("ok   pill: a physical click resumes while paused, and only then");
 
         // --- Frame pacing: the companion pointer flies between 12 points ---
         o.stats(true);
@@ -294,7 +316,8 @@ mod macos {
         // deskmage's own input refuses to click inside the card at all…
         let safe = SafeInput::new(Arc::new(MacInput::scoped_to(me)));
         safe.set_guard_rects(guards.clone());
-        let res = safe.click(guards[0].center(), MouseButton::Left, 1, &[], KeyDest::Hid);
+        let on_it = guards[0].center();
+        let res = safe.mouse_down(MouseButton::Left, on_it, 1, Modifiers::NONE);
         assert!(matches!(res, Err(InputError::Guarded(_))), "{res:?}");
         // …and a tagged click that reaches the card anyway is ignored.
         assert!(test_click_review(true, true));
@@ -428,13 +451,9 @@ mod macos {
         let card_rects = o.guard_rects();
         assert_eq!(card_rects.len(), 1);
         assert_eq!(engine.input().guard_rects(), card_rects);
-        let refused = engine.input().click(
-            card_rects[0].center(),
-            MouseButton::Left,
-            1,
-            &[],
-            KeyDest::Hid,
-        );
+        let on_it = card_rects[0].center();
+        let input = engine.input();
+        let refused = input.mouse_down(MouseButton::Left, on_it, 1, Modifiers::NONE);
         assert!(
             matches!(refused, Err(InputError::Guarded(_))),
             "{refused:?}"

@@ -704,6 +704,16 @@ struct SceneSpec<'a> {
     button: Option<(ElementSource, Option<NativeHandle>, Option<i32>)>,
 }
 
+/// What a step was judged by, besides its target. Where a person has had the
+/// mouse since, they may have changed all of it.
+struct Judged<'a> {
+    spec: SceneSpec<'a>,
+    scene: Scene,
+    /// How often a person had been seen to use the mouse before it was read
+    /// ([`YieldControl::uses`]).
+    uses: u64,
+}
+
 fn live_identity(source: ElementSource, l: &LiveElement) -> TargetIdentity {
     TargetIdentity::new(source, l.identity, l.role.as_str(), &l.label, &l.frame)
 }
@@ -812,6 +822,8 @@ struct WaitState {
     frames: u32,
     semantic_dirty: bool,
     visual_dirty: bool,
+    /// Why the last look told nothing.
+    untold: Option<StepError>,
 }
 
 impl WaitState {
@@ -825,6 +837,7 @@ impl WaitState {
             frames: 0,
             semantic_dirty: true,
             visual_dirty: false,
+            untold: None,
         }
     }
 
@@ -920,6 +933,46 @@ impl BatchCancel {
     }
 }
 
+/// Where keys went when a planner looked at the screen: the app in front, and
+/// what had the focus in it ([`Engine::keys_go_to`]).
+#[derive(Clone, Debug)]
+pub struct KeysGoTo {
+    front: AppContext,
+    source: ElementSource,
+    focus: Option<LiveElement>,
+}
+
+impl KeysGoTo {
+    /// The error, if the keys of `action` would go somewhere else now. A
+    /// shortcut is for the app, whatever has the focus in it.
+    fn elsewhere(&self, action: &Action, now: &KeysGoTo) -> Option<StepError> {
+        let known = |a: &AppContext| a.pid.is_some() || a.bundle_id.is_some();
+        if known(&self.front) && known(&now.front) && !same_app(&self.front, &now.front) {
+            return Some(StepError::NotFrontmost {
+                app: self.front.name.clone(),
+                front: now.front.name.clone(),
+            });
+        }
+        let shortcut = |k: &KeyCombo| k.mods.iter().any(|m| m != Modifier::Shift);
+        if matches!(action, Action::Key { combo, .. } if shortcut(combo))
+            || self.source != now.source
+        {
+            return None;
+        }
+        let (then, now) = (self.focus.as_ref()?, now.focus.as_ref()?);
+        // Some apps make a field anew under the cursor. It has the same name,
+        // or is at the same place.
+        let named = |l: &LiveElement| Some(label_key(&l.label)).filter(|n| !n.is_empty());
+        let alike = then.role == now.role
+            && (named(then).is_some_and(|n| Some(n) == named(now))
+                || then.frame.approx_eq(&now.frame, 1.0));
+        (!same_thing(then, now) && !alike).then(|| {
+            let (then, now) = (called(then), called(now));
+            StepError::Shifted(format!("the focus went from {then} to {now}"))
+        })
+    }
+}
+
 /// Per-batch state.
 struct Run {
     id: String,
@@ -944,6 +997,9 @@ struct Run {
     steps: Vec<StepReport>,
     start: Option<Arc<Snapshot>>,
     observation: Option<Arc<Snapshot>>,
+    /// Where keys went on the screen that the batch was planned on, if its
+    /// planner says.
+    planned: Option<KeysGoTo>,
     highlight_id: u32,
     /// The current step's aim check, for its report.
     aim: Option<AimReport>,
@@ -968,6 +1024,8 @@ struct Run {
     /// The step before may have opened something, which the app does in its
     /// own time too ([`takes_a_moment`]).
     opening: bool,
+    /// The current step is keys or text.
+    keys: bool,
     /// What the last input went to, where that is known.
     used: Option<(ElementSource, u64)>,
     /// The screen is not what it was when the current step was planned, but
@@ -1351,6 +1409,18 @@ impl Engine {
         Ok(capture.screenshot(region, &mask).await?)
     }
 
+    /// Where keys go now, for [`Self::run_planned`]. `None`: nothing is in
+    /// front.
+    pub async fn keys_go_to(&self) -> Option<KeysGoTo> {
+        let (front, source) = self.frontmost().await.ok()?;
+        let focus = self.focused(source).await.ok().flatten();
+        Some(KeysGoTo {
+            front,
+            source,
+            focus,
+        })
+    }
+
     /// The latest installed snapshot, if any.
     pub fn snapshot(&self) -> Option<Arc<Snapshot>> {
         self.current_snapshot()
@@ -1542,6 +1612,44 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// What a void ref stood for, if that has the focus: keys go there, no
+    /// matter where it is now, or what else the screen shows. A field that
+    /// is called by its text (a file's new name) has another name once it is
+    /// filled in. `None` as well for a ref that still holds.
+    async fn has_the_keys(
+        &self,
+        token: ElementToken,
+        label_assert: Option<&str>,
+        role_assert: Option<&str>,
+    ) -> Option<(Resolved, StepError)> {
+        let (el, void) = {
+            let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            reg.voided(token)?
+        };
+        let live = self.focused(el.source).await.ok()??;
+        let name = |label: &str, value: Option<&str>| {
+            Some(label_key(label)).filter(|l| value.map(label_key).as_ref() != Some(l))
+        };
+        let same = el.identity != 0
+            && el.identity == live.identity
+            && el.role == live.role
+            && name(&el.label, el.value.as_deref()) == name(&live.label, live.value.as_deref());
+        let meant = label_assert
+            .is_none_or(|l| label_matches(&label_key(&el.label), &label_key(l), false))
+            && role_assert.is_none_or(|r| Role::from_name(r) == el.role);
+        (same && meant).then(|| {
+            let r = Resolved {
+                source: el.source,
+                point: live.frame.center(),
+                live: Some(live),
+                recognized: None,
+                described: None,
+                blind: false,
+            };
+            (r, void.into())
+        })
     }
 
     /// Has what deskmage typed since the snapshot changed only places on the
@@ -1853,9 +1961,9 @@ impl Engine {
         let Some(over) = self.holders(source, &hit).await else {
             // Nobody knows what this is a part of: it stands for itself.
             return match (vague, takes_clicks(&hit.role)) {
-                (true, _) if !same => Ok(on(hit)),
+                (true, _) if !same => self.reached(on(hit)).await,
                 (false, true) => Err(StepError::Covered(called(&hit))),
-                _ => Ok(t),
+                _ => self.reached(t).await,
             };
         };
         if in_tooltip(&over) {
@@ -1870,8 +1978,11 @@ impl Engine {
             false => over.last().cloned().into_iter().collect(),
         };
         match under(&over, &own) {
-            Under::Target => Ok(t),
-            Under::Control(c) => Ok(on(self.holder_live(source, &c, hit).await)),
+            Under::Target => self.reached(t).await,
+            Under::Control(c) => {
+                let control = on(self.holder_live(source, &c, hit).await);
+                self.reached(control).await
+            }
             Under::Other(o) => {
                 let what = self.holder_live(source, &o, hit).await;
                 match same_thing(&what, live) {
@@ -1880,6 +1991,50 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// `t`, if a click in its middle reaches it as far as its page knows. Not
+    /// all that lies over something there is told to accessibility: an empty
+    /// box, a picture, the frame of an advert.
+    async fn reached(&self, t: Resolved) -> Result<Resolved, StepError> {
+        match self.in_its_way(&t).await {
+            Ok(None) | Err(PlatformError::Unsupported(_)) => Ok(t),
+            Ok(Some(what)) => Err(StepError::Covered(what)),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    async fn in_its_way(&self, t: &Resolved) -> PlatformResult<Option<String>> {
+        match (&t.live, self.backend(t.source)) {
+            (Some(live), Some(b)) => b.clicked_instead(live.handle, t.point).await,
+            _ => Ok(None),
+        }
+    }
+
+    /// `t`, an element of a page, once the page has it in view and clear of
+    /// what it keeps at its edges: a click is judged by what it will land on,
+    /// and not by what was there before the page was scrolled.
+    async fn in_view(&self, run: &Run, index: usize, t: Resolved) -> Result<Resolved, StepEnd> {
+        let (Some(live), Some(page)) = (&t.live, self.backend(t.source)) else {
+            return Ok(t);
+        };
+        // A place in it that was pointed at is on the screen.
+        if t.point.distance(live.frame.center()) > 1.0 {
+            return Ok(t);
+        }
+        if run.mode == ExecMode::Drive {
+            self.wait_resumed(run, index).await?;
+        }
+        let gone = |e: PlatformError| refused(index, e.into());
+        if !page.bring_into_view(live.handle).await.map_err(gone)? {
+            return Ok(t);
+        }
+        let live = page.read_live(live.handle).await.map_err(gone)?;
+        Ok(Resolved {
+            point: live.frame.center(),
+            live: Some(live),
+            ..t
+        })
     }
 
     /// [`Self::resolve`], or `None` once the batch is stopped (the wait for
@@ -2165,6 +2320,12 @@ impl Engine {
     ) -> Result<(Resolved, AimHow), StepError> {
         if let Some(tok) = t.element {
             let (label, role) = (t.label.as_deref(), t.role.as_deref());
+            if run.keys
+                && let Some((r, void)) = self.has_the_keys(tok, label, role).await
+            {
+                run.amid = Some(void);
+                return Ok((r, AimHow::Snapped));
+            }
             let (mut el, mut handle, void) = self.element_amid(tok).await?;
             if let Some(void) = void {
                 let key = {
@@ -2795,6 +2956,7 @@ impl Engine {
                 error: StepError::ChangedDuringConfirmation,
             })
         };
+        let uses = self.yield_ctl.uses();
         let from = &opener.target;
         let (Some(b), Some(h)) = (self.backend(from.source), from.backend_handle()) else {
             return Err(changed());
@@ -2809,6 +2971,11 @@ impl Engine {
         let mut rx = self.router.bus().subscribe();
         let mode = run.mode;
         self.step_in(run, opener.mode);
+        let mut judged = Judged {
+            spec: SceneSpec::default(),
+            scene: Scene::default(),
+            uses,
+        };
         let opened = self
             .dispatch(
                 run,
@@ -2819,6 +2986,7 @@ impl Engine {
                 &opener.app,
                 from.source,
                 None,
+                &mut judged,
             )
             .await;
         self.step_in(run, mode);
@@ -3009,6 +3177,27 @@ impl Engine {
         }
     }
 
+    /// Whether `c` holds. `false` too while no window is in front: one goes,
+    /// say, and the next is yet to come. Or it went while it was looked at.
+    /// `st` keeps what the system says then.
+    async fn holds(
+        &self,
+        run: &mut Run,
+        st: &mut WaitState,
+        semantic: bool,
+        c: &Condition,
+    ) -> Result<bool, StepEnd> {
+        match self.eval_condition(run, st, semantic, c).await {
+            Err(
+                e @ StepError::Platform(PlatformError::NotFound(_) | PlatformError::ElementGone),
+            ) => {
+                st.untold = Some(e);
+                Ok(false)
+            }
+            r => r.map_err(|e| failed(run.steps.len(), e)),
+        }
+    }
+
     /// Wait until the conditions hold (all of `all` and, if non-empty, any of
     /// `any`), driven by bus events, until `timeout`.
     async fn wait_conditions(
@@ -3023,12 +3212,9 @@ impl Engine {
             .chain(all)
             .any(|c| matches!(c, Condition::FrameDiffPct(_) | Condition::UiSettled(_)));
         if needs_frames && self.router.frames_seen() == 0 {
-            return Err(StepEnd::Stop(BatchStatus::Failed {
-                step: run.steps.len(),
-                error: StepError::ConditionUnavailable(
-                    "frame conditions need a running capture stream".into(),
-                ),
-            }));
+            let why = "frame conditions need a running capture stream";
+            let e = StepError::ConditionUnavailable(why.into());
+            return Err(failed(run.steps.len(), e));
         }
         let deadline = Instant::now() + timeout;
         let mut st = WaitState::new(run.since);
@@ -3047,37 +3233,22 @@ impl Engine {
             let semantic = st.semantic_dirty || st.visual_dirty;
             st.semantic_dirty = false;
             st.visual_dirty = false;
+            if semantic {
+                st.untold = None;
+            }
             let mut all_ok = true;
             for c in all {
-                match self.eval_condition(run, &st, semantic, c).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        all_ok = false;
-                        break;
-                    }
-                    Err(e) => {
-                        return Err(StepEnd::Stop(BatchStatus::Failed {
-                            step: run.steps.len(),
-                            error: e,
-                        }));
-                    }
+                all_ok = self.holds(run, &mut st, semantic, c).await?;
+                if !all_ok {
+                    break;
                 }
             }
             let mut any_ok = any.is_empty();
-            if all_ok && !any_ok {
+            if all_ok {
                 for c in any {
-                    match self.eval_condition(run, &st, semantic, c).await {
-                        Ok(true) => {
-                            any_ok = true;
-                            break;
-                        }
-                        Ok(false) => {}
-                        Err(e) => {
-                            return Err(StepEnd::Stop(BatchStatus::Failed {
-                                step: run.steps.len(),
-                                error: e,
-                            }));
-                        }
+                    any_ok = self.holds(run, &mut st, semantic, c).await?;
+                    if any_ok {
+                        break;
                     }
                 }
             }
@@ -3105,10 +3276,14 @@ impl Engine {
                         st.quiet = 0;
                         st.semantic_dirty = true;
                     }
-                    Err(broadcast::error::RecvError::Closed) => return Ok(false),
+                    Err(broadcast::error::RecvError::Closed) => break,
                 },
-                _ = tokio::time::sleep_until(deadline) => return Ok(false),
+                _ = tokio::time::sleep_until(deadline) => break,
             }
+        }
+        match st.untold {
+            Some(e) => Err(failed(run.steps.len(), e)),
+            None => Ok(false),
         }
     }
 
@@ -3133,6 +3308,33 @@ impl Engine {
             .backend(r.source)
             .ok_or(StepError::NoBackend(r.source))?;
         Ok(b.perform(handle, op).await?)
+    }
+
+    /// [`Self::perform`] for what may open a menu: a press, or what a click
+    /// means.
+    async fn press(&self, run: &Run, t: &Resolved, op: ElementOp) -> Result<(), StepError> {
+        let arrives = self.knock(t);
+        if !arrives.is_zero() {
+            let by = Instant::now() + arrives;
+            tokio::select! {
+                () = run.cancel.cancelled() => return Err(InputError::Fused.into()),
+                () = tokio::time::sleep_until(by) => {}
+            }
+        }
+        self.perform(t, op).await
+    }
+
+    /// Tell the app of `t` of a key before `t` is pressed, where it opens no
+    /// menu otherwise ([`PlatformInput::knock`]). Not from within a menu:
+    /// what an item opens comes once the menu is closed, and then the click
+    /// that opened the menu counts, but no key that it got.
+    fn knock(&self, t: &Resolved) -> Duration {
+        let to = t.live.as_ref().filter(|l| l.role != Role::MenuItem);
+        let to = to.filter(|_| t.source == ElementSource::Ax);
+        let to = to.and_then(|l| l.app.pid).map(KeyDest::Pid);
+        // It may well do without.
+        to.and_then(|to| self.input.knock(to).ok())
+            .unwrap_or_default()
     }
 
     /// Press `combo` through the backend that owns `near` (or, without an
@@ -3175,7 +3377,27 @@ impl Engine {
         dest: impl FnOnce() -> Result<KeyDest, StepError>,
     ) -> Result<(), StepError> {
         if !self.backend_key(run, source, near, combo).await? {
-            self.input.tap(combo, dest()?)?;
+            let dest = dest()?;
+            self.keyed(run, || self.input.tap(combo, dest)).await?;
+        }
+        Ok(())
+    }
+
+    /// Press keys as `press` does. An app that is behind with reading what
+    /// was typed before gets time for that first.
+    async fn keyed(
+        &self,
+        run: &Run,
+        press: impl Fn() -> Result<(), InputError>,
+    ) -> Result<(), StepError> {
+        while let Err(e) = press() {
+            if e != InputError::Platform(PlatformError::Behind) {
+                return Err(e.into());
+            }
+            tokio::select! {
+                read = self.input.backend().caught_up() => read?,
+                () = run.cancel.cancelled() => return Err(InputError::Fused.into()),
+            }
         }
         Ok(())
     }
@@ -3196,7 +3418,7 @@ impl Engine {
     ) -> Result<(), StepError> {
         if clear {
             let cleared = match field {
-                Some(f) if run.mode != ExecMode::Drive && f.live.is_some() => {
+                Some(f) if self.inserts(run, field) => {
                     match self.perform(f, ElementOp::SetValue(String::new())).await {
                         Ok(()) => true,
                         Err(StepError::Platform(PlatformError::Unsupported(_))) => false,
@@ -3206,14 +3428,15 @@ impl Engine {
                 _ => false,
             };
             if !cleared {
-                let select_all = "cmd+a".parse().expect("valid combo");
+                self.has_keys_for(text)?;
+                let select_all = self.input.backend().select_all();
                 for combo in [select_all, KeyCombo::named(NamedKey::Delete)] {
                     self.key(run, source, field, &combo, || Ok(dest)).await?;
                     *sent = true;
                 }
                 if let Some(f) = field
                     && run.mode == ExecMode::Drive
-                    && self.keeps_text(f).await
+                    && self.keeps_text(run, f).await
                 {
                     // Where it cannot be told to be empty, the keys are all
                     // that there is.
@@ -3225,10 +3448,28 @@ impl Engine {
         self.type_segments(run, text, field, dest, sent).await
     }
 
+    /// Does text go into `field` through accessibility or DevTools, if it
+    /// takes that? In Drive mode a person sees it typed, but only where that
+    /// puts in just the same.
+    fn inserts(&self, run: &Run, field: Option<&Resolved>) -> bool {
+        let typed = run.mode == ExecMode::Drive && self.input.backend().types_exactly();
+        !typed && field.is_some_and(|f| f.live.is_some())
+    }
+
+    /// Keys are to type `text`: is there one for each letter? One that is
+    /// missing would be lost, and the step be called done.
+    fn has_keys_for(&self, text: &str) -> Result<(), StepError> {
+        let Some(c) = self.input.backend().has_no_key_for(text) else {
+            return Ok(());
+        };
+        let why = format!("no key of this keyboard layout types “{c}”, and only keys work here");
+        Err(PlatformError::NotTaken(why).into())
+    }
+
     /// Whether `field` still has text a moment after it was cleared by keys.
-    /// Apps have their own use for "select all": in GNOME's Files it selects
-    /// the files, also while the new name of one is typed.
-    async fn keeps_text(&self, field: &Resolved) -> bool {
+    /// Not every app selects all with the keys for it: where they are as in
+    /// Emacs, Ctrl+A goes to the start of the line.
+    async fn keeps_text(&self, run: &Run, field: &Resolved) -> bool {
         use tokio::sync::broadcast::error::RecvError;
         let (Some(live), Some(backend)) = (&field.live, self.backend(field.source)) else {
             return false;
@@ -3239,7 +3480,7 @@ impl Engine {
             let over = Instant::now() >= end;
             let now = backend.read_live(live.handle).await;
             let text = now.ok().and_then(|l| l.value);
-            if text.is_none_or(|t| t.trim().is_empty()) {
+            if run.cancel.is_cancelled() || text.is_none_or(|t| t.trim().is_empty()) {
                 return false;
             }
             if over {
@@ -3247,6 +3488,7 @@ impl Engine {
             }
             tokio::select! {
                 biased;
+                () = run.cancel.cancelled() => {}
                 () = tokio::time::sleep_until(end) => {}
                 heard = news.recv() => if let Err(RecvError::Closed) = heard {
                     return true;
@@ -3263,10 +3505,26 @@ impl Engine {
         dest: KeyDest,
         sent: &mut bool,
     ) -> Result<(), StepError> {
-        let segments: Vec<&str> = text.split('\n').collect();
+        let text = text.replace("\r\n", "\n");
         // Newlines go the way the text went: through the field's backend
         // while it takes the text, OS input once anything fell back.
-        let mut semantic = run.mode != ExecMode::Drive && field.is_some_and(|f| f.live.is_some());
+        let mut semantic = self.inserts(run, field);
+        let of_lines = |f: &Resolved| {
+            f.source == ElementSource::Ax
+                && f.live.as_ref().is_some_and(|l| l.role == Role::TextArea)
+        };
+        let segments: Vec<&str> =
+            if !self.input.backend().types_exactly() && field.is_some_and(of_lines) {
+                // All lines at once: those after the first Return would be typed.
+                // One at the end stays a key, which may send what was written.
+                let lines = text.trim_end_matches('\n');
+                let returns = text.len() - lines.len();
+                let after = std::iter::repeat_n("", returns);
+                std::iter::once(lines).chain(after).collect()
+            } else {
+                text.split('\n').collect()
+            };
+        let mut looked = false;
         for (i, seg) in segments.iter().enumerate() {
             let seg = seg.strip_suffix('\r').unwrap_or(seg);
             if !seg.is_empty() {
@@ -3286,8 +3544,14 @@ impl Engine {
                     false
                 };
                 if !done {
-                    semantic = false;
-                    self.input.type_text(seg, dest)?;
+                    if !looked {
+                        self.has_keys_for(&segments[i..].concat())?;
+                    }
+                    (semantic, looked) = (false, true);
+                    for c in seg.chars() {
+                        let c = c.to_string();
+                        self.keyed(run, || self.input.type_text(&c, dest)).await?;
+                    }
                 }
                 *sent = true;
             }
@@ -3326,41 +3590,56 @@ impl Engine {
         let m = Modifiers::from_list(mods);
         let mut pressed: Vec<Modifier> = Vec::new();
         let reaches = |p| self.input.backend().reaches(p);
+        let on_the_way =
+            |t: f64| Point::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
         for end in [from, to] {
             reaches(end).map_err(|e| fail(e.into()))?;
         }
         let result: Result<(), StepEnd> = async {
             for md in m.iter() {
-                self.input.key_down(Key::Modifier(md), dest).map_err(|e| fail(e.into()))?;
+                self.input
+                    .key_down(Key::Modifier(md), dest)
+                    .map_err(|e| fail(e.into()))?;
                 pressed.push(md);
             }
             self.input.mouse_move(from).map_err(|e| fail(e.into()))?;
-            self.input.mouse_down(crate::action::MouseButton::Left, from, 1, m).map_err(|e| fail(e.into()))?;
+            self.input
+                .mouse_down(crate::action::MouseButton::Left, from, 1, m)
+                .map_err(|e| fail(e.into()))?;
             let steps = (u64::from(duration_ms) * u64::from(self.cfg.drag_hz.max(1)) / 1000).max(1);
             // Motion pacing (not synchronization): one pointer sample per
             // display refresh so apps see a continuous drag.
-            let mut tick = tokio::time::interval(Duration::from_secs_f64(1.0 / f64::from(self.cfg.drag_hz.max(1))));
+            let mut tick = tokio::time::interval(Duration::from_secs_f64(
+                1.0 / f64::from(self.cfg.drag_hz.max(1)),
+            ));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             for s in 1..=steps {
-                tokio::select! {
-                    biased;
-                    _ = run.cancel.cancelled() => return Err(StepEnd::Stop(BatchStatus::Aborted { cause: self.abort_cause(run) })),
-                    _ = tick.tick() => {}
-                }
-                if self.yield_ctl.is_yielded() {
-                    // Never fight the human mid-drag: let go and stop.
-                    return Err(StepEnd::Stop(BatchStatus::Aborted { cause: AbortCause::UserTookControl }));
-                }
-                let t = s as f64 / steps as f64;
-                let p = Point::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+                self.hold(run, tick.tick()).await?;
+                let p = on_the_way(s as f64 / steps as f64);
                 if reaches(p).is_err() {
                     // Between two screens there may be nothing.
                     continue;
                 }
                 self.input.mouse_move(p).map_err(|e| fail(e.into()))?;
-                self.overlay(run, OverlayCommand::Cursor { at: p, visible: true });
+                self.overlay(
+                    run,
+                    OverlayCommand::Cursor {
+                        at: p,
+                        visible: true,
+                    },
+                );
             }
-            self.input.mouse_up(crate::action::MouseButton::Left, to, 1, m).map_err(|e| fail(e.into()))?;
+            let near = on_the_way(1.0 - 1.0 / from.distance(to).max(1.0));
+            for p in [Some(near), Some(to), None] {
+                let rested = Instant::now() + DROP_RESTS / 3;
+                self.hold(run, tokio::time::sleep_until(rested)).await?;
+                if let Some(p) = p {
+                    self.input.mouse_move(p).map_err(|e| fail(e.into()))?;
+                }
+            }
+            self.input
+                .mouse_up(crate::action::MouseButton::Left, to, 1, m)
+                .map_err(|e| fail(e.into()))?;
             Ok(())
         }
         .await;
@@ -3372,6 +3651,20 @@ impl Engine {
             }
         }
         result
+    }
+
+    /// Wait for `next` in a drag, unless it is stopped. If the human takes
+    /// the mouse, never fight them: let go and stop.
+    async fn hold<T>(&self, run: &Run, next: impl Future<Output = T>) -> Result<(), StepEnd> {
+        let cause = tokio::select! {
+            biased;
+            _ = run.cancel.cancelled() => self.abort_cause(run),
+            _ = next => match self.yield_ctl.is_yielded() {
+                true => AbortCause::UserTookControl,
+                false => return Ok(()),
+            },
+        };
+        Err(StepEnd::Stop(BatchStatus::Aborted { cause }))
     }
 
     /// Is something else on top at `t`'s point: another app's window, or a
@@ -3391,8 +3684,10 @@ impl Engine {
         let ours = i32::try_from(std::process::id()).ok();
         match hit.app.pid {
             Some(got) if got == want => {}
-            Some(got) if Some(got) != ours => return Cover::By(hit.app.name),
-            _ => return Cover::Nothing,
+            Some(got) if Some(got) == ours => return Cover::Nothing,
+            Some(_) => return Cover::By(hit.app.name),
+            // A window that does not say whose it is.
+            None => return Cover::By(called(&hit)),
         }
         if t.source != self.primary_source {
             if self.is_around_a_page(&hit).await {
@@ -3403,7 +3698,7 @@ impl Engine {
             };
             match page.hit_test(t.point).await {
                 Ok(Some(h)) => hit = h,
-                _ => return Cover::Nothing,
+                _ => return self.cover_in_page(t).await,
             }
         }
         if same_thing(&hit, live) {
@@ -3412,7 +3707,7 @@ impl Engine {
         let Some(over) = self.holders(t.source, &hit).await else {
             return match takes_clicks(&hit.role) {
                 true => Cover::By(called(&hit)),
-                false => Cover::Nothing,
+                false => self.cover_in_page(t).await,
             };
         };
         if in_tooltip(&over) {
@@ -3420,7 +3715,7 @@ impl Engine {
         }
         let own = self.holders(t.source, live).await;
         match under(&over, &own.unwrap_or_else(|| vec![holder(live)])) {
-            Under::Target => Cover::Nothing,
+            Under::Target => self.cover_in_page(t).await,
             // For a drag, or the wheel, what is in it is it, too.
             Under::Control(_) if run.whole => Cover::Nothing,
             Under::Control(h) | Under::Other(h) => {
@@ -3430,6 +3725,15 @@ impl Engine {
                     false => Cover::By(called(&what)),
                 }
             }
+        }
+    }
+
+    /// What lies over `t` in its page, as the page itself knows.
+    async fn cover_in_page(&self, t: &Resolved) -> Cover {
+        match self.in_its_way(t).await {
+            Ok(None) | Err(PlatformError::Unsupported(_)) => Cover::Nothing,
+            Ok(Some(what)) => Cover::By(what),
+            Err(_) => Cover::Unknown,
         }
     }
 
@@ -3658,8 +3962,14 @@ impl Engine {
         index: usize,
         action: &Action,
         t: &Resolved,
+        judged: &mut Judged<'_>,
     ) -> Result<(), StepEnd> {
         let fail = |error| StepEnd::Stop(BatchStatus::Failed { step: index, error });
+        if let (Some(live), Ok(Some(has_it))) = (&t.live, self.focused(t.source).await)
+            && same_thing(&has_it, live)
+        {
+            return Ok(());
+        }
         let refused = match self.perform(t, ElementOp::Focus).await {
             Ok(()) => return Ok(()),
             Err(e @ StepError::Platform(PlatformError::Unsupported(_))) => e,
@@ -3678,7 +3988,7 @@ impl Engine {
         }
         let mode = run.mode;
         self.step_in(run, ExecMode::Drive);
-        let clicked = self.click_in(run, index, t).await;
+        let clicked = self.click_in(run, index, t, judged).await;
         self.step_in(run, mode);
         clicked?;
         run.inputs += 1;
@@ -3694,34 +4004,89 @@ impl Engine {
     }
 
     /// Click in the text field `t`, if it is what is there.
-    async fn click_in(&self, run: &Run, index: usize, t: &Resolved) -> Result<(), StepEnd> {
-        let fail = |error| StepEnd::Stop(BatchStatus::Failed { step: index, error });
-        self.wait_resumed(run, index).await?;
-        let mut cover = self.covered(run, t).await;
-        if matches!(cover, Cover::Unknown) {
-            self.uncover(run, index, t).await?;
-            cover = self.covered(run, t).await;
-        }
-        if let Some(e) = cover.refusal() {
-            return Err(fail(e));
-        }
-        self.point_at(run, index, t, Cover::Nothing).await?;
-        if !self.yield_ctl.is_free() {
-            // A person took the mouse just now.
-            self.wait_resumed(run, index).await?;
-            if let Some(e) = self.covered(run, t).await.refusal() {
-                return Err(fail(e));
-            }
-        }
+    async fn click_in(
+        &self,
+        run: &mut Run,
+        index: usize,
+        t: &Resolved,
+        judged: &mut Judged<'_>,
+    ) -> Result<(), StepEnd> {
+        self.way_to(run, index, &[t], Some(t), judged).await?;
         self.input
             .click(
                 t.point,
                 crate::action::MouseButton::Left,
                 1,
                 &[],
-                KeyDest::Hid,
+                &run.cancel,
             )
-            .map_err(|e| fail(e.into()))
+            .await
+            .map_err(|e| refused(index, e.into()))
+    }
+
+    /// Is the mouse the agent's, and has no person used it since the step was
+    /// judged?
+    fn has_the_mouse(&self, judged: &Judged<'_>) -> bool {
+        self.yield_ctl.is_free() && self.yield_ctl.uses() == judged.uses
+    }
+
+    /// Wait until no person has the mouse. If one used it since the step was
+    /// judged, all that it was judged by is read again, `target` too: the same
+    /// button may be called “Delete” now, and another window be in front. The
+    /// step starts over then.
+    async fn take_the_mouse(
+        &self,
+        run: &mut Run,
+        index: usize,
+        target: Option<&Resolved>,
+        judged: &mut Judged<'_>,
+    ) -> Result<(), StepEnd> {
+        while !self.has_the_mouse(judged) {
+            self.wait_resumed(run, index).await?;
+            let uses = self.yield_ctl.uses();
+            if uses != judged.uses && !self.is_as_judged(run, target, judged).await {
+                run.again = true;
+                let e = "a person used the mouse, and what the step is about has changed";
+                return Err(refused(index, StepError::Shifted(e.into())));
+            }
+            judged.uses = uses;
+        }
+        Ok(())
+    }
+
+    /// Is all that the step was judged by still so?
+    async fn is_as_judged(
+        &self,
+        run: &Run,
+        target: Option<&Resolved>,
+        judged: &Judged<'_>,
+    ) -> bool {
+        let mut now = None;
+        if let Some(t) = target {
+            let Some(was) = &t.live else {
+                // Nothing was known there.
+                return self.hit(t.point).await.live.is_none()
+                    && self.scene_is(run, judged, None).await;
+            };
+            let Some(b) = self.backend(t.source) else {
+                return false;
+            };
+            let live = b.read_live(was.handle).await.ok();
+            let same = |l: &LiveElement| {
+                Some(live_identity(t.source, l)) == t.identity()
+                    && l.firewall_info() == was.firewall_info()
+            };
+            if !live.as_ref().is_some_and(same) {
+                return false;
+            }
+            now = live;
+        }
+        self.scene_is(run, judged, now.as_ref()).await
+    }
+
+    async fn scene_is(&self, run: &Run, judged: &Judged<'_>, now: Option<&LiveElement>) -> bool {
+        let scene = self.read_scene(run, &judged.spec, now).await;
+        scene.is_ok_and(|s| s == judged.scene)
     }
 
     /// The pointer's work lands on whatever is on top at its place, which is
@@ -3729,11 +4094,12 @@ impl Engine {
     /// be there, and only while no person has the mouse.
     async fn clear_the_way(
         &self,
-        run: &Run,
+        run: &mut Run,
         index: usize,
         action: &Action,
         target: Option<&Resolved>,
         drop_target: Option<&Resolved>,
+        judged: &mut Judged<'_>,
     ) -> Result<(), StepEnd> {
         let landing: Vec<&Resolved> = match action {
             Action::Click { .. } | Action::Scroll { .. } => target.into_iter().collect(),
@@ -3744,9 +4110,23 @@ impl Engine {
             Action::Drag { .. } => target.into_iter().chain(drop_target).collect(),
             _ => Vec::new(),
         };
+        self.way_to(run, index, &landing, target, judged).await
+    }
+
+    /// Bring the pointer to the first of `places`, if nothing else is on top
+    /// at any of them. They are of a step that is about `target`.
+    async fn way_to(
+        &self,
+        run: &mut Run,
+        index: usize,
+        places: &[&Resolved],
+        target: Option<&Resolved>,
+        judged: &mut Judged<'_>,
+    ) -> Result<(), StepEnd> {
         loop {
+            self.take_the_mouse(run, index, target, judged).await?;
             let mut first = None;
-            for t in landing.iter().filter(|t| t.place().is_some()) {
+            for t in places.iter().filter(|t| t.place().is_some()) {
                 match self.covered(run, t).await {
                     // The pointer comes here first, and may clear it away.
                     c @ (Cover::Nothing | Cover::Unknown) if first.is_none() => {
@@ -3762,12 +4142,11 @@ impl Engine {
             if let Some((t, cover)) = first {
                 self.point_at(run, index, t, cover).await?;
             }
-            if self.yield_ctl.is_free() {
+            // Else a person took the mouse just now. Once it is given back,
+            // all may be different.
+            if self.has_the_mouse(judged) {
                 return Ok(());
             }
-            // A person took the mouse just now. Once it is given back, all
-            // may be different.
-            self.wait_resumed(run, index).await?;
         }
     }
 
@@ -3845,6 +4224,7 @@ impl Engine {
         app: &AppContext,
         focus_source: ElementSource,
         focused: Option<LiveElement>,
+        judged: &mut Judged<'_>,
     ) -> Result<Option<String>, StepEnd> {
         let fail = |e| refused(index, e);
         if let Some(o) = &self.overlay {
@@ -3853,16 +4233,13 @@ impl Engine {
         if let Some(at) = target.and_then(Resolved::place) {
             self.overlay(run, OverlayCommand::Cursor { at, visible: true });
         }
-        if action.is_input() && run.mode == ExecMode::Drive {
-            self.wait_resumed(run, index).await?;
-        }
         let drive = run.mode == ExecMode::Drive;
         if let Some(t) = target.filter(|t| takes_the_pointer(action, run.mode, t) && t.lost()) {
             return Err(fail(t.nowhere()));
         }
         run.whole = matches!(action, Action::Scroll { .. } | Action::Drag { .. });
         if drive {
-            self.clear_the_way(run, index, action, target, drop_target)
+            self.clear_the_way(run, index, action, target, drop_target, judged)
                 .await?;
         }
         if let Action::Drag {
@@ -3881,7 +4258,12 @@ impl Engine {
             return self.open_app(run, index, name).await.map(Some);
         }
         if let (Action::Type { .. } | Action::Key { .. }, Some(t)) = (action, target) {
-            self.focus_in(run, index, action, t).await?;
+            self.focus_in(run, index, action, t, judged).await?;
+            // A click of a person just now may have put it elsewhere.
+            while drive && !self.has_the_mouse(judged) {
+                self.take_the_mouse(run, index, target, judged).await?;
+                self.focus_in(run, index, action, t, judged).await?;
+            }
         }
         if let Action::Navigate { url } = action {
             return self.navigate(run, index, url).await;
@@ -3947,7 +4329,7 @@ impl Engine {
                     let t = target.expect("press has a target");
                     activatable_check(t)?;
                     let op = asks_for(action, run.mode, t).expect("a press asks for one");
-                    self.perform(t, op).await?;
+                    self.press(run, t, op).await?;
                     Ok(None)
                 }
                 Action::Focus { .. } => {
@@ -3959,16 +4341,18 @@ impl Engine {
                     let t = target.expect("focus_or_click has a target");
                     activatable_check(t)?;
                     if drive && t.live.is_none() {
-                        self.input.click(
-                            t.point,
-                            crate::action::MouseButton::Left,
-                            1,
-                            &[],
-                            KeyDest::Hid,
-                        )?;
+                        self.input
+                            .click(
+                                t.point,
+                                crate::action::MouseButton::Left,
+                                1,
+                                &[],
+                                &run.cancel,
+                            )
+                            .await?;
                     } else {
                         let op = asks_for(action, run.mode, t).expect("it asks for one");
-                        self.perform(t, op).await?;
+                        self.press(run, t, op).await?;
                     }
                     Ok(None)
                 }
@@ -3981,10 +4365,11 @@ impl Engine {
                     let t = target.expect("click has a target");
                     activatable_check(t)?;
                     match asks_for(action, run.mode, t) {
-                        Some(op) => self.perform(t, op).await?,
+                        Some(op) => self.press(run, t, op).await?,
                         None => {
                             self.input
-                                .click(t.point, *button, *count, modifiers, KeyDest::Hid)?
+                                .click(t.point, *button, *count, modifiers, &run.cancel)
+                                .await?
                         }
                     }
                     Ok(None)
@@ -4196,7 +4581,9 @@ impl Engine {
         run.acted_on = None;
         run.dropped_on = None;
         run.amid = None;
+        run.keys = matches!(action, Action::Type { .. } | Action::Key { .. });
         run.doing.clear();
+        let uses = self.yield_ctl.uses();
         if run.cancel.is_cancelled() {
             let cause = self.abort_cause(run);
             return stop_with(
@@ -4457,6 +4844,19 @@ impl Engine {
             run.again = true;
             return StepEnd::Continue;
         }
+        let target = match target {
+            Some(t)
+                if run.mode != ExecMode::DryRun
+                    && t.source == ElementSource::Cdp
+                    && lands_in_the_middle(action, run.mode, t.source) =>
+            {
+                match self.in_view(run, index, t).await {
+                    Ok(t) => Some(t),
+                    Err(end) => return stop_with(run, end, None, String::new()),
+                }
+            }
+            t => t,
+        };
         // From here on, a click is what it lands on.
         let mut target = match target {
             Some(t)
@@ -4465,15 +4865,21 @@ impl Engine {
             {
                 run.whole = false;
                 let mut landed = self.landing(t.clone()).await;
-                if matches!(&landed, Ok(l) if l.blind) {
+                if run.mode == ExecMode::Drive && matches!(&landed, Ok(l) if l.blind) {
                     // A tooltip goes once the pointer is there.
                     if let Err(end) = self.uncover(run, index, &t).await {
                         return stop_with(run, end, None, String::new());
                     }
-                    landed = self.landing(t).await;
+                    landed = self.landing(t.clone()).await;
                 }
                 match landed {
                     Ok(l) => Some(l),
+                    // The page is not scrolled for a look.
+                    Err(StepError::Covered(_))
+                        if run.mode == ExecMode::DryRun && t.source == ElementSource::Cdp =>
+                    {
+                        Some(t)
+                    }
                     Err(e) => return stop_with(run, err_end(e), None, String::new()),
                 }
             }
@@ -4542,6 +4948,19 @@ impl Engine {
         } else {
             None
         };
+        if let Some(planned) = run.planned.as_ref().filter(|_| index == 0)
+            && target.is_none()
+            && matches!(action, Action::Type { .. } | Action::Key { .. })
+        {
+            let now = KeysGoTo {
+                front: front.clone(),
+                source: focus_source,
+                focus: focused.clone(),
+            };
+            if let Some(e) = planned.elsewhere(action, &now) {
+                return stop_with(run, err_end(e), None, String::new());
+            }
+        }
         let is_terminal = crate::firewall::is_terminal(&app);
         let line_field = target
             .as_ref()
@@ -4660,27 +5079,28 @@ impl Engine {
         {
             return stop_with(run, err_end(void), tier, reason);
         }
+        // Where the step lands, as judged.
+        let spec = SceneSpec {
+            front: target.is_none() || run.mode == ExecMode::Drive,
+            focus: (needs_focus && target.is_none()).then_some(focus_source),
+            terminal: is_terminal,
+            drop: drop_target.as_ref(),
+            button: returns.then_some((focus_source, near, app.pid)),
+        };
+        let mut scene = Scene {
+            front: spec.front.then(|| Scene::app(&front)),
+            focused: spec
+                .focus
+                .and(focused.as_ref())
+                .map(|l| live_identity(focus_source, l)),
+            drop: drop_target.as_ref().and_then(Resolved::identity),
+            terminal: is_terminal.then(|| terminal_line.clone()),
+            button: default_button
+                .as_ref()
+                .map(|b| live_identity(focus_source, b)),
+        };
         if verdict.requires_confirmation() {
-            // The approval also binds where the step lands, as judged.
-            let spec = SceneSpec {
-                front: target.is_none() || run.mode == ExecMode::Drive,
-                focus: (needs_focus && target.is_none()).then_some(focus_source),
-                terminal: is_terminal,
-                drop: drop_target.as_ref(),
-                button: returns.then_some((focus_source, near, app.pid)),
-            };
-            let scene = Scene {
-                front: spec.front.then(|| Scene::app(&front)),
-                focused: spec
-                    .focus
-                    .and(focused.as_ref())
-                    .map(|l| live_identity(focus_source, l)),
-                drop: drop_target.as_ref().and_then(Resolved::identity),
-                terminal: is_terminal.then(|| terminal_line.clone()),
-                button: default_button
-                    .as_ref()
-                    .map(|b| live_identity(focus_source, b)),
-            };
+            // The approval binds that, too.
             match self
                 .confirm(
                     run,
@@ -4691,7 +5111,7 @@ impl Engine {
                     &app,
                     None,
                     spec,
-                    scene,
+                    scene.clone(),
                 )
                 .await
             {
@@ -4705,7 +5125,10 @@ impl Engine {
                         reason,
                     );
                 }
-                Err(end) => return stop_with(run, end, tier, reason),
+                Err(end) => {
+                    run.again = false;
+                    return stop_with(run, end, tier, reason);
+                }
             }
         }
 
@@ -4724,10 +5147,12 @@ impl Engine {
                 let e = StepError::Shifted("the focus keeps moving".into());
                 return stop_with(run, err_end(e), tier, reason);
             }
+            scene.focused = now.as_ref().map(|l| live_identity(focus_source, l));
             now
         } else {
             None
         };
+        let mut judged = Judged { spec, scene, uses };
 
         // Last gate before anything reaches the machine: a stop that landed
         // while resolving, classifying or confirming wins.
@@ -4753,6 +5178,7 @@ impl Engine {
                 &app,
                 focus_source,
                 focused,
+                &mut judged,
             )
             .await
         {
@@ -4910,10 +5336,43 @@ impl Engine {
         &self,
         id: String,
         mode: ExecMode,
+        actions: mpsc::Receiver<Action>,
+        clocks: Option<Arc<TurnClocks>>,
+        events: Option<mpsc::UnboundedSender<BatchEvent>>,
+        abort: BatchCancel,
+    ) -> BatchResult {
+        self.run_on(id, mode, actions, clocks, events, abort, None)
+            .await
+    }
+
+    /// Run a plan as it arrives, made on a screen where keys went to
+    /// `planned` ([`keys_go_to`](Self::keys_go_to)). If it begins with keys
+    /// or text and names no target, they are for that. A planner may think
+    /// for a while, in which another window comes up or a field goes away,
+    /// and then a Return would open or send what nobody meant.
+    pub async fn run_planned(
+        &self,
+        id: String,
+        mode: ExecMode,
+        actions: mpsc::Receiver<Action>,
+        planned: Option<KeysGoTo>,
+        events: Option<mpsc::UnboundedSender<BatchEvent>>,
+        abort: BatchCancel,
+    ) -> BatchResult {
+        self.run_on(id, mode, actions, None, events, abort, planned)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_on(
+        &self,
+        id: String,
+        mode: ExecMode,
         mut actions: mpsc::Receiver<Action>,
         clocks: Option<Arc<TurnClocks>>,
         events: Option<mpsc::UnboundedSender<BatchEvent>>,
         abort: BatchCancel,
+        planned: Option<KeysGoTo>,
     ) -> BatchResult {
         let Ok(_busy) = self.busy.try_lock() else {
             return self.rejected(id, "another batch is running".into());
@@ -4960,10 +5419,12 @@ impl Engine {
             steps: Vec::new(),
             start: self.current_snapshot(),
             observation: None,
+            planned,
             highlight_id: 0,
             again: false,
             clicked: None,
             opening: false,
+            keys: false,
             used: None,
             amid: None,
             aim: None,
@@ -5049,6 +5510,7 @@ impl Engine {
         };
         // Nothing this batch pressed stays held, even if a release failed.
         self.input.release_held();
+        let _ = self.input.backend().put_back().await;
         let end_pill = match &status {
             BatchStatus::Aborted { .. } => PillMode::Stopped,
             _ => PillMode::Idle,
@@ -5123,6 +5585,10 @@ fn called(l: &LiveElement) -> String {
         "" => format!("another {role}"),
         label => format!("the {role} {label:?}"),
     }
+}
+
+fn failed(step: usize, error: StepError) -> StepEnd {
+    StepEnd::Stop(BatchStatus::Failed { step, error })
 }
 
 /// The end of a batch whose step could not be done.
@@ -5248,11 +5714,17 @@ const LOOK_AGAIN: Duration = Duration::from_millis(100);
 /// stay 300 ms), and how long a pop-up that may be one (GTK 4's go as soon
 /// as the app sees the pointer elsewhere). How often to look.
 const TOOLTIP_GOES_WITHIN: Duration = Duration::from_millis(600);
+const POPUP_GOES_WITHIN: Duration = Duration::from_millis(150);
+const TOOLTIP_LOOK: Duration = Duration::from_millis(10);
 
 /// How long an app may take to empty a field after the keys for it.
 const CLEARED_WITHIN: Duration = Duration::from_millis(300);
-const POPUP_GOES_WITHIN: Duration = Duration::from_millis(150);
-const TOOLTIP_LOOK: Duration = Duration::from_millis(10);
+
+/// How long a drag rests on its target before it lets go. An app says only
+/// once the pointer is there whether it takes what is dropped (and may look
+/// again only when it moves there). If the button goes up before that,
+/// nothing is dropped.
+const DROP_RESTS: Duration = Duration::from_millis(300);
 
 /// How long the focus may take to move after a click.
 const FOCUS_MOVES_WITHIN: Duration = Duration::from_millis(400);
@@ -5865,7 +6337,8 @@ mod page_backend_tests {
     /// down (`pushes`), after which it goes on moving for as many looks as
     /// `slides` says. Its app announces the change, or not (`quiet`). The
     /// first one may open something a moment later (`opens`): whatever is
-    /// pressed before that is `early`.
+    /// pressed before that is `early`. Or it is a box to type a file's new
+    /// name in (`by_text`), which goes by its text and is as wide as that.
     struct Lively {
         now: Mutex<RawSnapshot>,
         router: std::sync::OnceLock<Arc<crate::events::EventRouter>>,
@@ -5875,6 +6348,9 @@ mod page_backend_tests {
         slides: AtomicUsize,
         quiet: bool,
         opens: Option<Arc<AtomicBool>>,
+        by_text: bool,
+        /// The element that has the focus.
+        focus: Mutex<Option<u64>>,
         pressed: Mutex<Vec<u64>>,
         early: Mutex<Vec<u64>>,
     }
@@ -5898,17 +6374,23 @@ mod page_backend_tests {
                 slides: AtomicUsize::new(0),
                 quiet: false,
                 opens: None,
+                by_text: false,
+                focus: Mutex::default(),
                 pressed: Mutex::default(),
                 early: Mutex::default(),
             }
         }
 
         fn engine(self: &Arc<Self>) -> Arc<Engine> {
+            self.engine_with(Arc::default())
+        }
+
+        fn engine_with(self: &Arc<Self>, input: Arc<RecordingInput>) -> Arc<Engine> {
             let e = Engine::new(EngineParts {
                 primary: self.clone(),
                 primary_source: ElementSource::Ax,
                 extra: vec![],
-                input: Arc::new(RecordingInput::default()),
+                input,
                 overlay: None,
                 audio: None,
                 capture: None,
@@ -5943,7 +6425,7 @@ mod page_backend_tests {
             let live = LiveElement {
                 role: e.role.clone(),
                 label: e.label.clone(),
-                value: None,
+                value: e.value.clone(),
                 frame: e.frame,
                 placed: true,
                 enabled: true,
@@ -5958,8 +6440,22 @@ mod page_backend_tests {
             };
             Box::pin(async move { Ok(live) })
         }
-        fn perform(&self, h: NativeHandle, _: ElementOp) -> PlatformFuture<'_, ()> {
+        fn perform(&self, h: NativeHandle, op: ElementOp) -> PlatformFuture<'_, ()> {
             self.pressed.lock().unwrap().push(h.0);
+            if let (true, ElementOp::SetValue(text)) = (self.by_text, op) {
+                let mut now = self.now.lock().unwrap();
+                let field = now.elements.iter_mut().find(|e| e.handle == h).unwrap();
+                field.label = text.clone();
+                field.frame.w = text.len() as f64 * 8.0;
+                field.value = Some(text);
+                self.router.get().unwrap().ax_notification(
+                    ElementSource::Ax,
+                    crate::events::AxNotification::Moved,
+                    Some(field.identity),
+                    Some(7),
+                );
+                return Box::pin(async { Ok(()) });
+            }
             if let Some(open) = &self.opens {
                 if h.0 == 2 {
                     let (open, router) = (open.clone(), self.router.get().unwrap().clone());
@@ -5997,7 +6493,13 @@ mod page_backend_tests {
             Box::pin(async { Ok(()) })
         }
         fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {
-            Box::pin(async { Ok(None) })
+            let on = *self.focus.lock().unwrap();
+            Box::pin(async move {
+                match on {
+                    Some(h) => self.read_live(NativeHandle(h)).await.map(Some),
+                    None => Ok(None),
+                }
+            })
         }
         fn hit_test(&self, _: Point) -> PlatformFuture<'_, Option<LiveElement>> {
             Box::pin(async { Ok(None) })
@@ -6158,6 +6660,56 @@ mod page_backend_tests {
         }
     }
 
+    /// The box for a file's new name in Windows' Explorer goes by its text,
+    /// and is as wide as that. The Return after it is for it all the same, if
+    /// the keys go there.
+    #[tokio::test]
+    async fn keys_are_for_a_field_that_has_them_whatever_it_looks_like_now() {
+        // What the box is called, whether it goes by its text, what has the
+        // focus once it is filled in, and whether Return is pressed.
+        for (name, by_text, focus, sent) in [
+            ("New folder", true, Some(2), true),
+            ("New folder", true, Some(3), false),
+            ("New folder", true, None, false),
+            // The box has a name, and is another one now.
+            ("Name", true, Some(2), false),
+            // It is what it was.
+            ("New folder", false, Some(2), true),
+        ] {
+            let desk = Arc::new(Lively {
+                by_text,
+                ..Lively::of(Role::TextField)
+            });
+            {
+                let mut now = desk.now.lock().unwrap();
+                now.elements[1].label = name.into();
+                now.elements[1].value = Some("New folder".into());
+            }
+            *desk.focus.lock().unwrap() = Some(2);
+            let input = Arc::new(RecordingInput::default());
+            let e = desk.engine_with(input.clone());
+            let s = e.observe().await.unwrap();
+            let name_box = Target::token(s.elements[1].token);
+            let fill = Action::SetValue {
+                target: name_box.clone(),
+                value: "Trip".into(),
+            };
+            let enter = Action::Key {
+                combo: KeyCombo::named(NamedKey::Return),
+                target: Some(name_box),
+            };
+            let res = e.run_batch(one(ExecMode::Background, fill), None, None);
+            assert!(res.await.is_completed());
+            *desk.focus.lock().unwrap() = focus;
+            let res = e.run_batch(one(ExecMode::Background, enter), None, None);
+            let res = res.await;
+            let case = format!("{name}, {by_text}, {focus:?}: {:?}", res.status);
+            assert_eq!(res.is_completed(), sent, "{case}");
+            assert_eq!(!input.posted().is_empty(), sent, "{case}");
+            assert_eq!(*desk.pressed.lock().unwrap(), [2], "{case}");
+        }
+    }
+
     /// A calculator's "All Clear" becomes "Delete" with the first digit. Its
     /// other keys are what they were, also pressed twice.
     #[tokio::test]
@@ -6290,6 +6842,12 @@ mod page_backend_tests {
         fails: Mutex<Option<PlatformError>>,
         /// What happens at one of the next hit tests: 0 is the next.
         meanwhile: Mutex<Option<(usize, Meantime)>>,
+        /// What an element is called now.
+        renamed: Mutex<Option<(u64, &'static str)>>,
+        /// What its page knows to get a click instead.
+        in_the_way: Mutex<Option<&'static str>>,
+        /// At the next look, something goes while it is looked at.
+        fleeting: AtomicBool,
     }
 
     type Meantime = Box<dyn FnOnce(&Covering) + Send>;
@@ -6312,6 +6870,9 @@ mod page_backend_tests {
                 tells: AtomicBool::default(),
                 fails: Mutex::default(),
                 meanwhile: Mutex::default(),
+                renamed: Mutex::default(),
+                in_the_way: Mutex::default(),
+                fleeting: AtomicBool::default(),
             })
         }
 
@@ -6322,6 +6883,13 @@ mod page_backend_tests {
 
         fn shows(&self, handle: u64) {
             *self.shows.lock().unwrap() = Some(handle);
+        }
+
+        fn name_of(&self, e: &RawElement) -> String {
+            match *self.renamed.lock().unwrap() {
+                Some((h, name)) if h == e.handle.0 => name.into(),
+                _ => e.label.clone(),
+            }
         }
 
         /// What a field was last filled in with.
@@ -6339,8 +6907,14 @@ mod page_backend_tests {
             "covering"
         }
         fn snapshot<'a>(&'a self, scope: &'a ObserveScope) -> PlatformFuture<'a, Vec<RawSnapshot>> {
+            if self.fleeting.swap(false, Ordering::SeqCst) {
+                return Box::pin(async { Err(PlatformError::ElementGone) });
+            }
             let mut parts = self.parts.clone();
             self.unseen.store(false, Ordering::SeqCst);
+            for e in &mut parts[0].elements {
+                e.label = self.name_of(e);
+            }
             if let Some(look) = &scope.menus {
                 self.looks.lock().unwrap().push(look.clone());
                 let bar = self.menus.lock().unwrap().clone();
@@ -6380,7 +6954,7 @@ mod page_backend_tests {
                 .find(|e| e.handle == h)
                 .map(|e| LiveElement {
                     role: e.role.clone(),
-                    label: e.label.clone(),
+                    label: self.name_of(e),
                     value: self.written(h.0).or(e.value.clone()),
                     frame: e.frame,
                     placed: !self.placeless.load(Ordering::SeqCst),
@@ -6471,9 +7045,17 @@ mod page_backend_tests {
                 input_type: None,
                 identity: 999,
                 handle: NativeHandle(999),
-                app: app(if pid == 7 { "Browser" } else { "Popup" }, pid),
+                app: AppContext {
+                    // Not every window says whose it is.
+                    pid: (pid > 0).then_some(pid),
+                    ..app(if pid == 7 { "Browser" } else { "Popup" }, pid)
+                },
             };
             Box::pin(async move { Ok(Some(hit)) })
+        }
+        fn clicked_instead(&self, _: NativeHandle, _: Point) -> PlatformFuture<'_, Option<String>> {
+            let by = *self.in_the_way.lock().unwrap();
+            Box::pin(async move { Ok(by.map(String::from)) })
         }
         fn sees_places(&self) -> PlatformFuture<'_, bool> {
             let is = |b: &AtomicBool| b.load(Ordering::SeqCst);
@@ -6514,20 +7096,18 @@ mod page_backend_tests {
                 modifiers: Vec::new(),
             }],
         };
-        let s = e.observe().await.unwrap();
-        let back = s
-            .elements
-            .iter()
-            .find(|el| el.label == "Back")
-            .unwrap()
-            .token;
-        let res = e.run_batch(click(back), None, None).await;
-        match &res.status {
-            BatchStatus::Diverged {
-                error: StepError::Covered(by),
-                ..
-            } => assert_eq!(by, "Popup"),
-            other => panic!("{other:?}"),
+        for (pid, name) in [(9, "Popup"), (0, "the window \"Popup\"")] {
+            *primary.on_top.lock().unwrap() = pid;
+            let s = e.observe().await.unwrap();
+            let back = s.elements.iter().find(|el| el.label == "Back");
+            let res = e.run_batch(click(back.unwrap().token), None, None).await;
+            match &res.status {
+                BatchStatus::Diverged {
+                    error: StepError::Covered(by),
+                    ..
+                } => assert_eq!(by, name),
+                other => panic!("{other:?}"),
+            }
         }
         assert!(input.posted().is_empty(), "{:?}", input.posted());
         // With the target's own app on top, the click goes out.
@@ -6613,7 +7193,7 @@ mod page_backend_tests {
 
     fn engine_of(
         desk: &Arc<Covering>,
-        input: &Arc<RecordingInput>,
+        input: &Arc<impl PlatformInput + 'static>,
         gate: Arc<dyn ConfirmationGate>,
     ) -> Arc<Engine> {
         Engine::new(EngineParts {
@@ -6702,6 +7282,95 @@ mod page_backend_tests {
         let once = vec![(Left, 1)];
         let drive = ExecMode::Drive;
         assert_eq!(run(drive, 2, &press("Documents")).await, (true, once, true));
+    }
+
+    /// A menu closes while a wait looks at the screen. That is no reason to
+    /// give up: more is to come.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_looks_again_after_something_went_meanwhile() {
+        for (label, there) in [("Back", true), ("Forward", false)] {
+            let (desk, input) = files();
+            let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+            desk.fleeting.store(true, Ordering::SeqCst);
+            let wait = Action::WaitFor {
+                any: vec![Condition::ElementExists(ElementQuerySpec {
+                    label: Some(label.into()),
+                    role: None,
+                    exact: true,
+                })],
+                all: vec![],
+                timeout_ms: 1000,
+            };
+            let start = Instant::now();
+            let closes = async {
+                tokio::time::sleep_until(start + Duration::from_millis(100)).await;
+                assert!(!desk.fleeting.load(Ordering::SeqCst), "it has looked");
+                let closed = crate::events::AxNotification::MenuClosed;
+                e.router()
+                    .ax_notification(ElementSource::Ax, closed, None, Some(7));
+            };
+            let run = e.run_batch(one(ExecMode::Background, wait), None, None);
+            let (res, ()) = tokio::join!(run, closes);
+            assert_eq!(res.is_completed(), there, "{:?}", res.status);
+            if let BatchStatus::Failed { error, .. } = res.status {
+                assert!(error.to_string().contains("timed out"), "{error}");
+            }
+        }
+    }
+
+    /// Where an app opens a menu only in answer to a key, it gets one first,
+    /// and is asked once that has arrived. An item of an open menu is pressed
+    /// at once.
+    #[tokio::test(start_paused = true)]
+    async fn an_app_hears_of_a_key_before_something_is_pressed() {
+        let arrives = Duration::from_millis(50);
+        for (label, id, knocks) in [("Back", 3, true), ("Rename", 6, false)] {
+            for mode in [ExecMode::Background, ExecMode::Auto, ExecMode::Drive] {
+                for stops in [false, true] {
+                    let mut parts = files().0.parts.clone();
+                    let item = el(6, Role::MenuItem, "Rename", Some(0));
+                    parts[0].elements.push(item);
+                    let desk = Covering::new(parts, 7);
+                    *desk.shows.lock().unwrap() = Some(id);
+                    let input = Arc::new(RecordingInput {
+                        knock: arrives,
+                        ..Default::default()
+                    });
+                    let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+                    e.observe().await.unwrap();
+                    let press = Action::Press {
+                        target: Target::label(label),
+                    };
+                    let (start, stop) = (Instant::now(), BatchCancel::new());
+                    let halt = async {
+                        tokio::time::sleep_until(start + arrives / 2).await;
+                        assert_eq!(desk.done.lock().unwrap().is_empty(), knocks);
+                        if stops {
+                            stop.cancel(AbortCause::ClientRequest);
+                        }
+                    };
+                    let batch = one(mode, press);
+                    let run = e.run_batch_with(batch, None, None, stop.clone());
+                    let (res, ()) = tokio::join!(run, halt);
+                    let stopped = stops && knocks;
+                    assert_eq!(res.is_completed(), !stopped, "{mode:?}: {:?}", res.status);
+                    let pressed = match stopped {
+                        true => vec![],
+                        false => vec![(id, ElementOp::Press)],
+                    };
+                    assert_eq!(*desk.done.lock().unwrap(), pressed, "{mode:?}");
+                    let posted = input.posted().into_iter();
+                    let heard = posted.filter(|p| matches!(p, Posted::Knock(_)));
+                    let to = [Posted::Knock(KeyDest::Pid(7))];
+                    let to = to.into_iter().filter(|_| knocks);
+                    assert!(heard.eq(to), "{mode:?}: {:?}", input.posted());
+                    if stopped {
+                        let cause = AbortCause::ClientRequest;
+                        assert_eq!(res.status, BatchStatus::Aborted { cause });
+                    }
+                }
+            }
+        }
     }
 
     /// The pointer comes from a place whose tooltip covers the target. The
@@ -6920,6 +7589,8 @@ mod page_backend_tests {
             el(63, Role::Dialog, "Sign in", Some(0)),
             el(64, Role::Link, "Advert", Some(0)),
             el(65, Role::Button, "Send", Some(0)),
+            el(66, Role::Row, "Drafts", Some(0)),
+            el(67, Role::Other("tooltip".into()), "Two of them", Some(0)),
         ];
         let (os, inside) = (Covering::new(vec![os], 7), Covering::new(vec![inside], 7));
         for desk in [&os, &inside] {
@@ -6960,6 +7631,8 @@ mod page_backend_tests {
             (8, 61, Some("the button \"Block\" covers")),
             (7, 61, Some("the dialog \"mail.example wants to\" covers")),
             (0, 61, Some("Popup covers")),
+            // It is not told to accessibility, but the page knows it.
+            (3, 60, Some("a picture covers")),
         ] {
             let (os, page, input, e) = browser_with_page(Arc::new(DenyAllGate));
             match top {
@@ -6967,6 +7640,9 @@ mod page_backend_tests {
                 own => os.shows(own),
             }
             page.shows(inside);
+            if why.is_some_and(|w| w.starts_with("a picture")) {
+                *page.in_the_way.lock().unwrap() = Some("a picture");
+            }
             e.observe().await.unwrap();
             let click = one(ExecMode::Drive, left_click("Compose"));
             let res = e.run_batch(click, None, None).await;
@@ -7039,7 +7715,10 @@ mod page_backend_tests {
                     second,
                 ],
             };
-            let (desk, input) = (Covering::new(vec![window], 7), Arc::default());
+            let (desk, input) = (
+                Covering::new(vec![window], 7),
+                Arc::<RecordingInput>::default(),
+            );
             desk.unseen.store(true, Ordering::SeqCst);
             let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
             let more = Action::Press {
@@ -7066,7 +7745,7 @@ mod page_backend_tests {
                     e.identity = 0;
                 }
             }
-            let (desk, input) = (Covering::new(parts, 7), Arc::default());
+            let (desk, input) = (Covering::new(parts, 7), Arc::<RecordingInput>::default());
             desk.tells.store(true, Ordering::SeqCst);
             desk.shows(on_top);
             let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
@@ -7257,8 +7936,108 @@ mod page_backend_tests {
         }
     }
 
-    /// Input for a desktop of which only a part is shared.
-    struct LeftHalf(RecordingInput);
+    /// A person takes the mouse while a step is looked up, or just before its
+    /// press, and gives it back. A button of a wizard, say, does something
+    /// else by then: what the step was judged by is read again.
+    #[tokio::test(start_paused = true)]
+    async fn what_a_person_changed_with_the_mouse_is_judged_again() {
+        use crate::gate::{Scripted, ScriptedGate};
+        for look in [0, 1] {
+            // The name it has then, and how often the person is asked.
+            for (name, then, asked) in [
+                ("Next", "Next", 0),
+                ("Next", "Delete account", 0),
+                ("Send", "Send", 1),
+                ("Send", "Discard draft", 1),
+            ] {
+                let mut parts = vec![browser_ax(7)];
+                parts[0].elements.push(el(20, Role::Button, name, Some(0)));
+                let (desk, input) = (Covering::new(parts, 7), Arc::<RecordingInput>::default());
+                desk.shows(20);
+                let gate = Arc::new(ScriptedGate::new([Scripted::Approve, Scripted::Approve]));
+                let e = engine_of(&desk, &input, gate.clone());
+                e.observe().await.unwrap();
+                let hand = Arc::downgrade(&e);
+                desk.at_look(look, move |_| {
+                    hand.upgrade().unwrap().yield_ctl.request_yield()
+                });
+                let (runner, click) = (e.clone(), one(ExecMode::Drive, left_click(name)));
+                let running =
+                    tokio::spawn(async move { runner.run_batch(click, None, None).await });
+                for _ in 0..100 {
+                    tokio::time::advance(Duration::from_millis(10)).await;
+                }
+                assert!(!running.is_finished() && pressed(&input).is_empty());
+                *desk.renamed.lock().unwrap() = Some((20, then));
+                e.yield_ctl.resume();
+                let res = running.await.unwrap();
+                let why = format!("look {look}, {name} to {then}: {:?}", res.status);
+                assert_eq!(res.is_completed(), name == then, "{why}");
+                assert_eq!(pressed(&input).is_empty(), name != then, "{why}");
+                assert_eq!(gate.requests().len(), asked, "{why}");
+            }
+        }
+    }
+
+    /// The same for what has no target: text goes to what has the focus.
+    #[tokio::test(start_paused = true)]
+    async fn text_goes_nowhere_else_after_a_person_had_the_mouse() {
+        for (then, goes) in [(20, true), (21, false)] {
+            let mut parts = vec![browser_ax(7)];
+            parts[0].elements.extend([
+                el(20, Role::TextField, "Name", Some(0)),
+                el(21, Role::SecureTextField, "Password", Some(0)),
+            ]);
+            let (desk, input) = (Covering::new(parts, 7), Arc::<RecordingInput>::default());
+            *desk.focus.lock().unwrap() = Some(20);
+            let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+            e.observe().await.unwrap();
+            e.yield_ctl.request_yield();
+            let step = Action::Type {
+                text: "Ada".into(),
+                clear_first: false,
+                target: None,
+            };
+            let (runner, step) = (e.clone(), one(ExecMode::Drive, step));
+            let running = tokio::spawn(async move { runner.run_batch(step, None, None).await });
+            for _ in 0..100 {
+                tokio::time::advance(Duration::from_millis(10)).await;
+            }
+            assert!(!running.is_finished() && input.posted().is_empty());
+            *desk.focus.lock().unwrap() = Some(then);
+            e.yield_ctl.resume();
+            let res = running.await.unwrap();
+            assert_eq!(res.is_completed(), goes, "{:?}", res.status);
+            assert_eq!(input.posted().is_empty(), !goes, "{:?}", res.status);
+        }
+    }
+
+    /// Only Drive mode takes the pointer, a tooltip over a target or not.
+    #[tokio::test(start_paused = true)]
+    async fn the_pointer_stays_where_it_is_but_in_drive_mode() {
+        for (mode, moves) in [
+            (ExecMode::DryRun, false),
+            (ExecMode::Background, false),
+            (ExecMode::Auto, false),
+            (ExecMode::Drive, true),
+        ] {
+            let (os, page, input, e) = browser_with_page(Arc::new(DenyAllGate));
+            os.shows(3);
+            page.shows(67);
+            e.observe().await.unwrap();
+            let press = Action::Press {
+                target: Target::label("Drafts"),
+            };
+            let res = e.run_batch(one(mode, press), None, None).await;
+            let moved = !input.posted().is_empty();
+            assert_eq!(moved, moves, "{mode:?}: {:?}", res.status);
+        }
+    }
+
+    /// Input for a desktop of which only a part is shared, and when the
+    /// pointer did something.
+    #[derive(Default)]
+    struct LeftHalf(RecordingInput, Mutex<Vec<Instant>>);
 
     impl PlatformInput for LeftHalf {
         fn post_key(&self, key: Key, down: bool, dest: KeyDest) -> PlatformResult<()> {
@@ -7269,6 +8048,7 @@ mod page_backend_tests {
         }
         fn post_mouse(&self, ev: crate::platform::MouseEvent) -> PlatformResult<()> {
             self.reaches(ev.at)?;
+            self.1.lock().unwrap().push(Instant::now());
             self.0.post_mouse(ev)
         }
         fn post_scroll(&self, at: Point, dx: i32, dy: i32) -> PlatformResult<()> {
@@ -7299,7 +8079,7 @@ mod page_backend_tests {
             }
             let desk = Covering::new(parts, 7);
             desk.shows(1);
-            let input = Arc::new(LeftHalf(RecordingInput::default()));
+            let input = Arc::new(LeftHalf::default());
             let e = Engine::new(EngineParts {
                 primary: desk,
                 primary_source: ElementSource::Ax,
@@ -7338,6 +8118,13 @@ mod page_backend_tests {
                     assert_eq!(kinds.last(), Some(&(Up(left), 1000.0)));
                     let on_the_way = |k: &&(_, f64)| k.0 == Drag(left) && k.1 < 1000.0;
                     assert!(kinds.iter().filter(on_the_way).count() > 4);
+                    // It moves a little there, and does not let go at once.
+                    let end = kinds.len() - 4;
+                    let there = kinds[end..].iter().map(|k| k.1);
+                    assert!(there.eq([1000.0, 999.0, 1000.0, 1000.0]), "{kinds:?}");
+                    let when = input.1.lock().unwrap();
+                    assert!(when[end + 3] - when[end] >= DROP_RESTS);
+                    assert!(when[end + 3] - when[end + 2] >= DROP_RESTS / 4);
                 }
             }
         }
@@ -8208,6 +8995,7 @@ mod page_backend_tests {
     /// An app where each question for the focus finds it on the next of
     /// `focus`, and in the end on the last. The field 1 is gone.
     struct Refocusing {
+        front: Mutex<AppContext>,
         focus: Mutex<std::collections::VecDeque<LiveElement>>,
         /// The window's default button.
         button: Option<LiveElement>,
@@ -8260,7 +9048,8 @@ mod page_backend_tests {
             Box::pin(async { Ok(None) })
         }
         fn frontmost(&self) -> PlatformFuture<'_, AppContext> {
-            Box::pin(async { Ok(app("Notes", 7)) })
+            let front = self.front.lock().unwrap().clone();
+            Box::pin(async { Ok(front) })
         }
     }
 
@@ -8326,6 +9115,7 @@ mod page_backend_tests {
             ..holder((9, Role::Button))
         });
         let desk = Arc::new(Refocusing {
+            front: Mutex::new(app("Notes", 7)),
             focus: Mutex::new(focus.into_iter().map(holder).collect()),
             button,
             done: Mutex::default(),
@@ -8475,8 +9265,8 @@ mod page_backend_tests {
         assert_eq!(desk.written(), [4, 4], "cleared, and written to");
     }
 
-    /// The app takes "select all" for its files, so that the Delete key takes
-    /// away only what was selected in the field.
+    /// The keys for "select all" do something else in this app, so that the
+    /// Delete key takes away only what was selected in the field.
     #[tokio::test(start_paused = true)]
     async fn a_field_that_keeps_its_text_is_emptied_another_way() {
         for (left, takes) in [(".txt", true), ("", true), (" ", true), (".txt", false)] {
@@ -8506,12 +9296,446 @@ mod page_backend_tests {
             let done = desk.done.lock().unwrap().clone();
             let emptied = if left == ".txt" { vec![empty] } else { vec![] };
             assert_eq!(done, emptied, "{left:?}");
-            let posted = input.posted().into_iter();
-            let typed = posted.filter_map(|p| match p {
-                Posted::Text(letter) => Some(letter),
+            let posted = input.posted();
+            let keys = posted.iter().filter_map(|p| match p {
+                Posted::Key { key, down, .. } => Some((*key, *down)),
+                _ => None,
+            });
+            // Command and A, a Mac's own way to say it, would open something
+            // of the desktop elsewhere.
+            let [ctrl, a] = [Key::Modifier(Modifier::Control), Key::Char('a')];
+            let all = [(ctrl, true), (a, true), (a, false), (ctrl, false)];
+            assert_eq!(keys.take(4).collect::<Vec<_>>(), all);
+            let typed = posted.iter().filter_map(|p| match p {
+                Posted::Text(letter) => Some(letter.as_str()),
                 _ => None,
             });
             assert_eq!(typed.collect::<String>(), "Summer.txt");
+        }
+    }
+
+    /// A keyboard as on Wayland, whose layout has no “é”: that letter would
+    /// be lost. It counts how often it was put back.
+    #[derive(Default)]
+    struct NoAccents(RecordingInput, AtomicU64);
+
+    impl PlatformInput for NoAccents {
+        fn post_key(&self, key: Key, down: bool, dest: KeyDest) -> PlatformResult<()> {
+            self.0.post_key(key, down, dest)
+        }
+        fn post_text(&self, text: &str, dest: KeyDest) -> PlatformResult<()> {
+            self.0.post_text(&text.replace('é', ""), dest)
+        }
+        fn post_mouse(&self, ev: crate::platform::MouseEvent) -> PlatformResult<()> {
+            self.0.post_mouse(ev)
+        }
+        fn post_scroll(&self, at: Point, dx: i32, dy: i32) -> PlatformResult<()> {
+            self.0.post_scroll(at, dx, dy)
+        }
+        fn cursor_position(&self) -> PlatformResult<Point> {
+            self.0.cursor_position()
+        }
+        fn types_exactly(&self) -> bool {
+            false
+        }
+        fn has_no_key_for(&self, text: &str) -> Option<char> {
+            text.chars().find(|c| *c == 'é')
+        }
+        fn put_back(&self) -> PlatformFuture<'_, ()> {
+            Box::pin(async {
+                // Whatever is held is let go before.
+                assert!(self.0.os_held_keys().is_empty());
+                self.1.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+    }
+
+    /// A keyboard with one spare key, for an app that is slow: it has to catch
+    /// up before the next letter without a key of its own. Its waits can be
+    /// made to end in another way.
+    #[derive(Default)]
+    struct OneSpare {
+        keys: RecordingInput,
+        behind: AtomicBool,
+        waits: AtomicU64,
+        hangs: AtomicBool,
+        stops: Mutex<Option<BatchCancel>>,
+    }
+
+    impl OneSpare {
+        fn press(&self, lacks: bool) -> PlatformResult<()> {
+            match lacks && self.behind.swap(lacks, Ordering::SeqCst) {
+                true => Err(PlatformError::Behind),
+                false => Ok(()),
+            }
+        }
+    }
+
+    impl PlatformInput for OneSpare {
+        fn post_key(&self, key: Key, down: bool, dest: KeyDest) -> PlatformResult<()> {
+            self.press(down && matches!(key, Key::Char(c) if !c.is_ascii()))?;
+            self.keys.post_key(key, down, dest)
+        }
+        fn post_text(&self, text: &str, dest: KeyDest) -> PlatformResult<()> {
+            self.press(!text.is_ascii())?;
+            self.keys.post_text(text, dest)
+        }
+        fn post_mouse(&self, ev: crate::platform::MouseEvent) -> PlatformResult<()> {
+            self.keys.post_mouse(ev)
+        }
+        fn post_scroll(&self, at: Point, dx: i32, dy: i32) -> PlatformResult<()> {
+            self.keys.post_scroll(at, dx, dy)
+        }
+        fn cursor_position(&self) -> PlatformResult<Point> {
+            self.keys.cursor_position()
+        }
+        fn caught_up(&self) -> PlatformFuture<'_, ()> {
+            Box::pin(async {
+                self.waits.fetch_add(1, Ordering::SeqCst);
+                // Nothing is held while it waits.
+                assert!(self.keys.os_held_keys().is_empty());
+                let stop = self.stops.lock().unwrap().take();
+                if let Some(stop) = stop {
+                    stop.cancel(AbortCause::ClientRequest);
+                    std::future::pending::<()>().await;
+                }
+                if self.hangs.load(Ordering::SeqCst) {
+                    return Err(PlatformError::Behind);
+                }
+                self.behind.store(false, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_app_that_is_behind_gets_time() {
+        let window = RawSnapshot {
+            source: ElementSource::Ax,
+            app: app("Notes", 7),
+            elements: vec![el(1, Role::Window, "Note", None)],
+        };
+        let desk = Covering::new(vec![window], 7);
+        let input = Arc::new(OneSpare::default());
+        let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+        let run = async |text: &str, stop: BatchCancel| {
+            input.behind.store(false, Ordering::SeqCst);
+            input.waits.store(0, Ordering::SeqCst);
+            let write = Action::Type {
+                text: text.into(),
+                clear_first: false,
+                target: None,
+            };
+            let ctrl = Modifiers::from_list(&[Modifier::Control]);
+            let combo = KeyCombo::new(ctrl, Key::Char('ö'));
+            let press = Action::Key {
+                combo,
+                target: None,
+            };
+            let mut batch = one(ExecMode::Drive, write);
+            batch.actions.push(press);
+            let res = e.run_batch_with(batch, None, None, stop).await;
+            let typed = input.keys.posted().into_iter().filter_map(|p| match p {
+                Posted::Text(t) => Some(t),
+                Posted::Key {
+                    key: Key::Char(c),
+                    down: true,
+                    ..
+                } => Some(format!("[{c}]")),
+                _ => None,
+            });
+            let typed = typed.collect::<String>();
+            input.keys.log.lock().unwrap().clear();
+            let error = match res.status {
+                BatchStatus::Completed => String::new(),
+                BatchStatus::Failed { error, .. } => error.to_string(),
+                other => format!("{other:?}"),
+            };
+            (typed, input.waits.load(Ordering::SeqCst), error)
+        };
+        let ends = |s: &str| s.to_string();
+        let typed = run("aübäc", BatchCancel::new()).await;
+        assert_eq!(typed, (ends("aübäc[ö]"), 2, ends("")));
+        // It does not come to it.
+        input.hangs.store(true, Ordering::SeqCst);
+        let typed = run("aübäc", BatchCancel::new()).await;
+        let slow = PlatformError::Behind.to_string();
+        assert_eq!((typed.0.as_str(), typed.1), ("aüb", 1));
+        assert!(typed.2.contains(&slow), "{typed:?}");
+        // A stop does not wait for it.
+        let stop = BatchCancel::new();
+        *input.stops.lock().unwrap() = Some(stop.clone());
+        let typed = run("aübäc", stop).await;
+        assert_eq!((typed.0.as_str(), typed.1), ("aüb", 1));
+        assert!(typed.2.contains("ClientRequest"), "{typed:?}");
+    }
+
+    /// What was changed on the keyboard for a batch does not stay so, however
+    /// it ends.
+    #[tokio::test(start_paused = true)]
+    async fn the_keyboard_is_put_back_after_each_batch() {
+        let window = RawSnapshot {
+            source: ElementSource::Ax,
+            app: app("Notes", 7),
+            elements: vec![el(1, Role::Window, "Note", None)],
+        };
+        let desk = Covering::new(vec![window], 7);
+        let input = Arc::new(NoAccents::default());
+        let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+        for (text, ends_well) in [("Cafe", true), ("Café", false)] {
+            let write = Action::Type {
+                text: text.into(),
+                clear_first: false,
+                target: None,
+            };
+            let res = e.run_batch(one(ExecMode::Drive, write), None, None).await;
+            assert_eq!(res.status == BatchStatus::Completed, ends_well, "{text}");
+        }
+        assert_eq!(input.1.load(Ordering::SeqCst), 2);
+    }
+
+    /// Text goes in another way where keys lose some of it. Where only keys
+    /// work, such a text is refused before anything is pressed.
+    #[tokio::test(start_paused = true)]
+    async fn no_letter_is_lost_without_a_word() {
+        let insert = |t: &str| ElementOp::InsertText(t.into());
+        let empty = ElementOp::SetValue(String::new());
+        let (line, lines) = (false, true);
+        // Whether the field takes text by itself, and what it is given then.
+        let cases = [
+            (line, true, "Café", vec![insert("Café")], ""),
+            (lines, true, "Café\r\nü\n", vec![insert("Café\nü")], "\n"),
+            (line, true, "a\né", vec![insert("a")], "refused"),
+            (line, false, "Café", vec![], "refused"),
+            (lines, false, "a\n\né", vec![], "refused"),
+            (line, false, "Cafe", vec![], "⌫Cafe"),
+        ];
+        for (many, takes, text, given, typed) in cases {
+            for mode in [ExecMode::Drive, ExecMode::Auto] {
+                let role = if many {
+                    Role::TextArea
+                } else {
+                    Role::TextField
+                };
+                let case = format!("{text:?} into a {role:?}, {mode:?}");
+                let window = RawSnapshot {
+                    source: ElementSource::Ax,
+                    app: app("Notes", 7),
+                    elements: vec![
+                        el(1, Role::Window, "Note", None),
+                        el(3, role, "Text", Some(0)),
+                    ],
+                };
+                let desk = Covering::new(vec![window], 7);
+                *desk.focus.lock().unwrap() = Some(3);
+                if !takes {
+                    let whole = insert(text.trim_end());
+                    let no = [empty.clone(), insert("a"), whole].map(|op| (3, op));
+                    desk.refuses.lock().unwrap().extend(no);
+                }
+                let input = Arc::new(NoAccents::default());
+                let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+                let write = Action::Type {
+                    text: text.into(),
+                    clear_first: true,
+                    target: None,
+                };
+                let res = e.run_batch(one(mode, write), None, None).await;
+                let case = format!("{case}: {:?}", res.status);
+                let letters = input.0.posted().into_iter().filter_map(|p| match p {
+                    Posted::Text(t) => Some(t),
+                    Posted::Key { key, down, .. } => match key {
+                        Key::Named(NamedKey::Return) if down => Some("\n".into()),
+                        Key::Named(NamedKey::Delete) if down => Some("⌫".into()),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+                let letters: String = letters.collect();
+                match (typed, &res.status) {
+                    ("refused", BatchStatus::Failed { error, .. }) => {
+                        assert!(error.to_string().contains("“é”"), "{case}");
+                        // What went in on its own stays.
+                        assert_eq!(letters, if takes { "\n" } else { "" }, "{case}");
+                    }
+                    (_, BatchStatus::Completed) => assert_eq!(letters, typed, "{case}"),
+                    _ => panic!("{case}"),
+                }
+                if takes {
+                    let done = desk.done.lock().unwrap();
+                    let ops = done.iter().map(|(_, op)| op.clone());
+                    let want = std::iter::once(empty.clone()).chain(given.clone());
+                    assert_eq!(ops.collect::<Vec<_>>(), want.collect::<Vec<_>>(), "{case}");
+                }
+            }
+        }
+    }
+
+    /// Esc twice while it is seen whether the keys emptied a field: from then
+    /// on, nothing is done to it any more.
+    #[tokio::test(start_paused = true)]
+    async fn after_a_stop_no_field_is_emptied() {
+        for stop in [false, true] {
+            let mut name = el(3, Role::TextField, "Name", Some(0));
+            name.value = Some("Report.odt".into());
+            let window = RawSnapshot {
+                source: ElementSource::Ax,
+                app: app("Files", 7),
+                elements: vec![el(1, Role::Window, "Rename", None), name],
+            };
+            let desk = Covering::new(vec![window], 7);
+            *desk.focus.lock().unwrap() = Some(3);
+            let input = Arc::new(RecordingInput::default());
+            let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+            let type_over = Action::Type {
+                text: "Ada".into(),
+                clear_first: true,
+                target: None,
+            };
+            let (runner, step) = (e.clone(), one(ExecMode::Drive, type_over));
+            let running = tokio::spawn(async move { runner.run_batch(step, None, None).await });
+            let cleared = |p: &Posted| {
+                matches!(p, Posted::Key { key, down: false, .. }
+                    if *key == Key::Named(NamedKey::Delete))
+            };
+            while !input.posted().iter().any(cleared) {
+                tokio::time::advance(Duration::from_millis(1)).await;
+            }
+            assert!(!running.is_finished());
+            if stop {
+                e.kill_switch().panic(AbortCause::DoubleEscape);
+            }
+            let res = running.await.unwrap();
+            let done = desk.done.lock().unwrap().clone();
+            let empty = vec![(3, ElementOp::SetValue(String::new()))];
+            assert_eq!(done, if stop { vec![] } else { empty }, "{:?}", res.status);
+            assert_eq!(res.is_completed(), !stop, "{:?}", res.status);
+        }
+    }
+
+    /// While a planner thinks, the box for a file's new name closes, and
+    /// Return would open the file. Or another app comes to the front.
+    #[tokio::test]
+    async fn the_first_keys_of_a_plan_go_where_its_planner_saw_them_go() {
+        let key = |combo: &str| Action::Key {
+            combo: combo.parse().unwrap(),
+            target: None,
+        };
+        let text = || Action::Type {
+            text: "Buy milk".into(),
+            clear_first: false,
+            target: None,
+        };
+        let name_box = || holder((2, Role::TextField));
+        let other = |id, role, label: &str, x| LiveElement {
+            label: label.into(),
+            frame: Rect::new(x, 0.0, 10.0, 10.0),
+            ..holder((id, role))
+        };
+        let folder = || other(3, Role::Row, "New folder", 0.0);
+        let chat = || app("Chat", 8);
+        let notes = || app("Notes", 7);
+        // What the planner saw, what there is now, and the error if any.
+        for (saw, now, front, plan, error) in [
+            (
+                Some(name_box()),
+                Some(name_box()),
+                notes(),
+                key("Return"),
+                "",
+            ),
+            (
+                Some(name_box()),
+                Some(folder()),
+                notes(),
+                key("Return"),
+                "shifted",
+            ),
+            (
+                Some(name_box()),
+                Some(folder()),
+                notes(),
+                key("shift+Tab"),
+                "shifted",
+            ),
+            (Some(folder()), Some(name_box()), notes(), text(), "shifted"),
+            // A shortcut is for the app.
+            (Some(name_box()), Some(folder()), notes(), key("ctrl+s"), ""),
+            (
+                Some(name_box()),
+                Some(name_box()),
+                chat(),
+                key("ctrl+s"),
+                "not_frontmost",
+            ),
+            (
+                Some(name_box()),
+                Some(name_box()),
+                chat(),
+                text(),
+                "not_frontmost",
+            ),
+            // The app made the field anew, or it has another name now.
+            (
+                Some(name_box()),
+                Some(other(9, Role::TextField, "text_field", 40.0)),
+                notes(),
+                text(),
+                "",
+            ),
+            (
+                Some(name_box()),
+                Some(other(2, Role::TextField, "Trip", 40.0)),
+                notes(),
+                key("Return"),
+                "",
+            ),
+            (
+                Some(name_box()),
+                Some(other(9, Role::TextField, "Search", 40.0)),
+                notes(),
+                text(),
+                "shifted",
+            ),
+            // Nobody knows.
+            (None, Some(folder()), notes(), key("Return"), ""),
+            (Some(name_box()), None, notes(), key("Return"), ""),
+        ] {
+            let (e, desk, input) = refocusing(vec![], None);
+            desk.focus.lock().unwrap().extend(saw.clone());
+            let seen = e.keys_go_to().await;
+            assert!(seen.is_some());
+            *desk.focus.lock().unwrap() = now.clone().into_iter().collect();
+            *desk.front.lock().unwrap() = front.clone();
+            let case = format!("{saw:?} -> {now:?} in {}: {plan:?}", front.name);
+            let run = async |plan: Vec<Action>, seen| {
+                let (tx, rx) = mpsc::channel(4);
+                for a in plan {
+                    tx.try_send(a).unwrap();
+                }
+                drop(tx);
+                let abort = BatchCancel::new();
+                let id = "plan".into();
+                e.run_planned(id, ExecMode::Background, rx, seen, None, abort)
+                    .await
+                    .status
+            };
+            let sent = || input.posted().len() + desk.done.lock().unwrap().len();
+            match run(vec![plan.clone()], seen.clone()).await {
+                BatchStatus::Completed => assert_eq!(error, "", "{case}"),
+                BatchStatus::Diverged { step: 0, error: e } => {
+                    assert_eq!((e.kind(), sent()), (error, 0), "{case}: {e}");
+                }
+                other => panic!("{case}: {other:?}"),
+            }
+            // Its later steps are for wherever the first one led, and who
+            // plans on no screen means whatever there is.
+            let wait = Action::Observe {};
+            for (steps, seen) in [(vec![wait, plan.clone()], seen), (vec![plan], None)] {
+                let status = run(steps, seen).await;
+                assert_eq!(status, BatchStatus::Completed, "{case}");
+            }
         }
     }
 

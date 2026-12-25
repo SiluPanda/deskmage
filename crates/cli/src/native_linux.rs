@@ -13,7 +13,9 @@
 //!
 //! There is no menu bar: after Esc Esc or a yield to the user's mouse,
 //! the pill says so, and a click on it (the user's own, never synthetic
-//! input's) resumes. A browser joins only if the user opts in (`--cdp`).
+//! input's) resumes. A run that ends by itself (`deskmage task`,
+//! `deskmage run`) stays ended after Esc Esc. A browser joins only if the
+//! user opts in (`--cdp`).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -44,6 +46,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 pub use crate::session::{BrowserChoice, HushSlot, WorkFuture};
+use crate::session::{PAUSED, go_on, stopped_text};
 
 #[derive(Clone)]
 pub struct NativeOptions {
@@ -53,7 +56,8 @@ pub struct NativeOptions {
     pub browser: Option<BrowserChoice>,
     /// Observe and act only in this process (tests; "work in this app").
     pub scope_pid: Option<i32>,
-    /// The pill's resume control (macOS: the menu bar and command bar).
+    /// It stays for more than one run: after Esc Esc, a click on the pill
+    /// lets it act again (macOS: the menu bar and the command bar, too).
     pub shell: bool,
     /// Started as an app (macOS only): no effect here.
     pub app: bool,
@@ -316,7 +320,7 @@ async fn session<T>(opts: NativeOptions, work: Work<T>) -> Result<T, String> {
         firewall: Firewall::default(),
         config: EngineConfig {
             screen,
-            paused_text: paused_text(opts.shell),
+            paused_text: PAUSED.into(),
             ..Default::default()
         },
     });
@@ -350,40 +354,34 @@ async fn session<T>(opts: NativeOptions, work: Work<T>) -> Result<T, String> {
             let _ = signal_tx.send(s.clone());
         })
         .map_err(|e| format!("the kill switch could not be armed: {e}"))?;
-    if let (Some(o), true) = (&overlay, opts.shell) {
+    let stays = opts.shell;
+    if let Some(o) = &overlay {
         // Weak: the overlay keeps its handlers, and the engine its overlay.
         let (e, ov) = (Arc::downgrade(&engine), Arc::downgrade(o));
         o.on_resume(move || {
-            let (Some(e), Some(ov)) = (e.upgrade(), ov.upgrade()) else {
-                return;
-            };
-            if e.kill_switch().is_latched() {
-                e.kill_switch().rearm();
+            if let (Some(e), Some(ov)) = (e.upgrade(), ov.upgrade())
+                && go_on(&e, stays)
+            {
+                pill(ov.as_ref(), PillMode::Idle, "");
             }
-            e.yield_control().resume();
-            pill(ov.as_ref(), PillMode::Idle, "");
         });
     }
-    let shown = overlay.clone();
-    let resumes = opts.shell;
+    let (shown, e) = (overlay.clone(), engine.clone());
     let watcher = tokio::spawn(async move {
         while let Some(s) = signals.recv().await {
-            let Some(o) = &shown else { continue };
-            let how = if resumes {
-                " Click here to resume."
-            } else {
-                ""
-            };
-            match s {
+            match (s, &shown) {
                 // One Esc only silences speech.
-                SovereigntySignal::Hush => {}
-                SovereigntySignal::Abort(_) => pill(
-                    o.as_ref(),
-                    PillMode::Stopped,
-                    &format!("Stopped by Esc Esc.{how}"),
-                ),
-                SovereigntySignal::Yield => {
-                    pill(o.as_ref(), PillMode::Paused, &paused_text(resumes))
+                (SovereigntySignal::Hush, _) | (SovereigntySignal::Abort(_), None) => {}
+                (SovereigntySignal::Abort(_), Some(o)) => {
+                    pill(o.as_ref(), PillMode::Stopped, stopped_text(stays));
+                }
+                (SovereigntySignal::Yield, Some(o)) => {
+                    pill(o.as_ref(), PillMode::Paused, PAUSED);
+                }
+                // Nothing shows that could be clicked to go on.
+                (SovereigntySignal::Yield, None) => {
+                    e.kill_switch().cancel_current(AbortCause::UserTookControl);
+                    e.yield_control().resume();
                 }
             }
         }
@@ -405,16 +403,6 @@ async fn session<T>(opts: NativeOptions, work: Work<T>) -> Result<T, String> {
     // Nothing the work started outlives it.
     engine.kill_switch().cancel_current(AbortCause::Shutdown);
     out
-}
-
-/// What the pill says while the user has the mouse.
-fn paused_text(resumes: bool) -> String {
-    let how = if resumes {
-        " Click here to resume."
-    } else {
-        ""
-    };
-    format!("You took the mouse, so I let go.{how}")
 }
 
 /// No overlay: what would be shown goes nowhere, and no card can be.

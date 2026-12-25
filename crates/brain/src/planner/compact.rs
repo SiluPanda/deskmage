@@ -584,11 +584,11 @@ fn reason<'a>(a: &Action, e: &'a StepError) -> &'a str {
         StepError::Token(_)
         | StepError::Shifted(_)
         | StepError::ChangedDuringConfirmation
+        | StepError::NotFrontmost { .. }
         | StepError::Platform(PlatformError::ElementGone) => "the screen changed",
         StepError::Disabled => "it is disabled",
-        StepError::Timeout { .. } | StepError::Platform(PlatformError::Timeout(_)) => {
-            "it timed out"
-        }
+        StepError::Timeout { .. }
+        | StepError::Platform(PlatformError::Timeout(_) | PlatformError::Behind) => "it timed out",
         _ => "it did not work",
     }
 }

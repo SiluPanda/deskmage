@@ -3,8 +3,9 @@
 //! kill switch).
 //!
 //! Keysyms are layout-independent: Latin-1 characters are their own code
-//! point, every other character is `0x0100_0000 + code point`. The
-//! modifier deskmage calls Command is Super (the Windows key) here; Fn
+//! point, every other character is `0x0100_0000 + code point`. Many have an
+//! older keysym too, and layouts use that one ([`crate::layout::keysyms`]).
+//! The modifier deskmage calls Command is Super (the Windows key) here; Fn
 //! never reaches the OS.
 
 use deskmage_core::keys::{Key, Modifier, NamedKey};
@@ -24,6 +25,8 @@ pub mod keysym {
     pub const PAGE_DOWN: u32 = 0xff56;
     pub const END: u32 = 0xff57;
     pub const F1: u32 = 0xffbe;
+    /// AltGr, where a layout has one.
+    pub const LEVEL3_SHIFT: u32 = 0xfe03;
     pub const SHIFT_L: u32 = 0xffe1;
     pub const CONTROL_L: u32 = 0xffe3;
     pub const ALT_L: u32 = 0xffe9;

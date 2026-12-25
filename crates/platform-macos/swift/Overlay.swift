@@ -14,6 +14,7 @@
 //   that both lack deskmage's synthetic tag, on an armed card (armed a
 //   short dwell after it appears, so a click already in flight cannot
 //   approve it). The agent's own clicks can never approve its actions.
+//   A paused or stopped pill takes a click on the same terms: go on.
 
 import AppKit
 import Carbon.HIToolbox
@@ -86,6 +87,8 @@ private let guards = Locked<[CGRect]>([])
 /// The review card's Continue / Cancel buttons (CG space) and its window.
 /// The review card's buttons and window, in global CG coordinates.
 private let cardButtons = Locked<(rects: [CGRect], window: Int, frame: CGRect)>(([], 0, .zero))
+/// The pill's window and where it is, in the same (tests click it).
+private let pillAt = Locked<(window: Int, frame: CGRect)>((0, .zero))
 private let statusPresent = Locked(false)
 /// The main screen's canvas window (tests screenshot what was drawn).
 private let canvasWindow = Locked(0)
@@ -579,8 +582,38 @@ final class KeyablePanel: NSPanel {
 
 // MARK: - Mode pill
 
+/// What the pill is drawn on. While deskmage is paused or stopped, a click
+/// on it means: go on.
+@MainActor final class PillView: NSView {
+    /// Since when it takes clicks: one already on its way when it appears
+    /// does not count.
+    var takesClicks: CFTimeInterval?
+    private var downValid = false
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    /// All of it is the target, never its label.
+    override func hitTest(_ p: NSPoint) -> NSView? { frame.contains(p) ? self : nil }
+
+    private func acceptsPhysical(_ e: NSEvent) -> Bool {
+        guard let since = takesClicks, CACurrentMediaTime() - since >= ReviewCard.dwell, let cg = e.cgEvent
+        else { return false }
+        return cg.getIntegerValueField(.eventSourceUserData) != odSyntheticTag
+    }
+
+    override func mouseDown(with e: NSEvent) { downValid = acceptsPhysical(e) }
+
+    override func mouseUp(with e: NSEvent) {
+        let inside = bounds.contains(convert(e.locationInWindow, from: nil))
+        let valid = downValid && inside && acceptsPhysical(e)
+        downValid = false
+        if valid { notify(.menuResume) }
+    }
+}
+
 @MainActor final class Pill {
     let panel: NSPanel
+    private let view: PillView
     let dot = CALayer()
     let label = NSTextField(wrappingLabelWithString: "")
     let background = CALayer()
@@ -602,7 +635,8 @@ final class KeyablePanel: NSPanel {
         panel.ignoresMouseEvents = true
         panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 2)
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        let v = NSView(frame: panel.contentRect(forFrameRect: panel.frame))
+        let v = PillView(frame: panel.contentRect(forFrameRect: panel.frame))
+        view = v
         v.wantsLayer = true
         background.backgroundColor = NSColor(white: 0.08, alpha: 0.86).cgColor
         background.cornerRadius = 16
@@ -641,6 +675,10 @@ final class KeyablePanel: NSPanel {
     /// Everything else stays until the next.
     func show(mode: String, text: String) {
         shown += 1
+        let waits = mode == "paused" || mode == "stopped"
+        panel.ignoresMouseEvents = !waits
+        view.takesClicks = waits ? view.takesClicks ?? CACurrentMediaTime() : nil
+        pillAt.with { $0 = (0, .zero) }
         if mode == "idle" && text.isEmpty {
             panel.orderOut(nil)
             return
@@ -653,6 +691,7 @@ final class KeyablePanel: NSPanel {
                 x: screen.frame.midX - size.width / 2, y: top - size.height, width: size.width,
                 height: size.height), display: false)
         panel.orderFrontRegardless()
+        pillAt.with { $0 = (panel.windowNumber, toCG(panel.frame)) }
         if mode == "idle" { leave(shown, after: Self.readingTime(text)) }
     }
 
@@ -1319,13 +1358,17 @@ public func od_overlay_test_shortcut(_ down: Bool) {
     }
 }
 
-/// Test support: click the review card's Continue (0) or Cancel (1) button
-/// with real CGEvents posted to this process, with or without deskmage's
-/// synthetic tag. False if no card is shown.
+/// Test support: click the review card's Continue (0) or Cancel (1) button,
+/// or the pill (2), with real CGEvents posted to this process, with or
+/// without deskmage's synthetic tag. False if it is not shown.
 @_cdecl("od_overlay_test_click")
 public func od_overlay_test_click(_ which: Int32, _ tagged: Bool) -> Bool {
-    let (rects, window, frame) = cardButtons.with { $0 }
-    guard rects.count == 2, which == 0 || which == 1 else { return false }
+    var (rects, window, frame) = cardButtons.with { $0 }
+    if which == 2 {
+        (window, frame) = pillAt.with { $0 }
+        rects = window == 0 ? [] : [.zero, .zero, frame]
+    }
+    guard rects.indices.contains(Int(which)) else { return false }
     let r = rects[Int(which)]
     let p = CGPoint(x: r.midX, y: r.midY)
     let local = CGPoint(x: p.x - frame.minX, y: p.y - frame.minY)

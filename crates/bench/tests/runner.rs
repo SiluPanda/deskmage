@@ -7,7 +7,9 @@
 use std::sync::{Arc, Mutex};
 
 use deskmage_bench::rig::{Rig, RigExtras};
-use deskmage_bench::sim::{ID_DELETE, ID_NEW_NOTE, SimConfig, SimLog, TERM_PID};
+use deskmage_bench::sim::{
+    ID_BODY, ID_DELETE, ID_NEW_NOTE, ID_SEARCH, SimConfig, SimLog, TERM_PID,
+};
 use deskmage_core::action::{
     Action, Batch, Condition, ElementQuerySpec, ExecMode, MouseButton, PointSpec, Target,
 };
@@ -908,8 +910,8 @@ async fn a_stop_beats_a_simultaneous_approval() {
     }
 }
 
-/// GTK 4 focuses nothing when it is asked. A text field is clicked there,
-/// and nothing else is: a click would press it.
+/// GTK 4 focuses nothing when it is asked. A text field is clicked there, if
+/// it has not got the focus, and nothing else is: a click would press it.
 #[tokio::test(start_paused = true)]
 async fn keys_for_a_field_that_takes_no_focus_follow_a_click_into_it() {
     let sim = SimConfig {
@@ -929,6 +931,7 @@ async fn keys_for_a_field_that_takes_no_focus_follow_a_click_into_it() {
     for mode in [ExecMode::Auto, ExecMode::Drive] {
         let mut r = Rig::new(sim.clone(), EngineConfig::default(), Arc::new(DenyAllGate));
         r.start_frames();
+        r.sim.set_focus(ID_BODY);
         r.engine.observe().await.unwrap();
         let res = r
             .engine
@@ -949,17 +952,16 @@ async fn keys_for_a_field_that_takes_no_focus_follow_a_click_into_it() {
     // In the background the pointer is the user's.
     let mut r = Rig::new(sim, EngineConfig::default(), Arc::new(DenyAllGate));
     r.start_frames();
-    r.engine.observe().await.unwrap();
-    let res = r
-        .engine
-        .run_batch(
-            batch(ExecMode::Background, vec![typed("Search")]),
-            None,
-            None,
-        )
-        .await;
-    assert!(matches!(res.status, BatchStatus::Failed { .. }), "{res:?}");
-    assert_eq!(clicks(&r), 0);
+    for (focus, status) in [(ID_BODY, "failed"), (ID_SEARCH, "completed")] {
+        r.sim.set_focus(focus);
+        r.engine.observe().await.unwrap();
+        let todo = batch(ExecMode::Background, vec![typed("Search")]);
+        let res = r.engine.run_batch(todo, None, None).await;
+        let told = serde_json::to_value(&res.status).unwrap();
+        assert_eq!(told["status"], status, "{res:?}");
+        assert_eq!(clicks(&r), 0);
+    }
+    assert_eq!(r.sim.query(), "Groceries");
 }
 
 /// Where a desktop does not tell where its windows are (Wayland), the place
@@ -1032,6 +1034,7 @@ async fn nothing_is_clicked_where_windows_have_no_known_place() {
     for (step, modes, why) in steps {
         for &mode in modes {
             let r = Rig::new(deaf.clone(), EngineConfig::default(), Arc::new(DenyAllGate));
+            r.sim.set_focus(ID_BODY);
             r.engine.observe().await.unwrap();
             let todo = batch(mode, vec![step.clone()]);
             let res = r.engine.run_batch(todo, None, None).await;
@@ -1499,6 +1502,62 @@ async fn unmet_expect_diverges_and_unmet_wait_for_fails() {
         "{:?}",
         w.status
     );
+}
+
+/// One window goes, and the next is yet to come: what is waited for may be
+/// in that one.
+#[tokio::test(start_paused = true)]
+async fn a_wait_goes_on_while_no_window_is_in_front() {
+    let r = rig();
+    let started = Instant::now();
+    let wait = |any| Action::WaitFor {
+        any,
+        all: vec![],
+        timeout_ms: 1000,
+    };
+    let there = || batch(ExecMode::Background, vec![wait(vec![exists("Share")])]);
+    r.sim.set_front(0);
+    let (res, ()) = tokio::join!(r.engine.run_batch(there(), None, None), async {
+        let later = started + std::time::Duration::from_millis(200);
+        tokio::time::sleep_until(later).await;
+        r.sim.set_front(deskmage_bench::sim::NOTES_PID);
+    });
+    assert!(res.is_completed(), "{:?}", res.status);
+    let took = started.elapsed().as_millis();
+    assert!((200..400).contains(&took), "{took} ms");
+
+    // None comes, and that is what it says. Without that, what is not there
+    // is not taken for gone. A window that comes without it is no reason.
+    let gone = Condition::ElementGone(ElementQuerySpec {
+        label: Some("Nope".into()),
+        role: None,
+        exact: true,
+    });
+    let none = "not found: no window is active";
+    for (any, comes, why) in [
+        (vec![exists("Share")], false, none),
+        (vec![gone], false, none),
+        (vec![exists("Nope")], true, "timed out after 1000 ms"),
+    ] {
+        r.sim.set_front(0);
+        let started = Instant::now();
+        let batch = batch(ExecMode::Background, vec![wait(any)]);
+        let run = r.engine.run_batch(batch, None, None);
+        let (res, ()) = tokio::join!(run, async {
+            let later = started + std::time::Duration::from_millis(200);
+            tokio::time::sleep_until(later).await;
+            if comes {
+                r.sim.set_front(deskmage_bench::sim::NOTES_PID);
+            }
+        });
+        assert!(started.elapsed().as_millis() >= 1000);
+        match res.status {
+            BatchStatus::Failed { error, .. } => {
+                assert!(error.to_string().ends_with(why), "{error}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

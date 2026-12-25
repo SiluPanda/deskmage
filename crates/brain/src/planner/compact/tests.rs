@@ -112,8 +112,9 @@ fn the_model_is_told_what_a_field_takes() {
     let takes = "this box takes a number from 0 to 23";
     let mut t = Translator::new(None, &[]);
     let set = parse_step(r#"set 100 "" = "7:30""#).unwrap();
+    let set = t.action(set).unwrap();
     let step = |failed| Did::Step {
-        action: Box::new(t.action(set).unwrap()),
+        action: Box::new(set.clone()),
         failed: Some(failed),
         idle: false,
     };
@@ -122,6 +123,9 @@ fn the_model_is_told_what_a_field_takes() {
     ))));
     let want = format!(r#"set "" = "7:30" -> failed: {takes}"#);
     assert_eq!(told.as_deref(), Some(&*want));
+    let slow = did_line(&step(StepError::Platform(PlatformError::Behind)));
+    let want = r#"set "" = "7:30" -> failed: it timed out"#;
+    assert_eq!(slow.as_deref(), Some(want));
 }
 
 #[test]

@@ -227,7 +227,7 @@ until a human re-arms the daemon.
 | `press` | `target`: semantic activation (AXPress / DOM click), no pointer movement. In `auto` and `drive`, an element that cannot be pressed is clicked instead, and the step report says `click`. A row in a list is selected |
 | `focus` | `target` |
 | `set_value` | `target`, `value`. A slider takes a number or a share of its range (`"40"`, `"50%"`), a check box `on` or `off` (macOS) |
-| `type` | `text`, *`clear_first`*, *`target`* (default: the focused element) |
+| `type` | `text`, *`clear_first`*, *`target`* (default: the focused element). In `drive` it is typed with keys, otherwise it goes into the field through accessibility where the app offers that. On Wayland it does so in `drive` too: keys type there only what the keyboard layout has. Where only keys work, a text with a letter that has no key is refused before anything is typed |
 | `key` | `combo` (`"Return"`, `"cmd+shift+t"`, …), *`target`*. Outside `drive`, a key for a browser tab over DevTools goes to that tab as a trusted key event, never OS input, even when the tab is headless or behind other tabs. So do the newlines in `type`. The browser's own shortcuts (new tab, close tab, address bar) use OS input |
 | `scroll` | *`target`*, *`dx`*, *`dy`*: points, as in the DOM: `dy > 0` scrolls down (towards the end), `dx > 0` scrolls right |
 | `drag` | `from`, `to`, *`modifiers`*, *`duration_ms`* (default 300) |
@@ -354,7 +354,7 @@ no frames are arriving. They never wait out the timeout.
 | `confirm_pending` | `request_id`, `step`, `summary`, `reason`: a Red step is waiting for the human |
 | `confirm_resolved` | `request_id`, `approved` |
 | `yielded` | `step`: while the agent had the pointer (`drive`, or such a step in `auto`) the human moved or clicked the physical mouse, so the agent let go of the pointer and paused |
-| `resumed` | `step`: the human left the pointer alone and the agent continued |
+| `resumed` | `step`: the human said to go on (a click on the pill, or Resume in the menu bar on macOS), and the agent continued |
 
 A **step report** has these fields:
 

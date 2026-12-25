@@ -29,6 +29,11 @@
   <sub>Real apps on Ubuntu 24.04, in real time. Our local model does the thinking, on a server's processor and without a graphics card. The last request would delete a file, so it waits for a click.</sub>
 </p>
 
+**New in 0.2: a small model of our own.** A 48 MB add-on teaches Google's Gemma 4 E2B to use a
+computer, offline and without a graphics card. With it, the model finishes 95% of the tasks in our
+simulator, up from 5%, and 25 of 30 everyday requests in real Linux apps.
+[The numbers, and what it gets wrong](docs/MODEL.md).
+
 ## Install
 
 ```sh
@@ -112,7 +117,8 @@ in the instructions to a model:
 - **You always win.** Esc twice stops everything and lets go of every key. Your mouse is yours
   the moment you move it.
 - **It checks its aim.** If the button, or what is next to it, changed since the agent looked,
-  the step is refused and not guessed.
+  the step is refused and not guessed. So is a click that would land on something else, like a
+  message that has just popped up over the button.
 
 [docs/SAFETY.md](docs/SAFETY.md) has the whole list. Each promise has tests that fail if it
 breaks.
@@ -162,7 +168,7 @@ alternatives.
 | | |
 |---|---|
 | **macOS** (14 or later, Apple silicon) | Tested on a real Mac. In Apple's own apps on macOS 15, 26 and 27, our model got [11 of 11 everyday requests](docs/MODEL.md#how-well-it-works) right. |
-| **Linux** | Works with real GTK apps on X11, under GNOME too, on a virtual screen. KDE, Wayland and Qt apps are untried. |
+| **Linux** | Works with GNOME's own apps and Chrome, on X11 and on Wayland (Ubuntu 24.04), on virtual screens. On Wayland it needs GNOME to click. KDE is untried. |
 | **Windows** | Works with Notepad, Calculator, File Explorer and a browser on Windows Server 2025, on a virtual screen. Windows 10 and 11 are untried. |
 
 If you try one of the untried ones, please

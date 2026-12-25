@@ -32,7 +32,7 @@ use deskmage_core::playbook::{
     Args, Drift, Playbook, PlaybookStore, Recorder, Replay, ReplayOutcome, replay, slug_of,
 };
 use deskmage_core::runner::{
-    BatchCancel, BatchEvent, BatchResult, BatchStatus, Engine, StepOutcome, StepReport,
+    BatchCancel, BatchEvent, BatchResult, BatchStatus, Engine, KeysGoTo, StepOutcome, StepReport,
 };
 use deskmage_core::snapshot::{AppContext, Role, Snapshot, diff};
 use deskmage_core::sovereignty::AbortCause;
@@ -43,6 +43,7 @@ use crate::advisor::{
     AdviceRequest, Advisor, Escalate, Escalation, EscalationPolicy, Signal, Stuck,
 };
 use crate::live::Attachment;
+use crate::planner::compact::OS;
 use crate::planner::{
     Did, Part, PlanRequest, PlanTurn, Planner, Reply, StopReason, TaskView, Turn, TurnError, Usage,
     prompt, stream_plan,
@@ -625,7 +626,7 @@ impl<'a> Task<'a> {
                 idle: false,
             }));
         }
-        let mut pending = format!("Task: {request}\n");
+        let mut pending = format!("Task: {request}\nSystem: {OS}\n");
         // A model cannot know what day "tomorrow" is.
         let today = self.engine.today().await;
         if let Some(d) = &today {
@@ -640,7 +641,7 @@ impl<'a> Task<'a> {
                 return TaskOutcome::Stopped { cause };
             }
             let look = self.look(screen.take(), planner.sees());
-            let (now, jpeg) = match self.unless_stopped(look).await {
+            let (now, keys, jpeg) = match self.unless_stopped(look).await {
                 Ok(look) => look,
                 Err(cause) => return TaskOutcome::Stopped { cause },
             };
@@ -682,7 +683,7 @@ impl<'a> Task<'a> {
             };
             self.tell(Progress::Planning { turn });
             let turn_started = Instant::now();
-            let ran = self.planner_turn(planner, &req, turn).await;
+            let ran = self.planner_turn(planner, &req, turn, keys).await;
             did.extend(ran.notes.iter().cloned().map(Did::Said));
             let mut tr = TurnReport {
                 turn,
@@ -1040,17 +1041,18 @@ impl<'a> Task<'a> {
         }
     }
 
-    /// The screen now: a snapshot (`fresh`, if one was just taken) and,
-    /// with `picture`, a masked screenshot.
+    /// The screen now: a snapshot (`fresh`, if one was just taken), where
+    /// keys go and, with `picture`, a masked screenshot.
     async fn look(
         &self,
         fresh: Option<Arc<Snapshot>>,
         picture: bool,
-    ) -> (Option<Arc<Snapshot>>, Option<Vec<u8>>) {
+    ) -> (Option<Arc<Snapshot>>, Option<KeysGoTo>, Option<Vec<u8>>) {
         let screen = match fresh {
             Some(s) => Some(s),
             None => self.engine.observe().await.ok(),
         };
+        let keys = self.engine.keys_go_to().await;
         let jpeg = match self.config.screenshots.filter(|_| picture) {
             Some(o) => match self
                 .engine
@@ -1067,13 +1069,20 @@ impl<'a> Task<'a> {
             },
             None => None,
         };
-        (screen, jpeg)
+        (screen, keys, jpeg)
     }
 
     /// One planner turn: the plan streams into a batch, each action
     /// running as it arrives. A batch that stops early stops the planner
-    /// too, and so does the task's stop.
-    async fn planner_turn(&self, planner: &dyn Planner, req: &PlanRequest, turn: u32) -> Ran {
+    /// too, and so does the task's stop. `keys`: where they went on the
+    /// screen that the planner is shown.
+    async fn planner_turn(
+        &self,
+        planner: &dyn Planner,
+        req: &PlanRequest,
+        turn: u32,
+        keys: Option<KeysGoTo>,
+    ) -> Ran {
         let (tx, mut rx) = mpsc::channel::<Action>(MAX_BATCH_LEN);
         let mut notes = Vec::new();
         let progress = self.progress.clone();
@@ -1083,11 +1092,11 @@ impl<'a> Task<'a> {
             // none.
             let first = rx.recv().await?;
             let (run_tx, run_rx) = mpsc::channel::<Action>(MAX_BATCH_LEN);
-            let batch = self.engine.run_stream_with(
+            let batch = self.engine.run_planned(
                 format!("task-{turn}"),
                 mode,
                 run_rx,
-                None,
+                keys,
                 self.events.clone(),
                 self.stop.batch_cancel(),
             );

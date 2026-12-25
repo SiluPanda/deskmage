@@ -36,6 +36,8 @@ pub enum OverlayEvent {
     /// Text submitted from the command bar.
     Command(String),
     MenuPause,
+    /// Resume in the menu, or a physical click on the pill while it says
+    /// that deskmage is paused or stopped.
     MenuResume,
     /// "Stop Now" from the menu-bar item.
     MenuStop,
@@ -237,6 +239,12 @@ pub fn quit() {
 #[doc(hidden)]
 pub fn test_click_review(continue_: bool, tagged: bool) -> bool {
     ffi::overlay_test_click(if continue_ { 0 } else { 1 }, tagged)
+}
+
+/// Test support: the same on the pill. False if it is not shown.
+#[doc(hidden)]
+pub fn test_click_pill(tagged: bool) -> bool {
+    ffi::overlay_test_click(2, tagged)
 }
 
 /// Test support: the main screen's canvas window (0 before the overlay runs).

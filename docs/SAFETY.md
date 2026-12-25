@@ -15,7 +15,8 @@ breaks.
   - the URL;
   - the button that a key would press: Return in a dialog or a form whose default button
     says "Send" counts as sending. On Linux and Windows, Alt and a letter press a button
-    too, and which one cannot be told, so that always asks;
+    too, and which one cannot be told, so that always asks. The Delete key asks unless it
+    takes away text: in a list it deletes files, messages or appointments;
   - for terminals, the command line a Return would execute.
 - **Red steps need a human.** They wait for approval through the daemon's own
   confirmation gate.
@@ -45,7 +46,15 @@ breaks.
   are asked about it only on the screen it was planned on.
 - **Text goes to the field it was judged for.** If the focus moves just before the keys,
   the step is judged again. Words are never typed into a button, where a space would press
-  it.
+  it. The first keys of a plan go to the field and the app that had the keyboard when the
+  planner looked, or nowhere.
+- **Your hand comes first, and changes what was judged.** If you use the mouse while a step
+  waits, everything it was judged by is read again. If that is different, the step is not
+  carried out, and asks you again where it has to.
+- **A click lands on its target or nowhere.** Just before the mouse button goes down,
+  deskmage asks what would get a click at that place. If that is another control, a
+  tooltip, a window that stays on top or a message of the desktop, it waits a moment for
+  that to go. If it does not go, the step fails and says what covers the target.
 - **No clicking from memory.** deskmage never clicks a coordinate it remembered.
 
 **Privacy**
@@ -68,7 +77,8 @@ breaks.
   benchmark measures p90 38 µs against the 5 ms gate. Input then stays fused until a
   human re-arms deskmage.
 - **The human always wins the mouse.** Moving the physical mouse while the agent is
-  driving makes it let go and pause.
+  driving makes it let go and pause, until you click the note that says so at the top of
+  the screen. deskmage's own clicks never count there.
 - **The human always wins the conversation.** Speaking over the agent silences it and
   stops its running actions, so you can steer. A single Esc silences it on the event
   tap's own thread, before anything else hears of the key.

@@ -1,62 +1,63 @@
 //! Synthetic input on X11 through the XTEST extension.
 //!
-//! Keys are found in the server's keyboard map by keysym (shifted keysyms
-//! with Shift around them). A character no key produces (`€` on a US
-//! map) is typed by mapping it onto a spare keycode for the one press,
-//! then mapping that keycode back to nothing, as xdotool does. The map is
-//! read again when the server says it changed. While a layout other than
-//! the first is active (an XKB group), the map's character columns are
-//! not that layout's, so every character goes through the spare keycode:
-//! what is typed is what was meant, whatever the layout.
+//! A letter is typed as a person would: with the key that has it in the
+//! layout in use, and with Shift or AltGr held if the layout wants that
+//! ([`Layouts::stroke`]). One without a key there (`ü` on a US keyboard, `a`
+//! while a Russian layout is on) is put on a spare key, one that has nothing
+//! on it. An app gets the number of a key, and looks up what is on it only
+//! when it comes to that press. So a spare key keeps its letter until the app
+//! has said that it has read everything ([`X11::ask`]); a letter that is
+//! taken off at once is lost. When all of them wait for that, the next letter
+//! is refused with [`PlatformError::Behind`], for the caller to wait.
 //!
 //! X11 delivers keys to the focused window. Keys for a process go out
 //! only while that process owns the active window (`_NET_ACTIVE_WINDOW`'s
 //! `_NET_WM_PID`), or holds the keyboard with an open menu; otherwise they
 //! are refused, never typed elsewhere ([`super::keys_allowed`]).
 
-use std::sync::Mutex;
+use std::os::fd::AsRawFd as _;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use deskmage_core::action::MouseButton;
 use deskmage_core::geometry::Point;
 use deskmage_core::keys::{Key, Modifiers};
 use deskmage_core::platform::{
-    KeyDest, MouseEvent, MouseEventKind, PlatformError, PlatformInput, PlatformResult,
-    RawEventHandler, StreamHandle, TooltipHere,
+    KeyDest, MouseEvent, MouseEventKind, PlatformError, PlatformFuture, PlatformInput,
+    PlatformResult, RawEventHandler, StreamHandle, TooltipHere,
 };
 use x11rb::connection::Connection as _;
-use x11rb::protocol::xkb::ConnectionExt as _;
-use x11rb::protocol::xproto::{self, AtomEnum, ConnectionExt as _};
+use x11rb::protocol::Event;
+use x11rb::protocol::xkb::{ConnectionExt as _, EventType, ID, MapPart, SelectEventsAux};
+use x11rb::protocol::xproto::{
+    self, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, EventMask, ModMask, PropMode,
+};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
 
-use crate::keys::{char_keysym, key_keysym, keysym, wheel_clicks};
+use crate::keys::{char_keysym, key_keysym, wheel_clicks};
+use crate::layout::{self, Layouts, Stroke};
 use crate::windows::coord;
 
-/// The keycode producing `keysym` in a keyboard map (`per` keysyms a
-/// keycode, from `min`), and whether Shift is needed. Unshifted wins.
-pub fn keycode_for(map: &[u32], per: u8, min: u8, sym: u32) -> Option<(u8, bool)> {
-    let per = usize::from(per.max(1));
-    for (col, shift) in [(0, false), (1, true)] {
-        for (i, syms) in map.chunks(per).enumerate() {
-            if syms.get(col) == Some(&sym) {
-                return u8::try_from(usize::from(min) + i).ok().map(|k| (k, shift));
-            }
-        }
-    }
-    None
-}
+/// How long an app has to say that it has read what was typed, while more
+/// waits to be typed: GNOME takes one for dead after as long.
+const READ_WITHIN: Duration = Duration::from_secs(5);
 
-/// A keycode with no keysyms at all, to borrow for unmapped characters
-/// (the highest, which no layout uses), other than those in `taken`.
-pub fn spare_keycode(map: &[u32], per: u8, min: u8, taken: &[u8]) -> Option<u8> {
-    let per = usize::from(per.max(1));
-    map.chunks(per)
-        .enumerate()
-        .rev()
-        .filter(|(_, syms)| syms.iter().all(|s| *s == 0))
-        .filter_map(|(i, _)| u8::try_from(usize::from(min) + i).ok())
-        .find(|kc| !taken.contains(kc))
-}
+/// The same, when only the spare keys wait to be emptied.
+const EMPTIED_WITHIN: Duration = Duration::from_secs(1);
+
+/// How long one gets that cannot say so.
+const READ_UNTOLD: Duration = Duration::from_millis(100);
+
+/// On the root window: the spare keys that were given a letter, each with
+/// what it types. A run that ends before some app has read them leaves them
+/// there, and the next one knows them by this: those that are still so.
+const LENT: &str = "_DESKMAGE_KEYS";
+
+/// What an app says wakes the wait for it, unless a thread that waits for a
+/// reply of the server has taken it in. So the wait looks this often.
+const LOOK_AGAIN: Duration = Duration::from_millis(20);
 
 /// How many keycodes a server's range holds. The core protocol keeps
 /// keycodes within 8..=255, so the count fits the request's byte; a server
@@ -70,13 +71,65 @@ pub fn keycode_count(min: u8, max: u8) -> PlatformResult<u8> {
     Ok(max - min + 1)
 }
 
-/// A spare keycode lent to a keysym while its key is down.
+/// A spare key that has a letter for now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Borrowed {
-    sym: u32,
+struct Lent {
     keycode: u8,
-    /// Presses not yet released.
-    held: u32,
+    /// What it types by itself.
+    plain: u32,
+}
+
+/// The last press of a spare key in a window that has yet to come to it.
+#[derive(Clone, Copy, Debug)]
+struct Unread {
+    window: xproto::Window,
+    keycode: u8,
+    /// The last question that was asked before.
+    after: u32,
+    /// Nobody waits for it any more.
+    late: bool,
+}
+
+/// A window was asked whether it is alive. When it answers, it has read all
+/// that was typed before.
+#[derive(Clone, Copy, Debug)]
+struct Question {
+    window: xproto::Window,
+    number: u32,
+    /// It does not know the question. By then it has read everything.
+    until: Option<Instant>,
+}
+
+/// What a spare key gets for `key`: a small letter and its capital, as the
+/// layouts do it, or the same with Shift as without.
+fn pair(key: Key) -> PlatformResult<[u32; 2]> {
+    let one = |mut all: Vec<char>| all.pop().filter(|_| all.is_empty());
+    if let Key::Char(c) = key
+        && let Some(small) = one(c.to_lowercase().collect())
+        && let Some(capital) = one(c.to_uppercase().collect())
+    {
+        return Ok([char_keysym(small), char_keysym(capital)]);
+    }
+    Ok([sym_of(key)?; 2])
+}
+
+/// `key` in an error.
+fn called(key: Key) -> String {
+    match key {
+        Key::Char(c) => format!("“{c}”"),
+        other => format!("{other:?}"),
+    }
+}
+
+/// How the keyboard is at the moment.
+#[derive(Clone, Copy, Debug, Default)]
+struct Now {
+    /// Which of its layouts is in use.
+    layout: usize,
+    /// The modifiers that are on, and those of them that stay on by
+    /// themselves (Caps Lock).
+    held: u16,
+    locked: u16,
 }
 
 /// The X11 button of a mouse button.
@@ -105,23 +158,23 @@ fn x_err(e: impl std::fmt::Display) -> PlatformError {
     PlatformError::Backend(format!("X11: {e}"))
 }
 
-/// A character keysym, whose key depends on the layout (function keys and
-/// modifiers, `0xff00..=0xffff`, are the same in every layout).
-pub fn is_char_keysym(sym: u32) -> bool {
-    !(0xff00..=0xffff).contains(&sym)
-}
-
 struct X11 {
     conn: RustConnection,
     root: xproto::Window,
-    min: u8,
-    per: u8,
-    map: Vec<u32>,
-    /// Keys borrowed for keysyms the map lacks, until released. Kept
-    /// apart from the map: borrowing changes it, and the server's notice
-    /// of that makes it be read again.
-    borrowed: Vec<Borrowed>,
     xkb: bool,
+    layouts: Layouts,
+    /// They have changed since they were read.
+    changed: bool,
+    /// The keys that are down, each with the keysym it was pressed for.
+    down: Vec<(u32, Stroke)>,
+    /// From the one that was not used for the longest time.
+    lent: Vec<Lent>,
+    unread: Vec<Unread>,
+    /// Those without an answer, and the number of the last one.
+    questions: Vec<Question>,
+    asked: u32,
+    /// How many wait for answers.
+    waiting: usize,
 }
 
 impl X11 {
@@ -143,61 +196,140 @@ impl X11 {
             .ok()
             .and_then(|c| c.reply().ok())
             .is_some_and(|r| r.supported);
+        if xkb {
+            // From here on, the server says that the keyboard has changed
+            // only to who asks for it in this way.
+            let changes = EventType::MAP_NOTIFY | EventType::NEW_KEYBOARD_NOTIFY;
+            let keys = MapPart::KEY_TYPES | MapPart::KEY_SYMS | MapPart::MODIFIER_MAP;
+            let (core, none) = (ID::USE_CORE_KBD.into(), EventType::from(0u16));
+            conn.xkb_select_events(core, none, changes, keys, keys, &SelectEventsAux::new())
+                .map_err(x_err)?
+                .check()
+                .map_err(x_err)?;
+        }
         let root = conn.setup().roots[screen].root;
+        // No other client of the server counts from here.
+        let asked = conn.setup().resource_id_base;
         let mut x = X11 {
             conn,
             root,
-            min: 0,
-            per: 1,
-            map: Vec::new(),
-            borrowed: Vec::new(),
             xkb,
+            layouts: Layouts::default(),
+            changed: true,
+            down: Vec::new(),
+            lent: Vec::new(),
+            unread: Vec::new(),
+            questions: Vec::new(),
+            asked,
+            waiting: 0,
         };
-        x.reload()?;
+        x.lent = x.left_behind()?;
+        x.refresh()?;
         Ok(x)
     }
 
-    fn reload(&mut self) -> PlatformResult<()> {
-        let (min, max) = (self.conn.setup().min_keycode, self.conn.setup().max_keycode);
-        let count = keycode_count(min, max)?;
-        let reply = self
+    /// The letters that an earlier run has left on spare keys.
+    fn left_behind(&self) -> PlatformResult<Vec<Lent>> {
+        let list = self
             .conn
-            .get_keyboard_mapping(min, count)
+            .get_property(
+                false,
+                self.root,
+                self.atom(LENT)?,
+                AtomEnum::CARDINAL,
+                0,
+                512,
+            )
             .map_err(x_err)?
             .reply()
             .map_err(x_err)?;
-        self.min = min;
-        self.per = reply.keysyms_per_keycode;
-        self.map = reply.keysyms;
+        let list: Vec<u32> = list.value32().into_iter().flatten().collect();
+        let (left, _) = list.as_chunks::<2>();
+        let lent = |[keycode, plain]: &[u32; 2]| {
+            let keycode = u8::try_from(*keycode).ok()?;
+            Some(Lent {
+                keycode,
+                plain: *plain,
+            })
+        };
+        Ok(left.iter().filter_map(lent).collect())
+    }
+
+    /// For the next run, should this one end too early.
+    fn write_down(&self) -> PlatformResult<()> {
+        let list = self.lent.iter();
+        let list: Vec<_> = list.flat_map(|l| [u32::from(l.keycode), l.plain]).collect();
+        let (name, kind) = (self.atom(LENT)?, AtomEnum::CARDINAL);
+        self.conn
+            .change_property32(PropMode::REPLACE, self.root, name, kind, &list)
+            .map_err(x_err)?;
         Ok(())
     }
 
-    /// Read the keyboard map again if the server says it changed.
-    fn refresh(&mut self) -> PlatformResult<()> {
-        let mut changed = false;
+    fn read_layouts(&self) -> PlatformResult<Layouts> {
+        if self.xkb
+            && let Some(there) = Layouts::of(&self.conn)
+        {
+            return Ok(there);
+        }
+        let (min, max) = (self.conn.setup().min_keycode, self.conn.setup().max_keycode);
+        let count = keycode_count(min, max)?;
+        let map = self.conn.get_keyboard_mapping(min, count);
+        let map = map.map_err(x_err)?.reply().map_err(x_err)?;
+        Ok(Layouts::plain(min, map.keysyms_per_keycode, &map.keysyms))
+    }
+
+    /// Take in what the server has to say.
+    fn listen(&mut self) -> PlatformResult<()> {
         while let Some(e) = self.conn.poll_for_event().map_err(x_err)? {
-            if let x11rb::protocol::Event::MappingNotify(m) = e
-                && m.request == xproto::Mapping::KEYBOARD
-            {
-                changed = true;
+            match e {
+                Event::MappingNotify(m) if m.request == xproto::Mapping::KEYBOARD => {
+                    self.changed = true;
+                }
+                Event::XkbMapNotify(_) | Event::XkbNewKeyboardNotify(_) => self.changed = true,
+                Event::ClientMessage(m) if m.window == self.root => {
+                    let [_, number, ..] = m.data.as_data32();
+                    self.answered(|q| q.number == number);
+                }
+                _ => {}
             }
         }
-        if changed {
-            self.reload()?;
+        let now = Instant::now();
+        self.answered(|q| q.until.is_some_and(|t| t <= now));
+        Ok(())
+    }
+
+    fn answered(&mut self, is: impl Fn(&Question) -> bool) {
+        let read = |u: &Unread, q: &Question| u.window == q.window && u.after < q.number;
+        let answered = self.questions.extract_if(.., |q| is(q));
+        for q in answered {
+            self.unread.retain(|u| !read(u, &q));
+        }
+    }
+
+    /// Read the layouts again if the server says that they changed.
+    fn refresh(&mut self) -> PlatformResult<()> {
+        self.listen()?;
+        if self.changed {
+            self.layouts = self.read_layouts()?;
+            self.changed = false;
+            // Another keyboard may have come, with keys of its own.
+            let there = |l: &Lent| self.layouts.plainly(l.keycode) == Some(l.plain);
+            self.lent.retain(there);
         }
         Ok(())
     }
 
-    /// The active layout (XKB group); 0, the first, without XKB.
-    fn group(&self) -> u8 {
-        if !self.xkb {
-            return 0;
-        }
-        self.conn
-            .xkb_get_state(x11rb::protocol::xkb::ID::USE_CORE_KBD.into())
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .map_or(0, |r| u8::from(r.group))
+    fn now(&self) -> Now {
+        let state = self.xkb.then(|| {
+            let asked = self.conn.xkb_get_state(ID::USE_CORE_KBD.into()).ok()?;
+            asked.reply().ok()
+        });
+        state.flatten().map_or(Now::default(), |s| Now {
+            layout: usize::from(u8::from(s.group)),
+            held: s.mods.into(),
+            locked: s.locked_mods.into(),
+        })
     }
 
     fn fake(&self, kind: u8, detail: u8, x: i16, y: i16) -> PlatformResult<()> {
@@ -217,110 +349,235 @@ impl X11 {
             .map_err(x_err)
     }
 
-    /// The key for `sym` in layout `group`: the map's columns are the
-    /// first layout's, so characters in another have no key there.
-    fn keycode(&self, sym: u32, group: u8) -> Option<(u8, bool)> {
-        if group != 0 && is_char_keysym(sym) {
-            return None;
+    fn press(&self, stroke: &Stroke) -> PlatformResult<()> {
+        for key in stroke.with.iter().chain([&stroke.keycode]) {
+            self.fake(xproto::KEY_PRESS_EVENT, *key, 0, 0)?;
         }
-        keycode_for(&self.map, self.per, self.min, sym)
+        Ok(())
     }
 
-    /// Lend a spare key to `sym`.
-    fn borrow(&mut self, sym: u32) -> PlatformResult<u8> {
-        let taken: Vec<u8> = self.borrowed.iter().map(|b| b.keycode).collect();
-        let spare = spare_keycode(&self.map, self.per, self.min, &taken).ok_or_else(|| {
-            PlatformError::Unsupported(format!(
-                "the keyboard map has no key for keysym {sym:#x} and no spare key to borrow"
-            ))
-        })?;
-        let syms = vec![sym; usize::from(self.per)];
+    fn release(&self, stroke: &Stroke) -> PlatformResult<()> {
+        for key in [&stroke.keycode]
+            .into_iter()
+            .chain(stroke.with.iter().rev())
+        {
+            self.fake(xproto::KEY_RELEASE_EVENT, *key, 0, 0)?;
+        }
+        Ok(())
+    }
+
+    /// The key of `layout` for what goes by `syms`: one that is lent, or one
+    /// of the layout's own.
+    fn key(&self, syms: &[u32], layout: usize, locked: u16, lent: bool) -> Option<Stroke> {
+        let is_lent = |k: u8| self.lent.iter().any(|l| l.keycode == k);
+        let meant = |k: u8| is_lent(k) == lent;
+        let there = |sym: &u32| self.layouts.stroke(layout, *sym, locked, meant);
+        syms.iter().find_map(there)
+    }
+
+    /// Type `c`, whatever layout is in use and whether Caps Lock is on (sent
+    /// with the next round trip).
+    fn type_char(&mut self, c: char, now: Now) -> PlatformResult<()> {
+        let syms: Vec<u32> = layout::keysyms(c).collect();
+        let stroke = match self.key(&syms, now.layout, now.locked, false) {
+            Some(own) => own,
+            None => self.lend(Key::Char(c), now)?,
+        };
+        self.press(&stroke)?;
+        self.release(&stroke)
+    }
+
+    /// Press `key`, until [`Self::up`]. With Control or Alt held it is the one
+    /// that a person would press for a shortcut: while a Russian layout is on,
+    /// that is still the key with the Latin letter. With Shift as well, GTK 4
+    /// does not find the shortcut in this way, but on a spare key it does.
+    /// The desktop's own (with Super) are only on the ordinary keys.
+    fn down(&mut self, key: Key) -> PlatformResult<()> {
+        let name = sym_of(key)?;
+        let syms = match key {
+            Key::Char(c) => layout::keysyms(c).collect(),
+            _ => vec![name],
+        };
+        // Caps Lock does to a single key what it does to a person's.
+        let now = Now {
+            locked: 0,
+            ..self.now()
+        };
+        let held = |mods: ModMask| now.held & u16::from(mods) != 0;
+        let of_app = held(ModMask::CONTROL | ModMask::M1) && !held(ModMask::SHIFT);
+        let others = 0..match of_app || held(ModMask::M4) {
+            true => self.layouts.count(),
+            false => 0,
+        };
+        let mut layouts = std::iter::once(now.layout).chain(others);
+        let own = layouts.find_map(|l| self.key(&syms, l, 0, false));
+        let stroke = match own {
+            Some(own) => own,
+            None => self.lend(key, now)?,
+        };
+        self.press(&stroke)?;
+        self.down.push((name, stroke));
+        Ok(())
+    }
+
+    /// Release what was pressed for `key`: that very one, whatever has become
+    /// of the layout.
+    fn up(&mut self, key: Key) -> PlatformResult<()> {
+        let name = sym_of(key)?;
+        if let Some(i) = self.down.iter().rposition(|(s, _)| *s == name) {
+            self.release(&self.down[i].1)?;
+            self.down.remove(i);
+        }
+        Ok(())
+    }
+
+    /// The spare key for a letter that has none: the one that it is on
+    /// already, or one with nothing on it, or the one whose letter was not
+    /// used for the longest time.
+    ///
+    /// An app looks up what is on a key when it comes to the press. A letter
+    /// that is still to be read stays where it is.
+    fn lend(&mut self, key: Key, now: Now) -> PlatformResult<Stroke> {
+        let sym = [sym_of(key)?];
+        let mut stroke = self.key(&sym, now.layout, now.locked, true);
+        if stroke.is_none() {
+            let taken = |k: &u8| self.lent.iter().any(|l| l.keycode == *k);
+            let free = self.layouts.spare().find(|k| !taken(k));
+            let keycode = free.map_or_else(|| self.take_back(key), Ok)?;
+            let letters = pair(key)?;
+            let plain = letters[0];
+            self.lent.push(Lent { keycode, plain });
+            self.write_down()?;
+            self.put(letters, keycode)?;
+            // The server says what is on it now, and what gives which.
+            self.refresh()?;
+            stroke = self.key(&sym, now.layout, now.locked, true);
+        }
+        let of = |s: &Stroke| self.lent.iter().position(|l| l.keycode == s.keycode);
+        let Some((stroke, i)) = stroke.and_then(|s| of(&s).map(|i| (s, i))) else {
+            return Err(PlatformError::Backend(format!(
+                "X11: {} has no key, and none would take it",
+                called(key)
+            )));
+        };
+        let last = self.lent.remove(i);
+        self.lent.push(last);
+        let press = Unread {
+            window: self.active_window()?.unwrap_or(x11rb::NONE),
+            keycode: stroke.keycode,
+            after: self.asked,
+            late: false,
+        };
+        let same = |u: &Unread| (u.window, u.keycode) == (press.window, press.keycode);
+        self.unread.retain(|u| !same(u));
+        self.unread.push(press);
+        Ok(stroke)
+    }
+
+    fn is_down(&self, l: &Lent) -> bool {
+        self.down.iter().any(|(_, s)| s.keycode == l.keycode)
+    }
+
+    /// Neither down nor still to be read by some app.
+    fn is_done(&self, l: &Lent) -> bool {
+        !self.is_down(l) && self.unread.iter().all(|u| u.keycode != l.keycode)
+    }
+
+    fn has_done_one(&self) -> bool {
+        self.lent.is_empty() || self.lent.iter().any(|l| self.is_done(l))
+    }
+
+    /// Take the letter off a spare key, for `key`: there is no other left.
+    fn take_back(&mut self, key: Key) -> PlatformResult<u8> {
+        if self.lent.iter().all(|l| self.is_down(l)) {
+            return Err(PlatformError::Unsupported(format!(
+                "the keyboard has no key for {}, and no spare one",
+                called(key)
+            )));
+        }
+        let oldest = self.lent.iter().position(|l| self.is_done(l));
+        let oldest = oldest.ok_or(PlatformError::Behind)?;
+        Ok(self.lent.remove(oldest).keycode)
+    }
+
+    /// Put these on a key, without and with Shift, in each layout.
+    fn put(&mut self, [plain, shifted]: [u32; 2], keycode: u8) -> PlatformResult<()> {
         self.conn
-            .change_keyboard_mapping(1, spare, self.per, &syms)
+            .change_keyboard_mapping(1, keycode, 4, &[plain, shifted, plain, shifted])
             .map_err(x_err)?;
-        self.sync()?;
-        self.borrowed.push(Borrowed {
-            sym,
-            keycode: spare,
-            held: 1,
-        });
-        Ok(spare)
+        self.changed = true;
+        self.sync()
     }
 
-    /// Release `sym`'s borrowed key, giving it back once no press of it
-    /// is left; false if `sym` has none.
-    fn release_borrowed(&mut self, sym: u32) -> PlatformResult<bool> {
-        let Some(i) = self.borrowed.iter().position(|b| b.sym == sym) else {
-            return Ok(false);
-        };
-        let b = &mut self.borrowed[i];
-        b.held = b.held.saturating_sub(1);
-        let (keycode, done) = (b.keycode, b.held == 0);
-        self.fake(xproto::KEY_RELEASE_EVENT, keycode, 0, 0)?;
-        if done {
-            self.borrowed.remove(i);
-            self.sync()?;
-            let syms = vec![0u32; usize::from(self.per)];
-            self.conn
-                .change_keyboard_mapping(1, keycode, self.per, &syms)
-                .map_err(x_err)?;
-            self.sync()?;
-        }
-        Ok(true)
-    }
-
-    /// Press or release the key for `sym` in layout `group` (sent with
-    /// the next round trip).
-    fn key(&mut self, sym: u32, down: bool, group: u8) -> PlatformResult<()> {
-        let kind = if down {
-            xproto::KEY_PRESS_EVENT
-        } else {
-            xproto::KEY_RELEASE_EVENT
-        };
-        // A borrowed key first: once lent, the map (read again after the
-        // server's notice) shows `sym` on it as if it were the layout's.
-        if !down && self.release_borrowed(sym)? {
+    /// Ask each window that has something to read whether it is alive, as
+    /// window managers do to find apps that hang (`_NET_WM_PING`). Toolkits
+    /// come to that after the keys before it. Only one that says it knows the
+    /// question is asked: xterm takes it for "close".
+    fn ask(&mut self) -> PlatformResult<()> {
+        let mut windows: Vec<_> = self.unread.iter().map(|u| u.window).collect();
+        windows.retain(|w| self.questions.iter().all(|q| q.window != *w));
+        if windows.is_empty() {
             return Ok(());
         }
-        if down && let Some(b) = self.borrowed.iter_mut().find(|b| b.sym == sym) {
-            b.held += 1;
-            let keycode = b.keycode;
-            return self.fake(kind, keycode, 0, 0);
-        }
-        match self.keycode(sym, group) {
-            Some((kc, shift)) => {
-                let shift_kc = if shift {
-                    self.keycode(keysym::SHIFT_L, group).map(|s| s.0)
-                } else {
-                    None
-                };
-                if down {
-                    if let Some(s) = shift_kc {
-                        self.fake(xproto::KEY_PRESS_EVENT, s, 0, 0)?;
-                    }
-                    self.fake(kind, kc, 0, 0)?;
-                } else {
-                    self.fake(kind, kc, 0, 0)?;
-                    if let Some(s) = shift_kc {
-                        self.fake(xproto::KEY_RELEASE_EVENT, s, 0, 0)?;
-                    }
-                }
-                Ok(())
+        windows.sort_unstable();
+        windows.dedup();
+        let (protocols, ping) = (self.atom("WM_PROTOCOLS")?, self.atom("_NET_WM_PING")?);
+        for window in windows {
+            let knows = self
+                .conn
+                .get_property(false, window, protocols, AtomEnum::ATOM, 0, 64)
+                .map_err(x_err)?
+                .reply()
+                .is_ok_and(|p| p.value32().is_some_and(|mut v| v.any(|a| a == ping)));
+            self.asked = self.asked.wrapping_add(1);
+            let number = self.asked;
+            if knows {
+                let question = [ping, number, window, 0, 0];
+                let ask = xproto::ClientMessageEvent::new(32, window, protocols, question);
+                self.conn
+                    .send_event(false, window, EventMask::NO_EVENT, ask)
+                    .map_err(x_err)?;
             }
-            None if down => {
-                // Pressed now, released (and given back) by the matching up.
-                let spare = self.borrow(sym)?;
-                self.fake(kind, spare, 0, 0)
-            }
-            // Not down: nothing to release.
-            None => Ok(()),
+            let until = (!knows).then(|| Instant::now() + READ_UNTOLD);
+            self.questions.push(Question {
+                window,
+                number,
+                until,
+            });
         }
+        self.sync()
     }
 
-    fn type_char(&mut self, c: char, group: u8) -> PlatformResult<()> {
-        let sym = char_keysym(c);
-        self.key(sym, true, group)?;
-        self.key(sym, false, group)
+    /// Answers go to the root window, and are heard while someone waits. Most
+    /// apps send them to those who hear of its children, Qt to those who hear
+    /// of the window itself.
+    fn hear_answers(&mut self, waits: bool) -> PlatformResult<()> {
+        let before = self.waiting;
+        self.waiting = if waits { before + 1 } else { before - 1 };
+        let events = match (before, self.waiting) {
+            (0, _) => {
+                // Nobody heard the answers to older ones.
+                self.questions.clear();
+                EventMask::SUBSTRUCTURE_NOTIFY | EventMask::STRUCTURE_NOTIFY
+            }
+            (_, 0) => EventMask::NO_EVENT,
+            _ => return Ok(()),
+        };
+        let events = ChangeWindowAttributesAux::new().event_mask(events);
+        self.conn
+            .change_window_attributes(self.root, &events)
+            .map_err(x_err)?;
+        Ok(())
+    }
+
+    /// Take the letters off the spare keys that are done with.
+    fn empty_spare(&mut self) -> PlatformResult<()> {
+        let (go, stay): (Vec<Lent>, Vec<Lent>) = self.lent.iter().partition(|l| self.is_done(l));
+        self.lent = stay;
+        for l in go {
+            self.put([0, 0], l.keycode)?;
+        }
+        Ok(())
     }
 
     fn atom(&self, name: &str) -> PlatformResult<u32> {
@@ -382,8 +639,8 @@ impl X11 {
         ))
     }
 
-    /// The process owning the active window (EWMH).
-    fn active_pid(&self) -> PlatformResult<Option<i32>> {
+    /// The active window (EWMH).
+    fn active_window(&self) -> PlatformResult<Option<u32>> {
         let active = self.atom("_NET_ACTIVE_WINDOW")?;
         let window = self
             .conn
@@ -393,10 +650,12 @@ impl X11 {
             .map_err(x_err)?
             .value32()
             .and_then(|mut v| v.next());
-        match window.filter(|w| *w != 0) {
-            Some(window) => self.owner(window),
-            None => Ok(None),
-        }
+        Ok(window.filter(|w| *w != x11rb::NONE))
+    }
+
+    /// The process owning it.
+    fn active_pid(&self) -> PlatformResult<Option<i32>> {
+        self.active_window()?.map_or(Ok(None), |w| self.owner(w))
     }
 
     /// The process that says it owns `window`.
@@ -460,9 +719,75 @@ impl X11 {
     }
 }
 
+/// The keysym that `key` goes by.
+fn sym_of(key: Key) -> PlatformResult<u32> {
+    let none = || PlatformError::unsupported(format!("{key:?} has no X11 key"));
+    key_keysym(key).ok_or_else(none)
+}
+
+fn lock(x: &Mutex<X11>) -> MutexGuard<'_, X11> {
+    x.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Wait until the apps have read `enough` of what was typed with spare keys.
+/// The keyboard is free meanwhile: the kill switch lets go of keys at once.
+/// False: not within that time.
+fn wait_read(
+    x: &Mutex<X11>,
+    within: Duration,
+    enough: impl Fn(&X11) -> bool,
+) -> PlatformResult<bool> {
+    let end = Instant::now() + within;
+    let io = |e: std::io::Error| x_err(e);
+    let mut poll = mio::Poll::new().map_err(io)?;
+    let mut ready = mio::Events::with_capacity(4);
+    let fd = lock(x).conn.stream().as_raw_fd();
+    let mut stream = mio::unix::SourceFd(&fd);
+    let reads = mio::Interest::READABLE;
+    let registered = poll.registry().register(&mut stream, mio::Token(0), reads);
+    registered.map_err(io)?;
+    lock(x).hear_answers(true)?;
+    let mut wait = || {
+        loop {
+            let next = {
+                let mut x = lock(x);
+                x.ask()?;
+                x.listen()?;
+                if enough(&x) {
+                    return Ok(true);
+                }
+                x.questions.iter().filter_map(|q| q.until).min()
+            };
+            let now = Instant::now();
+            if now >= end {
+                return Ok(false);
+            }
+            let until = next.map_or(end, |t| t.min(end));
+            let wait = until.saturating_duration_since(now).min(LOOK_AGAIN);
+            match poll.poll(&mut ready, Some(wait)) {
+                Err(e) if e.kind() != std::io::ErrorKind::Interrupted => return Err(io(e)),
+                _ => {}
+            }
+        }
+    };
+    let read = wait();
+    lock(x).hear_answers(false)?;
+    read
+}
+
+/// Empty the spare keys, once they are read. Those of an app that does not
+/// come to them in time keep their letters, until it does or the next run.
+fn give_back(x: &Mutex<X11>) -> PlatformResult<()> {
+    let waits = lock(x).unread.iter().any(|u| !u.late);
+    if waits && !wait_read(x, EMPTIED_WITHIN, |x| x.unread.is_empty())? {
+        lock(x).unread.iter_mut().for_each(|u| u.late = true);
+    }
+    lock(x).empty_spare()
+}
+
 /// Synthetic keyboard and pointer input on an X11 display.
 pub struct X11Input {
-    x: Mutex<X11>,
+    x: Arc<Mutex<X11>>,
     /// Only ever this process (tests, "work in this app").
     scope: Option<i32>,
 }
@@ -475,10 +800,16 @@ impl std::fmt::Debug for X11Input {
     }
 }
 
+impl Drop for X11Input {
+    fn drop(&mut self) {
+        let _ = give_back(&self.x);
+    }
+}
+
 impl X11Input {
     pub fn new(scope: Option<i32>) -> PlatformResult<Self> {
         Ok(X11Input {
-            x: Mutex::new(X11::connect()?),
+            x: Arc::new(Mutex::new(X11::connect()?)),
             scope,
         })
     }
@@ -486,13 +817,13 @@ impl X11Input {
     /// Over a connection already made (tests: the fake display).
     pub fn over(conn: RustConnection, screen: usize, scope: Option<i32>) -> PlatformResult<Self> {
         Ok(X11Input {
-            x: Mutex::new(X11::over(conn, screen)?),
+            x: Arc::new(Mutex::new(X11::over(conn, screen)?)),
             scope,
         })
     }
 
-    fn x(&self) -> std::sync::MutexGuard<'_, X11> {
-        self.x.lock().unwrap_or_else(|e| e.into_inner())
+    fn x(&self) -> MutexGuard<'_, X11> {
+        lock(&self.x)
     }
 
     fn check_keys(&self, x: &X11, dest: KeyDest) -> PlatformResult<()> {
@@ -500,10 +831,15 @@ impl X11Input {
     }
 
     fn modifiers(&self, x: &mut X11, mods: Modifiers, down: bool) -> PlatformResult<()> {
-        for sym in super::modifier_keysyms(mods, down) {
-            x.key(sym, down, 0)?;
+        let keys = || {
+            mods.iter()
+                .map(Key::Modifier)
+                .filter(|k| sym_of(*k).is_ok())
+        };
+        match down {
+            true => keys().try_for_each(|k| x.down(k)),
+            false => keys().rev().try_for_each(|k| x.up(k)),
         }
-        Ok(())
     }
 }
 
@@ -511,11 +847,12 @@ impl PlatformInput for X11Input {
     fn post_key(&self, key: Key, down: bool, dest: KeyDest) -> PlatformResult<()> {
         let mut x = self.x();
         super::key_event_allowed(down, dest, self.scope, |p| x.goes_to(p))?;
-        let sym = key_keysym(key)
-            .ok_or_else(|| PlatformError::unsupported(format!("{key:?} has no X11 key")))?;
-        x.refresh()?;
-        let group = x.group();
-        x.key(sym, down, group)?;
+        if down {
+            x.refresh()?;
+            x.down(key)?;
+        } else {
+            x.up(key)?;
+        }
         x.sync()
     }
 
@@ -523,16 +860,39 @@ impl PlatformInput for X11Input {
         let mut x = self.x();
         self.check_keys(&x, dest)?;
         x.refresh()?;
-        let group = x.group();
+        let now = x.now();
         for c in text.chars() {
-            x.type_char(c, group)?;
+            x.type_char(c, now)?;
         }
         x.sync()
+    }
+
+    fn put_back(&self) -> PlatformFuture<'_, ()> {
+        let x = Arc::clone(&self.x);
+        Box::pin(async move {
+            if lock(&x).lent.is_empty() {
+                return Ok(());
+            }
+            let task = tokio::task::spawn_blocking(move || give_back(&x));
+            task.await.map_err(x_err)?
+        })
+    }
+
+    fn caught_up(&self) -> PlatformFuture<'_, ()> {
+        let x = Arc::clone(&self.x);
+        Box::pin(async move {
+            let wait = move || wait_read(&x, READ_WITHIN, X11::has_done_one);
+            match tokio::task::spawn_blocking(wait).await.map_err(x_err)?? {
+                true => Ok(()),
+                false => Err(PlatformError::Behind),
+            }
+        })
     }
 
     fn post_mouse(&self, ev: MouseEvent) -> PlatformResult<()> {
         super::pointer_allowed(self.scope)?;
         let mut x = self.x();
+        x.refresh()?;
         let (px, py) = (coord(ev.at.x), coord(ev.at.y));
         x.fake(xproto::MOTION_NOTIFY_EVENT, 0, px, py)?;
         match ev.kind {
@@ -582,7 +942,7 @@ mod tests {
     use deskmage_core::keys::{Modifier, NamedKey};
 
     use super::*;
-    use crate::x11fake::{FakeX, MAX_KEYCODE, MIN_KEYCODE, PER, ROOT, State};
+    use crate::x11fake::{CAPS_LOCK, FakeX, MAX_KEYCODE, MIN_KEYCODE, ROOT, State};
 
     /// A US layout on the fake display.
     fn display(group: u8) -> (FakeX, X11Input) {
@@ -602,8 +962,57 @@ mod tests {
         (fake, input)
     }
 
+    /// Type `text` as the runner does: letter by letter, with time for an app
+    /// that is behind.
+    fn type_out(input: &X11Input, text: &str) -> PlatformResult<()> {
+        for c in text.chars().map(String::from) {
+            while let Err(e) = input.post_text(&c, KeyDest::Hid) {
+                if e != PlatformError::Behind {
+                    return Err(e);
+                }
+                assert!(wait_read(&input.x, READ_WITHIN, X11::has_done_one)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// What the app in front has read, once it has come to it.
+    fn read(fake: &FakeX) -> String {
+        let mut st = fake.state.lock().unwrap();
+        st.reads();
+        std::mem::take(&mut st.read)
+    }
+
+    /// A display with these keys from keycode 10 on ([`State::map_letters`]),
+    /// and only `spare` more that have nothing on them.
+    fn keyboard(keys: &[&[&str]], spare: u8, set: impl FnOnce(&mut State)) -> (FakeX, X11Input) {
+        let mut st = State::default();
+        for kc in MIN_KEYCODE..=MAX_KEYCODE - spare {
+            st.map_key(kc, [0x0100_f000 + u32::from(kc), 0]);
+        }
+        for (kc, key) in (10..).zip(keys) {
+            st.map_letters(kc, key);
+        }
+        let (window, atom) = (0x50_0001, u32::from(AtomEnum::ATOM));
+        let ping = st.atom("_NET_WM_PING");
+        st.set_prop(ROOT, "_NET_ACTIVE_WINDOW", 33, vec![window]);
+        st.set_prop(window, "_NET_WM_PID", 6, vec![4242]);
+        st.set_prop(window, "WM_PROTOCOLS", atom, vec![7, ping]);
+        set(&mut st);
+        let (fake, conn) = FakeX::start(st);
+        (fake, X11Input::over(conn, 0, None).unwrap())
+    }
+
+    const US: &[&[&str]] = &[&["⇧"], &["⌃"], &["aA"], &["cC"], &["1!"], &[" "], &["\n"]];
+
+    fn changes(fake: &FakeX) -> Vec<String> {
+        let mut log = fake.take_log();
+        log.retain(|l| l.starts_with("Change") || l.starts_with("Ping"));
+        log
+    }
+
     #[test]
-    fn text_is_typed_with_shift_and_a_borrowed_key_for_the_rest() {
+    fn text_is_typed_with_shift_and_a_spare_key_for_the_rest() {
         let (fake, input) = display(0);
         input.post_text("aA!€\n", KeyDest::Hid).unwrap();
         assert_eq!(
@@ -622,112 +1031,397 @@ mod tests {
                 "ChangeKeyboardMapping 255 0x10020ac",
                 "KeyPress 255",
                 "KeyRelease 255",
-                "ChangeKeyboardMapping 255 0x0",
                 "KeyPress 36",
                 "KeyRelease 36",
             ]
         );
+        assert_eq!(read(&fake), "aA!€\n");
+    }
+
+    #[tokio::test]
+    async fn a_spare_key_keeps_its_letter_until_the_app_has_read_it() {
+        let (fake, input) = keyboard(US, 3, |_| {});
+        let safe = SafeInput::new(Arc::new(input));
+        safe.type_text("a ü Ü A €!", KeyDest::Hid).unwrap();
+        // The app is busy, and comes to its keys only now.
+        assert_eq!(
+            changes(&fake),
+            [
+                "ChangeKeyboardMapping 255 0xfc",
+                "ChangeKeyboardMapping 254 0x10020ac",
+            ]
+        );
+        safe.backend().put_back().await.unwrap();
+        assert_eq!(fake.state.lock().unwrap().read, "a ü Ü A €!");
+        assert_eq!(
+            changes(&fake),
+            [
+                "Ping 0x500001",
+                "ChangeKeyboardMapping 255 0x0",
+                "ChangeKeyboardMapping 254 0x0",
+            ]
+        );
+        // Nothing is lent, and nobody is asked.
+        safe.type_text("a1", KeyDest::Hid).unwrap();
+        safe.backend().put_back().await.unwrap();
+        assert!(changes(&fake).is_empty());
     }
 
     #[test]
-    fn in_another_layout_characters_use_the_borrowed_key_and_named_keys_do_not() {
-        let (fake, input) = display(1);
-        input.post_text("a", KeyDest::Hid).unwrap();
-        input
-            .post_key(Key::Named(NamedKey::Return), true, KeyDest::Hid)
-            .unwrap();
+    fn letters_take_turns_on_the_spare_keys() {
+        let (fake, input) = keyboard(US, 3, |_| {});
+        type_out(&input, "äöüßÄéè ñ").unwrap();
         assert_eq!(
-            fake.take_log(),
+            changes(&fake),
             [
-                "ChangeKeyboardMapping 255 0x61",
-                "KeyPress 255",
-                "KeyRelease 255",
-                "ChangeKeyboardMapping 255 0x0",
-                "KeyPress 36",
+                "ChangeKeyboardMapping 255 0xe4",
+                "ChangeKeyboardMapping 254 0xf6",
+                "ChangeKeyboardMapping 253 0xfc",
+                // It is asked once for all three.
+                "Ping 0x500001",
+                "ChangeKeyboardMapping 255 0xdf",
+                "ChangeKeyboardMapping 254 0xe4",
+                "ChangeKeyboardMapping 253 0xe9",
+                "Ping 0x500001",
+                "ChangeKeyboardMapping 255 0xe8",
+                "ChangeKeyboardMapping 254 0xf1",
             ]
+        );
+        assert_eq!(read(&fake), "äöüßÄéè ñ");
+        // At the end of the program they are given back.
+        drop(input);
+        fake.wait_for("the keys", |st| {
+            let last = usize::from(MAX_KEYCODE - MIN_KEYCODE);
+            st.keys[last - 2..].iter().all(Vec::is_empty)
+        });
+    }
+
+    #[test]
+    fn a_letter_that_was_read_once_has_to_be_read_again() {
+        let (fake, input) = keyboard(US, 1, |_| {});
+        type_out(&input, "ä").unwrap();
+        assert!(wait_read(&input.x, READ_WITHIN, X11::has_done_one).unwrap());
+        type_out(&input, "äö").unwrap();
+        assert_eq!(
+            changes(&fake),
+            [
+                "ChangeKeyboardMapping 255 0xe4",
+                "Ping 0x500001",
+                "Ping 0x500001",
+                "ChangeKeyboardMapping 255 0xf6",
+            ]
+        );
+        assert_eq!(read(&fake), "ääö");
+    }
+
+    #[tokio::test]
+    async fn an_app_that_hangs_loses_no_letter() {
+        // It is asked, and says nothing.
+        let (fake, input) = keyboard(US, 1, |st| st.hangs = vec![0x50_0001]);
+        // So far there is nothing to wait for.
+        input.caught_up().await.unwrap();
+        input.post_text("ä", KeyDest::Hid).unwrap();
+        let more = input.post_text("ö", KeyDest::Hid);
+        assert_eq!(more, Err(PlatformError::Behind));
+        let waiter = Arc::clone(&input.x);
+        let waits = std::thread::spawn(move || {
+            let in_time = wait_read(&waiter, READ_WITHIN * 2, X11::has_done_one);
+            (in_time, Instant::now())
+        });
+        fake.wait_for("the question", |st| {
+            st.log.iter().any(|l| l.starts_with("Ping"))
+        });
+        // Other keys go on meanwhile, and one who waits for less long does
+        // not take the answer from the other.
+        input.post_text("a", KeyDest::Hid).unwrap();
+        let soon = Duration::from_millis(50);
+        assert!(!wait_read(&input.x, soon, X11::has_done_one).unwrap());
+        input.x().sync().unwrap();
+        // The answer is about what was typed before the question.
+        input.post_text("ä", KeyDest::Hid).unwrap();
+        fake.take_log();
+        let round = Instant::now();
+        fake.comes_round();
+        let (in_time, end) = waits.join().unwrap();
+        assert!(in_time.unwrap() && end - round < READ_WITHIN);
+        assert_eq!(changes(&fake), ["Ping 0x500001"]);
+        input.caught_up().await.unwrap();
+        input.post_text("ö", KeyDest::Hid).unwrap();
+        assert_eq!(read(&fake), "äaäö");
+    }
+
+    /// Qt sends its answer to other listeners than the rest.
+    #[test]
+    fn the_answer_of_a_qt_app_is_heard() {
+        let (fake, input) = keyboard(US, 1, |st| st.answers_as_qt = true);
+        input.post_text("ä", KeyDest::Hid).unwrap();
+        assert!(wait_read(&input.x, READ_WITHIN, X11::has_done_one).unwrap());
+        assert_eq!(read(&fake), "ä");
+    }
+
+    /// Its letters stay on the keys, and nobody waits for it a second time.
+    #[test]
+    fn the_keys_of_an_app_that_hangs_are_left_to_it() {
+        let (fake, input) = keyboard(US, 3, |st| st.hangs = vec![0x50_0001]);
+        input.post_text("äö", KeyDest::Hid).unwrap();
+        give_back(&input.x).unwrap();
+        let asked = Instant::now();
+        give_back(&input.x).unwrap();
+        assert!(asked.elapsed() < EMPTIED_WITHIN);
+        input.post_text("ü", KeyDest::Hid).unwrap();
+        fake.comes_round();
+        // It is asked for the new one, and has read the others too.
+        assert_eq!(read(&fake), "äöü");
+        fake.take_log();
+        give_back(&input.x).unwrap();
+        assert_eq!(changes(&fake).len(), 1 + 3);
+    }
+
+    /// A run that ends before an app has read its letters leaves them on the
+    /// keys. The next one takes them off, but not what someone has put on a
+    /// key since.
+    #[test]
+    fn the_next_run_tidies_up() {
+        let (fake, input) = keyboard(US, 3, |st| st.hangs = vec![0x50_0001]);
+        input.post_text("äöü", KeyDest::Hid).unwrap();
+        drop(input);
+        fake.comes_round();
+        assert_eq!(read(&fake), "äöü");
+        fake.state.lock().unwrap().map_letters(255, &["zZ"]);
+        let next = X11Input::over(fake.connect(), 0, None).unwrap();
+        type_out(&next, "éñç").unwrap();
+        assert_eq!(read(&fake), "éñç");
+        fake.take_log();
+        drop(next);
+        let empty = |k: u8| format!("ChangeKeyboardMapping {k} 0x0");
+        assert_eq!(
+            changes(&fake),
+            ["Ping 0x500001".into(), empty(253), empty(254)]
         );
     }
 
-    /// A key the layout lacks, pressed and released in two calls: in
-    /// between, the server's notice of the borrowing makes the map be read
-    /// again, and the borrowed key must still be released and given back.
+    /// It knows no such question (xterm: only how to close), or no window is
+    /// known to have the keys.
     #[test]
-    fn a_borrowed_key_held_across_calls_is_released_and_given_back() {
-        let euro = Key::Char('€');
-        for group in [0, 1] {
-            let (fake, input) = display(group);
-            input.post_key(euro, true, KeyDest::Hid).unwrap();
-            input.post_key(euro, false, KeyDest::Hid).unwrap();
-            assert_eq!(
-                fake.take_log(),
-                [
-                    "ChangeKeyboardMapping 255 0x10020ac",
-                    "KeyPress 255",
-                    "KeyRelease 255",
-                    "ChangeKeyboardMapping 255 0x0",
-                ],
-                "group {group}"
-            );
-            // Nothing is left mapped.
-            let st = fake.state.lock().unwrap();
-            let at = usize::from(255 - MIN_KEYCODE) * usize::from(PER);
-            assert_eq!(st.keymap[at..at + usize::from(PER)], [0, 0]);
+    fn an_app_that_cannot_tell_gets_a_moment() {
+        for window in [0x50_0002, 0] {
+            let (fake, input) = keyboard(US, 1, |st| {
+                let (atom, close) = (u32::from(AtomEnum::ATOM), st.atom("WM_DELETE_WINDOW"));
+                st.set_prop(0x50_0002, "WM_PROTOCOLS", atom, vec![close]);
+                st.set_prop(ROOT, "_NET_ACTIVE_WINDOW", 33, vec![window]);
+            });
+            input.post_text("ä", KeyDest::Hid).unwrap();
+            let asked = Instant::now();
+            give_back(&input.x).unwrap();
+            assert!(asked.elapsed() >= READ_UNTOLD, "{window:#x}");
+            let log = changes(&fake);
+            let back = "ChangeKeyboardMapping 255 0x0";
+            assert_eq!(log.last().map(String::as_str), Some(back), "{window:#x}");
+            assert!(!log.iter().any(|l| l.starts_with("Ping")), "{log:?}");
         }
     }
 
-    /// In another layout every character borrows; with one spare key, the
-    /// held one is still released (the map read again has no spare left).
+    /// Two windows have yet to read the same key. An answer counts for the
+    /// one that gave it.
     #[test]
-    fn the_last_spare_key_is_released_too() {
-        let (fake, input) = display(1);
-        {
+    fn each_window_is_asked_for_its_own_keys() {
+        let (fake, input) = keyboard(US, 1, |st| {
+            let (atom, ping) = (u32::from(AtomEnum::ATOM), st.atom("_NET_WM_PING"));
+            st.set_prop(0x50_0002, "WM_PROTOCOLS", atom, vec![ping]);
+        });
+        let goes_to = |window: u32| {
             let mut st = fake.state.lock().unwrap();
-            for kc in MIN_KEYCODE..MAX_KEYCODE {
-                let at = usize::from(kc - MIN_KEYCODE) * usize::from(PER);
-                if st.keymap[at] == 0 {
-                    st.map_key(kc, [0x1000 + u32::from(kc), 0]);
-                }
+            st.set_prop(ROOT, "_NET_ACTIVE_WINDOW", 33, vec![window]);
+        };
+        input.post_text("ä", KeyDest::Hid).unwrap();
+        goes_to(0x50_0002);
+        input.post_text("ä", KeyDest::Hid).unwrap();
+        fake.state.lock().unwrap().hangs.push(0x50_0001);
+        let soon = Duration::from_millis(50);
+        assert!(!wait_read(&input.x, soon, X11::has_done_one).unwrap());
+        assert_eq!(
+            changes(&fake),
+            [
+                "ChangeKeyboardMapping 255 0xe4",
+                "Ping 0x500001",
+                "Ping 0x500002"
+            ]
+        );
+        // Nobody hears it now, so it is asked again.
+        input.x().sync().unwrap();
+        fake.comes_round();
+        type_out(&input, "ö").unwrap();
+        assert_eq!(
+            changes(&fake),
+            ["Ping 0x500001", "ChangeKeyboardMapping 255 0xf6"]
+        );
+        assert_eq!(read(&fake), "ääö");
+    }
+
+    #[test]
+    fn altgr_is_held_for_the_letters_that_want_it() {
+        let german: &[&[&str]] = &[
+            &["⇧"],
+            &["⇮"],
+            &["qQ@Ω"],
+            &["eE€€"],
+            &["7/{÷"],
+            &["üÜ"],
+            &["0=}"],
+        ];
+        let (fake, input) = keyboard(german, 1, |_| {});
+        input.post_text("Eq@7 {€}/üÜ", KeyDest::Hid).unwrap();
+        assert_eq!(read(&fake), "Eq@7 {€}/üÜ");
+        // Only the space is on no key here.
+        assert_eq!(changes(&fake), ["ChangeKeyboardMapping 255 0x20"]);
+    }
+
+    #[test]
+    fn letters_are_typed_whatever_layout_and_whether_caps_lock_is_on() {
+        let both: &[&[&str]] = &[&["⇧"], &["aA", "фФ"], &["bB", "иИ"], &["1!"]];
+        for group in [0, 1] {
+            for locked in [0, CAPS_LOCK] {
+                let (fake, input) = keyboard(both, 9, |st| {
+                    (st.group, st.locked) = (group, locked);
+                });
+                input.post_text("aBфИ1!Ab", KeyDest::Hid).unwrap();
+                let typed = read(&fake);
+                assert_eq!(typed, "aBфИ1!Ab", "layout {group}, locked {locked}");
+                // Each time the two letters of the other layout.
+                assert_eq!(changes(&fake).len(), 2);
             }
         }
-        let a = Key::Char('a');
-        let safe = SafeInput::new(std::sync::Arc::new(input));
-        safe.key_down(a, KeyDest::Hid).unwrap();
-        let report = safe.emergency_release();
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    }
+
+    #[test]
+    fn a_shortcut_is_pressed_where_a_person_would_press_it() {
+        let both: &[&[&str]] = &[&["⇧"], &["⌃"], &["cC", "сС"], &["1!"], &["⌘"]];
+        let (fake, input) = keyboard(both, 9, |st| st.group = 1);
+        let input = Arc::new(input);
+        let safe = SafeInput::new(input.clone());
+        safe.tap(&"ctrl+c".parse().unwrap(), KeyDest::Hid).unwrap();
         assert_eq!(
             fake.take_log(),
             [
-                "ChangeKeyboardMapping 255 0x61",
-                "KeyPress 255",
-                "KeyRelease 255",
-                "ChangeKeyboardMapping 255 0x0",
+                "KeyPress 11",
+                "KeyPress 12",
+                "KeyRelease 12",
+                "KeyRelease 11"
+            ]
+        );
+        safe.tap(&"cmd+shift+c".parse().unwrap(), KeyDest::Hid)
+            .unwrap();
+        assert!(changes(&fake).is_empty());
+        // By itself it is a letter, and this layout does not have it. With
+        // Shift, some apps do not find the shortcut.
+        safe.tap(&"c".parse().unwrap(), KeyDest::Hid).unwrap();
+        assert_eq!(changes(&fake), ["ChangeKeyboardMapping 255 0x63"]);
+        safe.tap(&"ctrl+shift+c".parse().unwrap(), KeyDest::Hid)
+            .unwrap();
+        let log = fake.take_log();
+        assert!(log.contains(&"KeyPress 255".into()), "{log:?}");
+        // Nor does any have these.
+        safe.tap(&"ctrl+q".parse().unwrap(), KeyDest::Hid).unwrap();
+        safe.tap(&"f13".parse().unwrap(), KeyDest::Hid).unwrap();
+        assert_eq!(
+            changes(&fake),
+            [
+                "ChangeKeyboardMapping 254 0x71",
+                "ChangeKeyboardMapping 253 0xffca"
             ]
         );
     }
 
-    /// Two missing keys held at once borrow two keys, each given back by
-    /// its own release.
+    /// The layout is another one when the key comes up.
     #[test]
-    fn keys_held_together_borrow_keys_of_their_own() {
-        let (fake, input) = display(0);
+    fn the_key_that_was_pressed_is_released() {
+        let (fake, input) = keyboard(&[&["⇧"], &["aA", "фФ"], &["bB", "aA"]], 9, |_| {});
+        let a = Key::Char('a');
+        input.post_key(a, true, KeyDest::Hid).unwrap();
+        fake.state.lock().unwrap().group = 1;
+        fake.mapping_changed();
+        input.post_key(a, false, KeyDest::Hid).unwrap();
+        assert_eq!(fake.take_log(), ["KeyPress 11", "KeyRelease 11"]);
+        // Nothing is left to release.
+        input.post_key(a, false, KeyDest::Hid).unwrap();
+        assert!(fake.take_log().is_empty());
+    }
+
+    /// The keyboard was replaced, and a key that was spare is one of its own.
+    #[test]
+    fn a_new_keyboard_keeps_its_keys() {
+        let (fake, input) = keyboard(US, 2, |_| {});
+        input.post_text("üä", KeyDest::Hid).unwrap();
+        assert_eq!(read(&fake), "üä");
+        {
+            let mut st = fake.state.lock().unwrap();
+            st.map_letters(255, &["xX"]);
+            st.map_letters(254, &["äÄ"]);
+        }
+        fake.mapping_changed();
+        input.post_text("xä", KeyDest::Hid).unwrap();
+        assert_eq!(read(&fake), "xä");
+        give_back(&input.x).unwrap();
+        let on = |kc: u8| fake.state.lock().unwrap().keys[usize::from(kc - MIN_KEYCODE)].clone();
+        assert_eq!(on(255), [[0x78, 0x58]]);
+        assert!(on(254).is_empty());
+        // One that a key has now needs no spare one.
+        fake.state.lock().unwrap().map_letters(254, &["üÜ"]);
+        fake.mapping_changed();
+        fake.take_log();
+        input.post_text("ü", KeyDest::Hid).unwrap();
+        assert_eq!(fake.take_log(), ["KeyPress 254", "KeyRelease 254"]);
+    }
+
+    /// Two letters without a key, held at once, are on two spare ones, which
+    /// they keep for as long.
+    #[test]
+    fn spare_keys_that_are_held_stay_with_their_letters() {
+        let (fake, input) = keyboard(US, 2, |_| {});
         let (euro, yen) = (Key::Char('€'), Key::Char('¥'));
         input.post_key(euro, true, KeyDest::Hid).unwrap();
         input.post_key(yen, true, KeyDest::Hid).unwrap();
+        // There is no other key for this one.
+        let third = input.post_text("ä", KeyDest::Hid);
+        assert!(matches!(third, Err(PlatformError::Unsupported(_))));
+        give_back(&input.x).unwrap();
         input.post_key(euro, false, KeyDest::Hid).unwrap();
+        input.post_text("ä", KeyDest::Hid).unwrap();
         input.post_key(yen, false, KeyDest::Hid).unwrap();
+        give_back(&input.x).unwrap();
+        let mut log = fake.take_log();
+        log.retain(|l| !l.starts_with("Ping"));
         assert_eq!(
-            fake.take_log(),
+            log,
             [
                 "ChangeKeyboardMapping 255 0x10020ac",
                 "KeyPress 255",
                 "ChangeKeyboardMapping 254 0xa5",
                 "KeyPress 254",
                 "KeyRelease 255",
-                "ChangeKeyboardMapping 255 0x0",
+                "ChangeKeyboardMapping 255 0xe4",
+                "KeyPress 255",
+                "KeyRelease 255",
                 "KeyRelease 254",
                 "ChangeKeyboardMapping 254 0x0",
+                "ChangeKeyboardMapping 255 0x0",
             ]
         );
+    }
+
+    #[test]
+    fn a_server_without_xkb_types_as_well() {
+        let (fake, input) = keyboard(US, 2, |st| st.xkb = false);
+        input.post_text("aC1!ü", KeyDest::Hid).unwrap();
+        assert_eq!(read(&fake), "aC1!ü");
+    }
+
+    #[test]
+    fn a_server_that_does_not_say_what_it_did_types_as_well() {
+        let (fake, input) = keyboard(US, 2, |_| {});
+        fake.state.lock().unwrap().hears_keys = false;
+        input.post_text("aC1!ü", KeyDest::Hid).unwrap();
+        assert_eq!(read(&fake), "aC1!ü");
     }
 
     #[test]
@@ -908,36 +1602,6 @@ mod tests {
         assert_eq!(input.cursor_position().unwrap(), Point::new(10.0, 10.0));
     }
 
-    /// A US map, 2 keysyms a keycode from 8: Escape at 9, `1`/`!` at 10,
-    /// `a`/`A` at 38, Shift_L at 50, and an empty keycode at 255.
-    fn us_map() -> (Vec<u32>, u8, u8) {
-        let mut map = vec![0u32; (255 - 8 + 1) * 2];
-        let mut set = |kc: usize, a: u32, b: u32| {
-            map[(kc - 8) * 2] = a;
-            map[(kc - 8) * 2 + 1] = b;
-        };
-        set(9, 0xff1b, 0);
-        set(10, '1' as u32, '!' as u32);
-        set(38, 'a' as u32, 'A' as u32);
-        set(50, 0xffe1, 0);
-        for kc in 51..255 {
-            set(kc, 0x1000 + kc as u32, 0);
-        }
-        (map, 2, 8)
-    }
-
-    #[test]
-    fn keysyms_are_found_unshifted_first_then_with_shift() {
-        let (map, per, min) = us_map();
-        assert_eq!(keycode_for(&map, per, min, 0xff1b), Some((9, false)));
-        assert_eq!(keycode_for(&map, per, min, 'a' as u32), Some((38, false)));
-        assert_eq!(keycode_for(&map, per, min, 'A' as u32), Some((38, true)));
-        assert_eq!(keycode_for(&map, per, min, '!' as u32), Some((10, true)));
-        assert_eq!(keycode_for(&map, per, min, char_keysym('€')), None);
-        assert!(is_char_keysym('a' as u32) && is_char_keysym(char_keysym('€')));
-        assert!(!is_char_keysym(keysym::RETURN) && !is_char_keysym(keysym::SHIFT_L));
-    }
-
     #[test]
     fn a_keycode_range_outside_the_protocol_is_refused() {
         assert_eq!(keycode_count(8, 255).unwrap(), 248);
@@ -945,14 +1609,6 @@ mod tests {
         for (min, max) in [(0, 255), (0, 7), (9, 8), (255, 8)] {
             assert!(keycode_count(min, max).is_err(), "{min}..={max}");
         }
-    }
-
-    #[test]
-    fn the_spare_keycode_is_one_no_layout_uses() {
-        let (map, per, min) = us_map();
-        assert_eq!(spare_keycode(&map, per, min, &[]), Some(255));
-        let full: Vec<u32> = (1..=10).collect();
-        assert_eq!(spare_keycode(&full, 2, 8, &[]), None);
     }
 
     #[test]

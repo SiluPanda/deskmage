@@ -58,7 +58,7 @@ const REFERENCE: &str = r#"
 - `focus`: `target`.
 - `set_value`: `target`, `value`. Replaces a field's whole value.
 - `type`: `text`; optional `clear_first`, `target` (default: the focused element). A newline in `text` presses Return.
-- `key`: `combo`, such as "Return", "Escape", "Tab", "cmd+a", "cmd+shift+t"; optional `target`.
+- `key`: `combo`, such as "Return", "Escape", "Tab", "cmd+a", "ctrl+shift+t"; optional `target`. The shortcuts of apps take `cmd` on a Mac and `ctrl` on Linux and Windows, where `cmd` is the Super or Windows key.
 - `scroll`: optional `target`, `dx`, `dy` in points (dy > 0 scrolls down).
 - `drag`: `from`, `to`; optional `modifiers`, `duration_ms`.
 - `wait_for`: `any` and/or `all` conditions, `timeout_ms`. Fails the batch if they never hold.
@@ -214,7 +214,8 @@ mod tests {
 
         let key_line = prompt.lines().find(|l| l.starts_with("- `key`:")).unwrap();
         let combos: Vec<&str> = key_line.split('"').skip(1).step_by(2).collect();
-        assert_eq!(combos, ["Return", "Escape", "Tab", "cmd+a", "cmd+shift+t"]);
+        let named = ["Return", "Escape", "Tab", "cmd+a", "ctrl+shift+t"];
+        assert_eq!(combos, named);
         for c in combos {
             c.parse::<KeyCombo>().unwrap_or_else(|e| panic!("{c}: {e}"));
         }
