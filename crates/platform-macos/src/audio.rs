@@ -275,7 +275,39 @@ mod tests {
             ),
             ("stop\n\n", "stop"),
         ] {
-            assert_eq!(speech_words(results), words, "{results:?}");
+            assert_eq!(speech_words(results, false), words, "{results:?}");
+        }
+    }
+
+    /// One result per line: when it was, then its words and when they were.
+    #[test]
+    fn hold_to_talk_keeps_words_that_macos_does_not_say_again() {
+        for (results, words) in [
+            ("", ""),
+            (
+                "0 1|0 .4 Open|.4 1  gate\n0 2|0 .4 Open|.4 2  github.com",
+                "Open github.com",
+            ),
+            // What is final comes once, and the next result goes on there.
+            (
+                "0 .3|0 .3 Add\n.3 .9|.3 .9 Anna\n.9 2|.9 1.2 Silva|1.2 2  to my contacts",
+                "Add Anna Silva to my contacts",
+            ),
+            // One that begins in the middle of what was said before.
+            (
+                "0 1.6|0 .3 At|.3 .7  Anna|.7 1.2  silver|1.2 1.6  to\n\
+                 .7 2|.7 1.1 Silva|1.1 1.5  to|1.5 2  my\n0 .3|0 .3 Add",
+                "Add Anna Silva to my",
+            ),
+            // It thinks again, and there was no word.
+            ("0 1|0 .5 Yes|.5 1  uh\n.5 1", "Yes"),
+            // All of it again at the end.
+            (
+                "0 1|0 1 open\n1 2|1 2 notes\n0 2|0 1 Open|1 2  Notes",
+                "Open Notes",
+            ),
+        ] {
+            assert_eq!(speech_words(results, true), words, "{results:?}");
         }
     }
 }

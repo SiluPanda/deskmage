@@ -49,6 +49,42 @@ struct HeardWords {
     var text: String { (before + [now]).filter { !$0.isEmpty }.joined(separator: " ") }
 }
 
+/// The words of one hold-to-talk, by when they were said. A result stands
+/// for its part of the audio, and what was heard before and after it stays:
+/// macOS need not say again what has become final, and the next result may
+/// begin in the middle of an earlier one.
+struct TimedWords {
+    struct Word {
+        /// With the space that belongs to it.
+        var text: String
+        let from: Double
+        let to: Double
+        /// A word is where its middle is.
+        var middle: Double { (from + to) / 2 }
+    }
+
+    private var words: [(word: Word, result: Int)] = []
+    private var results = 0
+
+    /// A result: its words, for the audio between `from` and `to`.
+    mutating func take(_ new: [Word], from: Double, to: Double) {
+        results += 1
+        let before = words.filter { $0.word.middle < from }
+        let after = words.filter { $0.word.middle >= to }
+        words = before + new.map { ($0, results) } + after
+    }
+
+    var text: String {
+        var text = "", last = 0
+        for (word, result) in words {
+            let apart = result == last || text.last?.isWhitespace != false || word.text.first?.isWhitespace != false
+            text += apart ? word.text : " " + word.text
+            last = result
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
 // MARK: - Making text of audio
 
 /// What is said, as far as it is understood.
@@ -191,7 +227,7 @@ private final class Dictation: Scribe {
     static nonisolated func transcriber(_ language: Locale) -> DictationTranscriber {
         DictationTranscriber(
             locale: language, contentHints: [.shortForm], transcriptionOptions: [],
-            reportingOptions: [.volatileResults], attributeOptions: [])
+            reportingOptions: [.volatileResults], attributeOptions: [.audioTimeRange])
     }
 
     private nonisolated static func write(
@@ -208,12 +244,10 @@ private final class Dictation: Scribe {
         context.contextualStrings = [.general: names]
         try await analyzer.setContext(context)
         async let written: Void = {
-            // What stands, and after it what may still change.
-            var text = ""
+            var heard = TimedWords()
             for try await result in transcriber.results {
-                let now = joined(text, String(result.text.characters))
-                if result.isFinal { text = now }
-                await hear(.text(now))
+                heard.take(words(result), from: result.range.start.seconds, to: result.range.end.seconds)
+                await hear(.text(heard.text))
             }
         }()
         let fitting = Unchecked(Fitting(format))
@@ -226,9 +260,17 @@ private final class Dictation: Scribe {
         try await written
     }
 
-    private nonisolated static func joined(_ text: String, _ more: String) -> String {
-        let apart = text.last?.isWhitespace != false || more.first?.isWhitespace != false
-        return (apart ? text + more : "\(text) \(more)").trimmingCharacters(in: .whitespacesAndNewlines)
+    private nonisolated static func words(_ result: DictationTranscriber.Result) -> [TimedWords.Word] {
+        var words: [TimedWords.Word] = []
+        for run in result.text.runs {
+            let text = String(result.text[run.range].characters)
+            if let at = run.audioTimeRange ?? (words.isEmpty ? result.range : nil) {
+                words.append(.init(text: text, from: at.start.seconds, to: at.end.seconds))
+            } else {
+                words[words.count - 1].text += text
+            }
+        }
+        return words
     }
 }
 
@@ -587,13 +629,27 @@ public func od_speech_status() -> Int32 {
 }
 
 /// Test support: the words that a run of results adds up to. One result per
-/// line; a line that starts with "|" ended an utterance.
+/// line; a line that starts with "|" ended an utterance. `timed`: a line is
+/// "FROM TO|FROM TO WORD|FROM TO WORD…", first the result's times, then each
+/// word with its own.
 @_cdecl("od_speech_test_words")
-public func od_speech_test_words(_ lines: UnsafePointer<CChar>?, _ len: UnsafeMutablePointer<Int>?) -> UnsafeMutablePointer<UInt8>? {
-    guard let lines else { return nil }
+public func od_speech_test_words(
+    _ results: UnsafePointer<CChar>?, _ timed: Bool, _ len: UnsafeMutablePointer<Int>?
+) -> UnsafeMutablePointer<UInt8>? {
+    guard let results else { return nil }
+    let lines = odString(results).split(separator: "\n").map(String.init)
     var words = HeardWords()
-    for line in odString(lines).split(separator: "\n") {
-        words.take(String(line.drop(while: { $0 == "|" })), ended: line.first == "|")
+    var timedWords = TimedWords()
+    for line in lines {
+        guard timed else {
+            words.take(String(line.drop(while: { $0 == "|" })), ended: line.first == "|")
+            continue
+        }
+        let parts = line.split(separator: "|").map { part -> TimedWords.Word in
+            let p = part.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
+            return .init(text: p.count > 2 ? p[2] : "", from: Double(p[0]) ?? 0, to: Double(p[1]) ?? 0)
+        }
+        timedWords.take(Array(parts.dropFirst()), from: parts[0].from, to: parts[0].to)
     }
-    return odBuffer(words.text, len)
+    return odBuffer(timed ? timedWords.text : words.text, len)
 }
