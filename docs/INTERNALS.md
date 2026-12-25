@@ -14,7 +14,7 @@ What each part does, and how fast. [PLAN.md](../PLAN.md) has the design, [BENCHM
 | `deskmage-cdp` | **Phase 2, tested on Chrome 159.** A live DevTools client and page backend: accessibility snapshots, hit-tested trusted clicks, text input, and keys (Return, Tab, shortcuts) as DevTools key events, never OS input. A browser-wide backend follows the tab the user is looking at; its refs name their tab, and a tab switch voids them. Page events void refs in wire order, before any reply that came after them is handled. It attaches only to a validated loopback endpoint the user turned on, or to a disposable headless Chrome that it launches with a temporary profile. |
 | `deskmage-mcp` | **Phase 1.** An MCP server and client over stdio, speaking the current revision (2026-07-28) and the 2025 revisions, with cancellation and progress. |
 | `deskmage-platform-linux` | **Phase 4: run live under GNOME, on X11 and on Wayland, with GTK, Qt 6 and Chrome; KDE awaits a live desktop.** Safe Rust, with no C library linked. AT-SPI2 accessibility, with password fields never read, and on Wayland with places from GNOME's shell. XTEST input on X11, and the RemoteDesktop portal on Wayland. The kill switch and mouse yield: XInput2 on X11, `/dev/input` on Wayland. Server-scaled, damage-driven frames and masked screenshots on X11; portal screenshots on Wayland. Echo-cancelled voice through the PulseAudio tools, which PipeWire also serves. The overlay with its review card and a clickable resume pill. The Secret Service, read only. `deskmage doctor`. Each part is tested against a fake that speaks its real protocol: see [PLATFORMS.md](../PLATFORMS.md). |
-| `deskmage-platform-win` | **Phase 4: run live on Windows Server 2025; Windows 10 and 11 await a machine.** UI Automation accessibility, with password fields never read. `SendInput` tagged as synthetic. The kill switch and mouse yield through low-level hooks. Desktop Duplication frames, scaled on the GPU and driven by Windows' dirty rectangles, and masked screenshots. Windows OCR. Voice through WASAPI communications streams. The overlay with its review card and a clickable resume pill, kept out of capture. Credential Manager, read only. The daemon on a named pipe only the user may open. `deskmage doctor`. See [PLATFORMS.md](../PLATFORMS.md). |
+| `deskmage-platform-win` | **Phase 4: run live on Windows 11 and Windows Server 2025; Windows 10 awaits a machine.** UI Automation accessibility, with password fields never read. `SendInput` tagged as synthetic. The kill switch and mouse yield through low-level hooks. Desktop Duplication frames, scaled on the GPU and driven by Windows' dirty rectangles, and masked screenshots. Windows OCR. Voice through WASAPI communications streams. The overlay with its review card and a clickable resume pill, kept out of capture. Credential Manager, read only. The daemon on a named pipe only the user may open. `deskmage doctor`. See [PLATFORMS.md](../PLATFORMS.md). |
 
 ### Inside `deskmage-core`
 
@@ -43,8 +43,13 @@ What each part does, and how fast. [PLAN.md](../PLAN.md) has the design, [BENCHM
 - The Green / Yellow / Red risk firewall, including shell-command analysis for
   terminals. An optional decision model double-checks Yellow steps and can only make
   them Red.
+- The last look before a click: the system itself is asked what is at that place now. Another
+  control, a tooltip or another app's window there stops the click. Scrolling and dragging
+  are checked the same way.
+- Keys and text without a target go only where the planner saw them go.
 - `SecureFieldMask` privacy masking.
-- The Esc×2 kill switch and the physical-mouse yield.
+- The Esc×2 kill switch and the physical-mouse yield. After a person has used the mouse, what
+  a step was judged by is read again.
 
 **Perception and telemetry**
 

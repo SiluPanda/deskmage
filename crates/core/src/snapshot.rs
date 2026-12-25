@@ -273,6 +273,15 @@ impl Role {
         )
     }
 
+    /// The screen behind all windows. If it has the focus, no window does:
+    /// on Windows, for a moment while one opens.
+    pub fn is_desktop(&self) -> bool {
+        matches!(self, Role::Other(name) if name == Self::DESKTOP)
+    }
+
+    /// The name of the role that [`Self::is_desktop`].
+    pub const DESKTOP: &'static str = "desktop";
+
     /// Lists and what is in them: all there is, there, are things and no
     /// text.
     pub fn is_of_a_list(&self) -> bool {

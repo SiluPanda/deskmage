@@ -653,10 +653,12 @@ fn pressed(input: &RecordingInput) -> Vec<(i64, i64)> {
 /// Where the middle of `#b` is on the screen, as the page has it now. A click
 /// there has to go to it.
 async fn middle(page: &Page) -> (i64, i64) {
+    // Windows has a border below a window too, as wide as those beside it.
     let js = "(() => { const r = document.getElementById('b').getBoundingClientRect(); \
         const x = r.x + r.width / 2, y = r.y + r.height / 2; \
-        return [screenX + (outerWidth - innerWidth) / 2 + x, \
-                screenY + outerHeight - innerHeight + y, \
+        const border = (outerWidth - innerWidth) / 2; \
+        return [screenX + border + x, \
+                screenY + outerHeight - border - innerHeight + y, \
                 (document.elementFromPoint(x, y) || {}).id]; })()";
     let at = page.evaluate(js).await.unwrap();
     assert_eq!(at[2], "b", "something else gets a click at {at}");

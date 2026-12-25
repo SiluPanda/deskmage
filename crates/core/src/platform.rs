@@ -424,7 +424,8 @@ pub trait PlatformInput: Send + Sync {
     fn cursor_position(&self) -> PlatformResult<Point>;
 
     /// Wait until an app that is [`PlatformError::Behind`] has read what was
-    /// typed. The same error: it does not come to it.
+    /// typed. The same error: it does not come to it. One that keeps up is
+    /// not waited for.
     fn caught_up(&self) -> PlatformFuture<'_, ()> {
         Box::pin(async { Ok(()) })
     }
@@ -442,10 +443,16 @@ pub trait PlatformInput: Send + Sync {
     }
 
     /// Does a field get exactly the letters that are typed with keys? Not on
-    /// Wayland. There, text goes in through accessibility wherever a field
-    /// takes it, in every mode.
+    /// Wayland, nor in the Notepad of Windows 11. There, text goes in through
+    /// accessibility wherever a field takes it, in every mode.
     fn types_exactly(&self) -> bool {
         true
+    }
+
+    /// How long the keys of a shortcut have to be down for the app in front
+    /// to see them together.
+    fn shortcut_lasts(&self) -> Duration {
+        Duration::ZERO
     }
 
     /// The first letter of `text` that no key types here, where that is

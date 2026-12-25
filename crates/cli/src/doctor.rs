@@ -281,8 +281,8 @@ pub fn gather_with(env: Environment, keys: Vec<KeyStatus>, local_models: Install
             notes.push("the sound output is muted: spoken replies will not be heard".into());
         }
         notes.push(
-            "deskmage has run on Windows Server 2025 so far: please report what goes wrong on \
-             other versions"
+            "deskmage has run on virtual machines with Windows 11 and Windows Server 2025 so far: \
+             please report what goes wrong on yours"
                 .into(),
         );
     }

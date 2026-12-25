@@ -169,17 +169,48 @@ impl SafeInput {
     /// released before returning.
     pub fn tap(&self, combo: &KeyCombo, dest: KeyDest) -> Result<(), InputError> {
         let mut pressed: Vec<Key> = Vec::new();
-        let result = (|| {
-            for m in combo.mods.iter() {
-                self.key_down(Key::Modifier(m), dest)?;
-                pressed.push(Key::Modifier(m));
-            }
-            self.key_down(combo.key, dest)?;
-            pressed.push(combo.key);
-            Ok(())
-        })();
+        let down = self.keys_down(combo, dest, &mut pressed);
         let up = self.keys_up(pressed.into_iter().rev(), dest);
-        result.and(up)
+        down.and(up)
+    }
+
+    /// The keys of `combo` down. Those that are, are in `pressed` then.
+    fn keys_down(
+        &self,
+        combo: &KeyCombo,
+        dest: KeyDest,
+        pressed: &mut Vec<Key>,
+    ) -> Result<(), InputError> {
+        for key in combo.mods.iter().map(Key::Modifier).chain([combo.key]) {
+            self.key_down(key, dest)?;
+            pressed.push(key);
+        }
+        Ok(())
+    }
+
+    /// [`Self::tap`], but the keys of a shortcut stay down for as long as
+    /// [`PlatformInput::shortcut_lasts`], or until `stop`.
+    pub async fn press(
+        &self,
+        combo: &KeyCombo,
+        dest: KeyDest,
+        stop: &CancellationToken,
+    ) -> Result<(), InputError> {
+        let lasts = self.backend.shortcut_lasts();
+        if combo.mods.is_empty() || lasts.is_zero() {
+            return self.tap(combo, dest);
+        }
+        let mut pressed: Vec<Key> = Vec::new();
+        let down = self.keys_down(combo, dest, &mut pressed);
+        if down.is_ok() {
+            let over = tokio::time::Instant::now() + lasts;
+            tokio::select! {
+                () = stop.cancelled() => {}
+                () = tokio::time::sleep_until(over) => {}
+            }
+        }
+        let up = self.keys_up(pressed.into_iter().rev(), dest);
+        down.and(up)
     }
 
     /// Type unicode text one character at a time, checking the fuse between
@@ -419,6 +450,8 @@ pub mod recording {
         pub stuck: Mutex<usize>,
         /// How long a button has to be down here.
         pub lasts: Duration,
+        /// How long the keys of a shortcut have to be.
+        pub shortcut: Duration,
         /// How long a knock takes to arrive here.
         pub knock: Duration,
     }
@@ -511,6 +544,9 @@ pub mod recording {
         }
         fn press_lasts(&self) -> Duration {
             self.lasts
+        }
+        fn shortcut_lasts(&self) -> Duration {
+            self.shortcut
         }
         fn knock(&self, dest: KeyDest) -> Result<Duration, PlatformError> {
             if !self.knock.is_zero() {
@@ -740,6 +776,55 @@ mod tests {
             if stops {
                 assert!(took < lasts, "{took:?}");
             }
+        }
+    }
+
+    /// An app may look only later which keys are down with that of a
+    /// shortcut. They are let go when it has, and at once after a stop.
+    #[tokio::test(start_paused = true)]
+    async fn a_shortcut_lasts_as_long_as_it_has_to() {
+        let lasts = Duration::from_millis(60);
+        let ctrl_a = [Key::Modifier(Modifier::Control), Key::Char('a')];
+        for (combo, stops, fused) in [
+            ("ctrl+a", false, false),
+            ("ctrl+a", true, false),
+            ("ctrl+a", true, true),
+            ("a", false, false),
+        ] {
+            let rec = Arc::new(RecordingInput {
+                shortcut: lasts,
+                ..Default::default()
+            });
+            let input = SafeInput::new(rec.clone());
+            let stop = CancellationToken::new();
+            let started = tokio::time::Instant::now();
+            let halt = async {
+                tokio::time::sleep_until(started + lasts / 3).await;
+                let down = if combo == "a" { &[] } else { &ctrl_a[..] };
+                assert_eq!(rec.os_held_keys(), down, "{combo}");
+                if fused {
+                    input.emergency_release();
+                }
+                if stops {
+                    stop.cancel();
+                }
+            };
+            let combo_ = combo.parse().unwrap();
+            let press = input.press(&combo_, KeyDest::Hid, &stop);
+            let (pressed, ()) = tokio::join!(press, halt);
+            assert_eq!(pressed, Ok(()), "{combo}");
+            let whole = combo == "ctrl+a" && !stops;
+            assert_eq!(started.elapsed() >= lasts, whole, "{combo}");
+            assert!(rec.os_held_keys().is_empty() && input.held_keys().is_empty());
+            let ups = rec.posted().into_iter().filter_map(|p| match p {
+                Posted::Key { key, down, .. } if !down => Some(key),
+                _ => None,
+            });
+            let let_go: Vec<_> = match combo {
+                "a" => vec![Key::Char('a')],
+                _ => ctrl_a.into_iter().rev().collect(),
+            };
+            assert_eq!(ups.collect::<Vec<_>>(), let_go, "{combo}");
         }
     }
 

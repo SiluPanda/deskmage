@@ -1681,6 +1681,9 @@ fn a_letter_that_may_press_a_button_asks() {
     assert_eq!(judge("y", &mail, Role::Button, true), RiskTier::Red);
     assert_eq!(judge("y", &mail, Role::Button, false), RiskTier::Yellow);
     assert_eq!(judge("y", &mail, field(), true), RiskTier::Yellow);
+    // So it does while no window has the focus.
+    let desktop = Role::Other(Role::DESKTOP.into());
+    assert_eq!(judge("y", &mail, desktop, true), RiskTier::Red);
     // These only move, or are the app's shortcuts.
     assert_eq!(judge("alt+left", &page, field(), true), RiskTier::Green);
     assert_eq!(judge("ctrl+s", &mail, field(), true), RiskTier::Yellow);

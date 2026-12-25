@@ -16,7 +16,7 @@ zeroize = { workspace = true }
 # (keys, hooks, UI Automation numbers, screen arithmetic) is tested on
 # every OS.
 [target.'cfg(windows)'.dependencies]
-tokio = { workspace = true, features = ["sync", "net"] }
+tokio = { workspace = true, features = ["net", "sync", "time"] }
 windows = { version = "0.101", features = [
     "Foundation",
     "Foundation_Collections",

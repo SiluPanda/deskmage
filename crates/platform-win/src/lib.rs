@@ -21,8 +21,9 @@
 //!
 //! The logic the Windows code rests on ([`keys`], [`hook`], [`uia`],
 //! [`screen`], [`wave`], [`cred`], [`apps`], [`doctor`]) is tested on every
-//! OS. The Windows API code has run live on Windows Server 2025.
-//! `PLATFORMS.md` lists what that showed, and what still waits for a machine.
+//! OS. The Windows API code has run live on Windows 11 and Windows Server
+//! 2025. `PLATFORMS.md` lists what that showed, and what still waits for a
+//! machine.
 
 #![deny(unsafe_code)]
 

@@ -692,8 +692,6 @@ struct Painter<'a> {
     /// The input shape now (surface pixels).
     input: Vec<IRect>,
     raised: Option<Instant>,
-    /// A card was on the last frame.
-    card: bool,
     /// Without a compositor: which pixels are drawn, and each row's runs
     /// of them (the window's shape).
     opaque: Vec<bool>,
@@ -710,7 +708,6 @@ impl<'a> Painter<'a> {
             w,
             input: Vec::new(),
             raised: None,
-            card: false,
             opaque: if cut {
                 vec![false; width * height]
             } else {
@@ -730,7 +727,7 @@ impl<'a> Painter<'a> {
         dirty: Rect,
         shared: &Shared,
     ) -> Result<(), x11rb::errors::ConnectionError> {
-        let (pm, px, input, card) = {
+        let (pm, px, input) = {
             let scene = shared.scene.lock().unwrap();
             let Some(px) = scene.to_pixels(dirty) else {
                 return Ok(());
@@ -740,8 +737,7 @@ impl<'a> Painter<'a> {
                 .into_iter()
                 .filter_map(|r| scene.to_pixels(r))
                 .collect();
-            let card = scene.card().is_some();
-            (scene.render(px, &shared.font), px, input, card)
+            (scene.render(px, &shared.font), px, input)
         };
         let Some(pm) = pm else { return Ok(()) };
         let mut data = Vec::with_capacity(pm.data().len());
@@ -753,37 +749,8 @@ impl<'a> Painter<'a> {
                 data.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
             }
         }
-        // GNOME draws pop-ups in the order in which they opened, whatever is
-        // raised since. The window opens anew for a card, or a menu that is
-        // open would cover it. What it showed is asked for again (Expose).
-        if card && !self.card {
-            self.conn.unmap_window(self.w.id)?;
-            self.conn.map_window(self.w.id)?;
-        }
-        self.card = card;
-        let row = px.w as usize * 4;
-        let rows = (self.conn.maximum_request_bytes().saturating_sub(64) / row).max(1);
-        let mut y = 0;
-        while y < px.h as usize {
-            let n = rows.min(px.h as usize - y);
-            self.conn.put_image(
-                xproto::ImageFormat::Z_PIXMAP,
-                self.w.id,
-                self.w.gc,
-                px.w as u16,
-                n as u16,
-                px.x as i16,
-                (px.y as usize + y) as i16,
-                0,
-                self.w.depth,
-                &data[y * row..(y + n) * row],
-            )?;
-            y += n;
-        }
-        if !self.w.translucent {
-            self.cut(px, pm.data())?;
-        }
         let mut raise = self.raised.is_none_or(|t| t.elapsed() >= RAISE);
+        let takes_more = input.iter().any(|r| !self.input.contains(r));
         if input != self.input {
             let rects: Vec<xproto::Rectangle> = input
                 .iter()
@@ -805,6 +772,38 @@ impl<'a> Painter<'a> {
             )?;
             self.input = input;
             raise = true;
+        }
+        // GNOME draws pop-ups in the order in which they opened, whatever is
+        // raised since: a menu that is open would cover a card. And on Wayland
+        // it does not look again what is under the pointer while that moves on
+        // over the same window, so a click on a pill that has just begun to
+        // take them went to that window. Both are over once the overlay's
+        // window opens anew. What it showed is asked for again (Expose).
+        if takes_more {
+            self.conn.unmap_window(self.w.id)?;
+            self.conn.map_window(self.w.id)?;
+        }
+        let row = px.w as usize * 4;
+        let rows = (self.conn.maximum_request_bytes().saturating_sub(64) / row).max(1);
+        let mut y = 0;
+        while y < px.h as usize {
+            let n = rows.min(px.h as usize - y);
+            self.conn.put_image(
+                xproto::ImageFormat::Z_PIXMAP,
+                self.w.id,
+                self.w.gc,
+                px.w as u16,
+                n as u16,
+                px.x as i16,
+                (px.y as usize + y) as i16,
+                0,
+                self.w.depth,
+                &data[y * row..(y + n) * row],
+            )?;
+            y += n;
+        }
+        if !self.w.translucent {
+            self.cut(px, pm.data())?;
         }
         if raise {
             self.conn.configure_window(
@@ -933,6 +932,30 @@ mod tests {
         (r.center().x as i16, r.center().y as i16)
     }
 
+    /// The overlay's window has begun to take clicks, and opened anew after
+    /// that: over any menu, and where GNOME looks again what is under the
+    /// pointer.
+    fn opened_anew(fake: &FakeX, ov: &X11Overlay) {
+        let window = ov.window();
+        fake.wait_for("the window to open anew", |s| {
+            let last = |what: &str| s.log.iter().rposition(|l| l.starts_with(what));
+            let steps = [
+                last("Shape Input 1"),
+                last(&format!("UnmapWindow {window:#x}")),
+                last(&format!("MapWindow {window:#x}")),
+                last("PutImage"),
+            ];
+            steps.iter().all(Option::is_some) && steps.is_sorted()
+        });
+    }
+
+    /// What was asked of the server since the log was last taken did not open
+    /// the overlay's window.
+    fn stayed_open(fake: &FakeX) {
+        let log = fake.take_log();
+        assert!(!log.iter().any(|l| l.starts_with("MapWindow")), "{log:?}");
+    }
+
     #[test]
     fn with_a_compositor_the_overlay_is_translucent_and_clicks_pass_through() {
         let (fake, ov) = display(true);
@@ -1006,15 +1029,8 @@ mod tests {
         assert_eq!(ov.guard_rects(), [c.frame]);
         let (go, stop) = (at(c.proceed), at(c.cancel));
         fake.wait_for("the card to take clicks", |s| s.shaped(2, go.0, go.1));
-        // It is drawn in a window that opened after any menu.
-        let log = fake.take_log();
-        let last = |what: String| log.iter().rposition(|l| l.starts_with(&what));
-        let anew = [
-            last(format!("UnmapWindow {:#x}", ov.window())),
-            last(format!("MapWindow {:#x}", ov.window())),
-            last("PutImage".into()),
-        ];
-        assert!(anew[0].is_some() && anew.is_sorted(), "{log:?}");
+        opened_anew(&fake, &ov);
+        fake.take_log();
         assert!(!fake.state.lock().unwrap().shaped(2, 5, 5));
         // The user's click on Continue within the dwell (already on its
         // way as the card showed): not a decision. An exposure sent after
@@ -1024,6 +1040,7 @@ mod tests {
         fake.wait_for("the click to be read", |s| {
             s.log.contains(&"PutImage 1 1 3x3".to_string())
         });
+        stayed_open(&fake);
         // Armed now: a synthetic click on Continue is not a decision; the
         // user's on Cancel is. Clicks are read in order, so had the
         // synthetic one counted, its Continue would come first.
@@ -1054,12 +1071,18 @@ mod tests {
         assert_eq!(ov.guard_rects(), [r]);
         let (x, y) = at(r);
         fake.wait_for("the pill to take clicks", |s| s.shaped(2, x, y));
+        opened_anew(&fake, &ov);
+        fake.take_log();
         fake.xi_button(ov.window(), x, y, 9);
         assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(()));
         // Back at work, the pill no longer takes clicks.
         let r = pill(&ov, PillMode::Act, "Working");
         assert!(ov.guard_rects().is_empty());
         fake.wait_for("clicks to pass through", |s| !s.shaped(2, at(r).0, at(r).1));
+        fake.wait_for("the pill to be drawn", |s| {
+            s.log.iter().any(|l| l.starts_with("PutImage"))
+        });
+        stayed_open(&fake);
     }
 
     /// A click counts with a physical press near it, before or after, and

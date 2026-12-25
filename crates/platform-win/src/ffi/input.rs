@@ -5,14 +5,15 @@
 #![allow(unsafe_code)]
 
 use std::cell::RefCell;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use deskmage_core::action::MouseButton;
 use deskmage_core::geometry::Point;
 use deskmage_core::keys::{Key, Modifiers};
 use deskmage_core::platform::{
-    KeyDest, MouseEvent, MouseEventKind, PlatformError, PlatformInput, PlatformResult,
-    RawEventHandler, StreamHandle,
+    KeyDest, MouseEvent, MouseEventKind, PlatformError, PlatformFuture, PlatformInput,
+    PlatformResult, RawEventHandler, StreamHandle,
 };
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -26,18 +27,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, VIRTUAL_KEY, VkKeyScanExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetSystemMetrics, GetWindowThreadProcessId, HC_ACTION, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT,
-    PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WM_QUIT,
+    CallNextHookEx, DispatchMessageW, GUITHREADINFO, GetCursorPos, GetForegroundWindow,
+    GetGUIThreadInfo, GetMessageW, GetSystemMetrics, GetWindowThreadProcessId, HC_ACTION,
+    KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT,
 };
 use windows::core::PCWSTR;
 
 use crate::hook::{KeyWatch, SYNTHETIC_TAG, mouse_event};
 use crate::keys::{
-    TextUnit, is_extended, key_event_allowed, key_vk, keys_allowed, pointer_allowed, text_units,
-    vertical_wheel_units, wheel_units,
+    COMES_WITHIN, Late, TextUnit, comes_late, is_extended, key_event_allowed, key_vk, keys_allowed,
+    pointer_allowed, text_units, vertical_wheel_units, wheel_units,
 };
 use crate::screen::VirtualDesktop;
 
@@ -46,23 +47,52 @@ use crate::screen::VirtualDesktop;
 /// Apps running as administrator do not receive it unless deskmage does
 /// too (Windows' user interface privilege isolation); `SendInput` does
 /// not say when that happens.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct WinInput {
     scope: Option<i32>,
+    late: Arc<Mutex<Late>>,
 }
 
 impl WinInput {
     pub fn new() -> Self {
         super::system::dpi_aware();
-        WinInput { scope: None }
+        WinInput::default()
     }
 
     /// Input for one process only: keys go out only while it owns the
     /// foreground window, and the pointer is never moved.
     pub fn scoped_to(pid: i32) -> Self {
         super::system::dpi_aware();
-        WinInput { scope: Some(pid) }
+        WinInput {
+            scope: Some(pid),
+            ..Default::default()
+        }
     }
+
+    /// `key` (`None`: a letter) is about to go down. A box that comes to its
+    /// keys late gets its time for each.
+    fn in_time(&self, key: Option<Key>) -> PlatformResult<()> {
+        if !types_late() {
+            return Ok(());
+        }
+        let mut late = self.late.lock().unwrap_or_else(|e| e.into_inner());
+        late.press(key, Instant::now())
+    }
+}
+
+/// Is the cursor in a text box that comes to its keys late?
+fn types_late() -> bool {
+    let mut about = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain queries. `about` is a valid out pointer that says how
+    // large it is; a window or thread that has gone just fails.
+    let asked = unsafe {
+        let thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        GetGUIThreadInfo(thread, &mut about)
+    };
+    asked.is_ok() && comes_late(&super::system::class_name(about.hwndFocus))
 }
 
 /// The virtual desktop now (monitors come and go).
@@ -203,11 +233,15 @@ impl PlatformInput for WinInput {
             _ => key_vk(key),
         }
         .ok_or_else(|| PlatformError::unsupported(format!("{key:?} has no key on Windows")))?;
+        if down {
+            self.in_time(Some(key))?;
+        }
         send(&[vk_input(vk, down)])
     }
 
     fn post_text(&self, text: &str, dest: KeyDest) -> PlatformResult<()> {
         keys_allowed(dest, self.scope, super::system::foreground_pid)?;
+        self.in_time(None)?;
         let mut inputs = Vec::new();
         for unit in text_units(text) {
             match unit {
@@ -266,6 +300,35 @@ impl PlatformInput for WinInput {
         // SAFETY: `p` is a valid out pointer for the call.
         unsafe { GetCursorPos(&mut p) }.map_err(super::com::err("GetCursorPos"))?;
         Ok(Point::new(f64::from(p.x), f64::from(p.y)))
+    }
+
+    fn caught_up(&self) -> PlatformFuture<'_, ()> {
+        let by = self.late.lock().unwrap_or_else(|e| e.into_inner()).by();
+        Box::pin(async move {
+            if let Some(by) = by {
+                tokio::time::sleep_until(by.into()).await;
+            }
+            Ok(())
+        })
+    }
+
+    fn types_exactly(&self) -> bool {
+        !types_late()
+    }
+
+    fn shortcut_lasts(&self) -> Duration {
+        if types_late() {
+            COMES_WITHIN
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    /// One that is sent in two halves, of which such a box sees the second
+    /// twice.
+    fn has_no_key_for(&self, text: &str) -> Option<char> {
+        let halves = text.chars().find(|c| c.len_utf16() > 1)?;
+        types_late().then_some(halves)
     }
 
     fn watch_physical_input(&self, handler: RawEventHandler) -> PlatformResult<StreamHandle> {

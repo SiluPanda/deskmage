@@ -36,7 +36,7 @@ use deskmage_core::snapshot::{
     AppContext, ElementSource, NativeHandle, RawElement, RawSnapshot, Role,
 };
 use tokio::sync::oneshot;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, SetLastError, WIN32_ERROR, WPARAM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, SAFEARRAY};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
@@ -53,14 +53,16 @@ use windows::Win32::UI::Accessibility::{
     TreeScope_Subtree, UIA_EVENT_ID, UIA_PATTERN_ID, UIA_PROPERTY_ID,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DC_HASDEFID, DM_GETDEFID, GA_ROOT, GetAncestor, GetClassNameW, GetDlgItem, GetForegroundWindow,
-    IsIconic, SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageTimeoutW, SetForegroundWindow, ShowWindow,
+    DC_HASDEFID, DM_GETDEFID, ES_READONLY, GA_ROOT, GWL_STYLE, GetAncestor, GetClassNameW,
+    GetDlgItem, GetForegroundWindow, GetWindowLongW, IsIconic, SMTO_ABORTIFHUNG, SW_RESTORE,
+    SendMessageTimeoutW, SetForegroundWindow, ShowWindow,
 };
 use windows::core::{BSTR, Interface};
 use windows_core::{ComObject, HRESULT, IUnknown, Ref};
 
 use super::com::{Com, i32_array, text, variant_i32s};
 use super::system;
+use crate::keys;
 use crate::uia::{self, Facts, Matches, control, event, pattern, property};
 
 /// How deep a snapshot walks, and how many elements it keeps, by default.
@@ -208,6 +210,51 @@ fn typed_into(el: &IUIAutomationElement) -> bool {
     // SAFETY: a getter on a live element.
     let kind = unsafe { el.CurrentControlType() }.map_or(0, |c| c.0);
     matches!(kind, control::EDIT | control::SPINNER)
+}
+
+/// Put `text` where the cursor is in `el`, as an edit window does that itself:
+/// the person can undo it. Only in one that does not get exactly what is typed
+/// ([`keys::comes_late`]). Others may not want all that they would take so.
+fn insert(el: &IUIAutomationElement, text: &str) -> PlatformResult<()> {
+    /// `EM_REPLACESEL`.
+    const REPLACE_SELECTION: u32 = 0x00C2;
+    const CAN_BE_UNDONE: WPARAM = WPARAM(1);
+    // SAFETY: a getter on a live element.
+    let window = unsafe { el.CurrentNativeWindowHandle() }.unwrap_or_default();
+    if !keys::comes_late(&system::class_name(window)) {
+        return Err(PlatformError::unsupported(
+            "insert text: UI Automation cannot type at the caret, so it is typed instead",
+        ));
+    }
+    let text = keys::edit_text(text);
+    // SAFETY: a query on a window that may be gone by now (it fails then).
+    // The message is of those whose text Windows itself takes to another
+    // process, before the call returns: up to its NUL, which is there.
+    let answered = unsafe {
+        if GetWindowLongW(window, GWL_STYLE) & ES_READONLY != 0 {
+            return Err(PlatformError::NotTaken(
+                "nothing can be written there".into(),
+            ));
+        }
+        SetLastError(WIN32_ERROR(0));
+        SendMessageTimeoutW(
+            window,
+            REPLACE_SELECTION,
+            CAN_BE_UNDONE,
+            LPARAM(text.as_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            TIMEOUT_MS,
+            None,
+        )
+    };
+    if answered.0 != 0 {
+        return Ok(());
+    }
+    let why = windows_core::Error::from_thread();
+    Err(match why.code().is_ok() {
+        true => PlatformError::Timeout("insert text: the app did not answer".into()),
+        false => err("insert text")(why),
+    })
 }
 
 /// A cache request for `props` over `scope`. Properties this Windows does
@@ -942,9 +989,7 @@ impl Uia {
                 // SAFETY: a call on a live pattern; the BSTR outlives it.
                 unsafe { p.SetValue(&BSTR::from(v.as_str())) }.map_err(err("set value"))
             }
-            ElementOp::InsertText(_) => Err(PlatformError::unsupported(
-                "insert text: UI Automation cannot type at the caret, so it is typed instead",
-            )),
+            ElementOp::InsertText(t) => insert(el, &t),
             ElementOp::ScrollBy { dx, dy } => self.scroll(el, dx, dy),
             ElementOp::Raise => self.raise(el),
         }

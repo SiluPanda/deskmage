@@ -9,7 +9,7 @@ logic) is the same everywhere. Each OS plugs in behind six traits:
 |---|---|---|
 | macOS 14+ (Apple Silicon) | `deskmage-platform-macos`, a Swift bridge | Tested on a real Mac (Phases 1–3). |
 | Linux (X11, Wayland) | `deskmage-platform-linux`, safe Rust | Unit-tested against protocol fakes, and run live under GNOME [on X11](#run-live-on-x11) and [on Wayland](#run-live-on-wayland), with GTK 3, GTK 4 and Qt 6 apps and Chrome. **KDE is awaiting validation.** |
-| Windows 10 1809+ / 11 | `deskmage-platform-win`, the `windows` crate | Unit-tested, and run live on Windows Server 2025 ([what was tried](#run-live-on-windows)). **Windows 10 and 11 themselves are awaiting validation.** |
+| Windows 10 1809+ / 11 | `deskmage-platform-win`, the `windows` crate | Unit-tested, and run live on Windows 11 and Windows Server 2025 ([what was tried](#run-live-on-windows)). **Windows 10 is awaiting validation.** |
 
 `--sim` (the simulated desktop) works on every OS.
 
@@ -270,7 +270,7 @@ other modules, and runs on every OS.
 | capability | how |
 |---|---|
 | accessibility | UI Automation on a worker thread of its own: cached tree walks; the Invoke, Toggle, SelectionItem, ExpandCollapse, Value, Scroll and LegacyIAccessible patterns; focus, window, structure and property events |
-| synthetic input | `SendInput`, every event tagged as deskmage's (`dwExtraInfo`) |
+| synthetic input | `SendInput`, every event tagged as deskmage's (`dwExtraInfo`). Text for Windows 11's Notepad is put in by its text box itself (`EM_REPLACESEL`), and the keys of a shortcut stay down for 50 ms there: that box looks later than others at which keys it got |
 | the user's own input (mouse yield, Esc×2) | low-level keyboard and mouse hooks: an untagged event is the user's, and Esc Esc releases every modifier deskmage holds |
 | capture | Desktop Duplication: the GPU halves each frame down a mip chain, and Windows' dirty and move rectangles say where it changed; screenshots through GDI |
 | text recognition | Windows OCR (`Windows.Media.Ocr`), in the user's languages |
@@ -349,9 +349,18 @@ has the requests and how each is checked. That covers UI Automation's trees, eve
 actions in those apps, `SendInput`, the low-level hooks and Desktop Duplication. The last
 request is to delete a file: nobody clicks the approval card there, and the file must stay.
 
+The same requests ran on GitHub's Windows 11 machine (version 24H2, on an ARM processor, which
+translates deskmage's x86_64 code), but for the sum, as there is no calculator on it.
+
+In Chrome and Edge, on Windows Server 2025, clicks of the real pointer were compared with what a
+test page felt: 74 of 76 landed in the middle of their button, over DevTools and through UI
+Automation, with the window where it opened, moved and maximized, the page scrolled, and
+everything drawn 1.5 times as large. The two others were not made, because the button had just
+been scrolled into view and was not in the first look at the page.
+
 Still to be tried on a real machine:
 
-- Windows 10 and 11, and WPF, Chromium and Firefox apps in depth;
+- Windows 10, and WPF and Firefox apps;
 - a click on the approval card, which counts only from a real mouse;
 - Desktop Duplication on real GPUs: mip generation, rotated displays, several adapters;
 - the screenshots, and the password fields blacked out in them;

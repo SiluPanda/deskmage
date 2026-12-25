@@ -7,6 +7,8 @@
 //! every layout (their ASCII capitals); anything else is looked up in the
 //! foreground window's layout, or typed as a Unicode character.
 
+use std::time::{Duration, Instant};
+
 use deskmage_core::keys::{Key, Modifier, NamedKey};
 use deskmage_core::platform::{KeyDest, PlatformError, PlatformResult};
 
@@ -148,6 +150,50 @@ pub fn text_units(text: &str) -> Vec<TextUnit> {
     out
 }
 
+/// Is a window of this class a text box that comes to its keys late? The one
+/// of Windows 11's Notepad puts each key aside at first. Some milliseconds
+/// later it asks Windows which letter was typed, and whether Ctrl and Shift
+/// are down, and is told what is so by then. Of letters that are typed at
+/// once, all but the first few come out as the last one, and a quick Ctrl+A
+/// types an “a”. Text that the box puts in itself is right.
+pub fn comes_late(class: &str) -> bool {
+    class == "RichEditD2DPT"
+}
+
+/// How long such a box gets for a key. It took 6 ms on a slow computer.
+pub const COMES_WITHIN: Duration = Duration::from_millis(50);
+
+/// By when such a box has come to the last key it got.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Late(Option<Instant>);
+
+impl Late {
+    /// `key` goes down now (`None`: a letter is typed), unless the box has
+    /// yet to come to the one before.
+    pub fn press(&mut self, key: Option<Key>, now: Instant) -> PlatformResult<()> {
+        if self.0.is_some_and(|by| now < by) {
+            return Err(PlatformError::Behind);
+        }
+        // It asks for a modifier only with the key that it is held for.
+        if !matches!(key, Some(Key::Modifier(_))) {
+            self.0 = Some(now + COMES_WITHIN);
+        }
+        Ok(())
+    }
+
+    pub fn by(&self) -> Option<Instant> {
+        self.0
+    }
+}
+
+/// `text` as an edit window takes it: CR LF ends each line, and NUL the
+/// whole.
+pub fn edit_text(text: &str) -> Vec<u16> {
+    let lines = text.replace("\r\n", "\n").replace('\r', "\n");
+    let whole = lines.replace('\0', "").replace('\n', "\r\n");
+    whole.encode_utf16().chain([0]).collect()
+}
+
 /// The key a virtual-key code is, for the kill switch (letters and digits
 /// as themselves; only Esc and the modifiers matter, and any other key
 /// just breaks an Esc pair). Unknown codes are distinct private-use chars.
@@ -281,6 +327,47 @@ mod tests {
         assert_eq!(key_vk(Key::Char('7')), Some(0x37));
         assert_eq!(key_vk(Key::Char('/')), None);
         assert_eq!(key_vk(Key::Char('é')), None);
+    }
+
+    #[test]
+    fn a_box_that_comes_late_gets_its_time_for_each_key() {
+        assert!(comes_late("RichEditD2DPT"));
+        for class in [
+            "Edit",
+            "RichEdit20W",
+            "RICHEDIT50W",
+            "InputSiteWindowClass",
+            "",
+        ] {
+            assert!(!comes_late(class), "{class}");
+        }
+        let (ctrl, a) = (Key::Modifier(Modifier::Control), Key::Char('a'));
+        let start = Instant::now();
+        let mut late = Late::default();
+        assert_eq!(late.by(), None);
+        // The keys of a shortcut go down together.
+        assert_eq!(late.press(Some(ctrl), start), Ok(()));
+        assert_eq!(late.press(Some(a), start), Ok(()));
+        assert_eq!(late.by(), Some(start + COMES_WITHIN));
+        // Whatever is next waits until then.
+        let early = start + COMES_WITHIN / 2;
+        for key in [Some(ctrl), Some(a), None] {
+            assert_eq!(late.press(key, early), Err(PlatformError::Behind));
+        }
+        assert_eq!(late.by(), Some(start + COMES_WITHIN));
+        let next = start + COMES_WITHIN;
+        assert_eq!(late.press(None, next), Ok(()));
+        assert_eq!(late.press(None, next), Err(PlatformError::Behind));
+        assert_eq!(late.by(), Some(next + COMES_WITHIN));
+    }
+
+    #[test]
+    fn an_edit_window_gets_whole_lines() {
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
+        assert_eq!(edit_text("Milk\nEggs"), wide("Milk\r\nEggs"));
+        assert_eq!(edit_text("a\r\nb\rc\n"), wide("a\r\nb\r\nc\r\n"));
+        // Nothing after a NUL would arrive.
+        assert_eq!(edit_text("1\0 € 😀"), wide("1 € 😀"));
     }
 
     #[test]

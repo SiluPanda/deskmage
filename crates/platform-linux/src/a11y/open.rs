@@ -255,7 +255,9 @@ impl Opening<'_> {
         let mut keyboard = None;
         if let Ok(Some((w, info))) = self.inner.active_window_now(self.conn).await {
             let a = self.inner.app(self.conn, &w.bus).await;
-            let named = [a.identity.as_deref(), Some(a.name.as_str())];
+            // GNOME's terminal runs as `gnome-terminal-server`, which its
+            // `.desktop` file does not say.
+            let named = [a.identity.as_deref(), Some(&a.name), a.shown.as_deref()];
             if named.into_iter().flatten().any(|n| self.app.goes_by(n))
                 || new(&|b| !b.apps.contains(&w.bus))
             {

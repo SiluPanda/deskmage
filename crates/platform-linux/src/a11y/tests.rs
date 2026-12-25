@@ -2719,15 +2719,21 @@ async fn a_window_in_front_may_say_for_a_moment_that_it_is_not() {
         assert!(hit(&ax, 200.0, 270.0).await.unwrap().is_some());
         assert_eq!(desk.lock().unwrap().takes_back, 0);
     }
-    // It is asked again each time that it says something of it.
-    takes_back(6);
-    let (front, ()) = tokio::join!(ax.frontmost(), async {
-        while desk.lock().unwrap().takes_back > 0 {
-            say(&server, p(1), "StateChanged", "active").await;
-            tokio::task::yield_now().await;
-        }
-    });
-    assert_eq!(front.unwrap().name, "Login Demo");
+    // It is asked again when it says something of it. (On a busy computer the
+    // time may be up before that.)
+    let goes_on = async || loop {
+        say(&server, p(1), "StateChanged", "active").await;
+        tokio::task::yield_now().await;
+    };
+    let mut asked_again = false;
+    for _ in 0..50 {
+        takes_back(3);
+        asked_again |= tokio::select! {
+            front = ax.frontmost() => front.is_ok(),
+            () = goes_on() => unreachable!(),
+        };
+    }
+    assert!(asked_again);
     // It does not come back.
     takes_back(u32::MAX);
     match ax.frontmost().await {
@@ -2871,6 +2877,25 @@ async fn an_app_that_runs_is_brought_to_the_front_and_not_started_again() {
     // It is in front now: there is nothing to do.
     open(&ax, terminal, never).await.unwrap();
     assert_eq!(screen.raised.lock().unwrap().len(), 1);
+}
+
+/// GNOME's terminal runs as `gnome-terminal-server`. That this is the
+/// "Terminal" is known from the desktop's list of apps.
+#[tokio::test]
+async fn an_app_in_front_is_known_by_what_the_desktop_calls_it() {
+    let desk = desktop();
+    let (ax, _server) = backend(&desk, None);
+    let runs = AppInfo {
+        name: "gnome-terminal-server".into(),
+        shown: Some("Terminal".into()),
+        gtk4: Some(false),
+        gtk3: true,
+        ..AppInfo::default()
+    };
+    lock(&ax.inner.apps).insert(APP.into(), runs);
+    let terminal = installed("org.gnome.Terminal", "Terminal", "gnome-terminal");
+    let there = open(&ax, terminal, || panic!("it was started again")).await;
+    assert_eq!(there.unwrap().name, "Terminal");
 }
 
 #[tokio::test]

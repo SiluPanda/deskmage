@@ -1464,31 +1464,50 @@ impl Engine {
         Ok(b.focused().await?)
     }
 
-    /// The element that gets the keys of `action`. The step before may
-    /// still be moving the focus, so this waits a little, on events, for it
-    /// to reach the field that was clicked, or to leave a button if there
-    /// are words to type, or a list if it is cleared first. The field that
-    /// was clicked stands in where the app does not tell the focus.
+    /// The element in `app` that gets the keys of `action`. The step before
+    /// may still be moving the focus, or have opened a window that has yet to
+    /// put it somewhere. So this waits a little, on events, for it to reach
+    /// the field that was clicked, or one for the text: words are lost on a
+    /// button, and to clear anything but a text first is to delete it. The
+    /// field that was clicked stands in where the app does not tell the focus.
     async fn focus_for(
         &self,
         run: &Run,
         source: ElementSource,
+        app: &AppContext,
         action: &Action,
     ) -> Result<Option<LiveElement>, StepError> {
         use tokio::sync::broadcast::error::RecvError;
+        let clears = matches!(
+            action,
+            Action::Type {
+                clear_first: true,
+                ..
+            }
+        );
+        let takes_it = |f: Option<&LiveElement>| {
+            let cleared = !clears || crate::firewall::takes_away_text(f.map(|l| &l.role), app);
+            cleared && !f.is_some_and(|l| is_no_field_for(action, l))
+        };
         let arrived = |f: Option<&LiveElement>| match &run.clicked {
             Some((at, _)) => f.is_some_and(|l| l.role.is_text_input() && l.frame.contains(*at)),
-            None => !f.is_some_and(|l| is_no_field_for(action, l)),
+            None => takes_it(f),
         };
         // Subscribe before looking: a move between the two is seen.
         let mut rx = self.router.bus().subscribe();
-        let deadline = Instant::now() + FOCUS_MOVES_WITHIN;
+        let deadline = Instant::now()
+            + match run.clicked {
+                Some(_) => FOCUS_MOVES_WITHIN,
+                None => FIELD_COMES_WITHIN,
+            };
         loop {
             let last = run.inputs == 0 || Instant::now() >= deadline;
             let focused = self.focused(source).await?;
             if last || arrived(focused.as_ref()) || run.cancel.is_cancelled() {
                 return Ok(or_clicked(run, focused));
             }
+            // Not every app says that it moved.
+            let look_again = deadline.min(Instant::now() + LOOK_AGAIN);
             loop {
                 tokio::select! {
                     biased;
@@ -1498,7 +1517,7 @@ impl Engine {
                         Ok(_) => {}
                         Err(RecvError::Closed) => return Ok(or_clicked(run, focused)),
                     },
-                    _ = tokio::time::sleep_until(deadline) => break,
+                    _ = tokio::time::sleep_until(look_again) => break,
                 }
             }
         }
@@ -2920,7 +2939,8 @@ impl Engine {
         };
         let mut rx = self.router.bus().subscribe();
         for _ in 0..MENUS {
-            if self.input.tap(&escape, dest).is_err() {
+            let pressed = self.keyed(run, || self.input.tap(&escape, dest));
+            if pressed.await.is_err() {
                 return false;
             }
             let deadline = Instant::now() + CLOSES_WITHIN;
@@ -3378,7 +3398,12 @@ impl Engine {
     ) -> Result<(), StepError> {
         if !self.backend_key(run, source, near, combo).await? {
             let dest = dest()?;
-            self.keyed(run, || self.input.tap(combo, dest)).await?;
+            loop {
+                let pressed = self.input.press(combo, dest, &run.cancel).await;
+                if !self.again(run, pressed).await? {
+                    break;
+                }
+            }
         }
         Ok(())
     }
@@ -3390,16 +3415,37 @@ impl Engine {
         run: &Run,
         press: impl Fn() -> Result<(), InputError>,
     ) -> Result<(), StepError> {
-        while let Err(e) = press() {
-            if e != InputError::Platform(PlatformError::Behind) {
-                return Err(e.into());
-            }
-            tokio::select! {
-                read = self.input.backend().caught_up() => read?,
-                () = run.cancel.cancelled() => return Err(InputError::Fused.into()),
-            }
-        }
+        while self.again(run, press()).await? {}
         Ok(())
+    }
+
+    /// Are the keys to be pressed again? They were not, if the app was
+    /// behind. By now it has caught up.
+    async fn again(&self, run: &Run, pressed: Result<(), InputError>) -> Result<bool, StepError> {
+        match pressed {
+            Ok(()) => Ok(false),
+            Err(InputError::Platform(PlatformError::Behind)) => {
+                self.caught_up(run).await?;
+                Ok(true)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    async fn caught_up(&self, run: &Run) -> Result<(), StepError> {
+        tokio::select! {
+            read = self.input.backend().caught_up() => Ok(read?),
+            () = run.cancel.cancelled() => Err(InputError::Fused.into()),
+        }
+    }
+
+    /// Before text goes into a field past the keys: an app that is slow with
+    /// those would come to the ones before it only after it.
+    async fn keys_first(&self, run: &Run) -> Result<(), StepError> {
+        match self.input.backend().types_exactly() {
+            true => Ok(()),
+            false => self.caught_up(run).await,
+        }
     }
 
     /// Type `text` into `field` (or wherever the focus is), after what is
@@ -3419,6 +3465,7 @@ impl Engine {
         if clear {
             let cleared = match field {
                 Some(f) if self.inserts(run, field) => {
+                    self.keys_first(run).await?;
                     match self.perform(f, ElementOp::SetValue(String::new())).await {
                         Ok(()) => true,
                         Err(StepError::Platform(PlatformError::Unsupported(_))) => false,
@@ -3529,6 +3576,7 @@ impl Engine {
             let seg = seg.strip_suffix('\r').unwrap_or(seg);
             if !seg.is_empty() {
                 let done = if semantic {
+                    self.keys_first(run).await?;
                     match self
                         .perform(
                             field.expect("checked"),
@@ -3563,7 +3611,7 @@ impl Engine {
                 };
                 if !pressed {
                     semantic = false;
-                    self.input.tap(&ret, dest)?;
+                    self.keyed(run, || self.input.tap(&ret, dest)).await?;
                 }
                 *sent = true;
             }
@@ -3993,8 +4041,11 @@ impl Engine {
         clicked?;
         run.inputs += 1;
         run.clicked = Some((t.point, field.clone()));
-        let now = self.focus_for(run, t.source, action).await.map_err(fail)?;
-        match now.is_some_and(|l| l.role.is_text_input() && l.frame.contains(t.point)) {
+        let now = self.focus_for(run, t.source, &field.app, action).await;
+        match now
+            .map_err(fail)?
+            .is_some_and(|l| l.role.is_text_input() && l.frame.contains(t.point))
+        {
             true => Ok(()),
             // The keys would go somewhere else.
             false => Err(fail(StepError::Shifted(
@@ -4375,6 +4426,7 @@ impl Engine {
                     Ok(None)
                 }
                 Action::SetValue { value, .. } => {
+                    self.keys_first(run).await?;
                     self.perform(
                         target.expect("set_value has a target"),
                         ElementOp::SetValue(value.clone()),
@@ -4941,7 +4993,7 @@ impl Engine {
             Action::Type { .. } | Action::Key { .. } | Action::SetValue { .. }
         );
         let focused = if needs_focus && target.is_none() {
-            match self.focus_for(run, focus_source, action).await {
+            match self.focus_for(run, focus_source, &app, action).await {
                 Ok(f) => f,
                 Err(e) => return stop_with(run, err_end(e), None, String::new()),
             }
@@ -5706,8 +5758,8 @@ fn lands_in_the_middle(action: &Action, mode: ExecMode, source: ElementSource) -
     }
 }
 
-/// How often a window that is not there yet is looked for, if nothing tells
-/// that it has come.
+/// How often a window or a field that is not there yet is looked for, if
+/// nothing tells that it has come.
 const LOOK_AGAIN: Duration = Duration::from_millis(100);
 
 /// How long a tooltip may stay once the pointer has left its place (Qt's
@@ -5729,10 +5781,15 @@ const DROP_RESTS: Duration = Duration::from_millis(300);
 /// How long the focus may take to move after a click.
 const FOCUS_MOVES_WITHIN: Duration = Duration::from_millis(400);
 
+/// How long a window that opens may take to put the focus in the field that
+/// text is for. After that, a person is asked, or the text is not typed.
+const FIELD_COMES_WITHIN: Duration = Duration::from_secs(2);
+
 /// Is `action` text for a field, and `control`, which has the focus, none?
 /// Words typed into what is only pressed are lost, and may press it. (Digits
 /// and signs may be for its window: a calculator.) To clear a list first is
-/// to delete all that is in it.
+/// to delete all that is in it. If the desktop has the focus, no window has:
+/// letters pick from the menus of the one in front then.
 fn is_no_field_for(action: &Action, control: &LiveElement) -> bool {
     let Action::Type {
         text, clear_first, ..
@@ -5741,7 +5798,9 @@ fn is_no_field_for(action: &Action, control: &LiveElement) -> bool {
         return false;
     };
     let words = text.chars().any(|c| c.is_alphabetic() || c.is_whitespace());
-    words && control.role.takes_no_text() || *clear_first && control.role.is_of_a_list()
+    control.role.is_desktop()
+        || words && control.role.takes_no_text()
+        || *clear_first && control.role.is_of_a_list()
 }
 
 /// The text field that a click with the pointer goes to, and where.
@@ -6830,6 +6889,9 @@ mod page_backend_tests {
         /// The element that has the focus.
         focus: Mutex<Option<u64>>,
         done: Mutex<Vec<(u64, ElementOp)>>,
+        /// When each was begun, and how long each takes.
+        begun: Mutex<Vec<Instant>>,
+        takes: Mutex<Duration>,
         /// What an element says it does not do, and what turns out so.
         lacks: Mutex<Vec<(u64, ElementOp)>>,
         refuses: Mutex<Vec<(u64, ElementOp)>>,
@@ -6863,6 +6925,8 @@ mod page_backend_tests {
                 unseen: AtomicBool::default(),
                 focus: Mutex::default(),
                 done: Mutex::default(),
+                begun: Mutex::default(),
+                takes: Mutex::default(),
                 lacks: Mutex::default(),
                 refuses: Mutex::default(),
                 menus: Mutex::default(),
@@ -6977,7 +7041,12 @@ mod page_backend_tests {
         fn perform(&self, h: NativeHandle, op: ElementOp) -> PlatformFuture<'_, ()> {
             let refuses = self.refuses.lock().unwrap().contains(&(h.0, op.clone()));
             self.done.lock().unwrap().push((h.0, op));
+            self.begun.lock().unwrap().push(Instant::now());
+            let takes = *self.takes.lock().unwrap();
             Box::pin(async move {
+                if !takes.is_zero() {
+                    tokio::time::sleep_until(Instant::now() + takes).await;
+                }
                 match refuses {
                     true => Err(PlatformError::unsupported("it does not do that")),
                     false => Ok(()),
@@ -9265,6 +9334,76 @@ mod page_backend_tests {
         assert_eq!(desk.written(), [4, 4], "cleared, and written to");
     }
 
+    /// A window that has just opened puts the focus in its field a moment
+    /// later. Text waits for that where it would be lost, or would first
+    /// delete something else.
+    #[tokio::test(start_paused = true)]
+    async fn text_waits_for_the_field_of_a_window_that_opens() {
+        let desktop = || Role::Other(Role::DESKTOP.into());
+        // What has the focus first, whether it is cleared, and whether the
+        // text waits.
+        for (first, clear_first, waits) in [
+            (Some(desktop()), true, true),
+            (Some(Role::Dialog), true, true),
+            (Some(Role::Cell), true, true),
+            (None, true, true),
+            (Some(desktop()), false, true),
+            (Some(Role::Button), false, true),
+            (Some(Role::Dialog), false, false),
+            (None, false, false),
+            (Some(Role::TextArea), true, false),
+        ] {
+            for comes in [true, false] {
+                let case = format!("{first:?} {clear_first} {comes}");
+                let (e, desk, _input) = refocusing(vec![(4, Role::TextField)], None);
+                let focus = |on: Option<(u64, Role)>| {
+                    *desk.focus.lock().unwrap() = on.map(holder).into_iter().collect();
+                };
+                focus(first.clone().map(|role| (3, role)));
+                let opens = Action::Key {
+                    combo: "ctrl+shift+s".parse().unwrap(),
+                    target: None,
+                };
+                let name = Action::Type {
+                    text: "note 7.txt".into(),
+                    clear_first,
+                    target: None,
+                };
+                let batch = Batch {
+                    id: None,
+                    mode: ExecMode::Drive,
+                    actions: vec![opens, name],
+                };
+                let started = Instant::now();
+                // Nothing says that the focus has moved.
+                let arrives = async {
+                    tokio::time::sleep_until(started + FIELD_COMES_WITHIN / 2).await;
+                    if comes {
+                        focus(Some((4, Role::TextField)));
+                    }
+                };
+                let (res, ()) = tokio::join!(e.run_batch(batch, None, None), arrives);
+                let took = Duration::from_micros(res.steps[1].elapsed_us);
+                let ends = match (waits, comes, clear_first, &first) {
+                    (false, ..) | (_, true, ..) => "Completed",
+                    // A list, a button and the desktop take no text. Of
+                    // anything else a person says whether it is one.
+                    (.., false, _) | (.., Some(Role::Cell)) => "Diverged",
+                    (.., Some(role)) if role.is_desktop() => "Diverged",
+                    _ => "Denied",
+                };
+                let status = format!("{:?}", res.status);
+                assert!(status.starts_with(ends), "{case}: {status}");
+                let (least, most) = match (waits, comes) {
+                    (false, _) => (Duration::ZERO, LOOK_AGAIN),
+                    (_, true) => (FIELD_COMES_WITHIN / 2, FIELD_COMES_WITHIN / 2 + LOOK_AGAIN),
+                    _ => (FIELD_COMES_WITHIN, FIELD_COMES_WITHIN + LOOK_AGAIN),
+                };
+                assert!((least..=most).contains(&took), "{case}: {took:?}");
+            }
+        }
+    }
+
     /// The keys for "select all" do something else in this app, so that the
     /// Delete key takes away only what was selected in the field.
     #[tokio::test(start_paused = true)]
@@ -9469,6 +9608,136 @@ mod page_backend_tests {
         let typed = run("aübäc", stop).await;
         assert_eq!((typed.0.as_str(), typed.1), ("aüb", 1));
         assert!(typed.2.contains("ClientRequest"), "{typed:?}");
+    }
+
+    /// A field like that of Windows 11's Notepad. It comes to a key a moment
+    /// after it got it, and asks only then which others are down.
+    #[derive(Default)]
+    struct ComesLate {
+        keys: RecordingInput,
+        /// When it got each key, and when each was let go.
+        got: Mutex<Vec<(Instant, Key, bool)>>,
+    }
+
+    impl ComesLate {
+        const WITHIN: Duration = Duration::from_millis(50);
+
+        /// When it has come to all it has.
+        fn by(&self) -> Option<Instant> {
+            let got = self.got.lock().unwrap();
+            let last = got
+                .iter()
+                .rfind(|(_, k, down)| *down && !matches!(k, Key::Modifier(_)));
+            last.map(|(at, ..)| *at + Self::WITHIN)
+        }
+    }
+
+    impl PlatformInput for ComesLate {
+        fn post_key(&self, key: Key, down: bool, dest: KeyDest) -> PlatformResult<()> {
+            if down && self.by().is_some_and(|by| Instant::now() < by) {
+                return Err(PlatformError::Behind);
+            }
+            self.got.lock().unwrap().push((Instant::now(), key, down));
+            self.keys.post_key(key, down, dest)
+        }
+        fn post_text(&self, text: &str, dest: KeyDest) -> PlatformResult<()> {
+            self.keys.post_text(text, dest)
+        }
+        fn post_mouse(&self, ev: crate::platform::MouseEvent) -> PlatformResult<()> {
+            self.keys.post_mouse(ev)
+        }
+        fn post_scroll(&self, at: Point, dx: i32, dy: i32) -> PlatformResult<()> {
+            self.keys.post_scroll(at, dx, dy)
+        }
+        fn cursor_position(&self) -> PlatformResult<Point> {
+            self.keys.cursor_position()
+        }
+        fn types_exactly(&self) -> bool {
+            false
+        }
+        fn shortcut_lasts(&self) -> Duration {
+            Self::WITHIN
+        }
+        fn caught_up(&self) -> PlatformFuture<'_, ()> {
+            Box::pin(async {
+                if let Some(by) = self.by() {
+                    tokio::time::sleep_until(by).await;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    /// Text that is put into a field at once does not come before the keys
+    /// that were pressed before it.
+    #[tokio::test(start_paused = true)]
+    async fn text_does_not_overtake_keys() {
+        for mode in [ExecMode::Drive, ExecMode::Auto] {
+            let window = RawSnapshot {
+                source: ElementSource::Ax,
+                app: app("Notepad", 7),
+                elements: vec![
+                    el(1, Role::Window, "Untitled", None),
+                    el(3, Role::TextArea, "Text editor", Some(0)),
+                ],
+            };
+            let desk = Covering::new(vec![window], 7);
+            *desk.focus.lock().unwrap() = Some(3);
+            // Pressing a key takes no time here. So what is begun in the same
+            // moment comes after it.
+            *desk.takes.lock().unwrap() = Duration::from_millis(1);
+            let input = Arc::new(ComesLate::default());
+            let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+            let key = |combo: &str| Action::Key {
+                combo: combo.parse().unwrap(),
+                target: None,
+            };
+            let text = |text: &str, clear_first| Action::Type {
+                text: text.into(),
+                clear_first,
+                target: None,
+            };
+            let mut batch = one(mode, key("ctrl+End"));
+            batch.actions.extend([
+                text("milk\neggs\n\n", false),
+                text("bread", false),
+                key("Left"),
+                text("jam", true),
+                key("Return"),
+                Action::SetValue {
+                    target: Target::label("Text editor"),
+                    value: "all".into(),
+                },
+            ]);
+            let res = e.run_batch(batch, None, None).await;
+            assert!(res.is_completed(), "{mode:?}: {:?}", res.status);
+            let insert = |t: &str| (3, ElementOp::InsertText(t.into()));
+            let given = [
+                insert("milk\neggs"),
+                insert("bread"),
+                (3, ElementOp::SetValue(String::new())),
+                insert("jam"),
+                (3, ElementOp::SetValue("all".into())),
+            ];
+            assert_eq!(*desk.done.lock().unwrap(), given, "{mode:?}");
+            let got = input.got.lock().unwrap().clone();
+            let modifier = |k: &Key| matches!(k, Key::Modifier(_));
+            let keys = got.iter().filter(|(_, k, down)| *down && !modifier(k));
+            let keys: Vec<Instant> = keys.map(|(at, ..)| *at).collect();
+            assert_eq!(keys.len(), 5, "{got:?}");
+            // It came to each key before the next, and before other text.
+            let texts = desk.begun.lock().unwrap().clone();
+            for (i, key) in keys.iter().enumerate() {
+                let by = *key + ComesLate::WITHIN;
+                assert!(keys.get(i + 1).is_none_or(|next| *next >= by));
+                let early = texts.iter().filter(|text| *key <= **text && **text < by);
+                assert_eq!(early.count(), 0, "{mode:?}: key {i} {got:?} {texts:?}");
+            }
+            // Ctrl was down until then too.
+            let ctrl = got.iter().filter(|(_, k, _)| modifier(k));
+            let ctrl: Vec<Instant> = ctrl.map(|(at, ..)| *at).collect();
+            assert!(ctrl[1] >= ctrl[0] + ComesLate::WITHIN, "{got:?}");
+        }
     }
 
     /// What was changed on the keyboard for a batch does not stay so, however

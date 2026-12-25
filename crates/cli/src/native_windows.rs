@@ -13,7 +13,8 @@
 //! user opts in (`--cdp`).
 //!
 //! The Windows backend is unit-tested on every OS and has run live on
-//! Windows Server 2025. `PLATFORMS.md` lists what still waits for a machine.
+//! Windows 11 and Windows Server 2025. `PLATFORMS.md` lists what still waits
+//! for a machine.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

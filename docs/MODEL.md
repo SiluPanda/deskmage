@@ -92,9 +92,15 @@ a design from 2016) it took 8 to 94 s, half of them less than 35 s, and it did t
 
 **On other systems** we tried less, on the machines that GitHub lends out:
 
+- **GNOME on Wayland:** 24 of the same 30, on a virtual PC with Ubuntu 24.04, 15 to 58 s each. Copying
+  the file went wrong too: it selected the Desktop folder, did not open it, and the copy went to the
+  folder around it.
 - **Windows Server 2025:** 6 of 6. It wrote in Notepad, worked out 18 times 7, made a folder and
   renamed a file in File Explorer, opened github.com, and waited for a click before deleting a file.
   Nobody clicked, and the file stayed. A turn took 2 to 14 s on that machine's 4 virtual processors.
+- **Windows 11:** 6 of 6. The same, but it opened the Downloads folder in place of the sum, as there is
+  no calculator on that machine. It has an ARM processor and has to translate our program for it, so
+  a request took 70 to 262 s.
 - **macOS 15, 26 and 27:** 11 of 11 on each. It worked out 18 times 7 in the calculator, wrote in
   TextEdit, made a folder and renamed a file in the Finder, set a reminder, saved a contact with its
   number, put an appointment at 3 pm in the calendar, wrote a note and opened github.com. "Empty the

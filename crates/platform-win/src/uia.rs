@@ -186,10 +186,14 @@ pub fn clip_value(v: &str) -> String {
 pub fn platform_error(hresult: i32, what: &str, message: &str) -> PlatformError {
     match hresult as u32 {
         // UIA_E_ELEMENTNOTAVAILABLE; RPC_E_DISCONNECTED; CO_E_OBJNOTCONNECTED;
-        // RPC_S_SERVER_UNAVAILABLE (the app quit).
-        0x8004_0201 | 0x8001_0108 | 0x8004_01FD | 0x8007_06BA => PlatformError::ElementGone,
-        // UIA_E_TIMEOUT.
-        0x8013_1505 => PlatformError::Timeout(format!("{what}: the app did not answer")),
+        // RPC_S_SERVER_UNAVAILABLE (the app quit); ERROR_INVALID_WINDOW_HANDLE.
+        0x8004_0201 | 0x8001_0108 | 0x8004_01FD | 0x8007_06BA | 0x8007_0578 => {
+            PlatformError::ElementGone
+        }
+        // UIA_E_TIMEOUT; ERROR_TIMEOUT.
+        0x8013_1505 | 0x8007_05B4 => {
+            PlatformError::Timeout(format!("{what}: the app did not answer"))
+        }
         // UIA_E_NOTSUPPORTED; UIA_E_INVALIDOPERATION; UIA_E_ELEMENTNOTENABLED.
         0x8004_0204 | 0x8013_1509 | 0x8004_0200 => {
             PlatformError::Unsupported(format!("{what}: {message}"))
@@ -247,6 +251,8 @@ pub fn role_of(f: &Facts<'_>) -> Role {
         TEXT => Role::StaticText,
         TOOL_BAR | APP_BAR => Role::Toolbar,
         SLIDER => Role::Slider,
+        // "Desktop 1", which UI Automation says while no window has the focus.
+        PANE if f.class == "#32769" => Role::Other(Role::DESKTOP.into()),
         GROUP | PANE | CUSTOM | SEMANTIC_ZOOM => Role::Group,
         WINDOW if f.is_dialog || f.class == "#32770" => Role::Dialog,
         WINDOW => Role::Window,
@@ -554,13 +560,17 @@ mod tests {
     }
 
     #[test]
-    fn a_win32_dialog_is_known_by_its_class() {
-        let f = Facts {
-            control_type: control::WINDOW,
-            class: "#32770",
-            ..Facts::default()
+    fn a_win32_dialog_and_the_desktop_are_known_by_their_class() {
+        let of = |control_type, class| {
+            role_of(&Facts {
+                control_type,
+                class,
+                ..Facts::default()
+            })
         };
-        assert_eq!(role_of(&f), Role::Dialog);
+        assert_eq!(of(control::WINDOW, "#32770"), Role::Dialog);
+        assert!(of(control::PANE, "#32769").is_desktop());
+        assert_eq!(of(control::PANE, "Progman"), Role::Group);
     }
 
     #[test]
@@ -580,7 +590,9 @@ mod tests {
         let e = |h: u32| platform_error(h as i32, "press", "msg");
         assert_eq!(e(0x8004_0201), PlatformError::ElementGone);
         assert_eq!(e(0x8001_0108), PlatformError::ElementGone);
+        assert_eq!(e(0x8007_0578), PlatformError::ElementGone);
         assert!(matches!(e(0x8013_1505), PlatformError::Timeout(_)));
+        assert!(matches!(e(0x8007_05B4), PlatformError::Timeout(_)));
         assert!(matches!(e(0x8004_0204), PlatformError::Unsupported(_)));
         assert!(matches!(e(0x8007_0005), PlatformError::PermissionDenied(_)));
         assert!(matches!(e(0x8000_4005), PlatformError::Backend(_)));

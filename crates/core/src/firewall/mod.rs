@@ -386,12 +386,13 @@ fn picks_from_menu(focused: Option<&ElementInfo>, v: &mut Verdict) {
     }
 }
 
-/// Whether the Delete keys take away text here, or a digit. Anywhere else
-/// they delete what is selected: a file, a message, an appointment. (To
-/// some editors a paragraph is plain text, also when the caret is in it.)
-fn takes_away_text(focused: Option<&ElementInfo>, cats: &AppCategories) -> bool {
-    let text = |f: &ElementInfo| f.role.is_text_input() || f.role == Role::StaticText;
-    cats.terminal || cats.calculator || focused.is_some_and(text)
+/// Whether the Delete keys take away text here, or a digit, with the focus on
+/// a control of this role. Anywhere else they delete what is selected: a
+/// file, a message, an appointment. (To some editors a paragraph is plain
+/// text, also when the caret is in it.)
+pub fn takes_away_text(focused: Option<&Role>, app: &AppContext) -> bool {
+    let text = |role: &Role| role.is_text_input() || *role == Role::StaticText;
+    is_terminal(app) || is_calculator(app) || focused.is_some_and(text)
 }
 
 /// A character of typed text that apps take for a key: Backspace, Enter or
@@ -419,13 +420,14 @@ fn may_be_access_key(ctx: &ActionContext<'_>, combo: &KeyCombo) -> bool {
         };
     }
     // In a dialog, the letter does it alone while no field has the focus.
-    let on_button = ctx.target.or(ctx.focused).is_some_and(|f| {
-        matches!(
+    let in_no_field = ctx.target.or(ctx.focused).is_some_and(|f| {
+        let button = matches!(
             f.role,
             Role::Button | Role::CheckBox | Role::RadioButton | Role::PopUpButton
-        )
+        );
+        button || f.role.is_desktop()
     });
-    ctx.access_keys && !ctrl && !on_page && on_button
+    ctx.access_keys && !ctrl && !on_page && in_no_field
 }
 
 /// Return with any modifiers, and its control-code twins Ctrl+M (CR) and
@@ -1396,7 +1398,7 @@ impl Firewall {
             }
         }
         if let Action::Type { clear_first, .. } = ctx.action {
-            if *clear_first && !takes_away_text(field, cats) {
+            if *clear_first && !takes_away_text(field.map(|f| &f.role), ctx.app) {
                 v.add(
                     RiskTier::Red,
                     "delete_data",
@@ -1545,14 +1547,14 @@ impl Firewall {
                 v.add(RiskTier::Red, "delete_data", format!("{combo} in Finder"));
             }
             Key::Named(NamedKey::Delete | NamedKey::ForwardDelete)
-                if !takes_away_text(focused, cats) =>
+                if !takes_away_text(focused.map(|f| &f.role), ctx.app) =>
             {
                 v.add(RiskTier::Red, "delete_data", combo.to_string());
             }
             Key::Char('d')
                 if (only(&[Modifier::Command]) || only(&[Modifier::Control]))
                     && bundle_in(ctx.app, CTRL_D_DELETES_APPS)
-                    && !takes_away_text(focused, cats) =>
+                    && !takes_away_text(focused.map(|f| &f.role), ctx.app) =>
             {
                 v.add(RiskTier::Red, "delete_data", combo.to_string());
             }

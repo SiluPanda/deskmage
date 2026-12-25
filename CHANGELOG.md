@@ -15,7 +15,7 @@ All notable changes to `deskmage` are documented in this file.
   hold ⌃⌥Space and say it.
 - **Several safety holes are closed.** If you use 0.1.0 or 0.1.1, please update: see Safety below.
 - **The Linux and Windows downloads start now,** and both have run in real apps: under GNOME on X11
-  and on Wayland, and on Windows Server 2025.
+  and on Wayland, and on Windows 11 and Windows Server 2025.
 
 **Safety**
 
@@ -169,6 +169,8 @@ All notable changes to `deskmage` are documented in this file.
   work, it put "7:30" into the box for the hours again.
 - `open_app` waits until the app's window can be read (3 s at most). An app that was starting
   looked empty to the next step.
+- Text waits for the field of a dialog that is still opening (2 s at most), such as the file name in
+  "Save as". Windows took letters that came earlier for menu commands.
 - Which row, file or tab is selected is told (`selected`), and selecting one counts as a change
   on the screen.
 - Buttons that show only a symbol (`+`, `=`, `×`) are found by it.
@@ -297,8 +299,8 @@ All notable changes to `deskmage` are documented in this file.
 **Windows**
 
 - The download needs nothing else. The 0.1.1 one needed the Visual C++ runtime.
-- deskmage has run on a real Windows desktop (Windows Server 2025, on GitHub's own machines), and
-  what went wrong there is fixed:
+- deskmage has run on real Windows desktops (Windows 11 and Windows Server 2025, on GitHub's own
+  machines), and what went wrong there is fixed:
   - Changes in an app's window could end the program without a word. File Explorer sends many.
   - Only the first of several buttons in a row was pressed, in Calculator for one.
   - A press on a folder beside File Explorer's list only marked it. Now it opens. A press on a
@@ -313,6 +315,9 @@ All notable changes to `deskmage` are documented in this file.
   - `deskmage doctor` found no browser. It looked on `PATH` only, where none is.
   - A new minute on the taskbar's clock counted as a change in File Explorer, which belongs to the
     same program, and could stop a step there.
+  - Windows 11's Notepad looks at its keys later than other apps. "first" typed quickly became
+    "firstttt", and Ctrl+A an "a". It gets the text in one go now, and the time it needs for each
+    shortcut.
 
 ## [0.1.1] — 2026-12-23
 
