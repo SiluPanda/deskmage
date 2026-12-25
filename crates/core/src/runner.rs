@@ -53,7 +53,7 @@ use crate::input::{InputError, SafeInput};
 use crate::keys::{Key, KeyCombo, Modifier, Modifiers, NamedKey};
 use crate::menus::{MenuLook, in_closed_menu};
 use crate::platform::{
-    ElementOp, KeyDest, LiveElement, ObserveScope, OcrText, OverlayCommand, PillMode,
+    ElementOp, Holder, KeyDest, LiveElement, ObserveScope, OcrText, OverlayCommand, PillMode,
     PlatformAccessibility, PlatformAudio, PlatformCapture, PlatformError, PlatformInput,
     PlatformOverlay, PlatformResult, ReviewCard, StreamHandle, TooltipHere,
 };
@@ -69,6 +69,7 @@ use crate::sovereignty::{
 };
 use crate::telemetry::{Clock, TurnClocks};
 use crate::token::ElementToken;
+use crate::under::{Under, in_tooltip, is_layer, takes_clicks, under};
 
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
@@ -253,8 +254,8 @@ pub enum StepError {
     /// it: they would be typed into `front`, judged as `app`.
     #[error("{app} is not in front: keys sent now would go to {front}")]
     NotFrontmost { app: String, front: String },
-    /// Drive-mode pointer input lands on whatever is on top, and another
-    /// app's window covers the target's point.
+    /// Drive-mode pointer input lands on whatever is on top, and that is
+    /// another app's window, or a dialog or a menu of the same app.
     #[error("{0} covers the target: a click there would land in it")]
     Covered(String),
     /// No app goes by that name. The error names some that there are.
@@ -640,8 +641,8 @@ struct Hit {
 enum Cover {
     /// The target, as far as is known.
     Nothing,
-    /// A window of this app.
-    App(String),
+    /// A window of this app, or this control of the same one.
+    By(String),
     /// Something that cannot be told. If it is a tooltip, it goes.
     Unknown,
 }
@@ -650,8 +651,8 @@ impl Cover {
     fn refusal(self) -> Option<StepError> {
         match self {
             Cover::Nothing => None,
-            Cover::App(name) => Some(StepError::Covered(name)),
-            Cover::Unknown => Some(StepError::Covered("another window".into())),
+            Cover::By(name) => Some(StepError::Covered(name)),
+            Cover::Unknown => Some(StepError::Covered("something".into())),
         }
     }
 }
@@ -953,6 +954,9 @@ struct Run {
     /// What the current step acts on, for its report.
     acted_on: Option<Box<ActedOn>>,
     dropped_on: Option<Box<ActedOn>>,
+    /// The current step is for all of its target, a drag or a turn of the
+    /// wheel: what is in it is it, too.
+    whole: bool,
     /// What the pill says about the current step, for its report.
     doing: String,
     /// The current step did nothing yet and is to start over: the field it
@@ -1563,17 +1567,6 @@ impl Engine {
         false
     }
 
-    async fn read_and_verify(
-        &self,
-        el: &Element,
-        label_assert: Option<&str>,
-        role_assert: Option<&str>,
-    ) -> Result<LiveElement, StepError> {
-        let (_, handle) = self.element_of(el.token).await?;
-        self.verify_live(el, handle, label_assert, role_assert)
-            .await
-    }
-
     /// `el` read live through `handle`: still there, with the role, frame
     /// and label the snapshot saw (and what the caller asserts).
     async fn verify_live(
@@ -1726,25 +1719,29 @@ impl Engine {
     /// The element under `at`, a place of the screen, if a source reports
     /// one.
     async fn hit(&self, at: Point) -> Hit {
-        let mut blind = false;
-        for (source, b) in self
-            .extra
-            .iter()
-            .map(|(s, b)| (*s, b))
-            .chain(std::iter::once((self.primary_source, &self.primary)))
-        {
+        let system = self.primary.hit_test(at).await;
+        let mut blind = matches!(system, Err(PlatformError::Blind));
+        let top = system.unwrap_or_default();
+        for (source, b) in &self.extra {
             // A page that does not know where its window is knows only its
             // own places.
-            if source != self.primary_source && !b.sees_places().await.unwrap_or(false) {
+            if !b.sees_places().await.unwrap_or(false) {
                 continue;
             }
             match b.hit_test(at).await {
+                // It tells what it has there, whatever is over its window.
                 Ok(Some(l)) => {
-                    return Hit {
-                        source,
-                        live: Some(l),
-                        blind: false,
+                    let seen = match &top {
+                        Some(t) => same_app(&t.app, &l.app) && !self.is_around_a_page(t).await,
+                        None => !blind && self.is_in_front(&l.app).await,
                     };
+                    if seen {
+                        return Hit {
+                            source: *source,
+                            live: Some(l),
+                            blind: false,
+                        };
+                    }
                 }
                 Err(PlatformError::Blind) => blind = true,
                 Ok(None) | Err(_) => {}
@@ -1752,18 +1749,76 @@ impl Engine {
         }
         Hit {
             source: self.primary_source,
-            live: None,
-            blind,
+            blind: blind && top.is_none(),
+            live: top,
         }
     }
 
-    /// What a click in the middle of `t` lands on: `t`, or a control inside
-    /// it (a button in a group, a link in a row). The step is judged, shown
-    /// for approval and done as that one. Judged by the group's name, a
-    /// click on “Toolbar” could press the “Send” in it unasked.
-    async fn landing(&self, t: Resolved) -> Resolved {
-        let Some(live) = t.live.as_ref().filter(|l| !takes_clicks(&l.role)) else {
-            return t;
+    async fn is_in_front(&self, app: &AppContext) -> bool {
+        let front = self.primary.frontmost().await;
+        front.is_ok_and(|f| same_app(&f, app))
+    }
+
+    /// Is `l`, of a browser, a part of the browser itself (its “Allow”, the
+    /// buttons beside the address), and not of a page?
+    async fn is_around_a_page(&self, l: &LiveElement) -> bool {
+        let all = self.holders(self.primary_source, l).await;
+        let all = all.unwrap_or_else(|| vec![holder(l)]);
+        let its = |h: &Holder| takes_clicks(&h.role) || is_layer(&h.role) && h.role != Role::Window;
+        all.iter().any(its) && !all.iter().any(|h| h.role == Role::WebArea)
+    }
+
+    /// `l`, then what holds it, up to its window: as its app tells now, or
+    /// by the last snapshot where it does not. `None` if neither knows.
+    async fn holders(&self, source: ElementSource, l: &LiveElement) -> Option<Vec<Holder>> {
+        if let Some(b) = self.backend(source)
+            && let Ok(all) = b.holders(l.handle).await
+            && !all.is_empty()
+        {
+            return Some(all);
+        }
+        let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        let snap = reg.current()?;
+        let known = |e: &&Element| e.source == source && e.identity == l.identity;
+        let mut at = snap.elements.iter().find(known);
+        let mut all = Vec::new();
+        while let Some(e) = at {
+            all.push(Holder {
+                handle: reg.handle_of(e)?,
+                identity: e.identity,
+                role: e.role.clone(),
+            });
+            at = e.parent.and_then(|p| snap.get(p));
+        }
+        (!all.is_empty()).then_some(all)
+    }
+
+    /// `h`, which is `hit` or holds it, to act on. One that cannot be read
+    /// any more is judged by what is in it.
+    async fn holder_live(
+        &self,
+        source: ElementSource,
+        h: &Holder,
+        hit: LiveElement,
+    ) -> LiveElement {
+        if h.handle == hit.handle || h.identity != 0 && h.identity == hit.identity {
+            return hit;
+        }
+        match self.backend(source) {
+            Some(b) => b.read_live(h.handle).await.unwrap_or(hit),
+            None => hit,
+        }
+    }
+
+    /// What a click in the middle of `t` goes to: `t`, or a control that is
+    /// in it (a button in a group, a link in a row) or that it is a part of
+    /// (the button whose text it is). The step is judged, shown for approval
+    /// and done as that one. Judged by the group's name, a click on
+    /// “Toolbar” could press the “Send” in it unasked. Fails where something
+    /// else of the same app lies over it.
+    async fn landing(&self, t: Resolved) -> Result<Resolved, StepError> {
+        let Some(live) = &t.live else {
+            return Ok(t);
         };
         // A page is clicked in, not the screen: only it is asked.
         let hit = match self.backend(t.source) {
@@ -1774,63 +1829,57 @@ impl Engine {
             },
             _ => self.hit(t.point).await,
         };
+        // What a control is, is known: `covered` sees to what is over it.
+        let vague = !takes_clicks(&live.role);
         let Hit {
             source,
-            live: hit,
-            blind,
-        } = hit;
-        let Some(hit) = hit else {
-            return Resolved { blind, ..t };
+            live: Some(hit),
+            ..
+        } = hit
+        else {
+            let blind = hit.blind && vague;
+            return Ok(Resolved { blind, ..t });
         };
-        if hit.app.pid != live.app.pid || (source == t.source && hit.identity == live.identity) {
-            return t;
+        let same = source == t.source && same_thing(&hit, live);
+        if hit.app.pid != live.app.pid || same && !vague {
+            return Ok(t);
         }
-        let inner = if takes_clicks(&hit.role) {
-            Some(hit)
-        } else {
-            self.control_around(source, hit, live.identity).await
+        let on = |live| Resolved {
+            source,
+            live: Some(live),
+            blind: false,
+            ..t.clone()
         };
-        match inner {
-            Some(l) => Resolved {
-                source,
-                live: Some(l),
-                ..t
-            },
-            None => t,
+        let Some(over) = self.holders(source, &hit).await else {
+            // Nobody knows what this is a part of: it stands for itself.
+            return match (vague, takes_clicks(&hit.role)) {
+                (true, _) if !same => Ok(on(hit)),
+                (false, true) => Err(StepError::Covered(called(&hit))),
+                _ => Ok(t),
+            };
+        };
+        if in_tooltip(&over) {
+            return Ok(Resolved { blind: vague, ..t });
         }
-    }
-
-    /// The control that `hit` (text, a picture) belongs to, by the last
-    /// snapshot, looking no further up than the element `within`. Something
-    /// the snapshot does not know stands for itself.
-    async fn control_around(
-        &self,
-        source: ElementSource,
-        hit: LiveElement,
-        within: u64,
-    ) -> Option<LiveElement> {
-        let snap = self.current_snapshot();
-        let find = |s: &Snapshot| {
-            let known = |e: &&Element| e.source == source && e.identity == hit.identity;
-            s.elements.iter().find(known).cloned()
+        // The page in a window of the browser, say, has names of its own.
+        let own = match source == t.source {
+            true => self
+                .holders(source, live)
+                .await
+                .unwrap_or_else(|| vec![holder(live)]),
+            false => over.last().cloned().into_iter().collect(),
         };
-        let Some((snap, mut at)) = snap.and_then(|s| find(&s).map(|e| (s, e))) else {
-            return Some(hit);
-        };
-        while let Some(up) = at.parent.and_then(|p| snap.get(p)) {
-            if up.identity == within {
-                return None;
+        match under(&over, &own) {
+            Under::Target => Ok(t),
+            Under::Control(c) => Ok(on(self.holder_live(source, &c, hit).await)),
+            Under::Other(o) => {
+                let what = self.holder_live(source, &o, hit).await;
+                match same_thing(&what, live) {
+                    true => Ok(t),
+                    false => Err(StepError::Covered(called(&what))),
+                }
             }
-            if takes_clicks(&up.role) {
-                // One that cannot be read any more is judged by its text.
-                return match self.read_and_verify(up, None, None).await {
-                    Ok(control) => Some(control),
-                    Err(_) => Some(hit),
-                };
-            }
-            at = up.clone();
         }
-        None
     }
 
     /// [`Self::resolve`], or `None` once the batch is stopped (the wait for
@@ -2151,8 +2200,9 @@ impl Engine {
         let label = t.label.as_deref().unwrap_or_default();
         let role = t.role.as_deref().map(Role::from_name);
         let on_screen = aimed.map(|p| (p, self.aim_reach()));
-        // It chooses between elements only where their places are known.
-        let aim = match on_screen {
+        // It chooses between elements only where their places are known, as
+        // of the look that has them.
+        let aim = async || match on_screen {
             Some(a) if self.sees_places().await => Some(a),
             _ => None,
         };
@@ -2165,7 +2215,8 @@ impl Engine {
         };
         // 1. The installed snapshot, checked against the live element. One
         //    that moved, changed or went away is looked up afresh below.
-        if let Some((el, handle, picked)) = self.find_label(label, role.as_ref(), aim)? {
+        let known = aim().await;
+        if let Some((el, handle, picked)) = self.find_label(label, role.as_ref(), known)? {
             match self.verify_live(&el, handle, None, None).await {
                 Ok(live) => {
                     let r = Resolved {
@@ -2185,7 +2236,8 @@ impl Engine {
         // 2. A fresh look that does not install a new generation, so the
         //    planner's other tokens stay valid.
         let parts = self.raw_snapshot().await?;
-        if let Some((source, raw, picked)) = pick_raw(&parts, label, role.as_ref(), aim)? {
+        let known = aim().await;
+        if let Some((source, raw, picked)) = pick_raw(&parts, label, role.as_ref(), known)? {
             let backend = self.backend(source).ok_or(StepError::NoBackend(source))?;
             let live = backend.read_live(raw.handle).await.map_err(|e| match e {
                 PlatformError::ElementGone | PlatformError::NotFound(_) => {
@@ -2584,8 +2636,10 @@ impl Engine {
                             false => changed(),
                         };
                     }
-                    (Some(n), _) => Some((t.source, n)),
-                    (None, _) => return changed(),
+                    (Some(n), _) if n.placed || !takes_the_pointer(action, run.mode, t) => {
+                        Some((t.source, n))
+                    }
+                    _ => return changed(),
                 }
             }
             None => None,
@@ -2679,7 +2733,7 @@ impl Engine {
     /// What opened the menu that `t` is an item of, if that is known.
     fn opener_of(&self, t: &Resolved) -> Option<Opener> {
         let item = t.live.as_ref().filter(|l| l.role == Role::MenuItem)?;
-        if t.source == ElementSource::Cdp || t.place().is_none() {
+        if t.source == ElementSource::Cdp || t.in_closed_menu() {
             return None;
         }
         let kept = self.opener.lock().unwrap_or_else(|e| e.into_inner());
@@ -2809,7 +2863,7 @@ impl Engine {
             blind: false,
         };
         let again = match lands_in_the_middle(action, mode, t.source) {
-            true => self.landing(again).await,
+            true => self.landing(again).await.ok()?,
             false => again,
         };
         let same = again.live.as_ref().is_some_and(|l| {
@@ -3157,10 +3211,48 @@ impl Engine {
                     self.key(run, source, field, &combo, || Ok(dest)).await?;
                     *sent = true;
                 }
+                if let Some(f) = field
+                    && run.mode == ExecMode::Drive
+                    && self.keeps_text(f).await
+                {
+                    // Where it cannot be told to be empty, the keys are all
+                    // that there is.
+                    let _ = self.perform(f, ElementOp::SetValue(String::new())).await;
+                }
             }
             *sent = true;
         }
         self.type_segments(run, text, field, dest, sent).await
+    }
+
+    /// Whether `field` still has text a moment after it was cleared by keys.
+    /// Apps have their own use for "select all": in GNOME's Files it selects
+    /// the files, also while the new name of one is typed.
+    async fn keeps_text(&self, field: &Resolved) -> bool {
+        use tokio::sync::broadcast::error::RecvError;
+        let (Some(live), Some(backend)) = (&field.live, self.backend(field.source)) else {
+            return false;
+        };
+        let mut news = self.router.bus().subscribe();
+        let end = Instant::now() + CLEARED_WITHIN;
+        loop {
+            let over = Instant::now() >= end;
+            let now = backend.read_live(live.handle).await;
+            let text = now.ok().and_then(|l| l.value);
+            if text.is_none_or(|t| t.trim().is_empty()) {
+                return false;
+            }
+            if over {
+                return true;
+            }
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(end) => {}
+                heard = news.recv() => if let Err(RecvError::Closed) = heard {
+                    return true;
+                },
+            }
+        }
     }
 
     async fn type_segments(
@@ -3233,6 +3325,10 @@ impl Engine {
         let dest = KeyDest::Hid;
         let m = Modifiers::from_list(mods);
         let mut pressed: Vec<Modifier> = Vec::new();
+        let reaches = |p| self.input.backend().reaches(p);
+        for end in [from, to] {
+            reaches(end).map_err(|e| fail(e.into()))?;
+        }
         let result: Result<(), StepEnd> = async {
             for md in m.iter() {
                 self.input.key_down(Key::Modifier(md), dest).map_err(|e| fail(e.into()))?;
@@ -3257,6 +3353,10 @@ impl Engine {
                 }
                 let t = s as f64 / steps as f64;
                 let p = Point::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+                if reaches(p).is_err() {
+                    // Between two screens there may be nothing.
+                    continue;
+                }
                 self.input.mouse_move(p).map_err(|e| fail(e.into()))?;
                 self.overlay(run, OverlayCommand::Cursor { at: p, visible: true });
             }
@@ -3274,23 +3374,62 @@ impl Engine {
         result
     }
 
-    /// Is another app's window on top at `t`'s point (one that opened over
-    /// the target, or came up while a human reviewed the step)? Only an
-    /// element of a known other process counts, or one that cannot be told:
-    /// no answer, or our own overlay, is no evidence.
-    async fn covered(&self, t: &Resolved) -> Cover {
-        let Some(want) = t.live.as_ref().and_then(|l| l.app.pid) else {
+    /// Is something else on top at `t`'s point: another app's window, or a
+    /// dialog, a menu or another window of the same app (one that opened over
+    /// the target, or came up while a human reviewed the step)? Only what is
+    /// known to be there counts, or what is known not to be told: a system
+    /// that tells no such thing is no evidence, nor is our own overlay.
+    async fn covered(&self, run: &Run, t: &Resolved) -> Cover {
+        let Some((live, want)) = t.live.as_ref().and_then(|l| Some((l, l.app.pid?))) else {
             return Cover::Nothing;
         };
-        let app = match self.primary.hit_test(t.point).await {
-            Ok(Some(hit)) => hit.app,
-            Err(PlatformError::Blind) => return Cover::Unknown,
-            Ok(None) | Err(_) => return Cover::Nothing,
+        let mut hit = match self.primary.hit_test(t.point).await {
+            Ok(Some(hit)) => hit,
+            Ok(None) | Err(PlatformError::Unsupported(_)) => return Cover::Nothing,
+            Err(_) => return Cover::Unknown,
         };
         let ours = i32::try_from(std::process::id()).ok();
-        match app.pid {
-            Some(got) if got != want && Some(got) != ours => Cover::App(app.name),
-            _ => Cover::Nothing,
+        match hit.app.pid {
+            Some(got) if got == want => {}
+            Some(got) if Some(got) != ours => return Cover::By(hit.app.name),
+            _ => return Cover::Nothing,
+        }
+        if t.source != self.primary_source {
+            if self.is_around_a_page(&hit).await {
+                return Cover::By(called(&hit));
+            }
+            let Some(page) = self.backend(t.source) else {
+                return Cover::Nothing;
+            };
+            match page.hit_test(t.point).await {
+                Ok(Some(h)) => hit = h,
+                _ => return Cover::Nothing,
+            }
+        }
+        if same_thing(&hit, live) {
+            return Cover::Nothing;
+        }
+        let Some(over) = self.holders(t.source, &hit).await else {
+            return match takes_clicks(&hit.role) {
+                true => Cover::By(called(&hit)),
+                false => Cover::Nothing,
+            };
+        };
+        if in_tooltip(&over) {
+            return Cover::Unknown;
+        }
+        let own = self.holders(t.source, live).await;
+        match under(&over, &own.unwrap_or_else(|| vec![holder(live)])) {
+            Under::Target => Cover::Nothing,
+            // For a drag, or the wheel, what is in it is it, too.
+            Under::Control(_) if run.whole => Cover::Nothing,
+            Under::Control(h) | Under::Other(h) => {
+                let what = self.holder_live(t.source, &h, hit).await;
+                match same_thing(&what, live) {
+                    true => Cover::Nothing,
+                    false => Cover::By(called(&what)),
+                }
+            }
         }
     }
 
@@ -3558,19 +3697,22 @@ impl Engine {
     async fn click_in(&self, run: &Run, index: usize, t: &Resolved) -> Result<(), StepEnd> {
         let fail = |error| StepEnd::Stop(BatchStatus::Failed { step: index, error });
         self.wait_resumed(run, index).await?;
-        let mut cover = self.covered(t).await;
+        let mut cover = self.covered(run, t).await;
         if matches!(cover, Cover::Unknown) {
             self.uncover(run, index, t).await?;
-            cover = self.covered(t).await;
+            cover = self.covered(run, t).await;
         }
         if let Some(e) = cover.refusal() {
             return Err(fail(e));
         }
-        let hit = self.hit(t.point).await;
-        if let Some(l) = hit.live.filter(|l| l.role.is_activatable()) {
-            return Err(fail(StepError::Covered(l.label)));
-        }
         self.point_at(run, index, t, Cover::Nothing).await?;
+        if !self.yield_ctl.is_free() {
+            // A person took the mouse just now.
+            self.wait_resumed(run, index).await?;
+            if let Some(e) = self.covered(run, t).await.refusal() {
+                return Err(fail(e));
+            }
+        }
         self.input
             .click(
                 t.point,
@@ -3580,6 +3722,53 @@ impl Engine {
                 KeyDest::Hid,
             )
             .map_err(|e| fail(e.into()))
+    }
+
+    /// The pointer's work lands on whatever is on top at its place, which is
+    /// read last thing before it is done: only the targets of `action` may
+    /// be there, and only while no person has the mouse.
+    async fn clear_the_way(
+        &self,
+        run: &Run,
+        index: usize,
+        action: &Action,
+        target: Option<&Resolved>,
+        drop_target: Option<&Resolved>,
+    ) -> Result<(), StepEnd> {
+        let landing: Vec<&Resolved> = match action {
+            Action::Click { .. } | Action::Scroll { .. } => target.into_iter().collect(),
+            // An element is asked to act.
+            Action::FocusOrClick { .. } => {
+                target.into_iter().filter(|t| t.live.is_none()).collect()
+            }
+            Action::Drag { .. } => target.into_iter().chain(drop_target).collect(),
+            _ => Vec::new(),
+        };
+        loop {
+            let mut first = None;
+            for t in landing.iter().filter(|t| t.place().is_some()) {
+                match self.covered(run, t).await {
+                    // The pointer comes here first, and may clear it away.
+                    c @ (Cover::Nothing | Cover::Unknown) if first.is_none() => {
+                        first = Some((t, c));
+                    }
+                    c => {
+                        if let Some(e) = c.refusal() {
+                            return Err(refused(index, e));
+                        }
+                    }
+                }
+            }
+            if let Some((t, cover)) = first {
+                self.point_at(run, index, t, cover).await?;
+            }
+            if self.yield_ctl.is_free() {
+                return Ok(());
+            }
+            // A person took the mouse just now. Once it is given back, all
+            // may be different.
+            self.wait_resumed(run, index).await?;
+        }
     }
 
     /// Bring the pointer to `t`, which something covers that cannot be
@@ -3599,9 +3788,11 @@ impl Engine {
         t: &Resolved,
         mut cover: Cover,
     ) -> Result<(), StepEnd> {
-        let fail = |error| StepEnd::Stop(BatchStatus::Failed { step: index, error });
         let mut rx = self.router.bus().subscribe();
-        self.input.mouse_move(t.point).map_err(|e| fail(e.into()))?;
+        let from = self.input.backend().cursor_position();
+        self.input
+            .mouse_move(t.point)
+            .map_err(|e| refused(index, e.into()))?;
         let since = Instant::now();
         let mut waited = false;
         loop {
@@ -3610,7 +3801,7 @@ impl Engine {
                 Ok(TooltipHere::Perhaps) => POPUP_GOES_WITHIN,
                 Ok(TooltipHere::No) | Err(_) => match cover {
                     Cover::Unknown => TOOLTIP_GOES_WITHIN,
-                    Cover::Nothing | Cover::App(_) => break,
+                    Cover::Nothing | Cover::By(_) => break,
                 },
             };
             let end = since + most;
@@ -3625,14 +3816,18 @@ impl Engine {
                 _ = tokio::time::sleep_until(end.min(Instant::now() + TOOLTIP_LOOK)) => {}
             }
             if matches!(cover, Cover::Unknown) {
-                cover = self.covered(t).await;
+                cover = self.covered(run, t).await;
             }
         }
         if waited {
             // Meanwhile a person may have taken the mouse, or a window come.
             self.wait_resumed(run, index).await?;
-            if let Some(e) = self.covered(t).await.refusal() {
-                return Err(fail(e));
+            if let Some(e) = self.covered(run, t).await.refusal() {
+                // A message of the desktop stays while the pointer is on it.
+                if let Ok(from) = from {
+                    let _ = self.input.mouse_move(from);
+                }
+                return Err(refused(index, e));
             }
         }
         Ok(())
@@ -3651,19 +3846,7 @@ impl Engine {
         focus_source: ElementSource,
         focused: Option<LiveElement>,
     ) -> Result<Option<String>, StepEnd> {
-        let fail = |e: StepError| {
-            if e.is_divergence() {
-                StepEnd::Stop(BatchStatus::Diverged {
-                    step: index,
-                    error: e,
-                })
-            } else {
-                StepEnd::Stop(BatchStatus::Failed {
-                    step: index,
-                    error: e,
-                })
-            }
-        };
+        let fail = |e| refused(index, e);
         if let Some(o) = &self.overlay {
             self.input.set_guard_rects(o.guard_rects());
         }
@@ -3677,35 +3860,10 @@ impl Engine {
         if let Some(t) = target.filter(|t| takes_the_pointer(action, run.mode, t) && t.lost()) {
             return Err(fail(t.nowhere()));
         }
-        // Drive-mode pointer input lands on whatever is on top at its
-        // point, read last thing before it is sent.
+        run.whole = matches!(action, Action::Scroll { .. } | Action::Drag { .. });
         if drive {
-            let landing: Vec<&Resolved> = match action {
-                Action::Click { .. } | Action::Scroll { .. } => target.into_iter().collect(),
-                // An element is asked to act.
-                Action::FocusOrClick { .. } => {
-                    target.into_iter().filter(|t| t.live.is_none()).collect()
-                }
-                Action::Drag { .. } => target.into_iter().chain(drop_target).collect(),
-                _ => Vec::new(),
-            };
-            let mut first = None;
-            for t in landing.into_iter().filter(|t| t.place().is_some()) {
-                match self.covered(t).await {
-                    // The pointer comes here first, and may clear it away.
-                    c @ (Cover::Nothing | Cover::Unknown) if first.is_none() => {
-                        first = Some((t, c));
-                    }
-                    c => {
-                        if let Some(e) = c.refusal() {
-                            return Err(fail(e));
-                        }
-                    }
-                }
-            }
-            if let Some((t, cover)) = first {
-                self.point_at(run, index, t, cover).await?;
-            }
+            self.clear_the_way(run, index, action, target, drop_target)
+                .await?;
         }
         if let Action::Drag {
             modifiers,
@@ -3880,13 +4038,17 @@ impl Engine {
                 }
                 Action::Scroll { dx, dy, .. } => {
                     match target {
-                        Some(t) if !drive && t.live.is_some() => {
+                        Some(t) if t.live.is_some() && (!drive || in_its_page(action, t)) => {
                             match self
                                 .perform(t, ElementOp::ScrollBy { dx: *dx, dy: *dy })
                                 .await
                             {
                                 Err(StepError::Platform(PlatformError::Unsupported(_))) => {
                                     let at = t.place().ok_or_else(|| t.nowhere())?;
+                                    // The wheel turns what is on top.
+                                    if let Some(e) = self.covered(run, t).await.refusal() {
+                                        return Err(e);
+                                    }
                                     self.input.scroll(at, *dx, *dy)?
                                 }
                                 r => r?,
@@ -4301,15 +4463,18 @@ impl Engine {
                 if (t.place().is_some() || t.source == ElementSource::Cdp)
                     && lands_in_the_middle(action, run.mode, t.source) =>
             {
-                let landed = self.landing(t.clone()).await;
-                if landed.blind {
+                run.whole = false;
+                let mut landed = self.landing(t.clone()).await;
+                if matches!(&landed, Ok(l) if l.blind) {
                     // A tooltip goes once the pointer is there.
-                    match self.uncover(run, index, &t).await {
-                        Ok(()) => Some(self.landing(t).await),
-                        Err(end) => return stop_with(run, end, None, String::new()),
+                    if let Err(end) = self.uncover(run, index, &t).await {
+                        return stop_with(run, end, None, String::new());
                     }
-                } else {
-                    Some(landed)
+                    landed = self.landing(t).await;
+                }
+                match landed {
+                    Ok(l) => Some(l),
+                    Err(e) => return stop_with(run, err_end(e), None, String::new()),
                 }
             }
             t => t,
@@ -4806,6 +4971,7 @@ impl Engine {
             risk: None,
             acted_on: None,
             dropped_on: None,
+            whole: false,
             doing: String::new(),
         };
         let _guard = ActiveGuard::new(self);
@@ -4881,10 +5047,8 @@ impl Engine {
             }
             _ => (None, run.observation.take()),
         };
-        if matches!(status, BatchStatus::Aborted { .. }) {
-            // Defense in depth: nothing this batch pressed stays held.
-            self.input.release_held();
-        }
+        // Nothing this batch pressed stays held, even if a release failed.
+        self.input.release_held();
         let end_pill = match &status {
             BatchStatus::Aborted { .. } => PillMode::Stopped,
             _ => PillMode::Idle,
@@ -4935,21 +5099,65 @@ fn verify_proof(proof: &ApprovalProof, req: &ConfirmationRequest) -> bool {
     proof.matches(req)
 }
 
-/// Does a click on something of this role go to it, whatever it is made of?
-fn takes_clicks(role: &Role) -> bool {
-    role.is_activatable() || role.is_text_input() || *role == Role::Slider
+/// Are the two one thing? A few custom controls on Windows have no identity:
+/// such a one is, if it looks the same and is at the same place.
+fn same_thing(a: &LiveElement, b: &LiveElement) -> bool {
+    match a.identity != 0 && b.identity != 0 {
+        true => a.identity == b.identity,
+        false => a.role == b.role && a.label == b.label && a.frame.approx_eq(&b.frame, 1.0),
+    }
+}
+
+fn holder(l: &LiveElement) -> Holder {
+    Holder {
+        handle: l.handle,
+        identity: l.identity,
+        role: l.role.clone(),
+    }
+}
+
+/// What to call `l` in an error.
+fn called(l: &LiveElement) -> String {
+    let role = l.role.as_str().replace('_', " ");
+    match l.label.trim() {
+        "" => format!("another {role}"),
+        label => format!("the {role} {label:?}"),
+    }
+}
+
+/// The end of a batch whose step could not be done.
+fn refused(step: usize, error: StepError) -> StepEnd {
+    StepEnd::Stop(match error.is_divergence() {
+        true => BatchStatus::Diverged { step, error },
+        false => BatchStatus::Failed { step, error },
+    })
 }
 
 /// Does the step take the pointer to `t`? Something may be scrolled at a
 /// place where nobody knows what it is.
 fn takes_the_pointer(action: &Action, mode: ExecMode, t: &Resolved) -> bool {
     mode == ExecMode::Drive
+        && !in_its_page(action, t)
         && match action {
             Action::Click { .. } => !t.in_closed_menu(),
             Action::FocusOrClick { .. } | Action::Scroll { .. } if t.live.is_none() => {
                 presses(action)
             }
             Action::Scroll { .. } | Action::Drag { .. } => true,
+            _ => false,
+        }
+}
+
+/// Is this click done in the page that has `t`? A page that does not know
+/// where on the screen it is (it is zoomed, or a side panel is open) does it
+/// itself, and so it does a scroll.
+fn in_its_page(action: &Action, t: &Resolved) -> bool {
+    t.source == ElementSource::Cdp
+        && t.live.is_some()
+        && t.lost()
+        && match action {
+            Action::Click { .. } => !action.needs_pointer(),
+            Action::Scroll { .. } => true,
             _ => false,
         }
 }
@@ -5006,11 +5214,15 @@ fn asks_for(action: &Action, mode: ExecMode, t: &Resolved) -> Option<ElementOp> 
         Action::FocusOrClick { .. } => ElementOp::Press,
         // In the background, what the click means to the element
         // (`needs_pointer` let no other click through).
-        Action::Click { button, count, .. } if mode != ExecMode::Drive => match (button, count) {
-            (crate::action::MouseButton::Right, _) => ElementOp::ShowMenu,
-            (_, 2..) => ElementOp::Open,
-            _ => ElementOp::Press,
-        },
+        Action::Click { button, count, .. }
+            if mode != ExecMode::Drive || in_its_page(action, t) =>
+        {
+            match (button, count) {
+                (crate::action::MouseButton::Right, _) => ElementOp::ShowMenu,
+                (_, 2..) => ElementOp::Open,
+                _ => ElementOp::Press,
+            }
+        }
         _ => return None,
     })
 }
@@ -5036,6 +5248,9 @@ const LOOK_AGAIN: Duration = Duration::from_millis(100);
 /// stay 300 ms), and how long a pop-up that may be one (GTK 4's go as soon
 /// as the app sees the pointer elsewhere). How often to look.
 const TOOLTIP_GOES_WITHIN: Duration = Duration::from_millis(600);
+
+/// How long an app may take to empty a field after the keys for it.
+const CLEARED_WITHIN: Duration = Duration::from_millis(300);
 const POPUP_GOES_WITHIN: Duration = Duration::from_millis(150);
 const TOOLTIP_LOOK: Duration = Duration::from_millis(10);
 
@@ -6056,8 +6271,10 @@ mod page_backend_tests {
         shows: Mutex<Option<u64>>,
         /// How many more looks cannot tell what it is.
         blind: Mutex<usize>,
-        /// Its places are not the screen's.
+        /// Its places are not the screen's; or it is not known that they
+        /// are until the first look at it.
         placeless: AtomicBool,
+        unseen: AtomicBool,
         /// The element that has the focus.
         focus: Mutex<Option<u64>>,
         done: Mutex<Vec<(u64, ElementOp)>>,
@@ -6067,7 +6284,15 @@ mod page_backend_tests {
         /// Its closed menus, and which looks went into them.
         menus: Mutex<Option<MenuBar>>,
         looks: Mutex<Vec<MenuLook>>,
+        /// It says itself what holds an element.
+        tells: AtomicBool,
+        /// What its hit test fails with.
+        fails: Mutex<Option<PlatformError>>,
+        /// What happens at one of the next hit tests: 0 is the next.
+        meanwhile: Mutex<Option<(usize, Meantime)>>,
     }
+
+    type Meantime = Box<dyn FnOnce(&Covering) + Send>;
 
     impl Covering {
         fn new(parts: Vec<RawSnapshot>, on_top: i32) -> Arc<Self> {
@@ -6077,12 +6302,34 @@ mod page_backend_tests {
                 shows: Mutex::default(),
                 blind: Mutex::default(),
                 placeless: AtomicBool::default(),
+                unseen: AtomicBool::default(),
                 focus: Mutex::default(),
                 done: Mutex::default(),
                 lacks: Mutex::default(),
                 refuses: Mutex::default(),
                 menus: Mutex::default(),
                 looks: Mutex::default(),
+                tells: AtomicBool::default(),
+                fails: Mutex::default(),
+                meanwhile: Mutex::default(),
+            })
+        }
+
+        /// At the hit test after `n` others, `what` happens first.
+        fn at_look(&self, n: usize, what: impl FnOnce(&Covering) + Send + 'static) {
+            *self.meanwhile.lock().unwrap() = Some((n, Box::new(what)));
+        }
+
+        fn shows(&self, handle: u64) {
+            *self.shows.lock().unwrap() = Some(handle);
+        }
+
+        /// What a field was last filled in with.
+        fn written(&self, handle: u64) -> Option<String> {
+            let done = self.done.lock().unwrap();
+            done.iter().rev().find_map(|(h, op)| match op {
+                ElementOp::SetValue(text) if *h == handle => Some(text.clone()),
+                _ => None,
             })
         }
     }
@@ -6093,6 +6340,7 @@ mod page_backend_tests {
         }
         fn snapshot<'a>(&'a self, scope: &'a ObserveScope) -> PlatformFuture<'a, Vec<RawSnapshot>> {
             let mut parts = self.parts.clone();
+            self.unseen.store(false, Ordering::SeqCst);
             if let Some(look) = &scope.menus {
                 self.looks.lock().unwrap().push(look.clone());
                 let bar = self.menus.lock().unwrap().clone();
@@ -6133,7 +6381,7 @@ mod page_backend_tests {
                 .map(|e| LiveElement {
                     role: e.role.clone(),
                     label: e.label.clone(),
-                    value: None,
+                    value: self.written(h.0).or(e.value.clone()),
                     frame: e.frame,
                     placed: !self.placeless.load(Ordering::SeqCst),
                     enabled: true,
@@ -6171,7 +6419,35 @@ mod page_backend_tests {
                 }
             })
         }
+        fn holders(&self, h: NativeHandle) -> PlatformFuture<'_, Vec<Holder>> {
+            let all = &self.parts[0].elements;
+            let mut at = all.iter().find(|e| e.handle == h);
+            let mut held = Vec::new();
+            while let Some(e) = at.filter(|_| self.tells.load(Ordering::SeqCst)) {
+                held.push(Holder {
+                    handle: e.handle,
+                    identity: e.identity,
+                    role: e.role.clone(),
+                });
+                at = e.parent.map(|p| &all[p as usize]);
+            }
+            Box::pin(async move {
+                match held.is_empty() {
+                    true => Err(PlatformError::unsupported("what holds it")),
+                    false => Ok(held),
+                }
+            })
+        }
         fn hit_test(&self, at: Point) -> PlatformFuture<'_, Option<LiveElement>> {
+            let next = self.meanwhile.lock().unwrap().take();
+            match next {
+                Some((0, what)) => what(self),
+                Some((n, what)) => *self.meanwhile.lock().unwrap() = Some((n - 1, what)),
+                None => {}
+            }
+            if let Some(e) = self.fails.lock().unwrap().clone() {
+                return Box::pin(async { Err(e) });
+            }
             let mut blind = self.blind.lock().unwrap();
             if *blind > 0 {
                 *blind -= 1;
@@ -6200,7 +6476,8 @@ mod page_backend_tests {
             Box::pin(async move { Ok(Some(hit)) })
         }
         fn sees_places(&self) -> PlatformFuture<'_, bool> {
-            Box::pin(async { Ok(!self.placeless.load(Ordering::SeqCst)) })
+            let is = |b: &AtomicBool| b.load(Ordering::SeqCst);
+            Box::pin(async move { Ok(!is(&self.placeless) && !is(&self.unseen)) })
         }
         fn frontmost(&self) -> PlatformFuture<'_, AppContext> {
             let app = self.parts[0].app.clone();
@@ -6483,8 +6760,8 @@ mod page_backend_tests {
             ("Documents", 0, &clicked[..], ""),
             ("Documents", 1, &clicked, ""),
             ("Documents", 5, &clicked, ""),
-            ("Documents", usize::MAX, &[Move], "another window covers"),
-            ("Toolbar", usize::MAX, &[Move], "another window covers"),
+            ("Documents", usize::MAX, &[Move], "something covers"),
+            ("Toolbar", usize::MAX, &[Move], "something covers"),
         ] {
             let (desk, input) = files();
             let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
@@ -6511,6 +6788,558 @@ mod page_backend_tests {
             let mut posted: Vec<_> = posted.collect();
             posted.dedup();
             assert_eq!(posted, sent, "{label}, {looks} looks");
+            // A message of the desktop would stay with the pointer on it.
+            let at = match input.posted().pop() {
+                Some(Posted::Mouse(m)) => m.at,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(at == Point::default(), !why.is_empty(), "{label}: {at:?}");
+        }
+    }
+
+    /// A file manager with two windows, one of which has a dialog, a menu
+    /// and a tooltip open.
+    fn two_windows() -> (Arc<Covering>, Arc<RecordingInput>) {
+        let tooltip = Role::Other("tooltip".into());
+        let elements = vec![
+            el(1, Role::Window, "Home", None),
+            el(2, Role::Group, "Bar", Some(0)),
+            el(3, Role::Button, "Back", Some(1)),
+            el(4, Role::StaticText, "Go back", Some(2)),
+            el(5, Role::List, "Files", Some(0)),
+            el(6, Role::Row, "", Some(4)),
+            el(7, Role::Cell, "Documents", Some(5)),
+            el(8, Role::Image, "", Some(6)),
+            el(9, Role::Row, "Music", Some(4)),
+            el(10, Role::Window, "Trips", None),
+            el(11, Role::Row, "Old", Some(9)),
+            el(12, Role::Dialog, "Remove?", Some(0)),
+            el(13, Role::Group, "", Some(11)),
+            el(14, Role::Button, "Remove", Some(12)),
+            el(15, Role::Other("menu".into()), "", Some(0)),
+            el(16, Role::MenuItem, "Copy", Some(14)),
+            el(17, tooltip, "The files in Home", None),
+            el(18, Role::Slider, "Zoom", Some(1)),
+        ];
+        let files = RawSnapshot {
+            source: ElementSource::Ax,
+            app: app("Files", 7),
+            elements,
+        };
+        (Covering::new(vec![files], 7), Arc::default())
+    }
+
+    /// What was sent with the pointer, but for moves.
+    fn pressed(input: &RecordingInput) -> Vec<Posted> {
+        use crate::platform::MouseEventKind::{Drag, Move};
+        let moves = |p: &Posted| matches!(p, Posted::Mouse(m) if matches!(m.kind, Move | Drag(_)));
+        let mut sent = input.posted();
+        sent.retain(|p| !moves(p));
+        sent
+    }
+
+    fn left_click(label: &str) -> Action {
+        click_on(Target::label(label), crate::action::MouseButton::Left, 1)
+    }
+
+    /// A click goes to the target, or nowhere: whatever else of its own app
+    /// is on top of it does not get it, and is named.
+    #[tokio::test(start_paused = true)]
+    async fn a_click_goes_to_its_target_or_nowhere() {
+        const ROW: &str = "the row \"Old\" covers";
+        for (target, on_top, why) in [
+            // The button; the text on it; an app that only tells its window.
+            ("Back", 3, None),
+            ("Back", 4, None),
+            ("Back", 1, None),
+            ("Back", 2, None),
+            // The dialog's button, its empty part, a menu's item, another
+            // window.
+            ("Back", 14, Some("the button \"Remove\" covers")),
+            ("Back", 13, Some("the dialog \"Remove?\" covers")),
+            ("Back", 16, Some("the menu item \"Copy\" covers")),
+            ("Back", 11, Some(ROW)),
+            ("Back", 10, Some("the window \"Trips\" covers")),
+            // A cell, its picture, and its row; not another row.
+            ("Documents", 7, None),
+            ("Documents", 8, None),
+            ("Documents", 6, None),
+            ("Documents", 5, None),
+            ("Documents", 9, Some("the row \"Music\" covers")),
+            ("Documents", 11, Some(ROW)),
+            // Something that is not known, and one that goes by itself.
+            ("Back", 17, Some("something covers")),
+        ] {
+            for tells in [true, false] {
+                let (desk, input) = two_windows();
+                desk.tells.store(tells, Ordering::SeqCst);
+                desk.shows(on_top);
+                let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+                e.observe().await.unwrap();
+                let click = one(ExecMode::Drive, left_click(target));
+                let res = e.run_batch(click, None, None).await;
+                let what = format!("{target} under {on_top}, tells: {tells}");
+                match (&res.status, why) {
+                    (BatchStatus::Completed, None) => {
+                        assert_eq!(pressed(&input).len(), 2, "{what}");
+                    }
+                    (
+                        BatchStatus::Diverged { error, .. } | BatchStatus::Failed { error, .. },
+                        Some(why),
+                    ) => {
+                        assert!(error.to_string().contains(why), "{what}: {error}");
+                        assert!(pressed(&input).is_empty(), "{what}");
+                    }
+                    (s, _) => panic!("{what}: {s:?}"),
+                }
+            }
+        }
+    }
+
+    /// A browser whose page tells of itself, too: it knows what it has at a
+    /// place, and nothing of what is over its window. The browser asks a
+    /// question of its own.
+    fn browser_with_page(
+        gate: Arc<dyn ConfirmationGate>,
+    ) -> (
+        Arc<Covering>,
+        Arc<Covering>,
+        Arc<RecordingInput>,
+        Arc<Engine>,
+    ) {
+        let mut os = browser_ax(7);
+        os.elements.extend([
+            el(7, Role::Dialog, "mail.example wants to", Some(0)),
+            el(8, Role::Button, "Block", Some(6)),
+        ]);
+        let mut inside = page(7);
+        inside.elements = vec![
+            el(60, Role::WebArea, "Inbox", None),
+            el(61, Role::Button, "Compose", Some(0)),
+            el(62, Role::StaticText, "Compose", Some(1)),
+            el(63, Role::Dialog, "Sign in", Some(0)),
+            el(64, Role::Link, "Advert", Some(0)),
+            el(65, Role::Button, "Send", Some(0)),
+        ];
+        let (os, inside) = (Covering::new(vec![os], 7), Covering::new(vec![inside], 7));
+        for desk in [&os, &inside] {
+            desk.tells.store(true, Ordering::SeqCst);
+        }
+        let input = Arc::<RecordingInput>::default();
+        let e = Engine::new(EngineParts {
+            primary: os.clone(),
+            primary_source: ElementSource::Ax,
+            extra: vec![(ElementSource::Cdp, inside.clone())],
+            input: input.clone(),
+            overlay: None,
+            audio: None,
+            capture: None,
+            tools: None,
+            grounder: None,
+            decisions: None,
+            gate,
+            firewall: Firewall::default(),
+            config: EngineConfig::default(),
+        });
+        (os, inside, input, e)
+    }
+
+    /// What a page has at a place counts only where the browser has nothing
+    /// of its own there, and no other app a window.
+    #[tokio::test(start_paused = true)]
+    async fn a_click_in_a_page_goes_to_its_target_or_nowhere() {
+        // What the desktop has there: 0 is another app's window.
+        for (top, inside, why) in [
+            (5, 61, None),
+            (3, 61, None),
+            (3, 62, None),
+            (1, 61, None),
+            (3, 60, None),
+            (3, 63, Some("the dialog \"Sign in\" covers")),
+            (3, 64, Some("the link \"Advert\" covers")),
+            (8, 61, Some("the button \"Block\" covers")),
+            (7, 61, Some("the dialog \"mail.example wants to\" covers")),
+            (0, 61, Some("Popup covers")),
+        ] {
+            let (os, page, input, e) = browser_with_page(Arc::new(DenyAllGate));
+            match top {
+                0 => *os.on_top.lock().unwrap() = 9,
+                own => os.shows(own),
+            }
+            page.shows(inside);
+            e.observe().await.unwrap();
+            let click = one(ExecMode::Drive, left_click("Compose"));
+            let res = e.run_batch(click, None, None).await;
+            match (&res.status, why) {
+                (BatchStatus::Completed, None) => assert_eq!(pressed(&input).len(), 2),
+                (BatchStatus::Diverged { error, .. }, Some(why)) => {
+                    assert!(error.to_string().contains(why), "{top}, {inside}: {error}");
+                    assert!(pressed(&input).is_empty(), "{top}, {inside}");
+                }
+                (s, _) => panic!("{top}, {inside}: {s:?}"),
+            }
+        }
+    }
+
+    /// A click at a place is judged by what is on top there: a page behind
+    /// another window has no say, nor has it over the browser's own buttons.
+    #[tokio::test(start_paused = true)]
+    async fn a_place_is_judged_by_what_is_seen_there() {
+        use crate::gate::{Scripted, ScriptedGate};
+        for (top, inside, about) in [
+            (3, 65, Some("“Send”")),
+            (3, 61, None),
+            (0, 65, None),
+            (2, 65, None),
+        ] {
+            let gate = Arc::new(ScriptedGate::new([Scripted::Deny]));
+            let (os, page, input, e) = browser_with_page(gate.clone());
+            match top {
+                0 => *os.on_top.lock().unwrap() = 9,
+                own => os.shows(own),
+            }
+            page.shows(inside);
+            e.observe().await.unwrap();
+            let there = Target {
+                point: Some(crate::action::PointSpec::Global { x: 5.0, y: 5.0 }),
+                ..Default::default()
+            };
+            let click = one(
+                ExecMode::Drive,
+                click_on(there, crate::action::MouseButton::Left, 1),
+            );
+            let res = e.run_batch(click, None, None).await;
+            let asked: Vec<String> = gate.requests().into_iter().map(|r| r.summary).collect();
+            match about {
+                Some(name) => {
+                    assert!(matches!(&*asked, [s] if s.contains(name)), "{asked:?}");
+                    assert!(pressed(&input).is_empty());
+                }
+                None => {
+                    assert!(res.is_completed(), "{top}, {inside}: {:?}", res.status);
+                    assert!(asked.is_empty(), "{asked:?}");
+                }
+            }
+        }
+    }
+
+    /// A place tells which of two buttons of one name is meant, in the very
+    /// first step, too: nothing was looked at before it.
+    #[tokio::test]
+    async fn a_place_chooses_between_two_of_a_name_from_the_first_step_on() {
+        for (at, chosen) in [((5.0, 5.0), 2), ((205.0, 105.0), 3)] {
+            let mut second = el(3, Role::Button, "More", Some(0));
+            second.frame = Rect::new(200.0, 100.0, 10.0, 10.0);
+            let window = RawSnapshot {
+                source: ElementSource::Ax,
+                app: app("Files", 7),
+                elements: vec![
+                    el(1, Role::Window, "Home", None),
+                    el(2, Role::Button, "More", Some(0)),
+                    second,
+                ],
+            };
+            let (desk, input) = (Covering::new(vec![window], 7), Arc::default());
+            desk.unseen.store(true, Ordering::SeqCst);
+            let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+            let more = Action::Press {
+                target: Target {
+                    point: Some(crate::action::PointSpec::Global { x: at.0, y: at.1 }),
+                    ..Target::label("More")
+                },
+            };
+            let res = e.run_batch(one(ExecMode::Background, more), None, None);
+            let res = res.await;
+            assert!(res.is_completed(), "{:?}", res.status);
+            assert_eq!(*desk.done.lock().unwrap(), [(chosen, ElementOp::Press)]);
+        }
+    }
+
+    /// Some controls have no identity on Windows. The place, the role and the
+    /// name tell them apart then.
+    #[tokio::test(start_paused = true)]
+    async fn a_control_without_an_identity_is_clicked_all_the_same() {
+        for (on_top, goes) in [(3, true), (4, true), (18, false)] {
+            let mut parts = two_windows().0.parts.clone();
+            for e in &mut parts[0].elements {
+                if [3, 4, 18].contains(&e.handle.0) {
+                    e.identity = 0;
+                }
+            }
+            let (desk, input) = (Covering::new(parts, 7), Arc::default());
+            desk.tells.store(true, Ordering::SeqCst);
+            desk.shows(on_top);
+            let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+            e.observe().await.unwrap();
+            let click = one(ExecMode::Drive, left_click("Back"));
+            let res = e.run_batch(click, None, None).await;
+            assert_eq!(res.is_completed(), goes, "{on_top}: {:?}", res.status);
+            assert_eq!(!pressed(&input).is_empty(), goes, "{on_top}");
+        }
+    }
+
+    /// A drag, or a turn of the wheel, is for all of its target: what is in
+    /// its middle does not matter, but what is over it does.
+    #[tokio::test(start_paused = true)]
+    async fn what_is_in_a_list_is_no_cover_for_a_drag_or_the_wheel() {
+        let drag = Action::Drag {
+            from: Target::label("Bar"),
+            to: Target::label("Files"),
+            modifiers: Vec::new(),
+            duration_ms: 50,
+        };
+        let scroll = Action::Scroll {
+            target: Some(Target::label("Bar")),
+            dx: 0,
+            dy: 100,
+        };
+        for (action, on_top, goes) in [
+            (&scroll, 18, true),
+            (&scroll, 3, true),
+            (&scroll, 14, false),
+            (&scroll, 11, false),
+            (&drag, 14, false),
+        ] {
+            let (desk, input) = two_windows();
+            desk.shows(on_top);
+            let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+            e.observe().await.unwrap();
+            let res = e
+                .run_batch(one(ExecMode::Drive, action.clone()), None, None)
+                .await;
+            assert_eq!(res.is_completed(), goes, "{on_top}: {:?}", res.status);
+            assert_eq!(!pressed(&input).is_empty(), goes, "{on_top}");
+        }
+    }
+
+    /// The app does not turn the wheel by itself. The pointer does, but not
+    /// that of what is over it.
+    #[tokio::test(start_paused = true)]
+    async fn the_wheel_does_not_turn_what_is_over_the_target() {
+        for (shows, on_top, goes) in [
+            (Some(8), 7, true),
+            (Some(14), 7, false),
+            // Another app's window.
+            (None, 9, false),
+        ] {
+            let (desk, input) = two_windows();
+            *desk.shows.lock().unwrap() = shows;
+            *desk.on_top.lock().unwrap() = on_top;
+            let by = ElementOp::ScrollBy { dx: 0, dy: 100 };
+            desk.refuses.lock().unwrap().push((5, by));
+            let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+            e.observe().await.unwrap();
+            let scroll = Action::Scroll {
+                target: Some(Target::label("Files")),
+                dx: 0,
+                dy: 100,
+            };
+            for mode in [ExecMode::Background, ExecMode::Auto] {
+                let res = e.run_batch(one(mode, scroll.clone()), None, None).await;
+                assert_eq!(res.is_completed(), goes, "{shows:?}: {:?}", res.status);
+            }
+            assert_eq!(input.posted().len(), if goes { 2 } else { 0 }, "{shows:?}");
+        }
+    }
+
+    /// While the card waits, the app opens a dialog of its own right over
+    /// what was approved. Or its window goes where nobody can tell.
+    #[tokio::test(start_paused = true)]
+    async fn an_approval_is_not_for_what_came_up_over_the_target() {
+        use crate::gate::{Scripted, ScriptedGate};
+        type Happens = fn(&Covering);
+        for (happens, error) in [
+            ((|_| {}) as Happens, None),
+            (|d| d.shows(14), Some("the button \"Remove\" covers")),
+            (
+                |d| d.placeless.store(true, Ordering::SeqCst),
+                Some("target changed"),
+            ),
+        ] {
+            let (desk, input) = files();
+            // “Delete”, and with it the button of the dialog.
+            let mut parts = desk.parts.clone();
+            parts[0].elements.extend([
+                el(13, Role::Dialog, "Remove?", None),
+                el(14, Role::Button, "Remove", Some(5)),
+            ]);
+            let desk = Covering::new(parts, 7);
+            desk.shows(5);
+            let while_asked = desk.clone();
+            let gate = Meanwhile(
+                move || happens(&while_asked),
+                ScriptedGate::new([Scripted::Approve]),
+            );
+            let e = engine_of(&desk, &input, Arc::new(gate));
+            e.observe().await.unwrap();
+            let click = one(ExecMode::Drive, left_click("Delete"));
+            let res = e.run_batch(click, None, None).await;
+            match (&res.status, error) {
+                (BatchStatus::Completed, None) => assert_eq!(pressed(&input).len(), 2),
+                (BatchStatus::Diverged { error: e, .. }, Some(why)) => {
+                    assert!(e.to_string().contains(why), "{e}");
+                    assert!(pressed(&input).is_empty(), "{e}");
+                }
+                (s, _) => panic!("{error:?}: {s:?}"),
+            }
+        }
+    }
+
+    /// An app that does not say what is at a place of its window is not
+    /// clicked blindly. A system that can never say it is no evidence.
+    #[tokio::test(start_paused = true)]
+    async fn silence_about_what_is_there_is_no_yes() {
+        let starting = PlatformError::Timeout("Files is still starting".into());
+        let never = PlatformError::unsupported("hit tests");
+        for (fails, goes) in [(starting, false), (never, true)] {
+            let (desk, input) = two_windows();
+            *desk.fails.lock().unwrap() = Some(fails.clone());
+            let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+            e.observe().await.unwrap();
+            let click = one(ExecMode::Drive, left_click("Back"));
+            let res = e.run_batch(click, None, None).await;
+            assert_eq!(res.is_completed(), goes, "{fails}: {:?}", res.status);
+            assert_eq!(pressed(&input).len(), if goes { 2 } else { 0 });
+        }
+    }
+
+    /// The person's hand comes between the last look and the press: the
+    /// press waits until it is told to go on, and then looks again.
+    #[tokio::test(start_paused = true)]
+    async fn a_hand_that_takes_the_mouse_at_the_last_moment_has_it() {
+        for (then, goes) in [(3, true), (14, false)] {
+            for label in ["Back", "Name"] {
+                let (_, input) = two_windows();
+                let mut parts = two_windows().0.parts.clone();
+                parts[0]
+                    .elements
+                    .push(el(20, Role::TextField, "Name", Some(1)));
+                let desk = Covering::new(parts, 7);
+                let own = if label == "Back" { 3 } else { 20 };
+                desk.shows(own);
+                let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+                e.observe().await.unwrap();
+                let step = match label {
+                    "Back" => left_click(label),
+                    // It takes the keys only once it was clicked.
+                    _ => {
+                        desk.refuses.lock().unwrap().push((20, ElementOp::Focus));
+                        Action::Type {
+                            text: "Ada".into(),
+                            clear_first: false,
+                            target: Some(Target::label(label)),
+                        }
+                    }
+                };
+                let looks = if label == "Back" { 1 } else { 0 };
+                let hand = Arc::downgrade(&e);
+                desk.at_look(looks, move |_| {
+                    hand.upgrade().unwrap().yield_ctl.request_yield()
+                });
+                let runner = e.clone();
+                let batch = one(ExecMode::Drive, step);
+                let running =
+                    tokio::spawn(async move { runner.run_batch(batch, None, None).await });
+                for _ in 0..100 {
+                    tokio::time::advance(Duration::from_millis(10)).await;
+                }
+                assert!(
+                    !running.is_finished() && pressed(&input).is_empty(),
+                    "{label}"
+                );
+                desk.shows(if goes { own } else { then });
+                *desk.focus.lock().unwrap() = Some(own);
+                e.yield_ctl.resume();
+                let res = running.await.unwrap();
+                assert_eq!(res.is_completed(), goes, "{label}: {:?}", res.status);
+                assert_eq!(!pressed(&input).is_empty(), goes, "{label}");
+            }
+        }
+    }
+
+    /// Input for a desktop of which only a part is shared.
+    struct LeftHalf(RecordingInput);
+
+    impl PlatformInput for LeftHalf {
+        fn post_key(&self, key: Key, down: bool, dest: KeyDest) -> PlatformResult<()> {
+            self.0.post_key(key, down, dest)
+        }
+        fn post_text(&self, text: &str, dest: KeyDest) -> PlatformResult<()> {
+            self.0.post_text(text, dest)
+        }
+        fn post_mouse(&self, ev: crate::platform::MouseEvent) -> PlatformResult<()> {
+            self.reaches(ev.at)?;
+            self.0.post_mouse(ev)
+        }
+        fn post_scroll(&self, at: Point, dx: i32, dy: i32) -> PlatformResult<()> {
+            self.0.post_scroll(at, dx, dy)
+        }
+        fn cursor_position(&self) -> PlatformResult<Point> {
+            self.0.cursor_position()
+        }
+        fn reaches(&self, at: Point) -> PlatformResult<()> {
+            match at.x < 500.0 || at.x > 900.0 {
+                true => Ok(()),
+                false => Err(PlatformError::unsupported("that screen is not shared")),
+            }
+        }
+    }
+
+    /// Nothing is taken that cannot be put down where it is to go. What lies
+    /// between two screens is passed over.
+    #[tokio::test(start_paused = true)]
+    async fn a_drag_takes_nothing_that_it_cannot_put_down() {
+        use crate::platform::MouseEventKind::{Down, Drag, Move, Up};
+        for (x, goes) in [(700.0, false), (1000.0, true)] {
+            let mut parts = two_windows().0.parts.clone();
+            for (id, label, x) in [(20, "Letter", 100.0), (21, "Letters", x)] {
+                let mut there = el(id, Role::StaticText, label, Some(0));
+                there.frame = Rect::new(x - 5.0, 5.0, 10.0, 10.0);
+                parts[0].elements.push(there);
+            }
+            let desk = Covering::new(parts, 7);
+            desk.shows(1);
+            let input = Arc::new(LeftHalf(RecordingInput::default()));
+            let e = Engine::new(EngineParts {
+                primary: desk,
+                primary_source: ElementSource::Ax,
+                extra: Vec::new(),
+                input: input.clone(),
+                overlay: None,
+                audio: None,
+                capture: None,
+                tools: None,
+                grounder: None,
+                decisions: None,
+                gate: Arc::new(DenyAllGate),
+                firewall: Firewall::default(),
+                config: EngineConfig::default(),
+            });
+            e.observe().await.unwrap();
+            let drag = Action::Drag {
+                from: Target::label("Letter"),
+                to: Target::label("Letters"),
+                modifiers: Vec::new(),
+                duration_ms: 100,
+            };
+            let res = e.run_batch(one(ExecMode::Drive, drag), None, None).await;
+            assert_eq!(res.is_completed(), goes, "{x}: {:?}", res.status);
+            let kinds = input.0.posted().into_iter().map(|p| match p {
+                Posted::Mouse(m) => (m.kind, m.at.x),
+                other => panic!("{other:?}"),
+            });
+            let kinds: Vec<_> = kinds.collect();
+            let left = crate::action::MouseButton::Left;
+            match goes {
+                false => assert!(kinds.iter().all(|k| k.0 == Move), "{kinds:?}"),
+                true => {
+                    let from = kinds.iter().position(|k| k.0 == Down(left)).unwrap();
+                    assert_eq!(kinds[from - 1..=from], [(Move, 100.0), (Down(left), 100.0)]);
+                    assert_eq!(kinds.last(), Some(&(Up(left), 1000.0)));
+                    let on_the_way = |k: &&(_, f64)| k.0 == Drag(left) && k.1 < 1000.0;
+                    assert!(kinds.iter().filter(on_the_way).count() > 4);
+                }
+            }
         }
     }
 
@@ -6774,6 +7603,8 @@ mod page_backend_tests {
         did: Mutex<Vec<String>>,
         input: Arc<RecordingInput>,
         escapes: Mutex<usize>,
+        /// Nobody knows where the menu is on the screen.
+        placeless: AtomicBool,
     }
 
     const FILE: Rect = Rect::new(10.0, 10.0, 80.0, 20.0);
@@ -6789,6 +7620,7 @@ mod page_backend_tests {
                 did: Mutex::default(),
                 input: Arc::default(),
                 escapes: Mutex::default(),
+                placeless: AtomicBool::default(),
             })
         }
 
@@ -6868,12 +7700,13 @@ mod page_backend_tests {
         }
         fn read_live(&self, h: NativeHandle) -> PlatformFuture<'_, LiveElement> {
             let found = self.elements().into_iter().find(|e| e.handle == h);
+            let placeless = self.placeless.load(Ordering::SeqCst);
             let live = found.map(|e| LiveElement {
+                placed: !placeless || e.role != Role::MenuItem,
                 role: e.role,
                 label: e.label,
                 value: None,
                 frame: e.frame,
-                placed: true,
                 enabled: true,
                 focused: false,
                 secure: false,
@@ -6941,7 +7774,7 @@ mod page_backend_tests {
         const TRASH: [&str; 2] = ["Move to Trash"; 2];
         // Its own right-click, in the batch or in the one before, or a press
         // on what has a menu.
-        for (first, then, of, about) in [
+        let cases = [
             (None, "Old notes.txt", "the file", " for “Old notes.txt”"),
             (
                 Some("Old notes.txt"),
@@ -6950,8 +7783,11 @@ mod page_backend_tests {
                 " for “Old notes.txt”",
             ),
             (None, "More", "More", ""),
-        ] {
+        ];
+        let placed = [false, true].into_iter();
+        for (placeless, (first, then, of, about)) in placed.flat_map(|p| cases.map(|c| (p, c))) {
             let desk = Folder::new(TRASH);
+            desk.placeless.store(placeless, Ordering::SeqCst);
             let gate = Arc::new(ScriptedGate::new([Scripted::Approve]));
             let e = desk.engine(gate.clone());
             let opens = |what: &str| match what {
@@ -7637,6 +8473,46 @@ mod page_backend_tests {
         let res = running.await.unwrap();
         assert!(res.is_completed(), "{:?}", res.status);
         assert_eq!(desk.written(), [4, 4], "cleared, and written to");
+    }
+
+    /// The app takes "select all" for its files, so that the Delete key takes
+    /// away only what was selected in the field.
+    #[tokio::test(start_paused = true)]
+    async fn a_field_that_keeps_its_text_is_emptied_another_way() {
+        for (left, takes) in [(".txt", true), ("", true), (" ", true), (".txt", false)] {
+            let mut name = el(3, Role::TextField, "Name", Some(0));
+            name.value = Some(left.into());
+            let window = RawSnapshot {
+                source: ElementSource::Ax,
+                app: app("Files", 7),
+                elements: vec![el(1, Role::Window, "Rename", None), name],
+            };
+            let desk = Covering::new(vec![window], 7);
+            *desk.focus.lock().unwrap() = Some(3);
+            let empty = (3, ElementOp::SetValue(String::new()));
+            if !takes {
+                desk.refuses.lock().unwrap().push(empty.clone());
+            }
+            let input = Arc::new(RecordingInput::default());
+            let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+            let type_over = Action::Type {
+                text: "Summer.txt".into(),
+                clear_first: true,
+                target: None,
+            };
+            let res = e.run_batch(one(ExecMode::Drive, type_over), None, None);
+            let res = res.await;
+            assert!(res.is_completed(), "{left:?}: {:?}", res.status);
+            let done = desk.done.lock().unwrap().clone();
+            let emptied = if left == ".txt" { vec![empty] } else { vec![] };
+            assert_eq!(done, emptied, "{left:?}");
+            let posted = input.posted().into_iter();
+            let typed = posted.filter_map(|p| match p {
+                Posted::Text(letter) => Some(letter),
+                _ => None,
+            });
+            assert_eq!(typed.collect::<String>(), "Summer.txt");
+        }
     }
 
     #[test]

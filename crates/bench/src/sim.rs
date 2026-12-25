@@ -28,10 +28,10 @@ use deskmage_core::geometry::{DisplayInfo, Point, Rect};
 use deskmage_core::keys::{Key, Modifier, NamedKey};
 use deskmage_core::menus::{Command, Menu, MenuBar, add_commands};
 use deskmage_core::platform::{
-    AudioConfig, AudioSink, AudioStream, AudioStreamInfo, CaptureConfig, ElementOp, KeyDest,
-    LiveElement, MicAccess, MouseEvent, MouseEventKind, ObserveScope, OcrText, OverlayCommand,
-    PlatformAccessibility, PlatformAudio, PlatformCapture, PlatformError, PlatformFuture,
-    PlatformInput, PlatformOverlay, PlatformResult, StreamHandle,
+    AudioConfig, AudioSink, AudioStream, AudioStreamInfo, CaptureConfig, ElementOp, Holder,
+    KeyDest, LiveElement, MicAccess, MouseEvent, MouseEventKind, ObserveScope, OcrText,
+    OverlayCommand, PlatformAccessibility, PlatformAudio, PlatformCapture, PlatformError,
+    PlatformFuture, PlatformInput, PlatformOverlay, PlatformResult, StreamHandle,
 };
 use deskmage_core::privacy::{MaskedFrame, PixelFormat, RawFrame, SecureFieldMask};
 use deskmage_core::snapshot::{
@@ -1400,6 +1400,24 @@ impl PlatformAccessibility for SimDesktop {
             self.delay(self.cfg.ax_call).await;
             let w = self.w();
             Ok(Self::focused_in(&w, KeyDest::Hid).and_then(|f| self.told(&w, f)))
+        })
+    }
+
+    fn holders(&self, handle: NativeHandle) -> PlatformFuture<'_, Vec<Holder>> {
+        Box::pin(async move {
+            self.delay(self.cfg.ax_call).await;
+            let w = self.w();
+            let mut at = Some(Self::find(&w, handle.0).ok_or(PlatformError::ElementGone)?);
+            let mut all = Vec::new();
+            while let Some(e) = at {
+                all.push(Holder {
+                    handle: NativeHandle(e.id),
+                    identity: e.id,
+                    role: e.role.clone(),
+                });
+                at = e.parent.and_then(|p| Self::find(&w, p));
+            }
+            Ok(all)
         })
     }
 

@@ -423,6 +423,16 @@ pub fn is_the_shells(class: &str) -> bool {
     )
 }
 
+/// Whether to look at the desktop's own windows, among those of a program:
+/// the class of each, and whether it is in front. The taskbar, with its
+/// clock, and the desktop are of one program with File Explorer. While a
+/// folder is in front they are no more of what is worked in than behind any
+/// other app, and a new minute there would be a change of the screen.
+pub fn looks_at_the_shells(windows: &[(String, bool)]) -> bool {
+    let in_front = |(class, front): &(String, bool)| *front && is_the_shells(class);
+    windows.iter().any(in_front) || windows.iter().all(|(class, _)| is_the_shells(class))
+}
+
 /// The notification for an automation event.
 pub fn event_notification(id: i32) -> AxNotification {
     use event::*;
@@ -720,6 +730,17 @@ mod tests {
         assert!(!has_default_action("XAML"));
         assert!(has_default_action("Win32") && has_default_action(""));
         assert!(is_the_shells("Shell_TrayWnd") && !is_the_shells("CabinetWClass"));
+        let looks = |windows: &[(&str, bool)]| {
+            let windows: Vec<_> = windows.iter().map(|(c, f)| (c.to_string(), *f)).collect();
+            looks_at_the_shells(&windows)
+        };
+        let (bar, desktop, folder) = ("Shell_TrayWnd", "Progman", "CabinetWClass");
+        assert!(!looks(&[(bar, false), (folder, true), (desktop, false)]));
+        // Another app is in front.
+        assert!(!looks(&[(bar, false), (folder, false), (desktop, false)]));
+        assert!(looks(&[(bar, false), (folder, false), (desktop, true)]));
+        assert!(looks(&[(bar, true), (folder, false)]));
+        assert!(looks(&[(bar, false), (desktop, false)]));
         // The folders at the side, in Explorer and in the dialogs that open
         // and save files; not the tree of any other app.
         for (class, is) in [

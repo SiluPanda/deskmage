@@ -157,7 +157,7 @@ async fn session<T>(opts: NativeOptions, work: Work<T>) -> Result<T, String> {
                 ax.frontmost().await.map_err(|e| e.to_string())
             })
             .await
-            .map(Arc::new)?,
+            .map(|tabs| Arc::new(tabs.in_pixels()))?,
         ),
         None => None,
     };

@@ -15,7 +15,7 @@ deskmage-core = { workspace = true, features = ["overlay"] }
 # any Unix, so its tests run on macOS too; on Windows the crate is empty.
 [target.'cfg(unix)'.dependencies]
 serde = { workspace = true }
-tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros", "process"] }
 zbus = { version = "6", default-features = false, features = ["tokio", "proxy", "service", "p2p"] }
 x11rb = { version = "0.14", features = ["xtest", "xinput", "xkb", "render", "randr", "damage", "xfixes", "shape"] }
 mio = { version = "1", features = ["os-poll", "os-ext"] }

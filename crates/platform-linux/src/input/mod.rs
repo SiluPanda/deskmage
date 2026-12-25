@@ -53,10 +53,9 @@ pub fn keys_allowed(
     )))
 }
 
-/// [`keys_allowed`] for one key event. A release always goes out: core
-/// forgets a held key just before releasing it, so a release refused
-/// because the focus has moved on would leave the key stuck down (the kill
-/// switch's releases above all), and a release types nothing.
+/// [`keys_allowed`] for one key event. A release always goes out: one that
+/// is refused because the focus has moved on would leave the key stuck down
+/// (the kill switch's releases above all), and a release types nothing.
 pub fn key_event_allowed(
     down: bool,
     dest: KeyDest,
@@ -206,26 +205,38 @@ impl PlatformInput for PortalInput {
         pointer_allowed(self.scope)?;
         let s = self.session.clone();
         self.bus.block(async move {
-            s.move_to(ev.at.x, ev.at.y).await?;
+            let (x, y) = (ev.at.x, ev.at.y);
             match ev.kind {
-                MouseEventKind::Move | MouseEventKind::Drag(_) => {}
+                MouseEventKind::Move | MouseEventKind::Drag(_) => s.move_to(x, y).await,
                 MouseEventKind::Down(b) => {
                     for sym in modifier_keysyms(ev.modifiers, true) {
                         s.key(sym, true).await?;
                     }
-                    s.button(evdev_button(b), true).await?;
+                    // The move comes last: a hand on the mouse may have
+                    // taken the pointer elsewhere.
+                    s.move_to(x, y).await?;
+                    s.button(evdev_button(b), true).await
                 }
                 MouseEventKind::Up(b) => {
-                    s.button(evdev_button(b), false).await?;
+                    // The button comes up wherever the pointer is, and so do
+                    // the keys, whatever fails.
+                    let mut up = s.move_to(x, y).await;
+                    up = up.and(s.button(evdev_button(b), false).await);
                     for sym in modifier_keysyms(ev.modifiers, false) {
-                        s.key(sym, false).await?;
+                        up = up.and(s.key(sym, false).await);
                     }
+                    up
                 }
             }
-            Ok(())
         })?;
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(ev.at);
         Ok(())
+    }
+
+    fn reaches(&self, at: Point) -> PlatformResult<()> {
+        pointer_allowed(self.scope)?;
+        let s = self.session.clone();
+        self.bus.block(async move { s.reaches(at.x, at.y).await })
     }
 
     fn post_scroll(&self, at: Point, dx: i32, dy: i32) -> PlatformResult<()> {
@@ -375,12 +386,11 @@ mod tests {
                 })
                 .unwrap();
         }
-        let mut want = vec!["MotionAbsolute 43 80 30".to_string()];
-        want.extend(
-            modifier_keysyms(mods, true)
-                .iter()
-                .map(|s| format!("Keysym {s:#x} 1")),
-        );
+        let mut want: Vec<String> = modifier_keysyms(mods, true)
+            .iter()
+            .map(|s| format!("Keysym {s:#x} 1"))
+            .collect();
+        want.push("MotionAbsolute 43 80 30".into());
         want.push("Button 0x110 1".into());
         want.push("MotionAbsolute 43 80 30".into());
         want.push("Button 0x110 0".into());
@@ -438,6 +448,39 @@ mod tests {
         assert!(input.post_scroll(Point::new(5.0, 5.0), 0, 10).is_err());
         input.post_text("ok", KeyDest::Hid).unwrap();
         assert_eq!(take(&log).len(), 4);
+    }
+
+    /// Between the press and the release the place has gone, with its
+    /// screen: the button comes up all the same, where it is, and that is
+    /// tried once more. A drag asks for its end before it takes anything.
+    #[test]
+    fn a_button_comes_up_where_the_pointer_cannot_go() {
+        let (input, log, _server) = input(None, None);
+        let at = Point::new(2000.0, 30.0);
+        let gone = Point::new(-50.0, 30.0);
+        assert!(input.reaches(at).is_ok());
+        assert!(matches!(
+            input.reaches(gone),
+            Err(PlatformError::Unsupported(m)) if m.contains("not shared")
+        ));
+        assert!(take(&log).is_empty(), "asking moves nothing");
+        let safe = SafeInput::new(Arc::new(input));
+        let (left, none) = (MouseButton::Left, Modifiers::NONE);
+        safe.mouse_down(left, at, 1, none).unwrap();
+        let mods = none.with(Modifier::Control);
+        assert!(safe.mouse_up(left, gone, 1, mods).is_err());
+        assert_eq!(
+            take(&log),
+            [
+                "MotionAbsolute 43 80 30",
+                "Button 0x110 1",
+                "Button 0x110 0",
+                "Keysym 0xffe3 0",
+            ]
+        );
+        assert_eq!(safe.release_held().buttons, [left]);
+        assert_eq!(take(&log), ["MotionAbsolute 43 80 30", "Button 0x110 0"]);
+        assert!(safe.held_buttons().is_empty());
     }
 
     #[test]

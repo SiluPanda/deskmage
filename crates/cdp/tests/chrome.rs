@@ -578,6 +578,84 @@ async fn a_covered_button_is_refused_and_hit_testing_finds_the_cover() {
     ));
 }
 
+/// The real pointer's click goes to what is on top in the page: to the
+/// target, or nowhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_pointer_clicks_what_is_asked_for_or_nothing() {
+    const PAGE: &str = r##"<!doctype html><title>Shop</title>
+<style>body > * { position: absolute; left: 40px; width: 160px; height: 30px; margin: 0 }</style>
+<button style="top:40px"><b>Plain</b></button>
+<button style="top:90px">Shiny</button>
+<div style="top:90px;pointer-events:none"><i>new</i></div>
+<button style="top:130px">Sizes</button>
+<button style="top:165px">Weights</button>
+<div role="dialog" aria-label="Sign up" style="top:120px;height:80px;background:#eee">
+  <button style="position:absolute;left:0;top:45px;width:160px;height:30px">Join</button></div>
+<button style="top:210px">Colours</button>
+<a href="#x" style="top:210px">Advert</a>
+<label style="top:250px"><input type="checkbox" style="opacity:0;position:absolute"><span>Agree</span></label>
+<p style="top:300px" title="Note">Read <a href="#y">the terms</a></p>"##;
+    let Some(s) = session(PAGE).await else { return };
+    let (engine, input) = engine_for(&s.cdp);
+    for (label, role, over) in [
+        ("Plain", "button", None),
+        ("Shiny", "button", None),
+        ("Join", "button", None),
+        ("Agree", "check_box", None),
+        ("the terms", "link", None),
+        ("Sizes", "button", Some("Sign up")),
+        ("Weights", "button", Some("Join")),
+        ("Colours", "button", Some("Advert")),
+    ] {
+        engine.observe().await.unwrap();
+        let before = input.posted().len();
+        let click = serde_json::json!({ "mode": "drive", "actions": [
+            { "op": "click", "target": { "label": label, "role": role } }] });
+        let click: Batch = serde_json::from_value(click).unwrap();
+        let r = engine.run_batch(click, None, None).await;
+        match over {
+            None => assert!(r.is_completed(), "{label}: {:#?}", r.status),
+            Some(it) => {
+                let BatchStatus::Diverged { error, .. } = &r.status else {
+                    panic!("{label}: {:#?}", r.status);
+                };
+                assert!(
+                    matches!(error, StepError::Covered(w) if w.contains(it)),
+                    "{error}"
+                );
+                assert_eq!(input.posted().len(), before, "{label}");
+            }
+        }
+    }
+}
+
+/// With something beside it, a page cannot know where on the screen it is:
+/// the click is then done in the page, and not with the pointer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_that_cannot_tell_its_place_is_clicked_in_without_the_pointer() {
+    const PAGE: &str = "<!doctype html><title>Count</title> \
+        <button onclick='document.title = \"One\"'>Add</button>";
+    let Some(s) = session(PAGE).await else { return };
+    let (engine, input) = engine_for(&s.cdp);
+    assert!(s.cdp.sees_places().await.unwrap());
+    // As with a side panel open.
+    let narrow = serde_json::json!({
+        "width": 500, "height": 400, "deviceScaleFactor": 1, "mobile": false });
+    s.page
+        .call("Emulation.setDeviceMetricsOverride", narrow)
+        .await
+        .unwrap();
+    engine.observe().await.unwrap();
+    assert!(!s.cdp.sees_places().await.unwrap());
+    let click = serde_json::json!({ "mode": "drive", "actions": [
+        { "op": "click", "target": { "label": "Add" } }] });
+    let click: Batch = serde_json::from_value(click).unwrap();
+    let r = engine.run_batch(click, None, None).await;
+    assert!(r.is_completed(), "{:#?}", r.status);
+    assert_eq!(s.page.evaluate("document.title").await.unwrap(), "One");
+    assert!(input.posted().is_empty(), "{:?}", input.posted());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn pressing_a_group_is_judged_as_the_button_in_its_middle() {
     const PAGE: &str = r#"<!doctype html><title>Mail</title>

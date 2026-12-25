@@ -462,22 +462,18 @@ fn unidentified_coordinate_clicks() {
     };
     let none = TerminalLine::Unknown;
     let fw = Firewall::default();
-    assert_eq!(
-        fw.classify(&ctx(&a, &app("com.example"), None, None, &none))
-            .tier,
-        RiskTier::Yellow
-    );
-    assert_eq!(
-        fw.classify(&ctx(
-            &a,
-            &app("com.tinyspeck.slackmacgap"),
-            None,
-            None,
-            &none
-        ))
-        .tier,
-        RiskTier::Red
-    );
+    // An app that tells no more than its window says as little.
+    let window = ElementInfo::new(Role::Window, "general");
+    for target in [None, Some(window)] {
+        let tier = |bundle| {
+            let app = app(bundle);
+            fw.classify(&ctx(&a, &app, target.as_ref(), None, &none))
+                .tier
+        };
+        assert_eq!(tier("com.example"), RiskTier::Yellow, "{target:?}");
+        let slack = tier("com.tinyspeck.slackmacgap");
+        assert_eq!(slack, RiskTier::Red, "{target:?}");
+    }
 }
 
 #[test]

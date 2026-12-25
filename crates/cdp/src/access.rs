@@ -24,10 +24,13 @@
 //!   fields `secure` and drops their value.
 //! * **Coordinates.** Frames are global points: CSS pixels relative to the
 //!   viewport, mapped by a [`Viewport`]. By default the viewport origin is
-//!   estimated from the window geometry the page reports, at 100% zoom; a
-//!   platform layer that knows better calls [`CdpAccessibility::set_viewport`].
-//!   Only the main frame is walked (out-of-process iframes are other
-//!   targets).
+//!   estimated from the window geometry the page reports, at 100% zoom, with
+//!   all that the browser shows above the page. Where that cannot be so (the
+//!   page is zoomed, or a side panel is open), no element has a place
+//!   ([`Viewport::known`]): it is acted on in the page, never with the
+//!   pointer. A platform layer that knows better calls
+//!   [`CdpAccessibility::set_viewport`]. Only the main frame is walked
+//!   (out-of-process iframes are other targets).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -38,8 +41,8 @@ use deskmage_core::firewall::{autocomplete_credential, autocomplete_payment};
 use deskmage_core::geometry::{Point, Rect};
 use deskmage_core::keys::KeyCombo;
 use deskmage_core::platform::{
-    ElementOp, LiveElement, ObserveScope, PlatformAccessibility, PlatformError, PlatformFuture,
-    PlatformResult, StreamHandle,
+    ElementOp, Holder, LiveElement, ObserveScope, PlatformAccessibility, PlatformError,
+    PlatformFuture, PlatformResult, StreamHandle,
 };
 use deskmage_core::snapshot::{
     AppContext, ElementSource, NativeHandle, RawElement, RawSnapshot, Role,
@@ -61,6 +64,28 @@ pub struct Viewport {
     /// Visible size, CSS pixels.
     pub width: f64,
     pub height: f64,
+    /// `origin` and `scale` are so, as far as the page can tell.
+    pub known: bool,
+    /// Pixels of the screen per CSS pixel (its scale, times the page's zoom).
+    pub pixels: f64,
+}
+
+/// Where the page of a browser's window begins: `[screenX, screenY,
+/// outerWidth, outerHeight, innerWidth, innerHeight]`. What the browser shows
+/// is above the page, which is as wide as the window but for its borders.
+/// `false`: this one is not. It is zoomed, or something is beside it or under
+/// it (a side panel, the developer tools), and nothing tells where.
+fn origin_in([x, y, ow, oh, iw, ih]: [f64; 6]) -> (Point, bool) {
+    /// The borders of a window. (Windows counts some that nobody sees, at
+    /// its left, its right and its bottom.)
+    const BESIDE: f64 = 40.0;
+    /// Tabs, the address, the bookmarks, and two messages under these.
+    const ABOVE: f64 = 220.0;
+    let beside = ow - iw;
+    let border = beside.max(0.0) / 2.0;
+    let above = oh - ih - border;
+    let known = (0.0..=BESIDE).contains(&beside) && (0.0..=ABOVE).contains(&above);
+    (Point::new(x + border, y + above.max(0.0)), known)
 }
 
 impl Viewport {
@@ -96,7 +121,7 @@ const OBJECT_GROUP: &str = "deskmage";
 
 /// The page context in one expression: title, URL and window geometry.
 const CONTEXT_JS: &str = "[document.title, location.href, screenX, screenY, \
-     outerWidth, outerHeight, innerWidth, innerHeight]";
+     outerWidth, outerHeight, innerWidth, innerHeight, devicePixelRatio]";
 
 /// The deepest focused element (through open shadow roots), or null. Only
 /// while the page has keyboard focus: with the address bar focused, keys
@@ -380,6 +405,7 @@ struct PageContext {
     title: String,
     url: String,
     window: [f64; 6],
+    pixels: f64,
 }
 
 impl PageContext {
@@ -396,6 +422,7 @@ impl PageContext {
             title: s(0),
             url: s(1),
             window: [n(2), n(3), n(4), n(5), n(6), n(7)],
+            pixels: n(8),
         }
     }
 }
@@ -495,24 +522,23 @@ impl CdpAccessibility {
         let width = css["clientWidth"].as_f64().unwrap_or(0.0);
         let height = css["clientHeight"].as_f64().unwrap_or(0.0);
         let pinned = *self.pinned.lock().unwrap_or_else(|e| e.into_inner());
-        let (origin, scale) = pinned.unwrap_or_else(|| {
-            let [sx, sy, ow, oh, iw, ih] = ctx.window;
-            (
-                Point::new(sx + ((ow - iw).max(0.0)) / 2.0, sy + (oh - ih).max(0.0)),
-                1.0,
-            )
-        });
+        let ((origin, known), scale) = match pinned {
+            Some((origin, scale)) => ((origin, true), scale),
+            None => (origin_in(ctx.window), 1.0),
+        };
         let vp = Viewport {
             origin,
             scale,
             width,
             height,
+            known,
+            pixels: ctx.pixels,
         };
         *self.viewport.lock().unwrap_or_else(|e| e.into_inner()) = Some(vp);
         vp
     }
 
-    async fn current_viewport(&self) -> PlatformResult<Viewport> {
+    pub(crate) async fn current_viewport(&self) -> PlatformResult<Viewport> {
         if let Some(vp) = self.viewport() {
             return Ok(vp);
         }
@@ -661,11 +687,8 @@ impl CdpAccessibility {
     }
 
     async fn live(&self, backend: u64) -> PlatformResult<LiveElement> {
-        let (ax, quads, described, ctx, vp) = tokio::join!(
-            self.page.call(
-                "Accessibility.getPartialAXTree",
-                json!({ "backendNodeId": backend, "fetchRelatives": true }),
-            ),
+        let (nodes, quads, described, ctx, vp) = tokio::join!(
+            self.around(backend),
             self.page
                 .call("DOM.getContentQuads", json!({ "backendNodeId": backend })),
             self.page
@@ -674,13 +697,9 @@ impl CdpAccessibility {
             self.current_viewport(),
         );
         let described = described.map_err(map_err)?;
-        let ax = ax.map_err(map_err)?;
+        let nodes = nodes?;
         let ctx = PageContext::parse(&ctx.map_err(map_err)?["result"]["value"]);
         let vp = vp?;
-        let nodes: Vec<AxNode> = ax["nodes"]
-            .as_array()
-            .map(|a| a.iter().filter_map(AxNode::parse).collect())
-            .unwrap_or_default();
         let node = nodes
             .iter()
             .find(|n| n.backend == Some(backend))
@@ -735,7 +754,7 @@ impl CdpAccessibility {
             },
             value: value_of(node, secure),
             frame: vp.to_global(rect.unwrap_or_default()),
-            placed: true,
+            placed: vp.known,
             enabled: !node.prop_true("disabled"),
             focused: node.prop_true("focused"),
             secure,
@@ -746,6 +765,31 @@ impl CdpAccessibility {
             handle: NativeHandle(backend),
             app: self.app_context(&ctx),
         })
+    }
+
+    /// The accessibility nodes around `backend`'s: what holds it, up to the
+    /// page, and what is next to it and in it.
+    async fn around(&self, backend: u64) -> PlatformResult<Vec<AxNode>> {
+        let ax = self
+            .page
+            .call(
+                "Accessibility.getPartialAXTree",
+                json!({ "backendNodeId": backend, "fetchRelatives": true }),
+            )
+            .await
+            .map_err(map_err)?;
+        let nodes = ax["nodes"].as_array().into_iter().flatten();
+        Ok(nodes.filter_map(AxNode::parse).collect())
+    }
+
+    /// `backend`'s node, then what holds it: what accessibility tells of.
+    async fn holders_of(&self, backend: u64) -> PlatformResult<Vec<Holder>> {
+        let all = holders_in(&self.around(backend).await?, backend);
+        // A removed node lives on in memory, and nothing holds it.
+        match all.last().is_some_and(|h| h.role == Role::WebArea) {
+            true => Ok(all),
+            false => Err(PlatformError::ElementGone),
+        }
     }
 
     /// Whether the node is still part of its document.
@@ -1090,6 +1134,7 @@ impl CdpAccessibility {
         self.live(backend).await.map(Some)
     }
 
+    /// What a click at `at` goes to. What lets clicks through is not it.
     async fn element_at(&self, at: Point) -> PlatformResult<Option<LiveElement>> {
         let vp = self.current_viewport().await?;
         let Some((x, y)) = vp.to_css(at) else {
@@ -1100,7 +1145,7 @@ impl CdpAccessibility {
             .call(
                 "DOM.getNodeForLocation",
                 json!({ "x": x.floor() as i64, "y": y.floor() as i64,
-                        "includeUserAgentShadowDOM": false, "ignorePointerEventsNone": true }),
+                        "includeUserAgentShadowDOM": false, "ignorePointerEventsNone": false }),
             )
             .await;
         let backend = match hit {
@@ -1112,31 +1157,31 @@ impl CdpAccessibility {
             return Ok(None);
         };
         // The nearest node accessibility does not ignore.
-        let ax = self
-            .page
-            .call(
-                "Accessibility.getPartialAXTree",
-                json!({ "backendNodeId": backend, "fetchRelatives": true }),
-            )
-            .await
-            .map_err(map_err)?;
-        let nodes: Vec<AxNode> = ax["nodes"]
-            .as_array()
-            .map(|a| a.iter().filter_map(AxNode::parse).collect())
-            .unwrap_or_default();
-        let by_id: HashMap<&str, &AxNode> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-        let mut cur = nodes.iter().find(|n| n.backend == Some(backend));
-        while let Some(n) = cur {
-            if !n.ignored && !n.is_noise() && n.backend.is_some() {
-                break;
-            }
-            cur = n.parent.as_deref().and_then(|p| by_id.get(p).copied());
-        }
-        match cur.and_then(|n| n.backend) {
-            Some(b) => self.live(b).await.map(Some),
+        match holders_in(&self.around(backend).await?, backend).first() {
+            Some(h) => self.live(h.identity).await.map(Some),
             None => Ok(None),
         }
     }
+}
+
+/// `backend`'s node, then what holds it, of `nodes`; without what
+/// accessibility ignores and what only gives a page its structure.
+fn holders_in(nodes: &[AxNode], backend: u64) -> Vec<Holder> {
+    let by_id: HashMap<&str, &AxNode> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let up = |n: &&AxNode| n.parent.as_deref().and_then(|p| by_id.get(p).copied());
+    let first = nodes.iter().find(|n| n.backend == Some(backend));
+    std::iter::successors(first, up)
+        // A tree has no circle, whatever a page answers.
+        .take(nodes.len())
+        .filter(|n| !n.ignored && !n.is_noise())
+        .filter_map(|n| {
+            n.backend.map(|b| Holder {
+                handle: NativeHandle(b),
+                identity: b,
+                role: Role::from_aria(&n.role),
+            })
+        })
+        .collect()
 }
 
 /// `DOM.getDocument` for every node, through shadow roots and frames.
@@ -1202,8 +1247,16 @@ impl PlatformAccessibility for CdpAccessibility {
         Box::pin(self.send_key(near.map(|h| h.0), combo))
     }
 
+    fn holders(&self, handle: NativeHandle) -> PlatformFuture<'_, Vec<Holder>> {
+        Box::pin(self.holders_of(handle.0))
+    }
+
     fn hit_test(&self, at: Point) -> PlatformFuture<'_, Option<LiveElement>> {
         Box::pin(self.element_at(at))
+    }
+
+    fn sees_places(&self) -> PlatformFuture<'_, bool> {
+        Box::pin(async { Ok(self.current_viewport().await?.known) })
     }
 
     fn frontmost(&self) -> PlatformFuture<'_, AppContext> {
@@ -1296,6 +1349,40 @@ mod tests {
     }
 
     #[test]
+    fn what_holds_a_node_is_what_accessibility_tells_of() {
+        let ax = |id: u64, parent: Option<u64>, role: &str, name: &str| {
+            node(json!({
+                "nodeId": id.to_string(), "parentId": parent.map(|p| p.to_string()),
+                "ignored": role == "none", "role": {"value": role}, "name": {"value": name},
+                "backendDOMNodeId": id,
+            }))
+        };
+        let nodes = [
+            ax(1, None, "RootWebArea", "Mail"),
+            ax(2, Some(1), "none", ""),
+            ax(3, Some(2), "dialog", "Delete it?"),
+            ax(4, Some(3), "generic", ""),
+            ax(5, Some(4), "button", "Delete"),
+            ax(6, Some(5), "StaticText", "Delete"),
+            ax(7, Some(5), "InlineTextBox", "Delete"),
+        ];
+        let held = |by: u64| -> Vec<(u64, Role)> {
+            let all = holders_in(&nodes, by).into_iter();
+            all.map(|h| (h.identity, h.role)).collect()
+        };
+        let dialog = [(3, Role::Dialog), (1, Role::WebArea)];
+        let button = [&[(5, Role::Button)], &dialog[..]].concat();
+        assert_eq!(held(5), button);
+        assert_eq!(held(6), [&[(6, Role::StaticText)], &button[..]].concat());
+        assert_eq!(held(7), button);
+        assert_eq!(held(4), dialog);
+        assert_eq!(held(9), []);
+        // Two nodes that hold each other come to an end.
+        let round = [ax(1, Some(2), "group", "a"), ax(2, Some(1), "group", "b")];
+        assert_eq!(holders_in(&round, 1).len(), 2);
+    }
+
+    #[test]
     fn dom_facts_read_type_and_autocomplete_only() {
         let f = DomFacts::parse(&json!({"node": {
             "nodeName": "INPUT",
@@ -1342,11 +1429,33 @@ mod tests {
             scale: 2.0,
             width: 800.0,
             height: 600.0,
+            known: true,
+            pixels: 4.0,
         };
         assert_eq!(vp.to_global(r), Rect::new(120.0, 240.0, 200.0, 100.0));
         assert_eq!(vp.to_css(Point::new(120.0, 240.0)), Some((10.0, 20.0)));
         assert_eq!(vp.to_css(Point::new(99.0, 240.0)), None);
         assert_eq!(vp.to_css(Point::new(100.0 + 1600.0, 240.0)), None);
+    }
+
+    /// Chrome's own numbers for a window at (100, 50), of 1200 × 900.
+    #[test]
+    fn a_page_knows_its_place_only_right_under_the_browsers_bar() {
+        let at = |iw, ih| origin_in([100.0, 50.0, 1200.0, 900.0, iw, ih]);
+        let (top, all) = (Point::new(100.0, 137.0), Point::new(100.0, 50.0));
+        assert_eq!(at(1200.0, 813.0), (top, true));
+        assert_eq!(at(1184.0, 805.0), (Point::new(108.0, 137.0), true));
+        // Over the whole screen, nothing is around it.
+        assert_eq!(at(1200.0, 900.0), (all, true));
+        for (why, iw, ih) in [
+            ("zoomed in, to 110%", 1091.0, 739.0),
+            ("zoomed out, to 90%", 1333.0, 903.0),
+            ("a side panel", 840.0, 813.0),
+            ("the developer tools under it", 1200.0, 500.0),
+            ("it tells nothing", 0.0, 0.0),
+        ] {
+            assert!(!at(iw, ih).1, "{why}");
+        }
     }
 
     #[test]

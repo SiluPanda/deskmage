@@ -525,6 +525,9 @@ impl RemoteSession {
         })
     }
 
+    /// Send one event, and wait until the portal has passed it on: it takes
+    /// each call in a thread of its own, so of two at a time the press may
+    /// overtake its move.
     async fn notify<B>(&self, method: &str, body: &B) -> PlatformResult<()>
     where
         B: serde::Serialize + zbus::DynamicType,
@@ -552,6 +555,34 @@ impl RemoteSession {
             ),
         )
         .await
+    }
+
+    /// Can the pointer go to a desktop position?
+    pub async fn reaches(&self, x: f64, y: f64) -> PlatformResult<()> {
+        self.permits_pointer()?;
+        self.scale_of(self.stream_at(x, y)?).await.map(drop)
+    }
+
+    /// The shared screen that has a desktop position.
+    fn stream_at(&self, x: f64, y: f64) -> PlatformResult<&Stream> {
+        let there = self.streams.iter().find(|s| s.contains(x, y));
+        there.ok_or_else(|| {
+            PlatformError::Unsupported(if self.streams.is_empty() {
+                "the desktop shares no screen with deskmage, so the pointer can only move \
+                 relatively"
+                    .to_string()
+            } else {
+                let mut why = format!("({x}, {y}) is on a screen that is not shared with deskmage");
+                if let Some(file) = &self.kept {
+                    let file = file.display();
+                    why += &format!(
+                        ". To choose your screens again, delete {file}, then start deskmage \
+                         again"
+                    );
+                }
+                why
+            })
+        })
     }
 
     /// What the desktop divides a position in `s` by.
@@ -584,28 +615,7 @@ impl RemoteSession {
     /// be a drag.
     pub async fn move_to(&self, x: f64, y: f64) -> PlatformResult<()> {
         self.permits_pointer()?;
-        let s = self
-            .streams
-            .iter()
-            .find(|s| s.contains(x, y))
-            .ok_or_else(|| {
-                PlatformError::Unsupported(if self.streams.is_empty() {
-                    "the desktop shares no screen with deskmage, so the pointer can only move \
-                     relatively"
-                        .to_string()
-                } else {
-                    let mut why =
-                        format!("({x}, {y}) is on a screen that is not shared with deskmage");
-                    if let Some(file) = &self.kept {
-                        let file = file.display();
-                        why += &format!(
-                            ". To choose your screens again, delete {file}, then start deskmage \
-                             again"
-                        );
-                    }
-                    why
-                })
-            })?;
+        let s = self.stream_at(x, y)?;
         let scale = self.scale_of(s).await?;
         let (left, top) = (f64::from(s.x), f64::from(s.y));
         if scale == 1.0 {
@@ -645,12 +655,11 @@ impl RemoteSession {
 
     pub async fn button(&self, button: i32, down: bool) -> PlatformResult<()> {
         self.permits_pointer()?;
-        self.pointer().held = down;
-        self.notify(
-            "NotifyPointerButton",
-            &(&self.session, Self::no_options(), button, u32::from(down)),
-        )
-        .await
+        let body = (&self.session, Self::no_options(), button, u32::from(down));
+        let sent = self.notify("NotifyPointerButton", &body).await;
+        // What could not be let go is still down.
+        self.pointer().held = down == sent.is_ok();
+        sent
     }
 
     /// Turn the wheel by so many clicks (`dy > 0` down). The portal can

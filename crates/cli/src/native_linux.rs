@@ -255,7 +255,7 @@ async fn session<T>(opts: NativeOptions, work: Work<T>) -> Result<T, String> {
                 .await?;
             Some(Arc::new(match desktop.display {
                 DisplayKind::Wayland => tabs.without_places(),
-                _ => tabs,
+                _ => tabs.in_pixels(),
             }))
         }
         None => None,

@@ -28,8 +28,8 @@ use std::thread::JoinHandle;
 use deskmage_core::events::{AxNotification, EventRouter};
 use deskmage_core::geometry::{Point, Rect};
 use deskmage_core::platform::{
-    ElementOp, LiveElement, ObserveScope, PlatformAccessibility, PlatformError, PlatformFuture,
-    PlatformResult, StreamHandle,
+    ElementOp, Holder, LiveElement, ObserveScope, PlatformAccessibility, PlatformError,
+    PlatformFuture, PlatformResult, StreamHandle,
 };
 use deskmage_core::privacy::is_password_manager;
 use deskmage_core::snapshot::{
@@ -551,7 +551,17 @@ impl Uia {
             (None, None) => system::foreground_pid()
                 .ok_or_else(|| PlatformError::NotFound("no window is active".into()))?,
         };
-        let windows = self.windows_of(pid, &self.walk.clone())?;
+        let mut windows = self.windows_of(pid, &self.walk.clone())?;
+        // SAFETY: takes no arguments; the answer is only compared.
+        let front = unsafe { GetForegroundWindow() }.0 as isize;
+        let kinds: Vec<(String, bool)> = windows
+            .iter()
+            .map(|w| (read_cached(w).class, ids(w).2 == front))
+            .collect();
+        if !uia::looks_at_the_shells(&kinds) {
+            let mut kinds = kinds.iter();
+            windows.retain(|_| kinds.next().is_some_and(|(c, _)| !uia::is_the_shells(c)));
+        }
         if windows.is_empty() {
             return Err(PlatformError::NotFound(format!(
                 "process {pid} has no window on the desktop"
@@ -983,15 +993,51 @@ impl Uia {
         in_scope(live, scope)
     }
 
-    fn hit_test(&mut self, at: Point, scope: Option<i32>) -> Option<LiveElement> {
+    /// Everything on the desktop is in some element, so a failure is not
+    /// “nothing”: what is there does not answer, or may not be asked. Nor is
+    /// something outside of the scope.
+    fn hit_test(&mut self, at: Point, scope: Option<i32>) -> PlatformResult<LiveElement> {
         let pt = POINT {
             x: at.x.round() as i32,
             y: at.y.round() as i32,
         };
-        // SAFETY: as above.
-        let el = unsafe { self.auto.ElementFromPointBuildCache(pt, &self.one) }.ok()?;
+        // SAFETY: a call on the live automation object.
+        let el = unsafe { self.auto.ElementFromPointBuildCache(pt, &self.one) }
+            .map_err(err("what is at that place"))?;
         let live = self.live_from(&el);
-        in_scope(live, scope)
+        in_scope(live, scope).ok_or(PlatformError::Blind)
+    }
+
+    /// `el`, then what holds it, up to its window: in the control view, as a
+    /// snapshot walks it.
+    fn holders(&mut self, el: &IUIAutomationElement) -> PlatformResult<Vec<Holder>> {
+        let e = err("what holds the element");
+        // SAFETY: calls on the live automation object and on an element,
+        // whose cache is built again (a stale one fails).
+        let (desktop, mut at) = unsafe {
+            let root = self.auto.GetRootElementBuildCache(&self.ids).map_err(&e)?;
+            (ids(&root).0, el.BuildUpdatedCache(&self.one).map_err(&e)?)
+        };
+        let mut all = Vec::new();
+        while all.len() < 96 {
+            let n = read_cached(&at);
+            if n.identity != 0 && Some(n.identity) == desktop {
+                break;
+            }
+            all.push(Holder {
+                handle: self.keep(n.identity, &at),
+                identity: n.identity,
+                role: n.role,
+            });
+            // SAFETY: a walker call on a live element. One that has no
+            // parent answers with null, which is an error with code 0.
+            match unsafe { self.walker.GetParentElementBuildCache(&at, &self.one) } {
+                Ok(up) => at = up,
+                Err(none) if none.code().is_ok() => break,
+                Err(failed) => return Err(e(failed)),
+            }
+        }
+        Ok(all)
     }
 
     /// Password fields showing within `region`, and the windows of
@@ -1516,7 +1562,14 @@ impl PlatformAccessibility for WinAccessibility {
 
     fn hit_test(&self, at: Point) -> PlatformFuture<'_, Option<LiveElement>> {
         let scope = self.scope;
-        self.worker.call(move |u| Ok(u.hit_test(at, scope)))
+        self.worker.call(move |u| u.hit_test(at, scope).map(Some))
+    }
+
+    fn holders(&self, handle: NativeHandle) -> PlatformFuture<'_, Vec<Holder>> {
+        self.worker.call(move |u| {
+            let el = u.element(handle)?;
+            u.holders(&el)
+        })
     }
 
     fn frontmost(&self) -> PlatformFuture<'_, AppContext> {

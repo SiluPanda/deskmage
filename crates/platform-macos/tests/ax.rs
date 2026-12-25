@@ -15,6 +15,7 @@ use deskmage_core::geometry::Rect;
 use deskmage_core::menus::MenuLook;
 use deskmage_core::platform::{ElementOp, ObserveScope, PlatformAccessibility, PlatformError};
 use deskmage_core::snapshot::{ElementSource, RawElement, RawSnapshot, Role, TokenError};
+use deskmage_core::under::{Under, under};
 use deskmage_platform_macos::ax::{self, MacAccessibility};
 use deskmage_platform_macos::fixture::{Fixture, skip_desktop_test};
 
@@ -381,7 +382,7 @@ async fn hit_test_finds_the_element_under_a_point() {
         return;
     }
     // A spot no other test's fixture overlaps.
-    let f = Fixture::launch(950.0, 480.0, &["--no-banner"]).unwrap();
+    let mut f = Fixture::launch(950.0, 480.0, &["--no-banner"]).unwrap();
     let ax = MacAccessibility::scoped_to(f.pid);
     let s = &ax.snapshot(&visible()).await.unwrap()[0];
     let save = find(s, "Save", Role::Button);
@@ -392,6 +393,35 @@ async fn hit_test_finds_the_element_under_a_point() {
         .expect("an element under the point");
     assert_eq!(hit.app.pid, Some(f.pid));
     assert_eq!(hit.label, "Save");
+
+    // By what holds it, up to the window, it is the button of the snapshot.
+    let own = ax.holders(save.handle).await.unwrap();
+    assert_eq!(own[0].identity, save.identity);
+    assert_eq!(own.last().unwrap().role, Role::Window);
+    let top = ax.holders(hit.handle).await.unwrap();
+    assert_eq!(under(&top, &own), Under::Target, "{top:?}");
+    for h in &own {
+        assert!(ax.read_live(h.handle).await.is_ok(), "{h:?}");
+    }
+
+    // A dialog of the same window comes up over it.
+    f.send("sheet");
+    assert!(f.expect(|l| l == "event sheet", WAIT).is_some());
+    let deadline = Instant::now() + WAIT;
+    let over = loop {
+        let hit = ax.hit_test(save.frame.center()).await.unwrap();
+        let top = match hit {
+            Some(h) => ax.holders(h.handle).await.unwrap(),
+            None => Vec::new(),
+        };
+        if let Under::Other(over) = under(&top, &own) {
+            break over;
+        }
+        assert!(Instant::now() < deadline, "{top:?} over {own:?}");
+        f.sync();
+    };
+    assert_eq!(over.role, Role::Button);
+    assert_eq!(ax.read_live(over.handle).await.unwrap().label, "Keep");
 }
 
 #[tokio::test(flavor = "multi_thread")]

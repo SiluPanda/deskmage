@@ -41,8 +41,9 @@ use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::Event;
 use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
-use x11rb::protocol::xproto::{self, ConnectionExt as _};
+use x11rb::protocol::xproto::{self, AtomEnum, ConnectionExt as _, PropMode};
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
 
 use crate::capture::{atom, connect_display, x_err, x11_displays};
 use crate::input::watch::{watch_evdev_presses, xtest_devices};
@@ -496,6 +497,11 @@ fn create(conn: &RustConnection, screen: usize) -> PlatformResult<Window> {
         &aux,
     )
     .map_err(x_err)?;
+    // It is ours, for whoever asks what lies over a window.
+    let ours = [std::process::id()];
+    let pid = atom(conn, "_NET_WM_PID")?;
+    conn.change_property32(PropMode::REPLACE, id, pid, AtomEnum::CARDINAL, &ours)
+        .map_err(x_err)?;
     // Clicks pass through everywhere until a card shows.
     conn.shape_rectangles(
         SO::SET,
@@ -950,6 +956,13 @@ mod tests {
             log.contains(&format!("MapWindow {:#x}", ov.window())),
             "{log:?}"
         );
+        // It can be told from what others lay over a window.
+        let whose = |s: &mut State| {
+            let pid = s.atom("_NET_WM_PID");
+            s.props.get(&(ov.window(), pid)).map(|(_, v)| v.clone())
+        };
+        let whose = whose(&mut fake.state.lock().unwrap());
+        assert_eq!(whose, Some(vec![std::process::id()]));
         let r = pill(&ov, PillMode::Act, "Working");
         let (x, y) = ((r.x + 19.0) as i16, (r.y + 16.0) as i16);
         // The dot in the mode's colour: B, G, R, A.

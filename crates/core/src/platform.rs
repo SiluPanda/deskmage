@@ -142,8 +142,8 @@ pub struct LiveElement {
     pub value: Option<String>,
     pub frame: Rect,
     /// `frame` is a place on the screen. Not so where the desktop does not
-    /// tell where a window is (Wayland): it is one in the window then, and
-    /// the pointer goes to no such element.
+    /// tell where a window is (Wayland): it is one in the window then. The
+    /// engine sends the pointer to no such element.
     #[serde(default = "yes", skip_serializing_if = "Clone::clone")]
     pub placed: bool,
     pub enabled: bool,
@@ -179,6 +179,15 @@ impl LiveElement {
             described: None,
         }
     }
+}
+
+/// An element among those that hold each other
+/// ([`PlatformAccessibility::holders`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Holder {
+    pub handle: NativeHandle,
+    pub identity: u64,
+    pub role: Role,
 }
 
 /// Semantic element operations (no pointer, no focus stealing).
@@ -270,6 +279,19 @@ pub trait PlatformAccessibility: Send + Sync {
     /// are. `None`: none that is known. [`PlatformError::Blind`]: there may
     /// be one, and it cannot be told.
     fn hit_test(&self, at: Point) -> PlatformFuture<'_, Option<LiveElement>>;
+
+    /// The element, then what holds it in its app's own tree, from the
+    /// inside out, up to its window. A click with the pointer goes to what
+    /// is on top at its place: this tells whether that is the target, or
+    /// something of its app that lies over it ([`crate::under`]).
+    fn holders(&self, _handle: NativeHandle) -> PlatformFuture<'_, Vec<Holder>> {
+        Box::pin(async move {
+            Err(PlatformError::unsupported(format!(
+                "what holds an element on {}",
+                self.name()
+            )))
+        })
+    }
 
     /// Whether the frames of the last snapshot are places on the screen.
     /// Not so where the desktop does not tell where a window is (Wayland):
@@ -376,6 +398,13 @@ pub trait PlatformInput: Send + Sync {
     fn post_mouse(&self, ev: MouseEvent) -> PlatformResult<()>;
     fn post_scroll(&self, at: Point, dx: i32, dy: i32) -> PlatformResult<()>;
     fn cursor_position(&self) -> PlatformResult<Point>;
+
+    /// Can the pointer go to `at`? Not to each screen, on Wayland: only to
+    /// those that the person shares. A drag asks for both its ends before it
+    /// takes anything.
+    fn reaches(&self, _at: Point) -> PlatformResult<()> {
+        Ok(())
+    }
 
     /// Would a click right where the pointer is now go to a tooltip? Never
     /// so where tooltips let clicks through, or where nothing tells.

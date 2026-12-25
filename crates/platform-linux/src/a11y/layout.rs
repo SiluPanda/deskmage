@@ -77,6 +77,11 @@ impl Above {
     }
 }
 
+/// How far from where its app says it is a control of GTK 4 may be: by the
+/// room that is left free in it, or in all it is in, which nothing tells.
+/// (libadwaita's dialogs leave 24 to 30.)
+pub const GTK4_OFF: f64 = 32.0;
+
 /// `r`, said to be too far by `off`.
 pub fn nearer(r: Rect, off: Point) -> Rect {
     Rect::new(r.x - off.x, r.y - off.y, r.w, r.h)
@@ -425,6 +430,29 @@ pub fn topmost(nodes: &[Walked], popups: &HashSet<usize>, at: Point) -> Option<u
     tops.into_iter()
         .find(|t| under(nodes, *t, at))
         .map(|t| deepest(nodes, &kids, t, at))
+}
+
+/// What is at `at` in an open menu or list, which the screen has at `popup`.
+/// `nodes` are of the window it was opened in, which is at `place`: there it
+/// is in what opened it, and that is somewhere else.
+pub fn in_an_open_menu(nodes: &[Walked], place: Place, popup: Rect, at: Point) -> Option<usize> {
+    let opens = |role| {
+        matches!(
+            role,
+            role::MENU | role::MENU_ITEM | role::POPUP_MENU | role::COMBO_BOX
+        )
+    };
+    let of_a_menu = |i: usize| {
+        let up = |i: &usize| nodes[*i].parent.map(|p| p as usize);
+        std::iter::successors(up(&i), up).any(|p| opens(nodes[p].info.role))
+    };
+    let there = |i: &usize| {
+        let frame = nodes[*i].info.extents.map(|r| place.put(r));
+        let is_in = |r: Rect| r.intersection(&popup).is_some_and(|c| c.approx_eq(&r, 1.0));
+        frame.is_some_and(|r| r.contains(at) && is_in(r)) && of_a_menu(*i)
+    };
+    // The walk was level by level: the last is the deepest.
+    (0..nodes.len()).rev().find(there)
 }
 
 fn under(nodes: &[Walked], i: usize, at: Point) -> bool {

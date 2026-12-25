@@ -819,6 +819,37 @@ public func od_ax_hit_test(_ x: Double, _ y: Double, _ len: UnsafeMutablePointer
     return liveRecord(el, len)
 }
 
+/// The element `handle`, then what holds it, up to its window or (a menu)
+/// its app: handle, identity and role of each.
+@_cdecl("od_ax_holders")
+public func od_ax_holders(_ handle: UInt64, _ len: UnsafeMutablePointer<Int>?) -> UnsafeMutablePointer<UInt8>? {
+    guard let entry = lookup(handle) else { return odError("gone", "unknown handle \(handle)", len) }
+    let epoch = currentEpoch(pid: entry.pid)
+    var w = JSONWriter()
+    w.beginObject()
+    w.beginArray("holders")
+    var at: AXUIElement? = entry.element
+    for i in 0..<96 {
+        guard let el = at else { break }
+        let (v, err) = copyMany(el, ["AXRole", "AXSubrole", "AXParent"])
+        guard err == .success else {
+            return odError(axErrorCode(err), "reading what holds an element: AXError \(err.rawValue)", len)
+        }
+        let role = asString(v[0]) ?? "AXUnknown"
+        if role == "AXApplication" { break }
+        w.beginObject()
+        w.field("handle", i == 0 ? handle : register(el, pid: entry.pid, epoch: epoch))
+        w.field("identity", UInt64(CFHash(el)))
+        w.field("role", role)
+        w.field("subrole", asString(v[1]))
+        w.endObject()
+        at = asElement(v[2])
+    }
+    w.endArray()
+    w.endObject()
+    return odBuffer(w.out, len)
+}
+
 // MARK: - Actions
 
 /// How long an action waits for the app's reply (see `act`).

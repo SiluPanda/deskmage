@@ -33,6 +33,7 @@ use crate::firewall::normalize::label_key;
 use crate::geometry::Rect;
 use crate::menus::in_closed_menu;
 use crate::token::ElementToken;
+use crate::under::is_layer;
 
 /// Which backend produced an element (and therefore must act on it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -920,6 +921,12 @@ impl SnapshotRegistry {
         })
     }
 
+    /// The handle of an element of the current snapshot, whether or not its
+    /// ref still holds.
+    pub fn handle_of(&self, e: &Element) -> Option<NativeHandle> {
+        self.handles.get(e.token.index as usize).copied()
+    }
+
     /// Mark (part of) the current snapshot untrustworthy. Returns how many
     /// elements became invalid.
     pub fn invalidate(&mut self, scope: InvalidationScope, cause: InvalidationCause) -> usize {
@@ -991,11 +998,7 @@ impl SnapshotRegistry {
 
     /// Is there a window, a dialog or a menu that was not there?
     fn came_up(&self, snap: &Snapshot, parts: &[RawSnapshot]) -> bool {
-        let comes_up = |e: &RawElement| match &e.role {
-            Role::Window | Role::Dialog | Role::MenuItem => true,
-            Role::Other(o) => matches!(o.as_str(), "menu" | "popover"),
-            _ => false,
-        };
+        let comes_up = |e: &RawElement| e.role == Role::MenuItem || is_layer(&e.role);
         let new = |p: &RawSnapshot, e: &RawElement| {
             let was = self.by_identity.get(&(p.source, e.identity));
             let is_it = |i: &u32| snap.elements[*i as usize].role == e.role;

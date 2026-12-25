@@ -95,6 +95,11 @@ pub struct State {
     pub windows: Vec<(u32, i16, i16, u16, u16, bool)>,
     /// Those of them that the window manager leaves alone.
     pub override_redirect: Vec<u32>,
+    /// Windows in others, which they fill: the outer one, then the inner.
+    pub inner: Vec<(u32, u32)>,
+    /// Top-level windows that let clicks through but for as many pixels at
+    /// their left.
+    pub lets_through: Vec<(u32, u16)>,
     /// An app (one with an open menu) keeps the keyboard to itself.
     pub keyboard_held: bool,
     /// The compositing manager's selection owner (0: none runs).
@@ -133,6 +138,8 @@ impl Default for State {
             group: 0,
             windows: Vec::new(),
             override_redirect: Vec::new(),
+            inner: Vec::new(),
+            lets_through: Vec::new(),
             keyboard_held: false,
             cm_owner: 0,
             images: Vec::new(),
@@ -173,9 +180,13 @@ impl State {
         let within = |v: i16, from: i16, size: u16| {
             (0..i32::from(size)).contains(&(i32::from(v) - i32::from(from)))
         };
+        let takes = |w: u32, all: u16| {
+            let some = self.lets_through.iter().find(|l| l.0 == w);
+            some.map_or(all, |l| l.1)
+        };
         let mut from_the_top = self.windows.iter().rev();
         from_the_top
-            .find(|w| w.5 && within(x, w.1, w.3) && within(y, w.2, w.4))
+            .find(|w| w.5 && within(x, w.1, takes(w.0, w.3)) && within(y, w.2, w.4))
             .map_or(0, |w| w.0)
     }
 
@@ -650,6 +661,12 @@ fn answer(st: &mut State, r: Request<'_>, sequence: u16) -> Option<Vec<u8>> {
         }
         .serialize()
         .to_vec(),
+        Request::ChangeProperty(p) => {
+            let (words, _) = p.data.as_chunks::<4>();
+            let values = words.iter().map(|b| u32::from_ne_bytes(*b)).collect();
+            st.props.insert((p.window, p.property), (p.type_, values));
+            return None;
+        }
         Request::GetProperty(p) => {
             let found = st.props.get(&(p.window, p.property)).cloned();
             let (ty, values) = found.unwrap_or((0, Vec::new()));
@@ -929,13 +946,21 @@ fn answer(st: &mut State, r: Request<'_>, sequence: u16) -> Option<Vec<u8>> {
         Request::TranslateCoordinates(t) => {
             let w = st.windows.iter().find(|w| w.0 == t.src_window).copied();
             let (x, y) = w.map_or((0, 0), |w| (w.1, w.2));
+            let at = (x + t.src_x, y + t.src_y);
+            let child = match t.dst_window {
+                ROOT => st.window_at(at),
+                outer => {
+                    let inner = st.inner.iter().find(|w| w.0 == outer);
+                    inner.map_or(0, |w| w.1)
+                }
+            };
             xproto::TranslateCoordinatesReply {
                 same_screen: true,
                 sequence,
                 length: 0,
-                child: 0,
-                dst_x: x + t.src_x,
-                dst_y: y + t.src_y,
+                child,
+                dst_x: at.0,
+                dst_y: at.1,
             }
             .serialize()
             .to_vec()

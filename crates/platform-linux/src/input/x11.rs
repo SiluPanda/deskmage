@@ -30,6 +30,7 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
 use crate::keys::{char_keysym, key_keysym, keysym, wheel_clicks};
+use crate::windows::coord;
 
 /// The keycode producing `keysym` in a keyboard map (`per` keysyms a
 /// keycode, from `min`), and whether Shift is needed. Unshifted wins.
@@ -457,10 +458,6 @@ impl X11 {
             .map_err(x_err)?;
         Ok(Point::new(f64::from(r.root_x), f64::from(r.root_y)))
     }
-}
-
-fn coord(v: f64) -> i16 {
-    v.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
 }
 
 /// Synthetic keyboard and pointer input on an X11 display.

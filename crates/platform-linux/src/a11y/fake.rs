@@ -233,6 +233,16 @@ impl Desktop {
         }
     }
 
+    /// The shell shows a message at `at`, over the windows. What holds it is
+    /// as large as the screen, and lets the pointer through.
+    pub fn message(&mut self, at: Drawn) {
+        let group = |at: Drawn| Node::new(role::PANEL, "").at(at.0, at.1, at.2, at.3);
+        let (all, tray) = (&format!("{STAGE}/all"), &format!("{STAGE}/tray"));
+        let holds = group((0, 32, 1920, 1048)).without(state::SENSITIVE);
+        self.add(SHELL, tray, all, holds);
+        self.add(SHELL, &format!("{tray}/message"), tray, group(at));
+    }
+
     pub fn node(&mut self, bus: &str, path: &str) -> &mut Node {
         self.nodes
             .get_mut(&(bus.to_string(), path.to_string()))

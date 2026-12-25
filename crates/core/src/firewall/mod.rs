@@ -1284,7 +1284,10 @@ impl Firewall {
     }
 
     fn activation(&self, target: Option<&ElementInfo>, cats: &AppCategories, v: &mut Verdict) {
-        let Some(t) = target.filter(|t| !t.is_unidentified()) else {
+        // That there is a window, and no more, does not tell what a click
+        // there does.
+        let is_told = |t: &&ElementInfo| !t.is_unidentified() && t.role != Role::Window;
+        let Some(t) = target.filter(is_told) else {
             // A coordinate click whose element could not be identified.
             if cats.messaging || cats.finance || cats.terminal {
                 v.add(

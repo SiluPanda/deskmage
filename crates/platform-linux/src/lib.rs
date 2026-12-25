@@ -5,7 +5,7 @@
 //!
 //! | trait | X11 | Wayland |
 //! |---|---|---|
-//! | `PlatformAccessibility` | AT-SPI2 ([`a11y`]) | AT-SPI2 (positions are window-relative) |
+//! | `PlatformAccessibility` | AT-SPI2 ([`a11y`]) | AT-SPI2, with places from GNOME's shell |
 //! | `PlatformInput` | XTEST ([`input::X11Input`]) | RemoteDesktop portal ([`input::PortalInput`]) |
 //! | physical input (yield, Esc×2) | XInput2 raw events | `/dev/input` (the `input` group) |
 //! | `PlatformCapture` | XRender-scaled frames, `GetImage` screenshots ([`capture::X11Capture`]) | portal screenshots only ([`capture::PortalCapture`]) |
@@ -14,15 +14,14 @@
 //! | `SecretStore` | Secret Service, read only ([`secret`]) | same |
 //!
 //! Password fields never leave capture: on X11 they are blacked out (and
-//! a screenshot is refused if they cannot be found); on Wayland, where
-//! accessibility has no screen positions, no screenshot is taken while one
-//! shows. [`doctor`] reports what a desktop offers.
+//! a screenshot is refused if they cannot be found); on Wayland no
+//! screenshot is taken while one shows. [`doctor`] reports what a desktop
+//! offers.
 //!
 //! Tested here against fakes that speak the real protocols (a D-Bus
 //! accessibility tree and desktop portal, an X server, the sound tools).
-//! It has run live on X11 with GTK apps, under GNOME too. `PLATFORMS.md`
-//! lists what that showed, and what still waits for a live desktop (Wayland,
-//! KDE).
+//! It has run live under GNOME, on X11 and on Wayland. `PLATFORMS.md` lists
+//! what that showed, and what still waits for a live desktop (KDE).
 
 #![forbid(unsafe_code)]
 

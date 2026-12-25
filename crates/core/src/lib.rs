@@ -61,6 +61,7 @@ pub mod snapshot;
 pub mod sovereignty;
 pub mod telemetry;
 pub mod token;
+pub mod under;
 
 /// Crate version (also reported in the protocol `welcome`).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

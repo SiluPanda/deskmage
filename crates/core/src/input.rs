@@ -142,14 +142,25 @@ impl SafeInput {
     }
 
     /// Releasing is always allowed; releasing something not held is a no-op
-    /// (never posts stray key-ups).
+    /// (never posts stray key-ups). What could not be released stays held:
+    /// the next release tries again.
     pub fn key_up(&self, key: Key, dest: KeyDest) -> Result<(), InputError> {
         let mut held = self.lock();
         if let Some(pos) = held.keys.iter().rposition(|(k, d)| *k == key && *d == dest) {
-            held.keys.remove(pos);
             self.backend.post_key(key, false, dest)?;
+            held.keys.remove(pos);
         }
         Ok(())
+    }
+
+    /// [`Self::key_up`] for each of `keys`, even if one fails.
+    fn keys_up(
+        &self,
+        keys: impl IntoIterator<Item = Key>,
+        dest: KeyDest,
+    ) -> Result<(), InputError> {
+        let up = keys.into_iter().map(|k| self.key_up(k, dest));
+        up.fold(Ok(()), Result::and)
     }
 
     /// Press a combo: modifiers down in canonical order, key down/up,
@@ -166,10 +177,8 @@ impl SafeInput {
             pressed.push(combo.key);
             Ok(())
         })();
-        for k in pressed.into_iter().rev() {
-            self.key_up(k, dest)?;
-        }
-        result
+        let up = self.keys_up(pressed.into_iter().rev(), dest);
+        result.and(up)
     }
 
     /// Type unicode text one character at a time, checking the fuse between
@@ -237,13 +246,13 @@ impl SafeInput {
     ) -> Result<(), InputError> {
         let mut held = self.lock();
         if let Some(pos) = held.buttons.iter().rposition(|b| *b == button) {
-            held.buttons.remove(pos);
             self.backend.post_mouse(MouseEvent {
                 kind: MouseEventKind::Up(button),
                 at,
                 click_count,
                 modifiers,
             })?;
+            held.buttons.remove(pos);
         }
         Ok(())
     }
@@ -273,10 +282,8 @@ impl SafeInput {
             }
             Ok(())
         })();
-        for m in pressed.into_iter().rev() {
-            self.key_up(Key::Modifier(m), dest)?;
-        }
-        result
+        let up = self.keys_up(pressed.into_iter().rev().map(Key::Modifier), dest);
+        result.and(up)
     }
 
     pub fn scroll(&self, at: Point, dx: i32, dy: i32) -> Result<(), InputError> {
@@ -288,10 +295,11 @@ impl SafeInput {
         Ok(())
     }
 
+    /// Release all of `held`. What could not be released stays in it.
     fn release_locked(&self, held: &mut Held, started: Instant) -> ReleaseReport {
         let mut report = ReleaseReport::default();
         let at = held.pointer.unwrap_or_default();
-        for b in held.buttons.drain(..).rev() {
+        for b in std::mem::take(&mut held.buttons).into_iter().rev() {
             match self.backend.post_mouse(MouseEvent {
                 kind: MouseEventKind::Up(b),
                 at,
@@ -299,16 +307,23 @@ impl SafeInput {
                 modifiers: Modifiers::NONE,
             }) {
                 Ok(()) => report.buttons.push(b),
-                Err(e) => report.errors.push(e.to_string()),
+                Err(e) => {
+                    report.errors.push(e.to_string());
+                    held.buttons.insert(0, b);
+                }
             }
         }
         // Ordinary keys first, then modifiers, each in reverse press order.
-        let (mods, keys): (Vec<_>, Vec<_>) =
-            held.keys.drain(..).partition(|(k, _)| k.is_modifier());
+        let (mods, keys): (Vec<_>, Vec<_>) = std::mem::take(&mut held.keys)
+            .into_iter()
+            .partition(|(k, _)| k.is_modifier());
         for (k, dest) in keys.into_iter().rev().chain(mods.into_iter().rev()) {
             match self.backend.post_key(k, false, dest) {
                 Ok(()) => report.keys.push(k),
-                Err(e) => report.errors.push(e.to_string()),
+                Err(e) => {
+                    report.errors.push(e.to_string());
+                    held.keys.insert(0, (k, dest));
+                }
             }
         }
         report.elapsed = started.elapsed();
@@ -370,6 +385,8 @@ pub mod recording {
         /// What the next looks for a tooltip under the pointer find, the
         /// last one first. Then there is none.
         pub tooltips: Mutex<Vec<TooltipHere>>,
+        /// How many of the next releases fail: the key or button stays down.
+        pub stuck: Mutex<usize>,
     }
 
     impl RecordingInput {
@@ -399,10 +416,19 @@ pub mod recording {
         pub fn os_held_buttons(&self) -> Vec<MouseButton> {
             self.os_buttons.lock().unwrap().clone()
         }
+        fn releases(&self) -> Result<(), PlatformError> {
+            let mut stuck = self.stuck.lock().unwrap();
+            let up = stuck.checked_sub(1).map(|left| *stuck = left).is_none();
+            up.then_some(())
+                .ok_or_else(|| PlatformError::Timeout("a release".into()))
+        }
     }
 
     impl PlatformInput for RecordingInput {
         fn post_key(&self, key: Key, down: bool, dest: KeyDest) -> Result<(), PlatformError> {
+            if !down {
+                self.releases()?;
+            }
             let mut os = self.os_keys.lock().unwrap();
             if down {
                 os.push(key);
@@ -423,6 +449,9 @@ pub mod recording {
             Ok(())
         }
         fn post_mouse(&self, ev: MouseEvent) -> Result<(), PlatformError> {
+            if matches!(ev.kind, MouseEventKind::Up(_)) {
+                self.releases()?;
+            }
             let mut os = self.os_buttons.lock().unwrap();
             match ev.kind {
                 MouseEventKind::Down(b) => os.push(b),
@@ -555,6 +584,41 @@ mod tests {
         );
         input.rearm();
         assert!(input.key_down(Key::Char('b'), KeyDest::Hid).is_ok());
+    }
+
+    /// The desktop does not take a release: all else comes up, and what is
+    /// still down does with the next release.
+    #[test]
+    fn what_could_not_be_released_is_released_later() {
+        let combo: KeyCombo = "cmd+shift+t".parse().unwrap();
+        for stuck in 1..=3 {
+            let (rec, input) = setup();
+            *rec.stuck.lock().unwrap() = stuck;
+            assert!(input.tap(&combo, KeyDest::Hid).is_err());
+            assert_eq!(rec.os_held_keys().len(), stuck);
+            assert_eq!(input.held_keys(), rec.os_held_keys());
+            let report = input.release_held();
+            assert_eq!((report.keys.len(), report.errors.len()), (stuck, 0));
+            assert!(rec.os_held_keys().is_empty() && input.held_keys().is_empty());
+        }
+        let (rec, input) = setup();
+        *rec.stuck.lock().unwrap() = 2;
+        let at = Point::new(5.0, 5.0);
+        let click = input.click(at, MouseButton::Left, 1, &[Modifier::Command], KeyDest::Hid);
+        assert!(click.is_err());
+        assert_eq!(rec.os_held_buttons(), [MouseButton::Left]);
+        assert_eq!(input.held_keys(), [Key::Modifier(Modifier::Command)]);
+        // Not this time either, for one of them.
+        *rec.stuck.lock().unwrap() = 1;
+        let report = input.emergency_release();
+        assert_eq!((report.keys.len(), report.errors.len()), (1, 1));
+        assert_eq!(input.held_buttons(), rec.os_held_buttons());
+        assert_eq!(input.release_held().buttons, [MouseButton::Left]);
+        assert!(rec.os_held_buttons().is_empty() && input.held_buttons().is_empty());
+        // Nothing is let go twice.
+        let posted = rec.posted().len();
+        input.release_held();
+        assert_eq!(rec.posted().len(), posted);
     }
 
     #[test]

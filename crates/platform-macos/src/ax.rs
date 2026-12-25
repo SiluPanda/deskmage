@@ -17,8 +17,8 @@ use deskmage_core::events::{AxNotification, EventRouter};
 use deskmage_core::geometry::{Point, Rect};
 use deskmage_core::menus::{MenuBar, add_commands};
 use deskmage_core::platform::{
-    ElementOp, LiveElement, ObserveScope, PlatformAccessibility, PlatformError, PlatformFuture,
-    PlatformResult, StreamHandle, date_command,
+    ElementOp, Holder, LiveElement, ObserveScope, PlatformAccessibility, PlatformError,
+    PlatformFuture, PlatformResult, StreamHandle, date_command,
 };
 use deskmage_core::snapshot::{
     AppContext, ElementSource, NativeHandle, RawElement, RawSnapshot, Role,
@@ -133,6 +133,20 @@ impl ElementJson {
             app,
         })
     }
+}
+
+/// An element among those that hold each other.
+#[derive(Debug, Deserialize)]
+struct HolderJson {
+    handle: u64,
+    identity: u64,
+    role: String,
+    subrole: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HoldersJson {
+    holders: Vec<HolderJson>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -468,6 +482,18 @@ impl PlatformAccessibility for MacAccessibility {
             let el: Option<ElementJson> =
                 blocking(move || parse(ffi::ax_hit_test(at.x, at.y))).await?;
             el.map(ElementJson::live).transpose()
+        })
+    }
+
+    fn holders(&self, handle: NativeHandle) -> PlatformFuture<'_, Vec<Holder>> {
+        Box::pin(async move {
+            let all: HoldersJson = blocking(move || parse(ffi::ax_holders(handle.0))).await?;
+            let holder = |h: HolderJson| Holder {
+                handle: NativeHandle(h.handle),
+                identity: h.identity,
+                role: Role::from_ax(&h.role, h.subrole.as_deref()),
+            };
+            Ok(all.holders.into_iter().map(holder).collect())
         })
     }
 

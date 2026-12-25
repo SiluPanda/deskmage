@@ -27,14 +27,14 @@ use deskmage_core::events::{ACTIVE_PAGE_CHANGED, EventRouter};
 use deskmage_core::geometry::Point;
 use deskmage_core::keys::KeyCombo;
 use deskmage_core::platform::{
-    ElementOp, LiveElement, ObserveScope, PlatformAccessibility, PlatformError, PlatformFuture,
-    PlatformResult, StreamHandle,
+    ElementOp, Holder, LiveElement, ObserveScope, PlatformAccessibility, PlatformError,
+    PlatformFuture, PlatformResult, StreamHandle,
 };
 use deskmage_core::snapshot::{AppContext, NativeHandle, RawSnapshot};
 use futures_util::future::join_all;
 use serde_json::Value;
 
-use crate::access::CdpAccessibility;
+use crate::access::{CdpAccessibility, Viewport};
 use crate::browser::{Browser, Page};
 use crate::discovery;
 use crate::endpoint::LocalEndpoint;
@@ -109,13 +109,34 @@ impl Look {
     }
 }
 
+/// What the positions on the screen count in, for the desktop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Screen {
+    /// Points, as a page does (macOS).
+    Points,
+    /// Pixels, however much larger things are drawn (Windows, X11).
+    Pixels,
+    /// It tells no window where it is (Wayland).
+    Untold,
+}
+
+impl Screen {
+    /// What a page says of its place is so on this screen.
+    fn has(self, vp: &Viewport) -> bool {
+        match self {
+            Screen::Points => vp.known,
+            Screen::Pixels => vp.known && (vp.pixels - 1.0).abs() < 0.01,
+            Screen::Untold => false,
+        }
+    }
+}
+
 /// Every tab of one browser, as one backend that follows the tab in front.
 pub struct BrowserTabs {
     browser: Browser,
     endpoint: LocalEndpoint,
     app: AppContext,
-    /// What a page tells of its window's place is so.
-    placed: bool,
+    screen: Screen,
     router: Mutex<Option<Arc<EventRouter>>>,
     slots: Mutex<HashMap<u32, Slot>>,
     /// Finding the tab in front is serialized.
@@ -170,7 +191,7 @@ impl BrowserTabs {
             browser,
             endpoint,
             app,
-            placed: true,
+            screen: Screen::Points,
             router: Mutex::new(None),
             slots: Mutex::new(HashMap::new()),
             front: tokio::sync::Mutex::new(Front::default()),
@@ -180,7 +201,14 @@ impl BrowserTabs {
     /// For a desktop that tells no window where it is (Wayland). A page
     /// takes its window to be in the screen's corner there.
     pub fn without_places(mut self) -> Self {
-        self.placed = false;
+        self.screen = Screen::Untold;
+        self
+    }
+
+    /// For a desktop that counts in pixels, which on a screen that is scaled
+    /// are smaller than what a page counts in (Windows, X11).
+    pub fn in_pixels(mut self) -> Self {
+        self.screen = Screen::Pixels;
         self
     }
 
@@ -395,7 +423,8 @@ impl BrowserTabs {
     fn tag_live(&self, slot: u32, mut e: LiveElement) -> PlatformResult<LiveElement> {
         e.handle = NativeHandle(tag(slot, e.handle.0)?);
         e.identity = tag(slot, e.identity)?;
-        e.placed &= self.placed;
+        let page = self.page_of(slot).and_then(|p| p.viewport());
+        e.placed &= page.is_some_and(|vp| self.screen.has(&vp));
         Ok(e)
     }
 
@@ -492,6 +521,18 @@ impl PlatformAccessibility for BrowserTabs {
         })
     }
 
+    fn holders(&self, handle: NativeHandle) -> PlatformFuture<'_, Vec<Holder>> {
+        Box::pin(async move {
+            let (slot, page, raw) = self.tab_of(handle)?;
+            let mut all = page.holders(raw).await?;
+            for h in &mut all {
+                h.handle = NativeHandle(tag(slot, h.handle.0)?);
+                h.identity = tag(slot, h.identity)?;
+            }
+            Ok(all)
+        })
+    }
+
     fn hit_test(&self, at: Point) -> PlatformFuture<'_, Option<LiveElement>> {
         Box::pin(async move {
             let (slot, page) = self.front().await?;
@@ -503,7 +544,13 @@ impl PlatformAccessibility for BrowserTabs {
     }
 
     fn sees_places(&self) -> PlatformFuture<'_, bool> {
-        Box::pin(async { Ok(self.placed) })
+        Box::pin(async {
+            if self.screen == Screen::Untold {
+                return Ok(false);
+            }
+            let (_, page) = self.front().await?;
+            Ok(self.screen.has(&page.current_viewport().await?))
+        })
     }
 
     fn frontmost(&self) -> PlatformFuture<'_, AppContext> {
@@ -524,6 +571,23 @@ impl PlatformAccessibility for BrowserTabs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// At 200%, a page counts 1 where Windows and X11 count 2 pixels.
+    #[test]
+    fn a_page_has_a_place_where_it_counts_as_the_screen_does() {
+        let vp = |known, pixels| Viewport {
+            origin: Point::new(100.0, 137.0),
+            scale: 1.0,
+            width: 1200.0,
+            height: 813.0,
+            known,
+            pixels,
+        };
+        let on = |s: Screen| [vp(true, 1.0), vp(true, 2.0), vp(false, 1.0)].map(|vp| s.has(&vp));
+        assert_eq!(on(Screen::Points), [true, true, false]);
+        assert_eq!(on(Screen::Pixels), [true, false, false]);
+        assert_eq!(on(Screen::Untold), [false; 3]);
+    }
 
     #[test]
     fn tabs_are_pages_but_not_browser_ui() {

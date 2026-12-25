@@ -48,6 +48,10 @@ pub struct Window {
 pub trait Windows: Send + Sync {
     /// All of them, the topmost last.
     fn list(&self) -> PlatformResult<Vec<Window>>;
+    /// Those that a click at a place of the screen goes to, by their ids: the
+    /// outermost first, then what is in it. There may be some that are not
+    /// listed: frames, parts of a window, the desktop's own.
+    fn at(&self, place: Point) -> PlatformResult<Vec<u32>>;
     /// How much larger than usual the desktop has its apps draw.
     fn scale(&self) -> f64 {
         1.0
@@ -127,7 +131,7 @@ impl Place {
         // An app in a sandbox has another pid outside of it. It is then
         // known by its title alone.
         let known = |w: &&Window| pid.is_some() && w.pid == pid;
-        let by_pid = windows.iter().any(|w| known(&w));
+        let by_pid = windows.iter().any(|w| w.popup == popup && known(&w));
         let mut found: Vec<(&Window, Place)> = windows
             .iter()
             .filter(|w| w.shown && w.popup == popup)
@@ -161,6 +165,26 @@ pub fn fits(frame: Rect, own: Rect) -> Option<f64> {
     })
 }
 
+/// Gives the popups among `windows` that are of the app with the process
+/// `pid` this pid, if they have another: an app in a sandbox has one of its
+/// own in there. It is the same for all its windows, of which one is called
+/// `title`, and has the frame `own` by what its app says.
+pub fn know_popups(windows: &mut [Window], pid: u32, title: &str, own: Rect) {
+    if title.is_empty() || windows.iter().any(|w| w.pid == Some(pid)) {
+        return;
+    }
+    let as_large = |w: &Window| fits(w.frame, own).is_some() || fits(w.outer, own).is_some();
+    let its = |w: &&Window| w.shown && !w.popup && w.title == title && as_large(w);
+    let mut inside: Vec<Option<u32>> = windows.iter().filter(its).map(|w| w.pid).collect();
+    inside.dedup();
+    if let [Some(there)] = inside[..] {
+        let popups = windows.iter_mut().filter(|w| w.popup);
+        for w in popups.filter(|w| w.pid == Some(there)) {
+            w.pid = Some(pid);
+        }
+    }
+}
+
 /// How many pixels the unit of an app is that gives positions on the screen,
 /// and says that a window of its is at `own`. GTK 3, Qt 6, Firefox and
 /// Chromium use larger ones on an X11 screen that is scaled by `scale`.
@@ -181,6 +205,11 @@ fn scale_in(text: &str) -> Option<f64> {
     let dpi = text.lines().find_map(|l| l.strip_prefix("Xft.dpi:"))?;
     let scale = dpi.trim().parse::<f64>().ok()? / 96.0;
     (1.0..=8.0).contains(&scale).then_some(scale)
+}
+
+/// `v`, a position on the screen, as the X server takes it.
+pub(crate) fn coord(v: f64) -> i16 {
+    v.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
 }
 
 /// How much larger than usual the desktop at `root` has its apps draw.
@@ -346,6 +375,23 @@ impl Windows for X11Windows {
         Ok(out)
     }
 
+    fn at(&self, place: Point) -> PlatformResult<Vec<u32>> {
+        let (x, y) = (coord(place.x), coord(place.y));
+        let mut found = Vec::new();
+        let mut inside = self.root;
+        loop {
+            // It minds what windows let through (the shadow of one, all of a
+            // picture that floats over the screen).
+            let asked = self.conn.translate_coordinates(self.root, inside, x, y);
+            let there = asked.map_err(x_err)?.reply().map_err(x_err)?;
+            if there.child == x11rb::NONE {
+                return Ok(found);
+            }
+            inside = there.child;
+            found.push(inside);
+        }
+    }
+
     fn scale(&self) -> f64 {
         apps_scale(&self.conn, self.root)
     }
@@ -494,6 +540,44 @@ mod tests {
     }
 
     #[test]
+    fn the_menus_of_an_app_in_a_sandbox_are_known_by_its_window() {
+        let own = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let menu = Rect::new(10.0, 40.0, 180.0, 200.0);
+        let inside = |w: Window, pid| Window {
+            pid: Some(pid),
+            ..w
+        };
+        let shown = Rect::new(60.0, 100.0, 180.0, 200.0);
+        let popup = Window {
+            popup: true,
+            ..window(2, "", shown)
+        };
+        let contacts = window(1, "Contacts", Rect::new(50.0, 60.0, 400.0, 300.0));
+        let place = |windows: &[Window], title: &str| {
+            let mut windows = windows.to_vec();
+            know_popups(&mut windows, 7, title, own);
+            let menu = Place::of(&windows, Some(7), "", menu, false, true).map(|p| p.put(menu));
+            let is_there = Place::of(&windows, Some(7), title, own, true, false).is_some();
+            (menu, is_there)
+        };
+        let all = [inside(contacts.clone(), 2), inside(popup.clone(), 2)];
+        assert_eq!(place(&all, "Contacts"), (Some(shown), true));
+        assert_eq!(place(&all, "Calendar"), (None, false));
+        // Another app's popup; two apps with a window like that.
+        let all = [inside(contacts.clone(), 2), inside(popup.clone(), 3)];
+        assert_eq!(place(&all, "Contacts"), (None, true));
+        let all = [
+            inside(contacts.clone(), 2),
+            inside(contacts.clone(), 3),
+            inside(popup.clone(), 2),
+        ];
+        assert_eq!(place(&all, "Contacts").0, None);
+        // One that is in no sandbox.
+        let all = [contacts, popup.clone(), inside(popup, 2)];
+        assert_eq!(place(&all, "Contacts"), (Some(shown), true));
+    }
+
+    #[test]
     fn a_screen_with_two_pixels_to_the_apps_one_is_scaled() {
         let w = window(1, "One", Rect::new(100.0, 40.0, 800.0, 601.0));
         let own = Rect::new(0.0, 0.0, 400.0, 300.0);
@@ -631,6 +715,27 @@ mod tests {
         w.activate(0x60_0002).unwrap();
         let log = fake.take_log();
         assert_eq!(log, ["_NET_ACTIVE_WINDOW 0x600002 2 to 0x100"]);
+    }
+
+    #[test]
+    fn what_a_click_goes_to_is_the_topmost_window_and_what_is_in_it() {
+        let mut st = screen();
+        // The editor, in a frame that the window manager drew, with a part
+        // that is a window, too.
+        st.windows.push((0x20_0002, 70, 30, 460, 362, true));
+        st.inner = vec![(0x20_0002, 0x60_0001), (0x60_0001, 0x60_0009)];
+        let (fake, w) = windows(FakeX::start(st).0);
+        let at = |x, y| w.at(Point::new(x, y)).unwrap();
+        assert_eq!(at(200.0, 60.4), [0x20_0002, 0x60_0001, 0x60_0009]);
+        assert_eq!(at(560.0, 460.0), [0x60_0003]);
+        assert_eq!(at(1500.0, 900.0), [0u32; 0]);
+        // Of the bar on top, a click goes through all but its left part.
+        let mut st = fake.state.lock().unwrap();
+        st.inner.clear();
+        st.lets_through = vec![(0x20_0001, 400)];
+        drop(st);
+        assert_eq!(at(100.0, 12.0), [0x20_0001]);
+        assert_eq!(at(1000.0, 12.0), [0u32; 0]);
     }
 
     #[test]

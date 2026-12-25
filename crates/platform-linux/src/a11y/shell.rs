@@ -15,20 +15,26 @@
 //! apps do not count that as a part of the window. How wide it is depends
 //! on the toolkit (`SHADOWS`). A window with another one has no known
 //! place: better none than a wrong one, which would be clicked.
+//!
+//! Beside the group of the windows are the desktop's own parts, which lie
+//! over them: the bar, the dock, a message. The shell calls sensitive what
+//! of these takes the pointer.
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use deskmage_core::geometry::Rect;
+use deskmage_core::geometry::{Point, Rect};
 use deskmage_core::platform::{PlatformError, PlatformResult};
+use tokio::process::Command;
 use tokio::sync::OnceCell;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use zbus::Connection;
 
+use super::roles::state;
 use super::{ACCESSIBLE, COORD_SCREEN, ObjRef, apps, children, extents, lock, states};
-use crate::dbus::{next_message, property};
+use crate::dbus::{CALL_TIMEOUT, next_message, property};
 
 /// What the shell calls itself.
 pub const NAME: &str = "gnome-shell";
@@ -36,6 +42,10 @@ pub const NAME: &str = "gnome-shell";
 /// How many children are looked at for the windows. They are in the first,
 /// or in the second while a menu of the shell's own is open.
 const FIRST: usize = 4;
+
+/// How deep in one of the desktop's own parts is looked for what takes the
+/// pointer.
+const DEEP: usize = 12;
 
 /// How long a desktop without the shell is taken to stay without it.
 const ASK_AGAIN: Duration = Duration::from_secs(10);
@@ -66,13 +76,20 @@ const SHADOWS: &[[f64; 4]] = &[
     [0.0, 38.0, 0.0, 38.0],
 ];
 
+/// What holds the windows in the shell's tree, and what holds that and all
+/// that lies over them.
+#[derive(Clone)]
+struct Parts {
+    all: ObjRef,
+    windows: ObjRef,
+}
+
 /// The shell, as far as windows go.
 #[derive(Default)]
 pub struct Shell {
     /// Its app, or when that was last looked for in vain.
     app: Mutex<Option<Result<ObjRef, Instant>>>,
-    /// What holds the windows in its tree.
-    group: Mutex<Option<ObjRef>>,
+    parts: Mutex<Option<Parts>>,
     /// What was drawn when it last was at rest.
     still: Mutex<Option<Vec<Rect>>>,
     raises: OnceCell<bool>,
@@ -159,20 +176,49 @@ impl Shell {
 
     /// What is drawn for windows right now.
     async fn look(&self, conn: &Connection) -> Option<Vec<Rect>> {
-        let known = lock(&self.group).clone();
-        if let Some(group) = known {
-            match read(conn, &group).await {
+        let known = lock(&self.parts).clone();
+        if let Some(parts) = known {
+            match read(conn, &parts.windows).await {
                 Ok(drawn) => return drawn,
                 Err(PlatformError::Timeout(_)) => return None,
                 // It is another one now.
-                Err(_) => *lock(&self.group) = None,
+                Err(_) => *lock(&self.parts) = None,
             }
         }
         let shell = self.app(conn).await?;
-        let group = find(conn, &shell).await?;
-        let drawn = read(conn, &group).await.ok()?;
-        *lock(&self.group) = Some(group);
+        let parts = find(conn, &shell).await?;
+        let drawn = read(conn, &parts.windows).await.ok()?;
+        *lock(&self.parts) = Some(parts);
         drawn
+    }
+
+    /// Whether a click at `at` goes to the desktop itself, whatever window
+    /// is drawn there: to its bar, its dock, a message. `None`: that cannot
+    /// be told, or nobody has looked for the windows yet.
+    pub async fn takes(&self, conn: &Connection, at: Point) -> Option<bool> {
+        let parts = lock(&self.parts).clone()?;
+        let mut there = children(conn, &parts.all).await.ok()?;
+        there.retain(|part| *part != parts.windows);
+        for _ in 0..DEEP {
+            let mut set = JoinSet::new();
+            for part in there.drain(..) {
+                let conn = conn.clone();
+                set.spawn(async move { over(&conn, &part, at).await });
+            }
+            while let Some(answer) = set.join_next().await {
+                match answer.ok()? {
+                    Ok(Over::Takes) => return Some(true),
+                    Ok(Over::Holds(parts)) => there.extend(parts),
+                    // It has just gone.
+                    Ok(Over::Elsewhere) | Err(PlatformError::ElementGone) => {}
+                    Err(_) => return None,
+                }
+            }
+            if there.is_empty() {
+                return Some(false);
+            }
+        }
+        None
     }
 
     /// The window that its app gives the frame `own` and says is in front:
@@ -188,9 +234,32 @@ impl Shell {
     }
 }
 
+/// What a part of the desktop itself is at a place on the screen.
+enum Over {
+    Elsewhere,
+    Takes,
+    /// It lets the pointer through, but what is in it may not.
+    Holds(Vec<ObjRef>),
+}
+
+async fn over(conn: &Connection, part: &ObjRef, at: Point) -> PlatformResult<Over> {
+    let there = extents(conn, part, COORD_SCREEN).await?;
+    if !there.is_some_and(|r| r.contains(at)) {
+        return Ok(Over::Elsewhere);
+    }
+    let states = states(conn, part).await?;
+    if !states.on_screen() {
+        return Ok(Over::Elsewhere);
+    }
+    if states.has(state::SENSITIVE) {
+        return Ok(Over::Takes);
+    }
+    children(conn, part).await.map(Over::Holds)
+}
+
 /// The group in the tree of `shell` that holds the windows: what comes
 /// first in it, the wallpaper, covers the whole screen.
-async fn find(conn: &Connection, shell: &ObjRef) -> Option<ObjRef> {
+async fn find(conn: &Connection, shell: &ObjRef) -> Option<Parts> {
     let stage = children(conn, shell).await.ok()?.into_iter().next()?;
     for all in children(conn, &stage).await.ok()?.into_iter().take(FIRST) {
         let Some(screen) = extents(conn, &all, COORD_SCREEN).await.ok().flatten() else {
@@ -204,7 +273,10 @@ async fn find(conn: &Connection, shell: &ObjRef) -> Option<ObjRef> {
             };
             let at = extents(conn, &first, COORD_SCREEN).await.ok().flatten();
             if at.and_then(|r| r.intersection(&screen)) == Some(screen) {
-                return Some(group);
+                return Some(Parts {
+                    all,
+                    windows: group,
+                });
             }
         }
     }
@@ -241,21 +313,19 @@ async fn read(conn: &Connection, group: &ObjRef) -> PlatformResult<Option<Vec<Re
 /// Whether the window that gets the keys is put on top of the others. GNOME
 /// does that, unless it is told not to.
 async fn ask_whether_it_raises() -> bool {
-    let setting = |key: &str| {
-        let out = Command::new("gsettings")
-            .args(["get", "org.gnome.desktop.wm.preferences", key])
+    let setting = async |key: &str| {
+        let mut ask = Command::new("gsettings");
+        ask.args(["get", "org.gnome.desktop.wm.preferences", key])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        let answer = String::from_utf8(out.stdout).ok()?;
-        out.status.success().then(|| answer.trim().to_string())
+            .kill_on_drop(true);
+        let told = tokio::time::timeout(CALL_TIMEOUT, ask.output()).await;
+        let told = told.ok()?.ok().filter(|o| o.status.success())?;
+        let answer = String::from_utf8(told.stdout).ok()?;
+        Some(answer.trim().to_string())
     };
-    let ask = move || {
-        setting("focus-mode").as_deref() == Some("'click'")
-            && setting("raise-on-click").as_deref() == Some("true")
-    };
-    tokio::task::spawn_blocking(ask).await.unwrap_or(false)
+    let (focus, raise) = tokio::join!(setting("focus-mode"), setting("raise-on-click"));
+    focus.as_deref() == Some("'click'") && raise.as_deref() == Some("true")
 }
 
 /// The window in front among what is drawn.

@@ -44,12 +44,13 @@ use deskmage_core::events::{AxNotification, EventRouter};
 use deskmage_core::firewall::names_a_password;
 use deskmage_core::geometry::{Point, Rect};
 use deskmage_core::platform::{
-    ElementOp, LiveElement, ObserveScope, PlatformAccessibility, PlatformError, PlatformFuture,
-    PlatformResult, StreamHandle, date_command,
+    ElementOp, Holder, LiveElement, ObserveScope, PlatformAccessibility, PlatformError,
+    PlatformFuture, PlatformResult, StreamHandle, date_command,
 };
 use deskmage_core::snapshot::{
     AppContext, ElementSource, NativeHandle, RawElement, RawSnapshot, Role,
 };
+use deskmage_core::under::is_layer;
 use tokio::sync::OnceCell;
 use tokio::task::JoinSet;
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant};
@@ -1453,6 +1454,56 @@ async fn up_to_window(conn: &Connection, obj: &ObjRef) -> Vec<ObjRef> {
     Vec::new()
 }
 
+/// `obj`, then what holds it, up to its window: with the roles that a
+/// snapshot has for them. But in an app made with GTK 4 a popover is in what
+/// opened it, and lies over that, which its layer tells.
+async fn holders(
+    conn: &Connection,
+    obj: &ObjRef,
+    gtk4: bool,
+) -> PlatformResult<Vec<(ObjRef, Holder)>> {
+    let mut all = Vec::new();
+    let mut at = obj.clone();
+    let mut inner = None;
+    while all.len() <= 64 {
+        let (b, p) = (at.bus.as_str(), at.path.as_str());
+        let (role, states, name, popup, up) = tokio::join!(
+            call::<_, u32>(conn, b, p, ACCESSIBLE, "GetRole", &()),
+            states(conn, &at),
+            property::<String>(conn, b, p, ACCESSIBLE, "Name"),
+            async { gtk4 && layout::is_popup(conn, &at).await },
+            parent(conn, &at),
+        );
+        let button = matches!(role, Ok(role::BUTTON | role::TOGGLE_BUTTON));
+        let name = name.ok().filter(|n| button && !n.is_empty());
+        let role = match role? {
+            role::MENU if gtk4 => role::POPUP_MENU,
+            // As in `layout::unwrap_buttons`.
+            _ if name.is_some() && name == inner => role::FILLER,
+            role => role,
+        };
+        let role = match roles::role_of(role, states?) {
+            Role::Group if popup => Role::Other("popover".into()),
+            role => role,
+        };
+        let is_last = is_layer(&role);
+        let holder = Holder {
+            handle: NativeHandle(at.identity()),
+            identity: at.identity(),
+            role,
+        };
+        all.push((at.clone(), holder));
+        inner = name;
+        match up {
+            Some(up) if up.path != ROOT_PATH => at = up,
+            Some(_) => return Ok(all),
+            None if is_last => return Ok(all),
+            None => break,
+        }
+    }
+    Err(PlatformError::ElementGone)
+}
+
 /// Connect to the accessibility bus.
 pub async fn connect_bus() -> PlatformResult<Connection> {
     let address = match std::env::var("AT_SPI_BUS_ADDRESS") {
@@ -1538,6 +1589,13 @@ impl Handles {
         self.insert(obj, inside, off);
     }
 
+    /// `obj` may be asked for, too. What it is in is found out then.
+    fn learn(&mut self, obj: &ObjRef) {
+        if !self.by_id.contains_key(&obj.identity()) {
+            self.insert(obj, None, Point::default());
+        }
+    }
+
     fn get(&self, h: NativeHandle) -> Option<ObjRef> {
         self.by_id.get(&h.0).map(|k| k.obj.clone())
     }
@@ -1607,6 +1665,18 @@ struct Placed {
     inside: Vec<Option<Arc<Inside>>>,
     /// All that have a position have a known place on the screen.
     all: bool,
+}
+
+/// What a click goes to at a place in the window in front, on X11.
+enum OnTop {
+    /// That window.
+    Front,
+    /// A menu, or another popup of its app.
+    Popup(Window),
+    /// Another window of its app.
+    Beside(Window),
+    /// A window of another app.
+    Another(Window),
 }
 
 struct Inner {
@@ -1752,6 +1822,22 @@ impl Inner {
         Some(list.unwrap_or_default())
     }
 
+    /// The same, with the menus and popovers of the app `a` known for its
+    /// own, by `mine`, the windows it tells of itself.
+    async fn windows_with<'a>(
+        &self,
+        a: &AppInfo,
+        mine: impl IntoIterator<Item = &'a NodeInfo>,
+    ) -> Option<Vec<Window>> {
+        let mut open = self.windows().await?;
+        for w in mine {
+            if let (Some(pid), Some(own)) = (a.pid, w.extents) {
+                windows::know_popups(&mut open, pid, &w.name, own);
+            }
+        }
+        Some(open)
+    }
+
     /// How many pixels the unit is of an app on X11 that gives positions on
     /// the screen, and these of its windows. `None`: nothing tells, on a
     /// screen that is scaled.
@@ -1783,9 +1869,22 @@ impl Inner {
             Some(found) => Some(found),
             None => match self.active_dialog(conn, &apps).await {
                 None if self.shell.is_some() => self.window_with_a_menu(conn, apps).await,
+                None => self.window_the_server_has_in_front(conn).await,
                 dialog => dialog,
             },
         })
+    }
+
+    /// The active window by what the X server says. Chromium does not say
+    /// it of one that was so before anyone asked about its windows.
+    async fn window_the_server_has_in_front(
+        &self,
+        conn: &Connection,
+    ) -> Option<(ObjRef, NodeInfo)> {
+        let w = self.active().await?;
+        let root = app_for_pid(conn, w.pid?).await.ok()?;
+        let a = self.app(conn, &root.bus).await;
+        self.window_called(conn, &a, root, &w).await
     }
 
     /// The active window of `apps`, if it does not say that it is
@@ -1921,7 +2020,8 @@ impl Inner {
         window: Option<&NodeInfo>,
     ) -> Option<Seen> {
         let Some(shell) = &self.shell else {
-            return self.windows().await.map(|windows| Seen {
+            let open = self.windows_with(a, window).await;
+            return open.map(|windows| Seen {
                 windows,
                 front_only: false,
             });
@@ -1984,15 +2084,15 @@ impl Inner {
         } else {
             // X11: on the screen, if the app counts in pixels.
             let shown = |i: &usize| window(i) && nodes[*i].info.states.on_screen();
-            let windows = (0..nodes.len()).filter(shown);
-            let windows: Vec<Rect> = windows.filter_map(|i| nodes[i].info.extents).collect();
-            if a.gtk4.is_none() || self.windows.is_none() || windows.is_empty() {
+            let mine = (0..nodes.len()).filter(shown).map(|i| &nodes[i].info);
+            let frames: Vec<Rect> = mine.clone().filter_map(|w| w.extents).collect();
+            if a.gtk4.is_none() || self.windows.is_none() || frames.is_empty() {
                 return out;
             }
-            let unit = self.unit(&windows).await;
+            let unit = self.unit(&frames).await;
             self.note_unit(&nodes[0].obj.bus, unit);
             if lists.contains(&true) {
-                open = self.windows().await.unwrap_or_default();
+                open = self.windows_with(a, mine).await.unwrap_or_default();
             } else if unit == Some(1.0) {
                 return out;
             }
@@ -2143,7 +2243,7 @@ impl Inner {
                 place = self.place_of_page(place, None);
             }
             if let Some(own) = item {
-                let open = self.windows().await.unwrap_or_default();
+                let open = self.windows_with(a, [&info]).await.unwrap_or_default();
                 place = place.filter(|p| layout::is_in_a_popup(&open, a.pid, p.put(own)));
             }
             let inside = Inside {
@@ -2389,10 +2489,23 @@ impl Inner {
         if let Some(shell) = &self.shell {
             return self.hit_test_drawn(&conn, shell, front, at).await;
         }
-        let Some((window, info)) = front else {
+        let top = self.on_top(at).await?;
+        if let OnTop::Another(w) = top {
+            return Ok(Some(self.window_alone(w).await));
+        }
+        let Some((mut window, mut info)) = front else {
             return Ok(None);
         };
         let a = self.app(&conn, &window.bus).await;
+        let mut popup = None;
+        match top {
+            OnTop::Popup(w) => popup = Some(w.frame),
+            OnTop::Beside(w) => {
+                let found = self.window_called(&conn, &a, window.app_root(), &w).await;
+                (window, info) = found.ok_or(PlatformError::Blind)?;
+            }
+            OnTop::Front | OnTop::Another(_) => {}
+        }
         if a.gtk4()? {
             let (nodes, placed) = self.walk_placed(&conn, &a, window).await?;
             return self.hit_among(&conn, &nodes, &placed, at).await;
@@ -2403,11 +2516,97 @@ impl Inner {
         };
         self.note_unit(&window.bus, unit);
         let place = Place::in_units_of(unit.ok_or(PlatformError::Blind)?);
-        if info.extents.is_some_and(|r| !place.put(r).contains(at)) {
+        let own = info.extents.map(|r| place.put(r));
+        if let Some(popup) =
+            popup.filter(|p| !a.chromium && !own.is_some_and(|r| r.approx_eq(p, 2.0)))
+        {
+            // It is in the tree of the window, under what opened it. (Some
+            // are windows of their own there, and then the one in front.)
+            let nodes = walk(&conn, window, 64, self.max_elements, true, self.reads(&a)?).await?;
+            let found = layout::in_an_open_menu(&nodes, place, popup, at);
+            let obj = &nodes[found.ok_or(PlatformError::Blind)?].obj;
+            return self.live(&conn, obj).await.map(Some);
+        }
+        if own.is_some_and(|r| !r.contains(at)) {
             return Ok(None);
         }
         let obj = self.object_in(&conn, &a, &window, place, at).await?;
         self.live(&conn, &obj).await.map(Some)
+    }
+
+    /// What a click at `at` goes to on X11, where the X server knows what
+    /// lies over the window in front. [`PlatformError::Blind`]: a part of the
+    /// desktop itself does (GNOME's shell shows a message there).
+    async fn on_top(&self, at: Point) -> PlatformResult<OnTop> {
+        let Some(server) = self.windows.clone() else {
+            return Ok(OnTop::Front);
+        };
+        let there = tokio::task::spawn_blocking(move || server.at(at));
+        let there = tokio::time::timeout(CALL_TIMEOUT, there).await;
+        let there = there.ok().and_then(Result::ok).and_then(Result::ok);
+        let there = there.ok_or(PlatformError::Blind)?;
+        let open = self.windows().await.unwrap_or_default();
+        let Some(front) = open.iter().find(|w| w.active && w.frame.contains(at)) else {
+            return Ok(OnTop::Front);
+        };
+        let known = |id: &u32| open.iter().find(|w| w.id == *id);
+        let top = there.iter().find_map(known).ok_or(PlatformError::Blind)?;
+        let ours = Some(std::process::id());
+        let its = top.pid == front.pid;
+        Ok(if top.id == front.id || top.pid == ours {
+            OnTop::Front
+        } else if its && top.popup {
+            OnTop::Popup(top.clone())
+        } else if its {
+            OnTop::Beside(top.clone())
+        } else {
+            OnTop::Another(top.clone())
+        })
+    }
+
+    /// The window of the app `a`, at `root`, that the X server knows as `w`.
+    async fn window_called(
+        &self,
+        conn: &Connection,
+        a: &AppInfo,
+        root: ObjRef,
+        w: &Window,
+    ) -> Option<(ObjRef, NodeInfo)> {
+        let reads = self.reads(a).ok()?;
+        let as_large = |own| fits(w.frame, own).is_some() || fits(w.outer, own).is_some();
+        let mut found = None;
+        for window in children(conn, &root).await.ok()? {
+            let info = read_node(conn, &window, reads).await.ok()?;
+            let shown = info.states.on_screen() && info.extents.is_some_and(as_large);
+            if shown && info.name == w.title && found.replace((window, info)).is_some() {
+                // Two that are alike: it may be either.
+                return None;
+            }
+        }
+        found
+    }
+
+    /// A window of another app than the one in front, by what the X server
+    /// says of it: what is in it, is not asked.
+    async fn window_alone(&self, w: Window) -> LiveElement {
+        let frame = w.frame;
+        let app = self.context_of(w).await;
+        LiveElement {
+            role: Role::Window,
+            label: app.window_title.clone().unwrap_or_default(),
+            value: None,
+            frame,
+            placed: true,
+            enabled: true,
+            focused: false,
+            secure: false,
+            parent_label: None,
+            autocomplete: None,
+            input_type: None,
+            identity: 0,
+            handle: NativeHandle(0),
+            app,
+        }
     }
 
     /// The deepest object at `at`, a point on the screen, in `window` of the
@@ -2519,6 +2718,9 @@ impl Inner {
             // The wallpaper, or a part of the desktop itself.
             return Ok(None);
         };
+        if shell.takes(conn, at).await != Some(false) {
+            return Err(PlatformError::Blind);
+        }
         let (window, info) = front.ok_or(PlatformError::Blind)?;
         let own = info.extents.ok_or(PlatformError::Blind)?;
         let found = shell.front(&drawn, own).await;
@@ -2894,6 +3096,10 @@ impl LinuxAccessibility {
                         if let Ok(w) = &mut walked
                             && screen_coords
                         {
+                            let fields = w.nodes.iter_mut().map(|n| &mut n.info);
+                            for f in fields.filter(|f| hides.gtk4 && f.secure()) {
+                                f.extents = f.extents.map(|r| r.outset(layout::GTK4_OFF));
+                            }
                             inner.place(&conn, &a, &mut w.nodes).await;
                         }
                         (bus, walked.and_then(|w| reads.map(|_| w)))
@@ -3110,6 +3316,23 @@ impl PlatformAccessibility for LinuxAccessibility {
     fn hit_test(&self, at: Point) -> PlatformFuture<'_, Option<LiveElement>> {
         let inner = self.inner.clone();
         Box::pin(self.bus.run(async move { inner.hit_test(at).await }))
+    }
+
+    fn holders(&self, handle: NativeHandle) -> PlatformFuture<'_, Vec<Holder>> {
+        Box::pin(async move {
+            let obj = self.object(handle)?;
+            let inner = self.inner.clone();
+            self.bus
+                .run(async move {
+                    let conn = inner.conn().await?;
+                    let gtk4 = inner.app(&conn, &obj.bus).await.gtk4 == Some(true);
+                    let all = inner.told(&obj.bus, holders(&conn, &obj, gtk4).await)?;
+                    let mut handles = lock(&inner.handles);
+                    all.iter().for_each(|(obj, _)| handles.learn(obj));
+                    Ok(all.into_iter().map(|(_, h)| h).collect())
+                })
+                .await
+        })
     }
 
     fn sees_places(&self) -> PlatformFuture<'_, bool> {

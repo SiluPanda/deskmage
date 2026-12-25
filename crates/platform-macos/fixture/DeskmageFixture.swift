@@ -24,7 +24,8 @@
 // Frames are in global points with a top-left origin (CoreGraphics space).
 // Commands arrive on stdin, one per line: `quit`, `move <x> <y>`,
 // `add-row <text>`, `set-status <text>`, `set-password <text>`,
-// `banner on|off`, `cover` (put something over the banner), `close-menu`,
+// `banner on|off`, `cover` (put something over the banner), `sheet` (a
+// dialog of the window, all of which is the button "Keep"), `close-menu`,
 // `activate`, `close-row`, `ping` (→ `pong`), and `dump`
 // (→ `state name=… password_len=… status=… rows=… volume=… sync=…
 // selected=…`, read from the controls themselves). The app exits when stdin
@@ -459,6 +460,17 @@ final class Fixture: NSObject, NSApplicationDelegate, NSTableViewDataSource, NST
             over.setAccessibilityLabel("Cover")
             window.contentView?.addSubview(over)
             emit("event covered")
+        case "sheet":
+            let sheet = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 500, height: 420), styleMask: [.titled], backing: .buffered,
+                defer: false)
+            let keep = NSButton(title: "Keep", target: self, action: #selector(pressed(_:)))
+            keep.bezelStyle = .regularSquare
+            keep.autoresizingMask = [.width, .height]
+            keep.frame = sheet.contentView?.bounds ?? .zero
+            sheet.contentView?.addSubview(keep)
+            window.beginSheet(sheet)
+            emit("event sheet")
         case "default-button":
             // `NSWindow` takes the button that Return presses for its own.
             let buttons = window.contentView?.subviews.compactMap { $0 as? NSButton } ?? []

@@ -915,6 +915,8 @@ fn numbers_read_as_people_write_them() {
 #[derive(Default)]
 struct Screen {
     windows: Mutex<Vec<Window>>,
+    /// Where GNOME's shell shows a message.
+    message: Option<Rect>,
     /// How much larger than usual the apps draw, if they do.
     scale: f64,
     raised: Mutex<Vec<u32>>,
@@ -951,6 +953,17 @@ impl Screen {
 impl Windows for Screen {
     fn list(&self) -> PlatformResult<Vec<Window>> {
         Ok(self.windows.lock().unwrap().clone())
+    }
+
+    fn at(&self, place: Point) -> PlatformResult<Vec<u32>> {
+        if self.message.is_some_and(|r| r.contains(place)) {
+            // The shell's window is in no list.
+            return Ok(vec![9999]);
+        }
+        let windows = self.windows.lock().unwrap();
+        let there = |w: &&Window| w.shown && w.frame.contains(place);
+        let top = windows.iter().rev().find(there);
+        Ok(top.map(|w| w.id).into_iter().collect())
     }
 
     fn scale(&self) -> f64 {
@@ -1087,6 +1100,201 @@ async fn a_gtk4_apps_controls_are_where_its_window_is() {
     assert_eq!(live.frame, Rect::default());
 }
 
+/// A window that stays on top gets the click, though another one is in
+/// front. That one is asked only for what is its own.
+#[tokio::test]
+async fn what_lies_over_the_window_in_front_gets_the_click_on_x11() {
+    let (mut desk, windows) = calculator();
+    let preferences = Node::new(role::FRAME, "Preferences").at(0, 0, 200, 150);
+    desk.add(CALCULATOR, &p(30), ROOT_PATH, preferences);
+    let reset = Node::new(role::BUTTON, "Reset").at(10, 10, 80, 40);
+    desk.add(CALCULATOR, &p(31), &p(30), reset);
+    let desk = desk.shared();
+    // Over the "7", but not all of it.
+    let over = |title: &str, pid| Window {
+        id: 9,
+        pid,
+        title: title.into(),
+        frame: Rect::new(840.0, 354.0, 200.0, 150.0),
+        active: false,
+        ..windows[0].clone()
+    };
+    let (its, ours) = (Some(CALCULATOR_PID), Some(std::process::id()));
+    let seven = || Ok(Some("7".to_string()));
+    let cases = [
+        (over("Notes", Some(4_000_099)), Ok(Some("Notes".into()))),
+        (over("Preferences", its), Ok(Some("Reset".into()))),
+        // It is on no list of the app.
+        (over("Colors", its), Err(())),
+        (over("", ours), seven()),
+    ];
+    for (window, want) in cases {
+        let title = window.title.clone();
+        let all = [&windows[..], &[window]].concat();
+        let (ax, _server) = backend_on(&desk, None, Some(Arc::new(Screen::with(all))));
+        assert_eq!(hit(&ax, 860.0, 380.0).await, want, "{title}");
+        assert_eq!(hit(&ax, 815.0, 380.0).await, seven(), "{title}");
+    }
+    let notes = [&windows[..], &[over("Notes", Some(4_000_099))]].concat();
+    let (ax, _server) = backend_on(&desk, None, Some(Arc::new(Screen::with(notes))));
+    let el = ax
+        .hit_test(Point::new(860.0, 380.0))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((el.role, el.app.pid), (Role::Window, Some(4_000_099)));
+    // Beside the window in front, nothing is told.
+    assert_eq!(hit(&ax, 700.0, 380.0).await, Ok(None));
+
+    // A message of GNOME's shell, which is no app's window.
+    let screen = Screen {
+        message: Some(Rect::new(700.0, 350.0, 400.0, 80.0)),
+        ..Screen::with(windows)
+    };
+    let (ax, _server) = backend_on(&desk, None, Some(Arc::new(screen)));
+    assert_eq!(hit(&ax, 860.0, 380.0).await, Err(()));
+    assert_eq!(hit(&ax, 1200.0, 110.0).await, Ok(Some("New Window".into())));
+    // Its app does not say that it is in front, but the X server does.
+    let not_active = |n: &mut Node| n.states.retain(|s| *s != state::ACTIVE);
+    not_active(desk.lock().unwrap().node(CALCULATOR, &p(1)));
+    assert_eq!(hit(&ax, 860.0, 380.0).await, Err(()));
+    assert_eq!(hit(&ax, 1022.0, 86.0).await, Ok(Some("Main Menu".into())));
+}
+
+/// A menu of GTK 3's menu bar is in the tree under its title, and on the
+/// screen in a window of its own, over the buttons below the bar.
+#[tokio::test]
+async fn an_open_menu_of_gtk3_gets_the_click_on_x11() {
+    let mut d = Desktop::new();
+    d.app(EDITOR, 4_000_030, "gimp");
+    let mut add = |n: u32, parent: &str, node: Node| d.add(EDITOR, &p(n), parent, node);
+    let frame = Node::new(role::FRAME, "Drawing").at(60, 40, 600, 400);
+    add(1, ROOT_PATH, frame.state(state::ACTIVE));
+    let bar = Node::new(role::MENU_BAR, "").at(60, 40, 600, 25);
+    add(2, &p(1), bar);
+    let title = Node::new(role::MENU, "File").at(60, 40, 40, 25);
+    add(3, &p(2), title.actions(&["click"]));
+    let print = Node::new(role::MENU_ITEM, "Print").at(61, 66, 150, 25);
+    add(4, &p(3), print.actions(&["click"]));
+    let draw = Node::new(role::BUTTON, "Draw").at(70, 68, 60, 30);
+    add(5, &p(1), draw.actions(&["click"]));
+    let desk = d.shared();
+    let window = Window {
+        id: 1,
+        pid: Some(4_000_030),
+        title: "Drawing".into(),
+        frame: Rect::new(60.0, 40.0, 600.0, 400.0),
+        shown: true,
+        active: true,
+        ..Window::default()
+    };
+    let over = |frame| Window {
+        id: 2,
+        popup: true,
+        title: String::new(),
+        active: false,
+        frame,
+        ..window.clone()
+    };
+    let menu = over(Rect::new(60.0, 65.0, 152.0, 60.0));
+    let tooltip = over(Rect::new(90.0, 60.0, 80.0, 20.0));
+    let found = |label: &str| Ok(Some(label.to_string()));
+    for (popups, want) in [
+        (vec![menu.clone()], [found("Print"), Err(())]),
+        // It is not known what it is: it may be gone in a moment.
+        (vec![tooltip.clone()], [Err(()), found("Draw")]),
+        (vec![], [found("Draw"), found("Draw")]),
+    ] {
+        let all = [std::slice::from_ref(&window), &popups[..]].concat();
+        let (ax, _server) = backend_on(&desk, None, Some(Arc::new(Screen::with(all))));
+        let hits = [hit(&ax, 100.0, 78.0).await, hit(&ax, 100.0, 95.0).await];
+        assert_eq!(hits, want, "{popups:?}");
+    }
+    // A menu of its own, as one that a right-click opens, is in front.
+    {
+        let mut d = desk.lock().unwrap();
+        let states = &mut d.node(EDITOR, &p(1)).states;
+        states.retain(|s| *s != state::ACTIVE);
+        let own = Node::new(role::WINDOW, "").at(60, 65, 152, 60);
+        d.add(EDITOR, &p(6), ROOT_PATH, own.state(state::ACTIVE));
+        let items = Node::new(role::MENU, "").at(60, 65, 152, 60);
+        d.add(EDITOR, &p(7), &p(6), items);
+        let copy = Node::new(role::MENU_ITEM, "Copy").at(61, 66, 150, 25);
+        d.add(EDITOR, &p(8), &p(7), copy.actions(&["click"]));
+    }
+    let (ax, _server) = backend_on(
+        &desk,
+        None,
+        Some(Arc::new(Screen::with(vec![window, menu]))),
+    );
+    assert_eq!(hit(&ax, 100.0, 78.0).await, found("Copy"));
+}
+
+/// By what holds the thing under the pointer, what lies over a target is told
+/// from what is a part of it. What a button opened hangs from it, in GTK 4.
+#[tokio::test]
+async fn what_holds_an_element_is_told_up_to_its_window() {
+    let (mut desk, windows) = calculator();
+    let mut popover = Node::new(role::PANEL, "").at(0, 0, 90, 60);
+    popover.layer = layout::LAYER_POPUP;
+    desk.add(CALCULATOR, &p(20), &p(3), popover);
+    let sure = Node::new(role::LABEL, "Sure?").at(5, 5, 80, 20);
+    desk.add(CALCULATOR, &p(21), &p(20), sure);
+    let screen = Arc::new(Screen::with(windows));
+    let (ax, _server) = backend_on(&desk.shared(), None, Some(screen));
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let known = |id: u64| s.elements.iter().find(|e| e.identity == id);
+    let over = |name: &str| Role::Other(name.into());
+    let (group, button) = (Role::Group, Role::Button);
+    for (n, roles) in [
+        (3, vec![button.clone(), group.clone(), Role::Window]),
+        // One button in another is one button.
+        (
+            6,
+            vec![
+                group.clone(),
+                button.clone(),
+                group.clone(),
+                group.clone(),
+                Role::Window,
+            ],
+        ),
+        (
+            8,
+            vec![
+                Role::MenuItem,
+                over("menu"),
+                button.clone(),
+                group.clone(),
+                Role::Window,
+            ],
+        ),
+        (
+            21,
+            vec![
+                Role::StaticText,
+                over("popover"),
+                button.clone(),
+                group.clone(),
+                Role::Window,
+            ],
+        ),
+        (1, vec![Role::Window]),
+    ] {
+        let id = ObjRef::new(CALCULATOR, p(n)).identity();
+        assert!(known(id).is_some(), "{n}");
+        let all = ax.holders(NativeHandle(id)).await.unwrap();
+        let found: Vec<Role> = all.iter().map(|h| h.role.clone()).collect();
+        assert_eq!(found, roles, "{n}");
+        assert_eq!(all[0].identity, id);
+        for h in &all {
+            assert!(ax.read_live(h.handle).await.is_ok(), "{n}: {h:?}");
+        }
+    }
+    let gone = ax.holders(NativeHandle(1)).await;
+    assert_eq!(gone, Err(PlatformError::ElementGone));
+}
+
 /// The way down a menu of GNOME's text editor, as GTK 4.14 has it: the sixth
 /// is the page of a stack. (Pictures of it show the item at (536, 46). It
 /// says where its text begins, which is 12 further.)
@@ -1204,6 +1412,16 @@ async fn on_gnomes_wayland_the_window_in_front_is_where_the_shell_draws_it() {
         .draw(&over(&[UNDER], &[(820, 370, 90, 31)]));
     assert_eq!(hit(&ax, 850.0, 380.0).await, Err(()));
     assert_eq!(hit(&ax, 815.0, 366.0).await, named("7"));
+    assert_eq!(placed(&ax, find(s, "7").handle).await, seven);
+
+    // So does a message of the desktop, which is no window.
+    {
+        let mut desk = desk.lock().unwrap();
+        desk.draw(&over(&[UNDER], &[]));
+        desk.message((600, 300, 500, 90));
+    }
+    assert_eq!(hit(&ax, 850.0, 380.0).await, Err(()));
+    assert_eq!(hit(&ax, 850.0, 395.0).await, named("7"));
     assert_eq!(placed(&ax, find(s, "7").handle).await, seven);
 }
 
@@ -2254,7 +2472,8 @@ async fn a_password_field_in_gtk4_is_masked_where_it_is_on_the_screen() {
     let all = Rect::new(0.0, 0.0, 1920.0, 1080.0);
     let mut rects = ax.secure_fields(all, true).await.unwrap();
     rects.sort_by(|a, b| a.y.total_cmp(&b.y));
-    let field = |y| Rect::new(820.0, y, 200.0, 30.0);
+    // With some of what is around it: GTK 4 is not exact.
+    let field = |y| Rect::new(820.0, y, 200.0, 30.0).outset(32.0);
     assert_eq!(rects, [field(164.0), field(204.0), field(244.0)]);
     // Its window is there, but which one it is cannot be told: no picture
     // is better than one with the field in it.
