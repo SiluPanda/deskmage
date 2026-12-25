@@ -7,6 +7,12 @@
 //! this says when the model is thinking, and how it ended: the answer, a
 //! question only the user can answer, or what went wrong. What is typed
 //! after a question answers it.
+//!
+//! Where a request needs a model and there is none, the bar offers to get
+//! one. It is downloaded only after a yes, and beside whatever else is
+//! asked meanwhile. The request is not carried out by itself once the
+//! model is here, as the user may be busy with something else by then: the
+//! bar asks first.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -22,9 +28,12 @@ use deskmage_core::decide::DecisionGate;
 use deskmage_core::platform::PillMode;
 use deskmage_core::playbook::PlaybookStore;
 use deskmage_core::runner::Engine;
-use tokio::sync::mpsc;
+use deskmage_core::sovereignty::AbortCause;
+use tokio::sync::{mpsc, watch};
+use tokio_util::sync::{CancellationToken, DropGuard};
 
-use crate::told::{ending, own_words};
+use crate::models::PlanningModel;
+use crate::told::{ending, lacked_a_planner, own_words};
 
 /// What the pill says while everything is stopped, until the user resumes.
 pub const STOPPED: &str = "Stopped. Choose Resume in the menu bar to continue.";
@@ -45,11 +54,41 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 type Find = dyn Fn() -> Result<Arc<dyn Planner>, String> + Send + Sync;
 
+/// Downloads a model that plans, where there is none.
+pub trait Getter: Send + Sync {
+    /// How much is still to come, in words ("3.40 GB"). `None`: nothing.
+    fn left(&self) -> Option<String>;
+    /// Download it, until it is here or `stop` is cancelled. `told` hears
+    /// how far it is ("12% of 3.40 GB"). Blocking.
+    fn get(
+        &self,
+        told: &mut (dyn FnMut(String) + Send),
+        stop: &CancellationToken,
+    ) -> Result<(), String>;
+}
+
+/// How far a download is.
+#[derive(Clone, Debug)]
+enum Download {
+    /// In words, once anything has come.
+    Under(Option<String>),
+    Here,
+    Failed(String),
+}
+
+/// A download, which stops when this is dropped.
+struct Getting {
+    now: watch::Receiver<Download>,
+    _stop: DropGuard,
+}
+
 /// What carries out the requests no instant command or playbook does.
 pub struct Planning {
     find: Box<Find>,
     found: Mutex<Option<Arc<dyn Planner>>>,
     advisor: Option<Arc<dyn Planner>>,
+    getter: Option<Arc<dyn Getter>>,
+    getting: Mutex<Option<Getting>>,
 }
 
 impl Planning {
@@ -63,13 +102,24 @@ impl Planning {
             find: Box::new(find),
             found: Mutex::new(None),
             advisor: None,
+            getter: None,
+            getting: Mutex::new(None),
         }
     }
 
     /// The planning model installed on this computer, run by
-    /// `llama_server` (or the one found here).
+    /// `llama_server` (or the one found here). Where there is none, the
+    /// user is offered one.
     pub fn installed(llama_server: Option<PathBuf>) -> Self {
+        let getter = PlanningModel::new(llama_server.clone());
         Self::new(move || crate::task::installed_planner(llama_server.as_ref(), None))
+            .with_getter(getter.map(|g| Arc::new(g) as Arc<dyn Getter>))
+    }
+
+    /// What gets a planner where there is none, if the user agrees.
+    pub fn with_getter(mut self, getter: Option<Arc<dyn Getter>>) -> Self {
+        self.getter = getter;
+        self
     }
 
     pub fn with(planner: Arc<dyn Planner>) -> Self {
@@ -98,6 +148,41 @@ impl Planning {
         *found = Some(p.clone());
         Ok(p)
     }
+
+    /// Start the download, unless it runs already.
+    fn get(&self) {
+        let mut getting = lock(&self.getting);
+        let Some(getter) = self.getter.clone().filter(|_| getting.is_none()) else {
+            return;
+        };
+        let (tx, now) = watch::channel(Download::Under(None));
+        let stop = CancellationToken::new();
+        *getting = Some(Getting {
+            now,
+            _stop: stop.clone().drop_guard(),
+        });
+        tokio::task::spawn_blocking(move || {
+            let mut told = |line| {
+                tx.send_replace(Download::Under(Some(line)));
+            };
+            let end = match getter.get(&mut told, &stop) {
+                Ok(()) => Download::Here,
+                Err(why) => Download::Failed(why),
+            };
+            tx.send_replace(end);
+        });
+    }
+
+    /// The download that runs, if one does, or that ended and nobody was
+    /// told.
+    fn getting(&self) -> Option<watch::Receiver<Download>> {
+        lock(&self.getting).as_ref().map(|g| g.now.clone())
+    }
+
+    /// Stop the download, if one runs, and forget it.
+    fn stop_getting(&self) {
+        lock(&self.getting).take();
+    }
 }
 
 impl std::fmt::Debug for Planning {
@@ -113,17 +198,48 @@ impl std::fmt::Debug for Planning {
 /// What was typed, and what it is.
 #[derive(Clone, Debug)]
 pub struct Typed {
-    /// As typed.
+    /// As typed. After a "yes", what it says yes to.
     pub text: String,
     /// What to do: the text, with the question it answers if it does.
     pub request: String,
     pub route: Route,
+    /// It says yes to the download the request needs first.
+    get: bool,
 }
 
 /// A request that ended with a question.
 struct Asked {
     request: String,
     question: String,
+    by: Asker,
+}
+
+/// Who asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asker {
+    /// The planner, something about the request.
+    Planner,
+    /// The bar, whether to download the model that the request needs.
+    Offer,
+    /// The bar, whether to do it now that the model is here.
+    Arrival,
+}
+
+/// Whether `text` is a yes or a no. `None`: neither.
+fn agrees(text: &str) -> Option<bool> {
+    let words: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    match words.join(" ").as_str() {
+        "y" | "yes" | "yes please" | "yeah" | "yep" | "ok" | "okay" | "sure" | "please"
+        | "do it" | "do it now" | "get it" | "go" | "go ahead" | "go on" | "download"
+        | "download it" => Some(true),
+        "n" | "no" | "no thanks" | "no thank you" | "nope" | "not now" | "later" | "never mind"
+        | "nevermind" => Some(false),
+        _ => None,
+    }
 }
 
 /// What runs the command bar's commands. One runs at a time: the shell
@@ -136,6 +252,8 @@ pub struct Bar {
     planning: Arc<Planning>,
     gate: Option<DecisionGate>,
     asked: Mutex<Option<Asked>>,
+    /// The last request that has to wait for the model being downloaded.
+    waiting: Mutex<Option<String>>,
 }
 
 impl Bar {
@@ -156,6 +274,7 @@ impl Bar {
             )),
             gate: None,
             asked: Mutex::new(None),
+            waiting: Mutex::new(None),
         }
     }
 
@@ -210,25 +329,40 @@ impl Bar {
     }
 
     /// What `text` is, at the moment it is typed. After a question it is
-    /// the answer, unless it is a control word ("stop").
-    pub fn read(&self, text: String) -> Typed {
+    /// the answer, unless it is a control word ("stop"). `None`: it says
+    /// no, and there is nothing to do.
+    pub fn read(&self, text: String) -> Option<Typed> {
         let route = lock(&self.tier0).route(&text);
         let asked = match route {
             Route::Stop | Route::Pause | Route::Resume => None,
             Route::Run { .. } | Route::Planner => self.take_question(),
         };
-        match asked {
-            Some(a) => Typed {
+        Some(match asked.map(|a| (a.by, agrees(&text), a)) {
+            Some((Asker::Planner, _, a)) => Typed {
                 request: with_answer(&a.request, &a.question, &text),
                 text,
                 route: Route::Planner,
+                get: false,
             },
-            None => Typed {
+            Some((by, Some(true), a)) => Typed {
+                text: a.request.clone(),
+                request: a.request,
+                route: Route::Planner,
+                get: by == Asker::Offer,
+            },
+            Some((_, Some(false), _)) => {
+                self.view.pill(PillMode::Idle, "");
+                return None;
+            }
+            // What is typed instead of a yes or a no is a request of its
+            // own.
+            Some((_, None, _)) | None => Typed {
                 request: text.clone(),
                 text,
                 route,
+                get: false,
             },
-        }
+        })
     }
 
     /// Carry out what was typed, until it ends or `stop` stops it.
@@ -239,11 +373,22 @@ impl Bar {
         if stop.cause().is_some() {
             return self.stopped();
         }
+        // Whether it leaves the user something to read.
+        let mut said = false;
         match &typed.route {
-            Route::Run { rule, actions } => self.instant(&typed.text, rule, actions, &stop).await,
+            Route::Run { rule, actions } => {
+                said = self.instant(&typed.text, rule, actions, &stop).await;
+            }
+            Route::Planner if typed.get => {
+                *lock(&self.waiting) = Some(typed.request.clone());
+                self.planning.get();
+            }
             Route::Planner => self.task(&typed, &stop).await,
             // The shell acts on control words itself.
             Route::Stop | Route::Pause | Route::Resume => {}
+        }
+        if let Some(now) = self.planning.getting() {
+            self.follow_download(now, said, &stop).await;
         }
     }
 
@@ -257,7 +402,79 @@ impl Bar {
         }
     }
 
-    async fn instant(&self, text: &str, rule: &str, actions: &[Action], stop: &TaskStop) {
+    /// Tell how far the download is: until the model is here, or until
+    /// `stop`. A newer command is one: the download goes on beside it, and
+    /// that command follows it from there. `said`: the pill has something
+    /// for the user to read, until there is news.
+    async fn follow_download(
+        &self,
+        mut now: watch::Receiver<Download>,
+        said: bool,
+        stop: &TaskStop,
+    ) {
+        let kill = self.engine.kill_switch();
+        let mut quiet = said;
+        loop {
+            let token = kill.token();
+            if kill.is_latched() || stop.cause().is_some_and(|c| c != AbortCause::ClientRequest) {
+                self.stop_download();
+            }
+            if kill.is_latched() || stop.cause().is_some() {
+                return self.stopped();
+            }
+            let is = now.borrow_and_update().clone();
+            match is {
+                Download::Under(_) if std::mem::take(&mut quiet) => {}
+                Download::Under(None) => self.view.pill(PillMode::Thinking, "Getting the model…"),
+                Download::Under(Some(far)) => self.view.pill(
+                    PillMode::Thinking,
+                    &format!("Getting the model: {far} (Esc Esc stops it)"),
+                ),
+                Download::Here => return self.arrived(),
+                Download::Failed(why) => {
+                    self.stop_download();
+                    let line = format!("The model is not here yet: {why}");
+                    return self.view.pill(PillMode::Idle, &line);
+                }
+            }
+            tokio::select! {
+                biased;
+                () = stop.wait() => {}
+                // Everything is stopped, or only what ran in the engine.
+                () = token.cancelled() => {}
+                news = now.changed() => if news.is_err() {
+                    self.stop_download();
+                    return self.view.pill(PillMode::Idle, "The download stopped.");
+                }
+            }
+        }
+    }
+
+    /// Stop the download of a model, if one runs. What there is of it is
+    /// kept for the next time.
+    pub fn stop_download(&self) {
+        self.planning.stop_getting();
+        lock(&self.waiting).take();
+    }
+
+    /// The model is here.
+    fn arrived(&self) {
+        self.planning.stop_getting();
+        let waiting = lock(&self.waiting).take();
+        match waiting {
+            Some(request) => {
+                let question = format!("The model is here. Do {} now?", quoted(&request));
+                self.ask(request, &question, Asker::Arrival);
+            }
+            None => self.view.pill(
+                PillMode::Idle,
+                "The model is here. Press ⌃⌥Space and type what you want.",
+            ),
+        }
+    }
+
+    /// Run an instant command. Whether the pill says what went wrong.
+    async fn instant(&self, text: &str, rule: &str, actions: &[Action], stop: &TaskStop) -> bool {
         let batch = Batch {
             id: Some(format!("bar-{rule}")),
             mode: ExecMode::Auto,
@@ -269,10 +486,11 @@ impl Bar {
             .await;
         if result.is_completed() {
             lock(&self.tier0).remember(actions);
-            return;
+            return false;
         }
         if stop.cause().is_some() || self.engine.kill_switch().is_latched() {
-            return self.stopped();
+            self.stopped();
+            return false;
         }
         let why = serde_json::to_value(&result)
             .ok()
@@ -284,6 +502,7 @@ impl Bar {
             })
             .unwrap_or_else(|| "it did not complete".into());
         self.view.pill(PillMode::Idle, &about(text, &why));
+        true
     }
 
     async fn task(&self, typed: &Typed, stop: &TaskStop) {
@@ -292,6 +511,10 @@ impl Bar {
         let planner = tokio::task::spawn_blocking(move || planning.planner())
             .await
             .unwrap_or_else(|e| Err(e.to_string()));
+        if planner.is_ok() {
+            // It came while something else was done: that is no news now.
+            self.stop_download();
+        }
         let config = TaskConfig::default();
         let secrets = crate::task::secrets_from(std::env::vars());
         let advisor = self
@@ -341,8 +564,23 @@ impl Bar {
     }
 
     fn ended(&self, typed: &Typed, report: &TaskReport, no_planner: Option<&str>) {
+        if no_planner.is_some() && lacked_a_planner(report) {
+            if self.planning.getting().is_some() {
+                *lock(&self.waiting) = Some(typed.request.clone());
+                return;
+            }
+            if let Some(size) = self.planning.getter.as_ref().and_then(|g| g.left()) {
+                let question = format!(
+                    "That needs a model on this computer: {size}, downloaded once from Hugging \
+                     Face and GitHub. Get it?"
+                );
+                return self.ask(typed.request.clone(), &question, Asker::Offer);
+            }
+        }
         let line = match &report.outcome {
-            TaskOutcome::NeedsUser { question } => return self.ask(typed, question),
+            TaskOutcome::NeedsUser { question } => {
+                return self.ask(typed.request.clone(), question, Asker::Planner);
+            }
             TaskOutcome::Stopped { .. } => return self.stopped(),
             _ => match own_words(report) {
                 Some(said) => said.to_string(),
@@ -352,26 +590,33 @@ impl Bar {
         self.view.pill(PillMode::Idle, &line);
     }
 
-    fn ask(&self, typed: &Typed, question: &str) {
+    fn ask(&self, request: String, question: &str, by: Asker) {
+        let how = match by {
+            Asker::Planner => "⌃⌥Space to answer",
+            Asker::Offer | Asker::Arrival => "⌃⌥Space, then “yes”",
+        };
         *lock(&self.asked) = Some(Asked {
-            request: typed.request.clone(),
+            request,
             question: question.to_string(),
+            by,
         });
         self.view.answering(true);
-        self.view.pill(
-            PillMode::Listening,
-            &format!("{} (⌃⌥Space to answer)", question.trim()),
-        );
+        self.view
+            .pill(PillMode::Listening, &format!("{} ({how})", question.trim()));
     }
 }
 
 /// A line about a request.
 fn about(text: &str, what: &str) -> String {
+    format!("{}: {what}", quoted(text))
+}
+
+fn quoted(text: &str) -> String {
     let mut quoted: String = text.chars().take(QUOTED).collect();
     if text.chars().count() > QUOTED {
         quoted.push('…');
     }
-    format!("“{quoted}”: {what}")
+    format!("“{quoted}”")
 }
 
 #[cfg(test)]
@@ -457,8 +702,9 @@ mod tests {
     }
 
     async fn type_in(bar: &Bar, text: &str) {
-        let typed = bar.read(text.into());
-        bar.run(typed, TaskStop::new()).await;
+        if let Some(typed) = bar.read(text.into()) {
+            bar.run(typed, TaskStop::new()).await;
+        }
     }
 
     const OPEN_TRIP: &str = "Opening it.\n{\"op\": \"press\", \"target\": {\"label\": \"Trip ideas\", \"role\": \"row\"}}\n";
@@ -558,7 +804,13 @@ mod tests {
         let bar = desk.bar(Planning::with(p.clone()));
         type_in(&bar, "move it").await;
         // A control word is never an answer.
-        assert!(matches!(bar.read("stop".into()).route, Route::Stop));
+        assert!(matches!(
+            bar.read("stop".into()),
+            Some(Typed {
+                route: Route::Stop,
+                ..
+            })
+        ));
         assert!(bar.is_asking());
         type_in(&bar, "scroll down").await;
         assert!(
@@ -601,6 +853,231 @@ mod tests {
         there.store(true, Ordering::SeqCst);
         type_in(&bar, "open my trip ideas").await;
         assert_eq!(desk.last(), (PillMode::Idle, "It is open.".into()));
+    }
+
+    /// A model to download, which comes as the test says.
+    struct Parcel {
+        news: Mutex<std::sync::mpsc::Receiver<Result<u64, String>>>,
+        here: Arc<AtomicBool>,
+        asked_for: AtomicBool,
+        stopped: AtomicBool,
+    }
+
+    impl Parcel {
+        fn new() -> (Arc<Self>, std::sync::mpsc::Sender<Result<u64, String>>) {
+            let (tx, news) = std::sync::mpsc::channel();
+            let parcel = Parcel {
+                news: Mutex::new(news),
+                here: Arc::default(),
+                asked_for: AtomicBool::new(false),
+                stopped: AtomicBool::new(false),
+            };
+            (Arc::new(parcel), tx)
+        }
+
+        /// What plans once it is here.
+        fn planning(self: &Arc<Self>, planner: Arc<ScriptedPlanner>) -> Planning {
+            let here = self.here.clone();
+            Planning::new(move || match here.load(Ordering::SeqCst) {
+                true => Ok(planner.clone()),
+                false => Err("there is no model".into()),
+            })
+            .with_getter(Some(self.clone()))
+        }
+
+        fn was(&self, flag: impl Fn(&Self) -> &AtomicBool) -> bool {
+            flag(self).load(Ordering::SeqCst)
+        }
+    }
+
+    impl Getter for Parcel {
+        fn left(&self) -> Option<String> {
+            (!self.was(|p| &p.here)).then(|| "3.40 GB".into())
+        }
+
+        fn get(
+            &self,
+            told: &mut (dyn FnMut(String) + Send),
+            stop: &CancellationToken,
+        ) -> Result<(), String> {
+            self.asked_for.store(true, Ordering::SeqCst);
+            let news = lock(&self.news);
+            while !stop.is_cancelled() {
+                match news.recv_timeout(std::time::Duration::from_millis(5)) {
+                    Ok(Ok(100)) => {
+                        self.here.store(true, Ordering::SeqCst);
+                        return Ok(());
+                    }
+                    Ok(Ok(pct)) => told(format!("{pct}% of 3.40 GB")),
+                    Ok(Err(why)) => return Err(why),
+                    Err(_) => {}
+                }
+            }
+            self.stopped.store(true, Ordering::SeqCst);
+            Err("it was stopped".into())
+        }
+    }
+
+    impl Desk {
+        /// Once the pill says `text`.
+        async fn says(&self, text: &str) {
+            let long = std::time::Duration::from_secs(10);
+            let began = std::time::Instant::now();
+            while self.last().1 != text {
+                assert!(began.elapsed() < long, "{text:?}, not {:?}", self.last());
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
+    const OFFER: &str = "That needs a model on this computer: 3.40 GB, downloaded once from \
+                         Hugging Face and GitHub. Get it? (⌃⌥Space, then “yes”)";
+
+    /// Type `text`, and let it run beside the test.
+    fn begin(bar: &Arc<Bar>, text: &str, stop: &TaskStop) -> tokio::task::JoinHandle<()> {
+        let typed = bar.read(text.into()).expect("something to do");
+        let (bar, stop) = (bar.clone(), stop.clone());
+        tokio::spawn(async move { bar.run(typed, stop).await })
+    }
+
+    #[tokio::test]
+    async fn a_model_is_downloaded_after_a_yes_and_used_after_another() {
+        let desk = Desk::new().await;
+        let (parcel, comes) = Parcel::new();
+        let p = scripted(&[OPEN_TRIP, "Done: It is open.\n"]);
+        let bar = Arc::new(desk.bar(parcel.planning(p.clone())));
+        type_in(&bar, "open my trip ideas").await;
+        assert_eq!(desk.last(), (PillMode::Listening, OFFER.into()));
+        assert!(bar.is_asking() && desk.answering());
+        assert!(!parcel.was(|p| &p.asked_for), "not without a yes");
+
+        let stop = TaskStop::new();
+        let run = begin(&bar, "Yes, please.", &stop);
+        desk.says("Getting the model…").await;
+        comes.send(Ok(12)).unwrap();
+        desk.says("Getting the model: 12% of 3.40 GB (Esc Esc stops it)")
+            .await;
+        assert_eq!(desk.last().0, PillMode::Thinking);
+
+        // Something else is asked meanwhile: it is done, and the download
+        // goes on.
+        stop.stop(AbortCause::ClientRequest);
+        run.await.unwrap();
+        let run = begin(&bar, "scroll down", &TaskStop::new());
+        desk.says("Getting the model: 12% of 3.40 GB (Esc Esc stops it)")
+            .await;
+        assert!(matches!(
+            desk.rig.sim.log().last(),
+            Some(SimLog::Scroll { .. })
+        ));
+        comes.send(Ok(100)).unwrap();
+        run.await.unwrap();
+        // The user may be at something else by now: nothing starts by
+        // itself.
+        assert_eq!(
+            desk.last(),
+            (
+                PillMode::Listening,
+                "The model is here. Do “open my trip ideas” now? (⌃⌥Space, then “yes”)".into()
+            )
+        );
+        assert!(p.requests().is_empty());
+        type_in(&bar, "ok").await;
+        assert_eq!(desk.last(), (PillMode::Idle, "It is open.".into()));
+        assert_eq!(desk.open_note().as_deref(), Some("Trip ideas"));
+        assert_eq!(requests(&p)[0], "open my trip ideas");
+        assert!(!parcel.was(|p| &p.stopped));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_downloaded_after_a_no_or_when_something_else_is_typed() {
+        let desk = Desk::new().await;
+        let (parcel, _comes) = Parcel::new();
+        let bar = desk.bar(parcel.planning(scripted(&[])));
+        type_in(&bar, "open my trip ideas").await;
+        assert!(bar.read("No.".into()).is_none(), "nothing to do");
+        assert_eq!(desk.last(), (PillMode::Idle, String::new()));
+        assert!(!bar.is_asking() && !desk.answering());
+
+        // Offered again with the next request; an instant command is not
+        // taken for an answer.
+        type_in(&bar, "open my trip ideas").await;
+        assert_eq!(desk.last().1, OFFER);
+        type_in(&bar, "scroll down").await;
+        assert!(matches!(
+            desk.rig.sim.log().last(),
+            Some(SimLog::Scroll { .. })
+        ));
+        assert!(!bar.is_asking());
+        // A yes to nothing is a request like any other.
+        type_in(&bar, "yes").await;
+        assert_eq!(desk.last().1, OFFER);
+        assert!(!parcel.was(|p| &p.asked_for));
+    }
+
+    #[tokio::test]
+    async fn a_stop_ends_the_download_and_so_does_the_end_of_the_app() {
+        let getting = "Getting the model: 7% of 3.40 GB (Esc Esc stops it)";
+        for by in ["esc esc", "stop", "quit", "gone"] {
+            let desk = Desk::new().await;
+            let (parcel, comes) = Parcel::new();
+            let bar = Arc::new(desk.bar(parcel.planning(scripted(&[]))));
+            type_in(&bar, "open my trip ideas").await;
+            let stop = TaskStop::new();
+            let run = begin(&bar, "yes", &stop);
+            comes.send(Ok(7)).unwrap();
+            desk.says(getting).await;
+            let kill = desk.rig.engine.kill_switch();
+            // An agent's work that is stopped is not the user's download.
+            kill.cancel_current(AbortCause::ClientRequest);
+            comes.send(Ok(8)).unwrap();
+            desk.says(&getting.replace('7', "8")).await;
+            let mut last = (PillMode::Idle, String::new());
+            match by {
+                "esc esc" => {
+                    kill.panic(AbortCause::DoubleEscape);
+                    last = (PillMode::Stopped, STOPPED.into());
+                }
+                // As the shell does it.
+                "stop" => {
+                    stop.stop(AbortCause::ClientRequest);
+                    bar.stop_download();
+                }
+                "quit" => stop.stop(AbortCause::Shutdown),
+                _ => {
+                    // The command that followed it is over.
+                    stop.stop(AbortCause::ClientRequest);
+                }
+            }
+            run.await.unwrap();
+            assert_eq!(desk.last(), last, "{by}");
+            drop(bar);
+            let long = std::time::Duration::from_secs(10);
+            let began = std::time::Instant::now();
+            while !parcel.was(|p| &p.stopped) {
+                assert!(began.elapsed() < long, "{by}: it goes on");
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_download_that_fails_says_why_and_is_offered_again() {
+        let desk = Desk::new().await;
+        let (parcel, comes) = Parcel::new();
+        let bar = Arc::new(desk.bar(parcel.planning(scripted(&[]))));
+        type_in(&bar, "open my trip ideas").await;
+        comes.send(Err("the connection broke".into())).unwrap();
+        type_in(&bar, "yes").await;
+        assert_eq!(
+            desk.last(),
+            (
+                PillMode::Idle,
+                "The model is not here yet: the connection broke".into()
+            )
+        );
+        type_in(&bar, "open my trip ideas").await;
+        assert_eq!(desk.last().1, OFFER);
     }
 
     #[tokio::test(start_paused = true)]
@@ -685,7 +1162,7 @@ mod tests {
         let bar = Arc::new(desk.bar(Planning::with(p.clone())));
         let begin = |stop: &TaskStop| {
             let (bar, stop) = (bar.clone(), stop.clone());
-            let typed = bar.read("write a poem".into());
+            let typed = bar.read("write a poem".into()).unwrap();
             tokio::spawn(async move { bar.run(typed, stop).await })
         };
         let asked = || p.0.notified();

@@ -38,7 +38,7 @@ use deskmage_platform_macos::input::MacInput;
 use deskmage_platform_macos::overlay::{
     self, MacOverlay, OverlayEvent, OverlayFeatures, run_main_loop,
 };
-use deskmage_platform_macos::system::{self, Permissions};
+use deskmage_platform_macos::system::{self, Asked, Permissions};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -55,9 +55,8 @@ pub struct NativeOptions {
     pub scope_pid: Option<i32>,
     /// The menu-bar item and the ⌃⌥Space command bar.
     pub shell: bool,
-    /// Started as Deskmage.app: ask macOS for missing permissions (it shows
-    /// its prompts and lists the app in System Settings) before failing.
-    pub ask: bool,
+    /// Started as Deskmage.app: nothing else tells the user that it runs.
+    pub app: bool,
     /// The workspace folder's shadow tools (`tool` steps).
     pub tools: Option<Arc<ShadowTools>>,
     /// The grounding model for described targets (`vla_hint`).
@@ -76,7 +75,7 @@ impl std::fmt::Debug for NativeOptions {
             .field("browser", &self.browser)
             .field("scope_pid", &self.scope_pid)
             .field("shell", &self.shell)
-            .field("ask", &self.ask)
+            .field("app", &self.app)
             .field("tools", &self.tools)
             .field("grounder", &self.grounder.as_ref().map(|g| g.model()))
             .field("decisions", &self.decisions.as_ref().map(|d| d.model()))
@@ -92,7 +91,7 @@ impl Default for NativeOptions {
             browser: None,
             scope_pid: None,
             shell: true,
-            ask: false,
+            app: false,
             tools: None,
             grounder: None,
             decisions: None,
@@ -127,26 +126,29 @@ pub fn missing_permissions(
         .collect()
 }
 
+/// Whether the app may run: it has the permissions it needs. If not, it asks
+/// the user for them in a window; this process is done then, as the app is
+/// started anew once they are granted. On the main thread.
+pub fn may_run(opts: &NativeOptions) -> Result<bool, String> {
+    if missing_permissions(&Permissions::current(), opts).is_empty() {
+        return Ok(true);
+    }
+    let wanted = Permissions {
+        accessibility: true,
+        screen_recording: opts.capture,
+        input_monitoring: true,
+        post_events: true,
+    };
+    match system::ask_permissions(&wanted).map_err(|e| e.to_string())? {
+        Asked::Restarted | Asked::Declined => Ok(false),
+        Asked::Granted => Err("it has every permission now: start it again".into()),
+    }
+}
+
 /// Run `work` against the native engine. AppKit takes this thread (which
 /// must be the main thread) until the work finishes or the user quits.
 pub fn run<T: Send + 'static>(opts: NativeOptions, work: Work<T>) -> Result<T, String> {
-    let granted = Permissions::current();
-    let missing = missing_permissions(&granted, &opts);
-    if !missing.is_empty() && opts.ask {
-        Permissions::request(&Permissions {
-            accessibility: !granted.accessibility,
-            screen_recording: opts.capture && !granted.screen_recording,
-            input_monitoring: !granted.input_monitoring,
-            post_events: !granted.post_events,
-        });
-        let list: Vec<&str> = missing.iter().map(|(_, pane)| *pane).collect();
-        return Err(format!(
-            "Deskmage needs your permission. In System Settings, turn on Deskmage under:\n\n{}\n\n\
-             Then open Deskmage again. (Input Monitoring arms the Esc Esc kill switch; \
-             Deskmage does not run without it.)",
-            list.join("\n")
-        ));
-    }
+    let missing = missing_permissions(&Permissions::current(), &opts);
     if !missing.is_empty() {
         let list: Vec<String> = missing
             .iter()
@@ -305,6 +307,9 @@ async fn session<T>(
         signals,
         shell_done.clone(),
     ));
+    if opts.app {
+        pill(&overlay, PillMode::Idle, READY);
+    }
     let out = work(Native {
         engine: engine.clone(),
         overlay,
@@ -455,12 +460,15 @@ impl Shell {
                     self.bar.dismissed();
                     return false;
                 };
-                let typed = self.bar.read(text);
+                let Some(typed) = self.bar.read(text) else {
+                    return false;
+                };
                 match typed.route {
                     // Control words act at once, whatever is running.
                     Route::Stop => {
                         self.bar.dismissed();
                         self.stop_running(AbortCause::ClientRequest);
+                        self.bar.stop_download();
                         self.engine
                             .kill_switch()
                             .cancel_current(AbortCause::ClientRequest);
@@ -544,6 +552,9 @@ impl Shell {
         }
     }
 }
+
+/// What the app says once it runs: it has no window.
+const READY: &str = "Deskmage is ready. Press ⌃⌥Space and type what you want.";
 
 /// What the pill says while the user has the mouse.
 const PAUSED: &str = "You have the mouse. Choose Resume in the menu bar to continue.";

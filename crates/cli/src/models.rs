@@ -2,10 +2,12 @@
 //! plans its tasks (`--planner local`) and the one that finds what a plan
 //! describes (`--grounder`).
 //!
-//! Models are downloaded only here, by `deskmage models pull`, after the
-//! user says yes, and with the first one llama-server, which runs them,
-//! where the computer has none. A session finds its model already on disk
-//! and checked against its pinned SHA-256, or does not start.
+//! Models are downloaded only here, after the user says yes: to `deskmage
+//! models pull`, or in the command bar, which asks when a request needs a
+//! model and there is none ([`PlanningModel`]). llama-server, which runs
+//! them, comes with the first one where the computer has none. A session
+//! finds its model already on disk and checked against its pinned SHA-256,
+//! or does not start.
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -16,11 +18,14 @@ use deskmage_brain::models::catalog::{
     self, CATALOG, CatalogFile, CatalogModel, FileRole, Job, Runtime,
 };
 use deskmage_brain::models::runtime::{self, Build};
-use deskmage_brain::models::store::{FileState, ModelStore, Progress, bytes};
+use deskmage_brain::models::store::{FileState, ModelStore, Progress, PullReport, bytes};
 use deskmage_brain::models::{ModelServer, ServerSpec, find_program};
 use deskmage_brain::planner::local::{CONTEXT, LocalPlanner};
 use deskmage_core::ground::Grounder;
 use serde::Serialize;
+use tokio_util::sync::CancellationToken;
+
+use crate::bar::Getter;
 
 /// The store in the default folder (`$DESKMAGE_MODELS`, or the user's
 /// Application Support).
@@ -198,10 +203,6 @@ pub fn pull(store: &ModelStore, id: Option<&str>, yes: bool) -> Result<String, S
             return Err("not downloaded".into());
         }
     }
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())?;
     let tty = std::io::stderr().is_terminal();
     let mut shown = (String::new(), u64::MAX);
     let mut progress = |p: Progress<'_>| {
@@ -219,19 +220,14 @@ pub fn pull(store: &ModelStore, id: Option<&str>, yes: bool) -> Result<String, S
         }
         shown = (p.file.to_string(), pct);
     };
+    let report = waiting(fetch(store, m, build, &mut progress))?;
     let mut out = String::new();
-    // The small one first: what cannot be had ends it before gigabytes are.
     if let Some(b) = build {
-        rt.block_on(store.pull_runtime(b, &mut progress))
-            .map_err(|e| e.to_string())?;
         out.push_str(&format!(
             "downloaded and verified llama-server ({})\n",
             b.version
         ));
     }
-    let report = rt
-        .block_on(store.pull(m, &mut progress))
-        .map_err(|e| e.to_string())?;
     for f in &report.downloaded {
         out.push_str(&format!("downloaded and verified {f}\n"));
     }
@@ -256,6 +252,100 @@ pub fn pull(store: &ModelStore, id: Option<&str>, yes: bool) -> Result<String, S
         out.push_str(&format!("One thing first: {first}\n"));
     }
     Ok(out)
+}
+
+/// Download what is missing of `m`, and `build`, which is to run it.
+async fn fetch(
+    store: &ModelStore,
+    m: &CatalogModel,
+    build: Option<&Build>,
+    progress: &mut (dyn FnMut(Progress<'_>) + Send),
+) -> Result<PullReport, String> {
+    // The small one first: what cannot be had ends it before gigabytes are.
+    if let Some(b) = build {
+        store
+            .pull_runtime(b, progress)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    store.pull(m, progress).await.map_err(|e| e.to_string())
+}
+
+/// What comes of `work`, on this thread.
+fn waiting<T>(work: impl Future<Output = Result<T, String>>) -> Result<T, String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?
+        .block_on(work)
+}
+
+/// The planning model that the command bar offers to download, as `deskmage
+/// models pull` does.
+pub struct PlanningModel {
+    store: ModelStore,
+    model: &'static CatalogModel,
+    /// The llama-server that is to run it, if the user chose one.
+    llama_server: Option<PathBuf>,
+}
+
+impl PlanningModel {
+    /// The one that is installed (what runs it may be missing), else the
+    /// first of the catalog.
+    pub fn new(llama_server: Option<PathBuf>) -> Option<Self> {
+        let store = store().ok()?;
+        let model = installed_planner(&store).or_else(|| catalog::for_job(Job::Plan).next())?;
+        Some(PlanningModel {
+            store,
+            model,
+            llama_server,
+        })
+    }
+
+    fn build(&self) -> Option<&'static Build> {
+        build_to_get(&self.store).filter(|_| self.llama_server.is_none())
+    }
+}
+
+impl Getter for PlanningModel {
+    fn left(&self) -> Option<String> {
+        let left = self.store.left(self.model) + self.build().map_or(0, |b| b.size);
+        (left > 0).then(|| bytes(left))
+    }
+
+    fn get(
+        &self,
+        told: &mut (dyn FnMut(String) + Send),
+        stop: &CancellationToken,
+    ) -> Result<(), String> {
+        let build = self.build();
+        let missing = self.model.files.iter();
+        let whole: u64 = missing
+            .filter(|f| self.store.state(self.model, f) != FileState::Present)
+            .map(|f| f.size)
+            .chain(build.map(|b| b.size))
+            .sum();
+        // The files before this one, and this one.
+        let (mut before, mut this) = (0, (String::new(), 0));
+        let mut shown = None;
+        let mut progress = |p: Progress<'_>| {
+            if this.0 != p.file {
+                before += this.1;
+                this = (p.file.to_string(), p.total);
+            }
+            let pct = (before + p.done) * 100 / whole.max(1);
+            if shown.replace(pct) != Some(pct) {
+                told(format!("{pct}% of {}", bytes(whole)));
+            }
+        };
+        waiting(async {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => Err("it was stopped".into()),
+                r = fetch(&self.store, self.model, build, &mut progress) => r.map(|_| ()),
+            }
+        })
+    }
 }
 
 /// What of `m` is to come from where: a line for its repository, and one
@@ -530,4 +620,121 @@ pub fn open_grounder(choice: &GrounderChoice) -> Result<Grounding, String> {
         grounder: Some(Arc::new(g)),
         server: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use deskmage_brain::models::store::hash_file;
+    use deskmage_brain::planner::mock::MockHttp;
+
+    use super::*;
+
+    fn leak<T>(t: T) -> &'static T {
+        Box::leak(Box::new(t))
+    }
+
+    /// A planning model of `files`, and a folder for it: what is missing
+    /// comes from `server`.
+    fn planning_model(
+        dir: &Path,
+        server: &MockHttp,
+        files: &[(&'static str, &[u8])],
+    ) -> PlanningModel {
+        let hash = |data: &[u8]| {
+            let at = dir.join("hash-me");
+            std::fs::write(&at, data).unwrap();
+            leak(hash_file(&at).unwrap()).as_str()
+        };
+        let files: Vec<CatalogFile> = files
+            .iter()
+            .map(|(path, data)| CatalogFile {
+                path,
+                size: data.len() as u64,
+                sha256: hash(data),
+                role: FileRole::Model,
+                release: None,
+            })
+            .collect();
+        PlanningModel {
+            store: ModelStore::with_source(dir.join("models"), &server.url(""))
+                .unwrap()
+                .with_headroom(0),
+            model: leak(CatalogModel {
+                id: "test-model",
+                job: Job::Plan,
+                repo: "acme/test-GGUF",
+                revision: "0123456789abcdef0123456789abcdef01234567",
+                license: "MIT",
+                params: "tiny",
+                runtime: Runtime::LlamaServer,
+                style: None,
+                files: leak(files),
+                summary: "",
+            }),
+            // One that the user chose: none is downloaded.
+            llama_server: Some("llama-server".into()),
+        }
+    }
+
+    /// `m.get`, beside the test. What it tells goes in `told`.
+    fn begin(
+        m: &Arc<PlanningModel>,
+        told: &Arc<Mutex<Vec<String>>>,
+        stop: &CancellationToken,
+    ) -> tokio::task::JoinHandle<Result<(), String>> {
+        let (m, stop, told) = (m.clone(), stop.clone(), told.clone());
+        let mut hear = move |line| told.lock().unwrap().push(line);
+        tokio::task::spawn_blocking(move || m.get(&mut hear, &stop))
+    }
+
+    #[tokio::test]
+    async fn the_command_bars_download_is_told_as_one_and_goes_on_after_a_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let (big, small) = (vec![7u8; 30_000], vec![9u8; 10_000]);
+        let mut server = MockHttp::start().await;
+        let m = Arc::new(planning_model(
+            dir.path(),
+            &server,
+            &[("big.gguf", &big), ("small.gguf", &small)],
+        ));
+        assert_eq!(m.left().as_deref(), Some("40 KB"));
+
+        // Stopped when a third of the big file is here: no answer is waited
+        // for, and what there is is kept.
+        let stop = CancellationToken::new();
+        let run = begin(&m, &Arc::default(), &stop);
+        let whole = |n: usize| format!("HTTP/1.1 200 OK\r\ncontent-length: {n}");
+        let r = server.request().await;
+        r.respond_raw(&whole(big.len()), &big[..10_000]).await;
+        // It asks for the rest.
+        let _unanswered = server.request().await;
+        stop.cancel();
+        assert_eq!(run.await.unwrap(), Err("it was stopped".into()));
+        let began = Instant::now();
+        while m.left().as_deref() != Some("30 KB") {
+            assert!(began.elapsed() < Duration::from_secs(10), "{:?}", m.left());
+            tokio::task::yield_now().await;
+        }
+
+        // The next one goes on from there. The two files are told as one.
+        let told = Arc::default();
+        let run = begin(&m, &told, &CancellationToken::new());
+        let r = server.request().await;
+        assert_eq!(r.header("range"), Some("bytes=10000-"));
+        let rest = "HTTP/1.1 206 Partial Content\r\ncontent-length: 20000\r\n\
+                    content-range: bytes 10000-29999/30000";
+        r.respond_raw(rest, &big[10_000..]).await;
+        let r = server.request().await;
+        assert!(r.path.ends_with("/small.gguf"), "{}", r.path);
+        r.respond_raw(&whole(small.len()), &small).await;
+        run.await.unwrap().unwrap();
+        let told = told.lock().unwrap().clone();
+        assert!(told.contains(&"75% of 40 KB".to_string()), "{told:?}");
+        assert_eq!(told.last().map(String::as_str), Some("100% of 40 KB"));
+        assert_eq!(m.left(), None);
+        assert!(m.store.ready(m.model).is_ok());
+    }
 }

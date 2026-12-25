@@ -53,7 +53,7 @@ pub struct NativeOptions {
     /// The pill's resume control (macOS: the menu bar and command bar).
     pub shell: bool,
     /// Started as an app (macOS only): no effect here.
-    pub ask: bool,
+    pub app: bool,
     /// The workspace folder's shadow tools (`tool` steps).
     pub tools: Option<Arc<ShadowTools>>,
     /// The grounding model for described targets (`vla_hint`).
@@ -83,7 +83,7 @@ impl Default for NativeOptions {
             browser: None,
             scope_pid: None,
             shell: true,
-            ask: false,
+            app: false,
             tools: None,
             grounder: None,
             decisions: None,

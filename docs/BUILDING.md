@@ -31,9 +31,9 @@ scripts/package-macos.sh
 This builds `target/package/Deskmage.app` and `Deskmage-<version>.dmg`.
 
 - **The app.** A menu-bar app (bundle ID `dev.deskmage.app`). Opened with no
-  arguments it starts the daemon. On first launch it asks macOS for the permissions it
-  is missing, then says where to turn them on. Its executable is also the CLI:
-  `Deskmage.app/Contents/MacOS/Deskmage doctor`.
+  arguments it starts the daemon. If a permission is missing, it shows a window that leads
+  to each switch in System Settings, and starts anew once they are on. Its executable is
+  also the CLI: `Deskmage.app/Contents/MacOS/Deskmage doctor`.
 - **Signing.** Without settings the build is signed ad-hoc: it runs on the Mac that
   built it, and Gatekeeper refuses it anywhere else.
   - Set `DEVELOPER_ID` and `NOTARY_PROFILE` to sign with Developer ID, notarize and

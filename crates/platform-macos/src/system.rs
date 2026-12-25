@@ -26,15 +26,12 @@ impl Permissions {
         Self::from_bits(ffi::permission_bits())
     }
 
-    /// Ask macOS for what is missing here among `wanted`: it prompts where
-    /// it can and lists the app under Privacy & Security. Returns what is
-    /// granted now (most grants need a relaunch to take effect).
-    pub fn request(wanted: &Permissions) -> Self {
-        let mask = u32::from(wanted.accessibility)
-            | u32::from(wanted.screen_recording) << 1
-            | u32::from(wanted.input_monitoring) << 2
-            | u32::from(wanted.post_events) << 3;
-        Self::from_bits(ffi::request_permissions(mask))
+    /// One bit each, in the order of the fields.
+    pub fn bits(&self) -> u32 {
+        u32::from(self.accessibility)
+            | u32::from(self.screen_recording) << 1
+            | u32::from(self.input_monitoring) << 2
+            | u32::from(self.post_events) << 3
     }
 
     fn from_bits(b: u32) -> Self {
@@ -77,6 +74,31 @@ impl Permissions {
     }
 }
 
+/// How [`ask_permissions`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asked {
+    /// All is granted, and the app was started anew: this process can end.
+    Restarted,
+    /// All is granted. A process notices only once it is started again.
+    Granted,
+    /// The user quit.
+    Declined,
+}
+
+/// Ask the user for the permissions in `wanted`, in a window that leads to
+/// the switch of each in System Settings and ticks it off once it is on.
+/// Must be called on the main thread, before the overlay runs.
+pub fn ask_permissions(wanted: &Permissions) -> PlatformResult<Asked> {
+    match ffi::ask_permissions(wanted.bits()) {
+        1 => Ok(Asked::Restarted),
+        2 => Ok(Asked::Granted),
+        0 => Ok(Asked::Declined),
+        _ => Err(PlatformError::Backend(
+            "the window that asks for permissions must open on the main thread".into(),
+        )),
+    }
+}
+
 /// Active displays, the main display first (its origin is the global
 /// origin; other displays are placed relative to it).
 pub fn displays() -> PlatformResult<Vec<DisplayInfo>> {
@@ -110,13 +132,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn alerts_open_only_on_the_main_thread() {
+    fn windows_open_only_on_the_main_thread() {
         // Off the main thread the bridge refuses before touching AppKit, so
         // this shows nothing.
         let shown = std::thread::spawn(|| alert("deskmage test", "never shown"))
             .join()
             .unwrap();
         assert!(!shown);
+        let all = Permissions::from_bits(0b1111);
+        let asked = std::thread::spawn(move || ask_permissions(&all))
+            .join()
+            .unwrap();
+        assert!(asked.is_err(), "{asked:?}");
+    }
+
+    #[test]
+    fn permissions_keep_their_bits() {
+        for b in 0..16 {
+            assert_eq!(Permissions::from_bits(b).bits(), b);
+        }
+        assert_eq!(Permissions::from_bits(1).missing().len(), 3);
     }
 
     #[test]

@@ -64,20 +64,19 @@ You need Rust 1.94.1 or later, a C compiler, and on a Mac the Swift 6.3 toolchai
 
 ## Use it
 
-First get a model that runs on your computer, or [choose another brain](#choose-the-brain):
-
-```sh
-deskmage models pull      # 3.4 GB; it asks first
-```
-
-**On a Mac,** open Deskmage and press ⌃⌥Space anywhere. Type what you want, or hold the keys
-and say it: your Mac turns it into text by itself, and no audio leaves it.
+**On a Mac,** open Deskmage. It shows which three permissions it needs, and starts once you
+have turned them on. Then press ⌃⌥Space anywhere and type what you want, or hold the keys and
+say it: your Mac turns it into text by itself, and no audio leaves it. When a request needs a
+model, Deskmage offers to download ours (3.4 GB).
 
 **On any system,** ask in the terminal:
 
 ```sh
+deskmage models pull      # our local model, 3.4 GB; it asks first
 deskmage task "add Anna Silva to my contacts, her number is 555 0142"
 ```
+
+You can also [choose another brain](#choose-the-brain).
 
 Deskmage names each step as it does it, and asks when something is missing.
 

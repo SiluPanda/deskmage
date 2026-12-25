@@ -100,3 +100,6 @@ case ":$PATH:" in
 esac
 say "try it, with no key and no permission: $RUN demo"
 say "get the model that runs on this computer (3.4 GB, it asks first): $RUN models pull"
+if [ "$OS" = Darwin ]; then
+	say "start it, then press Control-Option-Space anywhere to ask: open \"$APPS/Deskmage.app\""
+fi

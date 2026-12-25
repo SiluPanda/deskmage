@@ -6,10 +6,10 @@ All notable changes to `deskmage` are documented in this file.
 
 **In short**
 
-- **A model of our own that runs on your computer.** `deskmage models pull` gets Google's
-  Gemma 4 E2B (3.35 GB) and `deskmage-e2b`, a small file with what we taught it: to read a
-  screen's outline and write the next steps. In real apps it got 25 of 30 everyday requests right
-  on Linux, and 11 of 11 on macOS 26:
+- **A model of our own that runs on your computer.** `deskmage models pull`, or a "yes" in the
+  Mac's command bar, gets Google's Gemma 4 E2B (3.35 GB) and `deskmage-e2b`, a small file with
+  what we taught it: to read a screen's outline and write the next steps. In real apps it got 25 of
+  30 everyday requests right on Linux, and 11 of 11 on macOS 26:
   [which ones](https://github.com/SiluPanda/deskmage/blob/main/docs/MODEL.md#how-well-it-works).
 - **Ask in your own words**, in the command bar or with `deskmage task`. On a Mac you can
   hold ⌃⌥Space and say it.
@@ -148,6 +148,15 @@ All notable changes to `deskmage` are documented in this file.
 
 **macOS**
 
+- The app asks for its permissions in a window. Each has a button that leads to its switch in
+  System Settings and is ticked off once it is on, and then Deskmage starts by itself. Before, it
+  said that it "could not start", and had to be opened again.
+- The command bar offers to download the model when a request needs one. Nothing is downloaded
+  before you type "yes", you can ask for other things meanwhile, and Esc twice stops it.
+- Deskmage says that it is ready, and how to ask. Opening it again while it runs shows the command
+  bar. Before, neither showed anything.
+- The command bar and the approval card can be read in light mode. Their letters were white on
+  light grey.
 - Pages in Chrome and in Electron apps such as VS Code and Slack can be read and used without
   DevTools, and the page's address is known, so sites that send messages or handle money are
   recognized there too.

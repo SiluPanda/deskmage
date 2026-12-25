@@ -124,6 +124,8 @@ private func point(_ v: Any?) -> CGPoint? {
 
 private let accent = NSColor(calibratedRed: 0.25, green: 0.55, blue: 1.0, alpha: 1)
 private let danger = NSColor(calibratedRed: 1.0, green: 0.42, blue: 0.2, alpha: 1)
+/// The panels' text is white: they stay dark when the system's look is light.
+@MainActor private let dark = NSAppearance(named: .darkAqua)
 
 // MARK: - Canvas (one per screen)
 
@@ -414,6 +416,7 @@ final class KeyablePanel: NSPanel {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
+        panel.appearance = dark
         let fx = NSVisualEffectView(frame: NSRect(origin: .zero, size: Self.size))
         fx.material = .hudWindow
         fx.blendingMode = .behindWindow
@@ -702,6 +705,7 @@ final class KeyablePanel: NSPanel {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
+        panel.appearance = dark
         let fx = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
         fx.material = .hudWindow
         fx.state = .active
@@ -860,7 +864,7 @@ final class KeyablePanel: NSPanel {
 
 // MARK: - The overlay
 
-@MainActor final class Overlay: NSObject {
+@MainActor final class Overlay: NSObject, NSApplicationDelegate {
     static var shared: Overlay?
 
     let flags: UInt32
@@ -895,8 +899,18 @@ final class KeyablePanel: NSPanel {
         }
         registrations.with { $0 += 1 }
         if flags & 1 != 0 { status = StatusMenu(bar: bar) }
-        if flags & 2 != 0 { registerHotKey() }
+        if flags & 2 != 0 {
+            registerHotKey()
+            NSApp.delegate = self
+        }
         notify(.ready)
+    }
+
+    /// Opening the app while it runs opens the command bar: it has no
+    /// window to come back to.
+    func applicationShouldHandleReopen(_ app: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        if !bar.isShown { bar.show() }
+        return false
     }
 
     func buildCanvases() {

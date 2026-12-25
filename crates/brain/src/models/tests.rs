@@ -163,6 +163,7 @@ async fn a_download_goes_on_where_the_connection_broke() {
     );
     assert_eq!(parts_left(dir.path()).len(), 1);
     assert!(store.partly(&m) && !store.installed(&m));
+    assert_eq!(store.left(&m), all as u64 - 500_000);
 
     // The next pull goes on from there. A server that sends something else
     // is not believed.
@@ -174,6 +175,7 @@ async fn a_download_goes_on_where_the_connection_broke() {
     assert_eq!(r.unwrap(), ["model.gguf"]);
     assert_eq!(std::fs::read(store.path(&m, &m.files[0])).unwrap(), real);
     assert!(store.ready(&m).is_ok() && !store.partly(&m));
+    assert_eq!(store.left(&m), 0);
     assert!(parts_left(dir.path()).is_empty());
 
     // A server that knows no ranges sends all of it: that is all there is

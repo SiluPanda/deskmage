@@ -28,6 +28,15 @@ fn replayed(report: &TaskReport) -> bool {
     report.playbook.is_some() && report.turns.is_empty()
 }
 
+/// Whether nothing was tried, as nothing but a planner could have.
+pub fn lacked_a_planner(report: &TaskReport) -> bool {
+    report.playbook.is_none()
+        && matches!(
+            report.outcome,
+            TaskOutcome::GaveUp { .. } | TaskOutcome::Stuck { .. } | TaskOutcome::Failed { .. }
+        )
+}
+
 /// How the task ended. `no_planner` is why there was none, if so.
 pub fn ending(report: &TaskReport, no_planner: Option<&str>) -> String {
     match &report.outcome {
@@ -47,8 +56,8 @@ pub fn ending(report: &TaskReport, no_planner: Option<&str>) -> String {
         TaskOutcome::GaveUp { reason }
         | TaskOutcome::Stuck { reason }
         | TaskOutcome::Failed { error: reason } => match no_planner {
-            // Nothing was tried: say what is missing.
-            Some(why) if report.playbook.is_none() => why.to_string(),
+            // Say what is missing.
+            Some(why) if lacked_a_planner(report) => why.to_string(),
             _ => reason.clone(),
         },
     }

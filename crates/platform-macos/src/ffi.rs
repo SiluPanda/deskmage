@@ -36,7 +36,7 @@ type AudioOutputCallback = extern "C" fn(*mut c_void, *mut f32, i32, u64) -> i32
 unsafe extern "C" {
     fn od_free(p: *mut c_void);
     fn od_permissions() -> u32;
-    fn od_request_permissions(mask: u32) -> u32;
+    fn od_ask_permissions(wanted: u32) -> i32;
     fn od_alert(title: *const c_char, text: *const c_char) -> bool;
     fn od_displays(out: *mut f64, capacity: i32) -> i32;
 
@@ -196,9 +196,12 @@ pub(crate) fn permission_bits() -> u32 {
     unsafe { od_permissions() }
 }
 
-pub(crate) fn request_permissions(mask: u32) -> u32 {
-    // SAFETY: scalar argument; calls TCC request functions.
-    unsafe { od_request_permissions(mask) }
+/// Ask for permissions in a window, until they are granted or the user
+/// quits (the codes are `od_ask_permissions`'s; -1 off the main thread).
+pub(crate) fn ask_permissions(wanted: u32) -> i32 {
+    // SAFETY: scalar argument. It checks that it is on the main thread
+    // before it touches AppKit.
+    unsafe { od_ask_permissions(wanted) }
 }
 
 /// False off the main thread (or if a string holds a NUL).

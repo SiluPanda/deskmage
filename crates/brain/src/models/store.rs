@@ -698,6 +698,20 @@ impl ModelStore {
             })
     }
 
+    /// How much of the model is still to come. What there is of an
+    /// unfinished download counts as here.
+    pub fn left(&self, m: &CatalogModel) -> u64 {
+        let folder = self.model_dir(m);
+        m.files
+            .iter()
+            .filter(|f| self.state(m, f) != FileState::Present)
+            .map(|f| {
+                let part = part(&folder, f.name(), f.sha256);
+                f.size.saturating_sub(have(&part))
+            })
+            .sum()
+    }
+
     fn read_seen(&self, m: &CatalogModel) -> BTreeMap<String, Seen> {
         std::fs::read(self.model_dir(m).join(SEEN))
             .ok()
@@ -717,11 +731,8 @@ impl ModelStore {
 }
 
 impl Pinned<'_> {
-    /// Where it is in `folder` until all of it is there. Its hash is in the
-    /// name, so that part of another file is never taken for part of it.
     fn part(&self, folder: &Path) -> PathBuf {
-        let hash = self.sha256.get(..12).unwrap_or(self.sha256);
-        folder.join(format!("{}.{hash}.part", self.name))
+        part(folder, self.name, self.sha256)
     }
 
     fn mismatch(&self, size: u64, got: String) -> StoreError {
@@ -733,6 +744,13 @@ impl Pinned<'_> {
             got,
         }
     }
+}
+
+/// Where a file is in `folder` until all of it is there. Its hash is in the
+/// name, so that part of another file is never taken for part of it.
+fn part(folder: &Path, name: &str, sha256: &str) -> PathBuf {
+    let hash = sha256.get(..12).unwrap_or(sha256);
+    folder.join(format!("{name}.{hash}.part"))
 }
 
 /// The unfinished downloads of files called `name` in `folder`.

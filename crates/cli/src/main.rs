@@ -57,6 +57,11 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// What macOS allows this program now, as bits: for the window in which
+    /// the app asks for its permissions.
+    #[cfg(target_os = "macos")]
+    #[command(hide = true)]
+    Permissions,
     /// Validate a batch or planner output (file, or stdin) without running it.
     Check {
         file: Option<PathBuf>,
@@ -677,7 +682,7 @@ struct NativeArgs {
     /// app only").
     #[arg(long, value_name = "PID")]
     scope_pid: Option<i32>,
-    /// Behave as Deskmage.app: ask macOS for missing permissions.
+    /// Behave as Deskmage.app: ask for missing permissions in a window.
     #[arg(long, hide = true)]
     app: bool,
 }
@@ -712,7 +717,7 @@ fn native_options(
         }),
         scope_pid: a.scope_pid,
         shell,
-        ask: a.app,
+        app: a.app,
         tools: parts.tools,
         grounder: parts.grounder,
         decisions: parts.decisions,
@@ -894,6 +899,11 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             } else {
                 print!("{}", doctor::render(&r));
             }
+        }
+        #[cfg(target_os = "macos")]
+        Cmd::Permissions => {
+            use deskmage_platform_macos::system::Permissions;
+            println!("{}", Permissions::current().bits());
         }
         Cmd::Check { file, mode } => {
             let mode = mode.as_deref().map(parse_mode).transpose()?;
@@ -1424,6 +1434,10 @@ fn native_daemon(
     opts: deskmage_cli::native::NativeOptions,
 ) -> Result<(), String> {
     use deskmage_cli::native::{self, Native};
+    #[cfg(target_os = "macos")]
+    if opts.app && !native::may_run(&opts)? {
+        return Ok(());
+    }
     let path = socket.unwrap_or_else(daemon::default_socket_path);
     native::run(
         opts,

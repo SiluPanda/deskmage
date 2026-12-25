@@ -44,8 +44,13 @@ On macOS, `deskmage daemon` needs three permissions:
 - Input Monitoring, for the kill switch. The daemon does not run without it.
 - Screen Recording. `--no-capture` runs without it, minus frame-diff waits.
 
-macOS grants these to the app that starts deskmage, such as your terminal. Linux and
-Windows have no such grants:
+macOS grants these to the app that starts deskmage, such as your terminal. The Deskmage app
+asks for them in a window: each has a button that leads to its switch in System Settings, and
+Deskmage starts by itself once all three are on. macOS 15 and later then ask whether Deskmage may
+"bypass the system private window picker". That is how it sees the screen without asking you to
+choose a window each time: click Allow.
+
+Linux and Windows have no such grants:
 
 - On Wayland, the desktop asks once a session, and the kill switch reads the keyboard
   only with membership of the `input` group.
@@ -163,10 +168,17 @@ screen.
 If something is missing, `deskmage task` asks in the terminal and goes on with your
 answer.
 
-The command bar (⌃⌥Space) takes requests too, typed or spoken. An instant command runs at
-once. Otherwise a playbook that matches is replayed, and if there is none, the planner of
-`deskmage daemon --planner …` works it out: the local model, if you have one. The bar says
+On a Mac, the command bar (⌃⌥Space) takes requests too, typed or spoken. An instant command
+runs at once. Otherwise a playbook that matches is replayed, and if there is none, the planner
+of `deskmage daemon --planner …` works it out: the local model, if you have one. The bar says
 what it is doing at each step, and what you type next is the answer when it asks.
+
+- **No model yet?** The bar offers to download ours. Type "yes" to get it. You can go on asking
+  for other things meanwhile, and Esc twice stops the download; what has come is kept. Once the
+  model is there, the bar asks whether to do your request now.
+- **Other ways in.** Choose Command Bar in the menu bar, or open Deskmage again. With several
+  keyboard layouts, macOS may use ⌃⌥Space itself to change between them (System Settings ›
+  Keyboard › Keyboard Shortcuts › Input Sources).
 
 ## Muscle memory
 
@@ -212,18 +224,17 @@ deskmage models pull deixis-0.8b     # 740 MB; asks first
 deskmage daemon --grounder deixis-0.8b
 ```
 
-- **Downloaded only when you ask.** `deskmage models pull` downloads a model only after
-  you agree. It checks every file against the size and SHA-256 pinned in the catalog,
-  and keeps nothing that does not match. A download that breaks goes on where it
-  stopped. Files go to `~/Library/Application Support/Deskmage/models`
-  (`$DESKMAGE_MODELS` overrides it).
+- **Downloaded only after your yes,** to `deskmage models pull` or in the command bar. Every
+  file is checked against the size and SHA-256 pinned in the catalog, and nothing is kept
+  that does not match. A download that breaks goes on where it stopped. Files go to
+  `~/Library/Application Support/Deskmage/models` (`$DESKMAGE_MODELS` overrides it).
 - **With what runs it.** On a Mac with Apple silicon, on Linux and on Windows, the first
   model brings llama.cpp's own build of `llama-server` (18 to 31 MB), pinned the same way
   and kept in the models' folder. If you have `llama-server` already, that one is used. On
   Windows it needs Microsoft's C++ runtime, which most PCs have. If yours does not, deskmage
   says how to get it.
-- **Sessions never download.** A session starts only with a model that is already on
-  disk and checked.
+- **Sessions never download by themselves.** A session starts only with a model that is
+  already on disk and checked.
 - **On this machine.** `llama-server` runs for the session on a loopback port, answers
   only to a key made up for that run, and stops with it.
 - **Your own server.** `--grounder-url` points at a vision server you already run. One
