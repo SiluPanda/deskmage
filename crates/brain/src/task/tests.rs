@@ -585,38 +585,29 @@ fn a_file_that_was_to_be_saved_is_saved() {
         failed,
         idle: false,
     };
-    let on = |label: &str| Target {
-        label: Some(label.into()),
-        ..Target::default()
-    };
     let key = |combo: &str| Action::Key {
         combo: combo.parse().unwrap(),
         target: None,
     };
-    let press = |label: &str| Action::Press { target: on(label) };
-    let bergen = || {
-        let value = "Bergen".into();
-        let target = on("Replace");
-        step(Action::SetValue { target, value }, None)
+    let press = |label: &str| Action::Press {
+        target: Target::label(label),
     };
-    let way = |request: &str, did: &[Did]| match not_saved(request, did) {
-        None => None,
-        Some(Judged::Again { text, advice }) => {
-            let advice = advice.unwrap();
-            assert!(text.ends_with(&format!(" {advice}\n")), "{text}");
-            Some(advice)
-        }
-        Some(_) => panic!("{request}"),
+    let changed = || {
+        let set = Action::SetValue {
+            target: Target::label("Replace"),
+            value: "Bergen".into(),
+        };
+        vec![step(set, None), step(press("Replace All"), None)]
     };
-    let keys = if cfg!(target_os = "macos") {
-        "cmd+s"
-    } else {
-        "ctrl+s"
+    let shows = |elements: Vec<(Role, &str)>| {
+        let mut s = snapshot("Trip ideas.txt");
+        s.elements = elements.into_iter().map(|(r, l)| element(r, l)).collect();
+        s
     };
-    let told = Some(format!("Save it with {keys}."));
+    let text = shows(vec![(Role::TextArea, ""), (Role::Button, "Replace All")]);
     let oslo = "in Trip ideas.txt, change Oslo to Bergen and save it";
-    let changed = || vec![bergen(), step(press("Replace All"), None)];
-    assert_eq!(way(oslo, &changed()), told);
+    let keys = || Some(key(if OS == "macOS" { "cmd+s" } else { "ctrl+s" }));
+    assert_eq!(not_saved(oslo, &changed(), Some(&text)), keys());
     for request in [
         "write a note, then save the file.",
         "add butter to the list and save",
@@ -624,9 +615,13 @@ fn a_file_that_was_to_be_saved_is_saved() {
         "write a poem and save it as poem.txt",
         "Save this as a draft",
     ] {
-        assert_eq!(way(request, &changed()), told, "{request}");
+        assert_eq!(
+            not_saved(request, &changed(), Some(&text)),
+            keys(),
+            "{request}"
+        );
     }
-    // It is not told to save something else, nor what was not written.
+    // Nothing else is saved, nor what was not written.
     for request in [
         "change Oslo to Bergen",
         "make an event called Save the Date",
@@ -634,22 +629,60 @@ fn a_file_that_was_to_be_saved_is_saved() {
         "and save Anna's number in my contacts",
         "find a way to save it",
     ] {
-        assert_eq!(way(request, &changed()), None, "{request}");
+        assert_eq!(
+            not_saved(request, &changed(), Some(&text)),
+            None,
+            "{request}"
+        );
     }
-    assert_eq!(way(oslo, &[step(press("Oslo"), None)]), None);
+    let only = [step(press("Oslo"), None)];
+    assert_eq!(not_saved(oslo, &only, Some(&text)), None);
 
-    let and = |last: Did| changed().into_iter().chain([last]).collect::<Vec<_>>();
-    let gone = StepError::Disabled;
-    assert_eq!(way(oslo, &and(step(key("ctrl+z"), None))), told);
-    assert_eq!(way(oslo, &and(step(key("ctrl+s"), Some(gone)))), told);
+    let and = |last: Action, failed: Option<StepError>| {
+        let last = step(last, failed);
+        changed().into_iter().chain([last]).collect::<Vec<_>>()
+    };
+    let failed = and(key("ctrl+s"), Some(StepError::Disabled));
+    for did in [and(key("ctrl+z"), None), failed] {
+        assert_eq!(not_saved(oslo, &did, Some(&text)), keys());
+    }
     for saved in [
         key("ctrl+s"),
         key("cmd+shift+s"),
         press("Save"),
         press("Save As…"),
     ] {
-        assert_eq!(way(oslo, &and(step(saved, None))), None);
+        assert_eq!(not_saved(oslo, &and(saved, None), Some(&text)), None);
     }
-    // Told once: it may have been saved in a way that no step tells.
-    assert_eq!(way(oslo, &and(Did::NotDone)), None);
+
+    // With its button, if there is one. In a browser the keys save the page.
+    let form = shows(vec![(Role::WebArea, "Notes"), (Role::Button, "Save")]);
+    let button = Target {
+        role: Some("button".into()),
+        ..Target::label("Save")
+    };
+    let button = Action::Press { target: button };
+    assert_eq!(
+        not_saved(oslo, &changed(), Some(&form)),
+        Some(button.clone())
+    );
+    let two = shows(vec![(Role::Button, "Save"), (Role::Button, "Save")]);
+    assert_eq!(not_saved(oslo, &changed(), Some(&two)), keys());
+    let mut grey = shows(vec![(Role::Button, "Save")]);
+    grey.elements[0].enabled = false;
+    assert_eq!(not_saved(oslo, &changed(), Some(&grey)), keys());
+    let page = shows(vec![(Role::WebArea, "Notes")]);
+    assert_eq!(not_saved(oslo, &changed(), Some(&page)), None);
+    // In a terminal they stop the output.
+    let mut terminal = text.clone();
+    terminal.apps[0].1.bundle_id = Some("org.gnome.Terminal".into());
+    assert_eq!(not_saved(oslo, &changed(), Some(&terminal)), None);
+    assert_eq!(not_saved(oslo, &changed(), None), None);
+
+    let told = "The task says to save, and nothing was saved yet. Save it with ";
+    assert_eq!(told_to_save(&key("ctrl+s")), format!("{told}ctrl+s.\n"));
+    // That the screen stays the same then is no sign that it did nothing.
+    assert!(!changes_screen(&[key("ctrl+s")]));
+    assert!(changes_screen(&[key("ctrl+z"), key("ctrl+s")]));
+    assert_eq!(told_to_save(&button), format!("{told}“Save”.\n"));
 }

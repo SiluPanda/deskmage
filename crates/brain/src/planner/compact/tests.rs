@@ -172,6 +172,7 @@ fn the_prompt_is_the_one_the_model_was_trained_on() {
                     elements,
                 })
             }),
+            next: None,
         };
         let text = user_text(&view, c["os"].as_str().unwrap());
         assert_eq!(text, c["text"].as_str().unwrap(), "{}", c["name"]);

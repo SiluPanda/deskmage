@@ -130,6 +130,8 @@ pub struct TaskView {
     pub hint: Option<String>,
     /// The screen now.
     pub screen: Option<Arc<Snapshot>>,
+    /// The next step, if that is known without a model.
+    pub next: Option<Action>,
 }
 
 /// One thing that happened in a task.

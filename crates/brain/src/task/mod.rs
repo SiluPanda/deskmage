@@ -730,6 +730,10 @@ impl<'a> Task<'a> {
         // The same, as data (see [`TaskView`]).
         let mut did: Vec<Did> = Vec::new();
         let mut hint: Option<String> = None;
+        // The next step, where no model is needed for it, and whether that
+        // was to save.
+        let mut next: Option<Action> = None;
+        let mut saving = false;
         // The last plan, and how often in a row it came to nothing.
         let mut last_plan: Vec<String> = Vec::new();
         let mut same = 0u32;
@@ -816,6 +820,7 @@ impl<'a> Task<'a> {
                         the_days(&request_now, today.as_deref(), shown.as_deref()),
                     ),
                     screen: shown.clone(),
+                    next: next.take(),
                 }),
             };
             self.tell(Progress::Planning { turn });
@@ -957,21 +962,24 @@ impl<'a> Task<'a> {
                 match words {
                     Said::Question(q) => return TaskOutcome::NeedsUser { question: q },
                     Said::Done(summary) => {
-                        let judged = match not_saved(request, &did) {
-                            Some(way) => way,
-                            None => {
-                                self.judge_done(
-                                    request,
-                                    &summary,
-                                    shown.as_deref(),
-                                    &attempts,
-                                    &mut esc,
-                                    report,
-                                )
-                                .await
-                            }
-                        };
-                        match judged {
+                        if !saving && let Some(step) = not_saved(request, &did, shown.as_deref()) {
+                            saving = true;
+                            pending.push_str(&told_to_save(&step));
+                            next = Some(step);
+                            screen = now;
+                            continue;
+                        }
+                        match self
+                            .judge_done(
+                                request,
+                                &summary,
+                                shown.as_deref(),
+                                &attempts,
+                                &mut esc,
+                                report,
+                            )
+                            .await
+                        {
                             Judged::Done => {
                                 report.saved = self.save(
                                     recorder,
@@ -1176,10 +1184,13 @@ impl<'a> Task<'a> {
             if completed
                 && let Some(summary) = said.as_ref().and_then(|(text, _)| claims_done(text))
             {
-                let judged = match not_saved(request, &did) {
-                    Some(way) => way,
-                    None => {
-                        self.judge_done(
+                if !saving && let Some(step) = not_saved(request, &did, after.as_deref()) {
+                    saving = true;
+                    pending.push_str(&told_to_save(&step));
+                    next = Some(step);
+                } else {
+                    match self
+                        .judge_done(
                             request,
                             &summary,
                             shown.as_deref(),
@@ -1188,20 +1199,24 @@ impl<'a> Task<'a> {
                             report,
                         )
                         .await
+                    {
+                        Judged::Done => {
+                            report.saved = self.save(
+                                recorder,
+                                heal.as_ref(),
+                                clean,
+                                request,
+                                started.elapsed(),
+                            );
+                            return TaskOutcome::Done { summary };
+                        }
+                        Judged::Again { text, advice } => {
+                            pending.push_str(&text);
+                            did.push(Did::NotDone);
+                            hint = advice;
+                        }
+                        Judged::End(o) => return o,
                     }
-                };
-                match judged {
-                    Judged::Done => {
-                        report.saved =
-                            self.save(recorder, heal.as_ref(), clean, request, started.elapsed());
-                        return TaskOutcome::Done { summary };
-                    }
-                    Judged::Again { text, advice } => {
-                        pending.push_str(&text);
-                        did.push(Did::NotDone);
-                        hint = advice;
-                    }
-                    Judged::End(o) => return o,
                 }
             }
             screen = after;
@@ -2023,14 +2038,10 @@ fn way_out(actions: &[Action], screen: Option<&Snapshot>) -> Option<String> {
         .then(|| format!("Double-click “{}”.", truncate(&name.join(" "), 80)))
 }
 
-/// The answer to a "done" where the request says to save, something was
-/// written, and no step saved: "change Oslo to Bergen and save it" was said to
-/// be done with the change. Given once: there are ways to save that no step
-/// tells.
-fn not_saved(request: &str, did: &[Did]) -> Option<Judged> {
-    if matches!(did.last(), Some(Did::NotDone)) || !says_to_save(request) {
-        return None;
-    }
+/// How to save, if the request says to, something was written, and no step
+/// saved: "change Oslo to Bergen and save it" was said to be done with the
+/// change. Told to save, a small model began to change it all over again.
+fn not_saved(request: &str, did: &[Did], screen: Option<&Snapshot>) -> Option<Action> {
     let done = did.iter().filter_map(|d| match d {
         Did::Step {
             action,
@@ -2043,20 +2054,52 @@ fn not_saved(request: &str, did: &[Did]) -> Option<Judged> {
         let label = pressed(a).and_then(|t| t.label.as_deref());
         label.is_some_and(|l| l.trim().to_lowercase().starts_with(name))
     };
-    let saves = |a: &Action| match a {
-        Action::Key { combo, .. } => combo.key == Key::Char('s') && !combo.mods.is_empty(),
-        a => on(a, "save"),
-    };
     let wrote = done.clone().any(|a| words(a).is_some() || on(a, "replace"));
-    if !wrote || done.clone().any(saves) {
+    let saved = done.clone().any(|a| saves(a) || on(a, "save"));
+    if !says_to_save(request) || !wrote || saved {
         return None;
     }
-    let key = if OS == "macOS" { "cmd+s" } else { "ctrl+s" };
-    let way = format!("Save it with {key}.");
-    Some(Judged::Again {
-        text: format!("The task says to save, and nothing was saved yet. {way}\n"),
-        advice: Some(way),
+    // In a terminal the keys stop the output, and a window that cannot be
+    // read may be one.
+    let screen = screen.filter(|s| !s.apps.iter().any(|(_, a)| is_terminal(a)))?;
+    let elements = &screen.elements;
+    let mut buttons = elements.iter().filter(|e| {
+        e.role == Role::Button && e.enabled && e.label.trim().eq_ignore_ascii_case(SAVE)
+    });
+    if let (Some(save), None) = (buttons.next(), buttons.next()) {
+        let target = Target {
+            role: Some(save.role.as_str().into()),
+            ..Target::label(&save.label)
+        };
+        return Some(Action::Press { target });
+    }
+    // A browser saves the page with them.
+    if elements.iter().any(|e| e.role == Role::WebArea) {
+        return None;
+    }
+    let combo = if OS == "macOS" { "cmd+s" } else { "ctrl+s" };
+    let combo = combo.parse().ok()?;
+    Some(Action::Key {
+        combo,
+        target: None,
     })
+}
+
+const SAVE: &str = "Save";
+
+/// Whether `a` is the shortcut that saves.
+fn saves(a: &Action) -> bool {
+    matches!(a, Action::Key { combo, .. }
+        if combo.key == Key::Char('s') && !combo.mods.is_empty())
+}
+
+/// The same, for a planner that reads the conversation.
+fn told_to_save(step: &Action) -> String {
+    let way = match step {
+        Action::Key { combo, .. } => combo.to_string(),
+        _ => format!("“{SAVE}”"),
+    };
+    format!("The task says to save, and nothing was saved yet. Save it with {way}.\n")
 }
 
 /// Whether `request` ends with an order to save what was written: "and save
@@ -2252,9 +2295,10 @@ fn lost_press(ran: &[Action], before: &Snapshot, after: &Snapshot) -> Option<usi
     (same && !written.is_empty()).then_some(last)
 }
 
-/// Whether a batch was meant to change the screen.
+/// Whether a batch was meant to change the screen. Many apps show nothing
+/// when they save.
 fn changes_screen(actions: &[Action]) -> bool {
-    actions.iter().any(|a| {
+    actions.iter().filter(|a| !saves(a)).any(|a| {
         matches!(
             a,
             Action::Click { .. }

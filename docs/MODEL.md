@@ -47,6 +47,9 @@ Nor does it turn pages. If a small month shows December and you say "on March 14
 sees. Deskmage turns the month to March first, and names the grey days of the months around:
 `78 button "January 1"`.
 
+And it can forget to save. If you said "and save it", and it says that it is done but has not saved,
+Deskmage presses the "Save" button that it sees, or else Ctrl+S (⌘S on a Mac).
+
 ## How well it works
 
 Requests carried out to the end, on requests and screens it was not trained on:

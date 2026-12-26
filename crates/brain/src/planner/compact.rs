@@ -1347,7 +1347,8 @@ impl Planner for CompactPlanner {
             })?;
             let started = Instant::now();
             let model = self.inner.model().to_string();
-            if let Some(steps) = self.turn_on(view) {
+            let known = view.next.as_ref().map(json);
+            if let Some(steps) = known.or_else(|| self.turn_on(view)) {
                 return Ok(spawn_reply(
                     started,
                     http::Redact::default(),

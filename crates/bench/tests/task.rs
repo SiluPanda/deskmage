@@ -1045,21 +1045,17 @@ async fn a_turn_that_asks_no_model_is_extra() {
     }
 }
 
-/// It said that it was done, and the text was not saved.
+/// It said that it was done, and the text was not saved. What to do then
+/// needs no model.
 #[tokio::test(start_paused = true)]
-async fn a_small_model_is_told_to_save_what_was_to_be_saved() {
+async fn what_was_to_be_saved_is_saved_before_it_is_done() {
     let r = ready().await;
     let small = Arc::new(ScriptedPlanner::new("small", |req| {
         let text = last_user_text(req);
         let n = number_of(&text, "search_field \"Search\"").expect("a search field");
-        let saved = text.contains("\n- key ctrl+s") || text.contains("\n- key cmd+s");
-        Ok(match text.lines().find_map(|l| l.strip_prefix("Hint: ")) {
-            Some(hint) => format!(
-                "key {}",
-                hint.rsplit(' ').next().unwrap().trim_end_matches('.')
-            ),
-            None if saved || text.contains("\n- set") => "done Groceries is in it.".into(),
-            None => format!("set {n} \"Search\" = \"Groceries\""),
+        Ok(match text.contains("\n- set") {
+            false => format!("set {n} \"Search\" = \"Groceries\""),
+            true => "done Groceries is in it.".into(),
         })
     }));
     let planner = CompactPlanner::new(small.clone());
@@ -1072,11 +1068,18 @@ async fn a_small_model_is_told_to_save_what_was_to_be_saved() {
     let report = task.run("write Groceries there and save it").await;
     let summary = "Groceries is in it.".into();
     assert_eq!(report.outcome, TaskOutcome::Done { summary }, "{report:#?}");
-    // Written, "done", saved, done.
+    // Written, "done", (saved), done.
     let asked = small.requests();
-    assert_eq!(asked.len(), 4);
-    let told = last_user_text(&asked[2]);
-    assert!(told.contains("\n- done -> failed: "), "{told}");
+    assert_eq!(asked.len(), 3);
+    assert_eq!(report.turns.len(), 4);
+    let last = last_user_text(&asked[2]);
+    let keys = if cfg!(target_os = "macos") {
+        "cmd+s"
+    } else {
+        "ctrl+s"
+    };
+    let did = format!("= \"Groceries\"\n- key {keys}\n");
+    assert!(last.contains(&did), "{last}");
 }
 
 #[tokio::test(start_paused = true)]

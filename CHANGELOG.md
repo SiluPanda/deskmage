@@ -4,6 +4,9 @@ All notable changes to `deskmage` are documented in this file.
 
 ## [Unreleased]
 
+Fixes for macOS 27.3's new permissions, for GNOME's own apps on Ubuntu 26.04, and for the right day
+in a calendar.
+
 - **macOS 27.3** has a new way to give an app its permissions. The Mac app's permission window now
   shows what to click there, and notices if you allowed only some apps. Before, it led to a list
   without Deskmage and without a switch. We could not run it on 27.3 yet.
@@ -25,8 +28,8 @@ All notable changes to `deskmage` are documented in this file.
   December 2, and "March 14" became December 14.
 - The local model is told when the button that it pressed last did nothing. Before, it could say that
   something was saved while the form was still open.
-- "Change Oslo to Bergen and save it" is not done before it is saved. Before, the local model could
-  say so with the change still unsaved.
+- "Change Oslo to Bergen and save it" ends with the file saved. If the local model says that it is done
+  and has not saved, Deskmage does that itself. Before, the change stayed unsaved.
 - A task that goes round in circles stops after the second round. Before, it could add the same event
   to a calendar six times.
 - `deskmage demo | head` ends quietly. It looked like a crash before.
