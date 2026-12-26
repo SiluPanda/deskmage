@@ -213,8 +213,18 @@ keyboard and a mouse of its own, which play the user:
 - With a message of the desktop over a button, the click is refused. Once it is gone, it lands.
 - A file dragged into a folder, a menu opened with the right button, and dialogs of GTK 4 apps.
 
-With GNOME 46 and GNOME 50 on virtual screens, places were compared with what the apps
-themselves draw, or with what a page felt when it was clicked:
+With GNOME 46 as Ubuntu 24.04 has it, and GNOME 50 as Ubuntu 26.04 has it, on virtual screens:
+
+- Nine of GNOME's own apps opened by name, and four of them once more from behind the others.
+  Each was in front afterwards. (Up to 0.2.0, most of them opened without a window on 26.04.)
+- Firefox and Chrome by name, and web pages in both: with the browser closed, behind another
+  window and in front, and with the desktop's accessibility on and off.
+- The question whether to turn accessibility on, answered with yes, no, Enter and Ctrl-C.
+- "Mute" and "unmute" without PulseAudio's tools, and on 26.04 the installer without `curl`: Ubuntu's
+  desktop comes with neither.
+
+On the same two, places were compared with what the apps themselves draw, or with what a page felt
+when it was clicked:
 
 - 336 controls in eight of GNOME 46's own apps, and 147 in five of GNOME 50's: a click in the
   middle would hit each of them. Menus, and maximized and tiled windows, were tried too.
