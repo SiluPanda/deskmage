@@ -760,6 +760,9 @@ pub struct Engine {
     looked: AtomicBool,
     /// Text was put in a field since the last observation.
     typed: AtomicBool,
+    /// The app with a field that text went into, while the focus has not
+    /// moved since ([`PlatformAccessibility::reads_on_leaving`]).
+    unread: Mutex<Option<i32>>,
 }
 
 /// While it lives, observations list what fits a request in the closed menus
@@ -1155,6 +1158,7 @@ impl Engine {
             opener: Mutex::new(None),
             looked: AtomicBool::new(false),
             typed: AtomicBool::new(false),
+            unread: Mutex::new(None),
         })
     }
 
@@ -3333,6 +3337,13 @@ impl Engine {
     /// [`Self::perform`] for what may open a menu: a press, or what a click
     /// means.
     async fn press(&self, run: &Run, t: &Resolved, op: ElementOp) -> Result<(), StepError> {
+        // Where the button takes no focus, it is pressed all the same.
+        if op == ElementOp::Press
+            && self.leaves_a_field(run, t).await
+            && self.perform(t, ElementOp::Focus).await.is_ok()
+        {
+            *self.unread.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
         let arrives = self.knock(t);
         if !arrives.is_zero() {
             let by = Instant::now() + arrives;
@@ -4060,6 +4071,92 @@ impl Engine {
         }
     }
 
+    /// Before the field `t` is filled in: put the focus in it, where its app
+    /// may read it only when that comes or goes. Where it can't be put there,
+    /// the text goes in all the same.
+    async fn enter(
+        &self,
+        run: &mut Run,
+        index: usize,
+        action: &Action,
+        t: &Resolved,
+        judged: &mut Judged<'_>,
+    ) -> Result<(), StepEnd> {
+        let field = t.live.as_ref().is_some_and(|l| l.role == Role::TextField);
+        if !field || !self.reads_on_leaving(run, t).await {
+            return Ok(());
+        }
+        match self.focus_in(run, index, action, t, judged).await {
+            Err(StepEnd::Stop(BatchStatus::Failed { .. } | BatchStatus::Diverged { .. }))
+                if !run.again =>
+            {
+                Ok(())
+            }
+            r => r,
+        }
+    }
+
+    /// May the app of `t` read a field only when the focus comes or goes, and
+    /// may the focus go there? The window that gets it comes to the front,
+    /// where a step in the background leaves everything as it is.
+    async fn reads_on_leaving(&self, run: &Run, t: &Resolved) -> bool {
+        let (Some(handle), Some(b)) = (t.backend_handle(), self.backend(t.source)) else {
+            return false;
+        };
+        let app = t.live.as_ref().map(|l| &l.app);
+        matches!(b.reads_on_leaving(handle).await, Ok(true))
+            && (would_point(run) || matches!(app, Some(a) if self.is_in_front(a).await))
+    }
+
+    /// Is `t` a button, and may its app not have read yet what a field was
+    /// filled in with? A person's click on the button leaves the field.
+    async fn leaves_a_field(&self, run: &Run, t: &Resolved) -> bool {
+        let unread = *self.unread.lock().unwrap_or_else(|e| e.into_inner());
+        let button = t.live.as_ref().filter(|l| takes_the_focus(&l.role));
+        unread.is_some()
+            && button.is_some_and(|l| l.app.pid == unread)
+            && self.reads_on_leaving(run, t).await
+    }
+
+    /// Is the step a press on such a button, which gets the focus from the
+    /// pointer only? What lies over it is no reason not to press it.
+    async fn leaves_by_pointer(&self, run: &Run, action: &Action, t: &Resolved) -> bool {
+        if asks_for(action, run.mode, t) != Some(ElementOp::Press)
+            || !may_point(run, t)
+            || !self.leaves_a_field(run, t).await
+        {
+            return false;
+        }
+        let (Some(handle), Some(b)) = (t.backend_handle(), self.backend(t.source)) else {
+            return false;
+        };
+        matches!(b.offers(handle, &ElementOp::Focus).await, Ok(false))
+            && self.covered(run, t).await.refusal().is_none()
+    }
+
+    /// Keep in mind that text went into a field, until the focus moves.
+    fn keep_unread(
+        &self,
+        action: &Action,
+        mode: ExecMode,
+        target: Option<&Resolved>,
+        app: &AppContext,
+    ) {
+        use NamedKey::{Escape, Return, Tab};
+        let its = target.and_then(|t| t.live.as_ref()).map_or(app, |l| &l.app);
+        let now = match action {
+            Action::SetValue { .. } | Action::Type { .. } => its.pid,
+            Action::Key { combo, .. } if matches!(combo.key, Key::Named(Escape | Return | Tab)) => {
+                None
+            }
+            Action::Focus { .. } | Action::Drag { .. } => None,
+            // [`Self::press`] knows it of those that go without the pointer.
+            a if presses(a) && mode == ExecMode::Drive => None,
+            _ => return,
+        };
+        *self.unread.lock().unwrap_or_else(|e| e.into_inner()) = now;
+    }
+
     /// Click in the text field `t`, if it is what is there.
     async fn click_in(
         &self,
@@ -4321,6 +4418,9 @@ impl Engine {
                 self.take_the_mouse(run, index, target, judged).await?;
                 self.focus_in(run, index, action, t, judged).await?;
             }
+        }
+        if let (Action::SetValue { .. }, Some(t)) = (action, target) {
+            self.enter(run, index, action, t, judged).await?;
         }
         if let Action::Navigate { url } = action {
             return self.navigate(run, index, url).await;
@@ -4896,7 +4996,8 @@ impl Engine {
         // what is in the middle, which may be something else.
         if may_restart
             && let Some(t) = &target
-            && self.only_by_pointer(run, action, t).await
+            && (self.only_by_pointer(run, action, t).await
+                || self.leaves_by_pointer(run, action, t).await)
         {
             run.by_pointer = true;
             run.again = true;
@@ -5252,6 +5353,7 @@ impl Engine {
                     run.clicked = clicked_field(action, run.mode, target.as_ref());
                     run.opening = takes_a_moment(action, run.mode, target.as_ref());
                     self.keep_opener(action, run.mode, target.as_ref(), &app);
+                    self.keep_unread(action, run.mode, target.as_ref(), &app);
                     if matches!(action, Action::SetValue { .. } | Action::Type { .. }) {
                         self.typed.store(true, Ordering::SeqCst);
                     }
@@ -5715,6 +5817,15 @@ fn takes_a_moment(action: &Action, mode: ExecMode, t: Option<&Resolved>) -> bool
     );
     let field = role.is_some_and(Role::is_text_input);
     presses(action) && !field && (mode == ExecMode::Drive || !at_once)
+}
+
+/// What gets the focus from a person's click, which does no more to it than
+/// a press does.
+fn takes_the_focus(role: &Role) -> bool {
+    matches!(
+        role,
+        Role::Button | Role::CheckBox | Role::RadioButton | Role::Link
+    )
 }
 
 /// Is the action a press, or a click?
@@ -10706,6 +10817,280 @@ mod page_backend_tests {
                         .all(|p| matches!(p, Posted::Key { dest: d, .. } if *d == dest)),
                     "{mode:?}: {posted:?}"
                 );
+            }
+        }
+    }
+
+    /// The form for an event, as GNOME's Calendar has it: what is typed into
+    /// its date it reads when the focus comes to that field or leaves it, and
+    /// it saves what it has read.
+    #[derive(Clone, Copy, Default)]
+    struct Form {
+        /// Accessibility moves the focus (GTK 3, Qt), or only a click does
+        /// (GTK 4).
+        focuses: bool,
+        /// It is known to read so.
+        known: bool,
+        /// Its window is behind another app's.
+        behind: bool,
+        /// Something else lies here.
+        covered: Option<u64>,
+    }
+
+    /// The same on the screen.
+    struct OpenForm {
+        its: Form,
+        focus: Mutex<u64>,
+        date: Mutex<String>,
+        read: Mutex<String>,
+        saved: Mutex<Vec<String>>,
+        /// What was clicked, and which buttons were pressed without.
+        clicked: Mutex<Vec<u64>>,
+        pressed: Mutex<Vec<u64>>,
+        input: RecordingInput,
+    }
+
+    impl OpenForm {
+        const DATE: u64 = 3;
+        const SAVE: u64 = 4;
+
+        fn elements() -> Vec<RawElement> {
+            let mut all = vec![
+                el(1, Role::Window, "Calendar", None),
+                el(2, Role::TextField, "Title", Some(0)),
+                el(Self::DATE, Role::TextField, "Date", Some(0)),
+                el(Self::SAVE, Role::Button, "Save", Some(0)),
+                el(5, Role::Button, "Today", Some(0)),
+            ];
+            for (i, e) in all.iter_mut().enumerate() {
+                e.frame = Rect::new(10.0, 40.0 * i as f64, 100.0, 20.0);
+            }
+            all[0].frame = Rect::new(0.0, 0.0, 300.0, 300.0);
+            all
+        }
+
+        fn live(&self, h: u64) -> Option<LiveElement> {
+            let e = Self::elements().into_iter().find(|e| e.handle.0 == h)?;
+            Some(LiveElement {
+                role: e.role,
+                label: e.label,
+                value: (h == Self::DATE).then(|| self.date.lock().unwrap().clone()),
+                frame: e.frame,
+                placed: true,
+                enabled: true,
+                focused: *self.focus.lock().unwrap() == h,
+                secure: false,
+                parent_label: None,
+                autocomplete: None,
+                input_type: None,
+                identity: h,
+                handle: e.handle,
+                app: app("Calendar", 7),
+            })
+        }
+
+        fn at(at: Point) -> u64 {
+            let mut all = Self::elements().into_iter().skip(1);
+            all.find(|e| e.frame.contains(at)).map_or(1, |e| e.handle.0)
+        }
+
+        fn focus_on(&self, h: u64) {
+            let before = std::mem::replace(&mut *self.focus.lock().unwrap(), h);
+            if before != h && (before == Self::DATE || h == Self::DATE) {
+                *self.read.lock().unwrap() = self.date.lock().unwrap().clone();
+            }
+        }
+
+        fn does(&self, h: u64) {
+            if h == Self::SAVE {
+                let read = self.read.lock().unwrap().clone();
+                self.saved.lock().unwrap().push(read);
+            }
+        }
+
+        fn new(its: Form) -> (Arc<Self>, Arc<Engine>) {
+            let form = Arc::new(Self {
+                its,
+                focus: Mutex::new(2),
+                date: Mutex::new("12/26/26".into()),
+                read: Mutex::new("12/26/26".into()),
+                saved: Mutex::default(),
+                clicked: Mutex::default(),
+                pressed: Mutex::default(),
+                input: RecordingInput::default(),
+            });
+            let engine = Engine::new(EngineParts {
+                primary: form.clone(),
+                primary_source: ElementSource::Ax,
+                extra: Vec::new(),
+                input: form.clone(),
+                overlay: None,
+                audio: None,
+                capture: None,
+                tools: None,
+                grounder: None,
+                decisions: None,
+                gate: Arc::new(DenyAllGate),
+                firewall: Firewall::default(),
+                config: EngineConfig::default(),
+            });
+            (form, engine)
+        }
+    }
+
+    impl PlatformAccessibility for OpenForm {
+        fn name(&self) -> &'static str {
+            "form"
+        }
+        fn snapshot<'a>(&'a self, _: &'a ObserveScope) -> PlatformFuture<'a, Vec<RawSnapshot>> {
+            let form = RawSnapshot {
+                source: ElementSource::Ax,
+                app: app("Calendar", 7),
+                elements: Self::elements(),
+            };
+            Box::pin(async move { Ok(vec![form]) })
+        }
+        fn read_live(&self, h: NativeHandle) -> PlatformFuture<'_, LiveElement> {
+            Box::pin(async move { self.live(h.0).ok_or(PlatformError::ElementGone) })
+        }
+        fn perform(&self, h: NativeHandle, op: ElementOp) -> PlatformFuture<'_, ()> {
+            Box::pin(async move {
+                match op {
+                    ElementOp::Focus if self.its.focuses => self.focus_on(h.0),
+                    ElementOp::SetValue(v) if h.0 == Self::DATE => *self.date.lock().unwrap() = v,
+                    ElementOp::Press => {
+                        self.pressed.lock().unwrap().push(h.0);
+                        self.does(h.0);
+                    }
+                    _ => return Err(PlatformError::unsupported("it does not do that")),
+                }
+                Ok(())
+            })
+        }
+        fn offers<'a>(&'a self, _: NativeHandle, op: &'a ElementOp) -> PlatformFuture<'a, bool> {
+            Box::pin(async move { Ok(*op != ElementOp::Focus || self.its.focuses) })
+        }
+        fn reads_on_leaving(&self, _: NativeHandle) -> PlatformFuture<'_, bool> {
+            Box::pin(async { Ok(self.its.known) })
+        }
+        fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {
+            let on = *self.focus.lock().unwrap();
+            Box::pin(async move { Ok(self.live(on)) })
+        }
+        fn hit_test(&self, at: Point) -> PlatformFuture<'_, Option<LiveElement>> {
+            let there = Self::at(at);
+            let hit = self
+                .live(there)
+                .map(|l| match self.its.covered == Some(there) {
+                    true => LiveElement {
+                        app: app("Popup", 9),
+                        ..l
+                    },
+                    false => l,
+                });
+            Box::pin(async move { Ok(hit) })
+        }
+        fn frontmost(&self) -> PlatformFuture<'_, AppContext> {
+            let front = match self.its.behind {
+                true => app("Notes", 9),
+                false => app("Calendar", 7),
+            };
+            Box::pin(async move { Ok(front) })
+        }
+    }
+
+    impl PlatformInput for OpenForm {
+        fn post_key(&self, key: Key, down: bool, dest: KeyDest) -> PlatformResult<()> {
+            self.input.post_key(key, down, dest)
+        }
+        fn post_text(&self, text: &str, dest: KeyDest) -> PlatformResult<()> {
+            self.input.post_text(text, dest)
+        }
+        fn post_mouse(&self, ev: crate::platform::MouseEvent) -> PlatformResult<()> {
+            use crate::platform::MouseEventKind::{Down, Up};
+            let there = Self::at(ev.at);
+            match ev.kind {
+                Down(_) => {
+                    self.clicked.lock().unwrap().push(there);
+                    self.focus_on(there);
+                }
+                Up(_) => self.does(there),
+                _ => {}
+            }
+            self.input.post_mouse(ev)
+        }
+        fn post_scroll(&self, at: Point, dx: i32, dy: i32) -> PlatformResult<()> {
+            self.input.post_scroll(at, dx, dy)
+        }
+        fn cursor_position(&self) -> PlatformResult<Point> {
+            self.input.cursor_position()
+        }
+    }
+
+    /// A date that is filled in counts, and is not only shown: the focus goes
+    /// to the field, and leaves it before the button is pressed. In one plan
+    /// or in two.
+    #[tokio::test]
+    async fn a_field_is_left_as_a_person_leaves_it() {
+        use ExecMode::{Auto, Background, Drive};
+        const NEW: &str = "12/31/26";
+        const OLD: &str = "12/26/26";
+        // What the mouse clicks, what is pressed without it, and the day that
+        // is saved. "Today" (5) comes after it, when the field was left.
+        let focuses = |behind| Form {
+            focuses: true,
+            known: true,
+            behind,
+            ..Form::default()
+        };
+        let is_clicked = |covered| Form {
+            known: true,
+            covered,
+            ..Form::default()
+        };
+        for (its, mode, clicked, pressed, day) in [
+            (focuses(false), Auto, vec![], vec![4, 5], NEW),
+            (focuses(false), Background, vec![], vec![4, 5], NEW),
+            (is_clicked(None), Auto, vec![3, 4], vec![5], NEW),
+            (is_clicked(None), Drive, vec![3, 4], vec![5], NEW),
+            // The background takes no mouse, and no window to the front.
+            (is_clicked(None), Background, vec![], vec![4, 5], OLD),
+            (focuses(true), Background, vec![], vec![4, 5], OLD),
+            // What can't be clicked is done as ever.
+            (is_clicked(Some(4)), Auto, vec![3, 5], vec![4], OLD),
+            (is_clicked(Some(3)), Auto, vec![4], vec![5], OLD),
+            (Form::default(), Auto, vec![], vec![4, 5], OLD),
+        ] {
+            for plans in [1, 2] {
+                let (form, e) = OpenForm::new(its);
+                let press = |name| Action::Press {
+                    target: Target::label(name),
+                };
+                let fill = Action::SetValue {
+                    target: Target::label("Date"),
+                    value: NEW.into(),
+                };
+                e.observe().await.unwrap();
+                let mut batches = vec![vec![fill, press("Save"), press("Today")]];
+                if plans == 2 {
+                    let rest = batches[0].split_off(1);
+                    batches.push(rest);
+                }
+                let case = format!("{mode:?} {clicked:?} {pressed:?} {day} {plans}");
+                for actions in batches {
+                    let batch = Batch {
+                        id: None,
+                        mode,
+                        actions,
+                    };
+                    let res = e.run_batch(batch, None, None).await;
+                    assert!(res.is_completed(), "{case}: {res:?}");
+                }
+                assert_eq!(*form.saved.lock().unwrap(), [day], "{case}");
+                assert_eq!(*form.clicked.lock().unwrap(), clicked, "{case}");
+                assert_eq!(*form.pressed.lock().unwrap(), pressed, "{case}");
+                let moved = *form.focus.lock().unwrap() != 2;
+                assert_eq!(moved, day == NEW || !clicked.is_empty(), "{case}");
             }
         }
     }

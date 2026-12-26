@@ -252,6 +252,15 @@ pub trait PlatformAccessibility: Send + Sync {
         Box::pin(async { Ok(true) })
     }
 
+    /// Whether the element's app may read a field only when the focus comes
+    /// to it or leaves it, as GNOME's Calendar does with a date. Text that is
+    /// put in through accessibility does not move the focus, and neither does
+    /// a button that is pressed through it: the app would show the new text
+    /// and go on with the old one.
+    fn reads_on_leaving(&self, _handle: NativeHandle) -> PlatformFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
+
     /// Whether apps keep commands in menus that no window shows, for
     /// [`ObserveScope::menus`] to ask for. Pressed, they do their work and
     /// the menu stays closed; their frame is empty.

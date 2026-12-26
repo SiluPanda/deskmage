@@ -103,6 +103,11 @@ GTK 3 runs a dialog inside the accessibility action that opens it, and answers n
 the dialog is closed. So a button or menu item whose name ends in "…" is clicked there, in
 `auto` and `drive` mode. In `background` the step fails and says so.
 
+Some apps read a field only when the focus leaves it. GNOME's Calendar does so with a date, and
+GTK 3 and Qt apps can. So once a field was filled in, the button that is pressed next gets the
+focus first. In GTK 4 nobody but the user's keys and mouse can move the focus: there the button is
+clicked, in `auto` and `drive` mode.
+
 Password fields never leave capture, and their text is never read. GTK 4 calls only
 one of its three kinds a password field. For the others it hands out the text like any
 other: a field that draws dots, or whose label says password, counts as one too.
@@ -268,6 +273,9 @@ None of the following has run on a real Linux desktop yet:
   - GTK 4 does not say which button of a dialog Return presses. Its dialogs start with the
     focus on that button, which is judged then. With the focus in a text field, Return
     counts as a key like any other. GTK 3 and web pages do say.
+  - In `background` mode, a GTK 4 app that reads a field only when the focus leaves it keeps what
+    was there before: a new event in GNOME's Calendar lands on today's date. `deskmage task` works
+    in `auto` mode, where it lands on the right one.
   - There is no on-device text recognition. Aim verification uses accessibility and
     DevTools only.
   - The overlay's own pixels are in screenshots. (On macOS, capture excludes the

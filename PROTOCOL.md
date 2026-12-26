@@ -182,7 +182,7 @@ until a human re-arms the daemon.
 | mode | meaning |
 |---|---|
 | `background` | Semantic actions first (AXPress / AXSetValue / CDP). What offers none gets a click that only its own app receives (macOS). Never moves the user's pointer or steals focus. |
-| `auto` | Since 1.2. As `background`, step by step, and as `drive` only for the steps that an app offers no other way for: a drag, or a press on a control that takes only clicks, as files do in GTK 4. Such a step waits until the user's own mouse has been still for a moment. |
+| `auto` | Since 1.2. As `background`, step by step, and as `drive` only for the steps that an app offers no other way for: a drag, a press on a control that takes only clicks, as files do in GTK 4, or the press of a button once a field was filled in, where the app reads a field when the focus leaves it and nothing but a click moves the focus (GTK 4 again). Such a step waits until the user's own mouse has been still for a moment. |
 | `drive` | Full foreground control with the companion pointer. |
 | `guide` | Overlay annotations only. Input actions are rejected. |
 | `dry_run` | Resolve and classify every step, dispatch nothing. Steps report `would_run`. |

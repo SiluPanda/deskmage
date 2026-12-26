@@ -2305,6 +2305,43 @@ async fn what_is_selected_or_down_is_told_and_what_a_file_offers() {
     ax.perform(week, ElementOp::Press).await.unwrap();
 }
 
+/// GTK and Qt tell an app when the focus moves, and some read a field only
+/// then. In a GTK 4 app only a click moves it.
+#[tokio::test]
+async fn a_field_may_have_to_be_left_before_its_app_reads_it() {
+    for (toolkit, reads, focuses) in [
+        ("GTK 3", true, true),
+        ("GTK 4", true, false),
+        ("a page", false, true),
+    ] {
+        let desk = desktop();
+        {
+            let mut d = desk.lock().unwrap();
+            d.app(CALCULATOR, CALCULATOR_PID, "Calendar");
+            match toolkit {
+                "GTK 4" => d.gtk4.push(CALCULATOR.into()),
+                "a page" => d.chromium.push(CALCULATOR.into()),
+                _ => {}
+            }
+            let window = Node::new(role::FRAME, "Calendar").at(0, 0, 360, 400);
+            d.add(CALCULATOR, &p(1), ROOT_PATH, window);
+            let date = Node::new(role::ENTRY, "Date").at(20, 60, 200, 24);
+            let date = date.text("12/26/26").with(EDITABLE_TEXT);
+            d.add(CALCULATOR, &p(2), &p(1), date);
+        }
+        let (ax, _server) = backend(&desk, None);
+        let scope = ObserveScope {
+            pid: Some(CALCULATOR_PID as i32),
+            ..visible()
+        };
+        let date = find(&ax.snapshot(&scope).await.unwrap()[0], "Date").handle;
+        let read = ax.reads_on_leaving(date).await.unwrap();
+        assert_eq!(read, reads, "{toolkit}");
+        let offers = ax.offers(date, &ElementOp::Focus).await.unwrap();
+        assert_eq!(offers, focuses, "{toolkit}");
+    }
+}
+
 /// GTK 3 answers nothing while a dialog is open that a press through
 /// accessibility opened. A click opens it without that.
 #[tokio::test]

@@ -1664,6 +1664,7 @@ struct AppInfo {
     /// `None`: it has not said what it is made with.
     gtk4: Option<bool>,
     gtk3: bool,
+    qt: bool,
     chromium: bool,
 }
 
@@ -1795,6 +1796,7 @@ impl Inner {
             identity,
             gtk4: known.then_some(gtk >= Some(4)),
             gtk3: gtk == Some(3),
+            qt: toolkit.eq_ignore_ascii_case("qt"),
             chromium: toolkit == "Chromium",
         };
         // One that is starting is asked again.
@@ -2066,9 +2068,9 @@ impl Inner {
             gtk3: a.gtk3,
             chromium: a.chromium,
             in_window: gtk4 || self.shell.is_some(),
+            files: a.name == "org.gnome.Nautilus",
         })
     }
-            files: a.name == "org.gnome.Nautilus",
 
     /// The apps with a window, by the names the desktop has for them, the
     /// topmost first.
@@ -3437,8 +3439,27 @@ impl PlatformAccessibility for LinuxAccessibility {
             self.bus
                 .run(async move {
                     let conn = inner.conn().await?;
-                    let gtk3 = inner.app(&conn, &obj.bus).await.gtk3;
-                    inner.told(&obj.bus, offers(&conn, &obj, &op, gtk3).await)
+                    let a = inner.app(&conn, &obj.bus).await;
+                    // It has the call for it, and never does it.
+                    if op == ElementOp::Focus && a.gtk4 == Some(true) {
+                        return Ok(false);
+                    }
+                    inner.told(&obj.bus, offers(&conn, &obj, &op, a.gtk3).await)
+                })
+                .await
+        })
+    }
+
+    /// Apps made with GTK and Qt may: both tell them when the focus moves.
+    fn reads_on_leaving(&self, handle: NativeHandle) -> PlatformFuture<'_, bool> {
+        Box::pin(async move {
+            let obj = self.object(handle)?;
+            let inner = self.inner.clone();
+            self.bus
+                .run(async move {
+                    let conn = inner.conn().await?;
+                    let a = inner.app(&conn, &obj.bus).await;
+                    Ok(a.gtk3 || a.qt || a.gtk4 == Some(true))
                 })
                 .await
         })
