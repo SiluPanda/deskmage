@@ -2342,6 +2342,33 @@ async fn a_field_may_have_to_be_left_before_its_app_reads_it() {
     }
 }
 
+/// While a pop-over or a menu of GTK 4 is open, a click elsewhere only closes
+/// it. A button that is to be left to the pointer would not be pressed.
+#[tokio::test]
+async fn a_click_beside_an_open_popup_reaches_nothing() {
+    let (d, windows) = calculator();
+    let desk = d.shared();
+    for (height, open, reaches) in [
+        (418.0, true, false),
+        (30.0, true, true),
+        (418.0, false, true),
+    ] {
+        let mut windows = windows.clone();
+        for w in windows.iter_mut().filter(|w| w.popup) {
+            (w.frame.h, w.shown) = (height, open);
+        }
+        assert!(windows.iter().any(|w| w.popup));
+        let screen = Arc::new(Screen::with(windows));
+        let (ax, _server) = backend_on(&desk, None, Some(screen));
+        ax.snapshot(&visible()).await.unwrap();
+        let of = |n: u32| NativeHandle(ObjRef::new(CALCULATOR, p(n)).identity());
+        let seven = ax.reads_on_leaving(of(3)).await.unwrap();
+        assert_eq!(seven, reaches, "{height} {open}");
+        // An item of the menu itself.
+        assert!(ax.reads_on_leaving(of(8)).await.unwrap());
+    }
+}
+
 /// GTK 3 answers nothing while a dialog is open that a press through
 /// accessibility opened. A click opens it without that.
 #[tokio::test]

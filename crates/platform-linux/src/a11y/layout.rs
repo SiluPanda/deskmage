@@ -33,6 +33,10 @@ use crate::windows::{Place, Window, fits};
 /// `ATSPI_COMPONENT_LAYER_POPUP`.
 pub const LAYER_POPUP: u32 = 5;
 
+/// A popup that is no higher is a tooltip, which takes no click: it says a
+/// line or two.
+pub const TOOLTIP_HEIGHT: f64 = 60.0;
+
 /// The windows that an app's positions can be in.
 #[derive(Clone, Debug, Default)]
 pub struct Seen {

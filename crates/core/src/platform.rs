@@ -256,7 +256,8 @@ pub trait PlatformAccessibility: Send + Sync {
     /// to it or leaves it, as GNOME's Calendar does with a date. Text that is
     /// put in through accessibility does not move the focus, and neither does
     /// a button that is pressed through it: the app would show the new text
-    /// and go on with the old one.
+    /// and go on with the old one. No, also where a click on the element would
+    /// not move the focus, as it only closes a pop-over that is open elsewhere.
     fn reads_on_leaving(&self, _handle: NativeHandle) -> PlatformFuture<'_, bool> {
         Box::pin(async { Ok(false) })
     }

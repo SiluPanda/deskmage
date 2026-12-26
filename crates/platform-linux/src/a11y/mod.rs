@@ -2352,12 +2352,9 @@ impl Inner {
                 return (None, off);
             }
         }
-        let Ok(mut info) = read_node(conn, window, reads).await else {
+        let Ok(mut info) = self.window_now(conn, a, window, reads).await else {
             return (None, off);
         };
-        if self.shell.is_some() && is_silent(a, &info) && has_the_focus(conn, window).await {
-            info.states = info.states.with(state::ACTIVE);
-        }
         let page = match a.chromium {
             true => layout::page_in(conn, &up).await,
             false => None,
@@ -2412,6 +2409,48 @@ impl Inner {
             place,
         };
         (Some(inside), off)
+    }
+
+    /// A window of the app `a` as it is now.
+    async fn window_now(
+        &self,
+        conn: &Connection,
+        a: &AppInfo,
+        window: &ObjRef,
+        reads: Reads,
+    ) -> PlatformResult<NodeInfo> {
+        let mut info = read_node(conn, window, reads).await?;
+        if self.shell.is_some() && is_silent(a, &info) && has_the_focus(conn, window).await {
+            info.states = info.states.with(state::ACTIVE);
+        }
+        Ok(info)
+    }
+
+    /// Whether a click on `obj`, of a GTK 4 app, would do no more than close
+    /// what is open elsewhere in its window: a pop-over, or a menu.
+    async fn only_closes(&self, conn: &Connection, a: &AppInfo, obj: &ObjRef) -> bool {
+        let (Ok(reads), up) = (self.reads(a), up_to_window(conn, obj).await) else {
+            return false;
+        };
+        let Some((window, within)) = up.split_last() else {
+            return false;
+        };
+        let Ok(info) = self.window_now(conn, a, window, reads).await else {
+            return false;
+        };
+        let seen = self.seen(conn, a, Some(&info)).await;
+        let open =
+            |w: &Window| w.popup && w.shown && w.pid == a.pid && w.frame.h > layout::TOOLTIP_HEIGHT;
+        if !seen.is_some_and(|s| s.windows.iter().any(open)) {
+            return false;
+        }
+        // One that is in what is open gets its click.
+        for at in within {
+            if layout::is_popup(conn, at).await {
+                return false;
+            }
+        }
+        true
     }
 
     /// `obj` as it is now. It can be acted on by the handle it comes with,
@@ -3472,7 +3511,11 @@ impl PlatformAccessibility for LinuxAccessibility {
                 .run(async move {
                     let conn = inner.conn().await?;
                     let a = inner.app(&conn, &obj.bus).await;
-                    Ok(a.gtk3 || a.qt || a.gtk4 == Some(true))
+                    if a.gtk4 == Some(true) {
+                        // Only a click moves the focus there.
+                        return Ok(!inner.only_closes(&conn, &a, &obj).await);
+                    }
+                    Ok(a.gtk3 || a.qt)
                 })
                 .await
         })
