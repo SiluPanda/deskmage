@@ -25,6 +25,8 @@ All notable changes to `deskmage` are documented in this file.
   December 2, and "March 14" became December 14.
 - The local model is told when the button that it pressed last did nothing. Before, it could say that
   something was saved while the form was still open.
+- "Change Oslo to Bergen and save it" is not done before it is saved. Before, the local model could
+  say so with the change still unsaved.
 - A task that goes round in circles stops after the second round. Before, it could add the same event
   to a calendar six times.
 - `deskmage demo | head` ends quietly. It looked like a crash before.

@@ -1017,6 +1017,40 @@ async fn a_small_model_that_goes_round_in_circles_is_stopped() {
     assert_eq!(report.turns.last().unwrap().actions, 0);
 }
 
+/// It said that it was done, and the text was not saved.
+#[tokio::test(start_paused = true)]
+async fn a_small_model_is_told_to_save_what_was_to_be_saved() {
+    let r = ready().await;
+    let small = Arc::new(ScriptedPlanner::new("small", |req| {
+        let text = last_user_text(req);
+        let n = number_of(&text, "search_field \"Search\"").expect("a search field");
+        let saved = text.contains("\n- key ctrl+s") || text.contains("\n- key cmd+s");
+        Ok(match text.lines().find_map(|l| l.strip_prefix("Hint: ")) {
+            Some(hint) => format!(
+                "key {}",
+                hint.rsplit(' ').next().unwrap().trim_end_matches('.')
+            ),
+            None if saved || text.contains("\n- set") => "done Groceries is in it.".into(),
+            None => format!("set {n} \"Search\" = \"Groceries\""),
+        })
+    }));
+    let planner = CompactPlanner::new(small.clone());
+    let cfg = config();
+    let secrets = Args::new();
+    let task = Task {
+        planner: Some(&planner),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    let report = task.run("write Groceries there and save it").await;
+    let summary = "Groceries is in it.".into();
+    assert_eq!(report.outcome, TaskOutcome::Done { summary }, "{report:#?}");
+    // Written, "done", saved, done.
+    let asked = small.requests();
+    assert_eq!(asked.len(), 4);
+    let told = last_user_text(&asked[2]);
+    assert!(told.contains("\n- done -> failed: "), "{told}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_small_model_that_repeats_a_step_that_failed_is_stopped() {
     let r = ready().await;

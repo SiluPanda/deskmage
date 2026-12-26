@@ -576,3 +576,80 @@ fn the_same_steps_are_not_done_a_third_time() {
         assert!(!third_round(&did(steps), next), "{steps:?}");
     }
 }
+
+/// "change Oslo to Bergen and save it" was said to be done with the change.
+#[test]
+fn a_file_that_was_to_be_saved_is_saved() {
+    let step = |action: Action, failed: Option<StepError>| Did::Step {
+        action: Box::new(action),
+        failed,
+        idle: false,
+    };
+    let on = |label: &str| Target {
+        label: Some(label.into()),
+        ..Target::default()
+    };
+    let key = |combo: &str| Action::Key {
+        combo: combo.parse().unwrap(),
+        target: None,
+    };
+    let press = |label: &str| Action::Press { target: on(label) };
+    let bergen = || {
+        let value = "Bergen".into();
+        let target = on("Replace");
+        step(Action::SetValue { target, value }, None)
+    };
+    let way = |request: &str, did: &[Did]| match not_saved(request, did) {
+        None => None,
+        Some(Judged::Again { text, advice }) => {
+            let advice = advice.unwrap();
+            assert!(text.ends_with(&format!(" {advice}\n")), "{text}");
+            Some(advice)
+        }
+        Some(_) => panic!("{request}"),
+    };
+    let keys = if cfg!(target_os = "macos") {
+        "cmd+s"
+    } else {
+        "ctrl+s"
+    };
+    let told = Some(format!("Save it with {keys}."));
+    let oslo = "in Trip ideas.txt, change Oslo to Bergen and save it";
+    let changed = || vec![bergen(), step(press("Replace All"), None)];
+    assert_eq!(way(oslo, &changed()), told);
+    for request in [
+        "write a note, then save the file.",
+        "add butter to the list and save",
+        "Add butter, and save my changes",
+        "write a poem and save it as poem.txt",
+        "Save this as a draft",
+    ] {
+        assert_eq!(way(request, &changed()), told, "{request}");
+    }
+    // It is not told to save something else, nor what was not written.
+    for request in [
+        "change Oslo to Bergen",
+        "make an event called Save the Date",
+        "write a note: save the whales",
+        "and save Anna's number in my contacts",
+        "find a way to save it",
+    ] {
+        assert_eq!(way(request, &changed()), None, "{request}");
+    }
+    assert_eq!(way(oslo, &[step(press("Oslo"), None)]), None);
+
+    let and = |last: Did| changed().into_iter().chain([last]).collect::<Vec<_>>();
+    let gone = StepError::Disabled;
+    assert_eq!(way(oslo, &and(step(key("ctrl+z"), None))), told);
+    assert_eq!(way(oslo, &and(step(key("ctrl+s"), Some(gone)))), told);
+    for saved in [
+        key("ctrl+s"),
+        key("cmd+shift+s"),
+        press("Save"),
+        press("Save As…"),
+    ] {
+        assert_eq!(way(oslo, &and(step(saved, None))), None);
+    }
+    // Told once: it may have been saved in a way that no step tells.
+    assert_eq!(way(oslo, &and(Did::NotDone)), None);
+}

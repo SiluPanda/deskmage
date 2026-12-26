@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 use deskmage_core::action::{Action, Batch, ExecMode, MAX_BATCH_LEN, MouseButton, Target};
 use deskmage_core::decide::{Choice, DecisionGate, Question, QuestionKind};
 use deskmage_core::firewall::{is_file_manager, is_terminal, names_terminal};
+use deskmage_core::keys::Key;
 use deskmage_core::playbook::{
     Args, Drift, Playbook, PlaybookStore, Recorder, Replay, ReplayOutcome, replay, slug_of,
 };
@@ -949,17 +950,21 @@ impl<'a> Task<'a> {
                 match words {
                     Said::Question(q) => return TaskOutcome::NeedsUser { question: q },
                     Said::Done(summary) => {
-                        match self
-                            .judge_done(
-                                request,
-                                &summary,
-                                shown.as_deref(),
-                                &attempts,
-                                &mut esc,
-                                report,
-                            )
-                            .await
-                        {
+                        let judged = match not_saved(request, &did) {
+                            Some(way) => way,
+                            None => {
+                                self.judge_done(
+                                    request,
+                                    &summary,
+                                    shown.as_deref(),
+                                    &attempts,
+                                    &mut esc,
+                                    report,
+                                )
+                                .await
+                            }
+                        };
+                        match judged {
                             Judged::Done => {
                                 report.saved = self.save(
                                     recorder,
@@ -1164,17 +1169,21 @@ impl<'a> Task<'a> {
             if completed
                 && let Some(summary) = said.as_ref().and_then(|(text, _)| claims_done(text))
             {
-                match self
-                    .judge_done(
-                        request,
-                        &summary,
-                        shown.as_deref(),
-                        &attempts,
-                        &mut esc,
-                        report,
-                    )
-                    .await
-                {
+                let judged = match not_saved(request, &did) {
+                    Some(way) => way,
+                    None => {
+                        self.judge_done(
+                            request,
+                            &summary,
+                            shown.as_deref(),
+                            &attempts,
+                            &mut esc,
+                            report,
+                        )
+                        .await
+                    }
+                };
+                match judged {
                     Judged::Done => {
                         report.saved =
                             self.save(recorder, heal.as_ref(), clean, request, started.elapsed());
@@ -2007,6 +2016,78 @@ fn way_out(actions: &[Action], screen: Option<&Snapshot>) -> Option<String> {
         .then(|| format!("Double-click “{}”.", truncate(&name.join(" "), 80)))
 }
 
+/// The answer to a "done" where the request says to save, something was
+/// written, and no step saved: "change Oslo to Bergen and save it" was said to
+/// be done with the change. Given once: there are ways to save that no step
+/// tells.
+fn not_saved(request: &str, did: &[Did]) -> Option<Judged> {
+    if matches!(did.last(), Some(Did::NotDone)) || !says_to_save(request) {
+        return None;
+    }
+    let done = did.iter().filter_map(|d| match d {
+        Did::Step {
+            action,
+            failed: None,
+            ..
+        } => Some(&**action),
+        _ => None,
+    });
+    let on = |a: &Action, name: &str| {
+        let label = pressed(a).and_then(|t| t.label.as_deref());
+        label.is_some_and(|l| l.trim().to_lowercase().starts_with(name))
+    };
+    let saves = |a: &Action| match a {
+        Action::Key { combo, .. } => combo.key == Key::Char('s') && !combo.mods.is_empty(),
+        a => on(a, "save"),
+    };
+    let wrote = done.clone().any(|a| words(a).is_some() || on(a, "replace"));
+    if !wrote || done.clone().any(saves) {
+        return None;
+    }
+    let key = if OS == "macOS" { "cmd+s" } else { "ctrl+s" };
+    let way = format!("Save it with {key}.");
+    Some(Judged::Again {
+        text: format!("The task says to save, and nothing was saved yet. {way}\n"),
+        advice: Some(way),
+    })
+}
+
+/// Whether `request` ends with an order to save what was written: "and save
+/// it", "then save the file". A note that says "save the date" is none.
+fn says_to_save(request: &str) -> bool {
+    const WHAT: &[&str] = &[
+        "it",
+        "them",
+        "this",
+        "that",
+        "as",
+        "all",
+        "file",
+        "document",
+        "note",
+        "text",
+        "changes",
+        "sheet",
+        "spreadsheet",
+    ];
+    let words = plain_words(request);
+    (0..words.len()).filter(|&i| words[i] == "save").any(|i| {
+        let before = i.checked_sub(1).map_or("then", |i| words[i].as_str());
+        let mut after = words[i + 1..].iter().map(String::as_str);
+        let what = after.find(|w| !["the", "my"].contains(w));
+        ["and", "then"].contains(&before) && what.is_none_or(|w| WHAT.contains(&w))
+    })
+}
+
+/// The words of a request, without their punctuation.
+fn plain_words(request: &str) -> Vec<String> {
+    let bare = |w: &str| {
+        w.trim_matches(|c: char| !c.is_alphanumeric())
+            .to_lowercase()
+    };
+    request.split_whitespace().map(bare).collect()
+}
+
 /// The folders that file managers list beside every other one.
 const PLACES: &[&str] = &[
     "Documents",
@@ -2061,13 +2142,7 @@ fn way_there(request: &str, did: &[Did], screen: Option<&Snapshot>) -> Option<St
 
 /// Which of [`PLACES`] a request wants a new folder in.
 fn new_folder_in(request: &str) -> Option<&'static str> {
-    let words: Vec<String> = request
-        .split_whitespace()
-        .map(|w| {
-            w.trim_matches(|c: char| !c.is_alphanumeric())
-                .to_lowercase()
-        })
-        .collect();
+    let words = plain_words(request);
     let folder = words
         .windows(2)
         .position(|w| w[1] == "folder" && w[0] != "the")?
