@@ -97,6 +97,9 @@ pub struct SimConfig {
     /// tell their places in the window, and nobody can say what is at a
     /// place of the screen.
     pub hides_places: bool,
+    /// Notes tells neither what it shows nor that it is in front, like the
+    /// browsers of a Linux desktop whose accessibility is off.
+    pub notes_is_silent: bool,
     /// Text on the screen can be read off a picture, as on macOS and
     /// Windows.
     pub reads_text: bool,
@@ -120,6 +123,7 @@ impl Default for SimConfig {
             focuses_nothing: false,
             presses_nothing: false,
             hides_places: false,
+            notes_is_silent: false,
             reads_text: true,
             screen: Rect::new(0.0, 0.0, 1470.0, 956.0),
             frame_width: 256,
@@ -664,6 +668,10 @@ impl SimDesktop {
         }
         w.pending
             .push((AxNotification::ApplicationActivated, None, pid));
+    }
+
+    fn is_silent(&self, pid: i32) -> bool {
+        self.cfg.notes_is_silent && pid == NOTES_PID
     }
 
     fn app_ctx(m: &Model, pid: i32) -> AppContext {
@@ -1294,7 +1302,7 @@ impl PlatformAccessibility for SimDesktop {
                 .await;
             let w = self.w();
             let pid = scope.pid.unwrap_or(w.model.front);
-            if pid == 0 {
+            if pid == 0 || self.is_silent(pid) {
                 return Err(PlatformError::NotFound("no window is active".into()));
             }
             let els: Vec<&El> = w.els.iter().filter(|e| e.pid == pid).collect();
@@ -1444,7 +1452,9 @@ impl PlatformAccessibility for SimDesktop {
             self.delay(self.cfg.ax_call / 3).await;
             let w = self.w();
             match w.model.front {
-                0 => Err(PlatformError::NotFound("no window is active".into())),
+                pid if pid == 0 || self.is_silent(pid) => {
+                    Err(PlatformError::NotFound("no window is active".into()))
+                }
                 pid => Ok(Self::app_ctx(&w.model, pid)),
             }
         })
@@ -1469,6 +1479,12 @@ impl PlatformAccessibility for SimDesktop {
                 (self.relayout(&mut w, None), Self::app_ctx(&w.model, pid))
             };
             self.emit(notes);
+            if self.is_silent(pid) {
+                return Ok(AppContext {
+                    name: ctx.name,
+                    ..AppContext::default()
+                });
+            }
             Ok(ctx)
         })
     }

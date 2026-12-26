@@ -35,12 +35,24 @@ pub fn thinking(loading: bool) -> &'static str {
 
 /// Whether a playbook did all of it.
 fn replayed(report: &TaskReport) -> bool {
-    report.playbook.is_some() && report.turns.is_empty()
+    report.playbook.is_some() && report.instant.is_none() && report.turns.is_empty()
 }
 
-/// Whether nothing was tried, as nothing but a planner could have.
+/// The app that the request seemed to be about, if there is none by that
+/// name.
+fn missing_app(report: &TaskReport) -> Option<&str> {
+    report.instant.as_ref()?.missing_app()
+}
+
+/// That no app is called `name`, in words.
+pub fn no_app(name: &str) -> String {
+    format!("no app here is called “{name}”")
+}
+
+/// Whether nothing was done, as nothing but a planner could have done it.
 pub fn lacked_a_planner(report: &TaskReport) -> bool {
     report.playbook.is_none()
+        && report.instant.as_ref().is_none_or(|i| i.found_no_app())
         && matches!(
             report.outcome,
             TaskOutcome::GaveUp { .. } | TaskOutcome::Stuck { .. } | TaskOutcome::Failed { .. }
@@ -60,16 +72,25 @@ pub fn ending(report: &TaskReport, no_planner: Option<&str>) -> String {
             summary.trim()
         ),
         TaskOutcome::NeedsUser { question } => question.trim().to_string(),
+        TaskOutcome::Unseen { opened } => {
+            format!("{opened} is open, but what it shows cannot be read")
+        }
         TaskOutcome::Denied { .. } => "stopped at a step you did not approve".into(),
         TaskOutcome::Stopped { .. } => "stopped".into(),
         TaskOutcome::Refused { .. } => "the model declined to do it".into(),
         TaskOutcome::GaveUp { reason }
         | TaskOutcome::Stuck { reason }
-        | TaskOutcome::Failed { error: reason } => match no_planner {
+        | TaskOutcome::Failed { error: reason } => {
             // Say what is missing.
-            Some(why) if lacked_a_planner(report) => why.to_string(),
-            _ => reason.clone(),
-        },
+            let why = no_planner.filter(|_| lacked_a_planner(report));
+            match (missing_app(report), why) {
+                (Some(app), Some(why)) => {
+                    format!("{}. If it is something else, {why}", no_app(app))
+                }
+                (_, Some(why)) => why.to_string(),
+                (_, None) => reason.clone(),
+            }
+        }
     }
 }
 
@@ -206,6 +227,7 @@ impl<W: Write> Teller<W> {
             TaskOutcome::Done { .. } => self.style.bold(&sentence(&end)),
             TaskOutcome::NeedsUser { .. } => sentence(&end),
             TaskOutcome::Unconfirmed { .. }
+            | TaskOutcome::Unseen { .. }
             | TaskOutcome::Stopped { .. }
             | TaskOutcome::Denied { .. } => self.style.bold(&sentence(&end)),
             _ => format!("{} {end}", self.style.bad("Not done:")),
@@ -244,8 +266,12 @@ fn sentence(s: &str) -> String {
 mod tests {
     use std::time::Duration;
 
-    use deskmage_brain::task::TaskUsage;
+    use deskmage_bench::rig::Rig;
+    use deskmage_bench::sim::SimConfig;
+    use deskmage_brain::task::{Task, TaskConfig, TaskUsage};
+    use deskmage_core::playbook::Args;
     use deskmage_core::runner::StepError;
+    use tokio::sync::mpsc;
 
     use super::*;
 
@@ -272,6 +298,7 @@ mod tests {
             request: "add Anna to my contacts".into(),
             outcome,
             playbook: None,
+            instant: None,
             turns: Vec::new(),
             checks: Vec::new(),
             advice: Vec::new(),
@@ -383,6 +410,47 @@ mod tests {
         assert_eq!(
             end(TaskOutcome::Done { summary }, None),
             "Done. (0 steps, 8.2 s)\n"
+        );
+        let opened = "Firefox".into();
+        assert_eq!(
+            end(TaskOutcome::Unseen { opened }, None),
+            "Firefox is open, but what it shows cannot be read. (0 steps, 8.2 s)\n"
+        );
+    }
+
+    /// What the built-in rules did is told like any other step. That there
+    /// is no such app is not: the request was about something else.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_for_an_app_is_told_as_one_step_or_as_none() {
+        let mut r = Rig::basic(SimConfig::default());
+        r.start_frames();
+        r.wait_frames(2).await;
+        let (cfg, secrets) = (TaskConfig::default(), Args::new());
+        let ask = async |request: &str| {
+            let (tx, mut events) = mpsc::unbounded_channel();
+            let task = Task {
+                events: Some(tx),
+                ..Task::new(&r.engine, &cfg, &secrets)
+            };
+            let mut report = task.run(request).await;
+            drop(task);
+            report.elapsed = Duration::from_millis(240);
+            told(Style::plain(), |t| {
+                while let Ok(e) = events.try_recv() {
+                    t.event(&e).unwrap();
+                }
+                t.ended(&report, Some("that needs a planning model."))
+                    .unwrap();
+            })
+        };
+        assert_eq!(
+            ask("open terminal").await,
+            "  ✓ Opening terminal\nDone. (1 step, 0.2 s)\n"
+        );
+        assert_eq!(
+            ask("open trip ideas").await,
+            "Not done: no app here is called “trip ideas”. If it is something else, that needs \
+             a planning model. (0 steps, 0.2 s)\n"
         );
     }
 

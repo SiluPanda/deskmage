@@ -5,13 +5,16 @@
 //! 1. **Muscle memory.** A playbook whose trigger matches the request,
 //!    and that starts where the screen is, replays with no model
 //!    ([`deskmage_core::playbook`]). Its own checks verify each batch.
-//! 2. **The planner.** A turn-based model reads the masked screen and
+//! 2. **The built-in rules.** To open an app or a page takes no model
+//!    either, if the request says no more than that
+//!    ([`crate::instant::anywhere`]).
+//! 3. **The planner.** A turn-based model reads the masked screen and
 //!    streams a micro-batch; each action runs the moment its line closes
 //!    ([`stream_plan`]). The batch's result and the fresh screen go back,
 //!    turn after turn, until the planner says the task is done. When a
 //!    playbook drifted, the planner takes over where it stopped, and what
 //!    it does heals the playbook. A clean run can be kept as a new one.
-//! 3. **The check, and advice.** A "done" is checked by the decision gate
+//! 4. **The check, and advice.** A "done" is checked by the decision gate
 //!    in one pass against the screen. A planner that is stuck (one target
 //!    failing again, batches that change nothing, a "done" the screen does
 //!    not show) gets advice from a frontier model, within a strict budget
@@ -23,6 +26,7 @@
 //! is not given the chance to try another way.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use deskmage_core::action::{Action, Batch, ExecMode, MAX_BATCH_LEN, MouseButton, Target};
@@ -32,7 +36,8 @@ use deskmage_core::playbook::{
     Args, Drift, Playbook, PlaybookStore, Recorder, Replay, ReplayOutcome, replay, slug_of,
 };
 use deskmage_core::runner::{
-    BatchCancel, BatchEvent, BatchResult, BatchStatus, Engine, KeysGoTo, StepOutcome, StepReport,
+    BatchCancel, BatchEvent, BatchResult, BatchStatus, Engine, KeysGoTo, StepError, StepOutcome,
+    StepReport,
 };
 use deskmage_core::snapshot::{AppContext, Role, Snapshot, diff};
 use deskmage_core::sovereignty::AbortCause;
@@ -62,6 +67,9 @@ const MAX_DID: usize = 40;
 /// A plan that comes to nothing this many times in a row ends the task: a
 /// small model would go on with it until its turns run out.
 const SAME_PLAN: u32 = 3;
+/// How many turns in a row the planner may see nothing at all, and open
+/// nothing new, before the task ends. An app that starts can be read by then.
+const MAX_BLIND: u32 = 2;
 
 /// How a task runs.
 #[derive(Clone, Debug)]
@@ -194,9 +202,15 @@ pub enum TaskOutcome {
     NeedsUser {
         question: String,
     },
+    /// What was opened last ("Firefox", "the page") does not tell what it
+    /// shows, so that nothing can be done or checked there. The user should
+    /// look.
+    Unseen {
+        opened: String,
+    },
     /// The user declined a step: the task ends there. `turn` 0 is the
-    /// playbook's replay (its step); others are the planner's turns (the
-    /// step in that turn's batch).
+    /// playbook's replay (its step) or the built-in rules' batch; others are
+    /// the planner's turns (the step in that turn's batch).
     Denied {
         turn: u32,
         step: usize,
@@ -221,6 +235,12 @@ pub enum TaskOutcome {
     },
 }
 
+impl TaskOutcome {
+    pub fn is_done(&self) -> bool {
+        matches!(self, TaskOutcome::Done { .. })
+    }
+}
+
 /// The playbook tried first.
 #[derive(Clone, Debug, Serialize)]
 pub struct PlaybookRun {
@@ -232,6 +252,33 @@ pub struct PlaybookRun {
     pub skipped: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replay: Option<Replay>,
+}
+
+/// What the built-in rules did, for a request that they know as a whole.
+#[derive(Clone, Debug, Serialize)]
+pub struct InstantRun {
+    /// The rule that matched.
+    pub rule: &'static str,
+    pub batch: BatchResult,
+}
+
+impl InstantRun {
+    /// No app goes by the name in the request, which may be a note's or a
+    /// folder's: the rules do not know it after all.
+    pub fn found_no_app(&self) -> bool {
+        self.missing_app().is_some()
+    }
+
+    /// The name that no app goes by, if that is why it did not work.
+    pub fn missing_app(&self) -> Option<&str> {
+        match &self.batch.status {
+            BatchStatus::Failed {
+                error: StepError::NoSuchApp { name, .. },
+                ..
+            } => Some(name),
+            _ => None,
+        }
+    }
 }
 
 /// One planner turn.
@@ -327,6 +374,8 @@ pub struct TaskReport {
     pub outcome: TaskOutcome,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub playbook: Option<PlaybookRun>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instant: Option<InstantRun>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub turns: Vec<TurnReport>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -359,6 +408,7 @@ impl TaskReport {
                 reason: String::new(),
             },
             playbook: None,
+            instant: None,
             turns: Vec::new(),
             checks: Vec::new(),
             advice: Vec::new(),
@@ -380,7 +430,7 @@ impl TaskReport {
     }
 
     pub fn is_done(&self) -> bool {
-        matches!(self.outcome, TaskOutcome::Done { .. })
+        self.outcome.is_done()
     }
 }
 
@@ -391,7 +441,8 @@ struct Heal {
 }
 
 /// One task, and what it may use. Only the engine is required: without a
-/// planner, only playbooks run; without a store, none do.
+/// planner, only playbooks and the built-in rules run; without a store, no
+/// playbook does.
 pub struct Task<'a> {
     pub engine: &'a Engine,
     pub planner: Option<&'a dyn Planner>,
@@ -524,6 +575,11 @@ impl<'a> Task<'a> {
             }
             report.playbook = Some(run);
         }
+        if heal.is_none()
+            && let Some(end) = self.at_once(request, report).await
+        {
+            return end;
+        }
         let Some(planner) = self.planner else {
             let skipped = report
                 .playbook
@@ -548,6 +604,66 @@ impl<'a> Task<'a> {
         };
         self.plan(planner, request, screen, heal, args, report)
             .await
+    }
+
+    /// Do what the built-in rules know as a whole. `None`: they do not know
+    /// it after all, and there is a planner that may.
+    async fn at_once(&self, request: &str, report: &mut TaskReport) -> Option<TaskOutcome> {
+        let (rule, actions) = crate::instant::anywhere(request)?;
+        let batch = Batch {
+            id: Some(format!("task-{rule}")),
+            mode: self.config.mode,
+            actions,
+        };
+        // That there is no such app is no step of the task: the request was
+        // about something else.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let tell = async {
+            while let Some(e) = rx.recv().await {
+                if let Some(events) = &self.events
+                    && !is_about_no_app(&e)
+                {
+                    let _ = events.send(e);
+                }
+            }
+        };
+        let stop = self.stop.batch_cancel();
+        let run = self.engine.run_batch_with(batch, None, Some(tx), stop);
+        let (result, ()) = tokio::join!(run, tell);
+        let end = match &result.status {
+            BatchStatus::Completed => Some(TaskOutcome::Done {
+                summary: String::new(),
+            }),
+            BatchStatus::Denied { step } => Some(TaskOutcome::Denied {
+                turn: 0,
+                step: *step,
+            }),
+            BatchStatus::Aborted { cause } => Some(TaskOutcome::Stopped { cause: *cause }),
+            // A planner would do the same, and fail in the same way.
+            BatchStatus::Failed { error, .. } | BatchStatus::Diverged { error, .. } => {
+                let another_way =
+                    self.planner.is_some() && matches!(error, StepError::NoSuchApp { .. });
+                (!another_way).then(|| TaskOutcome::Failed {
+                    error: error.to_string(),
+                })
+            }
+            BatchStatus::Rejected { reason } => Some(match self.stopped() {
+                Some(cause) => TaskOutcome::Stopped { cause },
+                None => TaskOutcome::Failed {
+                    error: reason.clone(),
+                },
+            }),
+        };
+        if end.as_ref().is_some_and(TaskOutcome::is_done) && self.config.record.is_some() {
+            report.saved = Some(Saved::Skipped {
+                reason: "the built-in rules do this already, with no model".into(),
+            });
+        }
+        report.instant = Some(InstantRun {
+            rule,
+            batch: strip_batch(result),
+        });
+        end
     }
 
     /// Why the task was stopped, if it was: its own stop, or the engine's
@@ -615,6 +731,10 @@ impl<'a> Task<'a> {
         // The last plan, and how often in a row it came to nothing.
         let mut last_plan: Vec<String> = Vec::new();
         let mut same = 0u32;
+        // For how many turns the planner has seen nothing, and what was
+        // opened in that time.
+        let mut blind = 0u32;
+        let mut opened: Vec<Action> = Vec::new();
         // Whether a terminal in front is only where the request was typed.
         let mut own_terminal = cfg.asked_in_terminal;
         let mut prints = None;
@@ -645,6 +765,15 @@ impl<'a> Task<'a> {
                 Ok(look) => look,
                 Err(cause) => return TaskOutcome::Stopped { cause },
             };
+            if now.is_some() || jpeg.is_some() {
+                blind = 0;
+                opened.clear();
+            } else {
+                blind += 1;
+            }
+            if blind > MAX_BLIND {
+                return unseen(opened.last());
+            }
             if own_terminal && prints.is_none() {
                 let pid = now.as_deref().and_then(terminal_in_front);
                 prints = pid.map(|p| self.engine.prints_in(p));
@@ -683,7 +812,7 @@ impl<'a> Task<'a> {
             };
             self.tell(Progress::Planning { turn });
             let turn_started = Instant::now();
-            let ran = self.planner_turn(planner, &req, turn, keys).await;
+            let ran = self.planner_turn(planner, &req, turn, keys, &opened).await;
             did.extend(ran.notes.iter().cloned().map(Did::Said));
             let mut tr = TurnReport {
                 turn,
@@ -774,7 +903,12 @@ impl<'a> Task<'a> {
                 // its end (unless it claimed the task: a summary cut short
                 // is still a claim; a question cut short is no question).
                 let cut = stop != StopReason::Done && claims_done(&said).is_none();
-                let words = classify(&said).filter(|_| !cut);
+                // What it says beside a step ("Opening it.") is no answer.
+                let answers = !ran.again || is_verdict(last_prose(&said));
+                let words = classify(&said).filter(|_| !cut && answers);
+                if words.is_none() && ran.again {
+                    return unseen(opened.last());
+                }
                 let Some(words) = words else {
                     let (feedback, error) = if cut {
                         (
@@ -878,6 +1012,12 @@ impl<'a> Task<'a> {
                 {
                     own_terminal = false;
                     prints = None;
+                }
+                if failed.is_none() && opens(a) {
+                    if !opened.contains(a) {
+                        blind = 0;
+                    }
+                    opened.push(a.clone());
                 }
                 let known = r.and_then(|s| as_called_here(a, s, after.as_deref()));
                 did.push(Did::Step {
@@ -1075,22 +1215,30 @@ impl<'a> Task<'a> {
     /// One planner turn: the plan streams into a batch, each action
     /// running as it arrives. A batch that stops early stops the planner
     /// too, and so does the task's stop. `keys`: where they went on the
-    /// screen that the planner is shown.
+    /// screen that the planner is shown. `opened`: what was opened already,
+    /// though the planner cannot see it. A plan that begins with that goes
+    /// on from there.
     async fn planner_turn(
         &self,
         planner: &dyn Planner,
         req: &PlanRequest,
         turn: u32,
         keys: Option<KeysGoTo>,
+        opened: &[Action],
     ) -> Ran {
         let (tx, mut rx) = mpsc::channel::<Action>(MAX_BATCH_LEN);
         let mut notes = Vec::new();
         let progress = self.progress.clone();
         let mode = self.config.mode;
+        let again = AtomicBool::new(false);
         let run = async {
             // A batch starts with the first action: a reply in words runs
             // none.
-            let first = rx.recv().await?;
+            let mut first = rx.recv().await?;
+            while is_open(&first, opened) {
+                again.store(true, Ordering::Relaxed);
+                first = rx.recv().await?;
+            }
             let (run_tx, run_rx) = mpsc::channel::<Action>(MAX_BATCH_LEN);
             let batch = self.engine.run_planned(
                 format!("task-{turn}"),
@@ -1179,6 +1327,7 @@ impl<'a> Task<'a> {
             actions,
             result,
             notes,
+            again: again.load(Ordering::Relaxed),
         }
     }
 
@@ -1417,6 +1566,50 @@ struct Ran {
     actions: Vec<Action>,
     result: Option<BatchResult>,
     notes: Vec<String>,
+    /// The plan began with what was open already.
+    again: bool,
+}
+
+/// Whether `a` puts something else on the screen, whatever is on it.
+fn opens(a: &Action) -> bool {
+    matches!(a, Action::OpenApp { .. } | Action::Navigate { .. })
+}
+
+/// Whether `a` would open what is open: the last of what was `opened`, or
+/// the app that it is in.
+fn is_open(a: &Action, opened: &[Action]) -> bool {
+    let is_app = |a: &&Action| matches!(a, Action::OpenApp { .. });
+    match a {
+        Action::OpenApp { .. } => opened.iter().rev().find(is_app) == Some(a),
+        a => opens(a) && opened.last() == Some(a),
+    }
+}
+
+/// Whether `e` only says that no app goes by the name.
+fn is_about_no_app(e: &BatchEvent) -> bool {
+    matches!(
+        e,
+        BatchEvent::Step(StepReport {
+            outcome: StepOutcome::Failed {
+                error: StepError::NoSuchApp { .. }
+            },
+            ..
+        })
+    )
+}
+
+/// The end of a task that cannot see what it does, after it `opened` this.
+fn unseen(opened: Option<&Action>) -> TaskOutcome {
+    let opened = match opened {
+        Some(Action::OpenApp { name }) => name.clone(),
+        Some(Action::Navigate { .. }) => "the page".into(),
+        _ => {
+            return TaskOutcome::Stuck {
+                reason: "what is on the screen cannot be read".into(),
+            };
+        }
+    };
+    TaskOutcome::Unseen { opened }
 }
 
 enum Judged {

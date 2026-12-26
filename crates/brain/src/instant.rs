@@ -36,6 +36,15 @@ pub enum KeyStyle {
     Pc,
 }
 
+impl KeyStyle {
+    /// This system's.
+    pub const HERE: KeyStyle = if cfg!(target_os = "macos") {
+        KeyStyle::Mac
+    } else {
+        KeyStyle::Pc
+    };
+}
+
 /// What an instant command asks for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Instant {
@@ -254,7 +263,7 @@ enum P {
     Amount,
     /// One URL-like word.
     Url,
-    /// An app's name. Ends a pattern.
+    /// An app's name.
     App,
     /// The rest of the utterance, verbatim (at least one word).
     Text,
@@ -860,6 +869,26 @@ const RULES: &[Rule] = &[
             }]))
         },
     },
+    // The page opens in that app, if it is a browser.
+    Rule {
+        name: "open_app_and_page",
+        pat: &[
+            W(&["open", "launch"]),
+            App,
+            W(&["and", "then"]),
+            O(&["then"]),
+            W(&["open", "visit", "go", "navigate"]),
+            O(&["to"]),
+            Url,
+        ],
+        build: |c, _| {
+            let (name, url) = (c.app.clone()?, c.url.clone()?);
+            Some(Instant::Run(vec![
+                Action::OpenApp { name },
+                Action::Navigate { url },
+            ]))
+        },
+    },
     Rule {
         name: "open_app",
         pat: &[W(&["open", "launch"]), App],
@@ -1020,6 +1049,24 @@ impl Grammar {
             .iter()
             .any(|r| matches(r.pat, &more, &mut Caps::default(), &cx))
     }
+}
+
+/// The actions `request` asks for, with their rule, if it is a whole command
+/// that needs nothing of the window in front: to open an app or a page, or to
+/// mute the sound. The others ("scroll down") are for the app that is worked
+/// in, and a request that was typed somewhere else does not say which.
+pub fn anywhere(request: &str) -> Option<(&'static str, Vec<Action>)> {
+    let m = Grammar::new(KeyStyle::HERE).parse(request)?;
+    let Instant::Run(actions) = m.command else {
+        return None;
+    };
+    let needs_none = |a: &Action| {
+        matches!(
+            a,
+            Action::OpenApp { .. } | Action::Navigate { .. } | Action::Mute { .. }
+        )
+    };
+    actions.iter().all(needs_none).then_some((m.rule, actions))
 }
 
 /// What to do with one utterance (as JSON: tagged by `route`).
@@ -1194,6 +1241,14 @@ mod tests {
         assert_eq!(run("open Visual Studio Code"), open("Visual Studio Code"));
         assert_eq!(run("could you launch Safari please"), open("Safari"));
         assert_eq!(run("open Safari now thank you"), open("Safari"));
+        for s in [
+            "open Google Chrome and go to wikipedia.org",
+            "Launch Google Chrome, then open wikipedia.org please.",
+            "open Google Chrome and then visit wikipedia.org",
+        ] {
+            let both = [open("Google Chrome"), nav("https://wikipedia.org")];
+            assert_eq!(run(s), both.concat(), "{s:?}");
+        }
         let typed = |s: &str| match run(s).as_slice() {
             [
                 Action::Type {
@@ -1246,6 +1301,9 @@ mod tests {
     fn anything_more_than_a_command_goes_to_the_planner() {
         for s in [
             "scroll down and open the second link",
+            "open Chrome and go to wikipedia",
+            "open Chrome and go to wikipedia.org and look up Oslo",
+            "open Chrome and Slack",
             "undo the last three edits in the spreadsheet",
             "open my email",
             "open the door",
@@ -1372,6 +1430,7 @@ mod tests {
             "press tab",
             "go to example.com",
             "open Safari",
+            "open Safari and go to example.com",
         ];
         let all: BTreeSet<&str> = RULES.iter().map(|r| r.name).collect();
         for style in [KeyStyle::Mac, KeyStyle::Pc] {
@@ -1440,12 +1499,11 @@ mod tests {
         ] {
             assert!(!g.is_final(s), "{s:?}");
         }
-        // With an app catalog, a name no longer one goes on from is final.
-        let g =
-            Grammar::new(KeyStyle::Mac).with_apps(["Safari", "Safari Technology Preview", "Notes"]);
-        assert!(g.is_final("open notes"));
-        assert!(!g.is_final("open safari"));
-        assert!(g.is_final("open safari technology preview"));
+        // Nor is an app that no longer name goes on from: "… and go to
+        // github.com".
+        let g = Grammar::new(KeyStyle::Mac).with_apps(["Safari", "Notes"]);
+        assert!(!g.is_final("open notes"));
+        assert!(g.is_final("open notes and go to github.com"));
     }
 
     #[test]
@@ -1513,6 +1571,7 @@ mod tests {
             "hold on",
             "undo that thank you",
             "ok so close the tab for me",
+            "open Safari and then go to example.com please",
         ];
         for g in [&Grammar::default(), &apps] {
             for s in corpus {
@@ -1522,6 +1581,31 @@ mod tests {
                     assert_ne!(g.parse_partial(cut), Partial::NoMatch, "{cut:?} of {s:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn what_needs_no_window_can_be_asked_for_anywhere() {
+        let rule = |s: &str| anywhere(s).map(|(rule, _)| rule);
+        assert_eq!(rule("open Firefox"), Some("open_app"));
+        assert_eq!(rule("please go to github.com"), Some("navigate"));
+        assert_eq!(rule("mute"), Some("mute"));
+        let (rule_of_both, actions) = anywhere("open Firefox and go to github.com").unwrap();
+        assert_eq!((rule_of_both, actions.len()), ("open_app_and_page", 2));
+        // Which app is to scroll, and what is to be typed where?
+        for s in [
+            "scroll down",
+            "new tab",
+            "copy that",
+            "type hello",
+            "press enter",
+        ] {
+            assert!(Grammar::default().parse(s).is_some(), "{s:?}");
+            assert_eq!(rule(s), None, "{s:?}");
+        }
+        // Nothing runs that could be stopped, paused or done again.
+        for s in ["stop", "pause", "resume", "do it again", "open my email"] {
+            assert_eq!(rule(s), None, "{s:?}");
         }
     }
 

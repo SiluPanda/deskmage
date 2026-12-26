@@ -3,7 +3,8 @@
 //!
 //! An instant command runs as it is. Anything else is a task
 //! ([`deskmage_brain::task`]): a playbook that matches it, else the
-//! planner. The pill follows it. The engine names each step as it runs;
+//! planner. So is "open trip ideas", if there is no such app. The pill
+//! follows it. The engine names each step as it runs;
 //! this says when the model is thinking, and how it ended: the answer, a
 //! question only the user can answer, or what went wrong. What is typed
 //! after a question answers it.
@@ -27,13 +28,13 @@ use deskmage_core::action::{Action, Batch, ExecMode};
 use deskmage_core::decide::DecisionGate;
 use deskmage_core::platform::PillMode;
 use deskmage_core::playbook::PlaybookStore;
-use deskmage_core::runner::Engine;
+use deskmage_core::runner::{BatchStatus, Engine, StepError};
 use deskmage_core::sovereignty::AbortCause;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::models::PlanningModel;
-use crate::told::{ending, lacked_a_planner, own_words, thinking};
+use crate::told::{ending, lacked_a_planner, no_app, own_words, thinking};
 
 /// What the pill says while everything is stopped, until the user resumes.
 pub const STOPPED: &str = "Stopped. Click here to go on.";
@@ -267,15 +268,10 @@ pub struct Bar {
 impl Bar {
     /// Instant commands only, until it is given more.
     pub fn new(engine: Arc<Engine>, view: Arc<dyn View>) -> Self {
-        let keys = if cfg!(target_os = "macos") {
-            KeyStyle::Mac
-        } else {
-            KeyStyle::Pc
-        };
         Bar {
             engine,
             view,
-            tier0: Mutex::new(Tier0::new(Grammar::new(keys))),
+            tier0: Mutex::new(Tier0::new(Grammar::new(KeyStyle::HERE))),
             playbooks: None,
             planning: Arc::new(Planning::without(
                 "it is not an instant command, and nothing else is set up to do it",
@@ -385,7 +381,7 @@ impl Bar {
         let mut said = false;
         match &typed.route {
             Route::Run { rule, actions } => {
-                said = self.instant(&typed.text, rule, actions, &stop).await;
+                said = self.instant(&typed, rule, actions, &stop).await;
             }
             Route::Planner if typed.get => {
                 *lock(&self.waiting) = Some(typed.request.clone());
@@ -482,7 +478,13 @@ impl Bar {
     }
 
     /// Run an instant command. Whether the pill says what went wrong.
-    async fn instant(&self, text: &str, rule: &str, actions: &[Action], stop: &TaskStop) -> bool {
+    async fn instant(
+        &self,
+        typed: &Typed,
+        rule: &str,
+        actions: &[Action],
+        stop: &TaskStop,
+    ) -> bool {
         let batch = Batch {
             id: Some(format!("bar-{rule}")),
             mode: ExecMode::Auto,
@@ -500,17 +502,33 @@ impl Bar {
             self.stopped();
             return false;
         }
-        let why = serde_json::to_value(&result)
-            .ok()
-            .and_then(|v| {
-                v["error"]["message"]
-                    .as_str()
-                    .or(v["reason"].as_str())
-                    .map(str::to_string)
-            })
-            .unwrap_or_else(|| "it did not complete".into());
-        self.view.pill(PillMode::Idle, &about(text, &why));
+        let why = match &result.status {
+            BatchStatus::Failed {
+                error: StepError::NoSuchApp { name, .. },
+                ..
+            } => {
+                // It may be a note or a folder: a model can look for it. But
+                // none is offered, as it may be a slip of the keys.
+                if self.has_planner().await {
+                    self.task(typed, stop).await;
+                    return false;
+                }
+                no_app(name)
+            }
+            BatchStatus::Failed { error, .. } | BatchStatus::Diverged { error, .. } => {
+                error.to_string()
+            }
+            BatchStatus::Rejected { reason } => reason.clone(),
+            _ => "it did not complete".into(),
+        };
+        self.view.pill(PillMode::Idle, &about(&typed.text, &why));
         true
+    }
+
+    async fn has_planner(&self) -> bool {
+        let planning = self.planning.clone();
+        let found = tokio::task::spawn_blocking(move || planning.planner().is_ok());
+        found.await.unwrap_or(false)
     }
 
     async fn task(&self, typed: &Typed, stop: &TaskStop) {
@@ -1221,6 +1239,28 @@ mod tests {
             type_in(&bar, text).await;
             assert_eq!(desk.last(), (PillMode::Stopped, STOPPED.into()), "{text}");
         }
+    }
+
+    /// "Open trip ideas" reads like "open Safari", and it is a note.
+    #[tokio::test(start_paused = true)]
+    async fn what_is_no_app_is_looked_for_by_the_model_if_there_is_one() {
+        let desk = Desk::new().await;
+        let p = scripted(&[OPEN_TRIP, "Done: Your trip ideas are open.\n"]);
+        type_in(&desk.bar(Planning::with(p.clone())), "open trip ideas").await;
+        assert_eq!(desk.open_note().as_deref(), Some("Trip ideas"));
+        assert_eq!(requests(&p), ["open trip ideas", "open trip ideas"]);
+        let end = "Your trip ideas are open.".into();
+        assert_eq!(desk.last(), (PillMode::Idle, end));
+        // An app takes none.
+        type_in(&desk.bar(Planning::with(p.clone())), "open terminal").await;
+        assert_eq!(requests(&p).len(), 2);
+
+        // Nor is one offered for what may be a slip of the keys.
+        let (parcel, _news) = Parcel::new();
+        type_in(&desk.bar(parcel.planning(p)), "open notse").await;
+        let line = "“open notse”: no app here is called “notse”".into();
+        assert_eq!(desk.last(), (PillMode::Idle, line));
+        assert!(!desk.answering());
     }
 
     #[tokio::test(start_paused = true)]

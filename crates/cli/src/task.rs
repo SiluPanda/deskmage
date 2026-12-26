@@ -281,7 +281,9 @@ pub async fn ask(question: &str, stop: &TaskStop) -> Option<String> {
 pub fn exit_code(report: &TaskReport) -> u8 {
     match report.outcome {
         TaskOutcome::Done { .. } => 0,
-        TaskOutcome::NeedsUser { .. } | TaskOutcome::Unconfirmed { .. } => 2,
+        TaskOutcome::NeedsUser { .. }
+        | TaskOutcome::Unconfirmed { .. }
+        | TaskOutcome::Unseen { .. } => 2,
         _ => 1,
     }
 }

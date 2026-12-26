@@ -1202,3 +1202,186 @@ async fn the_terminal_a_request_was_typed_into_is_not_read_to_the_models() {
     assert!(said.contains("The terminal this was asked from"), "{said}");
     assert!(!said.contains("Shopping"), "{said}");
 }
+
+/// How often Notes came to the front.
+fn notes_came(r: &Rig) -> usize {
+    let came = |l: &&SimLog| matches!(l, SimLog::AppActivated(a) if a == "Notes Fixture");
+    r.sim.log().iter().filter(came).count()
+}
+
+#[tokio::test(start_paused = true)]
+async fn to_open_an_app_takes_no_model() {
+    let r = ready().await;
+    let cfg = TaskConfig {
+        record: Some(String::new()),
+        asked_in_terminal: true,
+        ..config()
+    };
+    let secrets = Args::new();
+    let unused = no_planner();
+    let task = Task {
+        planner: Some(&unused),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    let report = task.run("Open Terminal, please.").await;
+    assert!(report.is_done(), "{report:#?}");
+    assert_eq!(report.instant.as_ref().map(|i| i.rule), Some("open_app"));
+    assert_eq!(r.engine.observe().await.unwrap().apps[0].1.name, "Terminal");
+    assert!(unused.requests().is_empty() && report.turns.is_empty());
+    // To keep it as a playbook would add nothing.
+    assert!(matches!(report.saved, Some(Saved::Skipped { .. })));
+
+    // No planner is needed for it, either.
+    let report = Task::new(&r.engine, &cfg, &secrets).run("open notes").await;
+    assert!(report.is_done(), "{report:#?}");
+    let front = r.engine.observe().await.unwrap().apps[0].1.name.clone();
+    assert_eq!(front, "Notes Fixture");
+}
+
+/// A model would only try it again.
+#[tokio::test(start_paused = true)]
+async fn why_a_plain_command_failed_is_said_at_once() {
+    let r = ready().await;
+    let (cfg, secrets) = (config(), Args::new());
+    let unused = no_planner();
+    let task = Task {
+        planner: Some(&unused),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    // This desktop has no browser.
+    let report = task.run("go to example.com").await;
+    let TaskOutcome::Failed { error } = &report.outcome else {
+        panic!("{report:#?}")
+    };
+    assert!(error.contains("https://example.com"), "{error}");
+    assert!(unused.requests().is_empty() && report.turns.is_empty());
+}
+
+/// "Open trip ideas" reads like "open Safari", and it is a note.
+#[tokio::test(start_paused = true)]
+async fn what_is_no_app_is_left_to_the_planner() {
+    let r = ready().await;
+    let (cfg, secrets) = (config(), Args::new());
+    let planner = ScriptedPlanner::replies(
+        "planner",
+        [
+            "{\"op\": \"press\", \"target\": {\"label\": \"Trip ideas\", \"role\": \"row\"}}",
+            "Done: your trip ideas are open",
+        ],
+    );
+    let task = Task {
+        planner: Some(&planner),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    let report = task.run("open trip ideas").await;
+    assert!(report.is_done(), "{report:#?}");
+    assert_eq!(r.sim.selected_title().as_deref(), Some("Trip ideas"));
+    assert!(report.instant.is_some_and(|i| i.found_no_app()));
+    // It is asked as it always was.
+    let first = last_user_text(&planner.requests()[0]);
+    assert!(!first.contains("no app"), "{first}");
+
+    let report = Task::new(&r.engine, &cfg, &secrets)
+        .run("open trip ideas")
+        .await;
+    let TaskOutcome::Failed { error } = &report.outcome else {
+        panic!("{report:#?}")
+    };
+    assert!(error.contains("no app is called \"trip ideas\""), "{error}");
+}
+
+/// A desktop where Notes tells nothing, like a browser on Linux when the
+/// desktop's accessibility is off. A terminal is in front.
+async fn silent_notes() -> Rig {
+    let sim = SimConfig {
+        notes_is_silent: true,
+        ..SimConfig::default()
+    };
+    let mut r = Rig::new(sim, EngineConfig::default(), Arc::new(DenyAllGate));
+    r.start_frames();
+    r.wait_frames(2).await;
+    r.sim.set_front(TERM_PID);
+    r
+}
+
+/// An app can be open and tell nothing. A small model then sees what it saw
+/// before the step, and would open it again until its turns run out.
+#[tokio::test(start_paused = true)]
+async fn a_task_that_cannot_see_what_it_opened_says_so() {
+    const OPEN: &str = "open \"Notes Fixture\"";
+    // It opens the app, and then says the same in every turn.
+    let run = async |then: &'static str| {
+        let r = silent_notes().await;
+        let small = Arc::new(ScriptedPlanner::new("small", move |req| {
+            let text = last_user_text(req);
+            let says = if text.contains("Did:") { then } else { OPEN };
+            Ok(says.into())
+        }));
+        let planner = CompactPlanner::new(small.clone());
+        let (cfg, secrets) = (config(), Args::new());
+        let task = Task {
+            planner: Some(&planner),
+            ..Task::new(&r.engine, &cfg, &secrets)
+        };
+        let report = task.run("look up my newest note").await;
+        (report.outcome, small.requests().len(), notes_came(&r))
+    };
+    let unseen = TaskOutcome::Unseen {
+        opened: "Notes Fixture".into(),
+    };
+    // It is opened once.
+    assert_eq!(run(OPEN).await, (unseen.clone(), 2, 1));
+    // An app may be about to show itself. That is waited for, a while.
+    assert_eq!(run("wait").await, (unseen, 3, 1));
+    // The model's own word stands.
+    let done = TaskOutcome::Done {
+        summary: "Notes is open.".into(),
+    };
+    assert_eq!(run("done Notes is open.").await, (done, 2, 1));
+}
+
+/// What a larger model says beside such a step is no answer, either. What
+/// it does after the step is done.
+#[tokio::test(start_paused = true)]
+async fn a_plan_that_opens_what_is_open_goes_on_from_there() {
+    let open = "Opening Notes.\n{\"op\": \"open_app\", \"name\": \"Notes Fixture\"}\n";
+    let run = async |second: String| {
+        let r = silent_notes().await;
+        let planner = ScriptedPlanner::replies("large", [open.to_string(), second]);
+        let (cfg, secrets) = (config(), Args::new());
+        let task = Task {
+            planner: Some(&planner),
+            ..Task::new(&r.engine, &cfg, &secrets)
+        };
+        let report = task.run("look up my newest note").await;
+        (report.outcome, notes_came(&r))
+    };
+    let unseen = TaskOutcome::Unseen {
+        opened: "Notes Fixture".into(),
+    };
+    assert_eq!(run(open.into()).await, (unseen, 1));
+    let then = format!("{open}{{\"op\": \"open_app\", \"name\": \"Terminal\"}}\nDone: it is open");
+    let done = TaskOutcome::Done {
+        summary: "it is open".into(),
+    };
+    assert_eq!(run(then).await, (done, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_task_that_sees_nothing_and_opens_nothing_ends() {
+    let r = ready().await;
+    r.sim.set_front(0);
+    let small = Arc::new(ScriptedPlanner::new("small", |_| Ok("wait".into())));
+    let planner = CompactPlanner::new(small.clone());
+    let (cfg, secrets) = (config(), Args::new());
+    let task = Task {
+        planner: Some(&planner),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    let report = task.run("press the blue button").await;
+    let TaskOutcome::Stuck { reason } = &report.outcome else {
+        panic!("{report:#?}")
+    };
+    assert_eq!(reason, "what is on the screen cannot be read");
+    assert_eq!(small.requests().len(), 2);
+}

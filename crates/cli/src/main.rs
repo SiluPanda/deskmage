@@ -1278,11 +1278,7 @@ fn voice_parts(
         engine,
         audio,
         live,
-        tier0: Tier0::new(Grammar::new(if cfg!(target_os = "macos") {
-            KeyStyle::Mac
-        } else {
-            KeyStyle::Pc
-        })),
+        tier0: Tier0::new(Grammar::new(KeyStyle::HERE)),
         vad: Box::new(Endpointer::new(EndpointerConfig::default())),
     }
 }
@@ -1593,7 +1589,7 @@ fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
     use deskmage_brain::task::{Progress, Task, TaskConfig, TaskOutcome, TaskReport, with_answer};
     use deskmage_brain::voice::JpegOptions;
     use deskmage_cli::demo::Style;
-    use deskmage_cli::told::{Teller, thinking};
+    use deskmage_cli::told::{Teller, ending, lacked_a_planner, thinking};
 
     let mode = t
         .mode
@@ -1624,13 +1620,15 @@ fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
         Ok(p) => (Some(p), None),
         Err(why) => (None, Some(why)),
     };
-    if let (Some(why), None) = (&no_planner, &store) {
+    // The built-in rules need neither.
+    let known = deskmage_brain::instant::anywhere(&t.request).is_some();
+    if let (Some(why), None, false) = (&no_planner, &store, known) {
         return Err(format!("with --no-playbooks, {why}"));
     }
     // Said before the desktop is asked for its permissions, which would be
     // for nothing.
     let fits = |s: &deskmage_core::playbook::PlaybookStore| s.find(&t.request, None).is_some();
-    let nothing_fits = (planner.is_none() && !store.as_ref().is_some_and(fits))
+    let nothing_fits = (planner.is_none() && !known && !store.as_ref().is_some_and(fits))
         .then(|| TaskReport::nothing_fits(&t.request));
     let secrets = task::secrets_from(std::env::vars());
     let cfg = TaskConfig {
@@ -1763,6 +1761,9 @@ fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
             if let Some(why) = no_planner {
                 eprintln!("deskmage: {why}");
             }
+        }
+        TaskOutcome::Failed { .. } if lacked_a_planner(&report) => {
+            eprintln!("deskmage: {}", ending(&report, no_planner.as_deref()));
         }
         _ => {}
     }

@@ -350,6 +350,28 @@ fn the_way_leads_to_the_folder_that_a_new_one_goes_into() {
 }
 
 #[test]
+fn what_is_open_is_not_opened_again() {
+    let app = |name: &str| Action::OpenApp { name: name.into() };
+    let page = |url: &str| Action::Navigate { url: url.into() };
+    let (chrome, page_a) = (app("Chrome"), page("https://a.example"));
+    // The app, and the page in it.
+    let opened = [chrome.clone(), page_a.clone()];
+    assert!(is_open(&chrome, &opened) && is_open(&page_a, &opened));
+    assert!(!is_open(&page("https://b.example"), &opened));
+    assert!(!is_open(&app("Notes"), &opened));
+    // The page opened elsewhere, before the app: now it opens in the app.
+    let opened = [page_a.clone(), chrome.clone()];
+    assert!(!is_open(&page_a, &opened) && is_open(&chrome, &opened));
+    // Another app came to the front since.
+    let opened = [chrome.clone(), app("Notes")];
+    assert!(!is_open(&chrome, &opened));
+    // Everything else can be done twice.
+    let look = Action::Observe {};
+    assert!(!is_open(&look, std::slice::from_ref(&look)));
+    assert!(!is_open(&chrome, &[]));
+}
+
+#[test]
 fn only_screen_actions_are_expected_to_change_it() {
     let tool: Action =
         serde_json::from_str(r#"{"op": "tool", "tool": {"name": "read_file", "path": "a.txt"}}"#)

@@ -247,11 +247,7 @@ pub async fn run(acts: &[Act], human: Arc<dyn Human>, st: Style, scratch: &Path)
     let demo = Demo {
         human,
         st,
-        keys: if cfg!(target_os = "macos") {
-            KeyStyle::Mac
-        } else {
-            KeyStyle::Pc
-        },
+        keys: KeyStyle::HERE,
         scratch: scratch.to_path_buf(),
     };
     demo.intro();
