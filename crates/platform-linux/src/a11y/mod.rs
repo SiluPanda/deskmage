@@ -3102,7 +3102,7 @@ impl LinuxAccessibility {
             DisplayKind::Wayland | DisplayKind::None => None,
         };
         let windows = windows.map(|w| Arc::new(w) as Arc<dyn Windows>);
-        let shell = (display == DisplayKind::Wayland).then(Shell::default);
+        let shell = (display == DisplayKind::Wayland).then(Shell::here);
         let bus = BusThread::start("deskmage-atspi")?;
         Ok(Self::with_bus(bus, None, windows, shell))
     }
@@ -3503,9 +3503,18 @@ impl PlatformAccessibility for LinuxAccessibility {
     }
 
     fn navigate<'a>(&'a self, url: &'a str) -> PlatformFuture<'a, Option<AppContext>> {
-        let url = url.to_string();
-        let opened = self.bus.run(async move { open::open_url(&url).await });
-        Box::pin(async move { opened.await.map(|()| None) })
+        if let Some(pid) = self.scope {
+            return Box::pin(async move {
+                Err(PlatformError::PermissionDenied(format!(
+                    "deskmage is scoped to process {pid} and opens no page"
+                )))
+            });
+        }
+        let (inner, url) = (self.inner.clone(), url.to_string());
+        Box::pin(
+            self.bus
+                .run(async move { open::open_url(&inner, &url).await }),
+        )
     }
 
     fn watch(&self, pid: i32, router: Arc<EventRouter>) -> PlatformResult<StreamHandle> {

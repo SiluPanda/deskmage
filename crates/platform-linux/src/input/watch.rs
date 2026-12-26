@@ -24,6 +24,7 @@ use deskmage_core::geometry::Point;
 use deskmage_core::platform::{PlatformError, PlatformResult, RawEventHandler, StreamHandle};
 use deskmage_core::sovereignty::{RawInputEvent, RawInputKind};
 
+use crate::capture::connect_display;
 use crate::keys::{evdev, evdev_key, x11_key};
 use crate::poll_stop::PollStop;
 
@@ -473,8 +474,7 @@ fn spawn_events(
 
 /// Watch XInput2 raw events on the X11 display.
 pub fn watch_x11(handler: RawEventHandler) -> PlatformResult<StreamHandle> {
-    let (conn, screen) = x11rb::connect(None)
-        .map_err(|e| PlatformError::Unsupported(format!("no X11 display: {e}")))?;
+    let (conn, screen) = connect_display()?;
     watch_x11_on(conn, screen, handler)
 }
 

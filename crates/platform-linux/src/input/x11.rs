@@ -36,6 +36,7 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
+use crate::capture::connect_display;
 use crate::keys::{char_keysym, key_keysym, wheel_clicks};
 use crate::layout::{self, Layouts, Stroke};
 use crate::windows::coord;
@@ -179,8 +180,7 @@ struct X11 {
 
 impl X11 {
     fn connect() -> PlatformResult<X11> {
-        let (conn, screen) = x11rb::connect(None)
-            .map_err(|e| PlatformError::Unsupported(format!("no X11 display: {e}")))?;
+        let (conn, screen) = connect_display()?;
         X11::over(conn, screen)
     }
 

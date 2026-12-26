@@ -13,11 +13,13 @@ use zbus::Connection;
 
 use super::apps::DesktopApp;
 use super::fake::{self, Desktop, Node, Shared};
+use super::open::{Launch, Want};
 use super::roles::{role, state};
 use super::*;
-use crate::dbus::BusThread;
 use crate::dbus::testing::pair;
+use crate::dbus::{BusThread, next_message};
 use crate::windows::Windows;
+use crate::x11fake::{FakeX, State};
 
 pub(crate) const APP: &str = ":1.7";
 pub(crate) const OTHER: &str = ":1.9";
@@ -2838,14 +2840,33 @@ async fn open(
     app: DesktopApp,
     launch: impl FnOnce() + Send + 'static,
 ) -> PlatformResult<AppContext> {
+    let launch = Mutex::new(Some(launch));
+    open_told(ax, app, Want::App, move |_| {
+        let launch = launch.lock().unwrap().take();
+        launch.expect("it was launched twice")();
+    })
+    .await
+}
+
+struct Launcher<F>(F);
+
+impl<F: Fn(Option<&str>) + Sync> Launch for Launcher<F> {
+    async fn launch(&self, told: Option<&str>) -> PlatformResult<()> {
+        (self.0)(told);
+        Ok(())
+    }
+}
+
+/// `launch` gets the name under which the desktop was told of the app.
+async fn open_told(
+    ax: &LinuxAccessibility,
+    app: DesktopApp,
+    want: Want,
+    launch: impl Fn(Option<&str>) + Send + Sync + 'static,
+) -> PlatformResult<AppContext> {
     let inner = ax.inner.clone();
-    let opened = async move {
-        let launch = async || {
-            launch();
-            Ok(())
-        };
-        open::open(&inner, &app, launch).await
-    };
+    let launch = Launcher(launch);
+    let opened = async move { open::open(&inner, &app, want, &launch).await };
     ax.bus.run(opened).await
 }
 
@@ -2969,4 +2990,261 @@ async fn an_app_that_never_joins_the_bus_is_open_when_its_window_is_in_front() {
     .unwrap();
     assert_eq!(there.pid, Some(4_000_050));
     assert_eq!(there.bundle_id.as_deref(), Some("kitty"));
+}
+
+/// A Wayland desktop that launchers tell of apps through an X server.
+fn told_through_x(desk: &Shared) -> (LinuxAccessibility, Connection, Arc<FakeX>) {
+    desk.lock().unwrap().wayland = true;
+    let (mut ax, server) = backend(desk, None);
+    let x = Arc::new(FakeX::start(State::default()).0);
+    let there = x.clone();
+    let shell = Shell::raising(true).told_by(Arc::new(move || Ok((there.connect(), 0))));
+    Arc::get_mut(&mut ax.inner).unwrap().shell = Some(shell);
+    (ax, server, x)
+}
+
+/// GNOME leaves the window of an app that runs behind the others, unless the
+/// app shows it that the user asks for it.
+#[tokio::test]
+async fn on_wayland_an_app_that_runs_can_show_that_the_user_asks_for_it() {
+    let desk = desktop();
+    let (ax, server, x) = told_through_x(&desk);
+    let terminal = installed("org.demo.Terminal", "Demo Terminal", "demo-terminal");
+    let (d, bus, heard) = (desk.clone(), server.clone(), x.clone());
+    let there = open_told(&ax, terminal, Want::App, move |told| {
+        let id = told.expect("the desktop was not told").to_string();
+        let said = heard.state.lock().unwrap().announced.clone();
+        let new = format!(r#"new: ID="{id}" NAME="Demo Terminal" "#);
+        assert!(said.len() == 1 && said[0].starts_with(&new), "{said:?}");
+        let (d, bus) = (d.clone(), bus.clone());
+        tokio::spawn(async move {
+            bring(&d, OTHER, &p(1));
+            say(&bus, p(1), "StateChanged", "active").await;
+        });
+    });
+    assert_eq!(there.await.unwrap().pid, Some(OTHER_PID as i32));
+    // It is there: the desktop waits for it no longer.
+    x.wait_for("the end of it", |s| {
+        let last = s.announced.last();
+        last.is_some_and(|a| a.starts_with("remove: "))
+    });
+}
+
+/// It comes to the front of itself, but would not if it had said when it was
+/// asked for, and the user pressed a key while it started.
+#[tokio::test]
+async fn on_wayland_an_app_that_has_yet_to_start_is_not_announced() {
+    let desk = desktop();
+    let (ax, server, x) = told_through_x(&desk);
+    let (d, bus) = (desk.clone(), server.clone());
+    let paint = installed("org.demo.Paint", "Paint", "demo-paint");
+    let there = open_told(&ax, paint, Want::App, move |told| {
+        assert_eq!(told, None);
+        let (d, bus) = (d.clone(), bus.clone());
+        tokio::spawn(async move {
+            const PAINT: &str = ":1.31";
+            {
+                let mut d = d.lock().unwrap();
+                d.app(PAINT, 4_000_031, "demo-paint");
+                let frame = Node::new(role::FRAME, "Untitled").at(0, 0, 500, 500);
+                d.add(PAINT, &p(1), ROOT_PATH, frame);
+            }
+            bring(&d, PAINT, &p(1));
+            say(&bus, p(1), "StateChanged", "active").await;
+        });
+    });
+    assert_eq!(there.await.unwrap().pid, Some(4_000_031));
+    assert_eq!(x.state.lock().unwrap().announced, [""; 0]);
+}
+
+/// The user pressed a key right after the desktop was told, so it left the
+/// app behind. One that is asked on the session bus is asked once more.
+#[tokio::test]
+async fn on_wayland_an_app_that_stays_behind_is_asked_once_more() {
+    let desk = desktop();
+    let (ax, server, x) = told_through_x(&desk);
+    let terminal = DesktopApp {
+        bus_name: Some("org.demo.Terminal".into()),
+        ..installed("org.demo.Terminal", "Demo Terminal", "demo-terminal")
+    };
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (d, bus, ids) = (desk.clone(), server.clone(), asked.clone());
+    let clock = x.clone();
+    let there = open_told(&ax, terminal, Want::App, move |told| {
+        clock.state.lock().unwrap().time += 5000;
+        let mut ids = ids.lock().unwrap();
+        ids.push(told.expect("the desktop was not told").to_string());
+        if ids.len() == 2 {
+            let (d, bus) = (d.clone(), bus.clone());
+            tokio::spawn(async move {
+                bring(&d, OTHER, &p(1));
+                say(&bus, p(1), "StateChanged", "active").await;
+            });
+        }
+    });
+    assert_eq!(there.await.unwrap().pid, Some(OTHER_PID as i32));
+    let asked = asked.lock().unwrap();
+    assert_ne!(asked[0], asked[1], "the desktop knows each name but once");
+    x.wait_for("the end of both", |s| s.announced.len() == 4);
+}
+
+/// A page is opened in the browser that runs, wherever its window is. Then
+/// the window is raised: many browsers cannot do it by themselves.
+#[tokio::test]
+async fn a_page_opens_in_a_browser_that_runs_and_that_comes_to_the_front() {
+    let desk = desktop();
+    let d = desk.clone();
+    let screen = Arc::new(Screen {
+        windows: Mutex::new(vec![Window {
+            id: 7,
+            class: vec!["demo-terminal".into()],
+            shown: true,
+            ..Window::default()
+        }]),
+        on_raise: Some(Box::new(move |_| bring(&d, OTHER, &p(1)))),
+        ..Screen::default()
+    });
+    let (ax, _server) = backend_on(&desk, None, Some(screen.clone()));
+    let browser = installed("org.demo.Terminal", "Demo Terminal", "demo-terminal");
+    let opened = Arc::new(Mutex::new(0));
+    // The second time it is in front already. The page still has to open.
+    for times in [1, 2] {
+        let (o, s) = (opened.clone(), screen.clone());
+        let there = open_told(&ax, browser.clone(), Want::Page, move |_| {
+            assert_eq!(s.raised.lock().unwrap().len(), times - 1);
+            *o.lock().unwrap() += 1;
+        });
+        assert_eq!(there.await.unwrap().pid, Some(OTHER_PID as i32));
+        assert_eq!(*opened.lock().unwrap(), times);
+    }
+}
+
+/// A browser is not on the accessibility bus while the desktop's
+/// accessibility is off. It is there once what was in front no longer is, and
+/// there is a window more.
+#[tokio::test]
+async fn on_wayland_an_app_that_tells_nothing_of_itself_is_seen_to_come() {
+    const EDITOR: fake::Drawn = (100, 100, 400, 400);
+    const BROWSER: fake::Drawn = (66, 32, 1374, 868);
+    let desk = desktop();
+    desk.lock().unwrap().gnome_wayland(&[EDITOR]);
+    let (ax, server) = backend(&desk, None);
+    let browser = installed("firefox", "Firefox", "demo-firefox");
+    let began = std::time::Instant::now();
+    // The second time nothing tells what is in front from the start.
+    for drawn in [&[EDITOR, BROWSER][..], &[EDITOR, BROWSER, BROWSER]] {
+        let (d, bus) = (desk.clone(), server.clone());
+        let there = open(&ax, browser.clone(), move || {
+            tokio::spawn(async move {
+                {
+                    let mut d = d.lock().unwrap();
+                    d.node(APP, &p(1)).states.retain(|s| *s != state::ACTIVE);
+                    d.draw(drawn);
+                }
+                say(&bus, p(1), "StateChanged", "active").await;
+            });
+        });
+        let nothing_but_its_name = AppContext {
+            name: "Firefox".into(),
+            ..AppContext::default()
+        };
+        assert_eq!(there.await, Ok(nothing_but_its_name));
+    }
+    assert!(began.elapsed() < Duration::from_secs(12));
+}
+
+#[tokio::test]
+async fn what_a_launcher_starts_finds_the_name_that_the_desktop_was_told() {
+    let file = std::env::temp_dir().join(format!("deskmage-told-{}", std::process::id()));
+    let script = r#"echo "$XDG_ACTIVATION_TOKEN|$DESKTOP_STARTUP_ID" > "$0""#;
+    let args = || vec!["-c".into(), script.into(), file.clone().into()];
+    open::run("sh", args(), Some("me_TIME7")).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "me_TIME7|me_TIME7\n"
+    );
+    std::fs::remove_file(&file).unwrap();
+}
+
+/// An app that opens when it is asked over D-Bus, once it `may`.
+struct Asked {
+    may: Arc<tokio::sync::Notify>,
+    /// What it was told with that.
+    told: Arc<Mutex<Vec<(String, String)>>>,
+    pages: Arc<Mutex<Vec<String>>>,
+}
+
+type About = std::collections::BTreeMap<String, OwnedVariant>;
+
+#[zbus::interface(name = "org.freedesktop.Application")]
+impl Asked {
+    async fn activate(&self, about: About) {
+        self.open(Vec::new(), about).await;
+    }
+
+    async fn open(&self, pages: Vec<String>, about: About) {
+        let text = |v| String::try_from(v).unwrap();
+        let about = about.into_iter().map(|(k, v)| (k, text(v))).collect();
+        *self.told.lock().unwrap() = about;
+        *self.pages.lock().unwrap() = pages;
+        self.may.notified().await;
+    }
+}
+
+#[tokio::test]
+async fn whoever_asks_an_app_to_open_stays_until_it_answers() {
+    let (may, told) = (Arc::new(tokio::sync::Notify::new()), Arc::default());
+    let app = Asked {
+        may: may.clone(),
+        told: Arc::clone(&told),
+        pages: Arc::default(),
+    };
+    let (client, server) = pair(|b| b.serve_at("/org/demo/To_Do", app)).await;
+    let mut seen = zbus::MessageStream::from(&server);
+    // It is slow to start. That is no failure.
+    let soon = Duration::from_millis(50);
+    let asked = open::ask_to_open(client, "org.demo.To-Do", None, Some("me_TIME7"), soon).await;
+    assert_eq!(asked, Ok(()));
+    let request = next_message(&mut seen).await.unwrap().unwrap();
+    assert_eq!(request.header().member().unwrap().as_str(), "Activate");
+    let names = ["activation-token", "desktop-startup-id"];
+    assert_eq!(
+        *told.lock().unwrap(),
+        names.map(|n| (n.to_string(), "me_TIME7".to_string()))
+    );
+    // A bus delivers nothing for one who has left.
+    let more = tokio::time::timeout(soon, next_message(&mut seen)).await;
+    assert!(more.is_err(), "it did not wait for the answer: {more:?}");
+    may.notify_one();
+    let more = tokio::time::timeout(Duration::from_secs(10), next_message(&mut seen)).await;
+    assert!(!matches!(more, Ok(Some(Ok(_))) | Err(_)), "{more:?}");
+}
+
+#[tokio::test]
+async fn an_app_that_cannot_be_asked_to_open_is_told_apart() {
+    let app = Asked {
+        may: Arc::default(),
+        told: Arc::default(),
+        pages: Arc::default(),
+    };
+    let (client, _server) = pair(|b| b.serve_at("/org/demo/Notes", app)).await;
+    let soon = Duration::from_secs(10);
+    let asked = open::ask_to_open(client, "org.demo.Tasks", None, None, soon).await;
+    assert!(asked.is_err(), "{asked:?}");
+}
+
+#[tokio::test]
+async fn an_app_is_asked_over_d_bus_to_open_a_page() {
+    let pages = Arc::default();
+    let app = Asked {
+        may: Arc::new(tokio::sync::Notify::new()),
+        told: Arc::default(),
+        pages: Arc::clone(&pages),
+    };
+    app.may.notify_one();
+    let (client, _server) = pair(|b| b.serve_at("/org/demo/Web", app)).await;
+    let (page, soon) = ("https://example.org/", Duration::from_secs(10));
+    let asked = open::ask_to_open(client, "org.demo.Web", Some(page), None, soon).await;
+    assert_eq!(asked, Ok(()));
+    assert_eq!(*pages.lock().unwrap(), [page.to_string()]);
 }

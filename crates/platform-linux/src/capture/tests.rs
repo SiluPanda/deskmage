@@ -9,6 +9,7 @@ use std::time::Duration;
 use deskmage_core::events::{EventRouter, UiEventKind};
 use deskmage_core::frame::FramePipeline;
 use deskmage_core::snapshot::SnapshotRegistry;
+use x11rb::rust_connection::DefaultStream;
 
 use super::*;
 use crate::a11y::fake::{Desktop, Node};
@@ -668,4 +669,20 @@ async fn on_wayland_a_screenshot_is_taken_only_when_nothing_secret_shows() {
     // No portal call was made for any refusal: the picture is still there.
     assert!(file.exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// XWayland whose desktop never got to run it takes the call, and that is
+/// all. Without a limit, deskmage would hang there without a word.
+#[test]
+fn an_x_server_that_takes_the_call_and_says_nothing_is_given_up() {
+    let (here, _server) = std::os::unix::net::UnixStream::pair().unwrap();
+    let connect = move || {
+        let (stream, _) = DefaultStream::from_unix_stream(here).unwrap();
+        RustConnection::connect_to_stream(stream, 0).map(|c| (c, 0))
+    };
+    let given_up = connect_within(Duration::from_millis(50), connect);
+    let Err(PlatformError::Timeout(why)) = given_up else {
+        panic!("it did not give up");
+    };
+    assert!(why.starts_with("the X server at"), "{why}");
 }

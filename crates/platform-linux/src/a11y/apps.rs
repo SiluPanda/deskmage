@@ -5,6 +5,7 @@
 //! otherwise its executable's file name (`gnome-terminal-server`,
 //! `keepassxc`).
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use deskmage_core::apps::is_everywhere;
@@ -77,8 +78,13 @@ pub struct DesktopApp {
     pub path: PathBuf,
     /// The program it runs (`gnome-text-editor`).
     pub program: Option<String>,
+    /// The same as its file has it (`/usr/bin/gnome-text-editor`).
+    pub command: Option<PathBuf>,
     /// The class of its windows, where it says one.
     pub class: Option<String>,
+    /// The name it goes by on the session bus, if it opens when asked there
+    /// (`DBusActivatable`).
+    pub bus_name: Option<String>,
     /// Not in the desktop's menus.
     pub hidden: bool,
 }
@@ -87,6 +93,7 @@ impl DesktopApp {
     fn read(id: &str, path: PathBuf, text: &str) -> DesktopApp {
         let entry = |k| ini_value(text, "Desktop Entry", k);
         let says = |k| entry(k).is_some_and(|v| v == "true");
+        let command = entry("Exec").as_deref().and_then(command_of);
         DesktopApp {
             id: id.to_string(),
             name: entry("Name").unwrap_or_else(|| id.to_string()),
@@ -98,8 +105,14 @@ impl DesktopApp {
                 .filter(|k| !k.is_empty())
                 .collect(),
             path,
-            program: entry("Exec").as_deref().and_then(program_of),
+            program: command.as_deref().and_then(program_of),
+            command,
             class: entry("StartupWMClass"),
+            // It is the file's name. One that is no name for the bus cannot
+            // be asked, whatever the file says.
+            bus_name: says("DBusActivatable")
+                .then(|| id.to_string())
+                .filter(|n| zbus::names::WellKnownName::try_from(n.as_str()).is_ok()),
             hidden: says("NoDisplay")
                 || says("Hidden")
                 || entry("Type").is_some_and(|t| t != "Application"),
@@ -138,6 +151,69 @@ impl DesktopApp {
     }
 }
 
+impl DesktopApp {
+    /// Whether one of the user's processes is this app.
+    pub fn runs(&self) -> bool {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        self.runs_in(Path::new("/proc"), &path)
+    }
+
+    fn runs_in(&self, proc: &Path, path: &OsStr) -> bool {
+        let home = self.home(path);
+        let Ok(processes) = std::fs::read_dir(proc) else {
+            return false;
+        };
+        processes.flatten().any(|p| {
+            // Of other users' processes this cannot be read.
+            let Ok(exe) = std::fs::read_link(p.path().join("exe")) else {
+                return false;
+            };
+            let pid = p.file_name().to_str().and_then(|n| n.parse().ok());
+            let name = pid.and_then(|pid| app_identity_in(proc, pid));
+            name.is_some_and(|n| self.goes_by(&n))
+                || home.as_ref().is_some_and(|home| home.holds(&exe))
+        })
+    }
+
+    /// Where its programs are, if that is a place of its own. Chrome's is
+    /// `/opt/google/chrome`: `google-chrome-stable` starts what is just
+    /// called `chrome` there.
+    fn home(&self, path: &OsStr) -> Option<Home> {
+        let command = self.command.as_deref()?;
+        if let Ok(snap) = command.strip_prefix("/snap/bin") {
+            let name = snap.to_str()?.split('.').next()?;
+            return Some(Home::Snap(Path::new("/snap").join(name)));
+        }
+        let shared = || std::env::split_paths(path);
+        let command = match command.has_root() {
+            true => command.to_path_buf(),
+            false => shared().map(|d| d.join(command)).find(|c| c.is_file())?,
+        };
+        let real = std::fs::canonicalize(command).ok()?;
+        let home = real.parent()?;
+        // Where the shell looks for programs, there are many apps'.
+        let is = |d: PathBuf| std::fs::canonicalize(d).is_ok_and(|d| d == home);
+        (!shared().any(is)).then(|| Home::Folder(home.to_path_buf()))
+    }
+}
+
+/// Where an app has its programs.
+enum Home {
+    /// In this folder.
+    Folder(PathBuf),
+    /// Somewhere in this one.
+    Snap(PathBuf),
+}
+
+impl Home {
+    fn holds(&self, exe: &Path) -> bool {
+        match self {
+            Home::Folder(home) => exe.parent() == Some(home),
+            Home::Snap(home) => exe.starts_with(home),
+        }
+    }
+}
+
 /// `name` in small letters, without spaces, hyphens and the like: "to-do",
 /// "To Do" and "Todo" are one word.
 fn run_together(name: &str) -> String {
@@ -145,9 +221,16 @@ fn run_together(name: &str) -> String {
     letters.flat_map(char::to_lowercase).collect()
 }
 
-/// The program an `Exec` line runs. None if that is something that runs
+/// The command an `Exec` line begins with, without what `env` sets for it.
+fn command_of(exec: &str) -> Option<PathBuf> {
+    let mut words = exec.split_whitespace().map(|w| w.trim_matches('"'));
+    let first = words.find(|w| *w != "env" && !w.ends_with("/env") && !w.contains('='))?;
+    Some(PathBuf::from(first))
+}
+
+/// The program that `command` runs. None if that is something that runs
 /// other programs, which says nothing about the app.
-fn program_of(exec: &str) -> Option<String> {
+fn program_of(command: &Path) -> Option<String> {
     const RUNNERS: &[&str] = &[
         "bash",
         "electron",
@@ -166,9 +249,7 @@ fn program_of(exec: &str) -> Option<String> {
         "wine",
         "xdg-open",
     ];
-    let mut words = exec.split_whitespace().map(|w| w.trim_matches('"'));
-    let first = words.find(|w| *w != "env" && !w.ends_with("/env") && !w.contains('='))?;
-    let program = Path::new(first).file_name()?.to_str()?;
+    let program = command.file_name()?.to_str()?;
     (!RUNNERS.contains(&program)).then(|| program.to_string())
 }
 
@@ -207,6 +288,13 @@ impl Installed {
             }
         }
         Installed(out)
+    }
+
+    /// The one with the desktop file `id` (`firefox.desktop`), as the desktop
+    /// calls it. It need not be in the menus.
+    pub fn called(&self, id: &str) -> Option<&DesktopApp> {
+        let id = id.strip_suffix(".desktop").unwrap_or(id);
+        self.0.iter().find(|a| a.id == id)
     }
 
     /// The app the user calls `query`: its id, its name, the last part of
@@ -573,6 +661,97 @@ mod tests {
         assert_eq!(name(&["libreoffice"]), None);
         assert_eq!(name(&["libreoffice", "calc"]).as_deref(), Some("Calc"));
         assert_eq!(name(&["something-else", ""]), None);
+    }
+
+    #[test]
+    fn an_app_that_opens_when_asked_over_d_bus_has_its_name_there() {
+        let apps = installed(
+            "asked",
+            &[
+                (
+                    "a",
+                    "org.gnome.TextEditor.desktop",
+                    "Name=Text Editor\nDBusActivatable=true",
+                ),
+                ("a", "org.gnome.Calculator.desktop", "Name=Calculator"),
+                (
+                    "a",
+                    "org.gnome.Maps.desktop",
+                    "Name=Maps\nDBusActivatable=false",
+                ),
+                // Its file's name is no name for the bus.
+                ("a", "draw.desktop", "Name=Draw\nDBusActivatable=true"),
+            ],
+        );
+        let bus_name = |q| apps.find(q).unwrap().bus_name.as_deref();
+        assert_eq!(bus_name("Text Editor"), Some("org.gnome.TextEditor"));
+        assert_eq!(bus_name("Calculator"), None);
+        assert_eq!(bus_name("Maps"), None);
+        assert_eq!(bus_name("Draw"), None);
+    }
+
+    #[test]
+    fn an_app_runs_if_one_of_the_users_processes_is_it() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("deskmage-runs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // A program has one path here: /tmp is a link on some systems.
+        let root = std::fs::canonicalize(&root).unwrap();
+        let (bin, proc) = (root.join("bin"), root.join("proc"));
+        for dir in ["bin", "opt/chrome", "proc/1", "proc/20", "proc/sys"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for program in ["bin/vlc", "bin/mpv", "opt/chrome/google-chrome"] {
+            std::fs::write(root.join(program), "").unwrap();
+        }
+        symlink(
+            root.join("opt/chrome/google-chrome"),
+            bin.join("chrome-stable"),
+        )
+        .unwrap();
+        let app = |id: &str, exec: String| {
+            let text = format!("[Desktop Entry]\nName=The {id}\nExec={exec}");
+            DesktopApp::read(id, PathBuf::new(), &text)
+        };
+        // Another user's process: nobody may see what it runs.
+        std::fs::write(proc.join("1/comm"), "vlc\n").unwrap();
+        let runs = |app: &DesktopApp, exe: PathBuf| {
+            let _ = std::fs::remove_file(proc.join("20/exe"));
+            symlink(exe, proc.join("20/exe")).unwrap();
+            app.runs_in(&proc, bin.as_os_str())
+        };
+        let vlc = app("vlc", "vlc %U".into());
+        assert!(runs(&vlc, bin.join("vlc")));
+        assert!(!runs(&vlc, bin.join("mpv")), "all programs are there");
+        for exec in [
+            "chrome-stable %U",
+            &format!("{}/chrome-stable %U", bin.display()),
+        ] {
+            let chrome = app("google-chrome", exec.into());
+            assert!(runs(&chrome, root.join("opt/chrome/chrome")), "{exec}");
+            assert!(!runs(&chrome, root.join("opt/other/chrome")), "{exec}");
+        }
+        let chromium = app(
+            "chromium_chromium",
+            "env BAMF_DESKTOP_FILE_HINT=/x.desktop /snap/bin/chromium %U".into(),
+        );
+        let snap =
+            |name| PathBuf::from(format!("/snap/{name}/299/usr/lib/chromium-browser/chrome"));
+        assert!(runs(&chromium, snap("chromium")));
+        assert!(!runs(&chromium, snap("chromium-dev")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_app_that_the_desktop_names_need_not_be_in_the_menus() {
+        let chrome = "Name=Google Chrome\nNoDisplay=true";
+        let apps = installed("by-id", &[("a", "com.google.Chrome.desktop", chrome)]);
+        assert!(apps.find("Google Chrome").is_none());
+        for id in ["com.google.Chrome.desktop", "com.google.Chrome"] {
+            assert_eq!(apps.called(id).unwrap().name, "Google Chrome");
+        }
+        assert!(apps.called("Google Chrome").is_none());
     }
 
     #[test]

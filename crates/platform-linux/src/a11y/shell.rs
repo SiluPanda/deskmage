@@ -20,21 +20,22 @@
 //! over them: the bar, the dock, a message. The shell calls sensitive what
 //! of these takes the pointer.
 
-use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use deskmage_core::geometry::{Point, Rect};
 use deskmage_core::platform::{PlatformError, PlatformResult};
-use tokio::process::Command;
 use tokio::sync::OnceCell;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use zbus::Connection;
 
+use super::open::answer_of;
 use super::roles::state;
 use super::{ACCESSIBLE, COORD_SCREEN, ObjRef, apps, children, extents, lock, states};
-use crate::dbus::{CALL_TIMEOUT, next_message, property};
+use crate::capture::{Connect, connect_display};
+use crate::dbus::{next_message, property};
+use crate::startup::{self, Announced};
 
 /// What the shell calls itself.
 pub const NAME: &str = "gnome-shell";
@@ -93,9 +94,34 @@ pub struct Shell {
     /// What was drawn when it last was at rest.
     still: Mutex<Option<Vec<Rect>>>,
     raises: OnceCell<bool>,
+    /// How X11 programs reach it: it listens to launchers among them.
+    x11: Option<Connect>,
 }
 
 impl Shell {
+    /// The one of the desktop that deskmage runs on.
+    pub fn here() -> Shell {
+        Shell {
+            x11: Some(Arc::new(connect_display)),
+            ..Shell::default()
+        }
+    }
+
+    /// The same, for launchers with `x11`.
+    #[cfg(test)]
+    pub fn told_by(self, x11: Connect) -> Shell {
+        Shell {
+            x11: Some(x11),
+            ..self
+        }
+    }
+
+    /// Tell it that the user asks for the app called `app` now. `None`: it
+    /// cannot be told.
+    pub async fn announce(&self, app: &str) -> Option<Announced> {
+        startup::announce(self.x11.clone()?, app, startup::TOLD_WITHIN).await
+    }
+
     /// One that raises the window that gets the keys, or may not.
     #[cfg(test)]
     pub fn raising(raises: bool) -> Shell {
@@ -314,15 +340,8 @@ async fn read(conn: &Connection, group: &ObjRef) -> PlatformResult<Option<Vec<Re
 /// does that, unless it is told not to.
 async fn ask_whether_it_raises() -> bool {
     let setting = async |key: &str| {
-        let mut ask = Command::new("gsettings");
-        ask.args(["get", "org.gnome.desktop.wm.preferences", key])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let told = tokio::time::timeout(CALL_TIMEOUT, ask.output()).await;
-        let told = told.ok()?.ok().filter(|o| o.status.success())?;
-        let answer = String::from_utf8(told.stdout).ok()?;
-        Some(answer.trim().to_string())
+        let where_it_is = ["get", "org.gnome.desktop.wm.preferences", key];
+        answer_of("gsettings", where_it_is).await
     };
     let (focus, raise) = tokio::join!(setting("focus-mode"), setting("raise-on-click"));
     focus.as_deref() == Some("'click'") && raise.as_deref() == Some("true")

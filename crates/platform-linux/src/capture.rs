@@ -19,7 +19,7 @@
 
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use deskmage_core::events::EventRouter;
@@ -30,6 +30,7 @@ use deskmage_core::platform::{
 };
 use deskmage_core::privacy::{MaskedFrame, PixelFormat, RawFrame, SecureFieldMask};
 use x11rb::connection::Connection as _;
+use x11rb::errors::ConnectError;
 use x11rb::protocol::damage::{self, ConnectionExt as _};
 use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::render::{self, ConnectionExt as _};
@@ -205,8 +206,35 @@ pub(crate) fn x_err(e: impl std::fmt::Display) -> PlatformError {
 /// How to reach the display (another connection per frame stream).
 pub type Connect = Arc<dyn Fn() -> PlatformResult<(RustConnection, usize)> + Send + Sync>;
 
+/// How long an X server gets to let a client in. XWayland starts only when
+/// the first one comes.
+const CONNECTED_WITHIN: Duration = Duration::from_secs(10);
+
+/// The display that `DISPLAY` names.
 pub(crate) fn connect_display() -> PlatformResult<(RustConnection, usize)> {
-    x11rb::connect(None).map_err(|e| PlatformError::Unsupported(format!("no X11 display: {e}")))
+    connect_within(CONNECTED_WITHIN, || x11rb::connect(None))
+}
+
+/// `connect` waits for as long as it takes. A server that hangs, or one that
+/// its desktop never got to run, takes the call and says nothing.
+fn connect_within(
+    limit: Duration,
+    connect: impl FnOnce() -> Result<(RustConnection, usize), ConnectError> + Send + 'static,
+) -> PlatformResult<(RustConnection, usize)> {
+    let (tell, told) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("deskmage-x11".into())
+        .spawn(move || {
+            let _ = tell.send(connect());
+        })
+        .map_err(x_err)?;
+    match told.recv_timeout(limit) {
+        Ok(there) => there.map_err(|e| PlatformError::Unsupported(format!("no X11 display: {e}"))),
+        Err(_) => Err(PlatformError::Timeout(format!(
+            "the X server at {} does not answer",
+            std::env::var("DISPLAY").unwrap_or_default()
+        ))),
+    }
 }
 
 pub(crate) fn atom(conn: &RustConnection, name: &str) -> PlatformResult<u32> {

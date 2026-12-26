@@ -1,32 +1,52 @@
 //! Opening apps and pages, and waiting until they are in front.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+use deskmage_core::geometry::Rect;
 use deskmage_core::platform::{PlatformError, PlatformResult, StreamHandle};
 use deskmage_core::snapshot::AppContext;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
-use zbus::Connection;
+use zbus::{Connection, Variant};
 
 use super::apps::{self, DesktopApp, Installed};
-use super::{Inner, ROOT_PATH};
-use crate::dbus::{from_zbus, next_message};
+use super::shell::Shell;
+use super::{AppInfo, Inner, ObjRef, ROOT_PATH, children};
+use crate::dbus::{CALL_TIMEOUT, from_zbus, next_message};
+use crate::doctor::accessibility_is_on;
+use crate::portal::file_uri_path;
+use crate::startup::Announced;
 use crate::windows::Window;
 
 /// How long an app gets to come to the front: one that runs, and one that
 /// has to start.
 const RAISED_WITHIN: Duration = Duration::from_secs(5);
 const STARTED_WITHIN: Duration = Duration::from_secs(20);
+/// The same for one that opens a page and has no window that is known. It may
+/// start, or go by a name that its `.desktop` file does not say.
+const SHOWN_WITHIN: Duration = Duration::from_secs(10);
 /// How long an app whose window is in front gets to say so on the
 /// accessibility bus.
 const TOLD_WITHIN: Duration = Duration::from_secs(2);
-/// How long a launcher gets. Some end only when what they opened does.
-const LAUNCHED_WITHIN: Duration = Duration::from_secs(5);
+/// How often is looked where nothing says when to.
+const LOOK_AGAIN: Duration = Duration::from_millis(250);
+/// How long a launcher gets, and an app that is asked to open. Some launchers
+/// end only when what they opened does.
+const LAUNCHED_WITHIN: Duration = Duration::from_secs(2);
+
+/// What the user wants of an app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Want {
+    /// To have it in front.
+    App,
+    /// The same, with a page in it that only the launch opens.
+    Page,
+}
 
 /// Open the app called `name`, or bring it to the front if it runs, and
 /// wait until it is there.
@@ -38,14 +58,53 @@ pub(super) async fn open_app(inner: &Inner, name: &str) -> PlatformResult<AppCon
         .ok_or_else(|| {
             PlatformError::NotFound(format!("no installed application is called {name:?}"))
         })?;
-    open(inner, &app, async || launch(&app).await).await
+    let launch = Launchers {
+        app: &app,
+        url: None,
+    };
+    open(inner, &app, Want::App, &launch).await
 }
 
-/// Bring `app` to the front, with `launch` if it has no window yet.
+/// Open `url` with the app that the desktop has for it, and wait until that
+/// is in front. `None`: it was handed over, and it is not known to whom.
+pub(super) async fn open_url(inner: &Inner, url: &str) -> PlatformResult<Option<AppContext>> {
+    let scheme = url.split(':').next().unwrap_or("").to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https" | "mailto" | "file") {
+        return Err(PlatformError::unsupported(format!(
+            "opening {scheme}: addresses (only web, mail and file addresses are opened)"
+        )));
+    }
+    let Some(app) = handler(url, &scheme).await else {
+        return hand_over(url, None).await.map(|()| None);
+    };
+    let launch = Launchers {
+        app: &app,
+        url: Some(url),
+    };
+    match open(inner, &app, Want::Page, &launch).await {
+        // It goes by a name that is not known.
+        Err(PlatformError::Timeout(_)) if !runs(&app).await => Ok(None),
+        there => there.map(Some),
+    }
+}
+
+/// Whether a process of `app` runs.
+async fn runs(app: &DesktopApp) -> bool {
+    let app = app.clone();
+    tokio::task::spawn_blocking(move || app.runs())
+        .await
+        .unwrap_or(false)
+}
+
+/// Bring `app` to the front, with `launch` if it has no window yet, or none
+/// that can be raised from here, or a page is to be opened. On Wayland it can
+/// raise none: there `launch` gets the name under which the desktop was told
+/// of an app that runs.
 pub(super) async fn open(
     inner: &Inner,
     app: &DesktopApp,
-    launch: impl AsyncFnOnce() -> PlatformResult<()>,
+    want: Want,
+    launch: &impl Launch,
 ) -> PlatformResult<AppContext> {
     let conn = inner.conn().await?;
     let news = News::of(inner, &conn).await?;
@@ -55,7 +114,9 @@ pub(super) async fn open(
         app,
         before: None,
     };
-    if let Front::App(there) = opening.front().await {
+    if want == Want::App
+        && let Front::App(there) = opening.front().await
+    {
         return Ok(there);
     }
     let windows = inner.windows().await.unwrap_or_default();
@@ -67,54 +128,74 @@ pub(super) async fn open(
         .filter(mine)
         .find(|w| w.shown)
         .or_else(|| windows.iter().rev().find(mine));
-    let within = match window {
-        Some(w) => {
-            inner.activate(w.id).await?;
-            RAISED_WITHIN
-        }
-        None => {
-            opening.before = Some(Before {
-                apps: super::apps(&conn)
-                    .await?
-                    .into_iter()
-                    .map(|a| a.bus)
-                    .collect(),
-                windows: windows.iter().map(|w| w.id).collect(),
-            });
-            launch().await?;
-            STARTED_WITHIN
-        }
-    };
-    let deadline = Instant::now() + within;
-    let mut untold_since: Option<Instant> = None;
-    loop {
-        let late = Instant::now() >= deadline;
-        let mut until = deadline;
-        match opening.front().await {
-            Front::App(there) => return Ok(there),
-            Front::Window { window, keyboard } => {
-                let since = *untold_since.get_or_insert_with(Instant::now);
-                if late || since.elapsed() >= TOLD_WITHIN {
-                    return match keyboard {
-                        None => Ok(inner.context_of(window).await),
-                        Some(other) => Err(PlatformError::KeyboardHeld(other)),
-                    };
-                }
-                until = deadline.min(since + TOLD_WITHIN);
-            }
-            Front::Other if late => {
-                return Err(PlatformError::Timeout(format!(
-                    "{} did not come to the front",
-                    app.name
-                )));
-            }
-            Front::Other => untold_since = None,
-        }
-        tokio::select! {
-            () = news.signals.rung() => {}
-            () = tokio::time::sleep_until(until) => {}
-        }
+    if want == Want::App
+        && let Some(w) = window
+    {
+        inner.activate(w.id).await?;
+        return opening.until_front(&news.signals, RAISED_WITHIN).await;
     }
+    let apps = super::apps(&conn).await?;
+    // `None`: it is not on the bus. A process then says that it runs, but
+    // not whether it has a window.
+    let has_window = opening.has_window(&apps).await;
+    let ran = has_window.is_none() && runs(app).await;
+    // One that has yet to start comes to the front of itself. If it were
+    // announced, it would stay behind as soon as the user presses a key
+    // while it starts.
+    let shell = inner
+        .shell
+        .as_ref()
+        .filter(|_| ran || has_window == Some(true));
+    let told = !matches!(opening.front().await, Front::Untold);
+    let drawn = opening.drawn().await;
+    // Then apps are silent, and no shell tells of their windows.
+    let silent = !told && drawn.is_none() && accessibility_is_on().await == Ok(false);
+    opening.before = Some(Before {
+        told,
+        drawn,
+        ran,
+        silent,
+        apps: apps.into_iter().map(|a| a.bus).collect(),
+        windows: windows.iter().map(|w| w.id).collect(),
+    });
+    let within = match (window.is_some() || has_window == Some(true), want) {
+        (true, _) => RAISED_WITHIN,
+        (false, Want::App) => STARTED_WITHIN,
+        (false, Want::Page) => SHOWN_WITHIN,
+    };
+    let go = Go {
+        launch,
+        shell,
+        window: window.map(|w| w.id),
+        within,
+    };
+    match opening.goes(&go, &news.signals).await {
+        // It stays behind, too, if the user has pressed a key right after it
+        // was announced. An app that is asked on the bus may be asked again:
+        // it opens no second window.
+        Err(PlatformError::Timeout(_))
+            if shell.is_some() && want == Want::App && app.bus_name.is_some() =>
+        {
+            opening.goes(&go, &news.signals).await
+        }
+        there => there,
+    }
+}
+
+/// What starts an app, or opens a page in it.
+pub(super) trait Launch: Sync {
+    /// `told`: the name under which the desktop was told of the app.
+    fn launch(&self, told: Option<&str>) -> impl Future<Output = PlatformResult<()>> + Send;
+}
+
+/// How an app that has to be launched gets to the front.
+struct Go<'a, L> {
+    launch: &'a L,
+    /// The desktop has to be told that the user asks for it.
+    shell: Option<&'a Shell>,
+    /// Its window, if that can be raised.
+    window: Option<u32>,
+    within: Duration,
 }
 
 /// Rings when the accessibility bus brings a signal that was asked for.
@@ -224,6 +305,14 @@ struct Before {
     /// The apps' bus names.
     apps: HashSet<String>,
     windows: HashSet<u32>,
+    /// It was told what is in front.
+    told: bool,
+    /// What GNOME's shell drew for windows, if it says so.
+    drawn: Option<Vec<Rect>>,
+    /// The app ran, but not on the bus.
+    ran: bool,
+    /// Nothing will tell what is in front.
+    silent: bool,
 }
 
 struct Opening<'a> {
@@ -244,27 +333,92 @@ enum Front {
         window: Window,
         keyboard: Option<String>,
     },
+    /// None of the apps on the accessibility bus, and on Wayland nobody else
+    /// tells. Browsers, Electron and Qt apps are not on it as long as the
+    /// desktop's accessibility is off.
+    Untold,
     Other,
 }
 
 impl Opening<'_> {
+    /// Launch it, and wait until it is in front.
+    async fn goes(&self, go: &Go<'_, impl Launch>, news: &Bell) -> PlatformResult<AppContext> {
+        // The desktop waits for it until this is dropped.
+        let told = match go.shell {
+            Some(shell) => shell.announce(&self.app.name).await,
+            None => None,
+        };
+        go.launch.launch(told.as_ref().map(Announced::id)).await?;
+        if let Some(id) = go.window {
+            self.inner.activate(id).await?;
+        }
+        self.until_front(news, go.within).await
+    }
+
+    /// Wait until it is in front.
+    async fn until_front(&self, news: &Bell, within: Duration) -> PlatformResult<AppContext> {
+        let deadline = Instant::now() + within;
+        let mut untold_since: Option<Instant> = None;
+        loop {
+            let late = Instant::now() >= deadline;
+            let mut until = deadline;
+            match self.front().await {
+                Front::App(there) => return Ok(there),
+                Front::Window { window, keyboard } => {
+                    let since = *untold_since.get_or_insert_with(Instant::now);
+                    if late || since.elapsed() >= TOLD_WITHIN {
+                        return match keyboard {
+                            None => Ok(self.inner.context_of(window).await),
+                            Some(other) => Err(PlatformError::KeyboardHeld(other)),
+                        };
+                    }
+                    until = deadline.min(since + TOLD_WITHIN);
+                }
+                Front::Untold if self.may_be_there(late).await => {
+                    let since = *untold_since.get_or_insert_with(Instant::now);
+                    if late || since.elapsed() >= TOLD_WITHIN {
+                        return Ok(AppContext {
+                            name: self.app.name.clone(),
+                            ..AppContext::default()
+                        });
+                    }
+                    until = deadline.min(since + TOLD_WITHIN);
+                }
+                Front::Untold if !late => {
+                    untold_since = None;
+                    until = deadline.min(Instant::now() + LOOK_AGAIN);
+                }
+                Front::Untold | Front::Other if late => {
+                    return Err(PlatformError::Timeout(format!(
+                        "{} did not come to the front",
+                        self.app.name
+                    )));
+                }
+                Front::Untold | Front::Other => untold_since = None,
+            }
+            tokio::select! {
+                () = news.rung() => {}
+                () = tokio::time::sleep_until(until) => {}
+            }
+        }
+    }
+
     /// Something in front that was not there before the launch is taken to
     /// be the app, whatever it calls itself.
     async fn front(&self) -> Front {
         let new = |f: &dyn Fn(&Before) -> bool| self.before.as_ref().is_some_and(f);
         let mut keyboard = None;
-        if let Ok(Some((w, info))) = self.inner.active_window_now(self.conn).await {
-            let a = self.inner.app(self.conn, &w.bus).await;
-            // GNOME's terminal runs as `gnome-terminal-server`, which its
-            // `.desktop` file does not say.
-            let named = [a.identity.as_deref(), Some(&a.name), a.shown.as_deref()];
-            if named.into_iter().flatten().any(|n| self.app.goes_by(n))
-                || new(&|b| !b.apps.contains(&w.bus))
-            {
-                let title = Some(info.name);
-                return Front::App(self.inner.context(self.conn, &w.bus, title).await);
+        match self.inner.active_window_now(self.conn).await {
+            Ok(Some((w, info))) => {
+                let a = self.inner.app(self.conn, &w.bus).await;
+                if self.is(&a) || new(&|b| !b.apps.contains(&w.bus)) {
+                    let title = Some(info.name);
+                    return Front::App(self.inner.context(self.conn, &w.bus, title).await);
+                }
+                keyboard = Some(self.inner.context(self.conn, &w.bus, None).await.name);
             }
-            keyboard = Some(self.inner.context(self.conn, &w.bus, None).await.name);
+            Ok(None) if self.inner.shell.is_some() => return Front::Untold,
+            _ => {}
         }
         match self.inner.active().await {
             Some(window) if self.owns(&window) || new(&|b| !b.windows.contains(&window.id)) => {
@@ -272,6 +426,51 @@ impl Opening<'_> {
             }
             _ => Front::Other,
         }
+    }
+
+    /// Whether it is the app `a` of the accessibility bus.
+    fn is(&self, a: &AppInfo) -> bool {
+        // GNOME's terminal runs as `gnome-terminal-server`, which its
+        // `.desktop` file does not say.
+        let named = [a.identity.as_deref(), Some(&a.name), a.shown.as_deref()];
+        named.into_iter().flatten().any(|n| self.app.goes_by(n))
+    }
+
+    /// Whether it has a window, if it is one of `apps`.
+    async fn has_window(&self, apps: &[ObjRef]) -> Option<bool> {
+        let mut found = None;
+        for app in apps {
+            let a = self.inner.app(self.conn, &app.bus).await;
+            if self.is(&a) {
+                let windows = children(self.conn, app).await;
+                found = Some(windows.is_ok_and(|w| !w.is_empty()));
+                if found == Some(true) {
+                    break;
+                }
+            }
+        }
+        found
+    }
+
+    /// What GNOME's shell draws for windows, if it says so.
+    async fn drawn(&self) -> Option<Vec<Rect>> {
+        self.inner.shell.as_ref()?.drawn(self.conn).await
+    }
+
+    /// Whether the app can be what is in front, where that is not told. It
+    /// runs, or there is one window more than before. And something has
+    /// changed, unless it is `late` or no change would be told.
+    async fn may_be_there(&self, late: bool) -> bool {
+        let Some(before) = &self.before else {
+            return false;
+        };
+        let (was, now) = (&before.drawn, self.drawn().await);
+        let (changed, more) = match (was, &now) {
+            (Some(was), Some(now)) => (was != now, now.len() > was.len()),
+            _ => (false, false),
+        };
+        let changed = changed || before.told;
+        (changed || late || before.ran || before.silent) && (more || runs(self.app).await)
     }
 
     fn owns(&self, w: &Window) -> bool {
@@ -283,32 +482,124 @@ impl Opening<'_> {
     }
 }
 
-/// Start `app` as the desktop would: with `gio launch`, else `gtk-launch`.
-async fn launch(app: &DesktopApp) -> PlatformResult<()> {
-    let tries: [(&str, Vec<OsString>); 2] = [
-        ("gio", vec!["launch".into(), app.path.clone().into()]),
-        ("gtk-launch", vec![app.id.clone().into()]),
-    ];
-    let mut last = PlatformError::Unsupported("neither gio nor gtk-launch is installed".into());
-    for (program, args) in tries {
-        match run(program, args).await {
-            Ok(()) => return Ok(()),
-            Err(PlatformError::Unsupported(_)) => {}
-            Err(e) => last = e,
-        }
-    }
-    Err(last)
+/// Starts `app` as the desktop would, or opens `url` in it: asks it on the
+/// session bus if it can be asked there, else uses the desktop's launchers.
+struct Launchers<'a> {
+    app: &'a DesktopApp,
+    url: Option<&'a str>,
 }
 
-/// Open `url` with the desktop's handler for it (`xdg-open`).
-pub(super) async fn open_url(url: &str) -> PlatformResult<()> {
-    let scheme = url.split(':').next().unwrap_or("").to_ascii_lowercase();
-    if !matches!(scheme.as_str(), "http" | "https" | "mailto" | "file") {
-        return Err(PlatformError::unsupported(format!(
-            "opening {scheme}: addresses (only web, mail and file addresses are opened)"
-        )));
+impl Launch for Launchers<'_> {
+    async fn launch(&self, told: Option<&str>) -> PlatformResult<()> {
+        if let Some(name) = &self.app.bus_name
+            && let Ok(bus) = Connection::session().await
+            && ask_to_open(bus, name, self.url, told, LAUNCHED_WITHIN)
+                .await
+                .is_ok()
+        {
+            return Ok(());
+        }
+        if let Some(url) = self.url {
+            return hand_over(url, told).await;
+        }
+        let tries: [(&str, Vec<OsString>); 2] = [
+            ("gio", vec!["launch".into(), self.app.path.clone().into()]),
+            ("gtk-launch", vec![self.app.id.clone().into()]),
+        ];
+        let mut last = PlatformError::Unsupported("neither gio nor gtk-launch is installed".into());
+        for (program, args) in tries {
+            match run(program, args, told).await {
+                Ok(()) => return Ok(()),
+                Err(PlatformError::Unsupported(_)) => {}
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
     }
-    run("xdg-open", vec![url.into()]).await
+}
+
+/// Open `url` with whatever the desktop has for it.
+async fn hand_over(url: &str, told: Option<&str>) -> PlatformResult<()> {
+    run("xdg-open", vec![url.into()], told).await
+}
+
+/// Ask the app called `name` on `bus` to open, with `url` if there is one.
+/// The bus starts it first if it does not run. One that takes longer than
+/// `within` is taken to be on its way.
+///
+/// `gio launch` asks in the same way since GLib 2.86, but it leaves at once.
+/// And dbus-daemon, the bus of Ubuntu and Debian, delivers nothing for one who
+/// has left: an app that it had to start then runs, and opens no window. So
+/// `bus` stays connected until the app has answered, however long that takes.
+pub(super) async fn ask_to_open(
+    bus: Connection,
+    name: &str,
+    url: Option<&str>,
+    told: Option<&str>,
+    within: Duration,
+) -> PlatformResult<()> {
+    let name = name.to_string();
+    let path = format!("/{}", name.replace('.', "/").replace('-', "_"));
+    let (url, told) = (url.map(str::to_string), told.map(str::to_string));
+    let asked = tokio::spawn(async move {
+        const APPLICATION: Option<&str> = Some("org.freedesktop.Application");
+        // For apps of Wayland, and for those of X11.
+        let names = ["activation-token", "desktop-startup-id"];
+        let told = told.as_deref().into_iter();
+        let about: HashMap<&str, Variant<'_>> = told
+            .flat_map(|id| names.map(|name| (name, Variant::from(id))))
+            .collect();
+        let (to, path) = (Some(name.as_str()), path.as_str());
+        match url {
+            None => {
+                let about = (about,);
+                bus.call_method(to, path, APPLICATION, "Activate", &about)
+                    .await
+            }
+            Some(url) => {
+                let about = (vec![url], about);
+                bus.call_method(to, path, APPLICATION, "Open", &about).await
+            }
+        }
+        .map(drop)
+        .map_err(|e| from_zbus(e, &format!("asking {name} to open")))
+    });
+    match tokio::time::timeout(within, asked).await {
+        Err(_) => Ok(()),
+        Ok(answer) => {
+            answer.map_err(|e| PlatformError::Backend(format!("asking the app to open: {e}")))?
+        }
+    }
+}
+
+/// The app that the desktop opens `url` with, as far as it says.
+async fn handler(url: &str, scheme: &str) -> Option<DesktopApp> {
+    let kind = match scheme {
+        "file" => {
+            let path = file_uri_path(url).ok()?.into_os_string();
+            answer_of("xdg-mime", ["query".into(), "filetype".into(), path]).await?
+        }
+        _ => format!("x-scheme-handler/{scheme}"),
+    };
+    let id = answer_of("xdg-mime", ["query", "default", &kind]).await?;
+    let find = move || Installed::here().called(&id).cloned();
+    tokio::task::spawn_blocking(find).await.ok()?
+}
+
+/// What `program` says, if it has something to say in time.
+pub(super) async fn answer_of(
+    program: &str,
+    args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
+) -> Option<String> {
+    let mut ask = tokio::process::Command::new(program);
+    ask.args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let told = tokio::time::timeout(CALL_TIMEOUT, ask.output()).await;
+    let told = told.ok()?.ok().filter(|o| o.status.success())?;
+    let answer = String::from_utf8(told.stdout).ok()?.trim().to_string();
+    (!answer.is_empty()).then_some(answer)
 }
 
 /// Run a launcher until it is done, or has had its time: then what it
@@ -317,8 +608,13 @@ pub(super) async fn open_url(url: &str) -> PlatformResult<()> {
 /// What it starts outlives it and deskmage. So it gets no pipe of ours
 /// (whoever reads one waits until all who can write to it are gone), a
 /// process group of its own (a Ctrl-C is not meant for it), and starts in
-/// the home folder.
-async fn run(program: &str, args: Vec<OsString>) -> PlatformResult<()> {
+/// the home folder. It finds the name under which the desktop was `told` of
+/// it where launchers leave that.
+pub(super) async fn run(
+    program: &str,
+    args: Vec<OsString>,
+    told: Option<&str>,
+) -> PlatformResult<()> {
     use std::os::unix::process::CommandExt as _;
     let mut command = Command::new(program);
     command
@@ -327,6 +623,9 @@ async fn run(program: &str, args: Vec<OsString>) -> PlatformResult<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
+    if let Some(id) = told {
+        command.envs([("XDG_ACTIVATION_TOKEN", id), ("DESKTOP_STARTUP_ID", id)]);
+    }
     if let Some(home) = std::env::var_os("HOME").filter(|h| std::path::Path::new(h).is_dir()) {
         command.current_dir(home);
     }

@@ -3943,6 +3943,12 @@ impl Engine {
                 (Some(a), Some(b)) => a == b,
                 _ => front.bundle_id.is_some() && front.bundle_id == app.bundle_id,
             };
+            // An app that tells nothing of itself: whoever opened it has seen
+            // it come, and nothing says that another one is in front.
+            let untold = app.pid.is_none() && app.bundle_id.is_none();
+            if untold && front == AppContext::default() {
+                return Ok(opened);
+            }
             if same {
                 self.until_readable(run, &mut rx).await;
                 return Ok(opened);
@@ -10367,6 +10373,7 @@ mod page_backend_tests {
                 gate: Arc::new(DenyAllGate),
                 firewall: Firewall::default(),
                 config: EngineConfig {
+                    app_activation_timeout: Duration::from_millis(800),
                     app_window_timeout: Duration::from_millis(800),
                     ..EngineConfig::default()
                 },
@@ -10414,6 +10421,13 @@ mod page_backend_tests {
                 if self.escapes() < self.menus {
                     return Err(PlatformError::KeyboardHeld("Notes".into()));
                 }
+                if name == "Untold" {
+                    let name = name.to_string();
+                    return Ok(AppContext {
+                        name,
+                        ..AppContext::default()
+                    });
+                }
                 let opened = app(name, pid as i32);
                 *self.front.lock().unwrap() = opened.clone();
                 Ok(opened)
@@ -10445,6 +10459,27 @@ mod page_backend_tests {
             assert!(looks.contains(&looked), "{blank}: looked {looked} times");
             let waited = began.elapsed() >= Duration::from_millis(800);
             assert_eq!(waited, blank == usize::MAX, "{:?}", began.elapsed());
+        }
+    }
+
+    /// On Wayland nothing tells what is in front if that app does not. Then
+    /// it is open if whoever opened it says so, unless another one is there.
+    #[tokio::test]
+    async fn an_app_that_tells_nothing_of_itself_is_open_once_it_is_said_to_be() {
+        for (front, there) in [(AppContext::default(), true), (app("Notes", 99), false)] {
+            let desk = Shelf::new(vec!["Untold"], 0);
+            *desk.front.lock().unwrap() = front;
+            let batch = Batch {
+                id: None,
+                mode: ExecMode::Background,
+                actions: vec![Action::OpenApp {
+                    name: "Untold".into(),
+                }],
+            };
+            let res = desk.engine().run_batch(batch, None, None).await;
+            assert_eq!(res.is_completed(), there, "{:?}", res.status);
+            // There is nothing to read. A step that failed looks around once.
+            assert_eq!(desk.looks.load(Ordering::SeqCst), usize::from(!there));
         }
     }
 

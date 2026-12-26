@@ -10,6 +10,7 @@
 use x11rb::protocol::xkb::{ConnectionExt as _, ID, KeySymMap, KeyType, MapPart, VMod};
 use x11rb::rust_connection::RustConnection;
 
+use crate::capture::connect_display;
 use crate::keys::{char_keysym, keysym};
 
 /// The letters that had a keysym before Unicode gave one to each, in the
@@ -113,7 +114,7 @@ impl Layouts {
     /// Those of the X server: on Wayland that is Xwayland, which is told the
     /// same ones as every app. `None`: there is nobody to ask.
     pub fn read() -> Option<Layouts> {
-        let (conn, _) = x11rb::connect(None).ok()?;
+        let (conn, _) = connect_display().ok()?;
         let xkb = conn.xkb_use_extension(1, 0).ok()?.reply().ok()?;
         let there = xkb.supported.then(|| Layouts::of(&conn))??;
         (there.count() > 0).then_some(there)

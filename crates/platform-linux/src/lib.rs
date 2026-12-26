@@ -51,6 +51,8 @@ pub mod portal;
 pub mod secret;
 pub mod session;
 #[cfg(unix)]
+mod startup;
+#[cfg(unix)]
 pub mod windows;
 #[cfg(all(test, unix))]
 mod x11fake;

@@ -149,6 +149,12 @@ pub struct State {
     properties_to: Option<Client>,
     /// The one that hears what is sent to the root window, and what it hears.
     answers_to: Option<(Client, xproto::EventMask)>,
+    /// The time, by the server's clock.
+    pub time: u32,
+    /// What launchers have said of apps that start, message by message.
+    pub announced: Vec<String>,
+    /// Messages of theirs of which more parts are to come, by the window.
+    announcing: HashMap<u32, Vec<u8>>,
 }
 
 /// A client's end of the socket, for events, and its last request number.
@@ -195,6 +201,9 @@ impl Default for State {
             damage_to: None,
             properties_to: None,
             answers_to: None,
+            time: 0,
+            announced: Vec::new(),
+            announcing: HashMap::new(),
         }
     }
 }
@@ -270,6 +279,20 @@ impl State {
         };
         if let Some((to, _)) = self.answers_to.as_ref().filter(|a| a.1.contains(hears)) {
             send_to(to, event);
+        }
+    }
+
+    /// A part of a message about an app that starts.
+    fn announce(&mut self, e: &xproto::ClientMessageEvent, begins: bool) {
+        let said = self.announcing.entry(e.window).or_default();
+        if begins {
+            said.clear();
+        }
+        said.extend(e.data.as_data8());
+        if let Some(end) = said.iter().position(|b| *b == 0) {
+            let text = String::from_utf8_lossy(&said[..end]).into_owned();
+            self.announcing.remove(&e.window);
+            self.announced.push(text);
         }
     }
 
@@ -551,16 +574,8 @@ impl FakeX {
             let mut st = self.state.lock().unwrap();
             (st.properties_to.clone(), st.atom(name))
         };
-        let e = xproto::PropertyNotifyEvent {
-            response_type: xproto::PROPERTY_NOTIFY_EVENT,
-            sequence: 0,
-            window: ROOT,
-            atom,
-            time: 0,
-            state: xproto::Property::NEW_VALUE,
-        };
         let to = to.expect("no client asked for property changes");
-        send_to(&to, <[u8; 32]>::from(e).to_vec());
+        send_to(&to, property_notify(ROOT, atom, 0));
     }
 
     /// Part of `window` needs painting again.
@@ -732,6 +747,8 @@ fn serve(
     seq: Arc<AtomicU16>,
     changed: Arc<Condvar>,
 ) {
+    // The window of its own whose properties it wants to hear of.
+    let mut hears_of = None;
     let mut head = [0u8; 12];
     if stream.read_exact(&mut head).is_err() {
         return;
@@ -767,6 +784,7 @@ fn serve(
         // that changed it too: to one that has turned on XKB only if it has
         // asked for that.
         let mut remapped = false;
+        let mut changed_property = None;
         let reply = match Request::parse(header, &body, &mut Vec::new(), &Ext) {
             Ok(r) => {
                 if matches!(r, Request::DamageCreate(_)) {
@@ -783,6 +801,16 @@ fn serve(
                     && let Some(mask) = c.value_list.event_mask
                 {
                     st.answers_to = Some(((writer.clone(), seq.clone()), mask));
+                }
+                if let Request::CreateWindow(c) = &r
+                    && c.value_list.event_mask == Some(xproto::EventMask::PROPERTY_CHANGE)
+                {
+                    hears_of = Some(c.wid);
+                }
+                if let Request::ChangeProperty(p) = &r
+                    && hears_of == Some(p.window)
+                {
+                    changed_property = Some(property_notify(p.window, p.property, st.time));
                 }
                 let hears = !st.xkb_used || st.hears_keys;
                 remapped = matches!(r, Request::ChangeKeyboardMapping(_)) && hears;
@@ -801,8 +829,9 @@ fn serve(
                 return;
             }
         }
-        if remapped {
-            send_to(&(writer.clone(), seq.clone()), mapping_notify());
+        let news = remapped.then(mapping_notify).into_iter();
+        for event in news.chain(changed_property) {
+            send_to(&(writer.clone(), seq.clone()), event);
         }
     }
 }
@@ -835,6 +864,19 @@ fn mapping_notify() -> Vec<u8> {
         request: xproto::Mapping::KEYBOARD,
         first_keycode: MIN_KEYCODE,
         count: MAX_KEYCODE - MIN_KEYCODE,
+    };
+    <[u8; 32]>::from(e).to_vec()
+}
+
+/// The event a server sends when a property of `window` changes.
+fn property_notify(window: u32, atom: u32, time: u32) -> Vec<u8> {
+    let e = xproto::PropertyNotifyEvent {
+        response_type: xproto::PROPERTY_NOTIFY_EVENT,
+        sequence: 0,
+        window,
+        atom,
+        time,
+        state: xproto::Property::NEW_VALUE,
     };
     <[u8; 32]>::from(e).to_vec()
 }
@@ -967,7 +1009,13 @@ fn answer(st: &mut State, r: Request<'_>, sequence: u16) -> Option<Vec<u8>> {
                 st.answer(answer);
                 return None;
             }
-            let name = &st.atoms[(e.type_ - FIRST_ATOM) as usize];
+            let name = st.atoms[(e.type_ - FIRST_ATOM) as usize].clone();
+            if name.starts_with("_NET_STARTUP_INFO") {
+                assert_eq!((e.format, to), (8, ROOT));
+                assert_eq!(s.event_mask, xproto::EventMask::PROPERTY_CHANGE);
+                st.announce(&e, name.ends_with("_BEGIN"));
+                return None;
+            }
             let line = format!(
                 "{name} {:#x} {} to {to:#x}",
                 e.window,
