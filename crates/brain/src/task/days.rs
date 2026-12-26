@@ -21,7 +21,7 @@ const WEEKDAYS: [&str; 7] = [
     "Saturday",
     "Sunday",
 ];
-const MONTHS: [&str; 12] = [
+pub(crate) const MONTHS: [&str; 12] = [
     "January",
     "February",
     "March",
@@ -222,7 +222,7 @@ fn weekday_of(word: &str) -> Option<usize> {
 }
 
 /// Also of "jan" and "sept".
-fn month_of(word: &str) -> Option<usize> {
+pub(crate) fn month_of(word: &str) -> Option<usize> {
     let begins = |month: &str| {
         let start = month.get(..word.len());
         word.len() >= 3 && start.is_some_and(|s| s.eq_ignore_ascii_case(word))
@@ -418,7 +418,7 @@ impl Notation {
 }
 
 /// How many days a month has.
-fn length(month: usize, year: u32) -> u32 {
+pub(crate) fn length(month: usize, year: u32) -> u32 {
     let of_100 = year.is_multiple_of(100);
     let leap = year.is_multiple_of(4) && (!of_100 || year.is_multiple_of(400));
     match month {

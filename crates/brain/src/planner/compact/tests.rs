@@ -456,6 +456,41 @@ fn a_key_after_a_filled_field_goes_to_that_field() {
     assert_eq!(key("Ann Lee", &[set]), Value::Null, "it was changed since");
 }
 
+/// GNOME's Calendar has the date in a row that goes by the same name. The row
+/// took the text, and the event was saved on the day that was there before.
+#[test]
+fn a_row_is_filled_in_by_the_one_field_in_it() {
+    let form = |fields: usize| {
+        let mut e = vec![
+            element(0, "window", "New Event"),
+            element(1, "row", "Start Date Start Date"),
+            element(2, "static_text", "Start Date"),
+        ];
+        e.extend((0..fields).map(|i| element(3 + i, "text_field", "Start Date")));
+        for (i, e) in e.iter_mut().enumerate().skip(1) {
+            e.parent = Some(u32::from(i > 1));
+        }
+        e.push(element(3 + fields, "button", "Save"));
+        screen("Calendar", e)
+    };
+    let line = "set 1 \"Start Date\" = \"12/27/26\"\nkey Return";
+    let field = json!({"ref": "s7:3", "label": "Start Date"});
+    let row = json!({"ref": "s7:1", "label": "Start Date Start Date"});
+    for (fields, target, key) in [
+        (1, &field, json!("s7:3")),
+        // Which one is meant?
+        (2, &row, Value::Null),
+        (0, &row, Value::Null),
+    ] {
+        let got = actions(&form(fields), line);
+        assert_eq!(&got[0]["target"], target, "{fields}");
+        assert_eq!(got[1]["target"]["ref"], key, "{fields}");
+    }
+    // It is only so for a text: a press is for the row.
+    let press = actions(&form(1), "press 1 \"Start Date\"");
+    assert_eq!(press[0]["target"], row);
+}
+
 #[test]
 fn a_model_that_repeats_itself_is_stopped() {
     let s = mail();
@@ -598,4 +633,72 @@ async fn it_asks_with_the_short_prompt_and_answers_with_actions() {
     let bare = PlanRequest { task: None, ..req };
     let e = planner.plan(&bare).await.err().unwrap();
     assert!(matches!(e, PlannerError::Config(_)), "{e}");
+}
+
+/// The little month of GNOME's Calendar 46 has two buttons called "2" in
+/// December, and only the order they are in tells which is January's.
+#[test]
+fn the_grey_days_of_a_little_month_say_their_month() {
+    let shows = |head: &str, days: &[std::ops::RangeInclusive<u32>]| {
+        let mut e = vec![element(0, "window", "Calendar"), element(1, "button", head)];
+        for text in ["S", "M", "T", "W", "T", "F", "S", "49", "50", "1"] {
+            e.push(element(e.len(), "static_text", text));
+        }
+        for d in days.iter().cloned().flatten() {
+            let mut own = element(e.len(), "button", &d.to_string());
+            own.parent = Some(0);
+            let mut text = element(e.len() + 1, "static_text", &d.to_string());
+            text.parent = Some(own.token.index);
+            e.extend([own, text]);
+        }
+        e.push(element(e.len(), "button", "Add Event"));
+        screen("Calendar", e)
+    };
+    let lines = |s: &Arc<Snapshot>| {
+        let lines = screen_lines(&s.elements, "", "Calendar");
+        lines.join("\n").replace(" button ", " ")
+    };
+    let december = shows("December", &[29..=30, 1..=31, 1..=9]);
+    let text = lines(&december);
+    assert!(text.contains("\n12 \"November 29\"\n14 \"November 30\"\n16 \"1\"\n18 \"2\"\n"));
+    assert!(text.contains("\n76 \"31\"\n78 \"January 1\"\n80 \"January 2\"\n"));
+    assert!(
+        text.ends_with("\n94 \"January 9\"\n96 \"Add Event\""),
+        "{text}"
+    );
+
+    // The step is for the button by the name that its app has for it.
+    for (step, r) in [
+        ("press 80 \"January 2\"", "s7:80"),
+        ("press 80 \"2\"", "s7:80"),
+        ("press 18 \"January 2\"", "s7:80"),
+        ("press 18 \"2\"", "s7:18"),
+        ("press 80 \"December 2\"", "s7:18"),
+    ] {
+        let target = &actions(&december, step)[0]["target"];
+        assert_eq!(target, &json!({"ref": r, "label": "2"}), "{step}");
+    }
+
+    let named = |s: &Arc<Snapshot>| {
+        let grey = month::days(&s.elements).into_values().filter(|d| d.grey);
+        let mut all: Vec<String> = grey.map(|d| d.name).collect();
+        all.sort();
+        all.join(", ")
+    };
+    let february = shows("February 2027", &[31..=31, 1..=28, 1..=13]);
+    assert!(named(&february).contains("January 31, March 1, March 10"));
+    let june = shows("2027 June", &[30..=31, 1..=30, 1..=3]);
+    assert_eq!(named(&june), "July 1, July 2, July 3, May 30, May 31");
+    for (head, days) in [
+        // A month of its own has no grey days, and one has 31 of them.
+        ("February 2027", vec![1..=14, 15..=28]),
+        ("June", vec![30..=31, 1..=31, 1..=2]),
+        // Pages, the keys of a calculator, days that are not said to be any.
+        ("Page 1", vec![1..=31, 1..=9]),
+        ("December", vec![7..=9, 4..=6, 1..=3]),
+        ("Today", vec![29..=30, 1..=31, 1..=9]),
+        ("December", vec![12..=20, 1..=31, 1..=9]),
+    ] {
+        assert_eq!(named(&shows(head, &days)), "", "{head} {days:?}");
+    }
 }

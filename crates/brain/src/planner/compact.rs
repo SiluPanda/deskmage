@@ -49,6 +49,8 @@ use super::{
 };
 use crate::instant::{looks_like_url, to_url};
 
+mod month;
+
 /// The instructions, the same for every task.
 pub const SYSTEM: &str = r#"You operate a computer for its user. You get a task, the open apps, the steps done so far and the screen, one element per line with its number. Answer with the next steps, one per line:
 press N "label"
@@ -304,6 +306,7 @@ fn screen_lines(elements: &[Element], task: &str, title: &str) -> Vec<String> {
         .iter()
         .map(|e| one_line(&e.label, MAX_TEXT))
         .collect();
+    let days = month::days(elements);
     let mut last: Option<String> = None;
     let mut nameless = 0usize;
     // (score, index, line)
@@ -361,9 +364,10 @@ fn screen_lines(elements: &[Element], task: &str, title: &str) -> Vec<String> {
         }
         // Nothing above needs more than the beginning.
         let to_read = matches!(e.role, Role::StaticText | Role::TextArea);
-        let name = match to_read {
-            true => quote(&some(&one_line(&e.label, usize::MAX), MAX_READ)),
-            false => quote(&label),
+        let name = match days.get(&i).filter(|d| d.grey) {
+            Some(d) => quote(&d.name),
+            None if to_read => quote(&some(&one_line(&e.label, usize::MAX), MAX_READ)),
+            None => quote(&label),
         };
         let mut line = format!("{i} {} {name}", e.role.as_str());
         if secure {
@@ -894,22 +898,24 @@ fn guess(line: &str, elements: &[Element]) -> Option<Step> {
 /// else the only control with that label. A model that counts wrong still
 /// names what it wants.
 fn find<'a>(elements: &'a [Element], n: &Named) -> Option<&'a Element> {
+    let days = month::days(elements);
+    let day = |i: usize| days.get(&i).is_some_and(|d| d.name == n.label);
     let fits = |e: &&Element| {
         let label = one_line(&e.label, MAX_TEXT);
         if n.label.is_empty() {
             label.is_empty()
         } else {
-            label.starts_with(&n.label)
+            label.starts_with(&n.label) || day(n.index)
         }
     };
     if let Some(e) = elements.get(n.index).filter(fits) {
         return Some(e);
     }
-    let mut same = elements
-        .iter()
-        .filter(|e| !n.label.is_empty() && interactive(&e.role) && short(&e.label) == n.label);
+    let mut same = elements.iter().enumerate().filter(|(i, e)| {
+        !n.label.is_empty() && interactive(&e.role) && (short(&e.label) == n.label || day(*i))
+    });
     match (same.next(), same.next()) {
-        (Some(e), None) => Some(e),
+        (Some((_, e)), None) => Some(e),
         _ => None,
     }
 }
@@ -1004,14 +1010,15 @@ impl Translator {
         let screen = self.screen.clone();
         let elements = screen.as_ref().map_or(&[][..], |s| &s.elements);
         let generation = screen.as_ref().map_or(0, |s| s.generation);
+        // The app's own name for it, which the runner checks again.
+        let named = |e: &Element| Target {
+            element: Some(e.token),
+            label: Some(e.label.clone())
+                .filter(|l| !l.trim().is_empty() && l.chars().count() <= MAX_LABEL_LEN),
+            ..Target::default()
+        };
         let target = |n: &Named| match find(elements, n) {
-            // The app's own name for it, which the runner checks again.
-            Some(e) => Target {
-                element: Some(e.token),
-                label: Some(e.label.clone())
-                    .filter(|l| !l.trim().is_empty() && l.chars().count() <= MAX_LABEL_LEN),
-                ..Target::default()
-            },
+            Some(e) => named(e),
             // Not there. Its number and its name contradict each other, so
             // the runner refuses it (a name alone might fit something else)
             // and the model hears why.
@@ -1030,7 +1037,8 @@ impl Translator {
         };
         let filled = self.filled.take();
         if let Step::Set(n, _) = &s {
-            self.filled = find(elements, n).filter(|e| typed_into(e)).map(field);
+            let to = find(elements, n).map(|e| field_in(elements, e).unwrap_or(e));
+            self.filled = to.filter(|e| typed_into(e)).map(field);
         }
         let prose = |lead: &str, s: &str| Err(format!("{lead}{}\n", one_line(s, usize::MAX)));
         let click = |n: &Named, button, count| Action::Click {
@@ -1044,7 +1052,10 @@ impl Translator {
             Step::Double(n) => click(&n, MouseButton::Left, 2),
             Step::Menu(n) => click(&n, MouseButton::Right, 1),
             Step::Set(n, value) => Action::SetValue {
-                target: target(&n),
+                target: match find(elements, &n).and_then(|e| field_in(elements, e)) {
+                    Some(f) => named(f),
+                    None => target(&n),
+                },
                 value,
             },
             Step::Type(text) => Action::Type {
@@ -1104,6 +1115,23 @@ fn typed_into(e: &Element) -> bool {
 
 fn field(e: &Element) -> Target {
     Target::token(e.token)
+}
+
+/// The text field in `row`, if it is one with just that. The row goes by the
+/// name of its field, and the model may mean either. The row takes a text as
+/// well, but its app may miss that: GNOME's Calendar kept the day it had.
+fn field_in<'a>(elements: &'a [Element], row: &Element) -> Option<&'a Element> {
+    if row.role != Role::Row || row.value.is_some() {
+        return None;
+    }
+    let row = row.token.index as usize;
+    let inside = |i: usize| upward(elements, i).skip(1).any(|a| a == row);
+    let all = elements.iter().enumerate();
+    let mut fields = all.filter(|(i, e)| typed_into(e) && inside(*i));
+    match (fields.next(), fields.next()) {
+        (Some((_, field)), None) => Some(field),
+        _ => None,
+    }
 }
 
 /// The field that the last step of the turn before filled in, if it is still

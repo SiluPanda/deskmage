@@ -20,6 +20,8 @@ All notable changes to `deskmage` are documented in this file.
   while that was still starting, and make up what the file says.
 - The local model knows which date "Friday", "the 3rd" or "in two weeks" is when it puts something in
   a calendar. Deskmage works it out and tells it. Before, it was often a day off, or a year.
+- In a small month to pick a day from, the local model tells January 2 from December 2. Both are
+  there at the end of December, and both are called "2".
 - `deskmage demo | head` ends quietly. It looked like a crash before.
 - After an update, the Mac app's permission window works at once. Before, System Settings could
   show a switch that was on and did nothing, until you removed Deskmage from the list by hand.

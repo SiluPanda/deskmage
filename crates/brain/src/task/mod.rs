@@ -57,7 +57,7 @@ use crate::stream::PumpError;
 use crate::voice::JpegOptions;
 use crate::voice::tools::batch_response;
 
-mod days;
+pub(crate) mod days;
 #[cfg(test)]
 mod tests;
 
