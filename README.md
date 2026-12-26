@@ -84,6 +84,7 @@ deskmage models pull      # our local model, 3.4 GB; it asks first
 deskmage task "add Anna Silva to my contacts, her number is 555 0142"
 ```
 
+On a Mac, your terminal needs the same three permissions for this. The app is easier.
 You can also [choose another brain](#choose-the-brain).
 
 Deskmage names each step as it does it, and asks when something is missing.

@@ -150,28 +150,43 @@ pub fn may_run(opts: &NativeOptions) -> Result<bool, String> {
     }
 }
 
+/// What to do about missing permissions, for a person at a terminal: where
+/// to grant each, or the app, which asks for its own. `None`: none is missing.
+fn explain_missing(has: &Permissions, opts: &NativeOptions) -> Option<String> {
+    let missing = missing_permissions(has, opts);
+    if missing.is_empty() {
+        return None;
+    }
+    let mut text = String::from(
+        "missing permissions. macOS gives them to the app that runs deskmage, such as your \
+         terminal:\n",
+    );
+    for (name, pane) in missing {
+        text.push_str(&format!("  {name}: System Settings › {pane}\n"));
+    }
+    if let Some(advice) = has.advice() {
+        text.push_str(advice);
+        text.push('\n');
+    }
+    text.push_str(
+        "If it is not in a list there, add it with \"+\". The kill switch needs Input Monitoring; \
+         deskmage does not run without it.",
+    );
+    if opts.capture {
+        text.push_str(" Pass --no-capture to run without Screen Recording.");
+    }
+    text.push_str(
+        "\nThe Deskmage app is easier: it asks for permissions of its own, and ⌃⌥Space takes your \
+         requests anywhere.",
+    );
+    Some(text)
+}
+
 /// Run `work` against the native engine. AppKit takes this thread (which
 /// must be the main thread) until the work finishes or the user quits.
 pub fn run<T: Send + 'static>(opts: NativeOptions, work: Work<T>) -> Result<T, String> {
-    let has = Permissions::current();
-    let missing = missing_permissions(&has, &opts);
-    if !missing.is_empty() {
-        let list: Vec<String> = missing
-            .iter()
-            .map(|(name, pane)| format!("  {name}: System Settings › {pane}"))
-            .collect();
-        return Err(format!(
-            "missing permissions (granted to the app that runs deskmage, e.g. your terminal; if a \
-             list there does not have it, add it with \"+\"):\n{}\n{}\
-             The kill switch needs Input Monitoring; deskmage does not run without it.{}",
-            list.join("\n"),
-            has.advice().map(|a| format!("{a}\n")).unwrap_or_default(),
-            if opts.capture {
-                " Pass --no-capture to run without Screen Recording."
-            } else {
-                ""
-            }
-        ));
+    if let Some(why) = explain_missing(&Permissions::current(), &opts) {
+        return Err(why);
     }
     let overlay = MacOverlay::shared();
     let (tx, events) = mpsc::unbounded_channel();
@@ -613,6 +628,41 @@ mod tests {
             missing_permissions(&no_tap, &without),
             [("Input Monitoring", "Privacy & Security › Input Monitoring")]
         );
+    }
+
+    #[test]
+    fn a_terminal_without_permissions_is_told_where_and_what_is_easier() {
+        let all = Permissions {
+            accessibility: true,
+            screen_recording: true,
+            input_monitoring: true,
+            post_events: true,
+            some_apps_only: false,
+        };
+        let opts = NativeOptions::default();
+        assert_eq!(explain_missing(&all, &opts), None);
+        let no_screen = Permissions {
+            screen_recording: false,
+            ..all
+        };
+        let said = explain_missing(&no_screen, &opts).unwrap();
+        for part in [
+            "Screen Recording: System Settings › Privacy & Security › Screen & System Audio",
+            "--no-capture",
+            "The Deskmage app is easier",
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+        assert!(!said.contains("Accessibility:"), "{said}");
+        // As on macOS 27.3 after "Choose Apps".
+        let some = Permissions {
+            accessibility: false,
+            post_events: false,
+            some_apps_only: true,
+            ..all
+        };
+        let said = explain_missing(&some, &opts).unwrap();
+        assert!(said.contains("Override System Protections"), "{said}");
     }
 
     /// The shell on a simulated desktop. The overlay is inert here (no

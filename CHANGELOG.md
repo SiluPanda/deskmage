@@ -12,6 +12,8 @@ All notable changes to `deskmage` are documented in this file.
 - `deskmage demo | head` ends quietly. It looked like a crash before.
 - After an update, the Mac app's permission window works at once. Before, System Settings could
   show a switch that was on and did nothing, until you removed Deskmage from the list by hand.
+- On a Mac, `deskmage task` in a terminal without the permissions says that the app is easier: it asks
+  for its own.
 - The guide says how to update and remove Deskmage, and what it sends: nothing, unless you choose
   a cloud model.
 - The Mac app is signed with a key of our own. From the next update on, macOS keeps the
