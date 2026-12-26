@@ -220,6 +220,39 @@ async fn a_snapshot_walks_the_active_app_and_reads_what_a_person_sees() {
 }
 
 #[tokio::test]
+async fn a_file_goes_by_its_name_whatever_files_says_of_it() {
+    for (app, plain) in [("org.gnome.Nautilus", true), ("Contacts", false)] {
+        let desk = desktop();
+        for (n, (role, said, _)) in FILES.into_iter().enumerate() {
+            let at = Node::new(role, said).at(180, 380 + 2 * n as i32, 200, 24);
+            let mut d = desk.lock().unwrap();
+            d.add(APP, &p(60 + n as u32), &p(2), at);
+            d.node(APP, ROOT_PATH).name = app.into();
+        }
+        let (ax, _server) = backend(&desk, None);
+        let s = &ax.snapshot(&visible()).await.unwrap()[0];
+        for (_, said, name) in FILES {
+            let shown = find(s, if plain { name } else { said });
+            let live = ax.read_live(shown.handle).await.unwrap();
+            assert_eq!(live.label, shown.label, "{app}");
+        }
+    }
+}
+
+/// What Files 50 says of files, and their names.
+const FILES: [(u32, &str, &str); 7] = [
+    (role::TABLE_CELL, "Documents. Folder", "Documents"),
+    (role::TABLE_CELL, "notes.txt. File", "notes.txt"),
+    (role::TABLE_ROW, "Plans. Folder. Starred", "Plans"),
+    (role::TABLE_CELL, "a. File. Starred", "a"),
+    // Files 46 says the name alone.
+    (role::TABLE_CELL, "No. 5. txt", "No. 5. txt"),
+    (role::TABLE_CELL, "Folder", "Folder"),
+    // Not a file.
+    (role::BUTTON, "New. Folder", "New. Folder"),
+];
+
+#[tokio::test]
 async fn rows_and_buttons_without_a_name_go_by_the_text_in_them() {
     let desk = desktop();
     {

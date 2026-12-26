@@ -219,6 +219,8 @@ pub struct Reads {
     pub chromium: bool,
     /// Positions are taken in its windows, not on the screen.
     pub in_window: bool,
+    /// It is GNOME's Files.
+    pub files: bool,
 }
 
 impl Reads {
@@ -272,6 +274,9 @@ pub async fn read_node(conn: &Connection, obj: &ObjRef, reads: Reads) -> Platfor
     if info.states.has(state::DEFUNCT) {
         return Err(PlatformError::ElementGone);
     }
+    if reads.files && matches!(info.role, role::TABLE_CELL | role::TABLE_ROW) {
+        info.name = file_name(&info.name).to_string();
+    }
     if gtk4 && info.role == role::MENU {
         // The open menu itself, not the title that opens one.
         info.role = role::POPUP_MENU;
@@ -319,6 +324,17 @@ pub async fn read_node(conn: &Connection, obj: &ObjRef, reads: Reads) -> Platfor
         info.value = read_value(conn, obj, &info).await;
     }
     Ok(info)
+}
+
+/// The name in what GNOME's Files says of a file since version 49, to be
+/// spoken: "Documents. Folder", "notes.txt. File. Starred". Its window shows
+/// the name alone. (Only in English: the words are translated.)
+fn file_name(said: &str) -> &str {
+    let kind = |s: &'static str| said.strip_suffix(s).filter(|n| !n.is_empty());
+    [". Folder", ". File", ". Folder. Starred", ". File. Starred"]
+        .into_iter()
+        .find_map(kind)
+        .unwrap_or(said)
 }
 
 /// Roles whose text is their name when they have no other (web content's
@@ -2052,6 +2068,7 @@ impl Inner {
             in_window: gtk4 || self.shell.is_some(),
         })
     }
+            files: a.name == "org.gnome.Nautilus",
 
     /// The apps with a window, by the names the desktop has for them, the
     /// topmost first.

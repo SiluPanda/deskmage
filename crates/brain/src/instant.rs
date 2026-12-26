@@ -183,6 +183,10 @@ const FILLER: &[&str] = &[
     "folder", "link", "tab", "window", "page", "please", "thanks", "thank", "you", "now",
 ];
 
+/// The file manager's own name on Linux and Windows, made of words that are
+/// never part of another app's.
+const FILE_MANAGER: &[&[&str]] = &[&["files"], &["file", "explorer"], &["file", "manager"]];
+
 /// The longest app name "open X" takes without a catalog.
 const MAX_FREE_APP_WORDS: usize = 3;
 /// The longest app name a catalog holds.
@@ -282,6 +286,7 @@ enum Mode {
 
 struct Cx<'a> {
     mode: Mode,
+    style: KeyStyle,
     apps: Option<&'a [AppName]>,
 }
 
@@ -438,6 +443,12 @@ fn combo(w: &[Word]) -> Option<KeyCombo> {
     parts.join("+").parse().ok()
 }
 
+/// The words as they were written.
+fn spelled(w: &[Word]) -> String {
+    let words: Vec<&str> = w.iter().map(|x| x.text.as_str()).collect();
+    words.join(" ")
+}
+
 fn plain_name_word(w: &Word) -> bool {
     !FILLER.contains(&w.lower.as_str()) && !looks_like_url(&w.lower)
 }
@@ -504,22 +515,28 @@ fn matches(pat: &[P], w: &[Word], caps: &mut Caps, cx: &Cx<'_>) -> bool {
                 prefix && apps.iter().any(|a| phrase_prefix(w, &a.words))
             }
             None => {
+                let files = FILE_MANAGER.iter().filter(|_| cx.style == KeyStyle::Pc);
+                for own in files.clone() {
+                    let n = own.len();
+                    if w.len() >= n
+                        && is_phrase(&w[..n], own)
+                        && take(n, caps, &|c| c.app = Some(spelled(&w[..n])))
+                    {
+                        return true;
+                    }
+                }
                 for n in 1..=MAX_FREE_APP_WORDS.min(w.len()) {
                     if !plain_name_word(&w[n - 1]) {
                         break;
                     }
-                    let name = w[..n]
-                        .iter()
-                        .map(|x| x.text.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    if take(n, caps, &|c| c.app = Some(name.clone())) {
+                    if take(n, caps, &|c| c.app = Some(spelled(&w[..n]))) {
                         return true;
                     }
                 }
                 prefix
-                    && w.len() <= MAX_FREE_APP_WORDS
-                    && w[..w.len() - 1].iter().all(plain_name_word)
+                    && (w.len() <= MAX_FREE_APP_WORDS
+                        && w[..w.len() - 1].iter().all(plain_name_word)
+                        || files.clone().any(|own| phrase_prefix(w, own)))
             }
         },
         P::Text => {
@@ -969,6 +986,7 @@ impl Grammar {
     fn cx(&self, mode: Mode) -> Cx<'_> {
         Cx {
             mode,
+            style: self.style,
             apps: self.apps.as_deref(),
         }
     }
@@ -1287,6 +1305,27 @@ mod tests {
             typed("type Hello, world!  It's \"me\"."),
             "Hello, world!  It's \"me\"."
         );
+        // What the file manager is called, where it is called so.
+        let pc = Grammar::new(KeyStyle::Pc);
+        for (s, name) in [
+            ("open files", "files"),
+            ("Please open Files.", "Files"),
+            ("launch File Explorer", "File Explorer"),
+            ("open file manager", "file manager"),
+        ] {
+            assert_eq!(run_with(&pc, s), open(name), "{s:?}");
+            assert_eq!(rule(s), None, "{s:?} on a Mac");
+        }
+        let both = [open("files"), nav("https://example.com")].concat();
+        assert_eq!(run_with(&pc, "open files and go to example.com"), both);
+        for s in [
+            "open my files",
+            "open file",
+            "open files from May",
+            "open the file manager",
+        ] {
+            assert_eq!(pc.parse(s), None, "{s:?}");
+        }
         // Dictation is literal: no politeness is taken off the text.
         assert_eq!(typed("type hello please"), "hello please");
         assert_eq!(typed("please type thank you"), "thank you");
@@ -1597,7 +1636,15 @@ mod tests {
             "ok so close the tab for me",
             "open Safari and then go to example.com please",
         ];
-        for g in [&Grammar::default(), &apps] {
+        let pc = Grammar::new(KeyStyle::Pc);
+        let files = ["open files", "open file explorer and go to example.com"];
+        let named = [
+            (&Grammar::default(), corpus.as_slice()),
+            (&apps, &corpus),
+            (&pc, &corpus),
+            (&pc, &files),
+        ];
+        for (g, corpus) in named {
             for s in corpus {
                 assert!(matches!(g.parse_partial(s), Partial::Complete(_)), "{s:?}");
                 for (i, _) in s.char_indices().skip(1) {

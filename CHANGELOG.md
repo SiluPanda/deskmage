@@ -35,6 +35,10 @@ All notable changes to `deskmage` are documented in this file.
 - Deskmage offers to turn your desktop's accessibility on, so that it can read what browsers show. It
   asks once.
 - A web page opens in the browser in front, and not always in the default one.
+- "Open files" opens the file manager without a model, and so does "open file explorer" on Windows.
+- In GNOME's Files 49 and later, files go by their names again: "Documents" and "notes.txt". That
+  app now adds the words for a screen reader, as in "Documents. Folder", and steps and playbooks
+  that named a file did not find it.
 - The installer works without `curl`, and "mute" without PulseAudio's tools. Ubuntu's desktop comes
   with neither.
 

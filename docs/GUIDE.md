@@ -109,6 +109,8 @@ else. "Please" is fine.
 | Edit | "undo", "redo", "copy", "cut", "paste", "select all", "save", "type hello", "press command shift t" |
 | Deskmage itself | "again", "pause", "resume", "stop" |
 
+"Open files" on Linux and "open file explorer" on Windows open the file manager.
+
 The Mac's command bar takes all of them, typed or spoken, and so does `deskmage voice` on any
 system. In a terminal, `deskmage task` takes the first two rows. The others act on the app in front,
 and there that is the terminal.
