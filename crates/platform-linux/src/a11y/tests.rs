@@ -11,7 +11,7 @@ use deskmage_core::platform::{ElementOp, ObserveScope, PlatformAccessibility, Pl
 use deskmage_core::snapshot::{RawElement, RawSnapshot, Role, SnapshotRegistry};
 use zbus::Connection;
 
-use super::apps::DesktopApp;
+use super::apps::{DesktopApp, Installed};
 use super::fake::{self, Desktop, Node, Shared};
 use super::open::{Launch, Want};
 use super::roles::{role, state};
@@ -3117,6 +3117,123 @@ async fn a_page_opens_in_a_browser_that_runs_and_that_comes_to_the_front() {
         assert_eq!(there.await.unwrap().pid, Some(OTHER_PID as i32));
         assert_eq!(*opened.lock().unwrap(), times);
     }
+}
+
+/// The apps with these `.desktop` files (an id, a name, a program), which
+/// all open web pages but the first.
+fn browsers(tag: &str, files: &[(&str, &str, &str)]) -> Installed {
+    let dir = std::env::temp_dir().join(format!("deskmage-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, (id, name, program)) in files.iter().enumerate() {
+        let opens = if i > 0 { "x-scheme-handler/https;" } else { "" };
+        let text = format!(
+            "[Desktop Entry]\nType=Application\nName={name}\nExec={program} %U\nMimeType={opens}\n"
+        );
+        std::fs::write(dir.join(format!("{id}.desktop")), text).unwrap();
+    }
+    let installed = Installed::among(std::slice::from_ref(&dir));
+    std::fs::remove_dir_all(&dir).unwrap();
+    installed
+}
+
+/// The id of the browser that a page would open in, if one is in front.
+async fn browser_there(ax: &LinuxAccessibility, installed: &Installed) -> Option<String> {
+    let (inner, installed) = (ax.inner.clone(), installed.clone());
+    let browser = async move {
+        let browser = open::browser_in_front(&inner, &installed).await;
+        Ok(browser.map(|a| a.id.clone()))
+    };
+    ax.bus.run(browser).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_page_opens_in_the_browser_that_is_in_front() {
+    let desk = desktop();
+    let installed = browsers(
+        "in-front",
+        &[
+            ("org.demo.Login", "Login Demo", "login-demo"),
+            ("org.demo.Web", "Terminal", "demo-web"),
+            ("kitty", "Kitty", "kitty"),
+        ],
+    );
+    let screen = Arc::new(Screen::with(vec![Window {
+        id: 5,
+        class: vec!["kitty".into()],
+        shown: true,
+        ..Window::default()
+    }]));
+    let (ax, _server) = backend_on(&desk, None, Some(screen.clone()));
+    // What is in front is no browser.
+    assert_eq!(browser_there(&ax, &installed).await, None);
+    bring(&desk, OTHER, &p(1));
+    let web = browser_there(&ax, &installed).await;
+    assert_eq!(web.as_deref(), Some("org.demo.Web"));
+    // One that accessibility does not know has a window.
+    desk.lock().unwrap().node(OTHER, &p(1)).states.clear();
+    screen.front(Some(5));
+    let there = browser_there(&ax, &installed).await;
+    assert_eq!(there.as_deref(), Some("kitty"));
+    // On X11 it is known that nothing is in front.
+    *lock(&ax.inner.opened) = Some("kitty".into());
+    screen.front(None);
+    assert_eq!(browser_there(&ax, &installed).await, None);
+}
+
+/// With the desktop's accessibility off, no browser says on Wayland that it
+/// is in front. It is the one that was opened from here, as long as it runs.
+#[tokio::test]
+async fn on_wayland_a_page_opens_in_the_browser_that_was_opened_last() {
+    let desk = desktop();
+    desk.lock().unwrap().gnome_wayland(&[(100, 100, 400, 400)]);
+    desk.lock().unwrap().node(APP, &p(1)).states.clear();
+    let (ax, _server) = backend(&desk, None);
+    let this_test = std::env::current_exe().unwrap();
+    let installed = browsers(
+        "opened-last",
+        &[
+            ("org.demo.Notes", "Notes", "notes"),
+            ("org.demo.Web", "Web", this_test.to_str().unwrap()),
+            ("org.demo.Gone", "Gone", "/opt/gone/no-such-browser"),
+        ],
+    );
+    for (opened, there) in [
+        (None, None),
+        (Some("org.demo.Notes"), None),
+        (Some("org.demo.Gone"), None),
+        // What runs is told by /proc.
+        (
+            Some("org.demo.Web"),
+            cfg!(target_os = "linux").then_some("org.demo.Web"),
+        ),
+    ] {
+        *lock(&ax.inner.opened) = opened.map(String::from);
+        let browser = browser_there(&ax, &installed).await;
+        assert_eq!(browser.as_deref(), there, "{opened:?}");
+    }
+}
+
+/// A browser that is not the desktop's own choice gets the page from what
+/// starts it.
+#[test]
+fn a_launcher_gets_the_page_with_the_app() {
+    let chrome = DesktopApp {
+        path: "/usr/share/applications/google-chrome.desktop".into(),
+        ..installed("google-chrome", "Google Chrome", "google-chrome-stable")
+    };
+    let page = "https://example.org/?a=b&c=d";
+    let [(gio, args), (gtk, more)] = open::launchers(&chrome, Some(page));
+    let file = "/usr/share/applications/google-chrome.desktop";
+    assert_eq!(
+        (gio, args),
+        ("gio", vec!["launch".into(), file.into(), page.into()])
+    );
+    assert_eq!(
+        (gtk, more),
+        ("gtk-launch", vec!["google-chrome".into(), page.into()])
+    );
+    let [(_, args), (_, more)] = open::launchers(&chrome, None);
+    assert_eq!((args.len(), more.len()), (2, 1));
 }
 
 /// A browser is not on the accessibility bus while the desktop's

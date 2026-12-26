@@ -85,6 +85,8 @@ pub struct DesktopApp {
     /// The name it goes by on the session bus, if it opens when asked there
     /// (`DBusActivatable`).
     pub bus_name: Option<String>,
+    /// It opens web pages.
+    pub browser: bool,
     /// Not in the desktop's menus.
     pub hidden: bool,
 }
@@ -93,6 +95,8 @@ impl DesktopApp {
     fn read(id: &str, path: PathBuf, text: &str) -> DesktopApp {
         let entry = |k| ini_value(text, "Desktop Entry", k);
         let says = |k| entry(k).is_some_and(|v| v == "true");
+        let lists =
+            |k, one: &str| entry(k).is_some_and(|v: String| v.split(';').any(|w| w.trim() == one));
         let command = entry("Exec").as_deref().and_then(command_of);
         DesktopApp {
             id: id.to_string(),
@@ -113,6 +117,11 @@ impl DesktopApp {
             bus_name: says("DBusActivatable")
                 .then(|| id.to_string())
                 .filter(|n| zbus::names::WellKnownName::try_from(n.as_str()).is_ok()),
+            // `xdg-settings` moves the addresses that a file of the user's
+            // own takes to its last section, where they mean nothing.
+            browser: lists("Categories", "WebBrowser")
+                || lists("MimeType", "x-scheme-handler/https")
+                || lists("MimeType", "x-scheme-handler/http"),
             hidden: says("NoDisplay")
                 || says("Hidden")
                 || entry("Type").is_some_and(|t| t != "Application"),
@@ -295,6 +304,13 @@ impl Installed {
     pub fn called(&self, id: &str) -> Option<&DesktopApp> {
         let id = id.strip_suffix(".desktop").unwrap_or(id);
         self.0.iter().find(|a| a.id == id)
+    }
+
+    /// The browser that `is` holds for, one in the menus first.
+    pub fn browser(&self, is: impl Fn(&DesktopApp) -> bool) -> Option<&DesktopApp> {
+        let mut found: Vec<&DesktopApp> = self.0.iter().filter(|a| a.browser && is(a)).collect();
+        found.sort_by_key(|a| a.hidden);
+        found.first().copied()
     }
 
     /// The app the user calls `query`: its id, its name, the last part of
@@ -752,6 +768,44 @@ mod tests {
             assert_eq!(apps.called(id).unwrap().name, "Google Chrome");
         }
         assert!(apps.called("Google Chrome").is_none());
+    }
+
+    #[test]
+    fn a_browser_is_an_app_that_opens_web_pages() {
+        let apps = installed(
+            "browsers",
+            &[
+                (
+                    "a",
+                    "com.google.Chrome.desktop",
+                    "Name=Google Chrome\nNoDisplay=true\nMimeType=x-scheme-handler/https;",
+                ),
+                (
+                    "a",
+                    "google-chrome.desktop",
+                    "Name=Google Chrome\nMimeType=text/html;x-scheme-handler/http;",
+                ),
+                (
+                    "a",
+                    "firefox.desktop",
+                    "Name=Firefox\nCategories=Network;WebBrowser;\n[Desktop Action new]\n\
+                     MimeType=x-scheme-handler/https;",
+                ),
+                (
+                    "a",
+                    "mail.desktop",
+                    "Name=Mail\nMimeType=x-scheme-handler/mailto;text/calendar;",
+                ),
+                ("a", "notes.desktop", "Name=Notes"),
+            ],
+        );
+        let id = |name: &str| apps.browser(|a| a.goes_by(name)).map(|a| a.id.as_str());
+        // Two files, one browser: the one that the menus show.
+        assert_eq!(id("Google Chrome"), Some("google-chrome"));
+        assert_eq!(id("com.google.Chrome"), Some("com.google.Chrome"));
+        assert_eq!(id("Firefox"), Some("firefox"));
+        assert_eq!(id("Mail"), None);
+        assert_eq!(id("Notes"), None);
     }
 
     #[test]

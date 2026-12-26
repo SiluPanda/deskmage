@@ -1721,6 +1721,8 @@ struct Inner {
     /// The apps made with Chromium (bus names) that were asked to tell of
     /// what is in their windows.
     woken: Mutex<HashSet<String>>,
+    /// The app that was opened from here last (its desktop file's id).
+    opened: Mutex<Option<String>>,
     max_depth: u32,
     max_elements: usize,
 }
@@ -3136,6 +3138,7 @@ impl LinuxAccessibility {
                 watched: Mutex::new(Vec::new()),
                 focus: Mutex::new(None),
                 woken: Mutex::default(),
+                opened: Mutex::default(),
                 max_depth: 64,
                 max_elements: 5000,
             }),

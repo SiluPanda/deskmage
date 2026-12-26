@@ -61,12 +61,16 @@ pub(super) async fn open_app(inner: &Inner, name: &str) -> PlatformResult<AppCon
     let launch = Launchers {
         app: &app,
         url: None,
+        its_own: false,
     };
-    open(inner, &app, Want::App, &launch).await
+    let there = open(inner, &app, Want::App, &launch).await?;
+    *super::lock(&inner.opened) = Some(app.id);
+    Ok(there)
 }
 
 /// Open `url` with the app that the desktop has for it, and wait until that
-/// is in front. `None`: it was handed over, and it is not known to whom.
+/// is in front. A web page opens in the browser that is there, if one is.
+/// `None`: it was handed over, and it is not known to whom.
 pub(super) async fn open_url(inner: &Inner, url: &str) -> PlatformResult<Option<AppContext>> {
     let scheme = url.split(':').next().unwrap_or("").to_ascii_lowercase();
     if !matches!(scheme.as_str(), "http" | "https" | "mailto" | "file") {
@@ -74,18 +78,71 @@ pub(super) async fn open_url(inner: &Inner, url: &str) -> PlatformResult<Option<
             "opening {scheme}: addresses (only web, mail and file addresses are opened)"
         )));
     }
-    let Some(app) = handler(url, &scheme).await else {
+    let installed = tokio::task::spawn_blocking(Installed::here)
+        .await
+        .map_err(|e| PlatformError::Backend(format!("looking for the browser: {e}")))?;
+    let in_front = async {
+        match scheme.as_str() {
+            "http" | "https" => browser_in_front(inner, &installed).await,
+            _ => None,
+        }
+    };
+    let (in_front, usual) = tokio::join!(in_front, handler(url, &scheme));
+    let usual = usual.and_then(|id| installed.called(&id));
+    let Some(app) = in_front.or(usual) else {
         return hand_over(url, None).await.map(|()| None);
     };
     let launch = Launchers {
-        app: &app,
+        app,
         url: Some(url),
+        its_own: usual.is_none_or(|usual| usual.id != app.id),
     };
-    match open(inner, &app, Want::Page, &launch).await {
+    match open(inner, app, Want::Page, &launch).await {
         // It goes by a name that is not known.
-        Err(PlatformError::Timeout(_)) if !runs(&app).await => Ok(None),
-        there => there.map(Some),
+        Err(PlatformError::Timeout(_)) if !runs(app).await => Ok(None),
+        there => {
+            let there = there?;
+            *super::lock(&inner.opened) = Some(app.id.clone());
+            Ok(Some(there))
+        }
     }
+}
+
+/// The browser among the `installed` apps that is in front, if one is.
+/// Where nothing tells what is, that is what was opened from here last, if
+/// it still runs.
+pub(super) async fn browser_in_front<'a>(
+    inner: &Inner,
+    installed: &'a Installed,
+) -> Option<&'a DesktopApp> {
+    let conn = inner.conn().await.ok()?;
+    let names = match inner.active_window_now(&conn).await {
+        Ok(Some((w, _))) => names_of(&inner.app(&conn, &w.bus).await),
+        _ => match inner.active().await {
+            Some(w) => names_of_window(&w),
+            None if inner.windows.is_some() => return None,
+            None => {
+                let last = super::lock(&inner.opened).clone()?;
+                let browser = installed.browser(|a| a.id == last)?;
+                return runs(browser).await.then_some(browser);
+            }
+        },
+    };
+    installed.browser(|a| names.iter().any(|n| a.goes_by(n)))
+}
+
+/// What app `a` of the accessibility bus goes by.
+fn names_of(a: &AppInfo) -> Vec<String> {
+    // GNOME's terminal runs as `gnome-terminal-server`, which its `.desktop`
+    // file does not say.
+    let names = [a.identity.as_ref(), Some(&a.name), a.shown.as_ref()];
+    names.into_iter().flatten().cloned().collect()
+}
+
+/// What the app goes by whose window is `w`.
+fn names_of_window(w: &Window) -> Vec<String> {
+    let program = w.pid.and_then(apps::app_identity);
+    w.class.iter().cloned().chain(program).collect()
 }
 
 /// Whether a process of `app` runs.
@@ -430,10 +487,7 @@ impl Opening<'_> {
 
     /// Whether it is the app `a` of the accessibility bus.
     fn is(&self, a: &AppInfo) -> bool {
-        // GNOME's terminal runs as `gnome-terminal-server`, which its
-        // `.desktop` file does not say.
-        let named = [a.identity.as_deref(), Some(&a.name), a.shown.as_deref()];
-        named.into_iter().flatten().any(|n| self.app.goes_by(n))
+        names_of(a).iter().any(|n| self.app.goes_by(n))
     }
 
     /// Whether it has a window, if it is one of `apps`.
@@ -474,11 +528,7 @@ impl Opening<'_> {
     }
 
     fn owns(&self, w: &Window) -> bool {
-        let program = w.pid.and_then(apps::app_identity);
-        w.class
-            .iter()
-            .chain(program.as_ref())
-            .any(|n| self.app.goes_by(n))
+        names_of_window(w).iter().any(|n| self.app.goes_by(n))
     }
 }
 
@@ -487,6 +537,8 @@ impl Opening<'_> {
 struct Launchers<'a> {
     app: &'a DesktopApp,
     url: Option<&'a str>,
+    /// The desktop would open `url` with another app.
+    its_own: bool,
 }
 
 impl Launch for Launchers<'_> {
@@ -499,15 +551,11 @@ impl Launch for Launchers<'_> {
         {
             return Ok(());
         }
-        if let Some(url) = self.url {
+        if let Some(url) = self.url.filter(|_| !self.its_own) {
             return hand_over(url, told).await;
         }
-        let tries: [(&str, Vec<OsString>); 2] = [
-            ("gio", vec!["launch".into(), self.app.path.clone().into()]),
-            ("gtk-launch", vec![self.app.id.clone().into()]),
-        ];
         let mut last = PlatformError::Unsupported("neither gio nor gtk-launch is installed".into());
-        for (program, args) in tries {
+        for (program, args) in launchers(self.app, self.url) {
             match run(program, args, told).await {
                 Ok(()) => return Ok(()),
                 Err(PlatformError::Unsupported(_)) => {}
@@ -516,6 +564,19 @@ impl Launch for Launchers<'_> {
         }
         Err(last)
     }
+}
+
+/// What starts `app`, with `url` if there is one: the first that is
+/// installed.
+pub(super) fn launchers(app: &DesktopApp, url: Option<&str>) -> [(&'static str, Vec<OsString>); 2] {
+    let tries: [(_, Vec<OsString>); 2] = [
+        ("gio", vec!["launch".into(), app.path.clone().into()]),
+        ("gtk-launch", vec![app.id.clone().into()]),
+    ];
+    tries.map(|(program, mut args)| {
+        args.extend(url.map(OsString::from));
+        (program, args)
+    })
 }
 
 /// Open `url` with whatever the desktop has for it.
@@ -572,8 +633,9 @@ pub(super) async fn ask_to_open(
     }
 }
 
-/// The app that the desktop opens `url` with, as far as it says.
-async fn handler(url: &str, scheme: &str) -> Option<DesktopApp> {
+/// The desktop file's id of the app that the desktop opens `url` with, as
+/// far as it says.
+async fn handler(url: &str, scheme: &str) -> Option<String> {
     let kind = match scheme {
         "file" => {
             let path = file_uri_path(url).ok()?.into_os_string();
@@ -581,9 +643,7 @@ async fn handler(url: &str, scheme: &str) -> Option<DesktopApp> {
         }
         _ => format!("x-scheme-handler/{scheme}"),
     };
-    let id = answer_of("xdg-mime", ["query", "default", &kind]).await?;
-    let find = move || Installed::here().called(&id).cloned();
-    tokio::task::spawn_blocking(find).await.ok()?
+    answer_of("xdg-mime", ["query", "default", &kind]).await
 }
 
 /// What `program` says, if it has something to say in time.
