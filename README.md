@@ -177,7 +177,7 @@ alternatives.
 | | |
 |---|---|
 | **macOS** (14 or later, Apple silicon) | Clicking and typing are tested on a real Mac. Our model is tested on GitHub's virtual ones: in Apple's own apps on macOS 15, 26 and 27 it got [11 of 11 everyday requests](docs/MODEL.md#how-well-it-works) right. |
-| **Linux** | Works with GNOME's own apps and Chrome, on X11 and on Wayland (Ubuntu 24.04), on virtual screens. On Wayland it needs GNOME to click. KDE is untried. |
+| **Linux** | Works with GNOME's own apps and Chrome, on X11 and on Wayland (Ubuntu 24.04 and 26.04), on virtual screens. On Wayland it needs GNOME to click. KDE is untried. |
 | **Windows** | Works with Notepad, File Explorer and a browser on Windows 11 and Windows Server 2025, on virtual screens. Windows 10 is untried. |
 
 If you try one of the untried ones, please
