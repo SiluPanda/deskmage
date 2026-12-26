@@ -1,10 +1,15 @@
 // The window that asks for the permissions the app cannot work without.
 //
 // Only the user can grant them, in System Settings. The window says what
-// each is for, leads to its switch, and ticks it off once it is on. When all
+// each is for, leads to its list, and ticks it off once it is on. When all
 // are, the app starts anew by itself. macOS tells a running process only
 // what was granted when it first asked, so a copy of the program that ends
 // at once (`deskmage permissions`) looks what is granted meanwhile.
+//
+// Up to macOS 27.2 the app is in the list by then, and the user turns on its
+// switch. Since 27.3 the user adds it with "+", and macOS asks a lot more
+// before an app may use the others. So there the window says what to click,
+// and stands beside System Settings meanwhile.
 //
 // Main thread only, before the overlay runs.
 
@@ -17,32 +22,64 @@ private struct Needed {
     /// What System Settings calls it.
     let name: String
     let why: String
-    /// Where its switch is.
+    /// What to click there, if it takes more than a switch.
+    let steps: String
+    /// Where its list is.
     let pane: String
     /// What `tccutil` calls the entries behind it.
     let entries: [String]
 }
 
-/// Its name is a new one since macOS 27.
-private var accessibility: String {
-    if #available(macOS 27, *) { "Device Control and Data Access" } else { "Accessibility" }
+/// macOS puts no app in these lists by itself since 27.3.
+private let addedByHand = if #available(macOS 27.3, *) { true } else { false }
+
+/// Where the user finds the app in the file window behind "+", which opens on
+/// /Applications.
+private var place: String {
+    let folder = Bundle.main.bundleURL.deletingLastPathComponent().path
+    if folder == "/Applications" { return "It is in Applications." }
+    // Opened from the disk image, or where the browser saved it: macOS runs a copy then.
+    if folder.hasPrefix("/Volumes/") || folder.contains("/AppTranslocation/") {
+        return "First drag Deskmage to Applications, and open it there."
+    }
+    let short = (folder as NSString).abbreviatingWithTildeInPath
+    return "It is in \(short): press ⇧⌘G in the file window and type that."
 }
 
 private let everyPermission = [
     Needed(
         // Posting events comes with it.
-        bits: 1 << 0 | 1 << 3, name: accessibility,
+        bits: 1 << 0 | 1 << 3, name: "\(accessibilityName)",
         why: "To read what is in a window, and to click and type for you.",
-        pane: "Privacy_Accessibility", entries: ["Accessibility", "PostEvent"]),
+        steps: !addedByHand ? "" : """
+            1. Click “+” below the list and choose Deskmage. Not offered? Click “Choose App…”. \
+            \(place)
+            2. Click “Override System Protections”. With “Choose Apps”, it cannot type, and Esc \
+            cannot stop it.
+            3. macOS lists what any app with this permission could do. Click OK beside each point, \
+            then “Allow System & App Protection Override”.
+            """,
+        pane: "Privacy_Accessibility",
+        entries: ["Accessibility", "PostEvent"] + (addedByHand ? ["AccessibilityPerTarget"] : [])),
     Needed(
         bits: 1 << 1, name: "Screen & System Audio Recording",
         why: "To see your screen. macOS may ask once more when Deskmage starts: click Allow.",
+        steps: !addedByHand ? "" : """
+            Turn on Deskmage in the upper list. Not there? Click “+” below that list and choose \
+            it. \(place)
+            """,
         pane: "Privacy_ScreenCapture", entries: ["ScreenCapture"]),
     Needed(
         bits: 1 << 2, name: "Input Monitoring",
         why: "To notice when you press Esc twice, which stops everything.",
+        steps: !addedByHand ? "" : """
+            Turn on Deskmage in the list. Not there? Click “+” below it and choose it. \(place)
+            """,
         pane: "Privacy_ListenEvent", entries: ["ListenEvent"]),
 ]
+
+/// In `od_permissions`: only some apps are allowed, not all.
+private let someAppsOnly: UInt32 = 1 << 4
 
 /// A button that also counts the click that brings its window to the front.
 private final class EagerButton: NSButton {
@@ -54,13 +91,13 @@ private final class EagerButton: NSButton {
         let needed: Needed
         let mark: NSImageView
         let button: NSButton
+        /// Its steps, with their indent.
+        let steps: NSView
     }
 
     let window: NSWindow
     private var rows: [Row] = []
-    private let hint = NSTextField(
-        wrappingLabelWithString: "Is a switch on already? After an update, macOS wants to be asked again: "
-            + "remove Deskmage from that list with “−”, then click Turn On… here.")
+    private let hint = NSTextField(wrappingLabelWithString: "")
     private let wanted: UInt32
     private var granted: UInt32 = 0
     private var timer: Timer?
@@ -70,8 +107,21 @@ private final class EagerButton: NSButton {
     private var looks: Int?
     /// The permissions whose old entries are cleared.
     private var cleared: UInt32 = 0
+    /// It has moved beside System Settings since then.
+    private var beside = false
+    /// The one they went for, by its row.
+    private var clicked: Int?
     /// After so many, it seems not to work: say what may help.
     private static let patience = 20
+    private static let takesLong =
+        addedByHand
+        ? "Is Deskmage in that list already? After an update, macOS wants to be asked again: remove it "
+            + "with “−”, then click Turn On… here."
+        : "Is a switch on already? After an update, macOS wants to be asked again: remove Deskmage from "
+            + "that list with “−”, then click Turn On… here."
+    private static let needsEvery =
+        "macOS lets Deskmage use only the apps you chose, and it needs all of them. Click Turn On… "
+        + "again, and choose “Override System Protections” this time."
     static let width: CGFloat = 500
 
     /// `wanted`: what the app needs, as bits; `granted`: what it has.
@@ -86,7 +136,6 @@ private final class EagerButton: NSButton {
         window.delegate = self
         window.contentView = layOut()
         show(granted)
-        window.setContentSize(window.contentView?.fittingSize ?? window.frame.size)
     }
 
     private func layOut() -> NSView {
@@ -119,13 +168,18 @@ private final class EagerButton: NSButton {
             line.spacing = 12
             line.alignment = .centerY
             line.widthAnchor.constraint(equalToConstant: Self.width - 48).isActive = true
-            rows.append(Row(needed: needed, mark: mark, button: button))
-            parts.append(line)
+            let words = Self.text(needed.steps)
+            words.textColor = .labelColor
+            words.preferredMaxLayoutWidth = Self.width - 48 - 36
+            let steps = NSStackView(views: [words])
+            steps.edgeInsets = NSEdgeInsets(top: 0, left: 36, bottom: 0, right: 0)
+            rows.append(Row(needed: needed, mark: mark, button: button, steps: steps))
+            parts.append(Self.column([line, steps], spacing: 6))
         }
         hint.font = .systemFont(ofSize: 11)
         hint.textColor = .secondaryLabelColor
         hint.isSelectable = false
-        hint.isHidden = true
+        hint.preferredMaxLayoutWidth = Self.width - 48
         parts.append(hint)
         let quit = EagerButton(title: "Quit", target: self, action: #selector(leave))
         let foot = NSStackView(views: [NSView(), quit])
@@ -179,12 +233,54 @@ private final class EagerButton: NSButton {
     /// and shows a window of its own about it the first time.
     @objc private func turnOn(_ sender: NSButton) {
         let needed = rows[sender.tag].needed
+        // Allowed for some apps: that goes too, or macOS offers no other choice.
+        if needed.bits & 1 != 0 && granted & someAppsOnly != 0 { cleared &= ~needed.bits }
         clearOldEntries(of: needed)
         _ = od_request_permissions(needed.bits & 0b111)
         if let pane = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(needed.pane)") {
             NSWorkspace.shared.open(pane)
         }
         looks = 0
+        beside = false
+        clicked = sender.tag
+        show(granted)
+    }
+
+    private static let settingsApp = "com.apple.systempreferences"
+
+    /// Beside System Settings once that is open, so that the user can read
+    /// here what to click there. In front of it, but of no other app.
+    private func standBeside() {
+        let level: NSWindow.Level =
+            NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Self.settingsApp ? .floating : .normal
+        if window.level != level { window.level = level }
+        guard !beside, let settings = Self.settings(),
+            let room = (NSScreen.screens.first { $0.frame.intersects(settings) } ?? .main)?.visibleFrame
+        else { return }
+        beside = true
+        let size = window.frame.size
+        var x = settings.maxX
+        // Without room on either side, over its sidebar.
+        if x + size.width > room.maxX { x = max(settings.minX - size.width, room.minX) }
+        let y = min(max(settings.maxY - size.height, room.minY), room.maxY - size.height)
+        window.setFrameOrigin(NSPoint(x: x, y: y))
+    }
+
+    /// Where the window of System Settings is.
+    private static func settings() -> NSRect? {
+        let app = NSRunningApplication.runningApplications(withBundleIdentifier: settingsApp)
+        guard let pid = app.first?.processIdentifier, let main = NSScreen.screens.first,
+            let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: AnyObject]]
+        else { return nil }
+        for info in list where (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid {
+            // Its window, not a menu or a tip.
+            guard (info[kCGWindowLayer as String] as? NSNumber)?.intValue == 0, let b = boundsOf(info), b.height > 200
+            else { continue }
+            // Counted from the top there, from the bottom here.
+            return NSRect(x: b.minX, y: main.frame.maxY - b.maxY, width: b.width, height: b.height)
+        }
+        return nil
     }
 
     /// What another build of Deskmage was allowed does not count for this
@@ -226,6 +322,7 @@ private final class EagerButton: NSButton {
     }
 
     private func look() {
+        if addedByHand && looks != nil { standBeside() }
         guard !looking, let program = Bundle.main.executableURL else { return }
         looking = true
         let copy = Process(), out = Pipe()
@@ -245,37 +342,49 @@ private final class EagerButton: NSButton {
         looking = false
         if let n = looks {
             looks = n + 1
-            if n >= Self.patience && hint.isHidden {
-                hint.isHidden = false
-                window.setContentSize(window.contentView?.fittingSize ?? window.frame.size)
-            }
+            if n >= Self.patience && hint.isHidden { advise(Self.takesLong) }
         }
         guard let bits, bits != granted else { return }
         let news = bits & ~granted & wanted != 0
+        if news { clicked = nil }
         show(bits)
         if isComplete { return stop() }
         // One is on: back here for the next.
         if news {
             looks = nil
+            window.level = .normal
             window.orderFrontRegardless()
             NSApp.activate()
         }
     }
 
-    /// Tick off what is granted. Return presses the button of the next.
+    /// What may help, below the permissions; nil for nothing.
+    private func advise(_ text: String?) {
+        hint.stringValue = text ?? ""
+        hint.isHidden = text == nil
+        // As tall as what it says, downwards.
+        let top = NSPoint(x: window.frame.minX, y: window.frame.maxY)
+        window.setContentSize(window.contentView?.fittingSize ?? window.frame.size)
+        window.setFrameTopLeftPoint(top)
+    }
+
+    /// Tick off what is granted. Return presses the button of the next. The
+    /// steps to read are its, or those of the one the user went for.
     private func show(_ bits: UInt32) {
         granted = bits
-        var next = true
-        for r in rows {
-            let on = r.needed.bits & wanted & ~bits == 0
+        func isOn(_ r: Row) -> Bool { r.needed.bits & wanted & ~bits == 0 }
+        let next = rows.firstIndex { !isOn($0) }
+        for (i, r) in rows.enumerated() {
+            let on = isOn(r)
             r.mark.image = NSImage(
                 systemSymbolName: on ? "checkmark.circle.fill" : "circle",
                 accessibilityDescription: on ? "On" : "Off")
             r.mark.contentTintColor = on ? .systemGreen : .tertiaryLabelColor
             r.button.isHidden = on
-            r.button.keyEquivalent = !on && next ? "\r" : ""
-            if !on { next = false }
+            r.button.keyEquivalent = i == next ? "\r" : ""
+            r.steps.isHidden = on || i != clicked ?? next || r.needed.steps.isEmpty
         }
+        advise(bits & someAppsOnly != 0 ? Self.needsEvery : nil)
     }
 }
 

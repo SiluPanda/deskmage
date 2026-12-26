@@ -263,6 +263,19 @@ jobs:
           export DESKMAGE_PREFIX="$RUNNER_TEMP/local" DESKMAGE_APPS="$RUNNER_TEMP/Applications"
           sh "$GITHUB_WORKSPACE/scripts/install.sh"
           "$DESKMAGE_PREFIX/bin/deskmage" demo --no-input
+          if [ "$RUNNER_OS" = macOS ]; then
+            # Where the app goes by itself. An older copy in the home folder is
+            # taken away, unless that folder is only a link to the new one.
+            home="$RUNNER_TEMP/home" new=/Applications/Deskmage.app
+            mkdir -p "$home/Applications/Deskmage.app"
+            env -u DESKMAGE_APPS HOME="$home" sh "$GITHUB_WORKSPACE/scripts/install.sh"
+            test -x "$new/Contents/MacOS/Deskmage"
+            test ! -e "$home/Applications/Deskmage.app"
+            rmdir "$home/Applications"
+            ln -s /Applications "$home/Applications"
+            env -u DESKMAGE_APPS HOME="$home" sh "$GITHUB_WORKSPACE/scripts/install.sh"
+            test -x "$new/Contents/MacOS/Deskmage"
+          fi
           for f in Deskmage-* deskmage-*; do [ ! -f "$f" ] || echo tampered >> "$f"; done
           export DESKMAGE_PREFIX="$RUNNER_TEMP/bad" DESKMAGE_APPS="$RUNNER_TEMP/bad-apps"
           if sh "$GITHUB_WORKSPACE/scripts/install.sh"; then

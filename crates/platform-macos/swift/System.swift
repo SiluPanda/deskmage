@@ -9,14 +9,55 @@ import ApplicationServices
 import CoreGraphics
 import IOKit.hid
 
+/// What System Settings calls the permission to use other apps: each macOS
+/// has a name of its own for it.
+let accessibilityName: StaticString =
+    if #available(macOS 27.3, *) {
+        "System & App Protection Override"
+    } else if #available(macOS 27, *) {
+        "Device Control and Data Access"
+    } else {
+        "Accessibility"
+    }
+
+/// That name, as a C string that is never freed.
+@_cdecl("od_accessibility_name")
+public func od_accessibility_name() -> UnsafePointer<CChar> {
+    // A static string ends with a NUL.
+    UnsafeRawPointer(accessibilityName.utf8Start).assumingMemoryBound(to: CChar.self)
+}
+
+/// How to ask macOS about every app, not just some. Since 27.3 a person can
+/// allow only the apps they choose, and AXIsProcessTrusted() says yes to
+/// that too. Looked up as the program runs, because older SDKs do not know
+/// the two names; empty on an older macOS.
+private let aboutEveryApp: [String: String] = {
+    func named(_ name: String) -> String? {
+        let anyLibrary = UnsafeMutableRawPointer(bitPattern: -2)  // RTLD_DEFAULT
+        return dlsym(anyLibrary, name)?.load(as: Unmanaged<CFString>?.self)?
+            .takeUnretainedValue() as String?
+    }
+    guard let which = named("kAXTrustedCheckOptionTargetBundleIdentifier"),
+        let every = named("kAXTrustedCheckTargetAllApplications")
+    else { return [:] }
+    return [which: every]
+}()
+
+/// Whether macOS lets this process use every app.
+private func mayUseEveryApp() -> Bool {
+    aboutEveryApp.isEmpty
+        ? AXIsProcessTrusted() : AXIsProcessTrustedWithOptions(aboutEveryApp as CFDictionary)
+}
+
 /// Granted permissions as a bit set:
-/// bit 0 Accessibility, bit 1 Screen Recording, bit 2 Input Monitoring
-/// (listen), bit 3 synthetic-event posting.
+/// bit 0 Accessibility, for every app, bit 1 Screen Recording, bit 2 Input
+/// Monitoring (listen), bit 3 synthetic-event posting; bit 4 instead of bit
+/// 0 when macOS allows only some apps.
 /// Preflight only: never prompts.
 @_cdecl("od_permissions")
 public func od_permissions() -> UInt32 {
     var bits: UInt32 = 0
-    if AXIsProcessTrusted() { bits |= 1 << 0 }
+    if mayUseEveryApp() { bits |= 1 << 0 } else if AXIsProcessTrusted() { bits |= 1 << 4 }
     if CGPreflightScreenCaptureAccess() { bits |= 1 << 1 }
     if CGPreflightListenEventAccess() { bits |= 1 << 2 }
     if CGPreflightPostEventAccess() { bits |= 1 << 3 }
@@ -25,15 +66,17 @@ public func od_permissions() -> UInt32 {
 
 /// Ask macOS for the permissions in `mask` (bits as in `od_permissions`).
 /// It shows its own prompt where it has one and lists the app under
-/// Privacy & Security, where the user grants it. Returns the bits granted
-/// now; most grants take effect only after a relaunch.
+/// Privacy & Security, where the user grants it. Since macOS 27.3 it shows
+/// none, and names the app only behind the "+" there. Returns the bits
+/// granted now; most grants take effect only after a relaunch.
 @_cdecl("od_request_permissions")
 public func od_request_permissions(_ mask: UInt32) -> UInt32 {
     if mask & (1 << 0) != 0 {
         // kAXTrustedCheckOptionPrompt's value, spelled out: the imported
         // global is not concurrency-safe under Swift 6.
-        let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-        _ = AXIsProcessTrustedWithOptions(options)
+        var options: [String: Any] = aboutEveryApp
+        options["AXTrustedCheckOptionPrompt"] = true
+        _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
     }
     if mask & (1 << 1) != 0 { _ = CGRequestScreenCaptureAccess() }
     if mask & (1 << 2) != 0 { _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent) }

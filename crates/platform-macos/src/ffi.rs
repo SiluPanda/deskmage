@@ -36,6 +36,7 @@ type AudioOutputCallback = extern "C" fn(*mut c_void, *mut f32, i32, u64) -> i32
 unsafe extern "C" {
     fn od_free(p: *mut c_void);
     fn od_permissions() -> u32;
+    fn od_accessibility_name() -> *const c_char;
     fn od_ask_permissions(wanted: u32) -> i32;
     fn od_alert(title: *const c_char, text: *const c_char) -> bool;
     fn od_displays(out: *mut f64, capacity: i32) -> i32;
@@ -196,6 +197,14 @@ unsafe extern "C" {
 pub(crate) fn permission_bits() -> u32 {
     // SAFETY: takes no arguments and only calls TCC preflight functions.
     unsafe { od_permissions() }
+}
+
+/// What this macOS calls the permission to use other apps.
+pub(crate) fn accessibility_name() -> &'static str {
+    // SAFETY: takes no arguments and returns a NUL-terminated string that
+    // lives as long as the program.
+    let name = unsafe { CStr::from_ptr(od_accessibility_name()) };
+    name.to_str().unwrap_or("Accessibility")
 }
 
 /// Ask for permissions in a window, until they are granted or the user

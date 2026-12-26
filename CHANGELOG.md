@@ -4,6 +4,11 @@ All notable changes to `deskmage` are documented in this file.
 
 ## [Unreleased]
 
+- **macOS 27.3** has a new way to give an app its permissions. The Mac app's permission window now
+  shows what to click there, and notices if you allowed only some apps. Before, it led to a list
+  without Deskmage and without a switch. We could not run it on 27.3 yet.
+- The installer puts the Mac app in `/Applications`, where macOS 27.3 looks for it, and no longer
+  in `~/Applications`. It takes away the older copy there.
 - `deskmage demo | head` ends quietly. It looked like a crash before.
 - After an update, the Mac app's permission window works at once. Before, System Settings could
   show a switch that was on and did nothing, until you removed Deskmage from the list by hand.

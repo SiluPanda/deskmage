@@ -1377,7 +1377,7 @@ private func secureWalkRead(_ el: AXUIElement) -> AXRead<SecureWalkItem<AXUIElem
     return .ok(SecureWalkItem(role: asString(v[0]), subrole: asString(v[1]), frame: frame, children: asElements(v[4])))
 }
 
-private func boundsOf(_ info: [String: AnyObject]) -> CGRect? {
+func boundsOf(_ info: [String: AnyObject]) -> CGRect? {
     (info[kCGWindowBounds as String] as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0 as CFDictionary) }
 }
 

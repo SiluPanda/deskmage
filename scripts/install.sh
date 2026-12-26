@@ -6,19 +6,21 @@
 # It downloads the package for this machine and SHA256SUMS from the same release,
 # and installs nothing unless the checksum matches.
 #
-#   macOS (Apple Silicon)  Deskmage.app in ~/Applications, and a `deskmage` link
+#   macOS (Apple Silicon)  Deskmage.app in /Applications, and a `deskmage` link
 #   Linux (x86_64)         the tarball's files under ~/.local (needs glibc 2.35)
 #
 # Environment:
 #   DESKMAGE_VERSION   a release to install, such as v0.2.0 (default: the latest)
 #   DESKMAGE_PREFIX    where bin/ goes (default: ~/.local)
-#   DESKMAGE_APPS      where Deskmage.app goes on macOS (default: ~/Applications)
+#   DESKMAGE_APPS      where Deskmage.app goes on macOS (default: /Applications, or
+#                      ~/Applications for a user who may not write there)
 #   DESKMAGE_BASE_URL  a mirror holding the release files (used by the tests)
 set -eu
 
 REPO="SiluPanda/deskmage"
 PREFIX="${DESKMAGE_PREFIX:-$HOME/.local}"
-APPS="${DESKMAGE_APPS:-$HOME/Applications}"
+APPS="${DESKMAGE_APPS:-/Applications}"
+[ -n "${DESKMAGE_APPS:-}" ] || [ -w "$APPS" ] || APPS="$HOME/Applications"
 VERSION="${DESKMAGE_VERSION:-latest}"
 
 say() { printf '%s\n' "deskmage: $*"; }
@@ -80,10 +82,21 @@ if [ "$OS" = Darwin ]; then
 	# Copy beside the old app first, so a failed copy leaves it in place.
 	rm -rf "$APPS/.Deskmage.app.new"
 	ditto "$TMP/mnt/Deskmage.app" "$APPS/.Deskmage.app.new"
-	rm -rf "$APPS/Deskmage.app"
+	rm -rf "$APPS/Deskmage.app" ||
+		die "could not replace $APPS/Deskmage.app. Move it to the Trash, then run this again"
 	mv "$APPS/.Deskmage.app.new" "$APPS/Deskmage.app"
 	ln -sf "$APPS/Deskmage.app/Contents/MacOS/Deskmage" "$PREFIX/bin/deskmage"
 	say "installed $APPS/Deskmage.app"
+	# Up to 0.2.0 it went to the home folder, and one copy is enough. Unless that
+	# folder is a link to this one: then they are the same.
+	OLD="$HOME/Applications/Deskmage.app"
+	if [ "$APPS" = /Applications ] && [ -d "$OLD" ] && ! [ "$OLD" -ef "$APPS/Deskmage.app" ]; then
+		if rm -rf "$OLD"; then
+			say "removed the older one, $OLD"
+		else
+			say "you can delete the older one now, $OLD"
+		fi
+	fi
 else
 	tar -xzf "$TMP/$FILE" -C "$PREFIX" --strip-components=1
 	say "installed under $PREFIX"

@@ -142,6 +142,7 @@ pub fn may_run(opts: &NativeOptions) -> Result<bool, String> {
         screen_recording: opts.capture,
         input_monitoring: true,
         post_events: true,
+        some_apps_only: false,
     };
     match system::ask_permissions(&wanted).map_err(|e| e.to_string())? {
         Asked::Restarted | Asked::Declined => Ok(false),
@@ -152,16 +153,19 @@ pub fn may_run(opts: &NativeOptions) -> Result<bool, String> {
 /// Run `work` against the native engine. AppKit takes this thread (which
 /// must be the main thread) until the work finishes or the user quits.
 pub fn run<T: Send + 'static>(opts: NativeOptions, work: Work<T>) -> Result<T, String> {
-    let missing = missing_permissions(&Permissions::current(), &opts);
+    let has = Permissions::current();
+    let missing = missing_permissions(&has, &opts);
     if !missing.is_empty() {
         let list: Vec<String> = missing
             .iter()
             .map(|(name, pane)| format!("  {name}: System Settings › {pane}"))
             .collect();
         return Err(format!(
-            "missing permissions (granted to the app that runs deskmage, e.g. your terminal):\n{}\n\
+            "missing permissions (granted to the app that runs deskmage, e.g. your terminal; if a \
+             list there does not have it, add it with \"+\"):\n{}\n{}\
              The kill switch needs Input Monitoring; deskmage does not run without it.{}",
             list.join("\n"),
+            has.advice().map(|a| format!("{a}\n")).unwrap_or_default(),
             if opts.capture {
                 " Pass --no-capture to run without Screen Recording."
             } else {
@@ -592,6 +596,7 @@ mod tests {
             screen_recording: false,
             input_monitoring: true,
             post_events: true,
+            some_apps_only: false,
         };
         let with = NativeOptions::default();
         assert_eq!(missing_permissions(&p, &with).len(), 1);

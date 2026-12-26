@@ -41,15 +41,30 @@ keyboard or sound. `deskmage demo aim` runs one act.
 
 On macOS, `deskmage daemon` needs three permissions:
 
-- Accessibility (macOS 27 calls it Device Control and Data Access);
+- Accessibility. macOS 27 calls it Device Control and Data Access, and since 27.3 it is System &
+  App Protection Override.
 - Input Monitoring, for the kill switch. The daemon does not run without it.
 - Screen Recording. `--no-capture` runs without it, minus frame-diff waits.
 
 macOS grants these to the app that starts deskmage, such as your terminal. The Deskmage app
-asks for them in a window: each has a button that leads to its switch in System Settings, and
+asks for them in a window: each has a button that leads to its list in System Settings, and
 Deskmage starts by itself once all three are on. macOS 15 and later then ask whether Deskmage may
 "bypass the system private window picker". That is how it sees the screen without asking you to
 choose a window each time: click Allow.
+
+**macOS 27.3 and later** put no app in these lists by themselves. You add it, and the window tells
+you what to click:
+
+- In System & App Protection Override, click "+", choose Deskmage, then "Override System
+  Protections". macOS now lists what any app with this permission could do. Click OK beside each
+  point, then "Allow System & App Protection Override". "Choose Apps" is not enough yet: with it,
+  Deskmage cannot type, and Esc cannot stop it.
+- In the other two lists, click "+" and choose Deskmage in Applications.
+
+macOS then shows a small badge in the menu bar while Deskmage works. Click it to see which apps it
+used. None of our test machines has 27.3 yet: these steps come from Apple's notes and from other
+developers' reports. If yours differs,
+[please tell us](https://github.com/SiluPanda/deskmage/issues).
 
 Linux and Windows have no such grants:
 
@@ -96,7 +111,7 @@ interrupt it.
 
 ```sh
 security add-generic-password -s dev.deskmage.app -a gemini \
-    -T "$HOME/Applications/Deskmage.app/Contents/MacOS/Deskmage" -w           # asks for your Gemini key
+    -T /Applications/Deskmage.app/Contents/MacOS/Deskmage -w      # asks for your Gemini key
 deskmage voice                    # Gemini Live, on this Mac
 deskmage voice --backend openai   # OpenAI Realtime (account: openai)
 deskmage voice --sim --mic speech.wav   # the simulated desktop
@@ -307,11 +322,13 @@ The apps it uses for you, such as your browser, go online as they always do.
 **Update.** Quit Deskmage, run the [install line](../README.md#install) again, and open it. On
 Windows, put the new files in place of the old ones. Your models and saved tasks stay.
 
-**Remove it from a Mac.** Quit Deskmage first (the icon in the menu bar has Quit Deskmage).
+**Remove it from a Mac.** Quit Deskmage first (the icon in the menu bar has Quit Deskmage). Up to
+0.2.0 the app was in `~/Applications`, and it still goes there if you may not write to
+`/Applications`.
 
 ```sh
 tccutil reset All dev.deskmage.app                  # its permissions
-rm -rf ~/Applications/Deskmage.app ~/.local/bin/deskmage
+rm -rf /Applications/Deskmage.app ~/.local/bin/deskmage
 rm -rf ~/Library/Application\ Support/Deskmage      # models and saved tasks
 ```
 

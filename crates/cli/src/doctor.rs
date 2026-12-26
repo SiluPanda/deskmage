@@ -199,7 +199,11 @@ pub fn gather_with(env: Environment, keys: Vec<KeyStatus>, local_models: Install
             )
         });
         for (name, granted, grant_in) in [
-            ("Accessibility", p.accessibility, system::ACCESSIBILITY_PANE),
+            (
+                "Accessibility",
+                p.accessibility,
+                system::accessibility_pane(),
+            ),
             (
                 "Screen Recording",
                 p.screen_recording,
@@ -210,7 +214,11 @@ pub fn gather_with(env: Environment, keys: Vec<KeyStatus>, local_models: Install
                 p.input_monitoring,
                 "Privacy & Security › Input Monitoring",
             ),
-            ("Synthetic input", p.post_events, system::ACCESSIBILITY_PANE),
+            (
+                "Synthetic input",
+                p.post_events,
+                system::accessibility_pane(),
+            ),
             (
                 "Microphone",
                 mic == MicAccess::Granted,
@@ -231,6 +239,7 @@ pub fn gather_with(env: Environment, keys: Vec<KeyStatus>, local_models: Install
                 found: None,
             });
         }
+        notes.extend(p.advice().map(str::to_string));
         match system::displays() {
             Ok(d) => displays = d,
             Err(e) => notes.push(format!("could not list displays: {e}")),
