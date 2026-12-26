@@ -1027,6 +1027,8 @@ struct Run {
     /// The step before may have opened something, which the app does in its
     /// own time too ([`takes_a_moment`]).
     opening: bool,
+    /// Something was done, and what it opens has not been waited for.
+    stirred: bool,
     /// The current step is keys or text.
     keys: bool,
     /// What the last input went to, where that is known.
@@ -2062,27 +2064,52 @@ impl Engine {
 
     /// [`Self::resolve`], or `None` once the batch is stopped (the wait for
     /// a grounding model's answer is dropped with it).
+    ///
+    /// The dialog that a step opens may not be there yet when the next one
+    /// names a field in it, or what was there before not be gone. A name that
+    /// is nowhere, or there twice, is looked for once more when the apps have
+    /// taken in what was done, and only then `beyond` the elements.
     async fn resolve_until_stopped(
         &self,
         run: &mut Run,
         t: &Target,
-        menus: bool,
+        beyond: Beyond,
     ) -> Option<Result<Resolved, StepError>> {
         let stop = run.cancel.clone();
+        let look = async {
+            if t.label.is_some() && run.stirred {
+                let found = self.resolve(run, t, Beyond::Nowhere).await;
+                let unclear = matches!(
+                    found,
+                    Err(StepError::NotFound(_) | StepError::Ambiguous { .. })
+                );
+                if !unclear {
+                    return found;
+                }
+                run.stirred = false;
+                self.rest().await;
+            }
+            self.resolve(run, t, beyond).await
+        };
         tokio::select! {
             biased;
             () = stop.cancelled() => None,
-            r = self.resolve(run, t, menus) => Some(r),
+            r = look => Some(r),
         }
     }
 
-    /// `menus`: a name may be that of a command in a closed menu.
-    async fn resolve(&self, run: &mut Run, t: &Target, menus: bool) -> Result<Resolved, StepError> {
+    /// What a step names, among the elements or `beyond` them.
+    async fn resolve(
+        &self,
+        run: &mut Run,
+        t: &Target,
+        beyond: Beyond,
+    ) -> Result<Resolved, StepError> {
         let aimed = t.point.map(|p| self.aimed_point(p)).transpose()?;
         // A name (or ref) decides. The model's point only chooses between
         // controls that share the name, and becomes a landmark.
         if t.element.is_some() || t.label.is_some() {
-            match self.resolve_named(run, t, aimed, menus).await {
+            match self.resolve_named(run, t, aimed, beyond).await {
                 Ok((r, how)) => {
                     // How far off the point was shows only where the place
                     // of what was meant is known.
@@ -2096,7 +2123,9 @@ impl Engine {
                 }
                 // A label nothing on the screen carries, not even as text:
                 // the description, if there is one, is looked for by eye.
-                Err(StepError::NotFound(_)) if t.element.is_none() && t.vla_hint.is_some() => {}
+                Err(StepError::NotFound(_))
+                    if t.element.is_none() && t.vla_hint.is_some() && beyond != Beyond::Nowhere => {
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -2339,7 +2368,7 @@ impl Engine {
         run: &mut Run,
         t: &Target,
         aimed: Option<Point>,
-        menus: bool,
+        beyond: Beyond,
     ) -> Result<(Resolved, AimHow), StepError> {
         if let Some(tok) = t.element {
             let (label, role) = (t.label.as_deref(), t.role.as_deref());
@@ -2446,7 +2475,7 @@ impl Engine {
             return Ok((r, how(picked)));
         }
         // 3. A command in a menu that is closed, by its whole name.
-        if menus
+        if beyond == Beyond::MenusAndText
             && role.as_ref().is_none_or(|r| *r == Role::MenuItem)
             && let Some(r) = self.command_named(label).await?
         {
@@ -2457,6 +2486,7 @@ impl Engine {
         //    A role cannot be checked on pixels, so a target with one is
         //    never found this way.
         if role.is_none()
+            && beyond != Beyond::Nowhere
             && let Some(r) = self.find_text(label, on_screen, &parts).await?
         {
             return Ok((r, AimHow::Ocr));
@@ -3149,7 +3179,7 @@ impl Engine {
         Ok(match c {
             Condition::ElementExists(q) => self.element_query(q).await?,
             Condition::ElementGone(q) => !self.element_query(q).await?,
-            Condition::ValueEquals(v) => match self.resolve(run, &v.target, false).await {
+            Condition::ValueEquals(v) => match self.resolve(run, &v.target, Beyond::Text).await {
                 Ok(r) => r
                     .live
                     .and_then(|l| l.value)
@@ -3157,7 +3187,7 @@ impl Engine {
                 Err(StepError::NotFound(_) | StepError::Shifted(_) | StepError::Token(_)) => false,
                 Err(e) => return Err(e),
             },
-            Condition::Focused(t) => match self.resolve(run, t, false).await {
+            Condition::Focused(t) => match self.resolve(run, t, Beyond::Text).await {
                 Ok(r) => r.live.is_some_and(|l| l.focused),
                 Err(StepError::NotFound(_) | StepError::Shifted(_) | StepError::Token(_)) => false,
                 Err(e) => return Err(e),
@@ -4967,8 +4997,12 @@ impl Engine {
 
         // Resolve targets against live state. Resolving can wait on a
         // grounding model; a stop ends the wait.
+        let beyond = match presses(action) {
+            true => Beyond::MenusAndText,
+            false => Beyond::Text,
+        };
         let target = match action.target() {
-            Some(t) => match self.resolve_until_stopped(run, t, presses(action)).await {
+            Some(t) => match self.resolve_until_stopped(run, t, beyond).await {
                 Some(Ok(r)) => Some(r),
                 Some(Err(e)) => return stop_with(run, err_end(e), None, String::new()),
                 None => {
@@ -5051,18 +5085,20 @@ impl Engine {
             return stop_with(run, err_end(t.nowhere()), None, String::new());
         }
         let drop_target = match action {
-            Action::Drag { to, .. } => match self.resolve_until_stopped(run, to, false).await {
-                Some(Ok(r)) if r.place().is_none() => {
-                    return stop_with(run, err_end(r.nowhere()), None, String::new());
+            Action::Drag { to, .. } => {
+                match self.resolve_until_stopped(run, to, Beyond::Text).await {
+                    Some(Ok(r)) if r.place().is_none() => {
+                        return stop_with(run, err_end(r.nowhere()), None, String::new());
+                    }
+                    Some(Ok(r)) => Some(r),
+                    Some(Err(e)) => return stop_with(run, err_end(e), None, String::new()),
+                    None => {
+                        let cause = self.abort_cause(run);
+                        let end = StepEnd::Stop(BatchStatus::Aborted { cause });
+                        return stop_with(run, end, None, String::new());
+                    }
                 }
-                Some(Ok(r)) => Some(r),
-                Some(Err(e)) => return stop_with(run, err_end(e), None, String::new()),
-                None => {
-                    let cause = self.abort_cause(run);
-                    let end = StepEnd::Stop(BatchStatus::Aborted { cause });
-                    return stop_with(run, end, None, String::new());
-                }
-            },
+            }
             _ => None,
         };
 
@@ -5352,6 +5388,7 @@ impl Engine {
                     run.settled_since = None;
                     run.clicked = clicked_field(action, run.mode, target.as_ref());
                     run.opening = takes_a_moment(action, run.mode, target.as_ref());
+                    run.stirred = true;
                     self.keep_opener(action, run.mode, target.as_ref(), &app);
                     self.keep_unread(action, run.mode, target.as_ref(), &app);
                     if matches!(action, Action::SetValue { .. } | Action::Type { .. }) {
@@ -5584,6 +5621,7 @@ impl Engine {
             again: false,
             clicked: None,
             opening: false,
+            stirred: false,
             keys: false,
             used: None,
             amid: None,
@@ -5817,6 +5855,17 @@ fn takes_a_moment(action: &Action, mode: ExecMode, t: Option<&Resolved>) -> bool
     );
     let field = role.is_some_and(Role::is_text_input);
     presses(action) && !field && (mode == ExecMode::Drive || !at_once)
+}
+
+/// Where else than among the elements on the screen a name is looked for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Beyond {
+    /// Nowhere else: what has it may be about to open.
+    Nowhere,
+    /// In the text on the screen, which no element carries.
+    Text,
+    /// The same, after the commands in the closed menus.
+    MenusAndText,
 }
 
 /// What gets the focus from a person's click, which does no more to it than
@@ -10835,11 +10884,16 @@ mod page_backend_tests {
         behind: bool,
         /// Something else lies here.
         covered: Option<u64>,
+        /// It opens with a press on "Today", this long after it.
+        opens: Option<Duration>,
     }
 
     /// The same on the screen.
     struct OpenForm {
         its: Form,
+        /// When it is there.
+        from: Mutex<Option<Instant>>,
+        looks: AtomicUsize,
         focus: Mutex<u64>,
         date: Mutex<String>,
         read: Mutex<String>,
@@ -10901,7 +10955,17 @@ mod page_backend_tests {
             }
         }
 
+        fn is_there(&self) -> bool {
+            self.from
+                .lock()
+                .unwrap()
+                .is_some_and(|t| t <= Instant::now())
+        }
+
         fn does(&self, h: u64) {
+            if let (5, Some(wait)) = (h, self.its.opens) {
+                *self.from.lock().unwrap() = Some(Instant::now() + wait);
+            }
             if h == Self::SAVE {
                 let read = self.read.lock().unwrap().clone();
                 self.saved.lock().unwrap().push(read);
@@ -10911,6 +10975,8 @@ mod page_backend_tests {
         fn new(its: Form) -> (Arc<Self>, Arc<Engine>) {
             let form = Arc::new(Self {
                 its,
+                from: Mutex::new(its.opens.is_none().then(Instant::now)),
+                looks: AtomicUsize::new(0),
                 focus: Mutex::new(2),
                 date: Mutex::new("12/26/26".into()),
                 read: Mutex::new("12/26/26".into()),
@@ -10943,10 +11009,15 @@ mod page_backend_tests {
             "form"
         }
         fn snapshot<'a>(&'a self, _: &'a ObserveScope) -> PlatformFuture<'a, Vec<RawSnapshot>> {
+            self.looks.fetch_add(1, Ordering::SeqCst);
+            let mut elements = Self::elements();
+            if !self.is_there() {
+                elements.retain(|e| [1, 5].contains(&e.handle.0));
+            }
             let form = RawSnapshot {
                 source: ElementSource::Ax,
                 app: app("Calendar", 7),
-                elements: Self::elements(),
+                elements,
             };
             Box::pin(async move { Ok(vec![form]) })
         }
@@ -10974,7 +11045,10 @@ mod page_backend_tests {
             Box::pin(async { Ok(self.its.known) })
         }
         fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {
-            let on = *self.focus.lock().unwrap();
+            let on = match self.is_there() {
+                true => *self.focus.lock().unwrap(),
+                false => 5,
+            };
             Box::pin(async move { Ok(self.live(on)) })
         }
         fn hit_test(&self, at: Point) -> PlatformFuture<'_, Option<LiveElement>> {
@@ -11092,6 +11166,61 @@ mod page_backend_tests {
                 let moved = *form.focus.lock().unwrap() != 2;
                 assert_eq!(moved, day == NEW || !clicked.is_empty(), "{case}");
             }
+        }
+    }
+
+    /// What a button opens is there a moment after its press returned. Who
+    /// plans the next step with it cannot know that: a name that is nowhere
+    /// is looked for once more then. If nothing was done, it is missing.
+    #[tokio::test(start_paused = true)]
+    async fn what_a_step_opens_is_waited_for() {
+        use ExecMode::{Auto, Background, Drive};
+        let press = |name| Action::Press {
+            target: Target::label(name),
+        };
+        let fill = |name| Action::SetValue {
+            target: Target::label(name),
+            value: "12/31/26".into(),
+        };
+        let ms = Duration::from_millis;
+        let run = async |mode, opens, actions: Vec<Action>| {
+            let (form, e) = OpenForm::new(Form {
+                focuses: true,
+                known: true,
+                opens: Some(opens),
+                ..Form::default()
+            });
+            e.observe().await.unwrap();
+            let looks = form.looks.load(Ordering::SeqCst);
+            let batch = Batch {
+                id: None,
+                mode,
+                actions,
+            };
+            let res = e.run_batch(batch, None, None).await;
+            let looks = form.looks.load(Ordering::SeqCst) - looks;
+            (form, res, looks)
+        };
+        for mode in [Auto, Background, Drive] {
+            let steps = vec![press("Today"), fill("Date"), press("Save")];
+            let (form, res, _) = run(mode, ms(200), steps).await;
+            assert!(res.is_completed(), "{mode:?}: {res:?}");
+            assert_eq!(*form.saved.lock().unwrap(), ["12/31/26"], "{mode:?}");
+            // It never comes, or is called something else.
+            for (opens, name) in [(ms(60_000), "Date"), (ms(200), "Day")] {
+                let steps = vec![press("Today"), fill(name), press("Save")];
+                let (form, res, _) = run(mode, opens, steps).await;
+                let BatchStatus::Failed { step: 1, error } = &res.status else {
+                    panic!("{mode:?}: {res:?}")
+                };
+                assert_eq!(error.kind(), "not_found", "{mode:?}");
+                assert!(form.saved.lock().unwrap().is_empty(), "{mode:?}");
+            }
+            // Nothing was done before: one look is enough, and the one that
+            // follows each failure.
+            let (_, res, looks) = run(mode, ms(200), vec![fill("Date")]).await;
+            assert!(matches!(res.status, BatchStatus::Failed { step: 0, .. }));
+            assert_eq!(looks, 2, "{mode:?}");
         }
     }
 

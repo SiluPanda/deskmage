@@ -200,6 +200,9 @@ until a human re-arms the daemon.
   or the step fails with `label_mismatch`.
 - **A label that matches several elements** fails with `ambiguous`; target one by ref
   instead.
+- **What the step before opens** can be named in the same batch, before it is there. If a label
+  matches nothing, or several elements, right after an input, deskmage waits until the apps have
+  taken that input in (1.2 s at most) and looks once more.
 - **A command in a closed menu** (macOS): where a `press` or click has a `label` that nothing
   on the screen has, the commands in the menus of the app in front are looked through for
   one with that whole name. It is pressed without opening the menu, in every mode. Nothing

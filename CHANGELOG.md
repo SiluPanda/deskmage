@@ -14,6 +14,8 @@ All notable changes to `deskmage` are documented in this file.
   [lists them all](https://github.com/SiluPanda/deskmage/blob/main/docs/GUIDE.md#commands-that-need-no-model).
 - A task that cannot read what it has opened says so and stops. Before, the local model
   could open the same thing up to twelve times.
+- A step can use what the step before it opens: press "Add Event", then fill in "Title". Before, the
+  second failed if the form took a moment to come.
 - `deskmage demo | head` ends quietly. It looked like a crash before.
 - After an update, the Mac app's permission window works at once. Before, System Settings could
   show a switch that was on and did nothing, until you removed Deskmage from the list by hand.
