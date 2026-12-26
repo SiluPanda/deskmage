@@ -2,7 +2,7 @@
 
 All notable changes to `deskmage` are documented in this file.
 
-## [Unreleased]
+## [0.2.1] — 2026-12-26
 
 Fixes for macOS 27.3's new permissions, for GNOME's own apps on Ubuntu 26.04, and for the right day
 in a calendar.
