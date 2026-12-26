@@ -1,6 +1,7 @@
 //! Voice audio on Linux, through the PulseAudio tools (`pactl`, `parec`,
 //! `pacat`), which PipeWire's pulse server speaks too: no C library is
-//! linked.
+//! linked. To mute the sound, PipeWire's own `wpctl` does as well: Ubuntu's
+//! desktop comes without PulseAudio's.
 //!
 //! Echo cancellation is the sound server's own `module-echo-cancel` (the
 //! WebRTC canceller). For a voice stream deskmage loads it with a source
@@ -39,17 +40,54 @@ pub struct Tools {
 impl Tools {
     /// Found on `PATH`.
     pub fn from_path() -> Option<Tools> {
-        let path = std::env::var_os("PATH")?;
-        let find = |name: &str| {
-            std::env::split_paths(&path)
-                .map(|d| d.join(name))
-                .find(|p| p.is_file())
-        };
         Some(Tools {
-            pactl: find("pactl")?,
-            parec: find("parec")?,
-            pacat: find("pacat")?,
+            pactl: on_path("pactl")?,
+            parec: on_path("parec")?,
+            pacat: on_path("pacat")?,
         })
+    }
+}
+
+fn on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    let there = std::env::split_paths(&path).map(|d| d.join(name));
+    { there }.find(|p| p.is_file())
+}
+
+/// What tells whether the sound is muted, and mutes it.
+#[derive(Clone, Debug)]
+enum Mixer {
+    Pactl(PathBuf),
+    Wpctl(PathBuf),
+}
+
+impl Mixer {
+    fn from_path() -> Option<Mixer> {
+        let pactl = on_path("pactl").map(Mixer::Pactl);
+        pactl.or_else(|| on_path("wpctl").map(Mixer::Wpctl))
+    }
+
+    fn muted(&self) -> PlatformResult<bool> {
+        let muted = match self {
+            Mixer::Pactl(tool) => {
+                let out = run(tool, &["get-sink-mute".into(), "@DEFAULT_SINK@".into()])?;
+                parse_mute(&out)
+            }
+            Mixer::Wpctl(tool) => {
+                let out = run(tool, &["get-volume".into(), "@DEFAULT_AUDIO_SINK@".into()])?;
+                parse_volume(&out)
+            }
+        };
+        muted.ok_or_else(|| PlatformError::Backend("this computer has no sound output".into()))
+    }
+
+    fn mute(&self, muted: bool) -> PlatformResult<()> {
+        let (tool, set, sink) = match self {
+            Mixer::Pactl(tool) => (tool, "set-sink-mute", "@DEFAULT_SINK@"),
+            Mixer::Wpctl(tool) => (tool, "set-mute", "@DEFAULT_AUDIO_SINK@"),
+        };
+        let on = if muted { "1" } else { "0" };
+        run(tool, &[set, sink, on].map(String::from)).map(drop)
     }
 }
 
@@ -121,6 +159,12 @@ pub fn parse_mute(out: &str) -> Option<bool> {
     }
 }
 
+/// `wpctl get-volume`'s answer (`Volume: 0.40 [MUTED]`).
+pub fn parse_volume(out: &str) -> Option<bool> {
+    let volume = out.trim().strip_prefix("Volume:")?;
+    Some(volume.ends_with("[MUTED]"))
+}
+
 /// Little-endian `f32`s from `bytes`; a partial sample stays in `rest`.
 pub fn samples(rest: &mut Vec<u8>, bytes: &[u8]) -> Vec<f32> {
     rest.extend_from_slice(bytes);
@@ -156,6 +200,7 @@ fn run(tool: &Path, args: &[String]) -> PlatformResult<String> {
 #[derive(Clone, Debug)]
 pub struct PulseAudio {
     tools: Option<Tools>,
+    mixer: Option<Mixer>,
 }
 
 impl PulseAudio {
@@ -163,12 +208,26 @@ impl PulseAudio {
     pub fn new() -> Self {
         PulseAudio {
             tools: Tools::from_path(),
+            mixer: Mixer::from_path(),
         }
     }
 
     /// These tools (tests: fakes).
     pub fn with_tools(tools: Tools) -> Self {
-        PulseAudio { tools: Some(tools) }
+        PulseAudio {
+            mixer: Some(Mixer::Pactl(tools.pactl.clone())),
+            tools: Some(tools),
+        }
+    }
+
+    fn mixer(&self) -> PlatformResult<&Mixer> {
+        self.mixer.as_ref().ok_or_else(|| {
+            PlatformError::Unsupported(
+                "to mute the sound takes pactl or wpctl, and neither is installed: install \
+                 pulseaudio-utils or wireplumber"
+                    .into(),
+            )
+        })
     }
 
     fn tools(&self) -> PlatformResult<&Tools> {
@@ -418,26 +477,15 @@ impl PlatformAudio for PulseAudio {
     }
 
     fn output_muted(&self) -> PlatformResult<bool> {
-        let out = run(
-            &self.tools()?.pactl,
-            &["get-sink-mute".into(), "@DEFAULT_SINK@".into()],
-        )?;
-        parse_mute(&out)
-            .ok_or_else(|| PlatformError::Backend(format!("pactl get-sink-mute said {out:?}")))
+        self.mixer()?.muted()
     }
 
     fn set_output_muted(&self, muted: bool) -> PlatformResult<bool> {
-        if self.output_muted()? == muted {
+        let mixer = self.mixer()?;
+        if mixer.muted()? == muted {
             return Ok(false);
         }
-        run(
-            &self.tools()?.pactl,
-            &[
-                "set-sink-mute".into(),
-                "@DEFAULT_SINK@".into(),
-                if muted { "1" } else { "0" }.into(),
-            ],
-        )?;
+        mixer.mute(muted)?;
         Ok(true)
     }
 }
@@ -455,6 +503,7 @@ mod tests {
     struct Fake {
         dir: PathBuf,
         tools: Tools,
+        wpctl: PathBuf,
     }
 
     impl Fake {
@@ -485,6 +534,12 @@ mod tests {
                     "case \"$1\" in\n  load-module) {load} ;;\n  get-sink-mute) echo 'Mute: {mute}' ;;\n  info) echo 'Server Name: fake' ;;\nesac"
                 ),
             );
+            // (Nothing is said where there is no sound output.)
+            let muted = if muted { " [MUTED]" } else { "" };
+            let wpctl = script(
+                "wpctl",
+                format!("case \"$1\" in get-volume) echo 'Volume: 0.40{muted}' ;; esac"),
+            );
             let parec = script("parec", format!("exec cat '{}'", dir.join("mic").display()));
             let pacat = script(
                 "pacat",
@@ -496,6 +551,7 @@ mod tests {
                     parec,
                     pacat,
                 },
+                wpctl,
                 dir,
             }
         }
@@ -630,7 +686,26 @@ mod tests {
             Some("pactl set-sink-mute @DEFAULT_SINK@ 0")
         );
         assert_eq!(audio.microphone_access(), MicAccess::Granted);
-        let none = PulseAudio { tools: None };
+        // Without PulseAudio's tools, PipeWire's own does it.
+        let audio = PulseAudio {
+            tools: None,
+            mixer: Some(Mixer::Wpctl(fake.wpctl.clone())),
+        };
+        assert_eq!(audio.output_muted(), Ok(true));
+        assert_eq!(audio.set_output_muted(true), Ok(false));
+        assert_eq!(audio.set_output_muted(false), Ok(true));
+        assert_eq!(
+            fake.log().last().map(String::as_str),
+            Some("wpctl set-mute @DEFAULT_AUDIO_SINK@ 0")
+        );
+        let none = PulseAudio {
+            tools: None,
+            mixer: None,
+        };
+        assert!(matches!(
+            none.set_output_muted(true),
+            Err(PlatformError::Unsupported(_))
+        ));
         assert_eq!(none.microphone_access(), MicAccess::Unknown);
         assert!(matches!(
             none.start_duplex(AudioConfig::default(), None, None),
@@ -646,6 +721,9 @@ mod tests {
         assert_eq!(parse_mute("Mute: yes\n"), Some(true));
         assert_eq!(parse_mute("Mute: no"), Some(false));
         assert_eq!(parse_mute("Volume: 50%"), None);
+        assert_eq!(parse_volume("Volume: 0.40 [MUTED]\n"), Some(true));
+        assert_eq!(parse_volume("Volume: 1.00\n"), Some(false));
+        assert_eq!(parse_volume(""), None);
         let mut rest = Vec::new();
         let bytes: Vec<u8> = [1.0f32, -2.5]
             .iter()

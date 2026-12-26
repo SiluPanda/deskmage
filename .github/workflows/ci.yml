@@ -275,6 +275,17 @@ jobs:
             ln -s /Applications "$home/Applications"
             env -u DESKMAGE_APPS HOME="$home" sh "$GITHUB_WORKSPACE/scripts/install.sh"
             test -x "$new/Contents/MacOS/Deskmage"
+          else
+            # Ubuntu's desktop comes with wget, and without curl.
+            mkdir "$RUNNER_TEMP/no-curl"
+            ln -s /usr/bin/* "$RUNNER_TEMP/no-curl/"
+            rm "$RUNNER_TEMP/no-curl/curl"
+            python3 -m http.server 8047 --bind 127.0.0.1 >/dev/null 2>&1 &
+            curl -fsS --retry 20 --retry-connrefused --retry-delay 1 -o /dev/null http://127.0.0.1:8047/
+            env PATH="$RUNNER_TEMP/no-curl" DESKMAGE_BASE_URL=http://127.0.0.1:8047 \
+              DESKMAGE_PREFIX="$RUNNER_TEMP/by-wget" sh "$GITHUB_WORKSPACE/scripts/install.sh"
+            test -x "$RUNNER_TEMP/by-wget/bin/deskmage"
+            kill %1
           fi
           for f in Deskmage-* deskmage-*; do [ ! -f "$f" ] || echo tampered >> "$f"; done
           export DESKMAGE_PREFIX="$RUNNER_TEMP/bad" DESKMAGE_APPS="$RUNNER_TEMP/bad-apps"

@@ -2,6 +2,7 @@
 # Installs deskmage from its GitHub release. No sudo.
 #
 #   curl -fsSL https://raw.githubusercontent.com/SiluPanda/deskmage/main/scripts/install.sh | sh
+#   wget -qO- https://raw.githubusercontent.com/SiluPanda/deskmage/main/scripts/install.sh | sh
 #
 # It downloads the package for this machine and SHA256SUMS from the same release,
 # and installs nothing unless the checksum matches.
@@ -29,7 +30,14 @@ die() {
 	exit 1
 }
 
-command -v curl >/dev/null 2>&1 || die "curl is needed"
+# Ubuntu's desktop comes with wget, and without curl.
+if command -v curl >/dev/null 2>&1; then
+	fetch() { curl -fsSL "$1" -o "$2"; }
+elif command -v wget >/dev/null 2>&1; then
+	fetch() { wget -q "$1" -O "$2"; }
+else
+	die "curl or wget is needed"
+fi
 
 if [ -n "${DESKMAGE_BASE_URL:-}" ]; then
 	BASE="$DESKMAGE_BASE_URL"
@@ -57,13 +65,13 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' INT TERM
 
-curl -fsSL "$BASE/SHA256SUMS" -o "$TMP/SHA256SUMS" || die "could not read $BASE/SHA256SUMS"
+fetch "$BASE/SHA256SUMS" "$TMP/SHA256SUMS" || die "could not read $BASE/SHA256SUMS"
 FILE="$(awk '{ sub(/^\*/, "", $2); print $2 }' "$TMP/SHA256SUMS" | grep -E "^$PATTERN" | head -n 1 || true)"
 [ -n "$FILE" ] || die "this release has no package for $OS/$ARCH"
 WANT="$(awk -v f="$FILE" '{ sub(/^\*/, "", $2) } $2 == f { print $1; exit }' "$TMP/SHA256SUMS")"
 
 say "downloading $FILE"
-curl -fsSL "$BASE/$FILE" -o "$TMP/$FILE" || die "could not download $FILE"
+fetch "$BASE/$FILE" "$TMP/$FILE" || die "could not download $FILE"
 if command -v shasum >/dev/null 2>&1; then
 	GOT="$(shasum -a 256 "$TMP/$FILE" | awk '{ print $1 }')"
 else
