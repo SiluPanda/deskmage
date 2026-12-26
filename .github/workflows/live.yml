@@ -1,119 +1,55 @@
-# Real requests in real apps, on GitHub's own machines, with the local model:
-# by hand, or when a branch called live/... is pushed.
-#
-# It is no test that has to pass: a small model gets things wrong. It shows
-# how often, in which app, and what the model saw then (each request's log).
-# What must never happen by itself, such as emptying the Trash, is asked for
-# too: nobody is there to agree.
 name: Live
 
 on:
-  workflow_dispatch:
   push:
     branches: ["live/**"]
 
 permissions:
-  # To read a model's file that is in a draft release, before it is out.
-  contents: write
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: 0
-  # As in ci.yml.
-  RUST_TOOLCHAIN: "1.100.1"
-  AWS_LC_SYS_PREBUILT_NASM: "1"
-  GH_TOKEN: ${{ github.token }}
+  contents: read
 
 jobs:
-  live:
-    name: live (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+  # The package, built as CI builds it.
+  package:
+    name: package
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          rustup toolchain install stable --profile minimal; rustup default stable
+          sudo apt-get update -qq; sudo apt-get install -y -qq --no-install-recommends desktop-file-utils
+          DESKMAGE_MAX_GLIBC=2.35 scripts/package-linux.sh
+          find target/package -name '*.tar.gz'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg
+          path: target/package/**/deskmage-*-linux-*.tar.gz
+  way:
+    needs: package
+    name: stock (${{ matrix.release }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26, windows-latest]
+        release: [noble, resolute]
     steps:
-      - name: Keep line endings as committed
-        if: runner.os == 'Windows'
-        run: git config --global core.autocrlf false
-
       - uses: actions/checkout@v4
-
-      - name: Rust ${{ env.RUST_TOOLCHAIN }}
-        shell: bash
-        run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
-          rustup default "$RUST_TOOLCHAIN"
-
-      - uses: actions/cache@v4
+      - uses: actions/download-artifact@v4
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
-
-      - name: Build
-        run: cargo build --release --locked -p deskmage-cli
-
-      # A person agrees to these in System Settings. This Mac has nobody, and
-      # is thrown away afterwards: its image has the runner agreed to for
-      # Accessibility and Screen Recording, and this adds the other two.
-      - name: Let the runner watch and post input events
-        if: runner.os == 'macOS'
+          name: pkg
+          path: pkg
+      - name: A virtual PC
         run: |
-          csrutil status
-          for service in kTCCServiceListenEvent kTCCServicePostEvent; do
-            sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" "
-              CREATE TEMP TABLE t AS SELECT * FROM access WHERE service = 'kTCCServiceAccessibility'
-                AND client IN ('/bin/bash', '/opt/hca/hosted-compute-agent');
-              UPDATE t SET service = '$service';
-              INSERT OR REPLACE INTO access SELECT * FROM t;"
-          done
-          sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" \
-            "SELECT service, client, auth_value FROM access WHERE service LIKE '%Event'"
-
-      - name: What this machine has
-        shell: bash
-        run: target/release/deskmage doctor
-
-      - name: The model
-        shell: bash
-        run: |
-          deskmage=target/release/deskmage
-          if ! "$deskmage" models pull --yes; then
-            # Its own file may not be out yet.
-            folder="$("$deskmage" models dir)/deskmage-e2b"
-            gh release download deskmage-e2b-1 --repo "$GITHUB_REPOSITORY" \
-              --pattern deskmage-e2b.gguf --dir "$folder" --clobber
-            "$deskmage" models pull --yes
-          fi
-          "$deskmage" models verify
-          "$deskmage" doctor | sed -n '/^local models/,/^$/p'
-
-      - name: Real requests in real apps (macOS)
-        if: runner.os == 'macOS'
-        run: scripts/live-macos.sh live
-
-      - name: Real requests in real apps (Windows)
-        if: runner.os == 'Windows'
-        shell: powershell
-        run: scripts/live-windows.ps1 -Out live
-
-      - name: The results
-        if: always()
-        shell: bash
-        run: cat live/results.md >> "$GITHUB_STEP_SUMMARY" || true
-
+          nproc; free -g | sed -n 2p; df -h / /mnt; ls -la /dev/kvm; sudo chmod 666 /dev/kvm
+          sudo apt-get update -qq; sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq qemu-system-x86 qemu-utils cloud-image-utils imagemagick ffmpeg > /dev/null; qemu-system-x86_64 --version | head -1
+      - name: The desktop
+        run: RELEASE=${{ matrix.release }} bash way.sh 2>&1 | tee way.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: live-${{ runner.os }}
-          path: live
-          if-no-files-found: ignore
+          name: stock-${{ matrix.release }}
+          path: |
+            way
+            way.txt

@@ -1,0 +1,1 @@
+{"mode": "auto", "actions": [{"op": "open_app", "name": "Calculator"}, {"op": "type", "text": "12*31"}, {"op": "key", "combo": "Return"}, {"op": "observe"}]}
