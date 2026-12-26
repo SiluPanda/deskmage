@@ -551,7 +551,7 @@ fn a_day_is_chosen_on_the_page_of_its_month() {
     // One that has the year is known for the wrong year's, too.
     let november = little_month(&["November 2026", "Previous", "Next"], &[1..=30, 1..=12]);
     let day = at(&november, "20", 0);
-    assert_eq!(does(&november, "a concert on Nov 20", day), ["3"; 12]);
+    assert_eq!(does(&november, "a concert on Nov 20", day), ["3"; PRESSES]);
 
     // As it is: nothing to turn the page with, two days with that number, or
     // one that the request does not name.
@@ -570,6 +570,29 @@ fn a_day_is_chosen_on_the_page_of_its_month() {
     }
 }
 
+#[test]
+fn many_presses_of_a_nameless_button_are_told_as_one() {
+    let press = |label: &str| Did::Step {
+        action: Box::new(Action::Press {
+            target: Target {
+                label: Some(label.into()),
+                ..Target::default()
+            },
+        }),
+        failed: None,
+        idle: false,
+    };
+    let view = TaskView {
+        request: "add it on March 14".into(),
+        did: ["Next", "Next", "", "", "", "14", ""].map(press).to_vec(),
+        ..TaskView::default()
+    };
+    let told =
+        "Did:\n- press \"Next\"\n- press \"Next\"\n- press \"\"\n- press \"14\"\n- press \"\"\n";
+    let text = user_text(&view, "Linux");
+    assert!(text.contains(told), "{text}");
+}
+
 /// GNOME's Calendar turned one page for three presses: it takes none while
 /// one is moving. The model is asked again when the right one is there.
 #[tokio::test]
@@ -578,18 +601,18 @@ async fn a_page_is_turned_until_it_is_there() {
         little_month(&["", month, ""], &[grey..=grey, 1..=days])
     };
     let first = page("December", 30, 31);
-    let press = |i: usize, idle: bool| Did::Step {
+    let press = |i: usize, failed: Option<StepError>| Did::Step {
         action: Box::new(Action::Press {
             target: field(&first.elements[i]),
         }),
-        failed: None,
-        idle,
+        failed,
+        idle: false,
     };
     let march = "add Anna's birthday to my calendar on March 14";
     let day = first.elements.iter().position(|e| e.label == "14").unwrap();
     let inner = Arc::new(ScriptedPlanner::replies(
         "small",
-        (0..10).map(|_| format!("press {day} \"14\"")),
+        (0..9).map(|_| format!("press {day} \"14\"")),
     ));
     let planner = CompactPlanner::new(inner.clone());
     let asks = async |request: &str, screen: &Arc<Snapshot>, did: Vec<Did>| {
@@ -615,7 +638,7 @@ async fn a_page_is_turned_until_it_is_there() {
         let asked = inner.requests().len() > before;
         (target.element.unwrap().index, plan.len(), asked)
     };
-    let turned = || vec![press(3, false)];
+    let turned = || vec![press(3, None)];
     assert_eq!(asks(march, &first, vec![]).await, (3, 3, true));
     let next = page("January 2027", 31, 31);
     assert_eq!(asks(march, &next, turned()).await, (3, 2, false));
@@ -625,12 +648,15 @@ async fn a_page_is_turned_until_it_is_there() {
     let its_day = (u32::try_from(day).unwrap(), 1, true);
     assert_eq!(asks(march, &there, turned()).await, its_day);
 
-    // It is asked as well where that gets no nearer, or did nothing, and for
-    // another request.
+    // The last press came too soon, and the page is nearer all the same.
+    assert_eq!(asks(march, &first, vec![]).await, (3, 3, true));
+    let too_soon = vec![press(3, Some(StepError::Disabled))];
+    assert_eq!(asks(march, &next, too_soon).await, (3, 2, false));
+
+    // It is asked as well where that gets no nearer, and for another request.
     let other = "add Leo's birthday to my calendar on March 14";
     for (request, screen, did) in [
         (march, &first, turned()),
-        (march, &next, vec![press(3, true)]),
         (march, &next, vec![]),
         (other, &next, turned()),
     ] {

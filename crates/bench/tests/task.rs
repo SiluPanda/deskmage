@@ -13,7 +13,7 @@ use deskmage_brain::advisor::{Advisor, EscalationPolicy};
 use deskmage_brain::planner::compact::{CompactPlanner, OS};
 use deskmage_brain::planner::mock::ScriptedPlanner;
 use deskmage_brain::planner::{Part, PlanFuture, PlanRequest, Planner, StopReason, Turn};
-use deskmage_brain::task::{Progress, Saved, Task, TaskConfig, TaskOutcome, TaskStop};
+use deskmage_brain::task::{Progress, Saved, Task, TaskConfig, TaskOutcome, TaskStop, TurnReport};
 use deskmage_core::action::{Action, Batch, ExecMode, Target};
 use deskmage_core::decide::calibrate::Calibration;
 use deskmage_core::decide::testkit::FnDecider;
@@ -1015,6 +1015,34 @@ async fn a_small_model_that_goes_round_in_circles_is_stopped() {
     // Twice each, and the fifth was not done.
     assert_eq!(small.requests().len(), 5);
     assert_eq!(report.turns.last().unwrap().actions, 0);
+}
+
+/// The pages of a month are turned without asking the model, so that takes
+/// none of its turns.
+#[tokio::test(start_paused = true)]
+async fn a_turn_that_asks_no_model_is_extra() {
+    for (unasked, done) in [(1..5, true), (1..4, false)] {
+        let r = ready().await;
+        let keys = ["down", "up", "down", "up", "down"];
+        let steps = keys.map(|k| format!(r#"{{"op":"key","combo":"{k}"}}"#));
+        let replies = steps.into_iter().chain(["Done: it is there".into()]);
+        let planner = ScriptedPlanner::replies("planner", replies).unasked(unasked);
+        let cfg = TaskConfig {
+            max_turns: 2,
+            ..config()
+        };
+        let secrets = Args::new();
+        let task = Task {
+            planner: Some(&planner),
+            ..Task::new(&r.engine, &cfg, &secrets)
+        };
+        let report = task.run("look for it").await;
+        let is_done = matches!(report.outcome, TaskOutcome::Done { .. });
+        assert_eq!(is_done, done, "{report:#?}");
+        let of_the_model = |t: &&TurnReport| t.model.is_some();
+        assert_eq!(report.turns.iter().filter(of_the_model).count(), 2);
+        assert_eq!(report.usage.planner_calls, 2);
+    }
 }
 
 /// It said that it was done, and the text was not saved.

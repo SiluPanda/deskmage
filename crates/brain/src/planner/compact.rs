@@ -90,6 +90,9 @@ const MAX_INSTALLED: usize = 100;
 const MAX_DID: usize = 20;
 /// Steps taken from one reply. A model that repeats itself is cut off.
 const MAX_STEPS: usize = 24;
+/// Presses that turn pages before the next look. An app may miss some while a
+/// page is moving, and its buttons change places.
+const PRESSES: usize = 4;
 const MAX_REPLY_TOKENS: u32 = 1024;
 const WAIT_MS: u32 = 8000;
 const SEARCH: &str = "https://www.google.com/search?q=";
@@ -464,7 +467,9 @@ pub fn user_text(view: &TaskView, os: &str) -> String {
             .collect();
         out.push_str(&format!("Installed: {}\n", apps.join(", ")));
     }
-    let did: Vec<String> = view.did.iter().filter_map(did_line).collect();
+    let mut did: Vec<String> = view.did.iter().filter_map(did_line).collect();
+    // A month that is a year away is turned to with many presses.
+    did.dedup_by(|next, last| next == last && next.starts_with("press \"\""));
     if !did.is_empty() {
         out.push_str("Did:\n");
         for d in &did[did.len().saturating_sub(MAX_DID)..] {
@@ -1012,7 +1017,7 @@ impl Translator {
             // The day is chosen from the page once that is there.
             Some(Instead::Turn(turn)) => {
                 out.push_str(&presses(elements, &turn));
-                self.steps += turn.times;
+                self.steps += turn.times.min(PRESSES);
                 self.turned = Some(turn);
                 self.ended = true;
                 return;
@@ -1148,12 +1153,12 @@ fn field(e: &Element) -> Target {
     Target::token(e.token)
 }
 
-/// The steps that turn a page.
+/// The steps that turn a page, or some of the way.
 fn presses(elements: &[Element], turn: &Paging) -> String {
     let press = Action::Press {
         target: named(&elements[turn.button]),
     };
-    json(&press).repeat(turn.times)
+    json(&press).repeat(turn.times.min(PRESSES))
 }
 
 /// `e` by the app's own name for it, which the runner checks again.
@@ -1293,11 +1298,12 @@ impl CompactPlanner {
     fn turn_on(&self, view: &TaskView) -> Option<String> {
         let mut turning = lock(&self.turning);
         let (request, last) = turning.take().filter(|(r, _)| *r == view.request)?;
-        let turned = matches!(
-            view.did.last(),
-            Some(Did::Step { action, failed: None, idle: false })
-                if matches!(**action, Action::Press { .. })
-        );
+        // Whether the last press worked, the page tells.
+        let pressed = |d: &Did| match d {
+            Did::Step { action, .. } => matches!(**action, Action::Press { .. }),
+            _ => false,
+        };
+        let turned = view.did.last().is_some_and(pressed);
         let screen = view.screen.as_deref().filter(|_| turned)?;
         let today = Day::read(view.today.as_deref()?)?;
         let next = month::on_to(&screen.elements, today, last.to)?;
@@ -1350,7 +1356,9 @@ impl Planner for CompactPlanner {
                             true => StopReason::Done,
                             false => StopReason::Abandoned,
                         };
-                        Ok(sink.outcome(stop, Usage::default(), model, None))
+                        let mut out = sink.outcome(stop, Usage::default(), model, None);
+                        out.asked = false;
+                        Ok(out)
                     },
                 ));
             }

@@ -172,6 +172,9 @@ pub struct PlanOutcome {
     pub usage: Usage,
     /// The model that answered, which a fallback may have changed.
     pub model: String,
+    /// Whether it was asked. It is not for steps that only go on with its
+    /// last ones.
+    pub asked: bool,
     /// From sending the request to the first text of the reply.
     pub first_text: Option<Duration>,
     /// From sending the request to the end of the reply.
@@ -329,6 +332,7 @@ impl TextSink {
             },
             usage,
             model,
+            asked: true,
             first_text: self.first,
             total: self.started.elapsed(),
         }

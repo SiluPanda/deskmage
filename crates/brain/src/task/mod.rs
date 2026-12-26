@@ -758,7 +758,10 @@ impl<'a> Task<'a> {
             pending.push('\n');
             pending.push_str(&heal_brief(h, &args));
         }
-        for turn in 1..=cfg.max_turns {
+        // The model has so many turns: one in which it is not asked is extra.
+        let (mut turn, mut last) = (0, cfg.max_turns);
+        while turn < last {
+            turn += 1;
             if let Some(cause) = self.stopped() {
                 return TaskOutcome::Stopped { cause };
             }
@@ -834,8 +837,12 @@ impl<'a> Task<'a> {
             let mut said = None;
             match ran.plan {
                 Some(Ok(PlanTurn { outcome, .. })) => {
-                    report.usage.planner(&outcome.usage);
-                    tr.model = Some(outcome.model.clone());
+                    if outcome.asked {
+                        report.usage.planner(&outcome.usage);
+                        tr.model = Some(outcome.model.clone());
+                    } else {
+                        last += 1;
+                    }
                     tr.first_text_ms = outcome.first_text.map(millis);
                     said = Some((outcome.reply.text.clone(), outcome.stop.clone()));
                     turns.push(Turn::Assistant(outcome.reply));

@@ -290,6 +290,8 @@ pub struct ScriptedPlanner {
     answer: Box<Answer>,
     /// Why each reply stops, in order; past the last, `Done`.
     stops: Vec<super::StopReason>,
+    /// Which replies ask no model.
+    unasked: std::ops::Range<usize>,
     requests: std::sync::Mutex<Vec<super::PlanRequest>>,
 }
 
@@ -307,6 +309,7 @@ impl ScriptedPlanner {
             model: model.into(),
             answer: Box::new(answer),
             stops: Vec::new(),
+            unasked: 0..0,
             requests: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -316,6 +319,15 @@ impl ScriptedPlanner {
     pub fn stopping(mut self, stops: impl IntoIterator<Item = super::StopReason>) -> Self {
         self.stops = stops.into_iter().collect();
         self
+    }
+
+    /// The replies for which no model is asked
+    /// ([`super::PlanOutcome::asked`]).
+    pub fn unasked(self, replies: std::ops::Range<usize>) -> Self {
+        ScriptedPlanner {
+            unasked: replies,
+            ..self
+        }
     }
 
     /// One reply per request, in order; past the last, an error.
@@ -361,6 +373,7 @@ impl super::Planner for ScriptedPlanner {
             .unwrap_or(super::StopReason::Done);
         let answer = (self.answer)(req);
         let model = self.model.clone();
+        let asked = !self.unasked.contains(&index);
         // About four characters a token, as the accounting needs a count.
         let chars: usize = req.system.len()
             + req
@@ -395,7 +408,9 @@ impl super::Planner for ScriptedPlanner {
                         cached_tokens: 0,
                         total_tokens: input + output,
                     };
-                    Ok(sink.outcome(stop, usage, model, None))
+                    let mut out = sink.outcome(stop, usage, model, None);
+                    out.asked = asked;
+                    Ok(out)
                 },
             ))
         })
