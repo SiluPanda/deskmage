@@ -27,6 +27,7 @@ through `zbus`, X11 through `x11rb`. Building needs no `cmake` and no `-dev` pac
 | the user's own input (mouse yield, Esc×2) | XInput2 raw events; XTEST devices are synthetic | the kernel's `/dev/input` devices (the `input` group) |
 | capture | frames scaled by the server (XRender), damage-driven, with a keyframe a second; screenshots | portal screenshots only |
 | voice audio | `pactl`, `parec` and `pacat` (PulseAudio's tools, which PipeWire's pulse server serves too), with a `module-echo-cancel` loaded per voice stream and unloaded after | same |
+| muting the sound | `pactl`, or PipeWire's own `wpctl`: Ubuntu's desktop comes without PulseAudio's tools | same |
 | overlay | an override-redirect window: translucent with a compositor, cut to its drawing without one | the same window through XWayland |
 | API keys | the Secret Service (GNOME Keyring, KWallet, KeePassXC), read only | same |
 | shell sandbox | bubblewrap (`bwrap`), when it works on the kernel | same |
@@ -53,6 +54,23 @@ once the window is in front. An app that accessibility does not know (xterm) cou
 it can be typed into, but not read. If another app keeps the keyboard, as one with an open
 menu does, deskmage closes the menu with Escape first. An app gets keys while its window is
 the active one, or while its open menu holds the keyboard.
+
+On Wayland an app cannot come to the front by itself. GNOME leaves its window behind the others and
+shows "… is ready", unless the user has just asked for that app. So deskmage tells GNOME that they
+have, through XWayland, as launchers on X11 do (a startup notification), and the app shows the name
+of that message. If the user presses a key or a button in the meantime, theirs counts.
+
+An app that D-Bus can start is called over D-Bus, and deskmage waits for its answer. `gio launch` does
+not wait, since GLib 2.85.2 (Ubuntu 25.10 and 26.04). Such an app then starts and shows no window.
+
+A web page opens in the browser in front, also when that is not the default one.
+
+**When the desktop's accessibility is off,** as Ubuntu has it at first, GTK apps still tell what they
+show. Browsers, Electron and Qt apps do not, and on Wayland nothing else says that they are in
+front. deskmage can open them, and pages in them, but not read them: a page then goes to the browser
+that deskmage opened last, or to the default one. `deskmage task` offers once to turn accessibility on
+(`org.a11y.Status`). GNOME keeps that as `toolkit-accessibility`. Firefox notices at once, Chrome
+when it starts anew.
 
 On X11 a letter is typed as you would type it: with the key that has it in the layout in use, and
 with Shift or AltGr held if it wants that. Caps Lock is allowed for. A letter without a key is put
@@ -235,8 +253,8 @@ None of the following has run on a real Linux desktop yet:
     it cannot be armed, the session does not start.
   - The overlay needs XWayland. There is no native layer-shell overlay yet.
 - **Both**:
-  - Ubuntu 24.04 does not let bubblewrap start. Shell commands then run without a sandbox,
-    and each still needs your yes. To allow it:
+  - Ubuntu 24.04 does not let bubblewrap start. (26.04 comes with the rule that lets it.) Shell
+    commands then run without a sandbox, and each still needs your yes. To allow it:
 
     ```sh
     sudo apt install apparmor-profiles
@@ -382,6 +400,7 @@ Still to be tried on a real machine:
   sharing does not show it either.
 - **No shell sandbox**: every shell command is Red, so the user confirms each, but it
   runs unsandboxed. AppContainer is future work.
+- **Web pages** open in the default browser, not in the one in front.
 - **OCR confidence**: Windows OCR gives none, so every line it reads counts as certain.
 - **Echo cancellation** depends on the device, or on Windows 11's voice clarity. Where
   Windows reports none, use a headset.

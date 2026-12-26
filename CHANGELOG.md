@@ -9,6 +9,11 @@ All notable changes to `deskmage` are documented in this file.
   without Deskmage and without a switch. We could not run it on 27.3 yet.
 - The installer puts the Mac app in `/Applications`, where macOS 27.3 looks for it, and no longer
   in `~/Applications`. It takes away the older copy there.
+- **`deskmage task` does plain commands at once,** without a model, as the Mac's command bar does:
+  "open Firefox", "go to example.com", "open Chrome and go to wikipedia.org", "mute". The guide
+  [lists them all](https://github.com/SiluPanda/deskmage/blob/main/docs/GUIDE.md#commands-that-need-no-model).
+- A task that cannot read what it has opened says so and stops. Before, the local model
+  could open the same thing up to twelve times.
 - `deskmage demo | head` ends quietly. It looked like a crash before.
 - After an update, the Mac app's permission window works at once. Before, System Settings could
   show a switch that was on and did nothing, until you removed Deskmage from the list by hand.
@@ -18,6 +23,20 @@ All notable changes to `deskmage` are documented in this file.
   a cloud model.
 - The Mac app is signed with a key of our own. From the next update on, macOS keeps the
   permissions you gave it.
+
+**Linux**
+
+- GNOME's own apps open on Ubuntu 25.10 and 26.04. With 0.2.0, most of them (Files, Text Editor,
+  Calendar, Settings) started there without a window.
+- On Wayland, an app or a browser that is open behind other windows comes to the front. Before, the
+  step failed after 20 seconds, or it said "done" while the page stayed behind.
+- "Open Firefox" works on a desktop whose accessibility is off, as Ubuntu comes. Before,
+  Firefox opened, and Deskmage reported after 20 seconds that it had not.
+- Deskmage offers to turn your desktop's accessibility on, so that it can read what browsers show. It
+  asks once.
+- A web page opens in the browser in front, and not always in the default one.
+- The installer works without `curl`, and "mute" without PulseAudio's tools. Ubuntu's desktop comes
+  with neither.
 
 ## [0.2.0] — 2026-12-25
 

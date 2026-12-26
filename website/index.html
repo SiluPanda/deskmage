@@ -127,7 +127,7 @@
           <table>
             <thead><tr><th>Brain</th><th>You need</th><th>Good for</th></tr></thead>
             <tbody>
-              <tr><td><strong>Built-in rules</strong></td><td>nothing</td><td>Everyday commands, at once: “new tab”, “scroll down”, “open github.com”. Tasks you have saved, with new values.</td></tr>
+              <tr><td><strong>Built-in rules</strong></td><td>nothing</td><td><a href="https://github.com/SiluPanda/deskmage/blob/main/docs/GUIDE.md#commands-that-need-no-model">Plain commands</a>, at once: “open Firefox”, “go to github.com”, “mute”, and on a Mac “new tab” or “scroll down”. Tasks you have saved, with new values.</td></tr>
               <tr><td><strong>Our local model</strong></td><td><code>deskmage models pull</code></td><td>Short requests in plain words, worked out on your computer, also offline.</td></tr>
               <tr><td><strong>Another local model</strong></td><td>Ollama, or a server that speaks OpenAI's API</td><td>Trying what a bigger model can do on your computer.</td></tr>
               <tr><td><strong>A cloud model</strong></td><td>a key from Anthropic, OpenAI or Google</td><td>Long tasks with many steps.</td></tr>
@@ -197,7 +197,7 @@
             </div>
           </div>
           <div class="tab-panel" data-panel="linux">
-            <p class="tab-panel-note">x86_64 with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36). Works with GNOME's own apps and Chrome, on X11 and on Wayland (Ubuntu 24.04), on virtual screens. On Wayland it needs GNOME to click. KDE is untried.</p>
+            <p class="tab-panel-note">x86_64 with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36). Works with GNOME's own apps and Chrome, on X11 and on Wayland (Ubuntu 24.04), on virtual screens. On Wayland it needs GNOME to click. KDE is untried. Ubuntu comes without <code>curl</code>: there, write <code>wget -qO-</code> instead of <code>curl -fsSL</code>.</p>
             <div class="code-block">
               <div class="code-head"><span>Terminal</span><button class="copy-btn" type="button" data-copy>Copy</button></div>
               <pre>curl -fsSL https://raw.githubusercontent.com/SiluPanda/deskmage/main/scripts/install.sh | sh

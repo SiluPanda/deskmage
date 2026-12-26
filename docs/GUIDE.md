@@ -6,6 +6,7 @@ The [install script](../README.md#install) puts `deskmage` on your `PATH`. After
 source it is `./target/release/deskmage`.
 
 - [First steps](#first-steps)
+- [Commands that need no model](#commands-that-need-no-model)
 - [Talking to it](#talking-to-it)
 - [A task, down the cascade](#a-task-down-the-cascade)
 - [Muscle memory](#muscle-memory): tasks it repeats without a model
@@ -76,9 +77,12 @@ Linux and Windows have no such grants:
   have more than one screen, choose all that deskmage may use before you share.
 - Only GNOME tells where windows are on Wayland. On KDE and other Wayland desktops deskmage presses
   controls through accessibility and never clicks. On X11 it does both everywhere.
-- On Linux, browsers and Qt apps tell what they show only once your desktop's accessibility is on:
-  `gsettings set org.gnome.desktop.interface toolkit-accessibility true`, then restart them. GNOME's
-  own apps always do.
+- On Linux, browsers and many other apps tell what they show only once your desktop's accessibility
+  is on, and on Ubuntu it is off at first. GNOME's own apps always do. `deskmage task` asks once
+  whether to turn it on. Or do it yourself:
+  `gsettings set org.gnome.desktop.interface toolkit-accessibility true`. Then restart the apps that
+  are open. If you said no and want to be asked again, delete
+  `~/.local/share/deskmage/accessibility-stays-off`.
 - On Windows, apps running as administrator stay out of reach.
 
 `deskmage doctor` shows what is missing on each OS, and [PLATFORMS.md](../PLATFORMS.md)
@@ -89,6 +93,25 @@ To include a Chromium browser's pages, turn on its remote debugging and pass
 
 The daemon speaks newline-delimited JSON over a Unix socket (on Windows, a named pipe)
 that only your user can reach. [PROTOCOL.md](../PROTOCOL.md) documents every message.
+
+## Commands that need no model
+
+Deskmage knows these by itself, and does them at once. Say or type the whole command, and nothing
+else. "Please" is fine.
+
+| | |
+|---|---|
+| Open | "open Firefox", "go to github.com", "open Chrome and go to wikipedia.org" |
+| Sound | "mute", "unmute" |
+| Tabs and windows | "new tab", "close tab", "reopen tab", "next tab", "previous tab", "new window" |
+| Get around | "scroll down", "scroll up a little", "scroll down a lot", "page down", "page up", "go to the top", "go to the end", "back", "forward", "reload", "find on this page" |
+| Zoom | "zoom in", "zoom out", "reset zoom" |
+| Edit | "undo", "redo", "copy", "cut", "paste", "select all", "save", "type hello", "press command shift t" |
+| Deskmage itself | "again", "pause", "resume", "stop" |
+
+The Mac's command bar takes all of them, typed or spoken, and so does `deskmage voice` on any
+system. In a terminal, `deskmage task` takes the first two rows. The others act on the app in front,
+and there that is the terminal.
 
 ## Talking to it
 
@@ -156,8 +179,9 @@ deskmage task "find my Q4 revenue deck note" --record \
 deskmage task "find my Trip ideas note"
 ```
 
-1. **A playbook first.** One whose trigger matches, and that starts where the screen is,
-   replays with no model.
+1. **What it knows already.** A playbook whose trigger matches, and that starts where the screen
+   is, replays with no model. So does a [built-in command](#commands-that-need-no-model), such as
+   "open Firefox".
 2. **The planner, where it must.** It reads the masked screen and its accessibility
    outline, and streams a micro-batch: each action runs as its line arrives. Each turn,
    the batch's result and the fresh screen go back. Where a playbook drifted, the planner
@@ -196,7 +220,7 @@ and each step. Send it with a bug report, and read it first: it holds what was o
 screen.
 
 If something is missing, `deskmage task` asks in the terminal and goes on with your
-answer.
+answer. If it opened something and cannot read what that shows, it says so and stops.
 
 On a Mac, the command bar (⌃⌥Space) takes requests too, typed or spoken. An instant command
 runs at once. Otherwise a playbook that matches is replayed, and if there is none, the planner
@@ -340,6 +364,9 @@ rm -f ~/.local/share/applications/deskmage.desktop
 rm -f ~/.local/share/icons/hicolor/scalable/apps/deskmage.svg
 rm -rf ~/.local/share/deskmage                      # models and saved tasks
 ```
+
+If you let it turn on your desktop's accessibility and want that off again, run
+`gsettings reset org.gnome.desktop.interface toolkit-accessibility`.
 
 **Remove it from Windows.** Delete the folder you unzipped, and `%LOCALAPPDATA%\Deskmage`, which
 holds models and saved tasks.

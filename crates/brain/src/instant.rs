@@ -869,7 +869,8 @@ const RULES: &[Rule] = &[
             }]))
         },
     },
-    // The page opens in that app, if it is a browser.
+    // The page opens in that app, if it is a browser. (On Windows it opens
+    // in the default one.)
     Rule {
         name: "open_app_and_page",
         pat: &[
@@ -1161,6 +1162,29 @@ mod tests {
 
     fn run(s: &str) -> Vec<Action> {
         run_with(&Grammar::default(), s)
+    }
+
+    /// The guide's list of commands is right, and has them all.
+    #[test]
+    fn the_guide_lists_every_command() {
+        let guide = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/GUIDE.md");
+        let guide = std::fs::read_to_string(guide).unwrap();
+        let (_, after) = guide
+            .split_once("\n## Commands that need no model\n")
+            .unwrap();
+        let (list, _) = after.split_once("\n## ").unwrap();
+        let mut known = BTreeSet::new();
+        for row in list.lines().filter(|l| l.starts_with("| ")) {
+            let in_a_terminal = ["| Open", "| Sound"].iter().any(|r| row.starts_with(r));
+            for command in row.split('"').skip(1).step_by(2) {
+                let found = Grammar::default().parse(command);
+                known.insert(found.unwrap_or_else(|| panic!("{command}")).rule);
+                assert_eq!(anywhere(command).is_some(), in_a_terminal, "{command}");
+            }
+        }
+        assert_eq!(known, RULES.iter().map(|r| r.name).collect());
+        // docs/INTERNALS.md says how many.
+        assert_eq!(known.len(), 36);
     }
 
     fn rule(s: &str) -> Option<&'static str> {

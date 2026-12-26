@@ -41,6 +41,8 @@ curl -fsSL https://raw.githubusercontent.com/SiluPanda/deskmage/main/scripts/ins
 ~/.local/bin/deskmage demo      # a short tour on a simulated desktop: no key, no permission
 ```
 
+Ubuntu comes without `curl`. There, write `wget -qO-` instead of `curl -fsSL`.
+
 This is for macOS 14 or later on Apple silicon, and Linux on x86_64 (glibc 2.35 or newer:
 Ubuntu 22.04, Debian 12, Fedora 36 and later). The download is about 10 MB. The
 [script](scripts/install.sh) checks it against the release's `SHA256SUMS` and needs no
@@ -97,7 +99,7 @@ Deskmage names each step as it does it, and asks when something is missing.
 
 | Brain | You need | Good for |
 |---|---|---|
-| **Built-in rules** | nothing | Everyday commands, at once: "new tab", "scroll down", "open github.com". Tasks you have saved, with new values. |
+| **Built-in rules** | nothing | [Plain commands](docs/GUIDE.md#commands-that-need-no-model), at once: "open Firefox", "go to github.com", "mute", and on a Mac "new tab" or "scroll down". Tasks you have saved, with new values. |
 | **Our local model** | `deskmage models pull` | Short requests in plain words, worked out on your computer, also offline. |
 | **Another local model** | [Ollama](https://ollama.com), or a server that speaks OpenAI's API | Trying what a bigger model can do on your computer. |
 | **A cloud model** | a key from Anthropic, OpenAI or Google | Long tasks with many steps. |
