@@ -992,6 +992,31 @@ async fn a_small_model_reads_an_app_it_opened_by_the_name_it_has_here() {
     assert!(last.contains("\nScreen: \"Notes Fixture\""), "{last}");
 }
 
+/// Each turn changes the screen, so nothing looks wrong with one.
+#[tokio::test(start_paused = true)]
+async fn a_small_model_that_goes_round_in_circles_is_stopped() {
+    let r = ready().await;
+    let small = Arc::new(ScriptedPlanner::new("small", |req| {
+        let text = last_user_text(req);
+        let n = number_of(&text, "search_field \"Search\"").expect("a search field");
+        let what = ["Groceries", "Trip"][text.matches("\n- key").count() % 2];
+        Ok(format!("set {n} \"Search\" = \"{what}\"\nkey Return"))
+    }));
+    let planner = CompactPlanner::new(small.clone());
+    let cfg = config();
+    let secrets = Args::new();
+    let task = Task {
+        planner: Some(&planner),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    let report = task.run("find it").await;
+    let reason = "it did the same steps twice, and was about to do them again".into();
+    assert_eq!(report.outcome, TaskOutcome::Stuck { reason }, "{report:#?}");
+    // Twice each, and the fifth was not done.
+    assert_eq!(small.requests().len(), 5);
+    assert_eq!(report.turns.last().unwrap().actions, 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_small_model_that_repeats_a_step_that_failed_is_stopped() {
     let r = ready().await;

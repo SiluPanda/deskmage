@@ -349,6 +349,59 @@ fn the_way_leads_to_the_folder_that_a_new_one_goes_into() {
     assert_eq!(way_there(trip, &[], None), None);
 }
 
+/// A form that is filled in and still open: what was pressed last did nothing,
+/// however much the fields have changed.
+#[test]
+fn a_press_that_did_nothing_is_told_from_the_fields_before_it() {
+    let form = |title: &str, focused: usize, more: &[(Role, &str)]| {
+        let mut s = snapshot("New Event");
+        s.elements = vec![
+            element(Role::TextField, "Title"),
+            element(Role::TextField, "Location"),
+            element(Role::Button, "Cancel"),
+            element(Role::Button, "Save"),
+        ];
+        s.elements[0].value = Some(title.into());
+        s.elements[3].enabled = !title.is_empty();
+        s.elements
+            .extend(more.iter().map(|(r, l)| element(r.clone(), l)));
+        for (i, e) in (0u32..).zip(&mut s.elements) {
+            e.token = ElementToken::new(7, i);
+            e.identity = i.into();
+            e.focused = i as usize == focused;
+        }
+        s
+    };
+    let on = |i: u32| Target::token(ElementToken::new(7, i));
+    let set = |i: u32| Action::SetValue {
+        target: on(i),
+        value: "Lunch".into(),
+    };
+    let press = |i: u32| Action::Press { target: on(i) };
+    let before = form("", 1, &[]);
+    let open = form("Lunch", 0, &[]);
+    assert_eq!(lost_press(&[set(0), press(3)], &before, &open), Some(1));
+
+    // It went away, or something came.
+    let gone = snapshot("New Event");
+    assert_eq!(lost_press(&[set(0), press(3)], &before, &gone), None);
+    let asks = form("Lunch", 0, &[(Role::StaticText, "Pick a calendar")]);
+    assert_eq!(lost_press(&[set(0), press(3)], &before, &asks), None);
+    // The press may have changed what no step wrote to.
+    assert_eq!(lost_press(&[set(1), press(3)], &before, &open), None);
+    let mut cleared = open.clone();
+    cleared.elements[3].enabled = false;
+    let filled = form("Dinner", 0, &[]);
+    assert_eq!(lost_press(&[set(0), press(3)], &filled, &cleared), None);
+    // Nor is it known after other steps, and not of a field.
+    assert_eq!(lost_press(&[set(0)], &before, &open), None);
+    assert_eq!(
+        lost_press(&[press(2), set(0), press(3)], &before, &open),
+        None
+    );
+    assert_eq!(lost_press(&[press(3)], &before, &open), None);
+}
+
 #[test]
 fn a_day_is_told_where_one_is_chosen() {
     const TODAY: Option<&str> = Some("Saturday, December 26, 2026");
@@ -446,4 +499,70 @@ async fn a_stop_keeps_its_first_cause_and_wakes_the_waiter() {
     // One that starts waiting after the stop returns at once.
     let mut late = stop.tx.subscribe();
     TaskStop::stopped(&mut late).await;
+}
+
+/// An event was added to a calendar six times: on another day than the ones
+/// that were shown, where the model looked for it.
+#[test]
+fn the_same_steps_are_not_done_a_third_time() {
+    let at = |label: &str, n| Target {
+        element: Some(ElementToken::new(n, n as u32)),
+        ..Target::label(label)
+    };
+    let press = |label: &str, n| Action::Press {
+        target: at(label, n),
+    };
+    let set = |label: &str, value: &str, n| Action::SetValue {
+        target: at(label, n),
+        value: value.into(),
+    };
+    let round = |day: &str, n| {
+        [
+            press("Add Event", n),
+            set("Title", "Dentist", n),
+            set("Start Date", day, n),
+            press("Save", n),
+        ]
+    };
+    let did = |steps: &[Action]| -> Vec<Did> {
+        let step = |a: &Action| Did::Step {
+            action: Box::new(a.clone()),
+            failed: None,
+            idle: false,
+        };
+        steps.iter().map(step).collect()
+    };
+    let open = Action::OpenApp {
+        name: "Calendar".into(),
+    };
+    let (one, two) = (round("12/27/26", 3), round("12/27/26", 5));
+    let twice = [&[open][..], &one, &two].concat();
+    let add = press("Add Event", 7);
+    assert!(third_round(&did(&twice), &add));
+    // A line of prose or a step that failed in between makes no difference.
+    let mut told = did(&twice);
+    told.insert(4, Did::Said("Saved.".into()));
+    let error = StepError::Disabled;
+    told.insert(
+        7,
+        Did::Step {
+            action: Box::new(press("Next", 5)),
+            failed: Some(error),
+            idle: false,
+        },
+    );
+    assert!(third_round(&told, &add));
+    // Once more is fine, and so are other steps, another day, and a button
+    // that is pressed again and again.
+    let other = [&one[..], &round("1/3/27", 5)].concat();
+    let plus = vec![press("+", 3); 8];
+    for (steps, next) in [
+        (&twice[..5], &add),
+        (&twice[..8], &press("Save", 5)),
+        (&twice[..], &press("Month", 7)),
+        (&other, &add),
+        (&plus, &plus[0]),
+    ] {
+        assert!(!third_round(&did(steps), next), "{steps:?}");
+    }
 }

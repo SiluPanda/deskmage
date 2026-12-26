@@ -39,7 +39,7 @@ use deskmage_core::runner::{
     BatchCancel, BatchEvent, BatchResult, BatchStatus, Engine, KeysGoTo, StepError, StepOutcome,
     StepReport,
 };
-use deskmage_core::snapshot::{AppContext, Role, Snapshot, diff};
+use deskmage_core::snapshot::{AppContext, ChangedFields, Role, Snapshot, diff};
 use deskmage_core::sovereignty::AbortCause;
 use serde::Serialize;
 use tokio::sync::{mpsc, watch};
@@ -896,6 +896,12 @@ impl<'a> Task<'a> {
             let Some(result) = ran.result else {
                 tr.elapsed_ms = millis(turn_started.elapsed());
                 report.turns.push(tr);
+                if ran.circles {
+                    return TaskOutcome::Stuck {
+                        reason: "it did the same steps twice, and was about to do them again"
+                            .into(),
+                    };
+                }
                 // A reply that broke off (an unreadable plan: the planner
                 // has been told) is neither a "done" nor a question.
                 let Some((said, stop)) = said else {
@@ -1002,6 +1008,10 @@ impl<'a> Task<'a> {
             let unchanged = result.is_completed()
                 && changes_screen(&ran.actions)
                 && matches!((&now, &after), (Some(b), Some(a)) if diff(b, a).is_empty());
+            let lost = match (&now, &after) {
+                (Some(b), Some(a)) if result.is_completed() => lost_press(&ran.actions, b, a),
+                _ => None,
+            };
             for (i, a) in ran.actions.iter().enumerate() {
                 let r = result.steps.iter().find(|s| s.index == i);
                 attempts.push(attempt_line(turn, a, r.map(|s| outcome_text(&s.outcome))));
@@ -1026,7 +1036,7 @@ impl<'a> Task<'a> {
                 did.push(Did::Step {
                     action: Box::new(known.unwrap_or_else(|| a.clone())),
                     failed,
-                    idle: unchanged && changes_screen(std::slice::from_ref(a)),
+                    idle: unchanged && changes_screen(std::slice::from_ref(a)) || lost == Some(i),
                 });
             }
             if attempts.len() > 12 {
@@ -1234,6 +1244,7 @@ impl<'a> Task<'a> {
         let progress = self.progress.clone();
         let mode = self.config.mode;
         let again = AtomicBool::new(false);
+        let circles = AtomicBool::new(false);
         let run = async {
             // A batch starts with the first action: a reply in words runs
             // none.
@@ -1241,6 +1252,11 @@ impl<'a> Task<'a> {
             while is_open(&first, opened) {
                 again.store(true, Ordering::Relaxed);
                 first = rx.recv().await?;
+            }
+            let did = req.task.as_ref().map_or(&[][..], |t| &t.did);
+            if third_round(did, &first) {
+                circles.store(true, Ordering::Relaxed);
+                return None;
             }
             let (run_tx, run_rx) = mpsc::channel::<Action>(MAX_BATCH_LEN);
             let batch = self.engine.run_planned(
@@ -1331,6 +1347,7 @@ impl<'a> Task<'a> {
             result,
             notes,
             again: again.load(Ordering::Relaxed),
+            circles: circles.load(Ordering::Relaxed),
         }
     }
 
@@ -1571,6 +1588,8 @@ struct Ran {
     notes: Vec<String>,
     /// The plan began with what was open already.
     again: bool,
+    /// It was to do for the third time what it did twice ([`third_round`]).
+    circles: bool,
 }
 
 /// Whether `a` puts something else on the screen, whatever is on it.
@@ -1585,6 +1604,40 @@ fn is_open(a: &Action, opened: &[Action]) -> bool {
     match a {
         Action::OpenApp { .. } => opened.iter().rev().find(is_app) == Some(a),
         a => opens(a) && opened.last() == Some(a),
+    }
+}
+
+/// Would `next` begin the same steps for the third time, a text to fill in
+/// among them? What came of the first two rounds may be out of sight: an event
+/// that was added next week. A model that looks for it adds another each time.
+fn third_round(did: &[Did], next: &Action) -> bool {
+    let done = did.iter().filter_map(|d| match d {
+        Did::Step {
+            action,
+            failed: None,
+            ..
+        } => Some(&**action),
+        _ => None,
+    });
+    let done: Vec<&Action> = done.collect();
+    (1..=done.len() / 2).any(|n| {
+        let (before, last) = done[done.len() - 2 * n..].split_at(n);
+        let twice = before.iter().zip(last).all(|(a, b)| alike(a, b));
+        twice && alike(last[0], next) && last.iter().any(|a| words(a).is_some())
+    })
+}
+
+/// Do both do the same, to what goes by the same name?
+fn alike(a: &Action, b: &Action) -> bool {
+    words(a) == words(b) && attempt_line(0, a, None) == attempt_line(0, b, None)
+}
+
+/// What a step writes.
+fn words(a: &Action) -> Option<&str> {
+    match a {
+        Action::SetValue { value, .. } => Some(value),
+        Action::Type { text, .. } => Some(text),
+        _ => None,
     }
 }
 
@@ -2068,6 +2121,40 @@ fn both(a: Option<String>, b: Option<String>) -> Option<String> {
         (Some(a), Some(b)) => Some(format!("{a} {b}")),
         (a, b) => a.or(b),
     }
+}
+
+/// The press that ends a batch and did nothing that shows: all that is
+/// different is what the steps before it wrote into fields. A form that is
+/// filled in and still open is not saved, whatever became of the press.
+fn lost_press(ran: &[Action], before: &Snapshot, after: &Snapshot) -> Option<usize> {
+    use ChangedFields as F;
+    let last = ran
+        .iter()
+        .rposition(|a| changes_screen(std::slice::from_ref(a)))?;
+    let (Action::Press { .. } | Action::Click { .. } | Action::FocusOrClick { .. }) = &ran[last]
+    else {
+        return None;
+    };
+    let mut written = Vec::new();
+    for a in &ran[..last] {
+        match a {
+            Action::SetValue { target, .. } => written.push(target.element?.index),
+            a if changes_screen(std::slice::from_ref(a)) => return None,
+            _ => {}
+        }
+    }
+    let d = diff(before, after);
+    let by_writing = |c: &deskmage_core::snapshot::ElementChange| {
+        let may = match written.contains(&c.previous_index) {
+            true => F::VALUE | F::FOCUSED,
+            // It had the focus before, or it can be pressed now.
+            false if after.elements[c.index as usize].enabled => F::FOCUSED | F::ENABLED,
+            false => F::FOCUSED,
+        };
+        c.fields.0 & !may == 0
+    };
+    let same = d.added.is_empty() && d.removed.is_empty() && d.changed.iter().all(by_writing);
+    (same && !written.is_empty()).then_some(last)
 }
 
 /// Whether a batch was meant to change the screen.

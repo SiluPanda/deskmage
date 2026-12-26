@@ -22,6 +22,10 @@ All notable changes to `deskmage` are documented in this file.
   a calendar. Deskmage works it out and tells it. Before, it was often a day off, or a year.
 - In a small month to pick a day from, the local model tells January 2 from December 2. Both are
   there at the end of December, and both are called "2".
+- The local model is told when the button that it pressed last did nothing. Before, it could say that
+  something was saved while the form was still open.
+- A task that goes round in circles stops after the second round. Before, it could add the same event
+  to a calendar six times.
 - `deskmage demo | head` ends quietly. It looked like a crash before.
 - After an update, the Mac app's permission window works at once. Before, System Settings could
   show a switch that was on and did nothing, until you removed Deskmage from the list by hand.
