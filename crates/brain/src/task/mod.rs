@@ -40,7 +40,7 @@ use deskmage_core::runner::{
     BatchCancel, BatchEvent, BatchResult, BatchStatus, Engine, KeysGoTo, StepError, StepOutcome,
     StepReport,
 };
-use deskmage_core::snapshot::{AppContext, ChangedFields, Role, Snapshot, diff};
+use deskmage_core::snapshot::{AppContext, ChangedFields, Role, Snapshot, SnapshotDelta, diff};
 use deskmage_core::sovereignty::AbortCause;
 use serde::Serialize;
 use tokio::sync::{mpsc, watch};
@@ -1028,7 +1028,7 @@ impl<'a> Task<'a> {
             };
             let unchanged = result.is_completed()
                 && changes_screen(&ran.actions)
-                && matches!((&now, &after), (Some(b), Some(a)) if diff(b, a).is_empty());
+                && matches!((&now, &after), (Some(b), Some(a)) if difference(b, a).is_empty());
             let lost = match (&now, &after) {
                 (Some(b), Some(a)) if result.is_completed() => lost_press(&ran.actions, b, a),
                 _ => None,
@@ -2281,7 +2281,7 @@ fn lost_press(ran: &[Action], before: &Snapshot, after: &Snapshot) -> Option<usi
             _ => {}
         }
     }
-    let d = diff(before, after);
+    let d = difference(before, after);
     let by_writing = |c: &deskmage_core::snapshot::ElementChange| {
         let may = match written.contains(&c.previous_index) {
             true => F::VALUE | F::FOCUSED,
@@ -2293,6 +2293,20 @@ fn lost_press(ran: &[Action], before: &Snapshot, after: &Snapshot) -> Option<usi
     };
     let same = d.added.is_empty() && d.removed.is_empty() && d.changed.iter().all(by_writing);
     (same && !written.is_empty()).then_some(last)
+}
+
+/// What is different after some steps. A progress bar that was there before
+/// them goes on, and goes away, by itself: GNOME's Text Editor has one for a
+/// moment, and a shortcut that did nothing passed for one that worked.
+fn difference(before: &Snapshot, after: &Snapshot) -> SnapshotDelta {
+    let bar = |s: &Snapshot, i: u32| {
+        let role = s.elements[i as usize].role.as_str();
+        ["progress_bar", "progressindicator", "busyindicator"].contains(&role)
+    };
+    let mut d = diff(before, after);
+    d.removed.retain(|&i| !bar(before, i));
+    d.changed.retain(|c| !bar(after, c.index));
+    d
 }
 
 /// Whether a batch was meant to change the screen. Many apps show nothing

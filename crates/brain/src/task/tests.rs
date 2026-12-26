@@ -402,6 +402,40 @@ fn a_press_that_did_nothing_is_told_from_the_fields_before_it() {
     assert_eq!(lost_press(&[press(3)], &before, &open), None);
 }
 
+/// "Turn on line numbers": it pressed a shortcut that did nothing while the
+/// app was still starting, and said that they were on.
+#[test]
+fn a_progress_bar_that_was_there_goes_away_by_itself() {
+    let bar = |value: &str| {
+        let mut e = element(Role::Other("progress_bar".into()), "");
+        e.value = Some(value.into());
+        e
+    };
+    let shows = |more: Vec<deskmage_core::snapshot::Element>| {
+        let mut s = snapshot("New Document");
+        s.elements = vec![element(Role::TextArea, ""), element(Role::Button, "Open")];
+        s.elements.extend(more);
+        for (i, e) in (0u32..).zip(&mut s.elements) {
+            e.token = ElementToken::new(7, i);
+            e.identity = i.into();
+        }
+        s
+    };
+    let none = || shows(Vec::new());
+    for (before, after, same) in [
+        (none(), none(), true),
+        (shows(vec![bar("0")]), none(), true),
+        (shows(vec![bar("0")]), shows(vec![bar("0.5")]), true),
+        // It may be what the step set off.
+        (none(), shows(vec![bar("0")]), false),
+        (none(), shows(vec![element(Role::Button, "Undo")]), false),
+        (shows(vec![element(Role::Button, "Undo")]), none(), false),
+    ] {
+        let d = difference(&before, &after);
+        assert_eq!(d.is_empty(), same, "{d:?}");
+    }
+}
+
 #[test]
 fn a_day_is_told_where_one_is_chosen() {
     const TODAY: Option<&str> = Some("Saturday, December 26, 2026");

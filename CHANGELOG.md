@@ -26,8 +26,8 @@ in a calendar.
 - The local model finds the right day in a small month to pick from, as GNOME's Calendar has one on
   Ubuntu 24.04. Before, it pressed the number on the page that was open: "January 2" became
   December 2, and "March 14" became December 14.
-- The local model is told when the button that it pressed last did nothing. Before, it could say that
-  something was saved while the form was still open.
+- The local model is told when the button or the shortcut that it pressed last did nothing. Before, it
+  could say that something was saved while the form was still open.
 - "Change Oslo to Bergen and save it" ends with the file saved. If the local model says that it is done
   and has not saved, Deskmage does that itself. Before, the change stayed unsaved.
 - A task that goes round in circles stops after the second round. Before, it could add the same event
