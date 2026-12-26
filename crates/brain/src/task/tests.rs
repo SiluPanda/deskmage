@@ -350,6 +350,54 @@ fn the_way_leads_to_the_folder_that_a_new_one_goes_into() {
 }
 
 #[test]
+fn a_day_is_told_where_one_is_chosen() {
+    const TODAY: Option<&str> = Some("Saturday, December 26, 2026");
+    let lunch = "put Lunch with Sam in my calendar on Friday at 1 pm";
+    let told = Some("Friday is January 1, 2027.".to_string());
+    let screen = |app: &str, title: &str, field: &str| {
+        let mut s = snapshot(title);
+        s.apps[0].1.name = app.into();
+        s.elements = vec![element(Role::TextField, field)];
+        s
+    };
+    for (app, title, field) in [
+        ("Calendar", "", ""),
+        ("Safari", "Google Calendar - Week of December 27, 2026", ""),
+        ("Planner", "New trip", "Start Date"),
+        ("Planner", "New trip", "Due date:"),
+    ] {
+        let s = screen(app, title, field);
+        assert_eq!(the_days(lunch, TODAY, Some(&s)), told, "{app} {title}");
+        assert_eq!(the_days("what is there today?", TODAY, Some(&s)), None);
+        // Not every system says what day it is.
+        assert_eq!(the_days(lunch, None, Some(&s)), None);
+    }
+    // The field tells how it writes a date.
+    let mut form = screen("Calendar", "New Event", "Start Date");
+    form.elements[0].value = Some("12/26/26".into());
+    assert_eq!(
+        the_days(lunch, TODAY, Some(&form)).as_deref(),
+        Some("Friday is January 1, 2027 (1/1/27).")
+    );
+    // A day may be part of a text that is to be written as it is.
+    let note = "write a note: call the plumber on Monday";
+    for (title, field) in [("Untitled 1", "Update"), ("mandates.txt", "")] {
+        let s = screen("Text Editor", title, field);
+        assert_eq!(the_days(note, TODAY, Some(&s)), None, "{title}");
+    }
+    assert_eq!(the_days(lunch, TODAY, None), None);
+
+    // It goes after what else there is to say.
+    let press = || Some("Press “Save” first.".to_string());
+    assert_eq!(both(press(), None), press());
+    assert_eq!(both(None, told.clone()), told);
+    assert_eq!(
+        both(press(), told).as_deref(),
+        Some("Press “Save” first. Friday is January 1, 2027.")
+    );
+}
+
+#[test]
 fn what_is_open_is_not_opened_again() {
     let app = |name: &str| Action::OpenApp { name: name.into() };
     let page = |url: &str| Action::Navigate { url: url.into() };

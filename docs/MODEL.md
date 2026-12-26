@@ -18,6 +18,7 @@ deskmage task "what is 12 times 31? use the calculator"
 ```
 Task: tell Anna I'm late
 OS: macOS
+Today: Thursday, December 24, 2026
 Apps: Finder, Safari, Mail
 Did:
 - open "Mail"
@@ -37,6 +38,10 @@ press 4 "Send"
 ```
 
 The last step is a Red one, so it waits for your click.
+
+The model is no good at counting days. So when a calendar is in front and you say "on Friday",
+"the 3rd" or "in two weeks", Deskmage adds the date, also the way the form writes it:
+`Hint: Friday is January 1, 2027 (1/1/27).`
 
 ## How well it works
 

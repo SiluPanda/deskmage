@@ -16,6 +16,8 @@ All notable changes to `deskmage` are documented in this file.
   could open the same thing up to twelve times.
 - A step can use what the step before it opens: press "Add Event", then fill in "Title". Before, the
   second failed if the form took a moment to come.
+- The local model knows which date "Friday", "the 3rd" or "in two weeks" is when it puts something in
+  a calendar. Deskmage works it out and tells it. Before, it was often a day off, or a year.
 - `deskmage demo | head` ends quietly. It looked like a crash before.
 - After an update, the Mac app's permission window works at once. Before, System Settings could
   show a switch that was on and did nothing, until you removed Deskmage from the list by hand.

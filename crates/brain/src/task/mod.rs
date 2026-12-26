@@ -57,6 +57,7 @@ use crate::stream::PumpError;
 use crate::voice::JpegOptions;
 use crate::voice::tools::batch_response;
 
+mod days;
 #[cfg(test)]
 mod tests;
 
@@ -804,9 +805,11 @@ impl<'a> Task<'a> {
                     today: today.clone(),
                     apps: self.engine.open_apps().await,
                     did: did.clone(),
-                    hint: hint
-                        .take()
-                        .or_else(|| way_there(request, &did, shown.as_deref())),
+                    hint: both(
+                        hint.take()
+                            .or_else(|| way_there(request, &did, shown.as_deref())),
+                        the_days(request, today.as_deref(), shown.as_deref()),
+                    ),
                     screen: shown.clone(),
                 }),
             };
@@ -2036,6 +2039,35 @@ fn new_folder_in(request: &str) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// What the days are that a request names ([`days::named`]), while a calendar
+/// or a field for a date is on the screen. Elsewhere, a day can be part of
+/// what is to be written as it is ("a note: call the plumber on Monday").
+fn the_days(request: &str, today: Option<&str>, screen: Option<&Snapshot>) -> Option<String> {
+    let screen = screen?;
+    let has = |name: &str, word: &str| {
+        let mut words = name.split(|c: char| !c.is_alphanumeric());
+        words.any(|w| w.eq_ignore_ascii_case(word))
+    };
+    let calendar = screen.apps.iter().any(|(_, a)| {
+        let title = a.window_title.as_deref().unwrap_or_default();
+        has(&a.name, "calendar") || has(title, "calendar")
+    });
+    let fields = || screen.elements.iter().filter(|e| e.role == Role::TextField);
+    if !calendar && !fields().any(|e| has(&e.label, "date")) {
+        return None;
+    }
+    let shown: Vec<&str> = fields().filter_map(|e| e.value.as_deref()).collect();
+    days::named(request, today?, &shown)
+}
+
+/// Two hints as one.
+fn both(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+        (a, b) => a.or(b),
+    }
 }
 
 /// Whether a batch was meant to change the screen.
