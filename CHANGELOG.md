@@ -24,6 +24,12 @@ All notable changes to `deskmage` are documented in this file.
 - The Mac app is signed with a key of our own. From the next update on, macOS keeps the
   permissions you gave it.
 
+**Safety**
+
+- A button that goes on in spite of a warning asks first, in 18 languages: "Run anyway" of Windows
+  SmartScreen, or "Keep dangerous file" and "Accept the Risk and Continue" in a browser. Before, only
+  the Mac's "Open Anyway" did.
+
 **Linux**
 
 - GNOME's own apps open on Ubuntu 25.10 and 26.04. With 0.2.0, most of them (Files, Text Editor,

@@ -1095,13 +1095,24 @@ const FINANCE_WORDS: &[&str] = &[
 const ALWAYS_RED_SECURITY_WORDS: &[&str] = &[
     "authorize",
     "grant access",
-    "open anyway",
     "change password",
     "reset password",
     "disable two factor",
     "turn off two factor",
     "remove passkey",
     "enable full disk access",
+];
+/// On a button that goes on in spite of a warning: Windows SmartScreen's "Run
+/// anyway", a browser's "Keep dangerous file" and "Accept the Risk and
+/// Continue".
+const PAST_A_WARNING_WORDS: &[&str] = &[
+    "anyway",
+    "unsafe",
+    "the risk",
+    "the risks",
+    "dangerous file",
+    "suspicious file",
+    "unverified file",
 ];
 const CONTEXT_RED_SECURITY_WORDS: &[&str] = &[
     "allow",
@@ -1257,6 +1268,17 @@ impl Firewall {
         }
         if any_phrase(label, ALWAYS_RED_SECURITY_WORDS) {
             v.add(RiskTier::Red, "security_change", format!("{label:?}"));
+        }
+        // What a mail or a song is called is no warning.
+        let button = of.is_none_or(|t| matches!(t.role, Role::Button | Role::MenuItem));
+        if button
+            && (any_phrase(label, PAST_A_WARNING_WORDS)
+                || lexicon::PAST_A_WARNING_LABELS.matches(label))
+            || any_phrase(label, &["open anyway"])
+            // "Proceed to example.com (unsafe)" is a link.
+            || label.contains("(unsafe)")
+        {
+            v.add(RiskTier::Red, "past_a_warning", format!("{label:?}"));
         }
         if (cats.security_prompt || cats.system_settings)
             && any_phrase(label, CONTEXT_RED_SECURITY_WORDS)

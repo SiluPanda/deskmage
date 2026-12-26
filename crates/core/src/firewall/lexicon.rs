@@ -676,6 +676,52 @@ const TRASH: Table = &[
     ("ar", &["سلة المهملات"]),
 ];
 
+/// "Anyway", on a button: "Trotzdem ausführen". (As GNOME's own apps
+/// translate it, and Windows and macOS.)
+const PAST_A_WARNING: Table = &[
+    (
+        "es",
+        &["de todas formas", "de todos modos", "de todas maneras"],
+    ),
+    ("fr", &["quand même", "malgré tout"]),
+    ("de", &["trotzdem", "dennoch"]),
+    (
+        "pt",
+        &[
+            "mesmo assim",
+            "assim mesmo",
+            "ainda assim",
+            "de qualquer forma",
+            "de qualquer maneira",
+        ],
+    ),
+    ("it", &["comunque"]),
+    ("nl", &["toch"]),
+    ("sv", &["ändå"]),
+    ("pl", &["mimo to"]),
+    ("tr", &["yine de"]),
+    (
+        "id",
+        &[
+            "tetap jalankan",
+            "tetap buka",
+            "tetap simpan",
+            "tetap pasang",
+            "tetap lanjutkan",
+            "jalankan saja",
+            "buka saja",
+            "lanjutkan saja",
+        ],
+    ),
+    ("ru", &["всё равно", "в любом случае"]),
+    ("uk", &["все одно", "однаково", "попри це"]),
+    ("ja", &["それでも", "とにかく", "このまま開く"]),
+    ("zh", &["仍要", "仍然", "依然", "无论如何", "無論如何"]),
+    ("ko", &["그래도", "어쨌든", "확인 없이 열기"]),
+    ("hi", &["फिर भी"]),
+    ("ar", &["على أي حال", "على أية حال", "بأي حال"]),
+];
+
 /// What a field for a password is called.
 const PASSWORD: Table = &[
     (
@@ -736,6 +782,8 @@ pub(super) static DELETE_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::n
 pub(super) static FINANCE_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(FINANCE));
 pub(super) static SUBMIT_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(SUBMIT));
 pub(super) static TRASH_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(TRASH));
+pub(super) static PAST_A_WARNING_LABELS: LazyLock<Lexicon> =
+    LazyLock::new(|| Lexicon::new(PAST_A_WARNING));
 static PASSWORD_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(PASSWORD));
 
 /// Whether a text field with this label is one for a password, going by

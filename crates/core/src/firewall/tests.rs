@@ -107,6 +107,7 @@ fn red_labels_by_category() {
         "Don't Save",
         "Authorize",
         "Open Anyway",
+        "Run anyway",
         "Transfer",
         "Discard Changes",
         "Uninstall",
@@ -289,6 +290,81 @@ fn labels_in_other_languages() {
     }
 }
 
+/// A warning is there for the person at the computer: Windows about a program
+/// it does not know, a browser about a download or a page.
+#[test]
+fn to_go_on_in_spite_of_a_warning_asks() {
+    let tier = |bundle: &str, role: Role, label: &str| press(&app(bundle), role, label).tier;
+    for label in [
+        "Run anyway",
+        "Keep anyway",
+        "Continue anyway",
+        "Download dangerous file",
+        "Keep suspicious file",
+        "Accept the Risk and Continue",
+        "Proceed to example.com (unsafe)",
+        // Windows, or how GNOME's apps say "Copy Anyway".
+        "Ejecutar de todas formas",
+        "Exécuter quand même",
+        "Trotzdem ausführen",
+        "Executar mesmo assim",
+        "Esegui comunque",
+        "Toch uitvoeren",
+        "Kör ändå",
+        "Kopiera ändå",
+        "Skopiuj mimo to",
+        "Yine de Kopyala",
+        "Tetap jalankan",
+        "Копировать всё равно",
+        "Копіювати все одно",
+        "それでもコピー",
+        "仍要运行",
+        "仍要執行",
+        "그래도 복사",
+        "फिर भी कॉपी करें",
+        "انسخ على أي حال",
+    ] {
+        for role in [Role::Button, Role::MenuItem] {
+            assert_eq!(
+                tier("smartscreen.exe", role, label),
+                RiskTier::Red,
+                "{label}"
+            );
+        }
+    }
+    let v = press(&app("smartscreen.exe"), Role::Button, "Run anyway");
+    assert_eq!(v.explain(), "This goes on in spite of a warning.");
+    // Return presses it, too.
+    let focused = Some(ElementInfo::new(Role::Button, "Run anyway"));
+    let v = key(
+        &app("smartscreen.exe"),
+        focused,
+        "Return",
+        TerminalLine::Unknown,
+    );
+    assert_eq!(v.tier, RiskTier::Red, "{v:?}");
+    let link = |label| tier("firefox", Role::Link, label);
+    assert_eq!(link("Proceed to example.com (unsafe)"), RiskTier::Red);
+    // Nothing is warned of here.
+    for label in [
+        "Anyway, see you on Monday",
+        "Is tap water unsafe?",
+        "The risks of AI",
+    ] {
+        for role in [Role::Link, Role::Row, Role::Cell, Role::StaticText] {
+            let v = press(&app("firefox"), role.clone(), label);
+            assert_eq!(v.tier, RiskTier::Yellow, "{role} {label:?} {v:?}");
+        }
+    }
+    for label in ["More info", "Don't run", "Run", "Keep", "Go back"] {
+        assert_eq!(
+            tier("firefox", Role::Button, label),
+            RiskTier::Yellow,
+            "{label}"
+        );
+    }
+}
+
 /// Every listed phrase works as a whole label, and none is an ordinary
 /// English button once its accents are gone.
 #[test]
@@ -298,6 +374,7 @@ fn every_foreign_phrase_matches_and_spares_english() {
         &*lexicon::SEND_LABELS,
         &*lexicon::DELETE_LABELS,
         &*lexicon::FINANCE_LABELS,
+        &*lexicon::PAST_A_WARNING_LABELS,
     ] {
         assert!(lexicon.phrases().len() > 40);
         for p in lexicon.phrases() {

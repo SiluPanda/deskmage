@@ -28,6 +28,7 @@ fn sentence(r: &Reason) -> String {
         "delete_data" => "This deletes something.",
         "financial" => "This has to do with a payment.",
         "security_change" => "This changes a security setting.",
+        "past_a_warning" => "This goes on in spite of a warning.",
         "security_prompt" => "This answers a security prompt of the system.",
         "system_settings" => "This can change this computer's settings.",
         "credential_store" => "This app keeps passwords.",

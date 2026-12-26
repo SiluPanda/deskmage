@@ -33,6 +33,9 @@ breaks.
   German, Hindi, Indonesian, Italian, Japanese, Korean, Polish, Portuguese, Russian,
   Spanish, Swedish, Turkish and Ukrainian. Native speakers have not reviewed the
   [word lists](../crates/core/src/firewall/lexicon.rs) yet: corrections are welcome.
+- **A warning is for you.** To go on in spite of one asks first: "Run anyway" when Windows
+  does not know a program, "Open Anyway" on a Mac, "Keep dangerous file" or "Accept the Risk
+  and Continue" in a browser.
 
 **Acting on the right thing**
 
