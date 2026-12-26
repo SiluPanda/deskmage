@@ -330,7 +330,7 @@ impl fmt::Display for Day {
 
 impl Day {
     /// Of "Saturday, December 26, 2026".
-    fn read(text: &str) -> Option<Day> {
+    pub fn read(text: &str) -> Option<Day> {
         let words: Vec<String> = text.split_whitespace().map(plain).collect();
         let [weekday, month, day, year] = words.as_slice() else {
             return None;

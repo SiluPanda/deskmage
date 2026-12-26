@@ -570,6 +570,76 @@ fn a_day_is_chosen_on_the_page_of_its_month() {
     }
 }
 
+/// GNOME's Calendar turned one page for three presses: it takes none while
+/// one is moving. The model is asked again when the right one is there.
+#[tokio::test]
+async fn a_page_is_turned_until_it_is_there() {
+    let page = |month: &str, grey: u32, days: u32| {
+        little_month(&["", month, ""], &[grey..=grey, 1..=days])
+    };
+    let first = page("December", 30, 31);
+    let press = |i: usize, idle: bool| Did::Step {
+        action: Box::new(Action::Press {
+            target: field(&first.elements[i]),
+        }),
+        failed: None,
+        idle,
+    };
+    let march = "add Anna's birthday to my calendar on March 14";
+    let day = first.elements.iter().position(|e| e.label == "14").unwrap();
+    let inner = Arc::new(ScriptedPlanner::replies(
+        "small",
+        (0..10).map(|_| format!("press {day} \"14\"")),
+    ));
+    let planner = CompactPlanner::new(inner.clone());
+    let asks = async |request: &str, screen: &Arc<Snapshot>, did: Vec<Did>| {
+        let before = inner.requests().len();
+        let req = PlanRequest {
+            system: String::new(),
+            turns: Vec::new(),
+            max_tokens: 4096,
+            task: Some(TaskView {
+                request: request.into(),
+                today: Some("Saturday, December 26, 2026".into()),
+                screen: Some(screen.clone()),
+                did,
+                ..TaskView::default()
+            }),
+        };
+        let out = planner.plan(&req).await.unwrap().finish().await.unwrap();
+        assert_eq!(out.stop, StopReason::Done);
+        let plan = parse_plan(&out.reply.text).unwrap();
+        let Some(Action::Press { target }) = plan.first() else {
+            panic!("{plan:?}")
+        };
+        let asked = inner.requests().len() > before;
+        (target.element.unwrap().index, plan.len(), asked)
+    };
+    let turned = || vec![press(3, false)];
+    assert_eq!(asks(march, &first, vec![]).await, (3, 3, true));
+    let next = page("January 2027", 31, 31);
+    assert_eq!(asks(march, &next, turned()).await, (3, 2, false));
+    let near = page("February 2027", 31, 28);
+    assert_eq!(asks(march, &near, turned()).await, (3, 1, false));
+    let there = page("March 2027", 28, 31);
+    let its_day = (u32::try_from(day).unwrap(), 1, true);
+    assert_eq!(asks(march, &there, turned()).await, its_day);
+
+    // It is asked as well where that gets no nearer, or did nothing, and for
+    // another request.
+    let other = "add Leo's birthday to my calendar on March 14";
+    for (request, screen, did) in [
+        (march, &first, turned()),
+        (march, &next, vec![press(3, true)]),
+        (march, &next, vec![]),
+        (other, &next, turned()),
+    ] {
+        assert_eq!(asks(march, &first, vec![]).await, (3, 3, true));
+        let (_, _, asked) = asks(request, screen, did).await;
+        assert!(asked, "{request}");
+    }
+}
+
 #[test]
 fn a_model_that_repeats_itself_is_stopped() {
     let s = mail();

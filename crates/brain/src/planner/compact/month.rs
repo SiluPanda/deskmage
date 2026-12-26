@@ -7,7 +7,8 @@
 //!
 //! It also takes the number of the day it means for the day, whichever month
 //! is shown: a birthday on March 14 went on December 14. Where a request names
-//! the date, [`instead`] tells what to press for it.
+//! the date, [`instead`] tells what to press for it, and [`on_to`] how to go
+//! on from there.
 
 use std::collections::HashMap;
 
@@ -24,14 +25,16 @@ const GREY: usize = 14;
 /// How far from the month's name the buttons are that turn its page.
 const BESIDE: usize = 8;
 
+/// The month that a page is of, the year if it says that too, and the element
+/// that does.
+type Page = (usize, Option<u32>, usize);
+
 /// A day, as its element shows it.
 #[derive(Clone, Copy)]
 pub struct Shown {
     month: usize,
     day: u32,
-    /// The month that the page is of, the year if it says that too, and the
-    /// element that does.
-    page: (usize, Option<u32>, usize),
+    page: Page,
 }
 
 impl Shown {
@@ -44,6 +47,15 @@ impl Shown {
     pub fn name(&self) -> String {
         format!("{} {}", MONTHS[self.month], self.day)
     }
+
+    /// Whether it is the `day` of the month that is `away` from its page's.
+    fn is(&self, away: i64, day: u32) -> bool {
+        let off = match (self.month + 12 - self.page.0) % 12 {
+            11 => -1,
+            n => n as i64,
+        };
+        (off, self.day) == (away, day)
+    }
 }
 
 /// What to press instead of a day of the wrong month.
@@ -51,8 +63,17 @@ impl Shown {
 pub enum Instead {
     /// The right one is on the same page.
     Day(usize),
-    /// This button, so many times: the page is another one.
-    Turn(usize, usize),
+    /// It is on another one.
+    Turn(Paging),
+}
+
+/// How to get to the page with a day.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Paging {
+    pub to: Day,
+    pub button: usize,
+    /// How often that is to be pressed.
+    pub times: usize,
 }
 
 /// What is meant by a press on the element `i`, if that is a day with the
@@ -61,43 +82,58 @@ pub fn instead(elements: &[Element], i: usize, today: Day, dates: &[Day]) -> Opt
     let shown = days(elements);
     let pressed = *shown.get(&i)?;
     let mut same = dates.iter().filter(|d| d.day == pressed.day);
-    let (date, None) = (same.next()?, same.next()) else {
+    let (to, None) = (same.next()?, same.next()) else {
         // Which of them?
         return None;
     };
-    let count = |year: u32, month: usize| i64::from(year) * 12 + month as i64;
-    let (wanted, now) = (count(date.year, date.month), count(today.year, today.month));
-    let (month, year, head) = pressed.page;
-    // Without its year, a page is taken for the one that is wanted, or else
-    // for the nearest to today.
-    let near = (today.year - 1..=today.year + 1).map(|y| count(y, month));
-    let page = match year {
-        Some(y) => count(y, month),
-        None if month == date.month => wanted,
-        None => near.min_by_key(|n| (n - now).abs())?,
-    };
-    let its_month = |s: &Shown| match (s.month + 12 - month) % 12 {
-        11 => page - 1,
-        n => page + n as i64,
-    };
-    if its_month(&pressed) == wanted {
+    let away = away(pressed.page, today, *to);
+    if pressed.is(away, to.day) {
         return None;
     }
-    let mut there: Vec<usize> = Vec::new();
-    for (at, s) in &shown {
-        let like_it = s.page == pressed.page && elements[*at].role == elements[i].role;
-        if like_it && its_month(s) == wanted && s.day == date.day {
-            there.push(*at);
-        }
+    let is_it = |(at, s): &(&usize, &Shown)| {
+        let like_it = s.page == pressed.page && elements[**at].role == elements[i].role;
+        like_it && s.is(away, to.day)
+    };
+    match shown.iter().filter(is_it).map(|(at, _)| *at).min() {
+        Some(at) => Some(Instead::Day(at)),
+        None => turn(elements, pressed.page, away, *to).map(Instead::Turn),
     }
-    if let Some(at) = there.into_iter().min() {
-        return Some(Instead::Day(at));
+}
+
+/// How to go on to the page with the day `to`, if the only month that is
+/// shown has another one.
+pub fn on_to(elements: &[Element], today: Day, to: Day) -> Option<Paging> {
+    let shown = days(elements);
+    let page = shown.values().next()?.page;
+    let away = away(page, today, to);
+    let there = shown.values().any(|s| s.page != page || s.is(away, to.day));
+    if there {
+        return None;
     }
-    let times = usize::try_from((wanted - page).abs()).ok()?;
-    let button = turns(elements, head, wanted > page)?;
+    turn(elements, page, away, to)
+}
+
+/// How many months it is from a page to the one with the day `to`. Without
+/// its year, a page is taken for the one that is wanted, or else for the
+/// nearest to today.
+fn away((month, year, _): Page, today: Day, to: Day) -> i64 {
+    let count = |year: u32, month: usize| i64::from(year) * 12 + month as i64;
+    let (wanted, now) = (count(to.year, to.month), count(today.year, today.month));
+    let near = (today.year - 1..=today.year + 1).map(|y| count(y, month));
+    let shown = match year {
+        Some(y) => count(y, month),
+        None if month == to.month => wanted,
+        None => near.min_by_key(|n| (n - now).abs()).unwrap_or(now),
+    };
+    wanted - shown
+}
+
+fn turn(elements: &[Element], page: Page, away: i64, to: Day) -> Option<Paging> {
+    let times = usize::try_from(away.abs()).ok()?;
+    let button = turns(elements, page.2, away > 0)?;
     (1..=12)
         .contains(&times)
-        .then_some(Instead::Turn(button, times))
+        .then_some(Paging { to, button, times })
 }
 
 /// The button that shows the next month, or the one before: by its name, or

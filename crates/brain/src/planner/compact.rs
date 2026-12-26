@@ -31,7 +31,7 @@
 //! `tests/data/compact.json` holds examples both sides are tested against.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use deskmage_core::action::{Action, Condition, ElementQuerySpec, MAX_LABEL_LEN, Target};
@@ -51,7 +51,7 @@ use crate::instant::{looks_like_url, to_url};
 use crate::task::days::{self, Day};
 
 mod month;
-use month::Instead;
+use month::{Instead, Paging};
 
 /// The instructions, the same for every task.
 pub const SYSTEM: &str = r#"You operate a computer for its user. You get a task, the open apps, the steps done so far and the screen, one element per line with its number. Answer with the next steps, one per line:
@@ -937,6 +937,8 @@ struct Translator {
     filled: Option<Target>,
     /// Today, and the days that the request names.
     dates: Option<(Day, Vec<Day>)>,
+    /// A page that is turned instead of the first of its days.
+    turned: Option<Paging>,
 }
 
 impl Translator {
@@ -952,6 +954,7 @@ impl Translator {
             said: false,
             ended: false,
             dates: None,
+            turned: None,
         }
     }
 
@@ -1007,12 +1010,10 @@ impl Translator {
                 step = Some(Step::Press(Named { index: i, label }));
             }
             // The day is chosen from the page once that is there.
-            Some(Instead::Turn(i, times)) => {
-                let press = Action::Press {
-                    target: named(&elements[i]),
-                };
-                out.push_str(&json(&press).repeat(times));
-                self.steps += times;
+            Some(Instead::Turn(turn)) => {
+                out.push_str(&presses(elements, &turn));
+                self.steps += turn.times;
+                self.turned = Some(turn);
                 self.ended = true;
                 return;
             }
@@ -1147,6 +1148,14 @@ fn field(e: &Element) -> Target {
     Target::token(e.token)
 }
 
+/// The steps that turn a page.
+fn presses(elements: &[Element], turn: &Paging) -> String {
+    let press = Action::Press {
+        target: named(&elements[turn.button]),
+    };
+    json(&press).repeat(turn.times)
+}
+
 /// `e` by the app's own name for it, which the runner checks again.
 fn named(e: &Element) -> Target {
     let label = Some(e.label.clone());
@@ -1266,12 +1275,42 @@ fn wait(elements: &[Element]) -> Vec<Condition> {
 /// `inner`, asked with the short prompt.
 pub struct CompactPlanner {
     inner: Arc<dyn Planner>,
+    /// The page that the last steps turn, and for which request.
+    turning: Arc<Mutex<Option<(String, Paging)>>>,
 }
 
 impl CompactPlanner {
     pub fn new(inner: Arc<dyn Planner>) -> Self {
-        CompactPlanner { inner }
+        CompactPlanner {
+            inner,
+            turning: Arc::default(),
+        }
     }
+
+    /// The steps that go on turning to the page of the day that the model
+    /// chose. An app may miss presses while a page is moving, and there is
+    /// nothing to ask the model before the right one is there.
+    fn turn_on(&self, view: &TaskView) -> Option<String> {
+        let mut turning = lock(&self.turning);
+        let (request, last) = turning.take().filter(|(r, _)| *r == view.request)?;
+        let turned = matches!(
+            view.did.last(),
+            Some(Did::Step { action, failed: None, idle: false })
+                if matches!(**action, Action::Press { .. })
+        );
+        let screen = view.screen.as_deref().filter(|_| turned)?;
+        let today = Day::read(view.today.as_deref()?)?;
+        let next = month::on_to(&screen.elements, today, last.to)?;
+        // Not if it gets no nearer.
+        (next.times < last.times).then(|| {
+            *turning = Some((request, next));
+            presses(&screen.elements, &next)
+        })
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Planner for CompactPlanner {
@@ -1300,13 +1339,27 @@ impl Planner for CompactPlanner {
             let view = req.task.as_ref().ok_or_else(|| {
                 PlannerError::Config("the short prompt is for tasks: it needs the screen".into())
             })?;
+            let started = Instant::now();
+            let model = self.inner.model().to_string();
+            if let Some(steps) = self.turn_on(view) {
+                return Ok(spawn_reply(
+                    started,
+                    http::Redact::default(),
+                    move |mut sink| async move {
+                        let stop = match sink.push(&steps).await {
+                            true => StopReason::Done,
+                            false => StopReason::Abandoned,
+                        };
+                        Ok(sink.outcome(stop, Usage::default(), model, None))
+                    },
+                ));
+            }
             let ask = PlanRequest {
                 system: SYSTEM.into(),
                 turns: vec![Turn::user(user_text(view, OS))],
                 max_tokens: req.max_tokens.min(MAX_REPLY_TOKENS),
                 task: None,
             };
-            let started = Instant::now();
             let PlanReply {
                 mut text,
                 outcome,
@@ -1315,13 +1368,16 @@ impl Planner for CompactPlanner {
             let today = view.today.as_deref();
             let dates = today.and_then(|t| days::dates(&view.request, t));
             let mut steps = Translator::new(view.screen.clone(), &view.did).on(dates);
-            let model = self.inner.model().to_string();
+            let (request, turning) = (view.request.clone(), self.turning.clone());
             Ok(spawn_reply(
                 started,
                 http::Redact::default(),
                 move |mut sink| async move {
                     while let Some(chunk) = text.recv().await {
                         let out = steps.push(&chunk);
+                        if let Some(turn) = steps.turned.take() {
+                            *lock(&turning) = Some((request.clone(), turn));
+                        }
                         if !sink.push(&out).await {
                             return Ok(sink.outcome(
                                 StopReason::Abandoned,
@@ -1346,6 +1402,9 @@ impl Planner for CompactPlanner {
                     })?;
                     drop(guard);
                     let out = steps.finish(said.stop == StopReason::Done);
+                    if let Some(turn) = steps.turned.take() {
+                        *lock(&turning) = Some((request, turn));
+                    }
                     if !sink.push(&out).await {
                         return Ok(sink.outcome(StopReason::Abandoned, said.usage, model, None));
                     }
