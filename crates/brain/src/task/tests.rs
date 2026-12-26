@@ -440,6 +440,16 @@ fn a_day_is_told_where_one_is_chosen() {
     }
     assert_eq!(the_days(lunch, TODAY, None), None);
 
+    // "In a month" is said as a date there.
+    let surgery = "add Dad's surgery in a month";
+    let s = screen("Calendar", "", "");
+    let dated = "add Dad's surgery on January 26";
+    assert_eq!(in_dates(surgery, TODAY, Some(&s)), dated);
+    assert_eq!(in_dates(surgery, None, Some(&s)), surgery);
+    assert_eq!(in_dates(lunch, TODAY, Some(&s)), lunch);
+    let s = screen("Text Editor", "Untitled 1", "");
+    assert_eq!(in_dates(surgery, TODAY, Some(&s)), surgery);
+
     // It goes after what else there is to say.
     let press = || Some("Press “Save” first.".to_string());
     assert_eq!(both(press(), None), press());

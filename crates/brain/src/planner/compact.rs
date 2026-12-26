@@ -48,8 +48,10 @@ use super::{
     Usage, http, spawn_reply,
 };
 use crate::instant::{looks_like_url, to_url};
+use crate::task::days::{self, Day};
 
 mod month;
+use month::Instead;
 
 /// The instructions, the same for every task.
 pub const SYSTEM: &str = r#"You operate a computer for its user. You get a task, the open apps, the steps done so far and the screen, one element per line with its number. Answer with the next steps, one per line:
@@ -364,8 +366,8 @@ fn screen_lines(elements: &[Element], task: &str, title: &str) -> Vec<String> {
         }
         // Nothing above needs more than the beginning.
         let to_read = matches!(e.role, Role::StaticText | Role::TextArea);
-        let name = match days.get(&i).filter(|d| d.grey) {
-            Some(d) => quote(&d.name),
+        let name = match days.get(&i).filter(|d| d.grey()) {
+            Some(d) => quote(&d.name()),
             None if to_read => quote(&some(&one_line(&e.label, usize::MAX), MAX_READ)),
             None => quote(&label),
         };
@@ -899,7 +901,7 @@ fn guess(line: &str, elements: &[Element]) -> Option<Step> {
 /// names what it wants.
 fn find<'a>(elements: &'a [Element], n: &Named) -> Option<&'a Element> {
     let days = month::days(elements);
-    let day = |i: usize| days.get(&i).is_some_and(|d| d.name == n.label);
+    let day = |i: usize| days.get(&i).is_some_and(|d| d.name() == n.label);
     let fits = |e: &&Element| {
         let label = one_line(&e.label, MAX_TEXT);
         if n.label.is_empty() {
@@ -933,6 +935,8 @@ struct Translator {
     /// it: a person's cursor would be there, but filling in through
     /// accessibility leaves the focus where it was.
     filled: Option<Target>,
+    /// Today, and the days that the request names.
+    dates: Option<(Day, Vec<Day>)>,
 }
 
 impl Translator {
@@ -947,7 +951,13 @@ impl Translator {
             steps: 0,
             said: false,
             ended: false,
+            dates: None,
         }
+    }
+
+    /// The days that are meant, if a day is pressed.
+    fn on(self, dates: Option<(Day, Vec<Day>)>) -> Self {
+        Translator { dates, ..self }
     }
 
     /// Nothing more of the reply matters.
@@ -990,7 +1000,24 @@ impl Translator {
         }
         let screen = self.screen.clone();
         let elements = screen.as_ref().map_or(&[][..], |s| &s.elements);
-        let step = parse_step(line).or_else(|| guess(line, elements));
+        let mut step = parse_step(line).or_else(|| guess(line, elements));
+        match step.as_ref().and_then(|s| self.instead(elements, s)) {
+            Some(Instead::Day(i)) => {
+                let label = short(&elements[i].label);
+                step = Some(Step::Press(Named { index: i, label }));
+            }
+            // The day is chosen from the page once that is there.
+            Some(Instead::Turn(i, times)) => {
+                let press = Action::Press {
+                    target: named(&elements[i]),
+                };
+                out.push_str(&json(&press).repeat(times));
+                self.steps += times;
+                self.ended = true;
+                return;
+            }
+            None => {}
+        }
         let step = step.map(|s| self.action(s));
         match step {
             Some(Ok(a)) if a.validate().is_ok() => {
@@ -1005,18 +1032,21 @@ impl Translator {
         }
     }
 
+    /// What to press for the day that `s` is about, if it is another one than
+    /// it names.
+    fn instead(&self, elements: &[Element], s: &Step) -> Option<Instead> {
+        let (Step::Press(n), Some((today, dates))) = (s, &self.dates) else {
+            return None;
+        };
+        let e = find(elements, n)?;
+        month::instead(elements, e.token.index as usize, *today, dates)
+    }
+
     /// A step as an action, or as a line of prose.
     fn action(&mut self, s: Step) -> Result<Action, String> {
         let screen = self.screen.clone();
         let elements = screen.as_ref().map_or(&[][..], |s| &s.elements);
         let generation = screen.as_ref().map_or(0, |s| s.generation);
-        // The app's own name for it, which the runner checks again.
-        let named = |e: &Element| Target {
-            element: Some(e.token),
-            label: Some(e.label.clone())
-                .filter(|l| !l.trim().is_empty() && l.chars().count() <= MAX_LABEL_LEN),
-            ..Target::default()
-        };
         let target = |n: &Named| match find(elements, n) {
             Some(e) => named(e),
             // Not there. Its number and its name contradict each other, so
@@ -1115,6 +1145,16 @@ fn typed_into(e: &Element) -> bool {
 
 fn field(e: &Element) -> Target {
     Target::token(e.token)
+}
+
+/// `e` by the app's own name for it, which the runner checks again.
+fn named(e: &Element) -> Target {
+    let label = Some(e.label.clone());
+    Target {
+        element: Some(e.token),
+        label: label.filter(|l| !l.trim().is_empty() && l.chars().count() <= MAX_LABEL_LEN),
+        ..Target::default()
+    }
 }
 
 /// The text field in `row`, if it is one with just that. The row goes by the
@@ -1272,7 +1312,9 @@ impl Planner for CompactPlanner {
                 outcome,
                 guard,
             } = self.inner.plan(&ask).await?;
-            let mut steps = Translator::new(view.screen.clone(), &view.did);
+            let today = view.today.as_deref();
+            let dates = today.and_then(|t| days::dates(&view.request, t));
+            let mut steps = Translator::new(view.screen.clone(), &view.did).on(dates);
             let model = self.inner.model().to_string();
             Ok(spawn_reply(
                 started,

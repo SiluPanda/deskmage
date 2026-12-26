@@ -64,15 +64,67 @@ const AFTER: &[&str] = &[
 pub fn named(request: &str, today: &str, fields: &[&str]) -> Option<String> {
     let today = Day::read(today)?;
     let notation = fields.iter().find_map(|f| Notation::of(f, today));
+    let mut out: Vec<String> = Vec::new();
+    for Named { said, day, .. } in all(request, today) {
+        // The weekday, if it is not what was said.
+        let weekday = match WEEKDAYS.iter().any(|w| said.contains(w)) {
+            true => String::new(),
+            false => format!("{}, ", WEEKDAYS[day.weekday]),
+        };
+        let short = notation.map_or(String::new(), |n| format!(" ({})", n.write(day)));
+        let text = format!("{said} is {weekday}{day}{short}.");
+        if !out.contains(&text) && out.len() < MAX_DAYS {
+            out.push(text);
+        }
+    }
+    (!out.is_empty()).then(|| out.join(" "))
+}
+
+/// The days that `request` names, after today.
+pub(crate) fn dates(request: &str, today: &str) -> Option<(Day, Vec<Day>)> {
+    let today = Day::read(today)?;
+    let mut days: Vec<Day> = all(request, today).iter().map(|d| d.day).collect();
+    days.dedup();
+    (!days.is_empty()).then_some((today, days))
+}
+
+/// `request` with a date in place of "in a month": a small model finds no day
+/// in those words, whatever it is told beside them.
+pub fn dated(request: &str, today: &str) -> Option<String> {
+    let today = Day::read(today)?;
+    let mut words: Vec<String> = request.split_whitespace().map(String::from).collect();
+    let far = |d: &Named| {
+        let mut said = words[d.at..d.at + d.words].iter().map(|w| plain(w));
+        said.any(|w| matches!(w.as_str(), "month" | "months"))
+    };
+    let far: Vec<Named> = all(request, today).into_iter().filter(far).collect();
+    for Named {
+        at, words: n, day, ..
+    } in far.iter().rev()
+    {
+        let end = words[at + n - 1].trim_start_matches(char::is_alphanumeric);
+        let (month, end) = (MONTHS[day.month], end.to_string());
+        let soon = today.first(|d| (d.month, d.day) == (day.month, day.day)) == Some(*day);
+        let date = match soon {
+            true => format!("on {month} {}{end}", day.day),
+            false => format!("on {day}{end}"),
+        };
+        words.splice(*at..at + n, [date]);
+    }
+    (!far.is_empty()).then(|| words.join(" "))
+}
+
+/// The days that `request` names.
+fn all(request: &str, today: Day) -> Vec<Named> {
     let words: Vec<String> = request.split_whitespace().map(plain).collect();
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     if words.iter().any(|w| PAST.contains(w)) {
-        return None;
+        return Vec::new();
     }
     let mut found: Vec<Named> = Vec::new();
     let mut i = 0;
     while i < words.len() {
-        let day = day_at(&words, i, today, notation);
+        let day = day_at(&words, i, today);
         i += day.as_ref().map_or(1, |d| d.words);
         found.extend(day);
     }
@@ -80,39 +132,31 @@ pub fn named(request: &str, today: &str, fields: &[&str]) -> Option<String> {
     if found.iter().any(|d| d.surely) {
         found.retain(|d| d.surely);
     }
-    let mut out: Vec<String> = Vec::new();
-    for d in found {
-        if !out.contains(&d.text) && out.len() < MAX_DAYS {
-            out.push(d.text);
-        }
-    }
-    (!out.is_empty()).then(|| out.join(" "))
+    found
 }
 
 /// A day that a request names.
 struct Named {
-    /// In how many words.
+    /// With which of its words, and how many.
+    at: usize,
     words: usize,
-    /// "Friday is January 1, 2027."
-    text: String,
+    /// "Friday", as the start of a sentence.
+    said: String,
+    day: Day,
     /// Whether they can only be meant so.
     surely: bool,
 }
 
 /// The day that the words from `i` on name.
-fn day_at(words: &[&str], i: usize, today: Day, notation: Option<Notation>) -> Option<Named> {
+fn day_at(words: &[&str], i: usize, today: Day) -> Option<Named> {
     let w = &words[i..];
     let word = |k: usize| w.get(k).copied().unwrap_or_default();
     let before = i.checked_sub(1).map_or("", |i| words[i]);
-    let short = |day: Day| notation.map_or(String::new(), |n| format!(" ({})", n.write(day)));
     let found = |n: usize, day: Day| Named {
+        at: i,
         words: n,
-        text: format!(
-            "{} is {}, {day}{}.",
-            as_said(&w[..n]),
-            WEEKDAYS[day.weekday],
-            short(day)
-        ),
+        said: as_said(&w[..n]),
+        day,
         surely: true,
     };
 
@@ -182,9 +226,8 @@ fn day_at(words: &[&str], i: usize, today: Day, notation: Option<Notation>) -> O
         false => coming,
     };
     Some(Named {
-        words: n,
-        text: format!("{} is {day}{}.", as_said(&w[..n]), short(day)),
         surely: next || i == 0 || BEFORE.contains(&before),
+        ..found(n, day)
     })
 }
 
@@ -270,11 +313,11 @@ fn number(word: &str) -> Option<usize> {
 
 /// A day of the calendar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Day {
-    year: u32,
+pub(crate) struct Day {
+    pub year: u32,
     /// Its place in [`MONTHS`].
-    month: usize,
-    day: u32,
+    pub month: usize,
+    pub day: u32,
     /// Its place in [`WEEKDAYS`].
     weekday: usize,
 }
@@ -679,5 +722,55 @@ mod tests {
             jan.later("12", "months"),
             Some(day("Monday, January 31, 2028"))
         );
+    }
+
+    /// Told what day "in a month" is, the local model still asked for the day,
+    /// or put the event on today.
+    #[test]
+    fn a_day_in_a_month_is_said_as_a_date() {
+        for (request, said) in [
+            (
+                "add Dad's surgery to my calendar in a month",
+                "add Dad's surgery to my calendar on January 26",
+            ),
+            (
+                "in two months, the car service",
+                "on February 26, the car service",
+            ),
+            (
+                "a checkup 3 months from now, then a call in one month.",
+                "a checkup on March 26, then a call on January 26.",
+            ),
+            (
+                "the passport in 14 months",
+                "the passport on February 26, 2028",
+            ),
+        ] {
+            assert_eq!(dated(request, TODAY).as_deref(), Some(said));
+        }
+        for request in [
+            "lunch in two weeks",
+            "show my calendar for the whole month",
+            "the rent every month on the 3rd",
+            "what was there a month ago",
+        ] {
+            assert_eq!(dated(request, TODAY), None, "{request}");
+        }
+        assert_eq!(dated("in a month", "what the system says"), None);
+    }
+
+    #[test]
+    fn the_days_of_a_request_are_dates_too() {
+        let days = |request| -> Vec<String> {
+            let found = dates(request, TODAY).map(|(_, d)| d).unwrap_or_default();
+            found.iter().map(Day::to_string).collect()
+        };
+        let trip = "a trip from March 14 to March 20, not on Friday";
+        assert_eq!(
+            days(trip),
+            ["March 14, 2027", "March 20, 2027", "January 1, 2027"]
+        );
+        assert_eq!(days("tomorrow, and on Sunday"), ["December 27, 2026"]);
+        assert_eq!(days("a note"), [""; 0]);
     }
 }

@@ -796,19 +796,20 @@ impl<'a> Task<'a> {
             if did.len() > MAX_DID {
                 did.drain(..did.len() - MAX_DID);
             }
+            let request_now = in_dates(request, today.as_deref(), shown.as_deref());
             let req = PlanRequest {
                 system: system.clone(),
                 turns: turns.clone(),
                 max_tokens: cfg.max_tokens,
                 task: Some(TaskView {
-                    request: request.to_string(),
+                    request: request_now.clone(),
                     today: today.clone(),
                     apps: self.engine.open_apps().await,
                     did: did.clone(),
                     hint: both(
                         hint.take()
                             .or_else(|| way_there(request, &did, shown.as_deref())),
-                        the_days(request, today.as_deref(), shown.as_deref()),
+                        the_days(&request_now, today.as_deref(), shown.as_deref()),
                     ),
                     screen: shown.clone(),
                 }),
@@ -2094,11 +2095,24 @@ fn new_folder_in(request: &str) -> Option<&'static str> {
     None
 }
 
-/// What the days are that a request names ([`days::named`]), while a calendar
-/// or a field for a date is on the screen. Elsewhere, a day can be part of
-/// what is to be written as it is ("a note: call the plumber on Monday").
+/// What the days are that a request names ([`days::named`]), where a day is
+/// chosen.
 fn the_days(request: &str, today: Option<&str>, screen: Option<&Snapshot>) -> Option<String> {
-    let screen = screen?;
+    days::named(request, today?, &where_a_day_is_chosen(screen?)?)
+}
+
+/// The request with a date for "in a month" ([`days::dated`]), where a day is
+/// chosen.
+fn in_dates(request: &str, today: Option<&str>, screen: Option<&Snapshot>) -> String {
+    let chosen = screen.and_then(where_a_day_is_chosen).and(today);
+    let dated = chosen.and_then(|today| days::dated(request, today));
+    dated.unwrap_or_else(|| request.to_string())
+}
+
+/// What the text fields hold, while a calendar or a field for a date is on
+/// the screen. Elsewhere, a day can be part of what is to be written as it is
+/// ("a note: call the plumber on Monday").
+fn where_a_day_is_chosen(screen: &Snapshot) -> Option<Vec<&str>> {
     let has = |name: &str, word: &str| {
         let mut words = name.split(|c: char| !c.is_alphanumeric());
         words.any(|w| w.eq_ignore_ascii_case(word))
@@ -2111,8 +2125,7 @@ fn the_days(request: &str, today: Option<&str>, screen: Option<&Snapshot>) -> Op
     if !calendar && !fields().any(|e| has(&e.label, "date")) {
         return None;
     }
-    let shown: Vec<&str> = fields().filter_map(|e| e.value.as_deref()).collect();
-    days::named(request, today?, &shown)
+    Some(fields().filter_map(|e| e.value.as_deref()).collect())
 }
 
 /// Two hints as one.

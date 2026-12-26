@@ -4,26 +4,127 @@
 //! last one ends with days of the one after. They are grey, which a list of
 //! names does not tell: it has two buttons called "2". So the model is given
 //! the grey ones with their month, "January 2".
+//!
+//! It also takes the number of the day it means for the day, whichever month
+//! is shown: a birthday on March 14 went on December 14. Where a request names
+//! the date, [`instead`] tells what to press for it.
 
 use std::collections::HashMap;
 
 use deskmage_core::snapshot::{Element, Role};
 
 use super::{interactive, upward};
-use crate::task::days::{MONTHS, length, month_of};
+use crate::task::days::{Day, MONTHS, length, month_of};
 
 /// How many elements before the first day the month's own name may be. The
 /// weekdays are in between, and the numbers of the weeks.
 const HEAD: usize = 60;
 /// So many days of another month are shown at most.
 const GREY: usize = 14;
+/// How far from the month's name the buttons are that turn its page.
+const BESIDE: usize = 8;
 
-/// A day, as the element says it.
-pub struct Day {
+/// A day, as its element shows it.
+#[derive(Clone, Copy)]
+pub struct Shown {
+    month: usize,
+    day: u32,
+    /// The month that the page is of, the year if it says that too, and the
+    /// element that does.
+    page: (usize, Option<u32>, usize),
+}
+
+impl Shown {
+    /// Whether it is of another month than its page.
+    pub fn grey(&self) -> bool {
+        self.month != self.page.0
+    }
+
     /// "January 2".
-    pub name: String,
-    /// It is of another month than the one that is shown.
-    pub grey: bool,
+    pub fn name(&self) -> String {
+        format!("{} {}", MONTHS[self.month], self.day)
+    }
+}
+
+/// What to press instead of a day of the wrong month.
+#[derive(Debug, PartialEq)]
+pub enum Instead {
+    /// The right one is on the same page.
+    Day(usize),
+    /// This button, so many times: the page is another one.
+    Turn(usize, usize),
+}
+
+/// What is meant by a press on the element `i`, if that is a day with the
+/// number of one of `dates`, but of another month.
+pub fn instead(elements: &[Element], i: usize, today: Day, dates: &[Day]) -> Option<Instead> {
+    let shown = days(elements);
+    let pressed = *shown.get(&i)?;
+    let mut same = dates.iter().filter(|d| d.day == pressed.day);
+    let (date, None) = (same.next()?, same.next()) else {
+        // Which of them?
+        return None;
+    };
+    let count = |year: u32, month: usize| i64::from(year) * 12 + month as i64;
+    let (wanted, now) = (count(date.year, date.month), count(today.year, today.month));
+    let (month, year, head) = pressed.page;
+    // Without its year, a page is taken for the one that is wanted, or else
+    // for the nearest to today.
+    let near = (today.year - 1..=today.year + 1).map(|y| count(y, month));
+    let page = match year {
+        Some(y) => count(y, month),
+        None if month == date.month => wanted,
+        None => near.min_by_key(|n| (n - now).abs())?,
+    };
+    let its_month = |s: &Shown| match (s.month + 12 - month) % 12 {
+        11 => page - 1,
+        n => page + n as i64,
+    };
+    if its_month(&pressed) == wanted {
+        return None;
+    }
+    let mut there: Vec<usize> = Vec::new();
+    for (at, s) in &shown {
+        let like_it = s.page == pressed.page && elements[*at].role == elements[i].role;
+        if like_it && its_month(s) == wanted && s.day == date.day {
+            there.push(*at);
+        }
+    }
+    if let Some(at) = there.into_iter().min() {
+        return Some(Instead::Day(at));
+    }
+    let times = usize::try_from((wanted - page).abs()).ok()?;
+    let button = turns(elements, head, wanted > page)?;
+    (1..=12)
+        .contains(&times)
+        .then_some(Instead::Turn(button, times))
+}
+
+/// The button that shows the next month, or the one before: by its name, or
+/// it has none and is right beside the month's.
+fn turns(elements: &[Element], head: usize, next: bool) -> Option<usize> {
+    let button = |i: &usize| elements[*i].role == Role::Button;
+    let label = |i: usize| elements[i].label.trim().to_lowercase();
+    let around = head.saturating_sub(BESIDE)..(head + BESIDE).min(elements.len());
+    let words: &[&str] = if next {
+        &["next month", "next"]
+    } else {
+        &["previous month", "previous", "last month"]
+    };
+    let named = |w: &&str| around.clone().filter(button).find(|&i| label(i) == **w);
+    if let Some(i) = words.iter().find_map(named) {
+        return Some(i);
+    }
+    // The name may be a button itself, or be written on one.
+    let of_the_month = |i: usize| i == head || shown_on(&elements[i].label).is_some();
+    let beside = |all: &mut dyn Iterator<Item = usize>| {
+        all.filter(button)
+            .find(|&i| !of_the_month(i))
+            .filter(|&i| label(i).is_empty())
+    };
+    let before = beside(&mut (around.start..head).rev())?;
+    let after = beside(&mut (head + 1..around.end))?;
+    Some(if next { after } else { before })
 }
 
 /// A number, and the elements that are called so: a button in a cell is one
@@ -31,7 +132,7 @@ pub struct Day {
 type Seen = (u32, Vec<usize>);
 
 /// The days of each month that is shown, by their place in `elements`.
-pub fn days(elements: &[Element]) -> HashMap<usize, Day> {
+pub fn days(elements: &[Element]) -> HashMap<usize, Shown> {
     let mut out = HashMap::new();
     let mut seen: Vec<Seen> = Vec::new();
     for (i, e) in elements.iter().enumerate() {
@@ -57,7 +158,7 @@ pub fn days(elements: &[Element]) -> HashMap<usize, Day> {
 }
 
 /// Names the days `seen` one after the other, if they are those of a month.
-fn name(elements: &[Element], seen: &[Seen], out: &mut HashMap<usize, Day>) {
+fn name(elements: &[Element], seen: &[Seen], out: &mut HashMap<usize, Shown>) {
     let count = |days: &[Seen], from: u32| {
         let next = days.iter().zip(from..);
         next.take_while(|((day, _), n)| day == n).count()
@@ -73,39 +174,44 @@ fn name(elements: &[Element], seen: &[Seen], out: &mut HashMap<usize, Day>) {
         return;
     }
     let start = seen[0].1[0];
-    let head = elements[..start].iter().rev().take(HEAD);
-    let Some(month) = head.into_iter().find_map(|e| shown(&e.label)) else {
+    let mut head = elements[..start].iter().enumerate().rev().take(HEAD);
+    let page = head.find_map(|(i, e)| shown_on(&e.label).map(|(m, y)| (m, y, i)));
+    let Some(page @ (month, year, _)) = page else {
         return;
     };
     // One of a leap year, and one of another.
-    if ![2027, 2028]
+    let years = year.map_or([2027, 2028], |y| [y, y]);
+    if !years
         .map(|y| length(month, y) as usize)
         .contains(&own.len())
     {
         return;
     }
-    for (days, month, grey) in [
-        (before, (month + 11) % 12, true),
-        (own, month, false),
-        (after, (month + 1) % 12, true),
+    for (days, month) in [
+        (before, (month + 11) % 12),
+        (own, month),
+        (after, (month + 1) % 12),
     ] {
         for (day, all) in days {
-            for i in all {
-                let name = format!("{} {day}", MONTHS[month]);
-                out.insert(*i, Day { name, grey });
-            }
+            let shown = Shown {
+                month,
+                day: *day,
+                page,
+            };
+            out.extend(all.iter().map(|i| (*i, shown)));
         }
     }
 }
 
-/// The month that "December" or "December 2026" is the name of.
-fn shown(label: &str) -> Option<usize> {
+/// The month that "December" or "December 2026" is the name of, and the year.
+fn shown_on(label: &str) -> Option<(usize, Option<u32>)> {
     let words = label.split(|c: char| !c.is_alphanumeric());
     let words: Vec<&str> = words.filter(|w| !w.is_empty()).collect();
-    let year = |w: &str| w.len() == 4 && w.parse::<u32>().is_ok();
+    let year = |w: &str| w.parse().ok().filter(|_| w.len() == 4);
     match words.as_slice() {
-        [month] => month_of(month),
-        [month, y] | [y, month] if year(y) => month_of(month),
+        [month] => Some((month_of(month)?, None)),
+        [month, y] if year(y).is_some() => Some((month_of(month)?, year(y))),
+        [y, month] if year(y).is_some() => Some((month_of(month)?, year(y))),
         _ => None,
     }
 }

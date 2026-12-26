@@ -20,8 +20,9 @@ All notable changes to `deskmage` are documented in this file.
   while that was still starting, and make up what the file says.
 - The local model knows which date "Friday", "the 3rd" or "in two weeks" is when it puts something in
   a calendar. Deskmage works it out and tells it. Before, it was often a day off, or a year.
-- In a small month to pick a day from, the local model tells January 2 from December 2. Both are
-  there at the end of December, and both are called "2".
+- The local model finds the right day in a small month to pick from, as GNOME's Calendar has one on
+  Ubuntu 24.04. Before, it pressed the number on the page that was open: "January 2" became
+  December 2, and "March 14" became December 14.
 - The local model is told when the button that it pressed last did nothing. Before, it could say that
   something was saved while the form was still open.
 - A task that goes round in circles stops after the second round. Before, it could add the same event

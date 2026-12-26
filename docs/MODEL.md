@@ -43,6 +43,10 @@ The model is no good at counting days. So when a calendar is in front and you sa
 "the 3rd" or "in two weeks", Deskmage adds the date, also the way the form writes it:
 `Hint: Friday is January 1, 2027 (1/1/27).`
 
+Nor does it turn pages. If a small month shows December and you say "on March 14", it presses the 14 it
+sees. Deskmage turns the month to March first, and names the grey days of the months around:
+`78 button "January 1"`.
+
 ## How well it works
 
 Requests carried out to the end, on requests and screens it was not trained on:

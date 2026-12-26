@@ -491,6 +491,85 @@ fn a_row_is_filled_in_by_the_one_field_in_it() {
     assert_eq!(press[0]["target"], row);
 }
 
+/// The model took the 14 it saw for the 14 it meant, and Anna's birthday in
+/// March was put on a day in December.
+#[test]
+fn a_day_is_chosen_on_the_page_of_its_month() {
+    const GNOME: [&str; 3] = ["", "December", ""];
+    let december = || [29..=30, 1..=31, 1..=9];
+    let does = |s: &Arc<Snapshot>, request: &str, day: usize| -> Vec<String> {
+        let dates = days::dates(request, "Saturday, December 26, 2026");
+        let mut t = Translator::new(Some(s.clone()), &[]).on(dates);
+        let reply = format!(
+            "press {day} \"{}\"\npress 999 \"Add Event\"",
+            s.elements[day].label
+        );
+        let plan = t.push(&reply) + &t.finish(true);
+        let steps = parse_plan(&plan).unwrap().into_iter().map(|a| match a {
+            Action::Press { target } => target.element.unwrap().index.to_string(),
+            a => panic!("{a:?}"),
+        });
+        steps.collect()
+    };
+    let at = |s: &Arc<Snapshot>, label: &str, nth: usize| {
+        let same = s.elements.iter().enumerate();
+        let mut same = same.filter(|(_, e)| e.role == Role::Button && e.label == label);
+        same.nth(nth).unwrap().0
+    };
+    let page = little_month(&GNOME, &december());
+    let add = at(&page, "Add Event", 0).to_string();
+
+    // The buttons beside the name have none: 1 and 3. It is looked at again
+    // before the day is chosen.
+    let fourteen = at(&page, "14", 0);
+    let march = "add Anna's birthday to my calendar on March 14";
+    assert_eq!(does(&page, march, fourteen), ["3", "3", "3"]);
+    let soon = "put the dentist in my calendar on January 14 at 10 am";
+    assert_eq!(does(&page, soon, fourteen), ["3"]);
+    // Then it is there.
+    let turned = little_month(&["", "March", ""], &[28..=28, 1..=31, 1..=10]);
+    let (day, add_there) = (at(&turned, "14", 0), at(&turned, "Add Event", 0));
+    let both = [day.to_string(), add_there.to_string()];
+    assert_eq!(does(&turned, march, day), both);
+    // A page too far.
+    assert_eq!(does(&turned, soon, day), ["1", "1"]);
+
+    // The right one of two, whichever the model took.
+    let (own, grey) = (at(&page, "2", 0), at(&page, "2", 1));
+    let right = [grey.to_string(), add];
+    for day in [own, grey] {
+        assert_eq!(does(&page, "swimming on Saturday", day), right);
+    }
+
+    // Names say which button it is, wherever that is.
+    let named = little_month(
+        &["December 2026", "Previous Month", "Next Month"],
+        &december(),
+    );
+    let fourteen = at(&named, "14", 0);
+    assert_eq!(does(&named, soon, fourteen), ["3"]);
+    // One that has the year is known for the wrong year's, too.
+    let november = little_month(&["November 2026", "Previous", "Next"], &[1..=30, 1..=12]);
+    let day = at(&november, "20", 0);
+    assert_eq!(does(&november, "a concert on Nov 20", day), ["3"; 12]);
+
+    // As it is: nothing to turn the page with, two days with that number, or
+    // one that the request does not name.
+    let bare = little_month(&["December"], &december());
+    let fixed = little_month(&["Today", "December", "Week"], &december());
+    for (s, request) in [
+        (&bare, soon),
+        (&fixed, soon),
+        (&page, "a trip from February 14 to March 14"),
+        (&page, "add a trip on January 20"),
+        (&page, "add a trip"),
+    ] {
+        let (day, add) = (at(s, "14", 0), at(s, "Add Event", 0));
+        let same = [day.to_string(), add.to_string()];
+        assert_eq!(does(s, request, day), same, "{request}");
+    }
+}
+
 #[test]
 fn a_model_that_repeats_itself_is_stopped() {
     let s = mail();
@@ -635,25 +714,32 @@ async fn it_asks_with_the_short_prompt_and_answers_with_actions() {
     assert!(matches!(e, PlannerError::Config(_)), "{e}");
 }
 
+/// A calendar with a little month: its `head`, the weekdays and the numbers
+/// of the weeks, and the `days`, each with its text in it.
+fn little_month(head: &[&str], days: &[std::ops::RangeInclusive<u32>]) -> Arc<Snapshot> {
+    let mut e = vec![element(0, "window", "Calendar")];
+    for name in head {
+        e.push(element(e.len(), "button", name));
+    }
+    for text in ["S", "M", "T", "W", "T", "F", "S", "49", "50", "1"] {
+        e.push(element(e.len(), "static_text", text));
+    }
+    for d in days.iter().cloned().flatten() {
+        let mut own = element(e.len(), "button", &d.to_string());
+        own.parent = Some(0);
+        let mut text = element(e.len() + 1, "static_text", &d.to_string());
+        text.parent = Some(own.token.index);
+        e.extend([own, text]);
+    }
+    e.push(element(e.len(), "button", "Add Event"));
+    screen("Calendar", e)
+}
+
 /// The little month of GNOME's Calendar 46 has two buttons called "2" in
 /// December, and only the order they are in tells which is January's.
 #[test]
 fn the_grey_days_of_a_little_month_say_their_month() {
-    let shows = |head: &str, days: &[std::ops::RangeInclusive<u32>]| {
-        let mut e = vec![element(0, "window", "Calendar"), element(1, "button", head)];
-        for text in ["S", "M", "T", "W", "T", "F", "S", "49", "50", "1"] {
-            e.push(element(e.len(), "static_text", text));
-        }
-        for d in days.iter().cloned().flatten() {
-            let mut own = element(e.len(), "button", &d.to_string());
-            own.parent = Some(0);
-            let mut text = element(e.len() + 1, "static_text", &d.to_string());
-            text.parent = Some(own.token.index);
-            e.extend([own, text]);
-        }
-        e.push(element(e.len(), "button", "Add Event"));
-        screen("Calendar", e)
-    };
+    let shows = |head: &str, days: &[_]| little_month(&[head], days);
     let lines = |s: &Arc<Snapshot>| {
         let lines = screen_lines(&s.elements, "", "Calendar");
         lines.join("\n").replace(" button ", " ")
@@ -680,8 +766,8 @@ fn the_grey_days_of_a_little_month_say_their_month() {
     }
 
     let named = |s: &Arc<Snapshot>| {
-        let grey = month::days(&s.elements).into_values().filter(|d| d.grey);
-        let mut all: Vec<String> = grey.map(|d| d.name).collect();
+        let grey = month::days(&s.elements).into_values().filter(|d| d.grey());
+        let mut all: Vec<String> = grey.map(|d| d.name()).collect();
         all.sort();
         all.join(", ")
     };
