@@ -16,6 +16,8 @@ All notable changes to `deskmage` are documented in this file.
   could open the same thing up to twelve times.
 - A step can use what the step before it opens: press "Add Event", then fill in "Title". Before, the
   second failed if the form took a moment to come.
+- A step that opens a file in a file manager waits for its app. Before, the local model could look
+  while that was still starting, and make up what the file says.
 - The local model knows which date "Friday", "the 3rd" or "in two weeks" is when it puts something in
   a calendar. Deskmage works it out and tells it. Before, it was often a day off, or a year.
 - `deskmage demo | head` ends quietly. It looked like a crash before.

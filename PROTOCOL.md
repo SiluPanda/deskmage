@@ -225,7 +225,7 @@ until a human re-arms the daemon.
 
 | `op` | fields (optional in *italics*) |
 |---|---|
-| `click` | `target`, *`button`* (`left`, `right`, `middle`), *`count`* (default 1), *`modifiers`*. In `background`, a left click presses the element or selects the row, `count: 2` opens it as a double-click does, and `right` shows its context menu. Other clicks need `auto` or `drive`, as does an element that offers none of this |
+| `click` | `target`, *`button`* (`left`, `right`, `middle`), *`count`* (default 1), *`modifiers`*. In `background`, a left click presses the element or selects the row, `count: 2` opens it as a double-click does, and `right` shows its context menu. Other clicks need `auto` or `drive`, as does an element that offers none of this. In a file manager, `count: 2` is done once what it opens is in front, or after 5 seconds |
 | `focus_or_click` | `target` |
 | `press` | `target`: semantic activation (AXPress / DOM click), no pointer movement. In `auto` and `drive`, an element that cannot be pressed is clicked instead, and the step report says `click`. A row in a list is selected |
 | `focus` | `target` |

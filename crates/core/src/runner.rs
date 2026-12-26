@@ -4016,7 +4016,6 @@ impl Engine {
     /// starting is in front before that: for a while it answers nothing, or
     /// has no window, and whoever looks then sees an empty screen.
     async fn until_readable(&self, run: &Run, rx: &mut broadcast::Receiver<UiEvent>) {
-        use tokio::sync::broadcast::error::RecvError;
         // Its windows, and what is right inside them.
         let scope = ObserveScope {
             max_depth: Some(2),
@@ -4027,22 +4026,61 @@ impl Engine {
         loop {
             let look = self.primary.snapshot(&scope).await;
             let there = look.is_ok_and(|parts| parts.iter().any(|p| !p.elements.is_empty()));
-            if there || Instant::now() >= deadline {
+            // An app that does not answer yet cannot be watched either.
+            if there || !self.worth_a_look(run, rx, deadline).await {
                 return;
             }
-            // An app that does not answer yet cannot be watched either.
-            let again = deadline.min(Instant::now() + LOOK_AGAIN);
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = run.cancel.cancelled() => return,
-                    ev = rx.recv() => match ev {
-                        Ok(UiEvent { kind: UiEventKind::Ax { .. }, .. }) | Err(RecvError::Lagged(_)) => break,
-                        Ok(_) => {}
-                        Err(RecvError::Closed) => return,
-                    },
-                    _ = tokio::time::sleep_until(again) => break,
-                }
+        }
+    }
+
+    /// Wait until what a double click in a file manager opens is in front:
+    /// a folder, or the app for the file. That may have to start first, and
+    /// whoever looks before it is there sees the folder still, opens the file
+    /// again, or makes up what it says. `was` was in front. If nothing comes,
+    /// that is no failure: nobody knows what a file opens.
+    async fn until_opened(
+        &self,
+        run: &Run,
+        was: &AppContext,
+        rx: &mut broadcast::Receiver<UiEvent>,
+    ) {
+        let deadline = Instant::now() + self.cfg.app_activation_timeout;
+        loop {
+            let front = self.front_if_any().await;
+            let other = |f: &AppContext| !same_app(f, was) || f.window_title != was.window_title;
+            if front.is_ok_and(|(f, _)| other(&f)) {
+                return self.until_readable(run, rx).await;
+            }
+            if !self.worth_a_look(run, rx, deadline).await {
+                return;
+            }
+        }
+    }
+
+    /// Wait until an app tells that something changed, or for a moment: not
+    /// every app does. `false` if there is no use in looking again: it is
+    /// past `deadline`, or the batch was stopped.
+    async fn worth_a_look(
+        &self,
+        run: &Run,
+        rx: &mut broadcast::Receiver<UiEvent>,
+        deadline: Instant,
+    ) -> bool {
+        use tokio::sync::broadcast::error::RecvError;
+        if Instant::now() >= deadline {
+            return false;
+        }
+        let again = deadline.min(Instant::now() + LOOK_AGAIN);
+        loop {
+            tokio::select! {
+                biased;
+                _ = run.cancel.cancelled() => return false,
+                ev = rx.recv() => match ev {
+                    Ok(UiEvent { kind: UiEventKind::Ax { .. }, .. }) | Err(RecvError::Lagged(_)) => return true,
+                    Ok(_) => {}
+                    Err(RecvError::Closed) => return false,
+                },
+                _ = tokio::time::sleep_until(again) => return true,
             }
         }
     }
@@ -4551,6 +4589,17 @@ impl Engine {
                 } => {
                     let t = target.expect("click has a target");
                     activatable_check(t)?;
+                    let opens = *count >= 2
+                        && *button == crate::action::MouseButton::Left
+                        && crate::firewall::is_file_manager(app);
+                    let was = match opens {
+                        true => {
+                            // Subscribe first: a folder is open at once.
+                            let rx = self.router.bus().subscribe();
+                            self.front_if_any().await.ok().map(|(f, _)| (f, rx))
+                        }
+                        false => None,
+                    };
                     match asks_for(action, run.mode, t) {
                         Some(op) => self.press(run, t, op).await?,
                         None => {
@@ -4558,6 +4607,9 @@ impl Engine {
                                 .click(t.point, *button, *count, modifiers, &run.cancel)
                                 .await?
                         }
+                    }
+                    if let Some((was, mut rx)) = was {
+                        self.until_opened(run, &was, &mut rx).await;
                     }
                     Ok(None)
                 }
@@ -8627,10 +8679,22 @@ mod page_backend_tests {
         escapes: Mutex<usize>,
         /// Nobody knows where the menu is on the screen.
         placeless: AtomicBool,
+        /// What a double click on the file brings to the front, so long after
+        /// it. And when that was.
+        opens: Mutex<Option<(Duration, AppContext)>>,
+        opened: Mutex<Option<Instant>>,
     }
 
     const FILE: Rect = Rect::new(10.0, 10.0, 80.0, 20.0);
     const ITEM: Rect = Rect::new(50.0, 50.0, 100.0, 20.0);
+
+    fn file_manager() -> AppContext {
+        AppContext {
+            bundle_id: Some("org.gnome.Nautilus".into()),
+            window_title: Some("Documents".into()),
+            ..app("Files", 7)
+        }
+    }
 
     impl Folder {
         fn new(items: [&'static str; 2]) -> Arc<Self> {
@@ -8643,7 +8707,16 @@ mod page_backend_tests {
                 input: Arc::default(),
                 escapes: Mutex::default(),
                 placeless: AtomicBool::default(),
+                opens: Mutex::default(),
+                opened: Mutex::default(),
             })
+        }
+
+        fn front(&self) -> AppContext {
+            let opened = *self.opened.lock().unwrap();
+            let opens = self.opens.lock().unwrap().clone();
+            let there = opens.filter(|(after, _)| opened.is_some_and(|at| at.elapsed() >= *after));
+            there.map_or_else(file_manager, |(_, app)| app)
         }
 
         fn menu(&self) -> Option<u64> {
@@ -8715,7 +8788,7 @@ mod page_backend_tests {
         fn snapshot<'a>(&'a self, _: &'a ObserveScope) -> PlatformFuture<'a, Vec<RawSnapshot>> {
             let window = RawSnapshot {
                 source: ElementSource::Ax,
-                app: app("Files", 7),
+                app: file_manager(),
                 elements: self.elements(),
             };
             Box::pin(async move { Ok(vec![window]) })
@@ -8737,7 +8810,7 @@ mod page_backend_tests {
                 input_type: None,
                 identity: e.identity,
                 handle: h,
-                app: app("Files", 7),
+                app: file_manager(),
             });
             Box::pin(async move { live.ok_or(PlatformError::ElementGone) })
         }
@@ -8746,6 +8819,7 @@ mod page_backend_tests {
                 (2, ElementOp::ShowMenu) => self.show_menu("the file"),
                 (3, ElementOp::Press) => self.show_menu("More"),
                 (4, ElementOp::Press) => self.did.lock().unwrap().push("refresh".into()),
+                (2, ElementOp::Open) => *self.opened.lock().unwrap() = Some(Instant::now()),
                 (h, op) => self.did.lock().unwrap().push(format!("{op:?} {h}")),
             }
             Box::pin(async { Ok(()) })
@@ -8757,7 +8831,8 @@ mod page_backend_tests {
             Box::pin(async { Ok(None) })
         }
         fn frontmost(&self) -> PlatformFuture<'_, AppContext> {
-            Box::pin(async { Ok(app("Files", 7)) })
+            let front = self.front();
+            Box::pin(async { Ok(front) })
         }
     }
 
@@ -8788,6 +8863,39 @@ mod page_backend_tests {
             actions,
         };
         e.run_batch(batch, None, None).await.status
+    }
+
+    /// The folder was looked at while the app for the file was starting, and
+    /// a model said what is in the file without having seen it.
+    #[tokio::test(start_paused = true)]
+    async fn a_double_click_on_a_file_lasts_until_what_it_opens_is_in_front() {
+        let ms = Duration::from_millis;
+        let titled = |title: &str| AppContext {
+            window_title: Some(title.into()),
+            ..file_manager()
+        };
+        let limit = EngineConfig::default().app_activation_timeout;
+        for (opens, count, lasts) in [
+            (Some((ms(2_400), app("Text Editor", 9))), 2, ms(2_400)),
+            // A folder: the same app, with another title.
+            (Some((ms(0), titled("Trips"))), 2, ms(0)),
+            // Nothing that anyone sees. It is not waited for without end, and
+            // the step is done.
+            (None, 2, limit),
+            // A click selects it.
+            (Some((ms(2_400), app("Text Editor", 9))), 1, ms(0)),
+        ] {
+            let desk = Folder::new(["Rename"; 2]);
+            *desk.opens.lock().unwrap() = opens;
+            let e = desk.engine(Arc::new(DenyAllGate));
+            let file = Target::label("Old notes.txt");
+            let click = click_on(file, crate::action::MouseButton::Left, count);
+            let start = Instant::now();
+            let status = all_of(&e, vec![click]).await;
+            assert!(matches!(status, BatchStatus::Completed), "{status:?}");
+            let took = start.elapsed();
+            assert!(took >= lasts && took <= lasts + LOOK_AGAIN, "{took:?}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
