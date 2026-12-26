@@ -227,7 +227,7 @@ enum Asker {
 }
 
 /// Whether `text` is a yes or a no. `None`: neither.
-fn agrees(text: &str) -> Option<bool> {
+pub(crate) fn agrees(text: &str) -> Option<bool> {
     let mut words: Vec<String> = text
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())

@@ -254,7 +254,19 @@ pub fn progress_line(p: &Progress) -> String {
 
 /// Whether there is someone at a terminal to ask.
 pub fn can_ask() -> bool {
-    std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+    std::io::stdin().is_terminal() && std::io::stderr().is_terminal() && in_foreground()
+}
+
+/// Whether what is typed in the terminal is for this process. The system
+/// halts one in the background (`deskmage task … &`) that reads it.
+#[cfg(unix)]
+fn in_foreground() -> bool {
+    rustix::termios::tcgetpgrp(std::io::stdin()).is_ok_and(|g| g == rustix::process::getpgrp())
+}
+
+#[cfg(not(unix))]
+fn in_foreground() -> bool {
+    true
 }
 
 /// Put `question` to the user in the terminal: what they type, if anything

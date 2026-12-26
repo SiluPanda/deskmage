@@ -171,16 +171,35 @@ pub async fn accessibility_is_on() -> Result<bool, String> {
     let c = zbus::Connection::session()
         .await
         .map_err(|e| e.to_string())?;
-    property::<bool>(
-        &c,
-        "org.a11y.Bus",
-        "/org/a11y/bus",
-        "org.a11y.Status",
-        "IsEnabled",
-    )
-    .await
-    .map_err(|e| e.to_string())
+    let (iface, name) = IS_ENABLED;
+    property::<bool>(&c, A11Y, A11Y_PATH, iface, name)
+        .await
+        .map_err(|e| e.to_string())
 }
+
+/// Turn the desktop's accessibility on. It stays on: the desktop keeps it
+/// with its settings.
+pub async fn turn_accessibility_on() -> Result<(), String> {
+    let c = zbus::Connection::session()
+        .await
+        .map_err(|e| e.to_string())?;
+    let (iface, name) = IS_ENABLED;
+    let on = (iface, name, zbus::Variant::from(true));
+    let properties = "org.freedesktop.DBus.Properties";
+    c.call_method(Some(A11Y), A11Y_PATH, Some(properties), "Set", &on)
+        .await
+        .map_err(|e| e.to_string())?;
+    match accessibility_is_on().await? {
+        true => Ok(()),
+        false => Err("the desktop left it off".into()),
+    }
+}
+
+/// Who knows whether the desktop's accessibility is on, and what it is
+/// called there.
+const A11Y: &str = "org.a11y.Bus";
+const A11Y_PATH: &str = "/org/a11y/bus";
+const IS_ENABLED: (&str, &str) = ("org.a11y.Status", "IsEnabled");
 
 /// The session bus's own name and interface, and its object.
 const DBUS: &str = "org.freedesktop.DBus";

@@ -20,6 +20,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use deskmage_brain::task::TaskStop;
 use deskmage_core::decide::DecisionGate;
 use deskmage_core::firewall::Firewall;
 use deskmage_core::gate::{ConfirmationGate, DenyAllGate, OverlayGate};
@@ -36,7 +37,7 @@ use deskmage_core::sovereignty::{AbortCause, SovereigntySignal};
 use deskmage_platform_linux::a11y::LinuxAccessibility;
 use deskmage_platform_linux::audio::PulseAudio;
 use deskmage_platform_linux::capture::{PortalCapture, X11Capture, stream_displays};
-use deskmage_platform_linux::doctor::accessibility_is_on;
+use deskmage_platform_linux::doctor::{accessibility_is_on, turn_accessibility_on};
 use deskmage_platform_linux::input::watch::hears_keyboard;
 use deskmage_platform_linux::input::{ActivePid, PortalInput, X11Input};
 use deskmage_platform_linux::overlay::X11Overlay;
@@ -45,8 +46,10 @@ use deskmage_platform_linux::session::{DisplayKind, Session};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::bar::agrees;
 pub use crate::session::{BrowserChoice, HushSlot, WorkFuture};
 use crate::session::{PAUSED, go_on, stopped_text};
+use crate::task;
 
 #[derive(Clone)]
 pub struct NativeOptions {
@@ -218,11 +221,56 @@ const ASKING: &str = "your desktop asks now whether deskmage may use your keyboa
 const LOOKING: &str = "your desktop asks now whether apps may take screenshots. The model you chose \
      wants to see the screen: click “Allow”, or “Deny” to let it work without pictures.";
 /// While the desktop's accessibility is off, as Ubuntu has it.
-const UNTOLD: &str = "browsers and Qt apps do not tell what they show, because your desktop's \
-     accessibility is off. To turn it on, run `gsettings set org.gnome.desktop.interface \
-     toolkit-accessibility true`, then restart them.";
+const UNTOLD: &str = "what browsers and many other apps show cannot be read, because your \
+     desktop's accessibility is off.";
+const TURN_ON: &str = "Turn it on? It stays on until you turn it off. [y/N]";
+const TURNED_ON: &str = "it is on. Restart the browsers and other apps that are open now, so \
+     that they notice.";
+const HOW_TO: &str = "To turn it on, run `gsettings set org.gnome.desktop.interface \
+     toolkit-accessibility true`, and restart the apps that are open.";
+/// What the file says that keeps a no.
+const STAYS_OFF: &str = "You told deskmage not to turn on your desktop's accessibility. Delete \
+     this file to be asked again.\n";
 const NO_SCREEN: &str = "the desktop's dialog shared no screen. Try again, and choose your screen \
      there before “Share”";
+
+/// While the desktop's accessibility is off, say so, or offer to turn it on
+/// if someone is at the terminal of a run.
+async fn hear_all_apps(opts: &NativeOptions) {
+    if accessibility_is_on().await != Ok(false) {
+        return;
+    }
+    let ask = async |question: &str| task::ask(question, &TaskStop::new()).await;
+    let asks = !opts.shell && opts.scope_pid.is_none() && task::can_ask();
+    let stays_off = deskmage_core::dirs::data_dir("accessibility-stays-off");
+    let ask = asks.then_some(ask);
+    let line = offer(stays_off.as_deref(), ask, turn_accessibility_on).await;
+    eprintln!("deskmage: {line}");
+}
+
+/// What to tell the user about it, after they were asked whether to `turn`
+/// it `on`. A no is kept in the file `stays_off`: they are asked once.
+async fn offer(
+    stays_off: Option<&Path>,
+    ask: Option<impl AsyncFnOnce(&str) -> Option<String>>,
+    turn_on: impl AsyncFnOnce() -> Result<(), String>,
+) -> String {
+    let Some(ask) = ask.filter(|_| !stays_off.is_some_and(Path::exists)) else {
+        return format!("{UNTOLD} {HOW_TO}");
+    };
+    let answer = ask(&format!("{UNTOLD} {TURN_ON}")).await;
+    if answer.is_some_and(|a| agrees(&a) == Some(true)) {
+        return match turn_on().await {
+            Ok(()) => TURNED_ON.into(),
+            Err(e) => format!("it could not be turned on: {e}. {HOW_TO}"),
+        };
+    }
+    if let Some(file) = stays_off {
+        let folder = file.parent().unwrap_or(file);
+        let _ = std::fs::create_dir_all(folder).and_then(|()| std::fs::write(file, STAYS_OFF));
+    }
+    format!("it stays off. {HOW_TO}")
+}
 
 fn pill(overlay: &dyn PlatformOverlay, mode: PillMode, text: &str) {
     let _ = overlay.apply(OverlayCommand::Pill {
@@ -244,9 +292,7 @@ async fn session<T>(opts: NativeOptions, work: Work<T>) -> Result<T, String> {
         }
         .map_err(|e| format!("accessibility: {e}"))?,
     );
-    if accessibility_is_on().await == Ok(false) {
-        eprintln!("deskmage: {UNTOLD}");
-    }
+    hear_all_apps(&opts).await;
     let parts = parts(&desktop, &ax, &opts)?;
     let screen = parts.screens.first().map(|d| d.frame).ok_or("no display")?;
     let tabs = match &opts.browser {
@@ -427,6 +473,8 @@ impl PlatformOverlay for NoOverlay {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
 
     #[test]
@@ -435,6 +483,52 @@ mod tests {
         assert!(p.iter().all(|p| p.is_absolute()));
         assert!(p.iter().any(|p| p.ends_with("google-chrome")));
         assert!(p.iter().any(|p| p.ends_with("BraveSoftware/Brave-Browser")));
+    }
+
+    #[tokio::test]
+    async fn accessibility_is_turned_on_after_a_yes_and_asked_about_once() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("deskmage/stays-off");
+        // What the user is told, whether they were asked, and whether it is
+        // on now.
+        let run = async |answer: Option<&str>| {
+            let (asked, on) = (Cell::new(false), Cell::new(false));
+            let ask = async |question: &str| {
+                assert!(question.starts_with(UNTOLD) && question.ends_with(TURN_ON));
+                asked.set(true);
+                answer.map(str::to_string)
+            };
+            let turn_on = async || {
+                on.set(true);
+                Ok(())
+            };
+            let told = offer(Some(&file), Some(ask), turn_on).await;
+            (told, asked.get(), on.get())
+        };
+        let turned_on = || (TURNED_ON.to_string(), true, true);
+        assert_eq!(run(Some("y")).await, turned_on());
+        assert_eq!(run(Some("Yes, please")).await, turned_on());
+        assert!(!file.exists());
+        // Whatever is no yes is a no, and stands.
+        let left_off = (format!("it stays off. {HOW_TO}"), true, false);
+        for no in [None, Some("n"), Some("why?")] {
+            assert_eq!(run(no).await, left_off);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), STAYS_OFF);
+            let as_it_is = (format!("{UNTOLD} {HOW_TO}"), false, false);
+            assert_eq!(run(Some("y")).await, as_it_is);
+            std::fs::remove_file(&file).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn accessibility_that_cannot_be_turned_on_is_no_surprise() {
+        let ask = async |_: &str| Some("y".to_string());
+        let told = offer(None, Some(ask), async || Err("no such service".into())).await;
+        assert!(told.starts_with("it could not be turned on: no such service. To turn"));
+        // Nobody to ask.
+        let never = async || panic!("nobody was asked");
+        let told = offer(None, false.then_some(ask), never).await;
+        assert_eq!(told, format!("{UNTOLD} {HOW_TO}"));
     }
 
     #[test]

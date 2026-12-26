@@ -28,9 +28,10 @@ tempfile = { workspace = true }
 deskmage-mcp = { workspace = true }
 
 
-# The daemon socket's owner and its per-user directory.
+# The daemon socket's owner and its per-user directory, and whether a
+# terminal's input is for this process.
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true }
+rustix = { workspace = true, features = ["termios"] }
 
 # The native session: its backend, and Chromium over DevTools (`--cdp`).
 [target.'cfg(target_os = "macos")'.dependencies]
