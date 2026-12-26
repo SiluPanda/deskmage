@@ -50,6 +50,8 @@ All notable changes to `deskmage` are documented in this file.
 - In GNOME's Files 49 and later, files go by their names again: "Documents" and "notes.txt". That
   app now adds the words for a screen reader, as in "Documents. Folder", and steps and playbooks
   that named a file did not find it.
+- The local model no longer reads of things that are not there: an app called "gjs", which draws the
+  icons on Ubuntu's desktop, and warnings that an app has folded away.
 - The installer works without `curl`, and "mute" without PulseAudio's tools. Ubuntu's desktop comes
   with neither.
 

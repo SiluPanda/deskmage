@@ -165,6 +165,9 @@ pub struct NodeInfo {
     pub interfaces: Vec<String>,
     /// Where it is (`None`: no Component interface, empty, or not known).
     pub extents: Option<Rect>,
+    /// It has a width and no height, or the other way round, as a banner of
+    /// GTK 4 has that is folded away. The app says that it is showing.
+    pub folded: bool,
     /// Never read for a password field.
     pub value: Option<String>,
 }
@@ -245,12 +248,18 @@ async fn states(conn: &Connection, obj: &ObjRef) -> PlatformResult<States> {
     Ok(States::from_words(&words))
 }
 
-/// Where `obj` is, as its app has it. `None`: nowhere, or it has no size.
-async fn extents(conn: &Connection, obj: &ObjRef, coords: u32) -> PlatformResult<Option<Rect>> {
+/// Where `obj` is, as its app has it.
+async fn bounds(conn: &Connection, obj: &ObjRef, coords: u32) -> PlatformResult<Rect> {
     let (b, p) = (obj.bus.as_str(), obj.path.as_str());
     let (x, y, w, h): (i32, i32, i32, i32) =
         call(conn, b, p, COMPONENT, "GetExtents", &(coords,)).await?;
-    Ok((w > 0 && h > 0).then(|| Rect::new(x.into(), y.into(), w.into(), h.into())))
+    Ok(Rect::new(x.into(), y.into(), w.into(), h.into()))
+}
+
+/// The same. `None`: nowhere, or it has no size.
+async fn extents(conn: &Connection, obj: &ObjRef, coords: u32) -> PlatformResult<Option<Rect>> {
+    let bounds = bounds(conn, obj, coords).await?;
+    Ok(Some(bounds).filter(|r| !r.is_empty()))
 }
 
 /// Read one object: role, states, name, interfaces in parallel, then its
@@ -281,11 +290,11 @@ pub async fn read_node(conn: &Connection, obj: &ObjRef, reads: Reads) -> Platfor
         // The open menu itself, not the title that opens one.
         info.role = role::POPUP_MENU;
     }
-    let extents = async {
+    let bounds = async {
         if !info.has(COMPONENT) {
             return None;
         }
-        extents(conn, obj, reads.coords()).await.ok().flatten()
+        bounds(conn, obj, reads.coords()).await.ok()
     };
     let label = async {
         if !info.name.trim().is_empty() {
@@ -311,8 +320,9 @@ pub async fn read_node(conn: &Connection, obj: &ObjRef, reads: Reads) -> Platfor
             false => read_value(conn, obj, &info).await,
         }
     };
-    let (extents, label, dots, value) = tokio::join!(extents, label, dots, value);
-    info.extents = extents;
+    let (bounds, label, dots, value) = tokio::join!(bounds, label, dots, value);
+    info.extents = bounds.filter(|r| !r.is_empty());
+    info.folded = gtk4 && bounds.is_some_and(|r| r.is_empty() && r.w.max(r.h) > 0.0);
     info.value = value;
     if let Some(l) = label {
         info.name = l;
@@ -739,6 +749,7 @@ async fn walk_tree(conn: &Connection, root: ObjRef, reach: Reach<'_>) -> Platfor
                             .zip(view)
                             .is_none_or(|(r, v)| r.intersects(&v));
                         (n.states.on_screen() || in_list)
+                            && !n.folded
                             && !is_hidden_cell(n)
                             && (in_view || is_page(n, in_page, reads))
                     };
@@ -2088,8 +2099,10 @@ impl Inner {
             for app in apps(&conn).await? {
                 if app_shown(&conn, &app).await == Some(true) {
                     let a = self.app(&conn, &app.bus).await;
-                    // The desktop itself is no app.
-                    if a.name != shell::NAME {
+                    // The desktop itself is no app, and neither are Ubuntu's
+                    // icons on it. They go by the name of what runs them.
+                    let runs = apps::program_of(a.name.as_ref()).is_none();
+                    if a.name != shell::NAME && (a.shown.is_some() || !runs) {
                         names.push(a.shown.unwrap_or(a.name));
                     }
                 }

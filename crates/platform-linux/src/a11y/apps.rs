@@ -239,7 +239,7 @@ fn command_of(exec: &str) -> Option<PathBuf> {
 
 /// The program that `command` runs. None if that is something that runs
 /// other programs, which says nothing about the app.
-fn program_of(command: &Path) -> Option<String> {
+pub fn program_of(command: &Path) -> Option<String> {
     const RUNNERS: &[&str] = &[
         "bash",
         "electron",

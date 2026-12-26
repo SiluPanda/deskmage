@@ -2535,9 +2535,49 @@ async fn the_open_apps_are_those_with_a_window() {
     let screen = Arc::new(Screen::with(windows));
     let (ax, _server) = backend_on(&desk.shared(), None, Some(screen));
     assert_eq!(ax.apps().await.unwrap(), ["Notes", "Mail", "Calculator"]);
-    // On Wayland, those that show a window on the accessibility bus.
-    let (ax, _server) = backend(&desktop(), None);
+    // On Wayland, those that show a window on the accessibility bus. Ubuntu's
+    // icons on the desktop are one of `gjs`, and no app.
+    let desk = desktop();
+    {
+        let mut d = desk.lock().unwrap();
+        d.app(CALCULATOR, CALCULATOR_PID, "gjs");
+        let icons = Node::new(role::FRAME, "Desktop Icons 1").at(0, 0, 1440, 900);
+        d.add(CALCULATOR, &p(1), ROOT_PATH, icons);
+    }
+    let (ax, _server) = backend(&desk, None);
     assert_eq!(ax.apps().await.unwrap(), ["Login Demo", "Terminal"]);
+}
+
+/// GTK 4 says of a banner that is folded away that it is showing, and what it
+/// would say. Elsewhere such a box may hold what sticks out of it.
+#[tokio::test]
+async fn what_is_folded_away_is_left_out() {
+    const SAYS: &str = "This event is in a read-only calendar.";
+    for (gtk4, there) in [(true, false), (false, true)] {
+        let desk = desktop();
+        {
+            let mut d = desk.lock().unwrap();
+            d.app(CALCULATOR, CALCULATOR_PID, "Calendar");
+            if gtk4 {
+                d.gtk4.push(CALCULATOR.into());
+            }
+            let window = Node::new(role::FRAME, "New Event").at(0, 0, 360, 400);
+            d.add(CALCULATOR, &p(1), ROOT_PATH, window);
+            let banner = Node::new(role::PANEL, SAYS).at(0, 40, 360, 0);
+            d.add(CALCULATOR, &p(2), &p(1), banner);
+            let title = Node::new(role::ENTRY, "Title").at(20, 60, 200, 24);
+            d.add(CALCULATOR, &p(3), &p(1), title);
+        }
+        let (ax, _server) = backend(&desk, None);
+        let scope = ObserveScope {
+            pid: Some(CALCULATOR_PID as i32),
+            ..visible()
+        };
+        let s = &ax.snapshot(&scope).await.unwrap()[0];
+        let has = |label| s.elements.iter().any(|e| e.label == label);
+        assert!(has("Title"), "{gtk4}");
+        assert_eq!(has(SAYS), there, "{gtk4}");
+    }
 }
 
 /// GTK says of a calendar's next year that it is on the screen. It is
