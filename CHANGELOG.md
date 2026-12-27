@@ -48,6 +48,9 @@ Ubuntu 26.04, and for the right day and time in a calendar.
   and did nothing, until you removed Deskmage from the list by hand.
 - The installer puts the app in `/Applications`, where macOS 27.3 looks for it, and no longer in
   `~/Applications`. It takes away the older copy there.
+- **TextEdit no longer stands still when Deskmage saves.** On macOS 26 and 27 it often did, for good,
+  if a text was changed and saved right after, and the change was lost. A person is never that fast.
+  Now Deskmage lets the app be done with the change first.
 - Commands are typed into Terminal. Before, Deskmage could put the text in without the keyboard:
   Terminal said that it had taken it, and nothing was there.
 - **A changed word leaves the rest of a formatted text as it is.** Before, everything in it took the
@@ -86,6 +89,10 @@ Ubuntu 26.04, and for the right day and time in a calendar.
   (Electron). Before, it could be lost there, while the step said that it was done.
 - On a Mac, an address typed into the address bar of Chrome or Edge opens. Before, it stood there, and
   Return did nothing.
+- On a Mac, a web page opens in Chrome or Edge if that is in front. Before, it always went to the
+  default browser.
+- On a Mac, Deskmage waits until Firefox has taken a text before it goes on to the next field. On a
+  busy page, that text could go into the field before.
 - On Linux, Firefox keeps all of a text. Before, the second of two lines could be lost, while the step
   said that it was done.
 - **On Linux, Deskmage reads the words of a page in Firefox,** and what its fields hold. Before, it saw

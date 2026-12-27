@@ -1130,20 +1130,32 @@ private func awaits(_ pid: pid_t, within: DispatchTimeInterval, _ done: () -> Bo
 /// can be busy with what the focus brought about.
 private let textChangesWithin = DispatchTimeInterval.seconds(1)
 
+/// Firefox says at once that it took a text. In its own time the cursor comes
+/// into the field, then what was there, `was`, is another text, and then the
+/// cursor is behind the new one, at `end`. Whatever comes next, a text or a
+/// key, needs all of that: else it goes where the cursor was, and what this
+/// one did is taken for its own doing. Returns whether the text has come.
+private func hasCome(_ el: AXUIElement, pid: pid_t, _ was: String, end: Int, same: Bool = false) -> Bool {
+    func isBehind() -> Bool {
+        let at = asRange(copyAttr(el, "AXSelectedTextRange"))
+        return at?.location == end && at?.length == 0
+    }
+    // One in place of its like does not show.
+    if same { return awaits(pid, within: textChangesWithin, isBehind) }
+    guard awaits(pid, within: textChangesWithin, { asString(copyAttr(el, "AXValue")) != was }) else { return false }
+    _ = awaits(pid, within: fieldWait, isBehind)
+    return true
+}
+
 private func setText(_ el: AXUIElement, pid: pid_t, _ text: String) -> Int32 {
-    func value() -> String? { asString(copyAttr(el, "AXValue")) }
     let gecko = isGecko(pid)
     let area = !gecko && asString(copyAttr(el, "AXRole")) == "AXTextArea"
-    let was = gecko || area ? value() : nil
+    let was = gecko || area ? asString(copyAttr(el, "AXValue")) : nil
     // That Firefox does it again would not show.
     if was == text { return 0 }
     if area, let was, rewrite(el, pid: pid, was, as: text) { return 0 }
     let err = AXUIElementSetAttributeValue(el, "AXValue" as CFString, text as CFString)
-    if err == .success, gecko, was != nil {
-        // Until then, it would take the text that was there for the one that
-        // is, and so would whoever looks.
-        _ = awaits(pid, within: textChangesWithin) { value() != was }
-    }
+    if err == .success, gecko, let was { _ = hasCome(el, pid: pid, was, end: text.utf16.count) }
     return err.rawValue
 }
 
@@ -1290,9 +1302,15 @@ private func written(_ el: AXUIElement) -> [Int]? {
 /// after all, and the caller has it typed.
 private func insert(_ el: AXUIElement, pid: pid_t, _ text: String) -> Int32 {
     let was = written(el)
+    let its = isGecko(pid) ? copyMany(el, ["AXValue", "AXSelectedText"]).0 : nil
     let err = AXUIElementSetAttributeValue(el, "AXSelectedText" as CFString, text as CFString)
-    guard err == .success, !text.isEmpty, was != nil else { return err.rawValue }
-    let taken = awaits(pid, within: isGecko(pid) ? textChangesWithin : fieldWait) { written(el) != was }
+    guard err == .success, !text.isEmpty, let was else { return err.rawValue }
+    if let its, let value = asString(its[0]) {
+        let end = max(was[1], 0) + text.utf16.count
+        if hasCome(el, pid: pid, value, end: end, same: asString(its[1]) == text) { return 0 }
+    }
+    // (An editor in a page may have it further inside: there the cursor tells.)
+    let taken = awaits(pid, within: fieldWait) { written(el) != was }
     return taken ? 0 : AXError.attributeUnsupported.rawValue
 }
 
