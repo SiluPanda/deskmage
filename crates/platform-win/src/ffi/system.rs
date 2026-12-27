@@ -11,6 +11,7 @@ use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid, TOKEN_ELEVATION,
     TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevation, TokenIntegrityLevel,
 };
+use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
 };
@@ -23,10 +24,10 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+    EnumWindows, FindWindowExW, GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
 };
-use windows::core::{HSTRING, PCWSTR, PWSTR};
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 /// Make this process per-monitor DPI aware (v2), once: every coordinate
 /// Windows gives it is then in physical pixels. A process whose manifest
@@ -64,6 +65,73 @@ pub fn window_pid(hwnd: HWND) -> Option<i32> {
     (pid != 0).then_some(pid as i32)
 }
 
+/// How many frames are looked at for the app in them.
+const MAX_FRAMES: usize = 64;
+
+/// The app that a frame shows. Windows' own calculator and settings, and
+/// other apps made for its Store, have no window of their own on the desktop:
+/// each is inside one of a process that has all of these. None: this is no
+/// such frame, or it is still empty.
+fn inside(frame: HWND) -> Option<i32> {
+    if frame.is_invalid() || class_name(frame) != "ApplicationFrameWindow" {
+        return None;
+    }
+    let mut pid = 0u32;
+    // SAFETY: plain queries on window handles (a stale one just fails); `pid`
+    // is a valid out pointer.
+    unsafe {
+        let shown =
+            FindWindowExW(Some(frame), None, w!("Windows.UI.Core.CoreWindow"), None).ok()?;
+        GetWindowThreadProcessId(shown, Some(&mut pid));
+    }
+    (pid != 0).then_some(pid as i32)
+}
+
+/// The process of the app that a window is of, or that it shows.
+pub fn app_of(window: HWND) -> Option<i32> {
+    inside(window).or_else(|| window_pid(window))
+}
+
+/// Of an app in a frame, or of the frames' own process: that one, which gets
+/// the keys, and the app. Where the latter is not said, it is the one in front.
+pub fn framed(pid: i32) -> Option<(i32, i32)> {
+    // SAFETY: a plain query.
+    let front = unsafe { GetForegroundWindow() };
+    if let (Some(host), Some(app)) = (window_pid(front), inside(front))
+        && (pid == host || pid == app)
+    {
+        return Some((host, app));
+    }
+    let mut last = None;
+    for _ in 0..MAX_FRAMES {
+        // SAFETY: a plain query; a window that is gone by now ends the search.
+        let next = unsafe { FindWindowExW(None, last, w!("ApplicationFrameWindow"), None) };
+        let frame = next.ok()?;
+        if inside(frame) == Some(pid) {
+            return Some((window_pid(frame)?, pid));
+        }
+        last = Some(frame);
+    }
+    None
+}
+
+/// The Application User Model ID of an app from the Store.
+pub fn app_id(pid: i32) -> Option<String> {
+    let mut id = [0u16; 512];
+    let mut len = id.len() as u32;
+    // SAFETY: the handle is opened for a limited query and closed on every
+    // path; the buffer's length is passed in and updated with the length
+    // written, its NUL included.
+    let told = unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32).ok()?;
+        let told = GetApplicationUserModelId(h, &mut len, Some(PWSTR(id.as_mut_ptr())));
+        let _ = CloseHandle(h);
+        told
+    };
+    let long = (len as usize).saturating_sub(1).min(id.len());
+    told.is_ok().then(|| String::from_utf16_lossy(&id[..long]))
+}
+
 /// A window's class.
 pub fn class_name(hwnd: HWND) -> String {
     let mut class = [0u16; 64];
@@ -81,9 +149,14 @@ pub fn foreground_pid() -> Option<i32> {
 
 /// The foreground window's title.
 pub fn foreground_title() -> Option<String> {
+    // SAFETY: a plain query.
+    title(unsafe { GetForegroundWindow() })
+}
+
+/// A window's title.
+pub fn title(hwnd: HWND) -> Option<String> {
     // SAFETY: plain queries; the buffer is as long as the length asked.
     unsafe {
-        let hwnd = GetForegroundWindow();
         let n = GetWindowTextLengthW(hwnd);
         if n <= 0 {
             return None;
@@ -200,9 +273,11 @@ fn token_integrity(process: HANDLE) -> Option<u32> {
 }
 
 /// An app's context: its executable's name is its identity (what the
-/// firewall's app lists name), and the name without `.exe` its name.
+/// firewall's app lists name), and the name without `.exe` its name. The
+/// process is the one that gets the keys ([`framed`]).
 pub fn app_context(pid: i32, window_title: Option<String>) -> AppContext {
-    let exe = process_exe(pid);
+    let (pid, app) = framed(pid).unwrap_or((pid, pid));
+    let exe = process_exe(app);
     let name = exe
         .as_deref()
         .map(|e| {

@@ -3,20 +3,25 @@
 
 #![allow(unsafe_code)]
 
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
 use deskmage_core::platform::{PlatformError, PlatformResult};
 use deskmage_core::snapshot::AppContext;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Threading::{
     GetCurrentThreadId, GetProcessId, WaitForInputIdle, WaitForSingleObject,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Shell::{
+    BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT,
     SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
-    ShellExecuteExW,
+    SHGetKnownFolderItem, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetForegroundWindow, GetMessageW, KillTimer, MSG,
-    PostThreadMessageW, SW_SHOWNORMAL, SetTimer, WINEVENT_OUTOFCONTEXT, WM_APP, WM_TIMER,
+    PostThreadMessageW, SW_SHOWNORMAL, SetTimer, WINEVENT_OUTOFCONTEXT, WM_APP,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -31,7 +36,14 @@ const SETTLE_MS: u32 = 10_000;
 /// front, ms. It takes a fraction of a second, or it was in front before.
 const FRONT_MS: u32 = 3_000;
 
-/// Open an app by name: its Start menu shortcut, or what Windows finds by
+/// How often the window in front is looked at, ms, while nothing says that it
+/// is another one: an app from the Store is not in its frame at once.
+const LOOK_MS: u32 = 100;
+
+/// How many of the shell's apps are asked for their names.
+const MAX_APPS: usize = 5_000;
+
+/// Open an app by name: as the Start menu does, or what Windows finds by
 /// that name.
 pub async fn open_app(name: String) -> PlatformResult<AppContext> {
     on_shell_thread(move || launch_app(&name)).await
@@ -39,15 +51,79 @@ pub async fn open_app(name: String) -> PlatformResult<AppContext> {
 
 /// The names of the apps in the Start menu.
 pub async fn installed() -> PlatformResult<Vec<String>> {
-    on_shell_thread(|| Ok(apps::names(&start_menu()))).await
+    on_shell_thread(|| Ok(apps::names(&[start_menu(), store_apps()].concat()))).await
 }
 
 /// Every shortcut in the Start menu, by name.
-fn start_menu() -> Vec<(String, std::path::PathBuf)> {
+fn start_menu() -> Vec<(String, PathBuf)> {
     apps::shortcuts(&apps::start_menu_dirs(
         std::env::var_os("APPDATA").map(Into::into),
         std::env::var_os("ProgramData").map(Into::into),
     ))
+}
+
+/// The apps from the Store, by name; none if the shell does not tell them.
+fn store_apps() -> Vec<(String, PathBuf)> {
+    let text = |item: &IShellItem, kind: SIGDN| -> Option<String> {
+        // SAFETY: a call on a live object; its answer is a text with a NUL at
+        // its end that this caller frees, once, after it was copied.
+        unsafe {
+            let told = item.GetDisplayName(kind).ok()?;
+            let text = told.to_string().ok();
+            CoTaskMemFree(Some(told.0 as *const core::ffi::c_void));
+            text
+        }
+    };
+    let mut out = Vec::new();
+    // SAFETY: calls on live objects of this thread, which is an apartment as
+    // the shell wants; `next` has room for the one item asked for.
+    unsafe {
+        let folder: Result<IShellItem, _> =
+            SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None);
+        let Ok(items) =
+            folder.and_then(|f| f.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems))
+        else {
+            return out;
+        };
+        for _ in 0..MAX_APPS {
+            let mut next = [None];
+            let told = items.Next(&mut next, None);
+            let (Ok(()), [Some(item)]) = (told, &next) else {
+                break;
+            };
+            let name = text(item, SIGDN_NORMALDISPLAY);
+            let id = text(item, SIGDN_PARENTRELATIVEPARSING);
+            out.extend(name.zip(id).and_then(|(n, id)| apps::store_app(&n, &id)));
+        }
+    }
+    out
+}
+
+/// What the shell opens for the app that `name` means. The apps from the Store
+/// are only asked for where no shortcut has just that name.
+fn target_of(name: &str) -> String {
+    let path = |p: &Path| p.to_string_lossy().into_owned();
+    let mut all = start_menu();
+    if let Some(link) = apps::named(name, &all) {
+        return path(link);
+    }
+    let store = store_apps();
+    if let Some(app) = apps::named(name, &store) {
+        // Notepad is from the Store too. Started by its old name, Windows
+        // says which process it is.
+        return match is_a_system_program(name) {
+            true => name.trim().into(),
+            false => path(app),
+        };
+    }
+    all.extend(store);
+    apps::best_shortcut(name, &all).map_or_else(|| name.into(), path)
+}
+
+/// Is there a program of this name in Windows' own folder?
+fn is_a_system_program(name: &str) -> bool {
+    let folder = std::env::var_os("SystemRoot").map(|r| Path::new(&r).join("System32"));
+    folder.is_some_and(|f| f.join(format!("{}.exe", name.trim())).is_file())
 }
 
 /// Open a web page in the default browser.
@@ -90,9 +166,7 @@ fn launch_app(name: &str) -> PlatformResult<AppContext> {
             "{name:?} is not an app's name: deskmage opens apps by name only"
         )));
     }
-    let target = apps::best_shortcut(name, &start_menu())
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| name.to_string());
+    let target = target_of(name);
     // SAFETY: a plain query.
     let before = unsafe { GetForegroundWindow() };
     let launched = shell_execute(&target).map_err(|e| match e {
@@ -110,22 +184,57 @@ fn launch_app(name: &str) -> PlatformResult<AppContext> {
             (!ended && pid != 0).then_some(pid)
         }
     });
+    let no_window = || PlatformError::Backend(format!("{name:?} opened no window"));
+    if let Some(id) = apps::store_id(&target) {
+        let window = store_window(id, before).ok_or_else(no_window)?;
+        let pid = system::window_pid(window).ok_or_else(no_window)?;
+        return Ok(system::app_context(pid, system::title(window)));
+    }
     // A single-instance app hands over to its copy already running and the
     // launched process ends: the app is then whatever comes forward.
     let pid = pid
         .filter(|p| system::has_visible_window(*p))
         .or_else(|| comes_to_front(before))
         .or_else(system::foreground_pid)
-        .ok_or_else(|| PlatformError::Backend(format!("{name:?} opened no window")))?;
+        .ok_or_else(no_window)?;
     let title = (system::foreground_pid() == Some(pid))
         .then(system::foreground_title)
         .flatten();
     Ok(system::app_context(pid, title))
 }
 
-/// The app whose window comes to the front in place of `before`: Windows
-/// says when that changes. None when it does not in [`FRONT_MS`].
+/// Is this another window than the one that was in front `before`, and none of
+/// the desktop's own?
+fn is_new(window: HWND, before: HWND) -> bool {
+    window != before && !uia::is_the_shells(&system::class_name(window))
+}
+
+/// The app whose window comes to the front in place of `before`. None when
+/// none does in [`FRONT_MS`].
 fn comes_to_front(before: HWND) -> Option<i32> {
+    front_window(FRONT_MS, |w| is_new(w, before)).and_then(system::window_pid)
+}
+
+/// The window of the app from the Store with this `id`, once it is in front:
+/// the shell says nothing of the process it starts. An app that had the window
+/// in front `before` may bring another one, or keep that. A web page that is
+/// an app of its own has a browser's window: after [`FRONT_MS`], any new one is
+/// taken for the app's.
+fn store_window(id: &str, before: HWND) -> Option<HWND> {
+    let its = |w: HWND| {
+        let app = system::app_of(w).and_then(system::app_id);
+        app.is_some_and(|app| app.eq_ignore_ascii_case(id))
+    };
+    let had_it = its(before);
+    front_window(FRONT_MS, |w| w != before && its(w)).or_else(|| match had_it {
+        true => front_window(0, |w| w == before || is_new(w, before)),
+        false => front_window(SETTLE_MS, |w| is_new(w, before)),
+    })
+}
+
+/// The window in front, once it is one that `is` true of: Windows says when it
+/// is another one. None when there is none such in `ms`.
+fn front_window(ms: u32, is: impl Fn(HWND) -> bool) -> Option<HWND> {
     unsafe extern "system" fn changed(
         _: HWINEVENTHOOK,
         _: u32,
@@ -139,6 +248,7 @@ fn comes_to_front(before: HWND) -> Option<i32> {
         // while it waited for messages.
         let _ = unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_APP, WPARAM(0), LPARAM(0)) };
     }
+    let until = Instant::now() + Duration::from_millis(ms.into());
     // SAFETY: the hook and the timer belong to this thread, whose messages
     // are read here, and both are gone before this returns; `msg` is valid
     // for the calls that fill and read it; the rest are plain queries.
@@ -152,21 +262,15 @@ fn comes_to_front(before: HWND) -> Option<i32> {
             0,
             WINEVENT_OUTOFCONTEXT,
         );
-        let timer = SetTimer(None, 0, FRONT_MS, None);
+        let timer = SetTimer(None, 0, LOOK_MS, None);
         let mut msg = MSG::default();
         // Without a timer nothing would end the wait.
         let found = loop {
             let front = GetForegroundWindow();
-            if front != before
-                && !front.is_invalid()
-                && !uia::is_the_shells(&system::class_name(front))
-            {
-                break system::window_pid(front);
+            if !front.is_invalid() && is(front) {
+                break Some(front);
             }
-            if timer == 0
-                || GetMessageW(&mut msg, None, 0, 0).0 <= 0
-                || (msg.message == WM_TIMER && msg.wParam.0 == timer)
-            {
+            if timer == 0 || Instant::now() >= until || GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
                 break None;
             }
             DispatchMessageW(&msg);

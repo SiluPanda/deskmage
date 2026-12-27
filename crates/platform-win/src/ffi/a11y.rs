@@ -129,6 +129,11 @@ fn ids(el: &IUIAutomationElement) -> (Option<u64>, Option<i32>, isize) {
     }
 }
 
+/// The window with a handle as UI Automation tells it.
+fn window(handle: isize) -> HWND {
+    HWND(handle as *mut c_void)
+}
+
 fn read_cached(el: &IUIAutomationElement) -> Node {
     let (identity, pid, _) = ids(el);
     // SAFETY: as in `ids`: cached getters, whose BSTRs and VARIANTs own
@@ -609,13 +614,16 @@ impl Uia {
     }
 
     /// The top-level windows of `pid`, `cache` applied to each; the
-    /// foreground window first.
+    /// foreground window first. Of the frames that show apps, only those with
+    /// this one ([`system::framed`]).
     fn windows_of(
         &self,
         pid: i32,
         cache: &IUIAutomationCacheRequest,
     ) -> PlatformResult<Vec<IUIAutomationElement>> {
         let e = err("the app's windows");
+        let app = system::framed(pid);
+        let pid = app.map_or(pid, |(host, _)| host);
         // SAFETY: calls on live UI Automation objects of this thread.
         unsafe {
             let root = self.auto.GetRootElement().map_err(&e)?;
@@ -629,6 +637,9 @@ impl Uia {
             let n = arr.Length().map_err(&e)?;
             let mut windows: Vec<IUIAutomationElement> =
                 (0..n).filter_map(|i| arr.GetElement(i).ok()).collect();
+            if let Some((_, app)) = app {
+                windows.retain(|w| system::app_of(window(ids(w).2)) == Some(app));
+            }
             let fg = GetForegroundWindow().0 as isize;
             windows.sort_by_key(|w| ids(w).2 != fg);
             Ok(windows)
@@ -1201,7 +1212,8 @@ impl Uia {
                     out.push(n.frame);
                     continue;
                 }
-                let exe = system::process_exe(n.pid).unwrap_or_default();
+                let app = system::app_of(window(ids(&w).2)).unwrap_or(n.pid);
+                let exe = system::process_exe(app).unwrap_or_default();
                 let stem = exe
                     .strip_suffix(".exe")
                     .or(exe.strip_suffix(".EXE"))
@@ -1342,6 +1354,7 @@ impl Uia {
 
     /// Watch `pid`'s windows for subscription `sub` (it now has focus).
     fn follow(&mut self, sub: u64, pid: i32) {
+        let pid = system::framed(pid).map_or(pid, |(_, app)| app);
         let Some(i) = self.subs.iter().position(|s| s.id == sub) else {
             return;
         };

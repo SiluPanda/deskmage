@@ -2,8 +2,9 @@
 //! to the shell, and which Start menu shortcut a name means.
 //!
 //! An app is opened by name only: what the Start menu calls it ("Slack",
-//! "Word"), or what Windows finds on its own (`notepad`, `calc`). A path,
-//! a URL or a command line is refused, so `open_app` never runs a file.
+//! "Word", "Calculator"), or what Windows finds on its own (`notepad`,
+//! `calc`). A path, a URL or a command line is refused, so `open_app` never
+//! runs a file.
 
 use std::path::{Path, PathBuf};
 
@@ -55,7 +56,7 @@ pub fn shortcuts(dirs: &[PathBuf]) -> Vec<(String, PathBuf)> {
                 .extension()
                 .is_some_and(|x| x.eq_ignore_ascii_case("lnk"));
             if let (true, Some(stem)) = (is_link, path.file_stem().and_then(|s| s.to_str()))
-                && !stem.to_lowercase().contains("uninstall")
+                && !is_an_uninstaller(stem)
             {
                 out.push((stem.to_string(), path.clone()));
             }
@@ -68,12 +69,41 @@ pub fn shortcuts(dirs: &[PathBuf]) -> Vec<(String, PathBuf)> {
     out
 }
 
-/// The names of the apps with a shortcut, in alphabetical order.
+fn is_an_uninstaller(name: &str) -> bool {
+    name.to_lowercase().contains("uninstall")
+}
+
+/// The shell's folder of all apps. The Start menu's folders have no shortcut
+/// for those from the Store, which are Windows' own calculator and settings,
+/// too.
+const APPS_FOLDER: &str = r"shell:AppsFolder\";
+
+/// An app from the Store, as that folder has it: its name, and what opens it.
+/// `id` is its Application User Model ID. What else is in there has none with
+/// a "!", but a shortcut.
+pub fn store_app(name: &str, id: &str) -> Option<(String, PathBuf)> {
+    let is = id.contains('!') && !is_an_uninstaller(name);
+    is.then(|| (name.into(), format!("{APPS_FOLDER}{id}").into()))
+}
+
+/// The id of the app from the Store that `target` opens, if it does.
+pub fn store_id(target: &str) -> Option<&str> {
+    target.strip_prefix(APPS_FOLDER)
+}
+
+/// The names of the apps in the Start menu, in alphabetical order.
 pub fn names(shortcuts: &[(String, PathBuf)]) -> Vec<String> {
     let mut out: Vec<String> = shortcuts.iter().map(|(stem, _)| stem.clone()).collect();
     out.sort_by_key(|n| n.to_lowercase());
     out.dedup();
     out
+}
+
+/// The app that is called `name` and nothing more, in any case.
+pub fn named<'a>(name: &str, apps: &'a [(String, PathBuf)]) -> Option<&'a Path> {
+    let want = name.trim().to_lowercase();
+    let its = |(n, _): &&(String, PathBuf)| n.to_lowercase() == want;
+    apps.iter().find(its).map(|(_, p)| p.as_path())
 }
 
 /// The shortcut `name` means: one named exactly that (any case), else the
@@ -174,6 +204,28 @@ mod tests {
         assert_eq!(best_shortcut(" ", &all), None);
         let exact = s(&["Microsoft Word", "Word"]);
         assert_eq!(best_shortcut("word", &exact), Some(Path::new("Word.lnk")));
+    }
+
+    #[test]
+    fn apps_from_the_store_are_known_by_their_ids() {
+        let calculator = "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App";
+        let (name, target) = store_app("Calculator", calculator).unwrap();
+        assert_eq!(name, "Calculator");
+        let target = target.to_str().unwrap();
+        assert_eq!(store_id(target), Some(calculator));
+        assert_eq!(store_id(r"C:\Programs\Slack.lnk"), None);
+        // The folder has these as well, and they have a shortcut.
+        assert_eq!(store_app("Google Chrome", "Chrome"), None);
+        assert_eq!(store_app("Uninstall Chess", "Some.Chess_8wek!App"), None);
+
+        let link = |n: &str| (n.to_string(), PathBuf::from(format!("{n}.lnk")));
+        let mut all = vec![link("WSL Settings"), link("Notepad++")];
+        assert_eq!(named("Settings", &all), None);
+        assert_eq!(named("notepad", &all), None);
+        let settings = "windows.immersivecontrolpanel_cw5n1h2txyewy!settings";
+        all.extend(store_app("Settings", settings));
+        let found = named(" settings", &all).unwrap();
+        assert_eq!(store_id(found.to_str().unwrap()), Some(settings));
     }
 
     #[test]
