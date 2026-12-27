@@ -155,6 +155,34 @@ async fn focus_set_value_and_insert_text_edit_the_real_field() {
     assert_eq!(focused.app.pid, Some(f.pid));
 }
 
+/// A new value looks the same all over, and what was bold would be gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_keeps_its_looks_where_it_stays_the_same() {
+    if skip_desktop_test() {
+        return;
+    }
+    let mut f = Fixture::launch(0.0, 30.0, &["--no-banner", "--text"]).unwrap();
+    let ax = MacAccessibility::scoped_to(f.pid);
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let notes = find(s, "Notes", Role::TextArea);
+    let mut text = notes.value.clone().unwrap();
+    for (from, to, bold) in [
+        ("socks", "sandals", "bold Packing|red"),
+        ("hat.", "hat.\nAnd 🧦 for Zoë.", "bold Packing|red"),
+        ("red ", "", "bold Packing"),
+    ] {
+        text = text.replace(from, to);
+        ax.perform(notes.handle, ElementOp::SetValue(text.clone()))
+            .await
+            .unwrap();
+        let live = ax.read_live(notes.handle).await.unwrap();
+        assert_eq!(live.value, Some(text.clone()));
+        f.send("bold");
+        let now = f.expect(|l| l.starts_with("bold"), WAIT).unwrap();
+        assert_eq!(now.trim_end(), bold, "{from} -> {to}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_default_button_is_told_wherever_the_focus_is() {
     if skip_desktop_test() {

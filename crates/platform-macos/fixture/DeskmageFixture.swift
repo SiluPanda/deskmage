@@ -29,15 +29,16 @@
 // dialog of the window, all of which is the button "Keep"), `close-menu`,
 // `activate`, `close-row`, `ping` (→ `pong`), and `dump`
 // (→ `state name=… password_len=… status=… rows=… volume=… sync=…
-// selected=…`, read from the controls themselves). The app exits when stdin
-// closes, so a crashed test never leaves a fixture behind.
+// selected=…`, read from the controls themselves), and `bold` (→ `bold
+// Packing|red`, what is bold in the text). The app exits when stdin closes, so
+// a crashed test never leaves a fixture behind.
 //
 // Options: --x <pt> --y <pt> (top-left of the window), --no-banner,
 // --regular (Dock icon; default is an accessory app that never takes focus),
 // --crowd <n> (a strip with n bare accessibility elements, after every
 // other control, so a depth-first walk reaches them first), --page (a web
 // page that says it is https://fixture.example/inbox; nothing is loaded
-// from the network).
+// from the network), --text (a text, "Notes", with bold words in it).
 
 import AppKit
 import QuartzCore
@@ -74,6 +75,7 @@ struct Options {
     var regular = false
     var crowd = 0
     var page = false
+    var text = false
 
     init(_ args: [String]) {
         var it = args.dropFirst().makeIterator()
@@ -85,6 +87,7 @@ struct Options {
             case "--regular": regular = true
             case "--crowd": crowd = max(0, Int(it.next() ?? "") ?? 0)
             case "--page": page = true
+            case "--text": text = true
             default: break
             }
         }
@@ -130,6 +133,7 @@ final class Fixture: NSObject, NSApplicationDelegate, NSTableViewDataSource, NST
     let table = NSTableView()
     let volume = NSSlider(value: 20, minValue: 0, maxValue: 200, target: nil, action: nil)
     let sync = NSButton(checkboxWithTitle: "Sync", target: nil, action: nil)
+    let notes = NSTextView(frame: NSRect(x: 380, y: 90, width: 120, height: 80))
     let banner = NSView()
     let stripe = CALayer()
     var rows = ["Groceries", "Trip ideas", "Q4 deck"]
@@ -247,6 +251,19 @@ final class Fixture: NSObject, NSApplicationDelegate, NSTableViewDataSource, NST
                     "input", e => webkit.messageHandlers.heard.postMessage(e.target.value))
                 </script>
                 """, baseURL: URL(string: "https://fixture.example/inbox"))
+        }
+
+        if opts.text {
+            let plain = NSFont.systemFont(ofSize: 11)
+            let text = NSMutableAttributedString(
+                string: "Packing for the lake: passport, socks and a red hat.", attributes: [.font: plain])
+            for word in ["Packing", "red"] {
+                let range = (text.string as NSString).range(of: word)
+                text.addAttribute(.font, value: NSFont.boldSystemFont(ofSize: 11), range: range)
+            }
+            notes.textStorage?.setAttributedString(text)
+            notes.setAccessibilityLabel("Notes")
+            root.addSubview(notes)
         }
 
         monitors.append(
@@ -496,6 +513,14 @@ final class Fixture: NSObject, NSApplicationDelegate, NSTableViewDataSource, NST
             NSApp.activate()
             window.makeKeyAndOrderFront(nil)
             emit("event activated")
+        case "bold":
+            guard let text = notes.textStorage else { return }
+            var words: [String] = []
+            text.enumerateAttribute(.font, in: NSRange(location: 0, length: text.length)) { font, range, _ in
+                guard (font as? NSFont)?.fontDescriptor.symbolicTraits.contains(.bold) == true else { return }
+                words.append((text.string as NSString).substring(with: range))
+            }
+            emit("bold \(words.joined(separator: "|"))")
         case "ping":
             emit("pong")
         case "dump":

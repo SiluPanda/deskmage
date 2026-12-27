@@ -449,10 +449,20 @@ private func isGecko(_ pid: pid_t) -> Bool {
     return FileManager.default.fileExists(atPath: app.appendingPathComponent("Contents/MacOS/XUL").path)
 }
 
+/// Which of the apps that were asked about are built on Chromium.
+private let chromiumApps = Locked<[URL: Bool]>([:])
+
 /// Is the app built on Chromium (a browser, an Electron app)? Such an app
 /// brings a "… Helper (Renderer)" along.
 private func isChromium(_ pid: pid_t) -> Bool {
     guard let app = appBundle(pid) else { return false }
+    if let known = chromiumApps.with({ $0[app] }) { return known }
+    let has = hasChromium(app)
+    chromiumApps.with { $0[app] = has }
+    return has
+}
+
+private func hasChromium(_ app: URL) -> Bool {
     let frameworks = app.appendingPathComponent("Contents/Frameworks")
     func items(_ dir: URL) -> [String] {
         (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
@@ -776,8 +786,11 @@ private func writeLive(
     }
     w.field("parent_label", parentLabel)
     let shows = showsPages(pid)
-    let page = shows || textRoles.contains(info.role) ? webArea(around: element) : nil
-    if page != nil, !isGecko(pid) { w.field("by_keys", true) }
+    let field = textRoles.contains(info.role)
+    let page = shows || field ? webArea(around: element) : nil
+    // Chrome's address bar shows a text that is put in, and Return does
+    // nothing then: it looks up only what is typed.
+    if page != nil ? !isGecko(pid) : field && isChromium(pid) { w.field("by_keys", true) }
     writeApp(&w, pid: pid, windowTitle: false, page: shows ? page.flatMap(pageAddress) : nil)
     w.endObject()
 }
@@ -1084,12 +1097,120 @@ private func fillIn(_ handle: UInt64, _ entry: HandleEntry, _ text: String) -> I
     {
         return AXError.invalidUIElement.rawValue
     }
-    return setValue(lookup(handle)?.element ?? entry.element, text)
+    return setValue(lookup(handle)?.element ?? entry.element, pid: entry.pid, text)
 }
 
-private func setValue(_ el: AXUIElement, _ text: String) -> Int32 {
+/// Returns once `done`, or after `within`: whether it is.
+private func awaits(_ pid: pid_t, within: DispatchTimeInterval, _ done: () -> Bool) -> Bool {
+    let deadline = DispatchTime.now() + within
+    var changes: Changes?
+    while !done() {
+        guard DispatchTime.now() < deadline else { return false }
+        if changes == nil { changes = Changes(in: pid) }
+        changes?.wait(until: min(deadline, .now() + fieldLook))
+    }
+    return true
+}
+
+/// How long Firefox may take to do to a text what it said it did: its page
+/// can be busy with what the focus brought about.
+private let textChangesWithin = DispatchTimeInterval.seconds(1)
+
+private func setText(_ el: AXUIElement, pid: pid_t, _ text: String) -> Int32 {
+    func value() -> String? { asString(copyAttr(el, "AXValue")) }
+    let gecko = isGecko(pid)
+    let area = !gecko && asString(copyAttr(el, "AXRole")) == "AXTextArea"
+    let was = gecko || area ? value() : nil
+    // That Firefox does it again would not show.
+    if was == text { return 0 }
+    if area, let was, rewrite(el, pid: pid, was, as: text) { return 0 }
+    let err = AXUIElementSetAttributeValue(el, "AXValue" as CFString, text as CFString)
+    if err == .success, gecko, was != nil {
+        // Until then, it would take the text that was there for the one that
+        // is, and so would whoever looks.
+        _ = awaits(pid, within: textChangesWithin) { value() != was }
+    }
+    return err.rawValue
+}
+
+/// Make `text` of what is in a text area by changing only what differs: a new
+/// value looks the same all over, and what was bold, a link or a picture in it
+/// would be gone. False: it is not so now, and the value has to be set.
+private func rewrite(_ el: AXUIElement, pid: pid_t, _ was: String, as text: String) -> Bool {
+    guard !was.isEmpty, settable(el, "AXSelectedTextRange"), settable(el, "AXSelectedText") else { return false }
+    func select(_ range: NSRange) -> Bool {
+        var range = CFRange(location: range.location, length: range.length)
+        guard let chosen = AXValueCreate(.cfRange, &range) else { return false }
+        return AXUIElementSetAttributeValue(el, "AXSelectedTextRange" as CFString, chosen) == .success
+    }
+    for change in changes(from: was as NSString, to: text as NSString) {
+        guard select(change.range),
+            AXUIElementSetAttributeValue(el, "AXSelectedText" as CFString, change.text as CFString) == .success
+        else { return false }
+    }
+    guard awaits(pid, within: textChangesWithin, { asString(copyAttr(el, "AXValue")) == text }) else { return false }
+    // Where the cursor is after a new value.
+    _ = select(NSRange(location: (text as NSString).length, length: 0))
+    return true
+}
+
+/// What to put in place of which part of `old` to get `new`. The last one
+/// comes first, so that it moves none of the others. A line that is as it was
+/// stays, if there are as many lines as before.
+private func changes(from old: NSString, to new: NSString) -> [(range: NSRange, text: String)] {
+    let (were, are) = (old.components(separatedBy: "\n"), new.components(separatedBy: "\n"))
+    guard were.count == are.count else {
+        return difference(old, new, at: 0).map { [$0] } ?? []
+    }
+    var found: [(range: NSRange, text: String)] = []
+    var at = 0
+    for (was, now) in zip(were, are) {
+        if was != now, let change = difference(was as NSString, now as NSString, at: at) { found.append(change) }
+        at += (was as NSString).length + 1
+    }
+    return found.reversed()
+}
+
+/// The part of `old`, which starts at `at`, that is another one in `new`.
+/// Nothing is taken apart that is one character for a reader.
+private func difference(_ old: NSString, _ new: NSString, at: Int) -> (range: NSRange, text: String)? {
+    func whole(_ s: NSString, _ i: Int) -> NSRange {
+        i < s.length ? s.rangeOfComposedCharacterSequence(at: i) : NSRange(location: i, length: 0)
+    }
+    let most = min(old.length, new.length)
+    var start = 0
+    while start < most, old.character(at: start) == new.character(at: start) { start += 1 }
+    if start == most, old.length == new.length { return nil }
+    start = min(whole(old, start).location, whole(new, start).location)
+    var end = 0
+    while end < most - start, old.character(at: old.length - 1 - end) == new.character(at: new.length - 1 - end) {
+        end += 1
+    }
+    for s in [old, new, old] {
+        let first = whole(s, s.length - end)
+        if first.location != s.length - end { end = s.length - NSMaxRange(first) }
+    }
+    let range = NSRange(location: start, length: old.length - start - end)
+    let text = new.substring(with: NSRange(location: start, length: new.length - start - end))
+    return (NSRange(location: at + range.location, length: range.length), text)
+}
+
+/// How much of `old` is replaced to get `new`, in UTF-16 units; -1 if that
+/// makes something else of it.
+@_cdecl("od_test_text_changes")
+public func od_test_text_changes(_ old: UnsafePointer<CChar>?, _ new: UnsafePointer<CChar>?) -> Int32 {
+    let (was, now) = (NSMutableString(string: odString(old)), odString(new))
+    var replaced = 0
+    for change in changes(from: was.copy() as? NSString ?? "", to: now as NSString) {
+        replaced += change.range.length
+        was.replaceCharacters(in: change.range, with: change.text)
+    }
+    return was as String == now ? Int32(replaced) : -1
+}
+
+private func setValue(_ el: AXUIElement, pid: pid_t, _ text: String) -> Int32 {
     guard let role = asString(copyAttr(el, "AXRole")), numberRoles.contains(role) else {
-        return AXUIElementSetAttributeValue(el, "AXValue" as CFString, text as CFString).rawValue
+        return setText(el, pid: pid, text)
     }
     guard let n = number(text, for: el) else { return noNumber }
     if !settable(el, "AXValue"), let now = copyAttr(el, "AXValue") as? NSNumber, n == 0 || n == 1 {
@@ -1117,14 +1238,8 @@ private func insert(_ el: AXUIElement, pid: pid_t, _ text: String) -> Int32 {
     let was = written(el)
     let err = AXUIElementSetAttributeValue(el, "AXSelectedText" as CFString, text as CFString)
     guard err == .success, !text.isEmpty, was != nil else { return err.rawValue }
-    let deadline = DispatchTime.now() + fieldWait
-    var changes: Changes?
-    while written(el) == was {
-        guard DispatchTime.now() < deadline else { return AXError.attributeUnsupported.rawValue }
-        if changes == nil { changes = Changes(in: pid) }
-        changes?.wait(until: min(deadline, .now() + fieldLook))
-    }
-    return 0
+    let taken = awaits(pid, within: isGecko(pid) ? textChangesWithin : fieldWait) { written(el) != was }
+    return taken ? 0 : AXError.attributeUnsupported.rawValue
 }
 
 /// Returns 0 on success, 1 when an action was delivered but not yet

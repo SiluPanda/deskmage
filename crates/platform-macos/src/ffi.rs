@@ -190,6 +190,7 @@ unsafe extern "C" {
     fn od_test_keychain_ui_guard() -> i32;
     fn od_test_capture_start_race() -> i32;
     fn od_test_secure_walk() -> i32;
+    fn od_test_text_changes(old: *const c_char, new: *const c_char) -> i32;
 }
 
 // ------------------------------------------------------------------ system
@@ -1528,6 +1529,39 @@ mod tests {
         ];
         for (bit, what) in expect {
             assert_eq!(bits & bit, bit, "{what} ({bits:#b})");
+        }
+    }
+
+    #[test]
+    fn of_a_text_only_what_differs_is_replaced() {
+        let replaced = |old: &str, new: &str| {
+            let (old, new) = (CString::new(old).unwrap(), CString::new(new).unwrap());
+            // SAFETY: both strings end with a NUL and outlive the call, which
+            // only reads them.
+            unsafe { od_test_text_changes(old.as_ptr(), new.as_ptr()) }
+        };
+        for (old, new, units) in [
+            ("hat\nsocks\nmap", "hat\nsandals\nmap", 3),
+            ("hat\nsocks\nmap", "hat\nmap", 6),
+            ("hat\nmap", "hat\nsocks\nmap", 0),
+            ("hat", "hat\nmap\n", 0),
+            ("same", "same", 0),
+            ("", "new", 0),
+            ("all of it", "", 9),
+            // Two places far apart: not what is between them.
+            (
+                "Ana came.\nWe ate.\nAna left.",
+                "Maria came.\nWe ate.\nMaria left.",
+                4,
+            ),
+            ("a a a", "a a", 2),
+            // One character for a reader, though several here.
+            ("ok 👩‍👩‍👧 ok", "ok 👩‍👩‍👦 ok", 8),
+            ("cafe\u{301}", "cafe\u{300}", 2),
+            ("🇳🇴🇸🇪", "🇳🇴🇩🇰", 4),
+            ("Straße 1", "Straße 12", 0),
+        ] {
+            assert_eq!(replaced(old, new), units, "{old:?} -> {new:?}");
         }
     }
 
