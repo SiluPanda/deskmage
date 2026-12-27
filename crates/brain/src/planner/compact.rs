@@ -49,8 +49,10 @@ use super::{
 };
 use crate::instant::{looks_like_url, to_url};
 use crate::task::days::{self, Day};
+use crate::task::hours::{self, When};
 use crate::task::place_among_files;
 
+mod event;
 mod month;
 use month::{Instead, Paging};
 
@@ -945,6 +947,9 @@ struct Translator {
     dates: Option<(Day, Vec<Day>)>,
     /// A page that is turned instead of the first of its days.
     turned: Option<Paging>,
+    /// The time of the event that was made, if it was not the model that set
+    /// it.
+    when: Option<When>,
 }
 
 impl Translator {
@@ -961,12 +966,17 @@ impl Translator {
             ended: false,
             dates: None,
             turned: None,
+            when: None,
         }
     }
 
     /// The days that are meant, if a day is pressed.
     fn on(self, dates: Option<(Day, Vec<Day>)>) -> Self {
         Translator { dates, ..self }
+    }
+
+    fn at(self, when: Option<When>) -> Self {
+        Translator { when, ..self }
     }
 
     /// Nothing more of the reply matters.
@@ -1143,7 +1153,11 @@ impl Translator {
             }
             Step::Done(d) => {
                 self.ended = true;
-                return prose("Done: ", &d);
+                // It may have read it on the screen.
+                let new = |w: &&When| !d.contains(&w.start.to_string());
+                let when = self.when.as_ref().filter(new);
+                let when = when.map(|w| format!(" {w}")).unwrap_or_default();
+                return prose("Done: ", &(d + &when));
             }
             Step::Ask(q) => {
                 self.ended = true;
@@ -1292,14 +1306,75 @@ pub struct CompactPlanner {
     inner: Arc<dyn Planner>,
     /// The page that the last steps turn, and for which request.
     turning: Arc<Mutex<Option<(String, Paging)>>>,
+    timing: Mutex<Option<Timing>>,
 }
+
+/// The time of an event being set in a form ([`event`]).
+struct Timing {
+    /// For which request.
+    request: String,
+    turns: u32,
+    /// Which of the things that were done were for this: from one up to,
+    /// once it is set, another.
+    from: usize,
+    to: Option<usize>,
+}
+
+/// So many turns may go into it.
+const MAX_TIMING: u32 = 12;
+
+/// How many turns a small model may take. Most are a single step: a folder
+/// that is made, and a file that is moved into it, are twelve, and then it has
+/// to say that it is done.
+pub(super) const TURNS: u32 = 16;
 
 impl CompactPlanner {
     pub fn new(inner: Arc<dyn Planner>) -> Self {
         CompactPlanner {
             inner,
             turning: Arc::default(),
+            timing: Mutex::default(),
         }
+    }
+
+    /// The steps that set the time of a new event, if it is time for that.
+    /// Once it is set, `view` is changed to one of a request that names none,
+    /// and nothing is said of these steps: the model was never shown any.
+    fn timed(&self, view: &mut TaskView) -> Result<Option<When>, String> {
+        let mut timing = lock(&self.timing);
+        if view.did.is_empty() || timing.as_ref().is_some_and(|t| t.request != view.request) {
+            *timing = None;
+        }
+        let Some(when) = hours::when(&view.request) else {
+            return Ok(None);
+        };
+        let screen = view.screen.as_deref();
+        let steps = screen.and_then(|s| event::steps(&s.elements, &when));
+        if steps.is_none() && timing.is_none() {
+            return Ok(None);
+        }
+        let now = timing.get_or_insert_with(|| Timing {
+            request: view.request.clone(),
+            turns: 0,
+            from: view.did.len(),
+            to: None,
+        });
+        if let Some(steps) = steps.filter(|s| !s.is_empty()) {
+            now.turns += 1;
+            if now.turns > MAX_TIMING {
+                let start = when.start;
+                return Err(format!(
+                    "Question: This form does not take the time {start} from me. Please set it \
+                     there, and save the event.\n"
+                ));
+            }
+            return Err(steps.iter().map(json).collect());
+        }
+        let to = *now.to.get_or_insert(view.did.len());
+        let ours = now.from.min(view.did.len())..to.min(view.did.len());
+        view.did.drain(ours);
+        view.request = when.rest.clone();
+        Ok(Some(when))
     }
 
     /// The steps that go on turning to the page of the day that the model
@@ -1342,6 +1417,10 @@ impl Planner for CompactPlanner {
         false
     }
 
+    fn turns(&self) -> u32 {
+        TURNS
+    }
+
     fn ready(&self) -> bool {
         self.inner.ready()
     }
@@ -1357,8 +1436,17 @@ impl Planner for CompactPlanner {
             })?;
             let started = Instant::now();
             let model = self.inner.model().to_string();
+            let asked = view.request.clone();
             let known = view.next.as_ref().map(json);
-            if let Some(steps) = known.or_else(|| self.turn_on(view)) {
+            let mut known = known.or_else(|| self.turn_on(view));
+            let (mut view, mut when) = (view.clone(), None);
+            if known.is_none() {
+                match self.timed(&mut view) {
+                    Ok(set) => when = set,
+                    Err(steps) => known = Some(steps),
+                }
+            }
+            if let Some(steps) = known {
                 return Ok(spawn_reply(
                     started,
                     http::Redact::default(),
@@ -1375,7 +1463,7 @@ impl Planner for CompactPlanner {
             }
             let ask = PlanRequest {
                 system: SYSTEM.into(),
-                turns: vec![Turn::user(user_text(view, OS))],
+                turns: vec![Turn::user(user_text(&view, OS))],
                 max_tokens: req.max_tokens.min(MAX_REPLY_TOKENS),
                 task: None,
             };
@@ -1386,8 +1474,10 @@ impl Planner for CompactPlanner {
             } = self.inner.plan(&ask).await?;
             let today = view.today.as_deref();
             let dates = today.and_then(|t| days::dates(&view.request, t));
-            let mut steps = Translator::new(view.screen.clone(), &view.did).on(dates);
-            let (request, turning) = (view.request.clone(), self.turning.clone());
+            let mut steps = Translator::new(view.screen.clone(), &view.did)
+                .on(dates)
+                .at(when);
+            let (request, turning) = (asked, self.turning.clone());
             Ok(spawn_reply(
                 started,
                 http::Redact::default(),

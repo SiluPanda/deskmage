@@ -265,6 +265,10 @@ pub trait Planner: Send + Sync {
     fn sees(&self) -> bool {
         true
     }
+    /// How many turns it may take for a task, unless told otherwise.
+    fn turns(&self) -> u32 {
+        12
+    }
     /// Whether a question can be answered now, with nothing to load first.
     fn ready(&self) -> bool {
         true

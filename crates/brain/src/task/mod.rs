@@ -61,6 +61,7 @@ use crate::voice::JpegOptions;
 use crate::voice::tools::batch_response;
 
 pub(crate) mod days;
+pub(crate) mod hours;
 #[cfg(test)]
 mod tests;
 
@@ -81,8 +82,9 @@ pub struct TaskConfig {
     /// How the planner's batches run: in the background, with the pointer
     /// only where an app offers no other way, unless told otherwise.
     pub mode: ExecMode,
-    /// Planner turns before the task is given up.
-    pub max_turns: u32,
+    /// Planner turns before the task is given up (`None`: as many as suit
+    /// the planner, [`Planner::turns`]).
+    pub max_turns: Option<u32>,
     /// The longest planner reply, in tokens.
     pub max_tokens: u32,
     /// Masked screenshots sent with each turn (`None`: the outline only).
@@ -107,7 +109,7 @@ impl Default for TaskConfig {
     fn default() -> Self {
         TaskConfig {
             mode: ExecMode::Auto,
-            max_turns: 12,
+            max_turns: None,
             max_tokens: 4096,
             screenshots: Some(JpegOptions::default()),
             done_threshold: 0.5,
@@ -765,7 +767,8 @@ impl<'a> Task<'a> {
             pending.push_str(&heal_brief(h, &args));
         }
         // The model has so many turns: one in which it is not asked is extra.
-        let (mut turn, mut last) = (0, cfg.max_turns);
+        let most = cfg.max_turns.unwrap_or_else(|| planner.turns());
+        let (mut turn, mut last) = (0, most);
         while turn < last {
             turn += 1;
             if let Some(cause) = self.stopped() {
@@ -1224,7 +1227,7 @@ impl<'a> Task<'a> {
             screen = after;
         }
         TaskOutcome::GaveUp {
-            reason: format!("not done after {} planner turns", cfg.max_turns),
+            reason: format!("not done after {most} planner turns"),
         }
     }
 

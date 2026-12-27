@@ -5,7 +5,7 @@ All notable changes to `deskmage` are documented in this file.
 ## [Unreleased]
 
 Fixes for macOS 27.3's new permissions, for GNOME's own apps on Ubuntu 26.04, and for the right day
-in a calendar.
+and time in a calendar.
 
 - **macOS 27.3** has a new way to give an app its permissions. The Mac app's permission window now
   shows what to click there, and notices if you allowed only some apps. Before, it led to a list
@@ -26,6 +26,11 @@ in a calendar.
 - The local model finds the right day in a small month to pick from, as GNOME's Calendar has one on
   Ubuntu 24.04. Before, it pressed the number on the page that was open: "January 2" became
   December 2, and "March 14" became December 14.
+- **An event has its time in GNOME's Calendar.** "Lunch with Sam on Friday at 1 pm" is there at 1:00 PM,
+  and "from 2 to 3:30 pm" or "for 30 minutes" sets its end. Deskmage finds the time in what you ask
+  for, and sets it in the form. Before, the event was one for the whole day with "1 PM" in its title.
+- The local model may take 16 turns for a task, and no longer 12: it takes small steps. It could make a
+  folder, move a file into it, and give up right before it said so.
 - The local model is told when the button or the shortcut that it pressed last did nothing. Before, it
   could say that something was saved while the form was still open.
 - "Make a new folder called Trips in Documents" makes it there, also where the file manager's sidebar does

@@ -524,6 +524,169 @@ fn a_press_opens_documents_among_the_files_too() {
     assert_eq!(other["op"], "press");
 }
 
+/// The form for a new event in GNOME's Calendar 46, as Ubuntu 24.04 has it.
+/// `open`: the row "Starts", with the hour, the minute, and AM or PM if there
+/// is such a menu; `menu`: that is open.
+fn event_46(whole_day: bool, starts: &str, open: Option<[&str; 3]>, menu: bool) -> Arc<Snapshot> {
+    let mut e: Vec<(&str, String, Option<&str>, Option<u32>)> = Vec::new();
+    let mut add = |role, label: &str, value, parent| {
+        e.push((role, label.to_string(), value, parent));
+        u32::try_from(e.len() - 1).unwrap()
+    };
+    add("window", "Calendar", None, None);
+    add("static_text", "New Event", None, Some(0));
+    let title = add("row", "Title Title", None, Some(0));
+    add("text_field", "Title", None, Some(title));
+    let day = add("row", "All Day", None, Some(0));
+    let on = if whole_day { "1" } else { "0" };
+    add("check_box", "All Day", Some(on), Some(day));
+    let row = add("row", "Starts", None, Some(0));
+    let head = add("row", "Starts", None, Some(row));
+    add("static_text", "Starts", None, Some(head));
+    add("static_text", starts, None, Some(head));
+    if let Some([hour, minute, half]) = open {
+        let boxes = add("row", ":", None, Some(row));
+        add("text_field", "", Some("12/28/26"), Some(boxes));
+        add("text_field", "", Some(hour), Some(boxes));
+        add("static_text", ":", None, Some(boxes));
+        add("text_field", "", Some(minute), Some(boxes));
+        if !half.is_empty() {
+            let choice = add("combo_box", half, None, Some(boxes));
+            add("button", half, Some("0"), Some(choice));
+            if menu {
+                add("row", "AM", None, Some(choice));
+                add("row", "PM", None, Some(choice));
+            }
+        }
+    }
+    let ends = add("row", "Ends", None, Some(0));
+    add("row", "Ends", None, Some(ends));
+    add("button", "Save", None, Some(0));
+    let e = e
+        .into_iter()
+        .enumerate()
+        .map(|(i, (role, label, value, parent))| Element {
+            value: value.map(str::to_string),
+            parent,
+            ..element(i, role, &label)
+        });
+    screen("Calendar", e.collect())
+}
+
+/// The one of GNOME's Calendar 50, as Ubuntu 26.04 has it.
+fn event_50(slot: Option<[&str; 2]>) -> Arc<Snapshot> {
+    let chosen = |on| Some(if on { "1" } else { "0" });
+    let mut e = vec![
+        ("window", "Calendar", None),
+        ("static_text", "New Event", None),
+        ("text_field", "Title", None),
+        ("radio_button", "All Day", chosen(slot.is_none())),
+        ("radio_button", "Time Slot", chosen(slot.is_some())),
+        ("text_field", "Start Date", Some("12/28/26")),
+        ("text_field", "End Date", Some("12/28/26")),
+        ("button", "Save", None),
+    ];
+    if let Some([start, end]) = slot {
+        e.insert(6, ("text_field", "Start Time", Some(start)));
+        e.push(("text_field", "End Time", Some(end)));
+    }
+    let e = e
+        .into_iter()
+        .enumerate()
+        .map(|(i, (role, label, value))| Element {
+            value: value.map(str::to_string),
+            ..element(i, role, label)
+        });
+    screen("Calendar", e.collect())
+}
+
+/// `press All Day; set 11 = 10`
+fn told_steps(screen: &Snapshot, request: &str) -> Option<String> {
+    let when = hours::when(request).unwrap();
+    let steps = event::steps(&screen.elements, &when)?;
+    let told = steps.iter().map(|a| {
+        let (verb, target, value) = match a {
+            Action::Press { target } => ("press", target, String::new()),
+            Action::SetValue { target, value } => ("set", target, format!(" = {value}")),
+            other => panic!("{other:?}"),
+        };
+        let i = target.element.unwrap().index;
+        let name = target.label.clone().unwrap_or(i.to_string());
+        format!("{verb} {name}{value}")
+    });
+    Some(told.collect::<Vec<_>>().join("; "))
+}
+
+/// The local model wrote the time into the title, and the event was one for
+/// the whole day.
+#[test]
+fn the_time_of_an_event_is_set_in_the_form_with_rows() {
+    let at_one = "put Lunch with Sam in my calendar on Friday at 1 pm";
+    for (form, steps) in [
+        (
+            event_46(true, "Tomorrow", None, false),
+            "press All Day; press Starts",
+        ),
+        (
+            event_46(false, "Tomorrow, 12:00 am", None, false),
+            "press Starts",
+        ),
+        (
+            event_46(false, "Tomorrow, 12:00 am", Some(["12", "00", "AM"]), false),
+            "set 12 = 1; press AM",
+        ),
+        (
+            event_46(false, "Tomorrow, 01:00 am", Some(["01", "00", "AM"]), true),
+            "press PM",
+        ),
+        // Closed again, as the model knows it.
+        (
+            event_46(false, "Tomorrow, 01:00 pm", Some(["01", "00", "PM"]), false),
+            "press Starts",
+        ),
+        (event_46(false, "Tomorrow, 01:00 pm", None, false), ""),
+        // On a clock of 24 hours.
+        (
+            event_46(false, "Tomorrow, 00:30", Some(["00", "30", ""]), false),
+            "set 12 = 13; set 14 = 0",
+        ),
+        (event_46(false, "Tomorrow, 13:00", None, false), ""),
+    ] {
+        assert_eq!(told_steps(&form, at_one).as_deref(), Some(steps));
+    }
+    // With an end, that is next.
+    let until = "a meeting tomorrow from 1 to 2:30 pm";
+    let starts = event_46(false, "Tomorrow, 13:00", None, false);
+    assert_eq!(told_steps(&starts, until).as_deref(), Some("press Ends"));
+}
+
+#[test]
+fn the_time_of_an_event_is_set_in_the_form_with_fields() {
+    let at_ten = "add an event called Dentist tomorrow at 10 am";
+    for (form, steps) in [
+        (event_50(None), "press Time Slot"),
+        (
+            event_50(Some(["12:00 AM", "01:00 AM"])),
+            "set Start Time = 10:00 AM; press Start Time; press Title",
+        ),
+        (
+            event_50(Some(["00:00", "01:00"])),
+            "set Start Time = 10:00; press Start Time; press Title",
+        ),
+        (event_50(Some(["10:00 AM", "11:00 AM"])), ""),
+        (event_50(Some(["10:00", "11:00"])), ""),
+    ] {
+        assert_eq!(told_steps(&form, at_ten).as_deref(), Some(steps));
+    }
+    let until = "a meeting tomorrow from 10 am to 2:30 pm";
+    assert_eq!(
+        told_steps(&event_50(Some(["10:00", "11:00"])), until).as_deref(),
+        Some("set End Time = 14:30; press End Time; press Title")
+    );
+    // It is not a form for a new event.
+    assert_eq!(told_steps(&mail(), until), None);
+}
+
 /// The model took the 14 it saw for the 14 it meant, and Anna's birthday in
 /// March was put on a day in December.
 #[test]

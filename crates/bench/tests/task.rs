@@ -1028,7 +1028,7 @@ async fn a_turn_that_asks_no_model_is_extra() {
         let replies = steps.into_iter().chain(["Done: it is there".into()]);
         let planner = ScriptedPlanner::replies("planner", replies).unasked(unasked);
         let cfg = TaskConfig {
-            max_turns: 2,
+            max_turns: Some(2),
             ..config()
         };
         let secrets = Args::new();
@@ -1152,7 +1152,7 @@ async fn a_task_does_not_wait_for_the_lines_it_prints() {
             ScriptedPlanner::replies("large", [r#"{"op":"open_app","name":"Notes Fixture"}"#]);
         let cfg = TaskConfig {
             asked_in_terminal,
-            max_turns: 1,
+            max_turns: Some(1),
             ..config()
         };
         let secrets = Args::new();

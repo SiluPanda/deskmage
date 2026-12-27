@@ -263,9 +263,10 @@ struct TaskArgs {
     /// Do not look for a playbook first.
     #[arg(long)]
     no_playbooks: bool,
-    /// Planner turns before the task is given up.
-    #[arg(long, default_value_t = 12)]
-    max_turns: u32,
+    /// Planner turns before the task is given up (default: 12, and 16 with a
+    /// small local model, which takes smaller steps).
+    #[arg(long)]
+    max_turns: Option<u32>,
     /// Send the planner the accessibility outline only, no screenshots.
     #[arg(long)]
     no_screenshots: bool,

@@ -298,7 +298,7 @@ fn ordinal(word: &str) -> Option<u32> {
 }
 
 /// Of "3" and "three", 3. Of the "a" in "a week", 1.
-fn number(word: &str) -> Option<usize> {
+pub(super) fn number(word: &str) -> Option<usize> {
     const NUMBERS: [&str; 12] = [
         "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
         "twelve",

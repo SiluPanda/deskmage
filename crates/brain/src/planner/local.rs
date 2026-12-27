@@ -165,6 +165,10 @@ impl Planner for LocalPlanner {
         false
     }
 
+    fn turns(&self) -> u32 {
+        super::compact::TURNS
+    }
+
     fn ready(&self) -> bool {
         // Held while the model loads.
         self.slot.try_lock().is_ok_and(|s| s.is_some())

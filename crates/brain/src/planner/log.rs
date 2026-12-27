@@ -100,6 +100,10 @@ impl Planner for LoggedPlanner {
         self.inner.sees()
     }
 
+    fn turns(&self) -> u32 {
+        self.inner.turns()
+    }
+
     fn ready(&self) -> bool {
         self.inner.ready()
     }
