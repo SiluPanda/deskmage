@@ -183,6 +183,31 @@ async fn a_text_keeps_its_looks_where_it_stays_the_same() {
     }
 }
 
+/// AppKit counts a change when the event is over that brought it about, and
+/// through accessibility there is none. The Command of a Command-S must not be
+/// the first: TextEdit stands still for good then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_is_over_without_a_key() {
+    if skip_desktop_test() {
+        return;
+    }
+    let f = Fixture::launch(0.0, 30.0, &["--no-banner", "--text"]).unwrap();
+    let ax = MacAccessibility::scoped_to(f.pid);
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let notes = find(s, "Notes", Role::TextArea);
+    let text = notes.value.clone().unwrap();
+    for op in [
+        ElementOp::SetValue(text.replace("socks", "sandals")),
+        ElementOp::InsertText(" And a map.".into()),
+    ] {
+        ax.perform(notes.handle, op.clone()).await.unwrap();
+        assert!(
+            f.expect(|l| l == "event step over", WAIT).is_some(),
+            "{op:?}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_default_button_is_told_wherever_the_focus_is() {
     if skip_desktop_test() {

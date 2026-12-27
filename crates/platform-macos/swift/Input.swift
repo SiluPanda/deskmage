@@ -75,6 +75,17 @@ public func od_input_post_key(_ keycode: UInt16, _ down: Bool, _ pid: Int32) -> 
     return 0
 }
 
+/// Send the app `pid` an event that does nothing: Shift comes up, and was not
+/// down.
+func postNothing(pid: Int32) {
+    guard pid > 0, let e = CGEvent(keyboardEventSource: eventSource.value, virtualKey: 56, keyDown: false) else {
+        return
+    }
+    e.type = .flagsChanged
+    e.flags = heldFlags(pid)
+    tagAndPost(e, pid: pid)
+}
+
 /// Type `text` as Unicode (independent of the keyboard layout), in chunks
 /// of at most 16 UTF-16 units per event.
 @_cdecl("od_input_post_text")

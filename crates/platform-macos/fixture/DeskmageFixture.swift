@@ -21,6 +21,7 @@
 //   event mouse down at=<x>,<y> synthetic=<0|1>
 //   event scroll dx=<dx> dy=<dy> synthetic=<0|1>   (AppKit deltas: dy > 0 is up)
 //   event moved frame=<x>,<y>,<w>,<h>
+//   event step over         (--text: a change that can be undone is complete)
 //
 // Frames are in global points with a top-left origin (CoreGraphics space).
 // Commands arrive on stdin, one per line: `quit`, `move <x> <y>`,
@@ -263,7 +264,12 @@ final class Fixture: NSObject, NSApplicationDelegate, NSTableViewDataSource, NST
             }
             notes.textStorage?.setAttributedString(text)
             notes.setAccessibilityLabel("Notes")
+            notes.allowsUndo = true
             root.addSubview(notes)
+            monitors.append(
+                NotificationCenter.default.addObserver(
+                    forName: .NSUndoManagerDidCloseUndoGroup, object: nil, queue: nil
+                ) { _ in emit("event step over") })
         }
 
         monitors.append(

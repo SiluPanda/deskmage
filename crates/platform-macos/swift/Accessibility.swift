@@ -475,11 +475,11 @@ private func hasChromium(_ app: URL) -> Bool {
         }
 }
 
+private func isSafari(_ pid: pid_t) -> Bool { appIdentity(pid).bundleId == "com.apple.Safari" }
+
 /// Do the app's web pages tell what is on them only a moment after they are
 /// first asked? Safari's do too, since macOS 27.
-private func pagesComeLate(_ pid: pid_t) -> Bool {
-    appIdentity(pid).bundleId == "com.apple.Safari" || isChromium(pid)
-}
+private func pagesComeLate(_ pid: pid_t) -> Bool { isSafari(pid) || isChromium(pid) }
 
 /// Apps that have shown a window: a browser's page was waited for then.
 private let metPids = Locked<Set<pid_t>>([])
@@ -1251,8 +1251,32 @@ public func od_ax_perform(
     _ handle: UInt64, _ op: Int32, _ text: UnsafePointer<CChar>?, _ dx: Int32, _ dy: Int32
 ) -> Int32 {
     guard let entry = lookup(handle) else { return -1 }
+    let done = perform(Op(rawValue: op), handle, entry, text, dx, dy)
+    if done == 0 || done == delivered { endStep(of: entry.pid, after: Op(rawValue: op)) }
+    return done
+}
+
+/// Let the app be done with what was changed in it.
+///
+/// A step that can be undone ends in AppKit with the event that brought it
+/// about. Through accessibility there is none, and it ends with the next one.
+/// Only then does the document count as changed, for which AppKit waits until
+/// no event is left. If that next one was the Command of a Command-S, the S
+/// is there before: the save waits for the change to be counted, that waits
+/// for the save, and the app stands still for good (macOS 26 and 27).
+private func endStep(of pid: pid_t, after op: Op?) {
+    // In a browser, a page would hear of the key.
+    guard op == .press || op == .setValue || op == .insertText,
+        !isSafari(pid), !isChromium(pid), !isGecko(pid)
+    else { return }
+    postNothing(pid: pid)
+}
+
+private func perform(
+    _ op: Op?, _ handle: UInt64, _ entry: HandleEntry, _ text: UnsafePointer<CChar>?, _ dx: Int32, _ dy: Int32
+) -> Int32 {
     let el = entry.element
-    switch Op(rawValue: op) {
+    switch op {
     case .press:
         if offers(el, "AXPress") { return act(el, "AXPress") }
         return select(el) ?? click(el, pid: entry.pid)
