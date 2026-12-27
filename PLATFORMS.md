@@ -108,9 +108,13 @@ GTK 3 and Qt apps can. So once a field was filled in, the button that is pressed
 focus first. In GTK 4 nobody but the user's keys and mouse can move the focus: there the button is
 clicked, in `auto` and `drive` mode.
 
-Text for a web page goes into Firefox through accessibility. Chrome and Electron apps do not offer
-that, so it is typed there, in `auto` and `drive` mode. A page moves the focus a moment after it is
-asked to. The keys wait for that: sooner, they would go into the field that had it before.
+Text for a web page goes into Firefox through accessibility. Firefox says at once that it has
+changed a text, and does it a moment later: deskmage waits until it shows, as Firefox would lose
+what it is asked for in between. In Firefox, the words of a page are no objects of their own: they
+are the text of the paragraph that they stand in, and deskmage puts those of its links where they
+belong. Chrome and Electron apps do not take text that way, so it is typed there, in `auto` and
+`drive` mode. A page moves the focus a moment after it is asked to. The keys wait for that: sooner,
+they would go into the field that had it before.
 
 Password fields never leave capture, and their text is never read. GTK 4 calls only
 one of its three kinds a password field. For the others it hands out the text like any

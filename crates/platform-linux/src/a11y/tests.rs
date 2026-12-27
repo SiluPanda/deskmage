@@ -598,6 +598,128 @@ async fn inserted_text_goes_where_typed_text_would() {
     assert_eq!(says(None), ("Home".into(), 4));
 }
 
+/// In Firefox, words are no objects of their own: they are the text of what
+/// they stand in, with a sign in it for each object there.
+#[tokio::test]
+async fn the_words_of_a_page_in_firefox_are_read() {
+    let desk = desktop();
+    let text = |role, text: &str| Node::new(role, "").at(180, 400, 200, 24).text(text);
+    let long = "word ".repeat(100);
+    {
+        let mut d = desk.lock().unwrap();
+        d.gecko.push(APP.into());
+        let trip = "We took the train to \u{fffc} and drank H\u{fffc}O. \u{fffc} \u{fffc}";
+        d.add(APP, &p(41), &p(2), text(role::PARAGRAPH, trip));
+        let link = Node {
+            name: "Lucerne".into(),
+            ..text(role::LINK, "Lucerne")
+        };
+        d.add(APP, &p(42), &p(41), link);
+        d.add(APP, &p(43), &p(41), text(role::SUBSCRIPT, "2"));
+        let book = Node {
+            name: "Book now".into(),
+            ..text(role::BUTTON, "Book now")
+        };
+        d.add(APP, &p(44), &p(41), book);
+        d.add(
+            APP,
+            &p(45),
+            &p(2),
+            text(role::SECTION, "\u{fffc}\n\u{fffc}"),
+        );
+        d.add(APP, &p(46), &p(45), text(role::SECTION, "Only a box."));
+        d.add(APP, &p(47), &p(45), text(role::BLOCK_QUOTE, &long));
+        let mail = Node {
+            name: "Email".into(),
+            ..text(role::ENTRY, "ana@example.com")
+        };
+        d.add(APP, &p(48), &p(2), mail.with(EDITABLE_TEXT));
+        d.add(APP, &p(49), &p(2), text(role::PASSWORD_TEXT, "secret"));
+    }
+    let (ax, _server) = backend(&desk, None);
+    let s = ax.snapshot(&visible()).await.unwrap().remove(0);
+    for (n, role, label, value) in [
+        (
+            41,
+            Role::StaticText,
+            "We took the train to Lucerne and drank H2O.",
+            None,
+        ),
+        (42, Role::Link, "Lucerne", None),
+        (44, Role::Button, "Book now", None),
+        (45, Role::Group, "", None),
+        (46, Role::StaticText, "Only a box.", None),
+        (47, Role::StaticText, long.trim(), None),
+        (48, Role::TextField, "Email", Some("ana@example.com")),
+        (49, Role::SecureTextField, "", None),
+    ] {
+        let id = ObjRef::new(APP, p(n)).identity();
+        let e = s.elements.iter().find(|e| e.identity == id).unwrap();
+        let live = ax.read_live(e.handle).await.unwrap();
+        let read = (&live.role, live.label.as_str(), live.value.as_deref());
+        assert_eq!((&e.role, e.label.as_str(), e.value.as_deref()), read);
+        assert_eq!(read, (&role, label, value));
+    }
+}
+
+/// Firefox says at once that it has changed a text, and does it a moment
+/// later. What it is asked meanwhile would be lost.
+#[tokio::test]
+async fn firefox_has_changed_a_text_before_it_is_asked_for_more() {
+    let desk = desktop();
+    let name = Node::new(role::ENTRY, "Name")
+        .at(180, 400, 200, 24)
+        .text("")
+        .with(EDITABLE_TEXT);
+    let name = Node { caret: 0, ..name };
+    let long = "word ".repeat(1_000);
+    let notes = Node::new(role::ENTRY, "Notes")
+        .at(180, 440, 200, 24)
+        .text(&long)
+        .with(EDITABLE_TEXT);
+    {
+        let mut d = desk.lock().unwrap();
+        d.add(APP, &p(41), &p(2), name);
+        d.add(APP, &p(42), &p(2), notes);
+        d.gecko.push(APP.into());
+    }
+    let (ax, _server) = backend(&desk, None);
+    let s = ax.snapshot(&visible()).await.unwrap().remove(0);
+    let (name, notes) = (find(&s, "Name").handle, find(&s, "Notes").handle);
+    // What is there right after that, if this is selected first.
+    let after = async |field, op: ElementOp, selected| {
+        desk.lock().unwrap().node(APP, &p(41)).selected = selected;
+        ax.perform(field, op).await.unwrap();
+        let mut d = desk.lock().unwrap();
+        [41, 42].map(|n| d.node(APP, &p(n)).text.clone())
+    };
+    let put = |t: &str| ElementOp::InsertText(t.into());
+    let set = |t: &str| ElementOp::SetValue(t.into());
+    for (op, selected, now) in [
+        (put("Ada"), None, "Ada"),
+        (put(" Lovelace"), None, "Ada Lovelace"),
+        (set(""), None, ""),
+        (put("Bob"), None, "Bob"),
+        (put("Rob"), Some((0, 3)), "Rob"),
+        (put("ert"), None, "Robert"),
+        (set("Robert"), None, "Robert"),
+        (put("a"), None, "Roberta"),
+    ] {
+        let case = format!("{op:?} with {selected:?}");
+        assert_eq!(after(name, op, selected).await[0], now, "{case}");
+    }
+    assert_eq!(after(notes, set("milk"), None).await[1], "milk");
+    // Nothing is waited for that does not change.
+    let began = std::time::Instant::now();
+    after(notes, set("milk"), None).await;
+    after(notes, put(""), None).await;
+    assert!(began.elapsed() < TEXT_CHANGES_WITHIN);
+    let d = desk.lock().unwrap();
+    assert!(d.lost.is_empty(), "{:?}", d.lost);
+    let moved = |l: &&String| l.starts_with("SetCaretOffset");
+    assert_eq!(d.log.iter().find(moved), None);
+}
+
 #[tokio::test]
 async fn the_default_button_of_the_active_window_is_told() {
     let desk = desktop();

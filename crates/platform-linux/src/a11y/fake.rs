@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use zbus::message::Header;
 use zbus::{OwnedObjectPath, fdo};
@@ -118,6 +119,45 @@ impl Node {
     }
 }
 
+/// What an editable text is asked for.
+#[derive(Clone, Debug)]
+pub enum Change {
+    Contents(String),
+    Insert(i32, String),
+    Delete(i32, i32),
+    Caret(i32),
+}
+
+impl Node {
+    fn change(&mut self, change: Change) {
+        let mut chars: Vec<char> = self.text.chars().collect();
+        let within = |at: i32| (at.max(0) as usize).min(chars.len());
+        match change {
+            Change::Contents(new) => self.text = new,
+            Change::Insert(at, new) => {
+                let from = within(at);
+                chars.splice(from..from, new.chars());
+                self.text = chars.into_iter().collect();
+                // A caret that is right there stays before the text, as
+                // GTK 4's.
+                if self.caret > at {
+                    self.caret += new.chars().count() as i32;
+                }
+            }
+            Change::Delete(start, end) => {
+                let (from, to) = (within(start), within(end));
+                chars.drain(from.min(to)..to);
+                self.text = chars.into_iter().collect();
+                (self.caret, self.selected) = (start, None);
+            }
+            Change::Caret(at) => (self.caret, self.selected) = (at, None),
+        }
+    }
+}
+
+/// How long Firefox takes for what it says it has done.
+const AFTER_THAT: Duration = Duration::from_millis(60);
+
 /// The desktop, and a log of what was asked of it.
 #[derive(Debug)]
 pub struct Desktop {
@@ -127,6 +167,12 @@ pub struct Desktop {
     pub gtk4: Vec<String>,
     /// Those made with Chromium. The others are made with GTK 3.
     pub chromium: Vec<String>,
+    /// Those made with Firefox's: they say at once that a text has changed,
+    /// and change it a moment later. What they are asked meanwhile is lost.
+    /// Asked for more of a text than there is, they give nothing.
+    pub gecko: Vec<String>,
+    pub changing: Option<(Key, Instant, Change)>,
+    pub lost: Vec<Change>,
     /// How many pixels a unit is of those made with Chromium, which are
     /// asked for points in pixels.
     pub pixels: f64,
@@ -173,6 +219,9 @@ impl Desktop {
             pids: HashMap::new(),
             gtk4: Vec::new(),
             chromium: Vec::new(),
+            gecko: Vec::new(),
+            changing: None,
+            lost: Vec::new(),
             pixels: 1.0,
             found: None,
             slow: 0,
@@ -264,6 +313,31 @@ impl Desktop {
             .unwrap_or_else(|| panic!("no node {bus} {path}"))
     }
 
+    fn change(&mut self, k: &Key, change: Change) {
+        if !self.gecko.contains(&k.0) {
+            self.nodes.get_mut(k).unwrap().change(change);
+        } else if self.changing.is_some() {
+            self.lost.push(change);
+        } else {
+            self.changing = Some((k.clone(), Instant::now() + AFTER_THAT, change));
+        }
+    }
+
+    /// What was to be done a moment later is done.
+    fn catch_up(&mut self) {
+        let due = |c: &mut (Key, Instant, Change)| c.1 <= Instant::now();
+        if let Some((k, _, change)) = self.changing.take_if(due) {
+            let typed = match &change {
+                Change::Insert(at, new) => Some(at + new.chars().count() as i32),
+                _ => None,
+            };
+            let node = self.nodes.get_mut(&k).unwrap();
+            node.change(change);
+            // As after typing.
+            node.caret = typed.unwrap_or(node.caret);
+        }
+    }
+
     /// Whether the app on `bus` has to be asked for positions in its
     /// windows. The others take their window for the screen on Wayland.
     fn in_windows(&self, bus: &str) -> bool {
@@ -334,6 +408,7 @@ fn on<T>(
     f: impl FnOnce(&mut Desktop, &Key) -> fdo::Result<T>,
 ) -> fdo::Result<T> {
     let mut d = s.lock().unwrap();
+    d.catch_up();
     let node = d
         .nodes
         .get(&k)
@@ -462,8 +537,13 @@ impl Application {
                 // What GLib answers for an object that is not there yet.
                 return Err(fdo::Error::UnknownMethod("no such object".into()));
             }
-            let chromium = d.chromium.contains(&k.0);
-            Ok(if chromium { "Chromium" } else { "GTK" }.into())
+            let its = |all: &[String]| all.contains(&k.0);
+            let name = match (its(&d.chromium), its(&d.gecko)) {
+                (true, _) => "Chromium",
+                (_, true) => "Gecko",
+                _ => "GTK",
+            };
+            Ok(name.into())
         })
     }
 
@@ -612,6 +692,9 @@ impl Text {
         on(&self.0, key(&h), TEXT, |d, k| {
             d.texts_read.push(k.clone());
             let chars: Vec<char> = d.nodes[k].text.chars().collect();
+            if d.gecko.contains(&k.0) && end_offset > chars.len() as i32 {
+                return Ok(String::new());
+            }
             let end = if end_offset < 0 {
                 chars.len()
             } else {
@@ -650,8 +733,7 @@ impl Text {
 
     fn set_caret_offset(&self, offset: i32, #[zbus(header)] h: Header<'_>) -> fdo::Result<bool> {
         on(&self.0, key(&h), TEXT, |d, k| {
-            let node = d.nodes.get_mut(k).unwrap();
-            (node.caret, node.selected) = (offset, None);
+            d.change(k, Change::Caret(offset));
             d.log.push(format!("SetCaretOffset {} {offset}", k.1));
             Ok(true)
         })
@@ -680,7 +762,7 @@ impl EditableText {
         #[zbus(header)] h: Header<'_>,
     ) -> fdo::Result<bool> {
         on(&self.0, key(&h), EDITABLE_TEXT, |d, k| {
-            d.nodes.get_mut(k).unwrap().text = new_contents.clone();
+            d.change(k, Change::Contents(new_contents.clone()));
             d.log
                 .push(format!("SetTextContents {} {new_contents}", k.1));
             Ok(true)
@@ -697,15 +779,7 @@ impl EditableText {
         on(&self.0, key(&h), EDITABLE_TEXT, |d, k| {
             // GTK's reading: `length` bytes of `text`.
             let take = &text[..(length.max(0) as usize).min(text.len())];
-            let node = d.nodes.get_mut(k).unwrap();
-            let mut chars: Vec<char> = node.text.chars().collect();
-            let at = (position.max(0) as usize).min(chars.len());
-            chars.splice(at..at, take.chars());
-            node.text = chars.into_iter().collect();
-            // A caret that is right there stays before the text, as GTK 4's.
-            if node.caret > position {
-                node.caret += take.chars().count() as i32;
-            }
+            d.change(k, Change::Insert(position, take.into()));
             d.log.push(format!("InsertText {} {position} {take}", k.1));
             Ok(true)
         })
@@ -718,12 +792,7 @@ impl EditableText {
         #[zbus(header)] h: Header<'_>,
     ) -> fdo::Result<bool> {
         on(&self.0, key(&h), EDITABLE_TEXT, |d, k| {
-            let node = d.nodes.get_mut(k).unwrap();
-            let mut chars: Vec<char> = node.text.chars().collect();
-            let end_at = (end.max(0) as usize).min(chars.len());
-            chars.drain((start.max(0) as usize).min(end_at)..end_at);
-            node.text = chars.into_iter().collect();
-            (node.caret, node.selected) = (start, None);
+            d.change(k, Change::Delete(start, end));
             d.log.push(format!("DeleteText {} {start} {end}", k.1));
             Ok(true)
         })

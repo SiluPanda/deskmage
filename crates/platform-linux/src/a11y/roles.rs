@@ -90,9 +90,21 @@ pub mod role {
     pub const NOTIFICATION: u32 = 101;
     pub const LEVEL_BAR: u32 = 103;
     pub const TITLE_BAR: u32 = 104;
+    pub const BLOCK_QUOTE: u32 = 105;
+    pub const DEFINITION: u32 = 108;
     pub const ARTICLE: u32 = 109;
     pub const LANDMARK: u32 = 110;
+    pub const LOG: u32 = 111;
+    pub const TIMER: u32 = 115;
     pub const STATIC: u32 = 116;
+    pub const SUBSCRIPT: u32 = 119;
+    pub const SUPERSCRIPT: u32 = 120;
+    pub const DESCRIPTION_TERM: u32 = 122;
+    pub const DESCRIPTION_VALUE: u32 = 123;
+    pub const FOOTNOTE: u32 = 124;
+    pub const CONTENT_DELETION: u32 = 125;
+    pub const CONTENT_INSERTION: u32 = 126;
+    pub const MARK: u32 = 127;
     pub const PUSH_BUTTON_MENU: u32 = 129;
 }
 
@@ -202,9 +214,9 @@ pub fn role_of(atspi: u32, states: States) -> Role {
         LABEL | PARAGRAPH | STATIC | CAPTION => Role::StaticText,
         HEADING => Role::Heading,
         IMAGE | ICON => Role::Image,
-        PANEL | FILLER | GROUPING | SECTION | FORM | ROOT_PANE | LAYERED_PANE | GLASS_PANE
-        | SPLIT_PANE | INTERNAL_FRAME | DIRECTORY_PANE | OPTION_PANE | ARTICLE | LANDMARK
-        | HTML_CONTAINER | CANVAS => Role::Group,
+        PANEL | FILLER | ROOT_PANE | LAYERED_PANE | GLASS_PANE | SPLIT_PANE | INTERNAL_FRAME
+        | DIRECTORY_PANE | OPTION_PANE | HTML_CONTAINER | CANVAS => Role::Group,
+        part if is_part_of_a_page(part) => Role::Group,
         LIST | LIST_BOX | TREE => Role::List,
         LIST_ITEM | TREE_ITEM | TABLE_ROW => Role::Row,
         TABLE_CELL | COLUMN_HEADER | ROW_HEADER | TABLE_COLUMN_HEADER | TABLE_ROW_HEADER => {
@@ -239,6 +251,36 @@ pub fn role_of(atspi: u32, states: States) -> Role {
 /// entries with it).
 pub fn is_secure(atspi: u32) -> bool {
     atspi == role::PASSWORD_TEXT
+}
+
+/// A part of a page that only holds others, or words that stand out in a
+/// sentence.
+pub fn is_part_of_a_page(atspi: u32) -> bool {
+    use role::*;
+    matches!(
+        atspi,
+        GROUPING
+            | SECTION
+            | FORM
+            | ARTICLE
+            | LANDMARK
+            | BLOCK_QUOTE
+            | DEFINITION
+            | LOG
+            | TIMER
+            | DESCRIPTION_TERM
+            | DESCRIPTION_VALUE
+            | FOOTNOTE
+    ) || runs_in_text(atspi)
+}
+
+/// Words that stand out in a sentence, but for a link.
+pub fn runs_in_text(atspi: u32) -> bool {
+    use role::*;
+    matches!(
+        atspi,
+        SUBSCRIPT | SUPERSCRIPT | CONTENT_DELETION | CONTENT_INSERTION | MARK
+    )
 }
 
 /// Whether a role is a window-level container (the roots of an app's

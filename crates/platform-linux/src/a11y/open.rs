@@ -296,6 +296,13 @@ impl Bell {
         bell.unwrap_or_else(|_| Bell::silent())
     }
 
+    /// For a text of the app on `bus` that becomes another one. Without the
+    /// bus it does not ring.
+    pub(super) async fn of_texts(conn: &Connection, bus: &str) -> Bell {
+        let bell = Bell::of(conn, [signal(OBJECT, "TextChanged").sender(bus)]).await;
+        bell.unwrap_or_else(|_| Bell::silent())
+    }
+
     /// For apps that say that their window is the active one, or is not.
     /// Without the bus it does not ring.
     pub(super) async fn of_windows(conn: &Connection) -> Bell {

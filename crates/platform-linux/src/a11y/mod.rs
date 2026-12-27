@@ -219,6 +219,8 @@ pub struct Reads {
     pub gtk3: bool,
     /// It is Chrome, or made with Electron.
     pub chromium: bool,
+    /// It is Firefox, or Thunderbird.
+    pub gecko: bool,
     /// Positions are taken in its windows, not on the screen.
     pub in_window: bool,
     /// It is GNOME's Files.
@@ -299,14 +301,20 @@ pub async fn read_node(conn: &Connection, obj: &ObjRef, reads: Reads) -> Platfor
         if !info.name.trim().is_empty() {
             return None;
         }
-        if names_from_text(info.role) && info.has(TEXT) {
-            return call::<_, String>(conn, b, p, TEXT, "GetText", &(0i32, 200i32))
-                .await
-                .ok()
-                .map(|t| t.trim().to_string())
-                .filter(|t| !t.is_empty());
+        let own = names_from_text(info.role) && info.has(TEXT);
+        if own && !reads.gecko {
+            let text = text_in(conn, b, p, 0, NAME_LENGTH).await?;
+            return Some(text.trim().to_string()).filter(|t| !t.is_empty());
         }
         labelled_by(conn, obj).await
+    };
+    // Its texts are no objects of their own, whatever they stand in.
+    let words = async {
+        let read = info.secure() || text_valued(info.role) || !info.name.trim().is_empty();
+        match reads.gecko && info.has(TEXT) && !read {
+            true => words(conn, obj).await,
+            false => None,
+        }
     };
     let may_hide = gtk4
         && matches!(info.role, role::TEXT | role::ENTRY)
@@ -319,11 +327,14 @@ pub async fn read_node(conn: &Connection, obj: &ObjRef, reads: Reads) -> Platfor
             false => read_value(conn, obj, &info).await,
         }
     };
-    let (bounds, label, dots, value) = tokio::join!(bounds, label, dots, value);
+    let (bounds, label, dots, value, words) = tokio::join!(bounds, label, dots, value, words);
     info.extents = bounds.filter(|r| !r.is_empty());
     info.folded = gtk4 && bounds.is_some_and(|r| r.is_empty() && r.w.max(r.h) > 0.0);
     info.value = value;
-    if let Some(l) = label {
+    if words.is_some() && roles::is_part_of_a_page(info.role) {
+        info.role = role::STATIC;
+    }
+    if let Some(l) = words.or(label) {
         info.name = l;
     }
     if may_hide {
@@ -344,6 +355,63 @@ fn file_name(said: &str) -> &str {
         .into_iter()
         .find_map(kind)
         .unwrap_or(said)
+}
+
+/// Of a text that is a name, this much is asked for, in characters; and of
+/// what a page has in one paragraph.
+const NAME_LENGTH: i32 = 200;
+const WORDS_LENGTH: i32 = 2_000;
+
+/// The text of an object from `from` to `to`, or to its end where that comes
+/// first: asked for more than there is, Firefox answers with nothing, and so
+/// does LibreOffice.
+async fn text_in(conn: &Connection, bus: &str, path: &str, from: i32, to: i32) -> Option<String> {
+    let all = property::<i32>(conn, bus, path, TEXT, "CharacterCount").await;
+    let to = all.map_or(to, |all| to.min(all));
+    let text = call::<_, String>(conn, bus, path, TEXT, "GetText", &(from, to)).await;
+    text.ok()
+}
+
+/// What stands in Firefox's text for each object that is in it: a link, a
+/// button, another paragraph.
+const OBJECT: char = '\u{fffc}';
+
+/// The words of a paragraph in Firefox, with those of its links. Nothing for
+/// what only holds other things.
+async fn words(conn: &Connection, obj: &ObjRef) -> Option<String> {
+    let text = text_in(conn, &obj.bus, &obj.path, 0, WORDS_LENGTH).await?;
+    if !text.contains(|c: char| c != OBJECT && !c.is_whitespace()) {
+        return None;
+    }
+    let held = match text.contains(OBJECT) {
+        true => children(conn, obj).await.unwrap_or_default(),
+        false => Vec::new(),
+    };
+    let mut held = held.iter();
+    let mut parts = text.split(OBJECT);
+    let mut all = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        if let Some(o) = held.next() {
+            all.push_str(&in_a_sentence(conn, o).await.unwrap_or_default());
+        }
+        all.push_str(part);
+    }
+    Some(all.trim().to_string())
+}
+
+/// What `obj` reads as in the text that it stands in: a link, say. The other
+/// things there are read by themselves.
+async fn in_a_sentence(conn: &Connection, obj: &ObjRef) -> Option<String> {
+    let (b, p) = (obj.bus.as_str(), obj.path.as_str());
+    let kind = call::<_, u32>(conn, b, p, ACCESSIBLE, "GetRole", &()).await;
+    let words = match kind.ok()? {
+        role::LINK => property::<String>(conn, b, p, ACCESSIBLE, "Name")
+            .await
+            .ok()?,
+        kind if roles::runs_in_text(kind) => text_in(conn, b, p, 0, NAME_LENGTH).await?,
+        _ => return None,
+    };
+    Some(words.replace(OBJECT, ""))
 }
 
 /// Roles whose text is their name when they have no other (web content's
@@ -486,19 +554,14 @@ async fn read_value(conn: &Connection, obj: &ObjRef, info: &NodeInfo) -> Option<
 /// The text of a field. Of a very long one only the beginning and the end are
 /// asked for.
 async fn read_text(conn: &Connection, bus: &str, path: &str) -> Option<String> {
-    let part = |from: i32, to: i32| async move {
-        call::<_, String>(conn, bus, path, TEXT, "GetText", &(from, to))
-            .await
-            .ok()
-    };
-    let start = part(0, MAX_VALUE as i32 + 1).await?;
+    let start = text_in(conn, bus, path, 0, MAX_VALUE as i32 + 1).await?;
     if !is_shortened(&start) {
         return Some(start);
     }
     let n = property::<i32>(conn, bus, path, TEXT, "CharacterCount")
         .await
         .ok()?;
-    let end = part((n - VALUE_END as i32).max(0), n).await?;
+    let end = text_in(conn, bus, path, (n - VALUE_END as i32).max(0), n).await?;
     Some(shorten_value(start + &end))
 }
 
@@ -530,10 +593,8 @@ async fn labelled_by(conn: &Connection, obj: &ObjRef) -> Option<String> {
         return Some(n);
     }
     // The labels in GTK 4's menus have no name, only their text.
-    let text = call::<_, String>(conn, bus, path, TEXT, "GetText", &(0i32, 200i32)).await;
-    text.ok()
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty())
+    let text = text_in(conn, bus, path, 0, NAME_LENGTH).await?;
+    Some(text.trim().to_string()).filter(|t| !t.is_empty())
 }
 
 pub async fn children(conn: &Connection, obj: &ObjRef) -> PlatformResult<Vec<ObjRef>> {
@@ -1270,12 +1331,92 @@ async fn set_number(conn: &Connection, obj: &ObjRef, text: &str) -> PlatformResu
     }))
 }
 
-/// Do `op` to `obj`. `gtk3`: as in [`offers`].
-pub async fn perform(
+/// How long Firefox may take to do to a text what it said it did: its page
+/// can be busy with what the focus brought about.
+const TEXT_CHANGES_WITHIN: Duration = Duration::from_secs(1);
+const TEXT_LOOK: Duration = Duration::from_millis(20);
+/// Of a text longer than this, only the length is compared.
+const TEXT_COMPARED: i32 = 1_000;
+
+/// A field of Firefox, whose text is about to be changed. Firefox says at once
+/// that it did, does it a moment later, and for a moment more counts in the
+/// text that was there. What it is asked meanwhile lands beside the text of
+/// the field, and so does all that is typed after that: it is lost.
+struct Changing<'a> {
+    conn: &'a Connection,
+    field: &'a ObjRef,
+    /// Rings when a text of the app has become another one.
+    news: open::Bell,
+    length: i32,
+    /// `None`: it is too long for that.
+    text: Option<String>,
+    /// The text is in paragraphs, say, each of which counts as one character
+    /// of the field, whatever it holds.
+    holds_more: bool,
+}
+
+impl<'a> Changing<'a> {
+    async fn of(conn: &'a Connection, field: &'a ObjRef) -> Option<Self> {
+        let (b, p) = (field.bus.as_str(), field.path.as_str());
+        let (news, held) = tokio::join!(
+            open::Bell::of_texts(conn, b),
+            property::<i32>(conn, b, p, ACCESSIBLE, "ChildCount"),
+        );
+        let (length, text) = text_of(conn, field).await?;
+        Some(Self {
+            conn,
+            field,
+            news,
+            length,
+            text,
+            holds_more: held.is_ok_and(|n| n > 0),
+        })
+    }
+
+    /// Returns once the text is another one than it was.
+    async fn done(&mut self) {
+        let end = tokio::time::Instant::now() + TEXT_CHANGES_WITHIN;
+        loop {
+            let late = tokio::time::Instant::now() >= end;
+            let Some((length, text)) = text_of(self.conn, self.field).await else {
+                return;
+            };
+            let changed = length != self.length || text != self.text;
+            (self.length, self.text) = (length, text);
+            if changed || late {
+                return;
+            }
+            let look = end.min(tokio::time::Instant::now() + TEXT_LOOK);
+            tokio::select! {
+                () = self.news.rung() => if self.holds_more {
+                    return;
+                },
+                () = tokio::time::sleep_until(look) => {}
+            }
+        }
+    }
+}
+
+/// How long the text of `field` is, and what it is, if it is not long.
+async fn text_of(conn: &Connection, field: &ObjRef) -> Option<(i32, Option<String>)> {
+    let (b, p) = (field.bus.as_str(), field.path.as_str());
+    let length = property::<i32>(conn, b, p, TEXT, "CharacterCount").await;
+    let length = length.ok()?;
+    let text = match length <= TEXT_COMPARED {
+        true => call(conn, b, p, TEXT, "GetText", &(0i32, length))
+            .await
+            .ok(),
+        false => None,
+    };
+    Some((length, text))
+}
+
+/// Do `op` to `obj`, which is of the app `a`.
+async fn perform(
     conn: &Connection,
     obj: &ObjRef,
     op: ElementOp,
-    gtk3: bool,
+    a: &AppInfo,
 ) -> PlatformResult<()> {
     let info = read_node(conn, obj, Reads::default()).await?;
     let (b, p) = (obj.bus.as_str(), obj.path.as_str());
@@ -1297,7 +1438,7 @@ pub async fn perform(
                     "this element has no AT-SPI action; it is clicked in auto or drive mode",
                 ));
             }
-            if gtk3 && opens_a_dialog(&info) {
+            if a.gtk3 && opens_a_dialog(&info) {
                 return Err(PlatformError::unsupported(
                     "pressed this way it opens a dialog, and the app answers nothing until that \
                      is closed; it is clicked in auto or drive mode",
@@ -1340,8 +1481,22 @@ pub async fn perform(
                 return set_number(conn, obj, &v).await;
             }
             if info.has(EDITABLE_TEXT) {
+                let mut changing = match a.gecko && info.has(TEXT) {
+                    true => Changing::of(conn, obj).await,
+                    false => None,
+                };
+                if changing
+                    .as_ref()
+                    .is_some_and(|c| c.text.as_ref() == Some(&v))
+                {
+                    // That it does it again would not show.
+                    return Ok(());
+                }
                 let done: bool =
                     call(conn, b, p, EDITABLE_TEXT, "SetTextContents", &(v.as_str(),)).await?;
+                if let Some(changing) = changing.as_mut().filter(|_| done) {
+                    changing.done().await;
+                }
                 return done.then_some(()).ok_or_else(|| refused("set its text"));
             }
             if info.has(VALUE) {
@@ -1369,19 +1524,28 @@ pub async fn perform(
                 ));
             }
             let readable = info.has(TEXT);
+            let mut changing = match a.gecko && readable {
+                true => Changing::of(conn, obj).await,
+                false => None,
+            };
+            // It may still tell of where the cursor was in a text that is gone.
+            let end = changing.as_ref().map_or(i32::MAX, |c| c.length);
             let caret = async || {
                 let at = property::<i32>(conn, b, p, TEXT, "CaretOffset").await;
-                at.ok().filter(|at| *at >= 0)
+                at.ok().filter(|at| *at >= 0).map(|at| at.min(end))
             };
             // As when it is typed, what is selected gives way.
             let selected = match readable {
-                true => selection(conn, obj).await,
+                true => selection(conn, obj).await.filter(|(_, to)| *to <= end),
                 false => None,
             };
             let at = if let Some((from, to)) = selected {
                 let gone: bool = call(conn, b, p, EDITABLE_TEXT, "DeleteText", &(from, to)).await?;
                 if !gone {
                     return Err(refused("replace the selected text"));
+                }
+                if let Some(changing) = &mut changing {
+                    changing.done().await;
                 }
                 from
             } else if readable && let Some(at) = caret().await {
@@ -1404,11 +1568,18 @@ pub async fn perform(
                 &(at, t.as_str(), len),
             )
             .await?;
+            if done
+                && !t.is_empty()
+                && let Some(changing) = &mut changing
+            {
+                changing.done().await;
+            }
             // GTK 4 leaves the caret before the text: the next one would go
             // in front of it. What an app has completed and selected stays.
             let after = at.saturating_add(i32::try_from(t.chars().count()).unwrap_or(i32::MAX));
             if done
                 && readable
+                && !a.gecko
                 && caret().await.is_some_and(|c| c != after)
                 && selection(conn, obj).await.is_none()
             {
@@ -1699,6 +1870,8 @@ struct AppInfo {
     gtk3: bool,
     qt: bool,
     chromium: bool,
+    /// Firefox and Thunderbird.
+    gecko: bool,
 }
 
 impl AppInfo {
@@ -1831,6 +2004,7 @@ impl Inner {
             gtk3: gtk == Some(3),
             qt: toolkit.eq_ignore_ascii_case("qt"),
             chromium: toolkit == "Chromium",
+            gecko: toolkit == "Gecko",
         };
         // One that is starting is asked again.
         if !known {
@@ -2100,6 +2274,7 @@ impl Inner {
             gtk4,
             gtk3: a.gtk3,
             chromium: a.chromium,
+            gecko: a.gecko,
             in_window: gtk4 || self.shell.is_some(),
             files: a.name == "org.gnome.Nautilus",
         })
@@ -3498,7 +3673,7 @@ impl PlatformAccessibility for LinuxAccessibility {
                     in_scope(&inner, &conn, &obj, scope).await?;
                     let a = inner.app(&conn, &obj.bus).await;
                     let press = op == ElementOp::Press;
-                    let done = perform(&conn, &obj, op, a.gtk3).await;
+                    let done = perform(&conn, &obj, op, &a).await;
                     if a.chromium && press && done.is_ok() {
                         close_list(&conn, &obj).await;
                     }
