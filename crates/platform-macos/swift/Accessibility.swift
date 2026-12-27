@@ -348,13 +348,27 @@ private func executable(_ pid: pid_t) -> URL? {
     return URL(fileURLWithPath: path)
 }
 
-/// The app bundle around `pid`'s executable.
+/// The app that `pid` is of, where it is installed if the system tells.
 private func appBundle(_ pid: pid_t) -> URL? {
-    guard var dir = executable(pid)?.deletingLastPathComponent() else { return nil }
-    while dir.path != "/" && dir.pathExtension != "app" {
+    NSRunningApplication(processIdentifier: pid)?.bundleURL ?? executable(pid).flatMap(app(around:))
+}
+
+/// The app that an executable is in. Chrome and Edge run from a copy of
+/// themselves, "Google Chrome.app.bundle" in a temporary folder, so that they
+/// can be updated meanwhile.
+private func app(around executable: URL) -> URL? {
+    var dir = executable.deletingLastPathComponent()
+    while dir.path != "/" {
+        if dir.pathExtension == "app" || dir.lastPathComponent.hasSuffix(".app.bundle") { return dir }
         dir = dir.deletingLastPathComponent()
     }
-    return dir.pathExtension == "app" ? dir : nil
+    return nil
+}
+
+/// How long the path of the app around an executable is; -1 for none.
+@_cdecl("od_test_app_around")
+public func od_test_app_around(_ executable: UnsafePointer<CChar>?) -> Int32 {
+    app(around: URL(fileURLWithPath: odString(executable))).map { Int32($0.path.utf8.count) } ?? -1
 }
 
 private func writeApp(_ w: inout JSONWriter, pid: pid_t, windowTitle: Bool, page: String? = nil) {
@@ -1154,19 +1168,59 @@ private func rewrite(_ el: AXUIElement, pid: pid_t, _ was: String, as text: Stri
     return true
 }
 
+/// More lines than these are not compared one by one: that takes too long.
+private let mostLines = 2_000
+
 /// What to put in place of which part of `old` to get `new`. The last one
 /// comes first, so that it moves none of the others. A line that is as it was
-/// stays, if there are as many lines as before.
+/// stays.
 private func changes(from old: NSString, to new: NSString) -> [(range: NSRange, text: String)] {
     let (were, are) = (old.components(separatedBy: "\n"), new.components(separatedBy: "\n"))
-    guard were.count == are.count else {
-        return difference(old, new, at: 0).map { [$0] } ?? []
+    let fewer = min(were.count, are.count)
+    let first = zip(were, are).prefix { $0 == $1 }.count
+    let last = zip(were.reversed(), are.reversed()).prefix(fewer - first).prefix { $0 == $1 }.count
+    let (outs, ins) = (first..<were.count - last, first..<are.count - last)
+    var (gone, come) = (Set(outs), Set(ins))
+    if outs.count + ins.count <= mostLines {
+        (gone, come) = ([], [])
+        for step in are[ins].difference(from: were[outs]) {
+            switch step {
+            case .remove(let i, _, _): gone.insert(first + i)
+            case .insert(let i, _, _): come.insert(first + i)
+            }
+        }
     }
     var found: [(range: NSRange, text: String)] = []
-    var at = 0
-    for (was, now) in zip(were, are) {
-        if was != now, let change = difference(was as NSString, now as NSString, at: at) { found.append(change) }
-        at += (was as NSString).length + 1
+    // The next line of each, and where that of the old one starts.
+    var (i, j, at) = (0, 0, 0)
+    while i < were.count || j < are.count {
+        let lines = were[i...].indices.prefix { gone.contains($0) }.map { were[$0] }
+        let others = are[j...].indices.prefix { come.contains($0) }.map { are[$0] }
+        let length = (lines.joined(separator: "\n") as NSString).length
+        // Of the line ends, one goes or comes along: the one behind, or at the
+        // end of the text the one before.
+        let isLast = i + lines.count == were.count
+        if lines.count == others.count {
+            var at = at
+            for (was, now) in zip(lines, others) {
+                if let change = difference(was as NSString, now as NSString, at: at) { found.append(change) }
+                at += (was as NSString).length + 1
+            }
+        } else if others.isEmpty {
+            found.append((NSRange(location: isLast ? at - 1 : at, length: length + 1), ""))
+        } else if lines.isEmpty {
+            let text = others.joined(separator: "\n")
+            found.append((NSRange(location: isLast ? at - 1 : at, length: 0), isLast ? "\n" + text : text + "\n"))
+        } else if let change = difference(
+            lines.joined(separator: "\n") as NSString, others.joined(separator: "\n") as NSString, at: at)
+        {
+            found.append(change)
+        }
+        if !lines.isEmpty { at += length + 1 }
+        (i, j) = (i + lines.count, j + others.count)
+        // Then one that both have.
+        if i < were.count { at += (were[i] as NSString).length + 1 }
+        (i, j) = (i + 1, j + 1)
     }
     return found.reversed()
 }
@@ -1418,7 +1472,7 @@ public func od_ax_open_url(_ url: UnsafePointer<CChar>?, _ len: UnsafeMutablePoi
     guard let url = URL(string: odString(url)), let scheme = url.scheme?.lowercased(),
         scheme == "http" || scheme == "https", url.host != nil
     else { return odError("unsupported", "only web pages (http, https) are opened", len) }
-    let front = appBundle(frontmostPid()).flatMap { isBrowser($0) ? $0 : nil }
+    let front = appBundle(frontmostPid()).flatMap { $0.pathExtension == "app" && isBrowser($0) ? $0 : nil }
     guard let browser = front ?? NSWorkspace.shared.urlForApplication(toOpen: url) else {
         return odError("not_found", "no web browser is installed", len)
     }

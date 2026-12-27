@@ -191,6 +191,7 @@ unsafe extern "C" {
     fn od_test_capture_start_race() -> i32;
     fn od_test_secure_walk() -> i32;
     fn od_test_text_changes(old: *const c_char, new: *const c_char) -> i32;
+    fn od_test_app_around(executable: *const c_char) -> i32;
 }
 
 // ------------------------------------------------------------------ system
@@ -1560,8 +1561,64 @@ mod tests {
             ("cafe\u{301}", "cafe\u{300}", 2),
             ("🇳🇴🇸🇪", "🇳🇴🇩🇰", 4),
             ("Straße 1", "Straße 12", 0),
+            // Nor where there are more lines or fewer than before.
+            ("socks.\none hat.\n", "sandals.\none hat.", 4),
+            (
+                "Ana came.\nWe ate.\nAna left.",
+                "Maria came.\nIt was hot.\nWe ate.\nMaria left.",
+                10,
+            ),
+            ("a\nb\nc\nd\ne", "b\nc\nx\nd", 4),
+            ("a\nb", "x\ny\na\nb\nz", 0),
+            ("\n\n\n", "\n", 2),
+            ("a\n", "", 2),
         ] {
             assert_eq!(replaced(old, new), units, "{old:?} -> {new:?}");
+        }
+        // In a long text, and in one so long that it is not compared so.
+        let lines = |of: std::ops::Range<u32>| {
+            of.map(|n| format!("line {n}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let old = lines(0..900);
+        assert_eq!(replaced(&old, &format!("top\n{old}\nend")), 0);
+        let other = lines(2_000..2_900).replace("line", "row");
+        assert!(replaced(&old, &other) > 0);
+        assert!(replaced(&old, &format!("{other}\n{other}")) > 0);
+    }
+
+    #[test]
+    fn an_app_is_known_that_runs_from_a_copy_of_itself() {
+        let app = |executable: &'static str| {
+            let path = CString::new(executable).unwrap();
+            // SAFETY: the string ends with a NUL and outlives the call, which
+            // only reads it.
+            let long = unsafe { od_test_app_around(path.as_ptr()) };
+            usize::try_from(long).ok().map(|n| &executable[..n])
+        };
+        for (executable, its) in [
+            (
+                "/Applications/Notes.app/Contents/MacOS/Notes",
+                Some("/Applications/Notes.app"),
+            ),
+            // As the system tells it of Chrome.
+            (
+                "/private/var/folders/2b/x/X/com.google.Chrome.code_sign_clone/code_sign_clone.g/\
+                 Google Chrome.app.bundle/Contents/MacOS/Google Chrome",
+                Some(
+                    "/private/var/folders/2b/x/X/com.google.Chrome.code_sign_clone/\
+                     code_sign_clone.g/Google Chrome.app.bundle",
+                ),
+            ),
+            (
+                "/Applications/A.app/Contents/Frameworks/A Helper (Renderer).app/Contents/MacOS/A",
+                Some("/Applications/A.app/Contents/Frameworks/A Helper (Renderer).app"),
+            ),
+            ("/Library/QuickLook/Some.bundle/Contents/MacOS/some", None),
+            ("/usr/bin/vim", None),
+        ] {
+            assert_eq!(app(executable), its, "{executable}");
         }
     }
 
