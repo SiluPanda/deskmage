@@ -363,8 +363,7 @@ const NAME_LENGTH: i32 = 200;
 const WORDS_LENGTH: i32 = 2_000;
 
 /// The text of an object from `from` to `to`, or to its end where that comes
-/// first: asked for more than there is, Firefox answers with nothing, and so
-/// does LibreOffice.
+/// first: asked for more than there is, Firefox answers with nothing.
 async fn text_in(conn: &Connection, bus: &str, path: &str, from: i32, to: i32) -> Option<String> {
     let all = property::<i32>(conn, bus, path, TEXT, "CharacterCount").await;
     let to = all.map_or(to, |all| to.min(all));
