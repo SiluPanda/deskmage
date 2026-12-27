@@ -44,7 +44,9 @@ pub fn end_too(elements: &[Element], a: &Action) -> Vec<Action> {
     };
     let form = Form { elements };
     let field = |name| form.one(&Role::TextField, name);
-    let (Some(start), Some(end)) = (field("Start Date"), field("End Date")) else {
+    // Other forms have fields of these names, too. Theirs are not touched.
+    let its_own = form.one(&Role::RadioButton, "Time Slot").is_some();
+    let (true, Some(start), Some(end)) = (its_own, field("Start Date"), field("End Date")) else {
         return Vec::new();
     };
     if target.element != Some(start.token) || start.value != end.value {

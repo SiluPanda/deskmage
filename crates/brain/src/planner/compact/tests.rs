@@ -764,6 +764,12 @@ fn an_event_ends_on_the_day_it_starts() {
     let form = screen("Calendar", several.collect());
     let reply = "set 5 \"Start Date\" = \"12/29/26\"\n";
     assert_eq!(actions(&form, reply).len(), 1);
+    // Someone else's form: a booking, or when a job began.
+    let form = ["Start Date", "End Date"].iter().enumerate();
+    let form = form.map(|(i, name)| element(i, "text_field", name));
+    let form = screen("Your stay", form.collect());
+    let reply = "set 0 \"Start Date\" = \"1/5/27\"\n";
+    assert_eq!(actions(&form, reply).len(), 1);
 }
 
 /// GNOME's Calendar took "January 12" for a day in the year 12.
