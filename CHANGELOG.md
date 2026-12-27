@@ -46,6 +46,8 @@ and time in a calendar.
   1:00 PM, and "from 2 to 3:30 pm" or "for 30 minutes" sets its end. Deskmage finds the time in what
   you ask for, and sets it in the form. Before, the event was one for the whole day with "1 PM" in its
   title.
+- **It looks where the calendar has the event** once that is saved. If the day or the time is not what
+  you asked for, Deskmage says so, and does not call it done. (GNOME's Calendar 48 and later.)
 - It finds the right day in a small month to pick from, as GNOME's Calendar has one on Ubuntu 24.04.
   Before, it pressed the number on the page that was open: "January 2" became December 2, and
   "March 14" became December 14.

@@ -953,6 +953,11 @@ struct Translator {
     when: Option<When>,
     /// What is asked for.
     request: String,
+    /// A press on a day, held back until the next step is known
+    /// ([`event::on_a_day`]).
+    day: Option<Action>,
+    /// What to say instead of "done" ([`event::misplaced`]).
+    wrong: Option<String>,
 }
 
 impl Translator {
@@ -971,6 +976,8 @@ impl Translator {
             turned: None,
             when: None,
             request: String::new(),
+            day: None,
+            wrong: None,
         }
     }
 
@@ -986,6 +993,11 @@ impl Translator {
             request,
             ..self
         }
+    }
+
+    /// What the calendar has got wrong, if anything.
+    fn but(self, wrong: Option<String>) -> Self {
+        Translator { wrong, ..self }
     }
 
     /// Nothing more of the reply matters.
@@ -1014,6 +1026,7 @@ impl Translator {
         if whole || line.starts_with("done ") {
             self.take(&line, &mut out);
         }
+        out.extend(self.day.take().as_ref().map(json));
         // Words alone would read as an answer; the model only thought out
         // loud, so it gets another look.
         if self.said && self.steps == 0 && !self.ended {
@@ -1036,6 +1049,7 @@ impl Translator {
             }
             // The day is chosen from the page once that is there.
             Some(Instead::Turn(turn)) => {
+                out.extend(self.day.take().as_ref().map(json));
                 out.push_str(&presses(elements, &turn));
                 self.steps += turn.times.min(PRESSES);
                 self.turned = Some(turn);
@@ -1045,6 +1059,8 @@ impl Translator {
             None => {}
         }
         let step = step.map(|s| self.action(s));
+        let form = matches!(&step, Some(Ok(a)) if event::opens_the_form(a));
+        out.extend(self.day.take().filter(|_| !form).as_ref().map(json));
         let when = self.when.as_ref();
         let undoes = |a: &Action| when.is_some_and(|w| event::undoes(elements, a, w));
         match step {
@@ -1052,6 +1068,10 @@ impl Translator {
             Some(Ok(a)) if undoes(&a) => self.said = true,
             Some(Ok(a)) if a.validate().is_ok() => {
                 self.steps += 1;
+                if event::on_a_day(elements, &a) && !self.full() {
+                    self.day = Some(a);
+                    return;
+                }
                 out.push_str(&json(&a));
                 out.extend(event::end_too(elements, &a).iter().map(json));
             }
@@ -1175,6 +1195,9 @@ impl Translator {
             }
             Step::Done(d) => {
                 self.ended = true;
+                if let Some(wrong) = &self.wrong {
+                    return prose("Question: ", wrong);
+                }
                 let d = hours::as_made(d, &self.request, self.when.as_ref());
                 return prose("Done: ", &d);
             }
@@ -1326,6 +1349,8 @@ pub struct CompactPlanner {
     /// The page that the last steps turn, and for which request.
     turning: Arc<Mutex<Option<(String, Paging)>>>,
     timing: Mutex<Option<Timing>>,
+    /// The events that the calendar showed before one was made.
+    before: Mutex<Vec<String>>,
 }
 
 /// The time of an event being set in a form ([`event`]).
@@ -1353,7 +1378,25 @@ impl CompactPlanner {
             inner,
             turning: Arc::default(),
             timing: Mutex::default(),
+            before: Mutex::default(),
         }
+    }
+
+    /// What the calendar has got wrong about the event that was made last, if
+    /// anything.
+    fn misplaced(&self, view: &TaskView) -> Option<String> {
+        let elements = &view.screen.as_deref()?.elements;
+        let mut before = lock(&self.before);
+        let Some(made) = event::made(&view.did) else {
+            if let Some(events) = event::on_page(elements) {
+                *before = events.into_iter().map(str::to_string).collect();
+            } else if view.did.is_empty() {
+                before.clear();
+            }
+            return None;
+        };
+        let when = hours::when(&view.request);
+        event::misplaced(elements, &before, &made, when.as_ref())
     }
 
     /// The steps that set the time of a new event, if it is time for that.
@@ -1465,7 +1508,10 @@ impl Planner for CompactPlanner {
             let started = Instant::now();
             let model = self.inner.model().to_string();
             let asked = view.request.clone();
-            let known = view.next.as_ref().map(json);
+            let wrong = self.misplaced(view);
+            let screen = view.screen.as_deref();
+            let small = screen.and_then(|s| event::close(&s.elements, &view.did));
+            let known = view.next.as_ref().or(small.as_ref()).map(json);
             let mut known = known.or_else(|| self.turn_on(view));
             let (mut view, mut when) = (view.clone(), None);
             if known.is_none() {
@@ -1490,6 +1536,7 @@ impl Planner for CompactPlanner {
                 ));
             }
             event::hide_ends(&mut view.did);
+            event::hide_closing(&mut view.did);
             let ask = PlanRequest {
                 system: SYSTEM.into(),
                 turns: vec![Turn::user(user_text(&view, OS))],
@@ -1505,7 +1552,8 @@ impl Planner for CompactPlanner {
             let dates = today.and_then(|t| days::dates(&view.request, t));
             let mut steps = Translator::new(view.screen.clone(), &view.did)
                 .on(dates)
-                .at(when, &asked);
+                .at(when, &asked)
+                .but(wrong);
             let (request, turning) = (asked, self.turning.clone());
             Ok(spawn_reply(
                 started,

@@ -1,4 +1,5 @@
-//! The time of a new event, set in the form of GNOME's Calendar.
+//! A new event in GNOME's Calendar: its time, its day, and whether the
+//! calendar has it as it was filled in.
 //!
 //! That form begins as one for the whole day. The model learned that such a
 //! calendar takes no time from it: it wrote the time into the title, and the
@@ -10,12 +11,186 @@
 //! for the minute and, on a clock of twelve hours, a menu with AM and PM.
 //! Since GNOME 48 there is a choice of "All Day" and "Time Slot", with a field
 //! "Start Time" that takes a time as text.
+//!
+//! Since then a press on a day of the month opens a small window for a new
+//! event, too. The model presses the day and then "Add Event", which leaves
+//! that window open, and the form behind it misses the days that are filled in
+//! there: every event went on the day of today. So the day is left out
+//! ([`on_a_day`]), and such a window is closed ([`close`]).
 
 use deskmage_core::action::{Action, Target};
+use deskmage_core::keys::KeyCombo;
 use deskmage_core::snapshot::{Element, Role};
 
 use super::{Did, named, typed_into, upward};
 use crate::task::hours::{Time, When, shown};
+
+/// What a step was that worked.
+fn done(d: &Did) -> Option<&Action> {
+    match d {
+        Did::Step {
+            action,
+            failed: None,
+            ..
+        } => Some(action),
+        _ => None,
+    }
+}
+
+/// Whether `a` presses a day on the page of a month. Its name is not looked
+/// at: the model gives the right number, and calls the day "TUE".
+pub fn on_a_day(elements: &[Element], a: &Action) -> bool {
+    let Action::Press { target } = a else {
+        return false;
+    };
+    let i = target.element.map_or(usize::MAX, |t| t.index as usize);
+    let Some(e) = elements.get(i) else {
+        return false;
+    };
+    let mut around = upward(elements, i).map(|a| &elements[a]);
+    // In each day is a button for more events. It has no name without any.
+    let day = match e.role {
+        Role::Cell => true,
+        Role::Button => e.label.trim().is_empty() && around.any(|a| a.role == Role::Cell),
+        _ => false,
+    };
+    day && around.any(|a| a.role == Role::Group && a.label.trim() == "Month")
+}
+
+/// Whether `a` opens the form for a new event.
+pub fn opens_the_form(a: &Action) -> bool {
+    matches!(a, Action::Press { target } if target.label.as_deref() == Some("Add Event"))
+}
+
+/// What closes the small window for a new event that a press on a day opened.
+/// It takes no time, and an event from it lasts until the next midnight.
+pub fn close(elements: &[Element], did: &[Did]) -> Option<Action> {
+    let form = Form { elements };
+    form.one(&Role::Button, "Edit Details")?;
+    form.all()
+        .find(|e| e.role == Role::StaticText && e.label.starts_with("New Event "))?;
+    match done(did.last()?)? {
+        Action::Press { .. } | Action::Click { .. } => Some(escape()?),
+        _ => None,
+    }
+}
+
+fn escape() -> Option<Action> {
+    let combo: KeyCombo = "escape".parse().ok()?;
+    Some(Action::Key {
+        combo,
+        target: None,
+    })
+}
+
+/// Takes what [`close`] did out of what was done.
+pub fn hide_closing(did: &mut Vec<Did>) {
+    let escape = escape();
+    let mut pressed = false;
+    did.retain(|d| {
+        let a = done(d);
+        let ours = pressed && a.is_some() && a == escape.as_ref();
+        pressed = matches!(a, Some(Action::Press { .. } | Action::Click { .. }));
+        !ours
+    });
+}
+
+/// An event as it was filled in, before "Save" was pressed.
+#[derive(Debug, Default, PartialEq)]
+pub struct Made {
+    title: String,
+    /// When it starts and ends, as the fields take a day: "1/5/27".
+    first: Option<String>,
+    last: Option<String>,
+}
+
+/// The last event that was made.
+pub fn made(did: &[Did]) -> Option<Made> {
+    let (mut form, mut made) = (Made::default(), None);
+    for a in did.iter().filter_map(done) {
+        match a {
+            Action::SetValue { target, value } => match target.label.as_deref() {
+                Some("Title") => form.title = value.trim().to_string(),
+                Some("Start Date") => form.first = Some(value.clone()),
+                Some("End Date") => form.last = Some(value.clone()),
+                _ => {}
+            },
+            Action::Press { target } if target.label.as_deref() == Some("Save") => {
+                let filled = std::mem::take(&mut form);
+                made = Some(filled).filter(|m| !m.title.is_empty()).or(made);
+            }
+            _ => {}
+        }
+    }
+    made
+}
+
+/// The events on a page of the calendar, if it is one: what each is called,
+/// and on the next line "01/05/27, 10:00 - 11:00", or only days.
+pub fn on_page(elements: &[Element]) -> Option<Vec<&str>> {
+    let form = Form { elements };
+    form.one(&Role::Button, "Add Event")?;
+    let with_a_day = |e: &&Element| {
+        let at = e.label.split_once('\n').map_or("", |(_, at)| at);
+        e.role == Role::Button && at.starts_with(|c: char| c.is_ascii_digit())
+    };
+    let events = form.all().filter(with_a_day);
+    Some(events.map(|e| e.label.as_str()).collect())
+}
+
+/// What is wrong, if the calendar does not have the event that was `made` where
+/// it was to go. `before` are the events that were there already.
+pub fn misplaced(
+    elements: &[Element],
+    before: &[String],
+    made: &Made,
+    when: Option<&When>,
+) -> Option<String> {
+    let new = on_page(elements)?.into_iter().filter(|e| {
+        let was_there = before.iter().any(|b| b == e);
+        !was_there && e.lines().next() == Some(made.title.as_str())
+    });
+    let places: Vec<&str> = new.filter_map(|e| e.lines().nth(1)).collect();
+    let right = places.iter().any(|at| made.is_at(at, when));
+    places.first().filter(|_| !right).map(|at| {
+        format!(
+            "The calendar has \"{}\" for {at}, which is not what you asked for. Please correct it \
+             there.",
+            made.title
+        )
+    })
+}
+
+impl Made {
+    /// Whether `at` is where it was to go: "01/05/27", "01/05/27 - 01/08/27",
+    /// "01/05/27, 10:00 - 11:00", "01/05/27 22:00 - 01/06/27 02:00".
+    fn is_at(&self, at: &str, when: Option<&When>) -> bool {
+        // 27 and 2027 are the same year.
+        let numbers = |day: &str| -> Vec<u32> {
+            let parts = day.split(|c: char| !c.is_ascii_digit());
+            parts
+                .filter_map(|n| n.parse().ok())
+                .map(|n: u32| n % 100)
+                .collect()
+        };
+        let (from, to) = at.split_once(" - ").unwrap_or((at, ""));
+        let (first, start) = from.split_once([',', ' ']).unwrap_or((from, ""));
+        let first = numbers(first);
+        let (last, end) = to.split_once(' ').unwrap_or((to, ""));
+        let (last, end) = match numbers(last) {
+            last if last.len() == first.len() => (last, end),
+            _ => (first.clone(), to),
+        };
+        // A day that is written in another way tells nothing.
+        let same = |day: &Option<String>, shown: &[u32]| {
+            let day = day.as_deref().map(numbers);
+            day.is_none_or(|d| d.len() != shown.len() || d == shown)
+        };
+        let in_time =
+            |w: &When| shown(start) == Some(w.start) && (w.end.is_none() || shown(end) == w.end);
+        same(&self.first, &first) && same(&self.last, &last) && when.is_none_or(in_time)
+    }
+}
 
 /// What to do next so that the form for a new event is one for `when`.
 /// Nothing, if it is. `None`: there is no such form on the screen.
@@ -78,8 +253,10 @@ pub fn end_too(elements: &[Element], a: &Action) -> Vec<Action> {
     let time = |e: &Element| shown(e.value.as_deref()?);
     match (field("Start Time"), field("End Time")) {
         (Some(from), Some(to)) => {
-            let hour = time(from).and_then(|t| t.later(60));
-            if hour.is_none() || hour != time(to) {
+            let (start, end) = (time(from), time(to));
+            let hour = start.and_then(|t| t.later(60));
+            // One before the start is still to be moved by the calendar.
+            if end > start && end != hour {
                 also.extend(to.value.clone().map(|v| set(to, v)));
             }
         }
@@ -195,9 +372,12 @@ impl<'a> Form<'a> {
             wanted.push((field("End Time")?, end));
         }
         let mut steps = Vec::new();
+        // What is written in a field is not read while the cursor is there.
+        let mut unread = false;
         for (field, time) in wanted {
             let now = field.value.as_deref().unwrap_or_default();
             if shown(now) == Some(time) {
+                unread |= field.focused;
                 continue;
             }
             // It takes them as it writes them.
@@ -209,7 +389,7 @@ impl<'a> Form<'a> {
             // it leaves.
             steps.extend([set(field, text), press(field)]);
         }
-        if let Some(title) = field("Title").filter(|_| !steps.is_empty()) {
+        if let Some(title) = field("Title").filter(|_| unread || !steps.is_empty()) {
             steps.push(press(title));
         }
         Some(steps)

@@ -700,6 +700,14 @@ fn the_time_of_an_event_is_set_in_the_form_with_fields() {
         told_steps(&event_50(Some(["10:00", "11:00"])), until).as_deref(),
         Some("set End Time = 14:30; press End Time; press Title")
     );
+    // It is written there, but not read before the cursor leaves.
+    let form = event_50(Some(["10:00", "01:00"]));
+    let typing = form.elements.iter().map(|e| Element {
+        focused: e.label == "Start Time",
+        ..e.clone()
+    });
+    let form = screen("Calendar", typing.collect());
+    assert_eq!(told_steps(&form, at_ten).as_deref(), Some("press Title"));
     // It is not a form for a new event.
     assert_eq!(told_steps(&mail(), until), None);
 }
@@ -758,6 +766,8 @@ fn an_event_ends_on_the_day_it_starts() {
     for (form, want) in [
         (event_50(None), &[start, end, start][..]),
         (event_50(Some(["02:00 PM", "03:00 PM"])), &[start, end]),
+        // That is not its end, but the calendar has not moved it yet.
+        (event_50(Some(["02:00 PM", "01:00 AM"])), &[start, end]),
         // It would become an hour long.
         (
             event_50(Some(["02:00 PM", "03:30 PM"])),
@@ -814,6 +824,234 @@ fn an_event_ends_on_the_day_it_starts() {
     let form = screen("Your stay", form.collect());
     let reply = "set 0 \"Start Date\" = \"1/5/27\"\n";
     assert_eq!(actions(&form, reply).len(), 1);
+}
+
+/// A page of GNOME's Calendar 50, from December 27 to January 30, with these
+/// events and with what else is there.
+fn month_50(events: &[&str], more: &[(&str, &str)]) -> Arc<Snapshot> {
+    let mut e = vec![element(0, "window", "Calendar")];
+    let mut put = |role: &str, label: &str, parent: usize| {
+        let i = e.len();
+        let parent = Some(u32::try_from(parent).unwrap());
+        e.push(Element {
+            parent,
+            ..element(i, role, label)
+        });
+        i
+    };
+    let month = put("group", "Month", 0);
+    let table = put("table", "", month);
+    for n in (27..=31).chain(1..=30) {
+        let name = match n {
+            1 => "January".to_string(),
+            n => n.to_string(),
+        };
+        let day = put("cell", &name, table);
+        put("button", "", day);
+    }
+    for event in events {
+        put("button", event, table);
+    }
+    put("static_text", "TUE", table);
+    put("button", "Next Month", 0);
+    put("button", "Add Event", 0);
+    for (role, label) in more {
+        put(role, label, 0);
+    }
+    screen("Calendar", e)
+}
+
+/// The number of an element, as a reply names it: `7 "30"`.
+fn called(s: &Snapshot, label: &str, nth: usize) -> String {
+    let mut same = s.elements.iter().filter(|e| e.label == label);
+    format!("{} {label:?}", same.nth(nth).unwrap().token.index)
+}
+
+/// Since GNOME 48 a press on a day opens a small window for a new event. The
+/// form that came up behind it missed the days that were filled in: each event
+/// went on the day of today.
+#[test]
+fn a_day_is_left_out_before_the_form_for_an_event() {
+    let page = month_50(&[], &[]);
+    let does = |reply: &str| -> Vec<String> {
+        let pressed = actions(&page, reply).into_iter().map(|a| match &a["op"] {
+            op if op == "press" => a["target"]["label"].as_str().unwrap().to_string(),
+            op => op.as_str().unwrap().to_string(),
+        });
+        pressed.collect()
+    };
+    let add = called(&page, "Add Event", 0);
+    let tuesday = called(&page, "29", 0).replace("29", "TUE");
+    // The button in the day shows a 0 as well.
+    let zero = called(&page, "", 2).replace("\"\"", "\"0\"");
+    for day in [
+        called(&page, "30", 0),
+        called(&page, "30", 1),
+        called(&page, "January", 0),
+        tuesday,
+        zero,
+    ] {
+        let reply = format!("press {day}\npress {add}\n");
+        assert_eq!(does(&reply), ["Add Event"], "{day}");
+    }
+    // With anything else, or nothing, after it the day is pressed.
+    let (day, next) = (called(&page, "30", 0), called(&page, "Next Month", 0));
+    assert_eq!(does(&format!("press {day}\n")), ["30"]);
+    let both = does(&format!("press {day}\npress {next}\npress {add}\n"));
+    assert_eq!(both, ["30", "Next Month", "Add Event"]);
+    let done = translated(&page, &format!("press {day}\ndone That is Wednesday.\n"));
+    let (first, last) = done.split_once('\n').unwrap();
+    assert!(first.contains("\"30\""), "{first}");
+    assert_eq!(last, "Done: That is Wednesday.\n");
+    // Elsewhere it is chosen that way.
+    let page = little_month(&["", "December", ""], &[29..=30, 1..=31, 1..=9]);
+    let (day, add) = (called(&page, "14", 0), called(&page, "Add Event", 0));
+    let reply = format!("press {day}\npress {add}\n");
+    assert_eq!(actions(&page, &reply).len(), 2);
+}
+
+/// What was done, from the lines that the model wrote.
+fn all_done(lines: &[&str]) -> Vec<Did> {
+    lines.iter().map(|l| did(l, None, &[])).collect()
+}
+
+/// A planner of the short prompt that always gets `reply`, and what it says to
+/// a request with a page and with what was done.
+struct Asked {
+    inner: Arc<ScriptedPlanner>,
+    planner: CompactPlanner,
+    request: &'static str,
+}
+
+impl Asked {
+    fn new(request: &'static str, reply: &str) -> Self {
+        let replies = (0..9).map(|_| reply.to_string());
+        let inner = Arc::new(ScriptedPlanner::replies("small", replies));
+        Asked {
+            planner: CompactPlanner::new(inner.clone()),
+            inner,
+            request,
+        }
+    }
+
+    async fn says(&self, screen: &Arc<Snapshot>, did: &[&str]) -> String {
+        let req = PlanRequest {
+            system: String::new(),
+            turns: Vec::new(),
+            max_tokens: 4096,
+            task: Some(TaskView {
+                request: self.request.into(),
+                today: Some("Sunday, December 27, 2026".into()),
+                screen: Some(screen.clone()),
+                did: all_done(did),
+                ..TaskView::default()
+            }),
+        };
+        let reply = self.planner.plan(&req).await.unwrap();
+        reply.finish().await.unwrap().reply.text
+    }
+
+    /// The last prompt that the model got.
+    fn prompt(&self) -> String {
+        let requests = self.inner.requests();
+        requests
+            .last()
+            .map_or(String::new(), |r| format!("{:?}", r.turns))
+    }
+}
+
+#[tokio::test]
+async fn the_small_window_for_an_event_is_closed() {
+    let small = [
+        ("static_text", "New Event on December 30"),
+        ("button", "Edit Details"),
+        ("button", "Save Event"),
+    ];
+    let (page, open) = (month_50(&[], &[]), month_50(&[], &small));
+    let asked = Asked::new("put the vet in my calendar for Wednesday", "ask What?");
+    let day = r#"press 7 "30""#;
+    let said = asked.says(&open, &[day]).await;
+    assert!(
+        said.contains(r#""op":"key""#) && said.contains("Escape"),
+        "{said}"
+    );
+    assert_eq!(asked.inner.requests().len(), 0);
+    // The model is told of nothing that it did not do.
+    assert_eq!(
+        asked.says(&page, &[day, "key Escape"]).await,
+        "Question: What?\n"
+    );
+    let prompt = asked.prompt();
+    assert!(
+        prompt.contains(r#"press \"30\""#) && !prompt.contains("key Escape"),
+        "{prompt}"
+    );
+    // One that someone else opened is not touched.
+    for did in [&[][..], &[r#"set 1 "Title" = "The vet""#]] {
+        assert_eq!(asked.says(&open, did).await, "Question: What?\n");
+    }
+}
+
+/// It was asked for 1 PM. The calendar had it at midnight, and Deskmage said:
+/// "It starts at 1:00 PM."
+#[tokio::test]
+async fn an_event_that_went_wrong_is_not_done() {
+    const TEAM: &str = "Team meeting\n12/28/26, 09:00 - 09:30";
+    let lunch = "put Lunch in my calendar on Friday at 1 pm";
+    let vet = "put Vet in my calendar for Wednesday";
+    let days = "add Vet to my calendar from December 30 to January 2";
+    let made = |title: &str, days: [&str; 2]| {
+        [
+            format!("set 1 \"Title\" = {title:?}"),
+            format!("set 2 \"Start Date\" = {:?}", days[0]),
+            format!("set 3 \"End Date\" = {:?}", days[1]),
+            "press 4 \"Save\"".to_string(),
+        ]
+    };
+    let (friday, wednesday) = (["1/1/27"; 2], ["12/30/26"; 2]);
+    let several = ["12/30/26", "1/2/27"];
+    for (request, title, filled, event, right) in [
+        (lunch, "Lunch", friday, "01/01/27, 13:00 - 14:00", true),
+        (
+            lunch,
+            "Lunch",
+            friday,
+            "01/01/27, 01:00 pm - 02:00 pm",
+            true,
+        ),
+        (lunch, "Lunch", friday, "01/01/27, 00:00 - 01:00", false),
+        (lunch, "Lunch", friday, "12/27/26, 13:00 - 14:00", false),
+        (lunch, "Lunch", friday, "01/01/27", false),
+        (vet, "Vet", wednesday, "12/30/26", true),
+        (vet, "Vet", wednesday, "30.12.2026", false),
+        (vet, "Vet", wednesday, "12/27/26", false),
+        (vet, "Vet", wednesday, "12/30/26 - 12/30/27", false),
+        (days, "Vet", several, "12/30/26 - 01/02/27", true),
+        (days, "Vet", several, "12/30/26", false),
+        // It says nothing of a day in words.
+        (vet, "Vet", ["Wednesday"; 2], "12/27/26", true),
+    ] {
+        let asked = Asked::new(request, "done It is there.");
+        asked.says(&month_50(&[TEAM], &[]), &[]).await;
+        let did = made(title, filled);
+        let did: Vec<&str> = did.iter().map(String::as_str).collect();
+        let label = format!("{title}\n{event}");
+        let said = asked.says(&month_50(&[TEAM, &label], &[]), &did).await;
+        let wrong = format!(
+            "Question: The calendar has {title:?} for {event}, which is not what you asked for. \
+             Please correct it there.\n"
+        );
+        assert_eq!(said == wrong, !right, "{request}, {event}: {said}");
+        assert_eq!(said.starts_with("Done: It is there."), right, "{said}");
+    }
+
+    // One of that name was there before, and the new one is on another page.
+    let asked = Asked::new(vet, "done It is there.");
+    let page = month_50(&["Vet\n12/28/26"], &[]);
+    asked.says(&page, &[]).await;
+    let did = made("Vet", ["3/30/27"; 2]);
+    let did: Vec<&str> = did.iter().map(String::as_str).collect();
+    assert_eq!(asked.says(&page, &did).await, "Done: It is there.\n");
 }
 
 /// GNOME's Calendar took "January 12" for a day in the year 12.
