@@ -108,6 +108,27 @@ pub(crate) fn shown(text: &str) -> Option<Time> {
     whole.then_some(time)
 }
 
+/// What a small model says of an event that it made for `request`, with its
+/// time if that was set (`when`), and without one that nobody named: "Haircut
+/// is in the calendar on December 29 at 02:00." It takes the first hour that
+/// the calendar shows beside its days.
+pub(crate) fn as_made(said: String, request: &str, when: Option<&When>) -> String {
+    let words: Vec<String> = request.split_whitespace().map(plain).collect();
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let named = (0..words.len()).any(|i| span_at(&words[i..], None).is_some());
+    let at = said.trim_end_matches('.').rsplit_once(" at ");
+    let at = at.and_then(|(event, time)| Some((event, shown(time)?)));
+    match (at, when) {
+        (Some((_, time)), Some(when)) if time == when.start => said,
+        (Some((event, _)), Some(when)) => format!("{event}. {when}"),
+        (Some((event, _)), None) if !named && event.contains(" in the calendar on ") => {
+            format!("{event}.")
+        }
+        (None, Some(when)) if !said.contains(&when.start.to_string()) => format!("{said} {when}"),
+        _ => said,
+    }
+}
+
 /// When the event is that `request` asks for. `None`: it names no time, or
 /// more than one.
 pub(crate) fn when(request: &str) -> Option<When> {
@@ -484,6 +505,45 @@ mod tests {
             let told = told.as_ref().map(|(t, r)| (t.as_str(), r.as_str()));
             assert_eq!(told, Some((time, rest)), "{request}");
         }
+    }
+
+    #[test]
+    fn an_event_is_told_with_its_own_time_only() {
+        let told = |said: &str, request| as_made(said.into(), request, None);
+        let haircut = "I have a haircut on Tuesday, put it in my calendar";
+        let short = "Haircut is in the calendar on December 29.";
+        for time in ["02:00", "12:00 PM", "2:00 am"] {
+            let said = format!("Haircut is in the calendar on December 29 at {time}.");
+            assert_eq!(told(&said, haircut), short);
+            // It was asked for.
+            let request = "put a haircut in my calendar on Tuesday at 2";
+            assert_eq!(told(&said, request), said);
+        }
+        for said in [
+            short,
+            "On December 29 you have Haircut at 09:00.",
+            "Haircut is in the calendar on December 29 at Luigi's.",
+        ] {
+            assert_eq!(told(said, haircut), said);
+        }
+        // It was set.
+        let told = |said: &str, request| as_made(said.into(), request, when(request).as_ref());
+        let swim = "add Swimming to my calendar on Saturday at 9";
+        let it_is = "Swimming is in the calendar on January 2";
+        for (at, then) in [
+            (".", ". It starts at 9:00 AM."),
+            (" at 02:00.", ". It starts at 9:00 AM."),
+            (" at 9:00 AM.", " at 9:00 AM."),
+            (" at 09:00.", " at 09:00."),
+        ] {
+            assert_eq!(
+                told(&format!("{it_is}{at}"), swim),
+                format!("{it_is}{then}")
+            );
+        }
+        let class = "add Swimming to my calendar on Saturday from 9 to 10:30";
+        let want = format!("{it_is}. It is from 9:00 AM to 10:30 AM.");
+        assert_eq!(told(&format!("{it_is}."), class), want);
     }
 
     #[test]

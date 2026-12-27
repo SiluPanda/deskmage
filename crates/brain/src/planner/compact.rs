@@ -951,6 +951,8 @@ struct Translator {
     /// The time of the event that was made, if it was not the model that set
     /// it.
     when: Option<When>,
+    /// What is asked for.
+    request: String,
 }
 
 impl Translator {
@@ -968,6 +970,7 @@ impl Translator {
             dates: None,
             turned: None,
             when: None,
+            request: String::new(),
         }
     }
 
@@ -976,8 +979,13 @@ impl Translator {
         Translator { dates, ..self }
     }
 
-    fn at(self, when: Option<When>) -> Self {
-        Translator { when, ..self }
+    fn at(self, when: Option<When>, request: &str) -> Self {
+        let request = request.to_string();
+        Translator {
+            when,
+            request,
+            ..self
+        }
     }
 
     /// Nothing more of the reply matters.
@@ -1163,11 +1171,8 @@ impl Translator {
             }
             Step::Done(d) => {
                 self.ended = true;
-                // It may have read it on the screen.
-                let new = |w: &&When| !d.contains(&w.start.to_string());
-                let when = self.when.as_ref().filter(new);
-                let when = when.map(|w| format!(" {w}")).unwrap_or_default();
-                return prose("Done: ", &(d + &when));
+                let d = hours::as_made(d, &self.request, self.when.as_ref());
+                return prose("Done: ", &d);
             }
             Step::Ask(q) => {
                 self.ended = true;
@@ -1496,7 +1501,7 @@ impl Planner for CompactPlanner {
             let dates = today.and_then(|t| days::dates(&view.request, t));
             let mut steps = Translator::new(view.screen.clone(), &view.did)
                 .on(dates)
-                .at(when);
+                .at(when, &asked);
             let (request, turning) = (asked, self.turning.clone());
             Ok(spawn_reply(
                 started,
