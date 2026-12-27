@@ -30,7 +30,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::action::{Action, ExecMode};
+use crate::action::{Action, ExecMode, MouseButton};
 use crate::keys::{Key, KeyCombo, Modifier, Modifiers, NamedKey};
 use crate::platform::terminal_line_candidates;
 use crate::snapshot::{AppContext, Role, after_the_gap};
@@ -262,6 +262,20 @@ impl TerminalLine {
             _ => Self::Known(terminal_line_candidates(buffer)),
         }
     }
+
+    /// The same line with `typed` in it, which the terminal has not shown so
+    /// far. Nobody knows how much of it is there already.
+    pub fn with(self, typed: &str) -> Self {
+        match self {
+            Self::Known(mut lines) if !typed.trim().is_empty() => {
+                let longer: Vec<String> = lines.iter().map(|l| format!("{l}{typed}")).collect();
+                lines.extend(longer);
+                lines.push(typed.into());
+                Self::Known(lines)
+            }
+            line => line,
+        }
+    }
 }
 
 /// zsh's names for what is open, shown in its continuation prompt
@@ -442,6 +456,27 @@ fn may_be_access_key(ctx: &ActionContext<'_>, combo: &KeyCombo) -> bool {
 fn submits(combo: &KeyCombo) -> bool {
     combo.key == Key::Named(NamedKey::Return)
         || (combo.mods.contains(Modifier::Control) && matches!(combo.key, Key::Char('m' | 'j')))
+}
+
+/// Does this put into a terminal what was copied or marked before? Windows'
+/// own do that on a right-click.
+fn pastes(action: &Action, app: &AppContext) -> bool {
+    match action {
+        Action::Key { combo, .. } => {
+            let held = |m| combo.mods.contains(m);
+            let shortcut = held(Modifier::Command) || held(Modifier::Control);
+            shortcut && matches!(combo.key, Key::Char('v' | 'V'))
+        }
+        Action::Click { button, .. } => match button {
+            MouseButton::Left => false,
+            MouseButton::Middle => true,
+            MouseButton::Right => {
+                let program = app.bundle_id.as_deref().unwrap_or("");
+                program.to_ascii_lowercase().ends_with(".exe")
+            }
+        },
+        _ => false,
+    }
 }
 
 /// Coarse app categories that change what an action means.
@@ -1223,6 +1258,9 @@ impl Firewall {
         if let Some(loss) = ctx.loses {
             v.add(RiskTier::Red, "text_loss", loss.to_string());
         }
+        if cats.terminal && pastes(ctx.action, ctx.app) {
+            v.add(RiskTier::Red, "terminal_paste", "");
+        }
 
         // App-wide escalations: any mutating input inside these apps is Red.
         let mutating = match ctx.action {
@@ -1279,6 +1317,10 @@ impl Firewall {
         }
         if any_phrase(label, ALWAYS_RED_SECURITY_WORDS) {
             v.add(RiskTier::Red, "security_change", format!("{label:?}"));
+        }
+        if cats.terminal && (any_phrase(label, &["paste"]) || lexicon::PASTE_LABELS.matches(label))
+        {
+            v.add(RiskTier::Red, "terminal_paste", "");
         }
         // What a mail or a song is called is no warning.
         let button = of.is_none_or(|t| matches!(t.role, Role::Button | Role::MenuItem));

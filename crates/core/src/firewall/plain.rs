@@ -37,6 +37,7 @@ fn sentence(r: &Reason) -> String {
         "unverified_click" => "What is at this spot can't be read.",
         "terminal_control_char" => "This sends a control character to a terminal.",
         "unknown_terminal_line" => "What this terminal would run can't be read.",
+        "terminal_paste" => "A terminal may run what is pasted at once, whatever that is.",
         "terminal_continuation" => "An earlier line goes on here: the shell runs both.",
         "menu_letter" => "A letter picks something in an open menu.",
         "control_char" => "The text has a character in it that works like a key.",

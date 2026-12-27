@@ -795,6 +795,72 @@ fn typed_lines_are_judged_as_the_shell_joins_them() {
     );
 }
 
+/// Nobody has seen what was copied, and a shell may run it at once.
+#[test]
+fn whatever_pastes_into_a_terminal_asks() {
+    use crate::action::MouseButton::{Left, Middle, Right};
+    let mac = app("com.apple.Terminal");
+    let linux = app("org.gnome.Ptyxis");
+    let windows = app("WindowsTerminal.exe");
+    let editor = app("com.apple.TextEdit");
+    let line = TerminalLine::Known(vec!["$ ".into()]);
+    let shell = ElementInfo::new(Role::TextArea, "shell");
+    let press = |combo: &str| Action::Key {
+        combo: combo.parse().unwrap(),
+        target: None,
+    };
+    let click = |button| Action::Click {
+        target: Target::label("shell"),
+        button,
+        count: 1,
+        modifiers: Vec::new(),
+    };
+    let menu = |label: &str| (ElementInfo::new(Role::MenuItem, label), click(Left));
+    let on_shell = |action| (shell.clone(), action);
+    for (app, (on, action), asks) in [
+        (&mac, on_shell(press("cmd+v")), true),
+        (&linux, on_shell(press("ctrl+shift+v")), true),
+        (&windows, on_shell(press("ctrl+v")), true),
+        (&editor, on_shell(press("cmd+v")), false),
+        (&mac, on_shell(press("cmd+c")), false),
+        (&mac, on_shell(press("v")), false),
+        (&linux, on_shell(click(Middle)), true),
+        (&windows, on_shell(click(Right)), true),
+        (&linux, on_shell(click(Right)), false),
+        (&linux, on_shell(click(Left)), false),
+        (&mac, menu("Paste"), true),
+        (&mac, menu("Paste Escaped Text"), true),
+        (&linux, menu("Einfügen"), true),
+        (&windows, menu("貼り付け"), true),
+        (&mac, menu("Copy"), false),
+        (&editor, menu("Paste"), false),
+    ] {
+        let v = Firewall::default().classify(&ctx(&action, app, Some(&on), Some(&shell), &line));
+        let case = format!("{action:?} on {on:?} in {:?}: {v:?}", app.bundle_id);
+        assert_eq!(v.tier == RiskTier::Red, asks, "{case}");
+        assert_eq!(v.explain().contains("whatever that is"), asks, "{case}");
+    }
+}
+
+/// What was typed and does not show yet is in the line, with whatever is there.
+#[test]
+fn a_line_can_have_more_in_it_than_it_shows() {
+    let known = |lines: &[&str]| TerminalLine::Known(lines.iter().map(|l| (*l).into()).collect());
+    for (shown, typed, all) in [
+        (known(&["$ "]), "make", known(&["$ ", "$ make", "make"])),
+        (
+            known(&["$ rm"]),
+            " -r x",
+            known(&["$ rm", "$ rm -r x", " -r x"]),
+        ),
+        (known(&["$ "]), " ", known(&["$ "])),
+        (TerminalLine::Unknown, "make", TerminalLine::Unknown),
+        (TerminalLine::Continued, "make", TerminalLine::Continued),
+    ] {
+        assert_eq!(shown.with(typed), all);
+    }
+}
+
 #[test]
 fn a_terminal_line_that_continues_another_is_never_read_alone() {
     use TerminalLine::{Continued, Known};

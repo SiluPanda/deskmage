@@ -722,6 +722,27 @@ const PAST_A_WARNING: Table = &[
     ("ar", &["على أي حال", "على أية حال", "بأي حال"]),
 ];
 
+/// What a terminal's menu calls it.
+const PASTE: Table = &[
+    ("es", &["pegar"]),
+    ("fr", &["coller"]),
+    ("de", &["einfügen", "einsetzen"]),
+    ("pt", &["colar"]),
+    ("it", &["incolla"]),
+    ("nl", &["plakken", "plak"]),
+    ("sv", &["klistra in"]),
+    ("pl", &["wklej"]),
+    ("tr", &["yapıştır"]),
+    ("id", &["tempel", "tempelkan"]),
+    ("ru", &["вставить"]),
+    ("uk", &["вставити"]),
+    ("ja", &["ペースト", "貼り付け"]),
+    ("zh", &["粘贴", "貼上"]),
+    ("ko", &["붙여넣기", "붙이기"]),
+    ("hi", &["पेस्ट", "चिपकाएँ", "चिपकाएं"]),
+    ("ar", &["لصق", "الصق"]),
+];
+
 /// What a field for a password is called.
 const PASSWORD: Table = &[
     (
@@ -784,6 +805,7 @@ pub(super) static SUBMIT_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::n
 pub(super) static TRASH_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(TRASH));
 pub(super) static PAST_A_WARNING_LABELS: LazyLock<Lexicon> =
     LazyLock::new(|| Lexicon::new(PAST_A_WARNING));
+pub(super) static PASTE_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(PASTE));
 static PASSWORD_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(PASSWORD));
 
 /// Whether a text field with this label is one for a password, going by

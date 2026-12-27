@@ -765,6 +765,11 @@ pub struct Engine {
     /// The app with a field that text went into, while the focus has not
     /// moved since ([`PlatformAccessibility::reads_on_leaving`]).
     unread: Mutex<Option<i32>>,
+    /// What keys did last, in any batch, until it shows. A terminal's line
+    /// stays until it is run.
+    unshown: Mutex<Option<Keyed>>,
+    /// The last field that did not show what keys wrote in it.
+    silent: AtomicU64,
     /// All of a text was chosen by the last input, of any batch: what is
     /// typed next takes its place.
     all_chosen: AtomicBool,
@@ -1028,6 +1033,9 @@ struct Run {
     again: bool,
     /// Where the focus may still be going, after the steps before.
     moving: Option<Moving>,
+    /// The key of the step before may have sent it elsewhere. Kept in a step
+    /// that goes to the focus: it may not be where the app says.
+    left: Option<Left>,
     /// The step before may have opened something, which the app does in its
     /// own time too ([`takes_a_moment`]).
     opening: bool,
@@ -1040,6 +1048,100 @@ struct Run {
     /// The screen is not what it was when the current step was planned, but
     /// what the step is about is: the error that its ref is void.
     amid: Option<StepError>,
+}
+
+/// What keys did last to a field, or to the line of a terminal. The app reads
+/// them in its own time: what it is asked through accessibility overtakes
+/// them, and what it shows is still without them.
+struct Keyed {
+    source: ElementSource,
+    field: LiveElement,
+    terminal: bool,
+    /// What was there just before.
+    was: String,
+    /// What they wrote: of several lines, the last one with something in it.
+    /// Nothing for a key that a shell answers with another line, an earlier
+    /// one or one that it completed.
+    wrote: Option<String>,
+    /// All that was typed in a terminal since it ran a line.
+    line: String,
+    /// Has it come? Nothing, if nobody has looked yet.
+    shown: Option<bool>,
+    at: Instant,
+}
+
+impl Keyed {
+    /// Has it come, if this is there now?
+    fn shows_in(&self, now: &str) -> bool {
+        let Some(wrote) = &self.wrote else {
+            return now != self.was;
+        };
+        let wrote = plain(wrote);
+        let times = |all: &str| plain(all).matches(&wrote).count();
+        times(now) > times(&self.was)
+    }
+
+    /// Does a shell put another line there, at the end of this?
+    fn completes(&self) -> bool {
+        self.terminal && self.wrote.as_ref().is_none_or(|t| t.contains('\t'))
+    }
+
+    /// Does a terminal have the whole line where Return runs it, if this is
+    /// what it shows? A list of what fits comes below it.
+    fn is_last_in(&self, now: &str) -> bool {
+        let line = plain(&self.line);
+        let mut lines = now.lines().rev();
+        let last = lines.find(|l| !l.trim().is_empty()).unwrap_or("");
+        plain(last).contains(&line) || plain(now).ends_with(&line)
+    }
+
+    /// Is `now` typed after this, in the same line?
+    fn goes_on_in(&self, now: &Self) -> bool {
+        // A person may have run it, or given it up.
+        let there = self.wrote.is_none() || self.shown != Some(true) || self.is_last_in(&now.was);
+        let same = self.terminal && same_thing(&self.field, &now.field);
+        same && there && self.at.elapsed() < LINE_LASTS
+    }
+}
+
+/// `text` as it is compared with what an app shows of it: a terminal breaks
+/// its lines, and a page may make capitals of what is typed.
+fn plain(text: &str) -> String {
+    let letters = text.chars().filter(|c| !c.is_whitespace());
+    letters.flat_map(char::to_lowercase).collect()
+}
+
+/// A key was pressed that may send the focus elsewhere, and this had it. The
+/// app does that in its own time, or not at all.
+struct Left {
+    from: LiveElement,
+    within: Duration,
+}
+
+impl Left {
+    fn by(combo: &KeyCombo, from: &LiveElement) -> Option<Self> {
+        use NamedKey::{Escape, F, Return, Tab};
+        let held = |m| combo.mods.contains(m);
+        let shortcut = [Modifier::Command, Modifier::Control, Modifier::Alt]
+            .into_iter()
+            .any(held);
+        let within = match combo.key {
+            Key::Named(Tab | Return | Escape) => PAGE_FOCUSES_WITHIN,
+            Key::Named(F(_)) => FIELD_COMES_WITHIN,
+            // These are for the text that has it.
+            Key::Char(c) if shortcut && !"abcixuvyz+-=0".contains(c.to_ascii_lowercase()) => {
+                FIELD_COMES_WITHIN
+            }
+            _ => return None,
+        };
+        let from = from.clone();
+        Some(Self { from, within })
+    }
+
+    /// Is it still there, and nothing has come of the key?
+    fn is_in(&self, l: &LiveElement) -> bool {
+        same_thing(l, &self.from) && l.value == self.from.value
+    }
 }
 
 /// A text field was clicked, or asked to take the focus. Its app puts that
@@ -1214,6 +1316,8 @@ impl Engine {
             looked: AtomicBool::new(false),
             typed: AtomicBool::new(false),
             unread: Mutex::new(None),
+            unshown: Mutex::new(None),
+            silent: AtomicU64::new(0),
             all_chosen: AtomicBool::new(false),
         })
     }
@@ -1538,7 +1642,6 @@ impl Engine {
         app: &AppContext,
         action: &Action,
     ) -> Result<Option<LiveElement>, StepError> {
-        use tokio::sync::broadcast::error::RecvError;
         let clears = matches!(
             action,
             Action::Type {
@@ -1571,7 +1674,8 @@ impl Engine {
                 (Some(_), _) => FOCUS_MOVES_WITHIN,
             };
             let deadline = began + within;
-            let last = run.inputs == 0 || now >= deadline;
+            // It has been waited for, if it was to leave.
+            let last = run.inputs == 0 || run.left.is_some() || now >= deadline;
             if arrived(focused.as_ref()) || run.cancel.is_cancelled() {
                 return Ok(or_clicked(run, focused));
             }
@@ -1584,19 +1688,7 @@ impl Engine {
                 };
             }
             // Not every app says that it moved.
-            let look_again = deadline.min(Instant::now() + LOOK_AGAIN);
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = run.cancel.cancelled() => break,
-                    ev = rx.recv() => match ev {
-                        Ok(UiEvent { kind: UiEventKind::Ax { .. }, .. }) | Err(RecvError::Lagged(_)) => break,
-                        Ok(_) => {}
-                        Err(RecvError::Closed) => return Ok(or_clicked(run, focused)),
-                    },
-                    _ = tokio::time::sleep_until(look_again) => break,
-                }
-            }
+            heard(run, &mut rx, deadline.min(now + LOOK_AGAIN)).await;
         }
     }
 
@@ -2687,11 +2779,31 @@ impl Engine {
 
     // --------------------------------------------------------------- classify
 
+    /// The line that Return would run. What was typed is in it, whether it
+    /// shows or not.
     async fn terminal_line(&self, field: Option<&LiveElement>) -> TerminalLine {
-        match field.and_then(|f| f.value.as_deref()) {
-            Some(buf) => TerminalLine::read(buf),
-            None => TerminalLine::Unknown,
+        let Some((field, buf)) = field.and_then(|f| Some((f, f.value.as_deref()?))) else {
+            return TerminalLine::Unknown;
+        };
+        let line = TerminalLine::read(buf);
+        let unshown = self.unshown();
+        let its = |k: &&Keyed| k.terminal && same_thing(&k.field, field);
+        let recent = |k: &&Keyed| k.at.elapsed() < LINE_LASTS;
+        let Some(keyed) = unshown.as_ref().filter(its).filter(recent) else {
+            return line;
+        };
+        let come = keyed.shown == Some(true) || keyed.shows_in(buf);
+        if !come && keyed.completes() && keyed.at.elapsed() < LINE_SHOWS_WITHIN {
+            return TerminalLine::Unknown;
         }
+        match come && keyed.is_last_in(buf) {
+            true => line,
+            false => line.with(&keyed.line),
+        }
+    }
+
+    fn unshown(&self) -> std::sync::MutexGuard<'_, Option<Keyed>> {
+        self.unshown.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     // --------------------------------------------------------------- confirm
@@ -3562,9 +3674,204 @@ impl Engine {
     /// Before text goes into a field past the keys: an app that is slow with
     /// those would come to the ones before it only after it.
     async fn keys_first(&self, run: &Run) -> Result<(), StepError> {
-        match self.input.backend().types_exactly() {
-            true => Ok(()),
-            false => self.caught_up(run).await,
+        if !self.input.backend().types_exactly() {
+            self.caught_up(run).await?;
+        }
+        self.keys_show(run).await;
+        Ok(())
+    }
+
+    /// Wait until what keys did last shows. Some fields make something else
+    /// of a text, and some never show it.
+    async fn keys_show(&self, run: &Run) {
+        let Some(mut keyed) = self.unshown().take() else {
+            return;
+        };
+        if keyed.shown.is_none() {
+            keyed.shown = Some(self.come(run, &mut keyed).await);
+        }
+        if keyed.terminal {
+            *self.unshown() = Some(keyed);
+        }
+    }
+
+    async fn come(&self, run: &Run, keyed: &mut Keyed) -> bool {
+        let Some(backend) = self.backend(keyed.source) else {
+            return false;
+        };
+        let mut news = self.router.bus().subscribe();
+        // What is there, and since when.
+        let (mut has, mut since) = (keyed.was.clone(), keyed.at);
+        loop {
+            let Ok(live) = backend.read_live(keyed.field.handle).await else {
+                return false;
+            };
+            let now = Instant::now();
+            let value = live.value.unwrap_or_default();
+            if value != has {
+                (has, since) = (value, now);
+            }
+            if keyed.shows_in(&has) {
+                if keyed.wrote.is_some() && keyed.completes() {
+                    // It has all that was typed. The shell comes next.
+                    (keyed.wrote, keyed.was) = (None, has.clone());
+                } else if keyed.wrote.is_some() || now >= since + KEYS_LOOK {
+                    return true;
+                }
+            }
+            let nothing = has == keyed.was;
+            let over = match nothing {
+                true => now >= keyed.at + KEYS_SHOW_WITHIN,
+                false => now >= since + KEYS_REST || now >= keyed.at + KEYS_MOST,
+            };
+            if over || run.cancel.is_cancelled() {
+                if over && nothing && !keyed.terminal {
+                    let its = keyed.field.identity;
+                    self.silent.store(its, Ordering::SeqCst);
+                }
+                return false;
+            }
+            heard(run, &mut news, now + KEYS_LOOK).await;
+        }
+    }
+
+    /// Is this a field that does not show what is typed? The page of a word
+    /// processor may keep all of it to itself.
+    fn is_silent(&self, l: &LiveElement) -> bool {
+        l.identity != 0 && l.identity == self.silent.load(Ordering::SeqCst)
+    }
+
+    /// `field` as it is before keys write in it, if it shows what they do.
+    async fn before_keys(&self, field: Option<&Resolved>, cleared: bool) -> Option<Keyed> {
+        let f = field?;
+        let (live, terminal) = (f.live.as_ref()?, is_a_terminals(f));
+        let shows = terminal || live.role.is_text_input() && !self.is_silent(live);
+        if live.secure || !shows {
+            return None;
+        }
+        let was = match cleared && !terminal {
+            true => String::new(),
+            false => {
+                let now = self.backend(f.source)?.read_live(live.handle).await;
+                now.ok()?.value.unwrap_or_default()
+            }
+        };
+        Some(Keyed {
+            source: f.source,
+            field: live.clone(),
+            terminal,
+            was,
+            wrote: None,
+            line: String::new(),
+            shown: None,
+            at: Instant::now(),
+        })
+    }
+
+    /// Keep in mind that keys write `text`, and how the field was `before`.
+    fn keep_keyed(&self, before: Option<Keyed>, text: &str) {
+        let mut unshown = self.unshown();
+        // Elsewhere, a terminal keeps its line.
+        let last = unshown.take_if(|l| !l.terminal || before.is_some());
+        let Some(mut now) = before else {
+            return;
+        };
+        if now.terminal {
+            let ran = text.rsplit_once(['\n', '\r']);
+            now.line = ran.map_or(text, |(_, line)| line).into();
+            let line = now.line.clone();
+            if let Some(l) = last.filter(|l| ran.is_none() && l.goes_on_in(&now)) {
+                now.line.insert_str(0, &l.line);
+            }
+            now.wrote = Some(line);
+        } else {
+            let mut lines = text.lines().rev();
+            let line = lines.find(|l| !l.trim().is_empty());
+            now.wrote = Some(line.unwrap_or("").into());
+        }
+        // Nobody sees a space at the end.
+        let blank = |t: &String| t.trim().is_empty();
+        if now.wrote.as_ref().is_some_and(blank) {
+            now.shown = Some(true);
+        }
+        *unshown = Some(now).filter(|k| k.shown.is_none() || !blank(&k.line));
+    }
+
+    /// The same for a key that was pressed in a terminal.
+    fn keep_key(&self, mut before: Keyed, combo: &KeyCombo) {
+        use NamedKey::{
+            Delete, End, Escape, F, Home, Left, PageDown, PageUp, Return, Right, Space,
+        };
+        let held = |m| combo.mods.contains(m);
+        let ctrl = held(Modifier::Control);
+        // For the terminal itself: a new tab, say.
+        let its_own = held(Modifier::Command) || ctrl && held(Modifier::Shift);
+        let pastes = matches!(combo.key, Key::Char('v' | 'V'));
+        let plain = !its_own && !ctrl && !held(Modifier::Alt);
+        match combo.key {
+            _ if its_own && !pastes => {}
+            Key::Char(c) if plain => self.keep_keyed(Some(before), &c.to_string()),
+            Key::Named(Space) if plain => self.keep_keyed(Some(before), " "),
+            // The line is run, or gone.
+            Key::Named(Return) => *self.unshown() = None,
+            Key::Char('c' | 'd' | 'j' | 'm' | 'o' | 'u') if ctrl => *self.unshown() = None,
+            // Only the cursor moves.
+            Key::Named(Left | Right | Home | End | PageUp | PageDown | Escape | F(_)) => {}
+            _ => {
+                let mut unshown = self.unshown();
+                if let Some(l) = unshown.take().filter(|l| l.goes_on_in(&before)) {
+                    before.line = l.line;
+                    // What was typed before it comes first.
+                    if let Some(wrote) = l.wrote.filter(|_| l.shown != Some(true)) {
+                        (before.wrote, before.was) = (Some(wrote + "\t"), l.was);
+                    }
+                }
+                if plain && combo.key == Key::Named(Delete) {
+                    before.line.pop();
+                }
+                *unshown = Some(before);
+            }
+        }
+    }
+
+    /// Wait until the key before has sent the focus elsewhere, or has done
+    /// something where it is, if `action` depends on that. What cannot be told
+    /// in time stays in `run.left`.
+    async fn focus_leaves(&self, run: &mut Run, source: ElementSource, action: &Action) {
+        let for_text = matches!(action, Action::Type { .. });
+        let depends = match action {
+            Action::Type { .. } | Action::SetValue { .. } => true,
+            Action::Key { combo, .. } => {
+                let held = [Modifier::Command, Modifier::Control, Modifier::Alt];
+                let itself = matches!(combo.key, Key::Named(NamedKey::Escape | NamedKey::F(_)));
+                !itself && !held.into_iter().any(|m| combo.mods.contains(m))
+            }
+            _ => false,
+        };
+        let goes = run.left.take();
+        let Some(left) = goes.filter(|l| depends && !self.is_silent(&l.from)) else {
+            return;
+        };
+        let to_the_focus = action.target().is_none();
+        let mut news = self.router.bus().subscribe();
+        let end = Instant::now() + left.within;
+        loop {
+            let Ok(on) = self.focused(source).await else {
+                return;
+            };
+            let stays = on.as_ref().is_some_and(|l| left.is_in(l));
+            // A window that opens has it nowhere for a moment.
+            let field = on.as_ref().is_some_and(|l| l.role.is_text_input());
+            let waits = stays || for_text && to_the_focus && !field;
+            let now = Instant::now();
+            if !waits || run.cancel.is_cancelled() {
+                return;
+            }
+            if now >= end {
+                run.left = (stays && to_the_focus).then_some(left);
+                return;
+            }
+            heard(run, &mut news, end.min(now + LOOK_AGAIN)).await;
         }
     }
 
@@ -3605,9 +3912,9 @@ impl Engine {
                     self.key(run, source, field, &combo, || Ok(dest)).await?;
                     *sent = true;
                 }
-                let page = field.is_some_and(|f| f.live.as_ref().is_some_and(|l| l.by_keys));
                 if let Some(f) = field
-                    && (page || run.mode == ExecMode::Drive)
+                    && !is_a_terminals(f)
+                    && run.left.is_none()
                     && self.keeps_text(run, f).await
                 {
                     // Where it cannot be told to be empty, the keys are all
@@ -3617,7 +3924,8 @@ impl Engine {
             }
             *sent = true;
         }
-        self.type_segments(run, text, field, dest, sent).await
+        self.type_segments(run, text, field, dest, clear, sent)
+            .await
     }
 
     /// Does text go into `field` through accessibility or DevTools, if it
@@ -3627,7 +3935,9 @@ impl Engine {
     fn inserts(&self, run: &Run, field: Option<&Resolved>) -> bool {
         let typed = run.mode == ExecMode::Drive && self.input.backend().types_exactly();
         let takes = |f: &Resolved| f.live.as_ref().is_some_and(|l| !l.by_keys);
-        !typed && field.is_some_and(|f| takes(f) && !is_a_terminals(f))
+        // Keys go after the one before, wherever that has sent the focus.
+        let sure = run.left.is_none();
+        !typed && sure && field.is_some_and(|f| takes(f) && !is_a_terminals(f))
     }
 
     /// Do keys do `action`, or the end of it, which is for `t`? They go to
@@ -3670,7 +3980,6 @@ impl Engine {
     /// Not every app selects all with the keys for it: where they are as in
     /// Emacs, Ctrl+A goes to the start of the line.
     async fn keeps_text(&self, run: &Run, field: &Resolved) -> bool {
-        use tokio::sync::broadcast::error::RecvError;
         let (Some(live), Some(backend)) = (&field.live, self.backend(field.source)) else {
             return false;
         };
@@ -3686,14 +3995,7 @@ impl Engine {
             if over {
                 return true;
             }
-            tokio::select! {
-                biased;
-                () = run.cancel.cancelled() => {}
-                () = tokio::time::sleep_until(end) => {}
-                heard = news.recv() => if let Err(RecvError::Closed) = heard {
-                    return true;
-                },
-            }
+            heard(run, &mut news, end).await;
         }
     }
 
@@ -3703,6 +4005,7 @@ impl Engine {
         text: &str,
         field: Option<&Resolved>,
         dest: KeyDest,
+        cleared: bool,
         sent: &mut bool,
     ) -> Result<(), StepError> {
         let text = text.replace("\r\n", "\n");
@@ -3724,6 +4027,9 @@ impl Engine {
             } else {
                 text.split('\n').collect()
             };
+        if cleared && field.is_some_and(is_a_terminals) {
+            *self.unshown() = None;
+        }
         let mut looked = false;
         for (i, seg) in segments.iter().enumerate() {
             let seg = seg.strip_suffix('\r').unwrap_or(seg);
@@ -3747,6 +4053,8 @@ impl Engine {
                 if !done {
                     if !looked {
                         self.has_keys_for(&segments[i..].concat())?;
+                        let before = self.before_keys(field, cleared && i == 0).await;
+                        self.keep_keyed(before, &segments[i..].join("\n"));
                     }
                     (semantic, looked) = (false, true);
                     for c in seg.chars() {
@@ -3768,6 +4076,12 @@ impl Engine {
                 }
                 *sent = true;
             }
+        }
+        match &mut *self.unshown() {
+            Some(keyed) if looked => keyed.at = Instant::now(),
+            // Only Return.
+            keyed if text.contains('\n') => *keyed = None,
+            _ => {}
         }
         Ok(())
     }
@@ -5249,6 +5563,14 @@ impl Engine {
             }
         }
 
+        // What is seen, and asked of an app, is without the last keys for a
+        // moment. More text comes after them. A Return in a terminal is judged
+        // by the line that it runs.
+        let more = matches!(action, Action::Type { target: None, .. });
+        if !more || self.unshown().as_ref().is_some_and(|k| k.terminal) {
+            self.keys_show(run).await;
+        }
+
         // Which app and page are in front, asked before any target is
         // resolved: a page source notices a tab switch when asked, and the
         // switch voids the old tab's tokens then. Asked after, a token of a
@@ -5259,10 +5581,17 @@ impl Engine {
             true => self.front_if_any().await,
             false => self.frontmost().await,
         };
-        let (mut front, front_src) = match front {
+        let (mut front, mut front_src) = match front {
             Ok(f) => f,
             Err(e) => return stop_with(run, err_end(e), None, String::new()),
         };
+        if run.left.is_some() {
+            self.focus_leaves(run, front_src, action).await;
+            // It may have opened a window.
+            if let Ok(now) = self.front_if_any().await {
+                (front, front_src) = now;
+            }
+        }
 
         // Resolve targets against live state. Resolving can wait on a
         // grounding model; a stop ends the wait.
@@ -5447,6 +5776,20 @@ impl Engine {
             self.terminal_line(line_field).await
         } else {
             TerminalLine::Unknown
+        };
+        let in_line = line_field.filter(|_| is_terminal).map(|l| Keyed {
+            source: focus_source,
+            field: l.clone(),
+            terminal: true,
+            was: l.value.clone().unwrap_or_default(),
+            wrote: None,
+            line: String::new(),
+            shown: None,
+            at: Instant::now(),
+        });
+        let left = match (action, line_field) {
+            (Action::Key { combo, .. }, Some(l)) if !is_terminal => Left::by(combo, l),
+            _ => None,
         };
         // Wherever the focus is, but for text of several lines, Return
         // presses the default button.
@@ -5672,6 +6015,7 @@ impl Engine {
                     run.settled_since = None;
                     let before = run.moving.take();
                     run.moving = moving.or(before.filter(|_| leaves_the_focus(action)));
+                    run.left = left;
                     run.opening = takes_a_moment(action, run.mode, target.as_ref());
                     run.stirred = true;
                     self.keep_opener(action, run.mode, target.as_ref(), &app);
@@ -5679,6 +6023,10 @@ impl Engine {
                     self.keep_chosen(action, target.as_ref());
                     if matches!(action, Action::SetValue { .. } | Action::Type { .. }) {
                         self.typed.store(true, Ordering::SeqCst);
+                    }
+                    if let (Action::Key { combo, .. }, Some(mut before)) = (action, in_line) {
+                        before.at = Instant::now();
+                        self.keep_key(before, combo);
                     }
                     // A settle seen before this input is not the one after
                     // the last action.
@@ -5906,6 +6254,7 @@ impl Engine {
             highlight_id: 0,
             again: false,
             moving: None,
+            left: None,
             opening: false,
             stirred: false,
             keys: false,
@@ -6247,6 +6596,19 @@ const TOOLTIP_LOOK: Duration = Duration::from_millis(10);
 /// How long an app may take to empty a field after the keys for it.
 const CLEARED_WITHIN: Duration = Duration::from_millis(300);
 
+/// How long an app may take to show anything of what keys did, from the last
+/// one on; how long that rests when it is something else than they wrote; and
+/// how long in all if it does not rest. How often to look, if nothing tells.
+const KEYS_SHOW_WITHIN: Duration = Duration::from_secs(1);
+const KEYS_REST: Duration = Duration::from_millis(300);
+const KEYS_MOST: Duration = Duration::from_secs(3);
+const KEYS_LOOK: Duration = Duration::from_millis(25);
+
+/// How long a shell may take to put another line in the place of its line, and
+/// how long what was typed there counts as part of it, whatever it shows.
+const LINE_SHOWS_WITHIN: Duration = Duration::from_secs(3);
+const LINE_LASTS: Duration = Duration::from_secs(120);
+
 /// How long a drag rests on its target before it lets go. An app says only
 /// once the pointer is there whether it takes what is dropped (and may look
 /// again only when it moves there). If the button goes up before that,
@@ -6301,6 +6663,23 @@ fn leaves_the_focus(action: &Action) -> bool {
         } | Action::SetValue { .. }
             | Action::Scroll { .. }
     )
+}
+
+/// Wait until an app tells of a change, and no longer than `until`.
+async fn heard(run: &Run, news: &mut broadcast::Receiver<UiEvent>, until: Instant) {
+    use tokio::sync::broadcast::error::RecvError;
+    loop {
+        tokio::select! {
+            biased;
+            () = run.cancel.cancelled() => return,
+            ev = news.recv() => match ev {
+                Ok(UiEvent { kind: UiEventKind::Ax { .. }, .. }) | Err(RecvError::Lagged(_)) => return,
+                Ok(_) => {}
+                Err(RecvError::Closed) => return tokio::time::sleep_until(until).await,
+            },
+            () = tokio::time::sleep_until(until) => return,
+        }
+    }
 }
 
 /// What has the focus, or else the text field that was just clicked.
@@ -7410,6 +7789,10 @@ mod page_backend_tests {
         in_the_way: Mutex<Option<&'static str>>,
         /// At the next look, something goes while it is looked at.
         fleeting: AtomicBool,
+        /// Keys on their way to it, and when it reads each. What they have
+        /// written so far, by handle.
+        keys: Mutex<Vec<(Instant, String)>>,
+        wrote: Mutex<std::collections::HashMap<u64, String>>,
     }
 
     type Meantime = Box<dyn FnOnce(&Covering) + Send>;
@@ -7446,6 +7829,8 @@ mod page_backend_tests {
                 renamed: Mutex::default(),
                 in_the_way: Mutex::default(),
                 fleeting: AtomicBool::default(),
+                keys: Mutex::default(),
+                wrote: Mutex::default(),
             })
         }
 
@@ -7467,11 +7852,47 @@ mod page_backend_tests {
 
         /// What has the focus just now.
         fn has_focus(&self) -> Option<u64> {
-            let here = |(_, at): &mut (u64, Instant)| *at <= Instant::now();
+            let now = Instant::now();
+            let come = |(at, _): &mut (Instant, String)| *at <= now;
+            let keys: Vec<_> = self.keys.lock().unwrap().extract_if(.., come).collect();
+            for (at, text) in keys {
+                let on = self.had_focus(at).expect("something has the focus");
+                let mut wrote = self.wrote.lock().unwrap();
+                let there = wrote.entry(on).or_default();
+                let line = there.rfind('\n').map_or(0, |i| i + 1);
+                match text.as_str() {
+                    // Tab, in a window.
+                    "\t" => {
+                        let mut all = self.parts[0].elements.iter().skip(1);
+                        let next = all.find(|e| e.handle.0 > on).map(|e| e.handle.0);
+                        *self.focus.lock().unwrap() = next.or(Some(on));
+                    }
+                    // Ctrl+U and Up, in a terminal.
+                    "\u{15}" => there.truncate(line),
+                    "\u{10}" => there.replace_range(line.., "git push --force"),
+                    text => there.push_str(text),
+                }
+            }
+            self.had_focus(now)
+        }
+
+        /// The same for a moment that nobody has asked about.
+        fn had_focus(&self, then: Instant) -> Option<u64> {
+            let here = |(_, at): &mut (u64, Instant)| *at <= then;
             let come = self.comes.lock().unwrap().extract_if(.., here).last();
             let mut focus = self.focus.lock().unwrap();
             *focus = come.map(|(h, _)| h).or(*focus);
             *focus
+        }
+
+        /// What is in `e`.
+        fn value_of(&self, e: &RawElement) -> Option<String> {
+            self.has_focus();
+            let set = self.written(e.handle.0).or(e.value.clone());
+            match self.wrote.lock().unwrap().get(&e.handle.0) {
+                Some(typed) => Some(set.unwrap_or_default() + typed),
+                None => set,
+            }
         }
 
         /// `h` is asked to take the focus. A page does one after another, or
@@ -7510,6 +7931,7 @@ mod page_backend_tests {
             self.unseen.store(false, Ordering::SeqCst);
             for e in &mut parts[0].elements {
                 e.label = self.name_of(e);
+                e.value = self.value_of(e);
             }
             if let Some(look) = &scope.menus {
                 self.looks.lock().unwrap().push(look.clone());
@@ -7552,7 +7974,7 @@ mod page_backend_tests {
                 .map(|e| LiveElement {
                     role: e.role.clone(),
                     label: self.name_of(e),
-                    value: self.written(h.0).or(e.value.clone()),
+                    value: self.value_of(e),
                     frame: e.frame,
                     placed: !self.placeless.load(Ordering::SeqCst),
                     enabled: true,
@@ -7580,6 +8002,15 @@ mod page_backend_tests {
             if !refuses && (op == ElementOp::Focus || op == ElementOp::Press && field) {
                 self.is_asked(h.0);
             }
+            let mut wrote = self.wrote.lock().unwrap();
+            match &op {
+                ElementOp::SetValue(_) if !refuses => _ = wrote.remove(&h.0),
+                ElementOp::InsertText(text) if !refuses => {
+                    wrote.entry(h.0).or_default().push_str(text);
+                }
+                _ => {}
+            }
+            drop(wrote);
             self.done.lock().unwrap().push((h.0, op));
             self.begun.lock().unwrap().push(Instant::now());
             let takes = *self.takes.lock().unwrap();
@@ -9939,8 +10370,8 @@ mod page_backend_tests {
     }
 
     /// A window that has just opened puts the focus in its field a moment
-    /// later. Text waits for that where it would be lost, or would first
-    /// delete something else.
+    /// later. Text waits for that, or it would be lost, or go into the old
+    /// window.
     #[tokio::test(start_paused = true)]
     async fn text_waits_for_the_field_of_a_window_that_opens() {
         let desktop = || Role::Other(Role::DESKTOP.into());
@@ -9953,9 +10384,10 @@ mod page_backend_tests {
             (None, true, true),
             (Some(desktop()), false, true),
             (Some(Role::Button), false, true),
-            (Some(Role::Dialog), false, false),
+            (Some(Role::Dialog), false, true),
             (None, false, false),
-            (Some(Role::TextArea), true, false),
+            (Some(Role::TextArea), true, true),
+            (Some(Role::TextArea), false, true),
         ] {
             for comes in [true, false] {
                 let case = format!("{first:?} {clear_first} {comes}");
@@ -9988,11 +10420,12 @@ mod page_backend_tests {
                 };
                 let (res, ()) = tokio::join!(e.run_batch(batch, None, None), arrives);
                 let took = Duration::from_micros(res.steps[1].elapsed_us);
-                let ends = match (waits, comes, clear_first, &first) {
-                    (false, ..) | (_, true, ..) => "Completed",
+                let ends = match (comes, clear_first, &first) {
+                    (true, ..) | (.., Some(Role::TextArea)) => "Completed",
+                    (_, false, None | Some(Role::Dialog)) => "Completed",
                     // A list, a button and the desktop take no text. Of
                     // anything else a person says whether it is one.
-                    (.., false, _) | (.., Some(Role::Cell)) => "Diverged",
+                    (_, false, _) | (.., Some(Role::Cell)) => "Diverged",
                     (.., Some(role)) if role.is_desktop() => "Diverged",
                     _ => "Denied",
                 };
@@ -10792,6 +11225,306 @@ mod page_backend_tests {
                     let is_right = |(h, t): (&u64, &String)| all[h].starts_with(t.as_str());
                     assert!(told && has.iter().all(is_right), "{case}: {has:?}");
                 }
+            }
+        }
+    }
+
+    /// A keyboard whose keys an app reads only so much later: they go to
+    /// whatever has the focus by then. What Tab does there.
+    struct Late(Arc<Covering>, Duration, &'static str, AtomicBool);
+
+    impl Late {
+        fn new(desk: &Arc<Covering>, lag: Duration, tab: &'static str) -> Arc<Self> {
+            Arc::new(Self(desk.clone(), lag, tab, AtomicBool::default()))
+        }
+    }
+
+    impl PlatformInput for Late {
+        fn post_key(&self, key: Key, down: bool, dest: KeyDest) -> PlatformResult<()> {
+            let ctrl = self.3.load(Ordering::SeqCst);
+            match key {
+                Key::Modifier(Modifier::Control) => self.3.store(down, Ordering::SeqCst),
+                _ if !down => {}
+                Key::Named(NamedKey::Return) => self.post_text("\n", dest)?,
+                Key::Named(NamedKey::Tab) => self.post_text(self.2, dest)?,
+                Key::Named(NamedKey::Up) => self.post_text("\u{10}", dest)?,
+                Key::Char('c' | 'u') if ctrl => self.post_text("\u{15}", dest)?,
+                Key::Char(c) => self.post_text(&c.to_string(), dest)?,
+                _ => {}
+            }
+            Ok(())
+        }
+        fn post_text(&self, text: &str, _: KeyDest) -> PlatformResult<()> {
+            let mut keys = self.0.keys.lock().unwrap();
+            let text = text.replace('\t', self.2);
+            keys.push((Instant::now() + self.1, text));
+            Ok(())
+        }
+        fn post_mouse(&self, _: crate::platform::MouseEvent) -> PlatformResult<()> {
+            Ok(())
+        }
+        fn post_scroll(&self, _: Point, _: i32, _: i32) -> PlatformResult<()> {
+            Ok(())
+        }
+        fn cursor_position(&self) -> PlatformResult<Point> {
+            Ok(Point::new(0.0, 0.0))
+        }
+    }
+
+    /// What an app is asked through accessibility overtakes the keys before
+    /// it. The end of a name would be in the next field, or the next name in
+    /// the field that Tab has yet to leave.
+    #[tokio::test(start_paused = true)]
+    async fn what_was_typed_has_come_before_anything_overtakes_it() {
+        let write = |text: &str, field: Option<&str>| Action::Type {
+            text: text.into(),
+            clear_first: false,
+            target: field.map(Target::label),
+        };
+        let focus = || Action::Focus {
+            target: Target::label("City"),
+        };
+        let tab = || Action::Key {
+            combo: "Tab".parse().unwrap(),
+            target: None,
+        };
+        let (name, city) = (Some("Name"), Some("City"));
+        let plans = [
+            vec![write("Ada Lovelace", name), write("Oslo", city)],
+            vec![write("Ada\nLovelace", name), write("Oslo", city)],
+            vec![write("Ada Lovelace", None), focus(), write("Oslo", None)],
+            vec![write("Ada Lovelace", name), tab(), write("Oslo", None)],
+            vec![
+                write("Ada ", name),
+                write("Lovelace", None),
+                tab(),
+                write("Oslo", None),
+            ],
+        ];
+        let modes = [ExecMode::Background, ExecMode::Auto, ExecMode::Drive];
+        for (lag, mode, takes_text) in [0, 40, 400, 900, 2_000]
+            .into_iter()
+            .flat_map(|lag| modes.map(|mode| (lag, mode)))
+            .flat_map(|(lag, mode)| [(lag, mode, false), (lag, mode, true)])
+        {
+            for plan in &plans {
+                let desk = address_book(Role::TextField);
+                let text = [ElementOp::InsertText, ElementOp::SetValue];
+                let none = |field| text.map(|op| (field, op(String::new())));
+                if !takes_text {
+                    *desk.lacks.lock().unwrap() = [3, 4].into_iter().flat_map(none).collect();
+                }
+                let input = Late::new(&desk, Duration::from_millis(lag), "\t");
+                let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+                let batch = Batch {
+                    id: None,
+                    mode,
+                    actions: plan.clone(),
+                };
+                let res = e.run_batch(batch, None, None).await;
+                let case = format!(
+                    "{lag} ms, {mode:?}, {takes_text}: {plan:?}: {:?}",
+                    res.status
+                );
+                assert!(res.is_completed(), "{case}");
+                let has = |label: &str, s: &Snapshot| {
+                    let e = s.elements.iter().find(|e| e.label == label).unwrap();
+                    e.value.clone().unwrap_or_default().replace('\n', " ")
+                };
+                // Nothing waits that long. Keys still come one after another.
+                if lag > 1_000 && plan.iter().skip(1).any(|a| a.target().is_some()) {
+                    continue;
+                }
+                tokio::time::sleep_until(Instant::now() + Duration::from_secs(5)).await;
+                let s = e.observe().await.unwrap();
+                assert_eq!(
+                    [has("Name", &s), has("City", &s)],
+                    ["Ada Lovelace", "Oslo"],
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// Whoever looks right after a text was typed sees all of it.
+    #[tokio::test(start_paused = true)]
+    async fn a_look_after_keys_sees_what_they_wrote() {
+        for lag in [0, 40, 400, 900] {
+            let desk = address_book(Role::TextField);
+            let input = Late::new(&desk, Duration::from_millis(lag), "\t");
+            let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+            let name = Action::Type {
+                text: "Ada".into(),
+                clear_first: false,
+                target: Some(Target::label("Name")),
+            };
+            let mut batch = one(ExecMode::Drive, name);
+            batch.actions.push(Action::Observe {});
+            let res = e.run_batch(batch, None, None).await;
+            assert!(res.is_completed(), "{:?}", res.status);
+            let seen = res.observation.unwrap();
+            let name = seen.elements.iter().find(|e| e.label == "Name").unwrap();
+            assert_eq!(name.value.as_deref(), Some("Ada"), "{lag}");
+        }
+    }
+
+    /// Return presses what Tab has gone to, though the app may not say so yet.
+    #[tokio::test(start_paused = true)]
+    async fn a_key_is_judged_by_what_the_one_before_has_gone_to() {
+        for lag in [0, 40, 400, 900] {
+            for press in ["Return", "Space"] {
+                let mut parts = address_book(Role::TextField).parts.clone();
+                parts[0].elements[2].role = Role::Button;
+                parts[0].elements[2].label = "Delete all".into();
+                let desk = Covering::new(parts, 7);
+                *desk.focus.lock().unwrap() = Some(3);
+                let input = Late::new(&desk, Duration::from_millis(lag), "\t");
+                let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+                let actions = ["Tab", press].map(|combo| Action::Key {
+                    combo: combo.parse().unwrap(),
+                    target: None,
+                });
+                let batch = Batch {
+                    id: None,
+                    mode: ExecMode::Auto,
+                    actions: actions.into(),
+                };
+                let res = e.run_batch(batch, None, None).await;
+                assert_eq!(res.status, BatchStatus::Denied { step: 1 }, "{lag} {press}");
+            }
+        }
+    }
+
+    /// Some fields never show what was typed as it was typed, and nobody waits
+    /// long for them, or twice.
+    #[tokio::test(start_paused = true)]
+    async fn a_field_that_makes_something_else_of_a_text_is_not_waited_for() {
+        for (has, most) in [(Some("(555) 0100"), 500), (None, 1_200)] {
+            let desk = address_book(Role::TextField);
+            let input = Arc::new(RecordingInput::default());
+            let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+            let write = |text: &str, field: &str| Action::Type {
+                text: text.into(),
+                clear_first: false,
+                target: Some(Target::label(field)),
+            };
+            let mut batch = one(ExecMode::Drive, write("5550100", "Name"));
+            batch.actions.push(Action::Observe {});
+            if has.is_none() {
+                batch
+                    .actions
+                    .extend([write("5550100", "Name"), Action::Observe {}]);
+            }
+            if let Some(has) = has {
+                let desk = desk.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep_until(Instant::now() + Duration::from_millis(50)).await;
+                    desk.wrote.lock().unwrap().insert(3, has.into());
+                });
+            }
+            let began = Instant::now();
+            let res = e.run_batch(batch, None, None).await;
+            assert!(res.is_completed(), "{:?}", res.status);
+            let took = began.elapsed();
+            assert!(took < Duration::from_millis(most), "{has:?}: {took:?}");
+        }
+    }
+
+    /// Return runs all of the line, though the terminal may not show the end of
+    /// it yet, nor what its shell puts there.
+    #[tokio::test(start_paused = true)]
+    async fn return_is_judged_by_what_was_typed_and_does_not_show_yet() {
+        let types = |text: &str| Action::Type {
+            text: text.into(),
+            clear_first: false,
+            target: None,
+        };
+        let over = |text: &str| Action::Type {
+            text: text.into(),
+            clear_first: true,
+            target: None,
+        };
+        let key = |combo: &str| Action::Key {
+            combo: combo.parse().unwrap(),
+            target: None,
+        };
+        let force = "git push --force";
+        // What Tab writes: the rest of a word, or what there is to choose from.
+        let (rest, list) = ("ce ", "\nbuild  bundle");
+        let lines = [
+            (vec![types(force)], rest, true),
+            (vec![types(force), types(" ")], rest, true),
+            (vec![types("git push"), types(" --force")], rest, true),
+            (vec![types("git push --forc"), key("e")], rest, true),
+            (vec![types("git push --for"), key("Tab")], rest, true),
+            (vec![types("git push --for\t")], rest, true),
+            (vec![types("rm -rf bu"), key("Tab")], list, true),
+            (vec![types("rm -rf bu\t")], list, true),
+            (vec![types("rm -rf bu"), key("Tab"), types("i")], list, true),
+            (vec![key("Up")], rest, true),
+            (vec![types("ls"), key("Up")], rest, true),
+            (vec![types("ls\n"), key("Up")], rest, true),
+            (vec![types("ls")], rest, false),
+            (vec![types("ls"), types(" -la")], rest, false),
+            (vec![types("ls bu"), key("Tab")], list, false),
+            (vec![types("ls"), key("Left"), key("End")], rest, false),
+            // Run already, or given up.
+            (vec![types(force), key("ctrl+u"), types("ls")], rest, false),
+            (vec![types(force), over("ls")], rest, false),
+            (vec![types(force), key("ctrl+c"), types("ls")], rest, false),
+            (vec![types("ls"), key("Return"), types("make")], rest, false),
+            (vec![types("ls\n"), types("make")], rest, false),
+        ];
+        for (lag, one_by_one) in [0, 30, 400, 2_000]
+            .into_iter()
+            .flat_map(|lag| [(lag, false), (lag, true)])
+        {
+            for (line, tab, asks) in &lines {
+                let mut shell = app("Terminal", 7);
+                shell.bundle_id = Some("com.apple.Terminal".into());
+                let mut elements = vec![
+                    el(1, Role::Window, "bash", None),
+                    el(3, Role::TextArea, "shell", Some(0)),
+                ];
+                elements[1].value = Some("mac $ make\nmake: done\nmac $ ".into());
+                let window = RawSnapshot {
+                    source: ElementSource::Ax,
+                    app: shell,
+                    elements,
+                };
+                let desk = Covering::new(vec![window], 7);
+                *desk.focus.lock().unwrap() = Some(3);
+                let input = Late::new(&desk, Duration::from_millis(lag), tab);
+                let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+                let mut actions = line.clone();
+                actions.push(key("Return"));
+                let last = actions.len() - 1;
+                let batches = match one_by_one {
+                    true => actions.into_iter().map(|a| vec![a]).collect(),
+                    false => vec![actions],
+                };
+                let mut ends = Vec::new();
+                for actions in batches {
+                    let batch = Batch {
+                        id: None,
+                        mode: ExecMode::Auto,
+                        actions,
+                    };
+                    ends.push(e.run_batch(batch, None, None).await.status);
+                }
+                let case = format!("{lag} ms, {one_by_one}: {line:?}: {ends:?}");
+                let step = if one_by_one { 0 } else { last };
+                let end = ends.pop().unwrap();
+                // So slow a terminal may be asked about for nothing.
+                if *asks || lag < 1_000 {
+                    let want = match asks {
+                        true => BatchStatus::Denied { step },
+                        false => BatchStatus::Completed,
+                    };
+                    assert_eq!(end, want, "{case}");
+                }
+                let done = |e: &BatchStatus| *e == BatchStatus::Completed;
+                assert!(ends.iter().all(done), "{case}");
             }
         }
     }

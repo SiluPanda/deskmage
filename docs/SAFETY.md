@@ -17,8 +17,10 @@ breaks.
     says "Send" counts as sending. On Linux and Windows, Alt and a letter press a button
     too, and which one cannot be told, so that always asks. The Delete key asks unless it
     takes away text: in a list it deletes files, messages or appointments;
-  - for terminals, the command line a Return would execute. If that cannot be read from its
-    beginning, the step asks.
+  - for terminals, the command line a Return would execute, with all that was typed, also
+    what does not show yet. If the line cannot be read from its beginning, the step asks.
+    Pasting there always asks: a terminal may run what is pasted at once, and nobody has
+    looked at it.
 - **Red steps need a human.** They wait for approval through the daemon's own
   confirmation gate.
 - **An agent cannot approve its own Red steps.** The protocol has no approve message.

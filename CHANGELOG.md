@@ -19,6 +19,14 @@ Ubuntu 26.04, and for the right day and time in a calendar.
 - **In a Mac's terminal, Return is judged by the line that it runs,** however much stands above it.
   With 0.2.0, only the first 2,000 characters of a terminal were read. After that, an old line was
   judged in its place, and a dangerous command could run without a question.
+- **In any terminal, Return is judged by the whole line,** also by what was typed a moment ago and does
+  not show yet, what Tab completes, and the earlier command that the Up key brings back. Before, it was
+  judged by what the terminal showed at that moment.
+- **Pasting into a terminal asks first.** A terminal may run what is pasted at once, and nobody has
+  looked at it.
+- A key is judged by what it goes to. If a plan presses Tab and then Return, that is the button that
+  Tab went to. Before, it could be the field before that, and a button such as "Delete" was pressed
+  without a question.
 - **A run that changed a text of several lines is not kept as a playbook.** Replayed, it would have
   put the text of that day back, whatever was there by then.
 - A button that goes on in spite of a warning asks first, in 18 languages: "Run anyway" of Windows
@@ -65,6 +73,12 @@ Ubuntu 26.04, and for the right day and time in a calendar.
 - **Text goes into the field that it is for.** A page moves the cursor a moment after it is asked to.
   Before, Deskmage could be faster, and a part of the text went into the field before. Now it waits
   for the cursor. If that does not get there, nothing is typed, and the step says why.
+- The same goes for a form that is filled in with Tab, and for text after a shortcut that opens a
+  field, such as Ctrl+F.
+- On Linux, Firefox keeps all of a text. Before, the second of two lines could be lost, while the step
+  said that it was done.
+- **On Linux, Deskmage reads the words of a page in Firefox,** and what its fields hold. Before, it saw
+  the headings, links and buttons there, but no paragraph.
 - On Linux, fields in Chrome and in apps built on it (Electron) can be filled in. Before, the local
   model was told that their "value cannot be set".
 
