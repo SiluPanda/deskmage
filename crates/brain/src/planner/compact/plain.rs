@@ -6,6 +6,7 @@
 use deskmage_core::action::Action;
 use deskmage_core::firewall::is_terminal;
 use deskmage_core::snapshot::{AppContext, Element, holds_a_text, is_shortened};
+use deskmage_core::token::ElementToken;
 
 use super::{gone, named, open_dialog, outermost, swap, typed_into, value_of, windows};
 use crate::planner::{Did, TaskView};
@@ -76,15 +77,11 @@ impl Change {
     /// The step that does what the request wants, if that is all it wants,
     /// and what is to change is in the text in front.
     pub fn of(view: &TaskView) -> Option<Change> {
-        let screen = view.screen.as_deref()?;
-        let (_, front) = screen.apps.first()?;
-        if !is_plain(front, &view.request) || is_terminal(front) {
+        let (_, front) = view.screen.as_deref()?.apps.first()?;
+        if !is_plain(front, &view.request) {
             return None;
         }
-        let mut fields = fields_in_front(view).filter(|e| has_a_text(e));
-        let field = fields.next().filter(|_| fields.next().is_none())?;
-        let text = field.value.as_deref().filter(|t| !is_shortened(t))?;
-        let to = edited(&view.request, &Here::of(front, text))?;
+        let (field, to) = in_front(view)?;
         let step = Action::SetValue {
             target: named(field),
             value: to.text.clone(),
@@ -109,6 +106,24 @@ impl Change {
         let saved = if saved { ", and the file is saved" } else { "" };
         Some(format!("Done: {}{saved}.\n", self.to.done))
     }
+}
+
+/// The field in front that the request is about, and what it wants of that.
+fn in_front(view: &TaskView) -> Option<(&Element, Edited)> {
+    let screen = view.screen.as_deref()?;
+    let (_, front) = screen.apps.first().filter(|(_, a)| !is_terminal(a))?;
+    let mut fields = fields_in_front(view).filter(|e| has_a_text(e));
+    let field = fields.next().filter(|_| fields.next().is_none())?;
+    let text = field.value.as_deref().filter(|t| !is_shortened(t))?;
+    Some((field, edited(&view.request, &Here::of(front, text))?))
+}
+
+/// The field in front, and its text as the request wants it. Where a text is
+/// not plain, the model decides what to do; what it writes is this. (Not for
+/// "the last line": there is another one once that is gone.)
+pub fn wanted(view: &TaskView) -> Option<(ElementToken, String)> {
+    let (field, to) = in_front(view)?;
+    to.still.is_some().then_some((field.token, to.text))
 }
 
 /// What to say instead of "done" if the text in front, plain or not, is still

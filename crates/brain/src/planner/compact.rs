@@ -978,6 +978,8 @@ struct Translator {
     day: Option<Action>,
     /// What to say instead of "done" ([`event::misplaced`], [`plain::undone`]).
     wrong: Option<String>,
+    /// A field, and its text as the request wants it ([`plain::wanted`]).
+    wanted: Option<(ElementToken, String)>,
 }
 
 impl Translator {
@@ -999,6 +1001,7 @@ impl Translator {
             reading: Reading::default(),
             day: None,
             wrong: None,
+            wanted: None,
         }
     }
 
@@ -1021,9 +1024,12 @@ impl Translator {
         Translator { reading, ..self }
     }
 
-    /// The whole text of `field`, if the model has seen a part of it and has
-    /// written `new` for that part.
+    /// The whole text of `field`, if the request alone tells it, or if the
+    /// model has seen a part of it and has written `new` for that part.
     fn whole(&self, field: &Element, new: &str) -> Option<String> {
+        if let Some((_, text)) = self.wanted.as_ref().filter(|(f, _)| *f == field.token) {
+            return Some(text.clone());
+        }
         let text = field.value.as_deref().filter(|_| !field.is_secure())?;
         if is_read(field) {
             return self.reading.change(text, new);
@@ -1036,6 +1042,11 @@ impl Translator {
     /// What is not as it was asked for, if anything.
     fn but(self, wrong: Option<String>) -> Self {
         Translator { wrong, ..self }
+    }
+
+    /// What to write in a field, whatever the model writes there.
+    fn write(self, wanted: Option<(ElementToken, String)>) -> Self {
+        Translator { wanted, ..self }
     }
 
     /// Nothing more of the reply matters.
@@ -1617,6 +1628,7 @@ impl Planner for CompactPlanner {
                 .on(dates)
                 .at(when, &asked)
                 .read(reading(&view))
+                .write(plain::wanted(&view))
                 .but(wrong);
             let (request, turning) = (asked, self.turning.clone());
             Ok(spawn_reply(

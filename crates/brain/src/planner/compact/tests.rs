@@ -1163,6 +1163,30 @@ async fn the_text_in_front_is_the_one_that_changes() {
     assert_eq!(says(with(vec![sheet, save])).await, "Question: What?\n");
 }
 
+/// Of 45 things to buy, a small model took out the first, and not candles.
+#[tokio::test]
+async fn what_the_model_writes_is_what_was_asked_for() {
+    let request = "remove candles from my shopping list";
+    let list = "Shopping list\napples\ncandles\npencils\n";
+    let notes = a_text("Notes", "Shopping list", list);
+    let says = |reply: &'static str| {
+        let notes = notes.clone();
+        async move { Asked::new(request, reply).says(&notes, &[]).await }
+    };
+    let wrong = "set 1 \"\" = \"Shopping list\\ncandles\\npencils\"";
+    let set = says(wrong).await;
+    let value = r#""value":"Shopping list\napples\npencils\n""#;
+    assert!(set.contains(value), "{set}");
+    // Only there, and only if it writes.
+    assert!(says("key cmd+f").await.contains("cmd+f"));
+    let other = says("set 0 \"Shopping list\" = \"candles\"").await;
+    assert!(other.contains(r#""value":"candles""#), "{other}");
+    // There is always a last line, so the second time would take another.
+    let last = Asked::new("remove the last line", wrong);
+    let set = last.says(&notes, &[]).await;
+    assert!(set.contains(r"\ncandles\npencils"), "{set}");
+}
+
 /// Where the model does it, its word is not taken for that.
 #[tokio::test]
 async fn it_is_not_done_while_the_text_is_as_it_was() {
