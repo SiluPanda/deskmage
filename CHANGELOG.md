@@ -29,9 +29,9 @@ Ubuntu 26.04, and for the right day and time in a calendar.
   without a question.
 - **A run that changed a text of several lines is not kept as a playbook.** Replayed, it would have
   put the text of that day back, whatever was there by then.
-- **A change in Windows' Settings app asks first,** as one in a Mac's System Settings does. Before,
-  Deskmage took that app for another one: its window belongs to a program that Windows has for apps of
-  its Store.
+- **A key pressed in Windows' Settings app asks first,** as a click there did already. Before, Deskmage
+  took that app for another one: its window belongs to a program that Windows has for apps of its
+  Store.
 - A button that goes on in spite of a warning asks first, in 18 languages: "Run anyway" of Windows
   SmartScreen, or "Keep dangerous file" and "Accept the Risk and Continue" in a browser. Before, only
   the Mac's "Open Anyway" did.
@@ -149,9 +149,9 @@ Ubuntu 26.04, and for the right day and time in a calendar.
 
 **Windows**
 
-- **Windows 11's own apps open by their names:** Calculator, Settings, Paint, Photos, Snipping Tool,
-  Terminal, Clock, and all others from the Store. Before, Deskmage said that no app is called that, or
-  it opened another one: "Settings" could open those of WSL.
+- **Windows 11's own apps open by their names:** Calculator, Settings, Paint, Snipping Tool, Terminal,
+  Clock, Camera, and all others from the Store. Before, Deskmage said that no app is called that, or it
+  opened another one: "Settings" could open those of WSL.
 - A model can read what is in Windows 11's Notepad. Before, it could only write there.
 - The Notepad of Windows 10 and Windows Server gives 4,096 characters of a longer text. Before,
   Deskmage took those for all of it. Now it reads the rest as well.
