@@ -129,6 +129,9 @@ impl HeadlessChrome {
             "--metrics-recording-only",
             "--use-mock-keychain",
             "--password-store=basic",
+            // macOS gives a tab behind another one next to no time while the
+            // Mac is busy, and every call to it timed out.
+            "--disable-renderer-backgrounding",
         ])
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg(format!("--window-size={},{}", opts.window.0, opts.window.1))
