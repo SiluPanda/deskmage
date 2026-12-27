@@ -466,6 +466,39 @@ async fn a_press_on_a_text_field_only_puts_the_focus_in_it() {
     assert_eq!(*log, [format!("GrabFocus {}", p(41))]);
 }
 
+/// Chromium says of a page's fields that they can be written into, and lets
+/// nothing but a keyboard do it.
+#[tokio::test]
+async fn a_field_for_keys_only_takes_no_text_otherwise() {
+    let desk = desktop();
+    let field = |label: &str, y| {
+        Node::new(role::ENTRY, label)
+            .at(180, y, 200, 24)
+            .state(state::EDITABLE)
+            .text("")
+    };
+    for (id, node) in [
+        (41, field("Search", 400)),
+        (42, field("Reply", 430).with(EDITABLE_TEXT)),
+        (43, field("Minute", 460).with(VALUE)),
+    ] {
+        desk.lock().unwrap().add(APP, &p(id), &p(2), node);
+    }
+    let (ax, _server) = backend(&desk, None);
+    let s = ax.snapshot(&visible()).await.unwrap().remove(0);
+    for (label, set, inserted) in [
+        ("Search", false, false),
+        ("Reply", true, true),
+        ("Minute", true, false),
+    ] {
+        let field = find(&s, label).handle;
+        let offers = async |op| ax.offers(field, &op).await.unwrap();
+        assert_eq!(offers(ElementOp::SetValue("5".into())).await, set);
+        assert_eq!(offers(ElementOp::InsertText("5".into())).await, inserted);
+        assert!(offers(ElementOp::Focus).await, "{label}");
+    }
+}
+
 #[tokio::test]
 async fn a_number_box_is_set_by_its_number() {
     let desk = desktop();

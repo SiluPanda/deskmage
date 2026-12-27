@@ -108,6 +108,10 @@ GTK 3 and Qt apps can. So once a field was filled in, the button that is pressed
 focus first. In GTK 4 nobody but the user's keys and mouse can move the focus: there the button is
 clicked, in `auto` and `drive` mode.
 
+Text for a web page goes into Firefox through accessibility. Chrome and Electron apps do not offer
+that, so it is typed there, in `auto` and `drive` mode. A page moves the focus a moment after it is
+asked to. The keys wait for that: sooner, they would go into the field that had it before.
+
 Password fields never leave capture, and their text is never read. GTK 4 calls only
 one of its three kinds a password field. For the others it hands out the text like any
 other: a field that draws dots, or whose label says password, counts as one too.

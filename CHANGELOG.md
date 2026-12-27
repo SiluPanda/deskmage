@@ -60,6 +60,14 @@ Ubuntu 26.04, and for the right day and time in a calendar.
 - A form can be filled in at once in apps made with GTK 4. Before, the hint in the first field ("Search")
   was gone once that was filled in, and Deskmage stopped there, as the screen had changed.
 
+**Web pages**
+
+- **Text goes into the field that it is for.** A page moves the cursor a moment after it is asked to.
+  Before, Deskmage could be faster, and a part of the text went into the field before. Now it waits
+  for the cursor. If that does not get there, nothing is typed, and the step says why.
+- On Linux, fields in Chrome and in apps built on it (Electron) can be filled in. Before, the local
+  model was told that their "value cannot be set".
+
 **The local model**
 
 - **It puts events on the right day.** Deskmage works out which date "Friday", "the 3rd" or "in two

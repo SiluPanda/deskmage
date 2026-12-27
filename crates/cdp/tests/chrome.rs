@@ -889,6 +889,11 @@ async fn a_page_that_cannot_tell_its_place_is_clicked_in_without_the_pointer() {
         .call("Emulation.clearDeviceMetricsOverride", none)
         .await
         .unwrap();
+    // The page has its old size a moment after that is answered.
+    let wide = "new Promise(done => { \
+        const look = () => innerWidth > 500 ? done(true) : setTimeout(look, 10); \
+        look(); })";
+    assert_eq!(s.page.evaluate(wide).await.unwrap(), true);
     assert!(s.cdp.sees_places().await.unwrap());
     let twice = serde_json::json!({ "pageScaleFactor": 2 });
     s.page

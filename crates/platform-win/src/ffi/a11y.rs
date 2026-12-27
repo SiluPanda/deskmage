@@ -287,6 +287,13 @@ fn typed_into(el: &IUIAutomationElement) -> bool {
     matches!(kind, control::EDIT | control::SPINNER)
 }
 
+/// The window of `el`, if [`insert`] is for it.
+fn takes_text(el: &IUIAutomationElement) -> Option<HWND> {
+    // SAFETY: a getter on a live element.
+    let window = unsafe { el.CurrentNativeWindowHandle() }.unwrap_or_default();
+    keys::comes_late(&system::class_name(window)).then_some(window)
+}
+
 /// Put `text` where the cursor is in `el`, as an edit window does that itself:
 /// the person can undo it. Only in one that does not get exactly what is typed
 /// ([`keys::comes_late`]). Others may not want all that they would take so.
@@ -294,13 +301,11 @@ fn insert(el: &IUIAutomationElement, text: &str) -> PlatformResult<()> {
     /// `EM_REPLACESEL`.
     const REPLACE_SELECTION: u32 = 0x00C2;
     const CAN_BE_UNDONE: WPARAM = WPARAM(1);
-    // SAFETY: a getter on a live element.
-    let window = unsafe { el.CurrentNativeWindowHandle() }.unwrap_or_default();
-    if !keys::comes_late(&system::class_name(window)) {
+    let Some(window) = takes_text(el) else {
         return Err(PlatformError::unsupported(
             "insert text: UI Automation cannot type at the caret, so it is typed instead",
         ));
-    }
+    };
     let text = keys::edit_text(text);
     // SAFETY: a query on a window that may be gone by now (it fails then).
     // The message is of those whose text Windows itself takes to another
@@ -1667,6 +1672,14 @@ impl PlatformAccessibility for WinAccessibility {
             }
             u.perform(&el, op)
         })
+    }
+
+    fn offers<'a>(&'a self, handle: NativeHandle, op: &'a ElementOp) -> PlatformFuture<'a, bool> {
+        if !matches!(op, ElementOp::InsertText(_)) {
+            return Box::pin(async { Ok(true) });
+        }
+        self.worker
+            .call(move |u| Ok(takes_text(&u.element(handle)?).is_some()))
     }
 
     fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {

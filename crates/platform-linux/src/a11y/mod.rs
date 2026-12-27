@@ -1223,10 +1223,16 @@ pub async fn offers(
     op: &ElementOp,
     gtk3: bool,
 ) -> PlatformResult<bool> {
-    if !matches!(op, ElementOp::Press | ElementOp::Open | ElementOp::ShowMenu) {
+    let text = matches!(op, ElementOp::SetValue(_) | ElementOp::InsertText(_));
+    if !text && !matches!(op, ElementOp::Press | ElementOp::Open | ElementOp::ShowMenu) {
         return Ok(true);
     }
     let info = read_node(conn, obj, Reads::default()).await?;
+    if text {
+        // Chromium lets a person write into its fields, and nobody else.
+        let number = matches!(op, ElementOp::SetValue(_)) && info.has(VALUE);
+        return Ok(info.has(EDITABLE_TEXT) || number || !info.states.has(state::EDITABLE));
+    }
     if typed_into(info.role) {
         return Ok(*op == ElementOp::Press);
     }

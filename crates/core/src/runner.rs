@@ -1026,9 +1026,8 @@ struct Run {
     /// The current step did nothing yet and is to start over: the field it
     /// types into was replaced, or the focus moved.
     again: bool,
-    /// The step before clicked this text field, here: the app moves the
-    /// focus to it in its own time.
-    clicked: Option<(Point, LiveElement)>,
+    /// Where the focus may still be going, after the steps before.
+    moving: Option<Moving>,
     /// The step before may have opened something, which the app does in its
     /// own time too ([`takes_a_moment`]).
     opening: bool,
@@ -1041,6 +1040,55 @@ struct Run {
     /// The screen is not what it was when the current step was planned, but
     /// what the step is about is: the error that its ref is void.
     amid: Option<StepError>,
+}
+
+/// A text field was clicked, or asked to take the focus. Its app puts that
+/// there in its own time: the page of a browser says at once that it did.
+struct Moving {
+    to: LiveElement,
+    /// Where it was clicked.
+    at: Point,
+    /// What had the focus, and what it may get to before.
+    from: Vec<LiveElement>,
+}
+
+impl Moving {
+    /// The focus is `now` there, was going somewhere `before`, and is now
+    /// asked for in `t`. An app that is behind another does not tell where it
+    /// is.
+    fn to(
+        t: &Resolved,
+        mode: ExecMode,
+        now: Option<LiveElement>,
+        before: Option<Self>,
+    ) -> Option<Self> {
+        let to = t.live.clone().filter(|l| l.role.is_text_input())?;
+        let another = |l: &LiveElement| l.app.pid != to.app.pid;
+        if mode != ExecMode::Drive && now.as_ref().is_some_and(another) {
+            return None;
+        }
+        let before = before.filter(|b| !now.as_ref().is_some_and(|l| b.arrives_in(l)));
+        let on_the_way = before
+            .into_iter()
+            .flat_map(|b| [vec![b.to], b.from].concat());
+        let from = now.into_iter().chain(on_the_way);
+        Some(Self {
+            from: from.filter(|l| !same_thing(l, &to)).collect(),
+            to,
+            at: t.point,
+        })
+    }
+
+    /// Has it got there, if it is in `l`?
+    fn arrives_in(&self, l: &LiveElement) -> bool {
+        let field = l.role.is_text_input() && l.app.pid == self.to.app.pid;
+        field && l.frame.contains(self.at) || is_in(l, &self.to)
+    }
+
+    /// Has it yet to leave, if it is in `l`?
+    fn starts_in(&self, l: &LiveElement) -> bool {
+        self.from.iter().any(|f| same_thing(l, f))
+    }
 }
 
 impl Run {
@@ -1480,8 +1528,9 @@ impl Engine {
     /// may still be moving the focus, or have opened a window that has yet to
     /// put it somewhere. So this waits a little, on events, for it to reach
     /// the field that was clicked, or one for the text: words are lost on a
-    /// button, and to clear anything but a text first is to delete it. The
-    /// field that was clicked stands in where the app does not tell the focus.
+    /// button, and to clear anything but a text first is to delete it. If it
+    /// does not leave the field it was in, that gets nothing. The one that was
+    /// clicked stands in where the app does not tell the focus.
     async fn focus_for(
         &self,
         run: &Run,
@@ -1501,22 +1550,38 @@ impl Engine {
             let cleared = !clears || crate::firewall::takes_away_text(f.map(|l| &l.role), app);
             cleared && !f.is_some_and(|l| is_no_field_for(action, l))
         };
-        let arrived = |f: Option<&LiveElement>| match &run.clicked {
-            Some((at, _)) => f.is_some_and(|l| l.role.is_text_input() && l.frame.contains(*at)),
+        let arrived = |f: Option<&LiveElement>| match &run.moving {
+            Some(m) => f.is_some_and(|l| m.arrives_in(l)),
             None => takes_it(f),
         };
+        let stays = |f: &LiveElement| run.moving.as_ref().is_some_and(|m| m.starts_in(f));
+        // The list of a combo box may get keys wherever the focus is.
+        let list = |m: &Moving| m.to.role == Role::ComboBox;
+        let for_a_list =
+            matches!(action, Action::Key { .. }) && run.moving.as_ref().is_some_and(list);
         // Subscribe before looking: a move between the two is seen.
         let mut rx = self.router.bus().subscribe();
-        let deadline = Instant::now()
-            + match run.clicked {
-                Some(_) => FOCUS_MOVES_WITHIN,
-                None => FIELD_COMES_WITHIN,
-            };
+        let began = Instant::now();
         loop {
-            let last = run.inputs == 0 || Instant::now() >= deadline;
+            let now = Instant::now();
             let focused = self.focused(source).await?;
-            if last || arrived(focused.as_ref()) || run.cancel.is_cancelled() {
+            let within = match (&run.moving, &focused) {
+                (None, _) => FIELD_COMES_WITHIN,
+                (Some(_), Some(l)) if stays(l) => PAGE_FOCUSES_WITHIN,
+                (Some(_), _) => FOCUS_MOVES_WITHIN,
+            };
+            let deadline = began + within;
+            let last = run.inputs == 0 || now >= deadline;
+            if arrived(focused.as_ref()) || run.cancel.is_cancelled() {
                 return Ok(or_clicked(run, focused));
+            }
+            if last {
+                return match focused {
+                    Some(l) if l.role.is_text_input() && stays(&l) && !for_a_list => {
+                        Err(not_there(&l))
+                    }
+                    f => Ok(or_clicked(run, f)),
+                };
             }
             // Not every app says that it moved.
             let look_again = deadline.min(Instant::now() + LOOK_AGAIN);
@@ -3370,6 +3435,14 @@ impl Engine {
         Ok(b.perform(handle, op).await?)
     }
 
+    /// Does the element of `t` say that it does not do `op`?
+    async fn lacks(&self, t: &Resolved, op: &ElementOp) -> bool {
+        match (t.backend_handle(), self.backend(t.source)) {
+            (Some(handle), Some(b)) => matches!(b.offers(handle, op).await, Ok(false)),
+            _ => false,
+        }
+    }
+
     /// [`Self::perform`] for what may open a menu: a press, or what a click
     /// means.
     async fn press(&self, run: &Run, t: &Resolved, op: ElementOp) -> Result<(), StepError> {
@@ -3555,6 +3628,32 @@ impl Engine {
         let typed = run.mode == ExecMode::Drive && self.input.backend().types_exactly();
         let takes = |f: &Resolved| f.live.as_ref().is_some_and(|l| !l.by_keys);
         !typed && field.is_some_and(|f| takes(f) && !is_a_terminals(f))
+    }
+
+    /// Do keys do `action`, or the end of it, which is for `t`? They go to
+    /// whatever has the focus, and other text into `t` itself.
+    async fn needs_keys(&self, run: &Run, action: &Action, t: &Resolved) -> bool {
+        let put_in = matches!(action, Action::Type { text, .. } if !text.contains('\n'));
+        !(put_in && self.inserts(run, Some(t)))
+            || self.lacks(t, &ElementOp::InsertText(String::new())).await
+    }
+
+    /// What `action` is in a field that is only typed into, as those in
+    /// Chromium's pages on Linux are: its new value is typed over what is
+    /// there. Not in the background, and not one with a line break: the key
+    /// for that may send what is written so far.
+    async fn typed_over(&self, run: &Run, action: &Action, t: &Resolved) -> Option<Action> {
+        let Action::SetValue { target, value } = action else {
+            return None;
+        };
+        let field = t.live.as_ref().is_some_and(|l| l.role.is_text_input());
+        let to_be_typed = field && would_point(run) && !value.contains('\n');
+        let no_other_way = to_be_typed && self.lacks(t, &ElementOp::SetValue(String::new())).await;
+        no_other_way.then(|| Action::Type {
+            text: value.clone(),
+            clear_first: true,
+            target: Some(target.clone()),
+        })
     }
 
     /// Keys are to type `text`: is there one for each letter? One that is
@@ -4112,15 +4211,28 @@ impl Engine {
         judged: &mut Judged<'_>,
     ) -> Result<(), StepEnd> {
         let fail = |error| StepEnd::Stop(BatchStatus::Failed { step: index, error });
-        if let (Some(live), Ok(Some(has_it))) = (&t.live, self.focused(t.source).await)
-            && same_thing(&has_it, live)
-        {
+        let keys = self.needs_keys(run, action, t).await;
+        let is_it = |l: &LiveElement| t.live.as_ref().is_some_and(|live| same_thing(l, live));
+        let before = run.moving.take().filter(|m| !is_it(&m.to));
+        if let Some(m) = before.as_ref().filter(|_| keys) {
+            let _ = self.focus_arrives(run, t.source, &m.to).await;
+        }
+        let now = self.focused(t.source).await.ok().flatten();
+        // If it is still going elsewhere, it does not stay here.
+        if before.is_none() && now.as_ref().is_some_and(is_it) {
             return Ok(());
         }
-        let refused = match self.perform(t, ElementOp::Focus).await {
-            Ok(()) => return self.focus_arrives(run, t).await.map_err(fail),
-            Err(e @ StepError::Platform(PlatformError::Unsupported(_))) => e,
-            Err(e) => return Err(fail(e)),
+        let refused = match (self.perform(t, ElementOp::Focus).await, &t.live) {
+            (Ok(()), Some(live)) if keys => {
+                let there = self.focus_arrives(run, t.source, live).await;
+                return there.map_err(fail);
+            }
+            (Ok(()), _) => {
+                run.moving = Moving::to(t, run.mode, now, before);
+                return Ok(());
+            }
+            (Err(e @ StepError::Platform(PlatformError::Unsupported(_))), _) => e,
+            (Err(e), _) => return Err(fail(e)),
         };
         let typed_into = |l: &&LiveElement| l.role.is_text_input() && l.role != Role::ComboBox;
         let Some(field) = t.live.as_ref().filter(typed_into) else {
@@ -4139,41 +4251,48 @@ impl Engine {
         self.step_in(run, mode);
         clicked?;
         run.inputs += 1;
-        run.clicked = Some((t.point, field.clone()));
+        // That brings the window of the field to the front.
+        run.moving = Moving::to(t, ExecMode::Drive, now, before);
         let now = self.focus_for(run, t.source, &field.app, action).await;
-        match now
-            .map_err(fail)?
-            .is_some_and(|l| l.role.is_text_input() && l.frame.contains(t.point))
-        {
-            true => Ok(()),
+        let now = now.map_err(fail)?;
+        match (run.moving.take(), now) {
+            (Some(m), Some(l)) if m.arrives_in(&l) => Ok(()),
             // The keys would go somewhere else.
-            false => Err(fail(StepError::Shifted(
+            _ => Err(fail(StepError::Shifted(
                 "a click did not put the focus in the field".into(),
             ))),
         }
     }
 
-    /// `t` was asked to take the focus. The page of a browser does that only a
-    /// moment later: keys that come before it go into the field that had it.
-    async fn focus_arrives(&self, run: &Run, t: &Resolved) -> Result<(), StepError> {
+    /// `t` was asked to take the focus, for keys. The page of a browser does
+    /// that only a moment later: those that come before it go into the field
+    /// that had it.
+    async fn focus_arrives(
+        &self,
+        run: &Run,
+        source: ElementSource,
+        t: &LiveElement,
+    ) -> Result<(), StepError> {
         use tokio::sync::broadcast::error::RecvError;
-        let Some(live) = t.live.as_ref().filter(|l| l.by_keys) else {
+        if source != ElementSource::Ax {
             return Ok(());
-        };
+        }
         let mut news = self.router.bus().subscribe();
         let end = Instant::now() + PAGE_FOCUSES_WITHIN;
         loop {
             let over = Instant::now() >= end;
-            let now = self.focused(t.source).await?;
-            if run.cancel.is_cancelled() || now.as_ref().is_some_and(|l| same_thing(l, live)) {
+            let now = self.focused(source).await.ok().flatten();
+            let its = |l: &LiveElement| l.app.pid == t.app.pid;
+            // Of an app that is behind another nobody knows. Those with no
+            // page have moved the focus when they answer.
+            let behind = run.mode != ExecMode::Drive && now.as_ref().is_some_and(|l| !its(l));
+            let arrived = now.as_ref().is_some_and(|l| is_in(l, t));
+            if arrived || behind && !t.by_keys || run.cancel.is_cancelled() {
                 return Ok(());
             }
             if over {
-                let other = now.filter(|l| l.role.is_text_input());
-                return other.map_or(Ok(()), |l| {
-                    let e = format!("the focus did not go there: {} has it", called(&l));
-                    Err(StepError::Shifted(e))
-                });
+                let other = now.filter(|l| its(l) && l.role.is_text_input());
+                return other.map_or(Ok(()), |l| Err(not_there(&l)));
             }
             let look_again = end.min(Instant::now() + LOOK_AGAIN);
             tokio::select! {
@@ -4243,11 +4362,7 @@ impl Engine {
         {
             return false;
         }
-        let (Some(handle), Some(b)) = (t.backend_handle(), self.backend(t.source)) else {
-            return false;
-        };
-        matches!(b.offers(handle, &ElementOp::Focus).await, Ok(false))
-            && self.covered(run, t).await.refusal().is_none()
+        self.lacks(t, &ElementOp::Focus).await && self.covered(run, t).await.refusal().is_none()
     }
 
     /// Keep in mind that text went into a field, until the focus moves.
@@ -4848,13 +4963,10 @@ impl Engine {
     /// Whether only the pointer can do the step, which may be done so: what
     /// it asks of `t`, the element does not offer.
     async fn only_by_pointer(&self, run: &Run, action: &Action, t: &Resolved) -> bool {
-        let Some(op) = asks_for(action, run.mode, t).filter(|_| may_point(run, t)) else {
-            return false;
-        };
-        let (Some(handle), Some(b)) = (t.backend_handle(), self.backend(t.source)) else {
-            return false;
-        };
-        matches!(b.offers(handle, &op).await, Ok(false))
+        match asks_for(action, run.mode, t).filter(|_| may_point(run, t)) {
+            Some(op) => self.lacks(t, &op).await,
+            None => false,
+        }
     }
 
     async fn step_once(
@@ -5170,6 +5282,12 @@ impl Engine {
             },
             None => None,
         };
+        let typed = match &target {
+            Some(t) => self.typed_over(run, action, t).await,
+            None => None,
+        };
+        run.keys |= typed.is_some();
+        let action = typed.as_ref().unwrap_or(action);
         if let Some(t) = &target
             && t.in_closed_menu()
             && !presses(action)
@@ -5519,6 +5637,14 @@ impl Engine {
             );
         }
         self.say(run, action, target.as_ref().and_then(|t| t.live.as_ref()));
+        let mut moving = None;
+        let into_text = |t: &&Resolved| t.live.as_ref().is_some_and(|l| l.role.is_text_input());
+        if puts_the_focus(action)
+            && let Some(t) = target.as_ref().filter(into_text)
+        {
+            let now = self.focused(t.source).await.ok().flatten();
+            moving = Moving::to(t, run.mode, now, run.moving.take());
+        }
         let seq_before = self.router.bus().last_seq();
         let t_dispatch = Instant::now();
         match self
@@ -5544,7 +5670,8 @@ impl Engine {
                         .as_ref()
                         .and_then(|t| Some((t.source, t.live.as_ref()?.identity)));
                     run.settled_since = None;
-                    run.clicked = clicked_field(action, run.mode, target.as_ref());
+                    let before = run.moving.take();
+                    run.moving = moving.or(before.filter(|_| leaves_the_focus(action)));
                     run.opening = takes_a_moment(action, run.mode, target.as_ref());
                     run.stirred = true;
                     self.keep_opener(action, run.mode, target.as_ref(), &app);
@@ -5778,7 +5905,7 @@ impl Engine {
             planned,
             highlight_id: 0,
             again: false,
-            clicked: None,
+            moving: None,
             opening: false,
             stirred: false,
             keys: false,
@@ -5927,12 +6054,27 @@ fn same_thing(a: &LiveElement, b: &LiveElement) -> bool {
     }
 }
 
+/// Is the focus, which is on `l`, in `t`? Some apps put another field in its
+/// place when it comes (Contacts does), and a combo box has one inside. The
+/// box to search a text is not in the text's place, though it may be over it.
+fn is_in(l: &LiveElement, t: &LiveElement) -> bool {
+    let (a, b) = (&l.frame, &t.frame);
+    let one_place = a.contains(b.center()) && b.contains(a.center());
+    let field = l.role.is_text_input() && l.app.pid == t.app.pid;
+    same_thing(l, t) || field && one_place
+}
+
 fn holder(l: &LiveElement) -> Holder {
     Holder {
         handle: l.handle,
         identity: l.identity,
         role: l.role.clone(),
     }
+}
+
+/// The focus was to go elsewhere, and is on `l`.
+fn not_there(l: &LiveElement) -> StepError {
+    StepError::Shifted(format!("the focus did not go there: {} has it", called(l)))
 }
 
 /// What to call `l` in an error.
@@ -6139,21 +6281,31 @@ fn is_no_field_for(action: &Action, control: &LiveElement) -> bool {
         || *clear_first && control.role.is_of_a_list()
 }
 
-/// The text field that a click with the pointer goes to, and where.
-fn clicked_field(
-    action: &Action,
-    mode: ExecMode,
-    target: Option<&Resolved>,
-) -> Option<(Point, LiveElement)> {
-    let left = matches!(action, Action::Click { button, .. } if *button == crate::action::MouseButton::Left);
-    let t = target.filter(|_| left && mode == ExecMode::Drive)?;
-    let field = t.live.clone().filter(|l| l.role.is_text_input())?;
-    Some((t.point, field))
+/// Does `action` put the focus in the text field that it is for?
+fn puts_the_focus(action: &Action) -> bool {
+    match action {
+        Action::Click { button, .. } => *button == crate::action::MouseButton::Left,
+        Action::Press { .. } | Action::Focus { .. } | Action::FocusOrClick { .. } => true,
+        _ => false,
+    }
+}
+
+/// Does the focus stay, or go on to where it is going, whatever `action` did?
+/// ([`Engine::focus_in`] knows it of text that is for a field.)
+fn leaves_the_focus(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Type {
+            target: Some(_),
+            ..
+        } | Action::SetValue { .. }
+            | Action::Scroll { .. }
+    )
 }
 
 /// What has the focus, or else the text field that was just clicked.
 fn or_clicked(run: &Run, focused: Option<LiveElement>) -> Option<LiveElement> {
-    focused.or_else(|| run.clicked.as_ref().map(|(_, field)| field.clone()))
+    focused.or_else(|| run.moving.as_ref().map(|m| m.to.clone()))
 }
 
 /// One-line human description of an action for the review card.
@@ -7227,15 +7379,20 @@ mod page_backend_tests {
         unseen: AtomicBool,
         /// The element that has the focus.
         focus: Mutex<Option<u64>>,
-        /// Its elements are in a page, which takes only what is typed. One
-        /// that is asked to takes the focus so much later.
+        /// Its elements are in a page. One that is asked to takes the focus so
+        /// much later: one after another.
         page: Mutex<Option<Duration>>,
-        comes: Mutex<Option<(u64, Instant)>>,
+        comes: Mutex<Vec<(u64, Instant)>>,
+        /// It drops what is put in and not typed, and does not tell.
+        drops: AtomicBool,
+        /// Another app is in front of it, and has the focus.
+        behind: AtomicBool,
         done: Mutex<Vec<(u64, ElementOp)>>,
         /// When each was begun, and how long each takes.
         begun: Mutex<Vec<Instant>>,
         takes: Mutex<Duration>,
-        /// What an element says it does not do, and what turns out so.
+        /// What an element says it does not do, and what turns out so (with
+        /// whatever text).
         lacks: Mutex<Vec<(u64, ElementOp)>>,
         refuses: Mutex<Vec<(u64, ElementOp)>>,
         /// Its closed menus, and which looks went into them.
@@ -7257,6 +7414,11 @@ mod page_backend_tests {
 
     type Meantime = Box<dyn FnOnce(&Covering) + Send>;
 
+    fn is_among(all: &[(u64, ElementOp)], h: NativeHandle, op: &ElementOp) -> bool {
+        let kind = std::mem::discriminant::<ElementOp>;
+        all.iter().any(|(e, o)| *e == h.0 && kind(o) == kind(op))
+    }
+
     impl Covering {
         fn new(parts: Vec<RawSnapshot>, on_top: i32) -> Arc<Self> {
             Arc::new(Self {
@@ -7269,6 +7431,8 @@ mod page_backend_tests {
                 focus: Mutex::default(),
                 page: Mutex::default(),
                 comes: Mutex::default(),
+                drops: AtomicBool::default(),
+                behind: AtomicBool::default(),
                 done: Mutex::default(),
                 begun: Mutex::default(),
                 takes: Mutex::default(),
@@ -7299,6 +7463,29 @@ mod page_backend_tests {
                 Some((h, name)) if h == e.handle.0 => name.into(),
                 _ => e.label.clone(),
             }
+        }
+
+        /// What has the focus just now.
+        fn has_focus(&self) -> Option<u64> {
+            let here = |(_, at): &mut (u64, Instant)| *at <= Instant::now();
+            let come = self.comes.lock().unwrap().extract_if(.., here).last();
+            let mut focus = self.focus.lock().unwrap();
+            *focus = come.map(|(h, _)| h).or(*focus);
+            *focus
+        }
+
+        /// `h` is asked to take the focus. A page does one after another, or
+        /// all of them at once after it hung.
+        fn is_asked(&self, h: u64) {
+            let late = self.page.lock().unwrap().unwrap_or_default();
+            self.has_focus();
+            let mut comes = self.comes.lock().unwrap();
+            let at = match comes.last() {
+                Some((_, last)) if late >= Duration::from_secs(1) => *last,
+                Some((_, last)) => *last + late,
+                None => Instant::now() + late,
+            };
+            comes.push((h, at));
         }
 
         /// What a field was last filled in with.
@@ -7374,7 +7561,7 @@ mod page_backend_tests {
                     parent_label: None,
                     autocomplete: None,
                     input_type: None,
-                    by_keys: self.page.lock().unwrap().is_some(),
+                    by_keys: self.drops.load(Ordering::SeqCst),
                     identity: e.identity,
                     handle: h,
                     app,
@@ -7382,13 +7569,16 @@ mod page_backend_tests {
             Box::pin(async move { found.ok_or(PlatformError::ElementGone) })
         }
         fn offers<'a>(&'a self, h: NativeHandle, op: &'a ElementOp) -> PlatformFuture<'a, bool> {
-            let lacks = self.lacks.lock().unwrap().contains(&(h.0, op.clone()));
+            let lacks = is_among(&self.lacks.lock().unwrap(), h, op);
             Box::pin(async move { Ok(!lacks) })
         }
         fn perform(&self, h: NativeHandle, op: ElementOp) -> PlatformFuture<'_, ()> {
-            let refuses = self.refuses.lock().unwrap().contains(&(h.0, op.clone()));
-            if let (ElementOp::Focus, Some(late)) = (&op, *self.page.lock().unwrap()) {
-                *self.comes.lock().unwrap() = Some((h.0, Instant::now() + late));
+            let refuses = is_among(&self.lacks.lock().unwrap(), h, &op)
+                || is_among(&self.refuses.lock().unwrap(), h, &op);
+            let mut all = self.parts[0].elements.iter();
+            let field = all.any(|e| e.handle == h && e.role.is_text_input());
+            if !refuses && (op == ElementOp::Focus || op == ElementOp::Press && field) {
+                self.is_asked(h.0);
             }
             self.done.lock().unwrap().push((h.0, op));
             self.begun.lock().unwrap().push(Instant::now());
@@ -7404,11 +7594,12 @@ mod page_backend_tests {
             })
         }
         fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {
-            let comes = *self.comes.lock().unwrap();
-            if let Some((h, _)) = comes.filter(|(_, at)| Instant::now() >= *at) {
-                *self.focus.lock().unwrap() = Some(h);
+            let on = self.has_focus();
+            if self.behind.load(Ordering::SeqCst) {
+                let mut other = holder((20, Role::TextArea));
+                other.app = app("Editor", 8);
+                return Box::pin(async { Ok(Some(other)) });
             }
-            let on = *self.focus.lock().unwrap();
             Box::pin(async move {
                 match on {
                     Some(h) => self.read_live(NativeHandle(h)).await.map(Some),
@@ -10356,6 +10547,7 @@ mod page_backend_tests {
             el(4, Role::TextField, "City", Some(0)),
         ];
         elements[2].value = Some("Rome".into());
+        elements[2].frame = Rect::new(0.0, 40.0, 10.0, 10.0);
         let window = RawSnapshot {
             source: ElementSource::Ax,
             app: app("Safari", 7),
@@ -10378,6 +10570,7 @@ mod page_backend_tests {
                 let desk = Covering::new(vec![window.clone()], 7);
                 *desk.focus.lock().unwrap() = Some(3);
                 *desk.page.lock().unwrap() = Some(Duration::from_millis(late));
+                desk.drops.store(true, Ordering::SeqCst);
                 let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
                 let began = Instant::now();
                 let res = e.run_batch(one(mode, city("Oslo", clear)), None, None);
@@ -10408,6 +10601,370 @@ mod page_backend_tests {
                 assert!(!done.iter().any(|(_, op)| put(op)), "{case}: {done:?}");
             }
         }
+    }
+
+    /// A desktop's keyboard and mouse: what is typed goes to whatever has the
+    /// focus just then. It keeps which element got what. No text may come while
+    /// the focus is on its way elsewhere, which would take the end of it.
+    struct Typing(Arc<Covering>, Mutex<Vec<(Option<u64>, String)>>);
+
+    impl PlatformInput for Typing {
+        fn post_key(&self, key: Key, down: bool, _: KeyDest) -> PlatformResult<()> {
+            if down {
+                let got = (self.0.has_focus(), format!("<{key}>"));
+                self.1.lock().unwrap().push(got);
+            }
+            Ok(())
+        }
+        fn post_text(&self, text: &str, _: KeyDest) -> PlatformResult<()> {
+            let on = self.0.has_focus();
+            let comes = self.0.comes.lock().unwrap().clone();
+            let mut at_once = comes.chunk_by(|a, b| a.1 == b.1);
+            let stays = at_once.all(|all| all.last().map(|(h, _)| *h) == on);
+            assert!(stays, "{text:?} on {on:?} is too early: {comes:?}");
+            self.1.lock().unwrap().push((on, text.into()));
+            Ok(())
+        }
+        fn post_mouse(&self, ev: crate::platform::MouseEvent) -> PlatformResult<()> {
+            let there = |e: &&RawElement| e.role.is_text_input() && e.frame.contains(ev.at);
+            let field = self.0.parts[0].elements.iter().find(there);
+            let down = matches!(ev.kind, crate::platform::MouseEventKind::Down(_));
+            if let Some(e) = field.filter(|_| down) {
+                self.0.behind.store(false, Ordering::SeqCst);
+                self.0.is_asked(e.handle.0);
+            }
+            Ok(())
+        }
+        fn post_scroll(&self, _: Point, _: i32, _: i32) -> PlatformResult<()> {
+            Ok(())
+        }
+        fn cursor_position(&self) -> PlatformResult<Point> {
+            Ok(Point::new(0.0, 0.0))
+        }
+    }
+
+    /// A browser says at once that a field has the focus, and its page puts it
+    /// there some time later. Text that a field takes by itself is in it by
+    /// then (Firefox on Linux). All else is typed: into the field it is for.
+    #[tokio::test(start_paused = true)]
+    async fn nothing_for_a_page_lands_in_the_wrong_field() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Page {
+            TakesText,
+            SaysThatItTakesNone,
+            DropsIt,
+        }
+        let to = |label: &str| Some(Target::label(label));
+        let write = |text: &str, target| Action::Type {
+            text: text.into(),
+            clear_first: false,
+            target,
+        };
+        let on = |label: &str| Target::label(label);
+        let key = |combo: &str, target| Action::Key {
+            combo: combo.parse().unwrap(),
+            target,
+        };
+        let (name, city, search, news) = (3, 4, 5, 6);
+        // What is done, and which field has what in the end.
+        let mut cases = vec![
+            (
+                vec![
+                    write("Ada", to("Name")),
+                    write("Oslo", to("City")),
+                    write("boots", to("Search")),
+                    key("Return", None),
+                ],
+                vec![(name, "Ada"), (city, "Oslo"), (search, "boots<Return>")],
+            ),
+            (
+                vec![write("boots\n", to("Search"))],
+                vec![(search, "boots<Return>")],
+            ),
+            (
+                vec![
+                    Action::Focus { target: on("City") },
+                    write("Ada", to("Name")),
+                    key("Return", None),
+                ],
+                vec![(name, "Ada<Return>")],
+            ),
+            (
+                vec![key("Space", to("News")), key("Tab", to("City"))],
+                vec![(news, "<Space>"), (city, "<Tab>")],
+            ),
+            (
+                vec![Action::SetValue {
+                    target: on("City"),
+                    value: "Oslo".into(),
+                }],
+                vec![(city, "Oslo")],
+            ),
+        ];
+        let click = click_on(on("City"), crate::action::MouseButton::Left, 1);
+        for put_there in [
+            click,
+            Action::Press { target: on("City") },
+            Action::Focus { target: on("City") },
+            Action::FocusOrClick { target: on("City") },
+        ] {
+            let typed = write("Oslo", None);
+            cases.push((vec![put_there, typed], vec![(city, "Oslo")]));
+        }
+        let mut page = vec![
+            el(1, Role::Window, "Sign up", None),
+            el(name, Role::TextField, "Name", Some(0)),
+            el(city, Role::TextField, "City", Some(0)),
+            el(search, Role::SearchField, "Search", Some(0)),
+            el(news, Role::CheckBox, "News", Some(0)),
+        ];
+        for (i, e) in page.iter_mut().enumerate() {
+            e.frame.y = 40.0 * i as f64;
+        }
+        let window = RawSnapshot {
+            source: ElementSource::Ax,
+            app: app("Browser", 7),
+            elements: page,
+        };
+        let kinds = [Page::TakesText, Page::SaysThatItTakesNone, Page::DropsIt];
+        let modes = [ExecMode::Background, ExecMode::Auto, ExecMode::Drive];
+        // How long the page takes for each: a moment, too long for several, or
+        // it hangs.
+        for (late, kind, mode) in [300, 700, 5000]
+            .into_iter()
+            .flat_map(|late| kinds.map(|kind| (late, kind)))
+            .flat_map(|(late, kind)| modes.map(|mode| (late, kind, mode)))
+        {
+            for (actions, want) in &cases {
+                let desk = Covering::new(vec![window.clone()], 7);
+                *desk.focus.lock().unwrap() = Some(name);
+                *desk.shows.lock().unwrap() = Some(city);
+                *desk.page.lock().unwrap() = Some(Duration::from_millis(late));
+                desk.drops.store(kind == Page::DropsIt, Ordering::SeqCst);
+                if kind == Page::SaysThatItTakesNone {
+                    let text = [ElementOp::InsertText, ElementOp::SetValue];
+                    let none = |field| text.map(|op| (field, op(String::new())));
+                    let all = [name, city, search].into_iter().flat_map(none);
+                    *desk.lacks.lock().unwrap() = all.collect();
+                }
+                let input = Arc::new(Typing(desk.clone(), Mutex::default()));
+                let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+                let batch = Batch {
+                    id: None,
+                    mode,
+                    actions: actions.clone(),
+                };
+                let case = format!("{late} ms, {kind:?}, {mode:?}: {actions:?}");
+                let res = e.run_batch(batch, None, None).await;
+                let case = format!("{case}: {:?}", res.status);
+                // What went into each field, one way or the other.
+                let mut has = std::collections::BTreeMap::<_, String>::new();
+                let sets = matches!(actions[0], Action::SetValue { .. });
+                for (h, op) in desk.done.lock().unwrap().iter() {
+                    if let ElementOp::InsertText(t) | ElementOp::SetValue(t) = op
+                        && kind != Page::SaysThatItTakesNone
+                    {
+                        assert!(sets || kind == Page::TakesText, "{case}: {op:?}");
+                        has.entry(*h).or_default().push_str(t);
+                    }
+                }
+                for (field, text) in input.1.lock().unwrap().iter() {
+                    let field = field.expect("a field had the focus");
+                    has.entry(field).or_default().push_str(text);
+                }
+                let typed_over = sets && kind == Page::SaysThatItTakesNone;
+                let before = if typed_over { "<ctrl><a><Delete>" } else { "" };
+                let all = want.iter().map(|(h, t)| (*h, format!("{before}{t}")));
+                let all: std::collections::BTreeMap<_, _> = all.collect();
+                let no_way = typed_over && mode == ExecMode::Background;
+                if late == 300 && !no_way {
+                    assert!(res.is_completed(), "{case}");
+                    assert_eq!(has, all, "{case}");
+                    // Nor does the focus go elsewhere after that.
+                    let last = want.last().map(|(h, _)| *h).filter(|_| !sets);
+                    tokio::time::sleep_until(Instant::now() + Duration::from_secs(5)).await;
+                    assert!(last.is_none() || desk.has_focus() == last, "{case}");
+                } else if res.is_completed() {
+                    assert_eq!(has, all, "{case}");
+                } else {
+                    // What is not there is told, and nothing is elsewhere.
+                    let told = no_way || case.contains("the focus did not go there");
+                    let is_right = |(h, t): (&u64, &String)| all[h].starts_with(t.as_str());
+                    assert!(told && has.iter().all(is_right), "{case}: {has:?}");
+                }
+            }
+        }
+    }
+
+    /// A window with two fields: 3 is "Name", which has the focus, and 4 is
+    /// "City".
+    fn address_book(city: Role) -> Arc<Covering> {
+        let mut elements = vec![
+            el(1, Role::Window, "Address", None),
+            el(3, Role::TextField, "Name", Some(0)),
+            el(4, city, "City", Some(0)),
+        ];
+        elements[2].frame.y = 40.0;
+        let window = RawSnapshot {
+            source: ElementSource::Ax,
+            app: app("Address book", 7),
+            elements,
+        };
+        let desk = Covering::new(vec![window], 7);
+        *desk.focus.lock().unwrap() = Some(3);
+        desk
+    }
+
+    /// The same, behind another app.
+    fn behind_another() -> Arc<Covering> {
+        let desk = address_book(Role::TextField);
+        desk.behind.store(true, Ordering::SeqCst);
+        desk
+    }
+
+    /// A new value is typed over what a field has only where keys may be
+    /// pressed, and no key could send what is written so far.
+    #[tokio::test(start_paused = true)]
+    async fn a_value_is_typed_over_only_where_that_does_no_more() {
+        for (mode, value, may) in [
+            (ExecMode::Auto, "Oslo", true),
+            (ExecMode::Drive, "Oslo", true),
+            (ExecMode::Background, "Oslo", false),
+            (ExecMode::Auto, "Oslo\nBergen", false),
+            (ExecMode::Drive, "Oslo\nBergen", false),
+        ] {
+            let desk = address_book(Role::TextField);
+            let text = [ElementOp::InsertText, ElementOp::SetValue];
+            *desk.lacks.lock().unwrap() = text.map(|op| (4, op(String::new()))).into();
+            let input = Arc::new(Typing(desk.clone(), Mutex::default()));
+            let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+            let set = Action::SetValue {
+                target: Target::label("City"),
+                value: value.into(),
+            };
+            let res = e.run_batch(one(mode, set), None, None).await;
+            assert_eq!(res.is_completed(), may, "{mode:?}: {:?}", res.status);
+            assert_eq!(!input.1.lock().unwrap().is_empty(), may);
+        }
+    }
+
+    /// The list of a combo box may get keys wherever the focus is. A text is
+    /// for a field.
+    #[tokio::test(start_paused = true)]
+    async fn the_list_of_a_combo_box_gets_keys_without_the_focus() {
+        let down = Action::Key {
+            combo: "Down".parse().unwrap(),
+            target: None,
+        };
+        let name = Action::Type {
+            text: "Oslo".into(),
+            clear_first: false,
+            target: None,
+        };
+        for (role, next, goes) in [
+            (Role::ComboBox, &down, true),
+            (Role::ComboBox, &name, false),
+            (Role::TextField, &down, false),
+        ] {
+            let desk = address_book(role);
+            // The focus does not come.
+            *desk.page.lock().unwrap() = Some(Duration::from_secs(60));
+            let input = Arc::new(Typing(desk.clone(), Mutex::default()));
+            let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+            let target = Target::label("City");
+            let mut batch = one(ExecMode::Background, Action::Press { target });
+            batch.actions.push(next.clone());
+            let res = e.run_batch(batch, None, None).await;
+            assert_eq!(res.is_completed(), goes, "{next:?}: {:?}", res.status);
+            assert_eq!(!input.1.lock().unwrap().is_empty(), goes);
+        }
+    }
+
+    /// Such an app does not tell what has the focus in it. Its own fields have
+    /// it when it answers. A page may not: that gets some time.
+    #[tokio::test(start_paused = true)]
+    async fn an_app_behind_another_is_typed_into_without_a_wait() {
+        for page in [false, true] {
+            let desk = behind_another();
+            desk.drops.store(page, Ordering::SeqCst);
+            let input = Arc::new(Typing(desk.clone(), Mutex::default()));
+            let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+            let write = |text: &str, field: &str| Action::Type {
+                text: text.into(),
+                clear_first: false,
+                target: Some(Target::label(field)),
+            };
+            let mut batch = one(ExecMode::Background, write("Oslo\n", "City"));
+            batch.actions.extend([
+                write("Ada", "Name"),
+                Action::Key {
+                    combo: "Return".parse().unwrap(),
+                    target: None,
+                },
+            ]);
+            let began = Instant::now();
+            let res = e.run_batch(batch, None, None).await;
+            assert!(res.is_completed(), "{:?}", res.status);
+            assert_eq!(began.elapsed() >= Duration::from_secs(1), page);
+            let last = input.1.lock().unwrap().last().cloned();
+            assert_eq!(last, Some((Some(3), "<Return>".into())));
+        }
+    }
+
+    /// GTK 4 puts the focus nowhere when it is asked to. A click does, and
+    /// brings the window to the front.
+    #[tokio::test(start_paused = true)]
+    async fn a_field_behind_another_app_is_clicked_if_it_takes_no_focus() {
+        for late in [0, 300] {
+            let desk = behind_another();
+            *desk.page.lock().unwrap() = Some(Duration::from_millis(late));
+            *desk.lacks.lock().unwrap() =
+                [3, 4].map(|h| (h, ElementOp::Focus)).into_iter().collect();
+            let input = Arc::new(Typing(desk.clone(), Mutex::default()));
+            let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+            let write = Action::Type {
+                text: "Oslo\n".into(),
+                clear_first: false,
+                target: Some(Target::label("City")),
+            };
+            let res = e.run_batch(one(ExecMode::Auto, write), None, None).await;
+            assert!(res.is_completed(), "{late}: {:?}", res.status);
+            let last = input.1.lock().unwrap().last().cloned();
+            assert_eq!(last, Some((Some(4), "<Return>".into())));
+        }
+    }
+
+    /// Contacts puts another field in the place of the one that is to have the
+    /// focus, and a combo box has a field in it.
+    #[test]
+    fn the_focus_is_there_if_it_is_in_the_same_place() {
+        let at = |id, role, y, pid| {
+            let mut l = holder((id, role));
+            l.frame.y = y;
+            l.app.pid = Some(pid);
+            l
+        };
+        let (field, button) = (Role::TextField, Role::Button);
+        let phone = at(4, field.clone(), 40.0, 7);
+        let moving = Moving {
+            to: phone.clone(),
+            at: phone.frame.center(),
+            from: Vec::new(),
+        };
+        for (now, there) in [
+            (at(4, field.clone(), 90.0, 7), true),
+            (at(5, field.clone(), 41.0, 7), true),
+            (at(5, button, 41.0, 7), false),
+            (at(5, field.clone(), 41.0, 8), false),
+            (at(5, field.clone(), 60.0, 7), false),
+        ] {
+            assert_eq!(is_in(&now, &phone), there, "{now:?}");
+            assert_eq!(moving.arrives_in(&now), there, "{now:?}");
+        }
+        // The box to search it is over this one.
+        let mut text = at(6, Role::TextArea, 0.0, 7);
+        text.frame.h = 400.0;
+        assert!(!is_in(&at(7, field, 2.0, 7), &text));
     }
 
     /// Apple's terminal says that it took a text that is put into it, and
