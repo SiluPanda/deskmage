@@ -62,7 +62,7 @@ use crate::platform::{
 use crate::privacy::{MaskedFrame, SecureFieldMask};
 use crate::shadow::ShadowTools;
 use crate::snapshot::{
-    AppContext, Element, ElementSource, LabelCandidate, NativeHandle, RawElement, RawSnapshot,
+    AppContext, Element, ElementSource, Fit, LabelCandidate, NativeHandle, RawElement, RawSnapshot,
     Reaffirmed, Role, Snapshot, SnapshotDelta, SnapshotRegistry, TokenError, diff, holds_a_text,
     label_matches, pick_label_match,
 };
@@ -1043,6 +1043,8 @@ struct Run {
     stirred: bool,
     /// The current step is keys or text.
     keys: bool,
+    /// What the current step can do with an element of a role.
+    fits: fn(&Role) -> Fit,
     /// What the last input went to, where that is known.
     used: Option<(ElementSource, u64)>,
     /// The screen is not what it was when the current step was planned, but
@@ -1938,6 +1940,7 @@ impl Engine {
         label: &str,
         role: Option<&Role>,
         aim: Option<(Point, f64)>,
+        fits: fn(&Role) -> Fit,
     ) -> Result<Option<(Element, NativeHandle, bool)>, StepError> {
         let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
         let Some(snap) = reg.current().filter(|_| !reg.needs_refresh()) else {
@@ -1957,6 +1960,7 @@ impl Engine {
                 let e = snap.get(t.index);
                 LabelCandidate {
                     exact: exact.contains(t),
+                    fit: e.map_or(Fit::No, |e| fits(&e.role)),
                     interactive: e.is_some_and(|e| e.role.is_interactive()),
                     shown: !in_closed_menu(&snap.elements, t.index as usize),
                     enabled: e.is_some_and(|e| e.enabled),
@@ -2592,7 +2596,9 @@ impl Engine {
         // 1. The installed snapshot, checked against the live element. One
         //    that moved, changed or went away is looked up afresh below.
         let known = aim().await;
-        if let Some((el, handle, picked)) = self.find_label(label, role.as_ref(), known)? {
+        if let Some((el, handle, picked)) =
+            self.find_label(label, role.as_ref(), known, run.fits)?
+        {
             match self.verify_live(&el, handle, None, None).await {
                 Ok(live) => {
                     let r = Resolved {
@@ -2613,7 +2619,9 @@ impl Engine {
         //    planner's other tokens stay valid.
         let parts = self.raw_snapshot().await?;
         let known = aim().await;
-        if let Some((source, raw, picked)) = pick_raw(&parts, label, role.as_ref(), known)? {
+        if let Some((source, raw, picked)) =
+            pick_raw(&parts, label, role.as_ref(), known, run.fits)?
+        {
             let backend = self.backend(source).ok_or(StepError::NoBackend(source))?;
             let live = backend.read_live(raw.handle).await.map_err(|e| match e {
                 PlatformError::ElementGone | PlatformError::NotFound(_) => {
@@ -5353,6 +5361,7 @@ impl Engine {
         run.dropped_on = None;
         run.amid = None;
         run.keys = matches!(action, Action::Type { .. } | Action::Key { .. });
+        run.fits = fits(action);
         run.doing.clear();
         let uses = self.yield_ctl.uses();
         if run.cancel.is_cancelled() {
@@ -6258,6 +6267,7 @@ impl Engine {
             opening: false,
             stirred: false,
             keys: false,
+            fits: |_| Fit::Yes,
             used: None,
             amid: None,
             aim: None,
@@ -6505,6 +6515,23 @@ fn takes_a_moment(action: &Action, mode: ExecMode, t: Option<&Resolved>) -> bool
     );
     let field = role.is_some_and(Role::is_text_input);
     presses(action) && !field && (mode == ExecMode::Drive || !at_once)
+}
+
+/// What `action` can do with an element of a role. A text is for a field: the
+/// button with the magnifier in one has the same name.
+fn fits(action: &Action) -> fn(&Role) -> Fit {
+    match action {
+        Action::Type { .. } => |r| match r {
+            r if r.is_text_input() => Fit::Yes,
+            r if r.takes_no_text() => Fit::No,
+            _ => Fit::Maybe,
+        },
+        Action::SetValue { .. } => |r| match r {
+            Role::Button | Role::MenuButton | Role::Link | Role::Tab => Fit::No,
+            _ => Fit::Yes,
+        },
+        _ => |_| Fit::Yes,
+    }
 }
 
 /// Where else than among the elements on the screen a name is looked for.
@@ -6884,6 +6911,7 @@ fn pick_raw<'a>(
     label: &str,
     role: Option<&Role>,
     aim: Option<(Point, f64)>,
+    fits: fn(&Role) -> Fit,
 ) -> Result<Option<(ElementSource, &'a RawElement, bool)>, StepError> {
     let want = label_key(label);
     if want.is_empty() {
@@ -6908,6 +6936,7 @@ fn pick_raw<'a>(
         .iter()
         .map(|(_, e, exact)| LabelCandidate {
             exact: *exact,
+            fit: fits(&e.role),
             interactive: e.role.is_interactive(),
             shown: true,
             enabled: e.enabled,
@@ -11553,6 +11582,56 @@ mod page_backend_tests {
         let desk = address_book(Role::TextField);
         desk.behind.store(true, Ordering::SeqCst);
         desk
+    }
+
+    /// Apple's search fields have a button in them that is called the same.
+    #[tokio::test(start_paused = true)]
+    async fn a_text_goes_into_the_field_and_not_into_its_button() {
+        let text = Action::Type {
+            text: "Ana".into(),
+            clear_first: false,
+            target: Some(Target::label("Search")),
+        };
+        let set = Action::SetValue {
+            target: Target::label("Search"),
+            value: "Ana".into(),
+        };
+        let press = Action::Press {
+            target: Target::label("Search"),
+        };
+        for (field, button) in [("Search", "Search"), ("Search contacts", "Search")] {
+            for (observed, action, op) in [
+                (true, &text, ElementOp::InsertText("Ana".into())),
+                (false, &text, ElementOp::InsertText("Ana".into())),
+                (true, &set, ElementOp::SetValue("Ana".into())),
+            ] {
+                let window = RawSnapshot {
+                    source: ElementSource::Ax,
+                    app: app("Contacts", 7),
+                    elements: vec![
+                        el(1, Role::Window, "Contacts", None),
+                        el(3, Role::TextField, field, Some(0)),
+                        el(4, Role::Button, button, Some(1)),
+                    ],
+                };
+                let desk = Covering::new(vec![window], 7);
+                *desk.focus.lock().unwrap() = Some(3);
+                let input = Arc::new(RecordingInput::default());
+                let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+                if observed {
+                    e.observe().await.unwrap();
+                }
+                let res = e.run_batch(one(ExecMode::Auto, action.clone()), None, None);
+                let res = res.await;
+                assert!(res.is_completed(), "{action:?}: {:?}", res.status);
+                let done = desk.done.lock().unwrap().clone();
+                assert!(done.contains(&(3, op)), "{action:?}: {done:?}");
+                assert!(done.iter().all(|(id, _)| *id == 3), "{done:?}");
+                // A press can mean either, where both are called that.
+                let res = e.run_batch(one(ExecMode::Auto, press.clone()), None, None);
+                assert_eq!(res.await.is_completed(), field != button);
+            }
+        }
     }
 
     /// A new value is typed over what a field has only where keys may be

@@ -368,11 +368,21 @@ impl Role {
     }
 }
 
+/// Whether an element is of the kind that a step is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fit {
+    /// The step can do nothing with it: write into a button, say.
+    No,
+    Maybe,
+    Yes,
+}
+
 /// One element whose label matched a target label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LabelCandidate {
     /// The whole label matched (not just some of its words).
     pub exact: bool,
+    pub fit: Fit,
     pub interactive: bool,
     /// It is on the screen, not in a menu that is closed.
     pub shown: bool,
@@ -380,16 +390,23 @@ pub struct LabelCandidate {
 }
 
 /// Which of several label matches the caller means, or `None` if it is
-/// still ambiguous. Exact matches beat word matches; then the only
-/// interactive one wins (a text field over the caption it takes its label
-/// from); then the only one on the screen (a button over the command of
-/// that name in a closed menu); then the only enabled one. A preference
-/// that rules out every candidate is skipped.
+/// still ambiguous. Exact matches beat word matches, but for those that the
+/// step can do nothing with (the button with the magnifier in the field
+/// "Search", for a text); then the only interactive one wins (a text field
+/// over the caption it takes its label from); then the only one on the screen
+/// (a button over the command of that name in a closed menu); then the only
+/// enabled one. A preference that rules out every candidate is skipped.
 pub fn pick_label_match(c: &[LabelCandidate]) -> Option<usize> {
-    let mut pool: Vec<usize> = (0..c.len()).filter(|&i| c[i].exact).collect();
-    if pool.is_empty() {
-        pool = (0..c.len()).collect();
-    }
+    let pools: [fn(&LabelCandidate) -> bool; 4] = [
+        |x| x.exact && x.fit != Fit::No,
+        |x| x.fit == Fit::Yes,
+        |x| x.exact,
+        |_| true,
+    ];
+    let mut pool: Vec<usize> = pools
+        .iter()
+        .map(|of| (0..c.len()).filter(|&i| of(&c[i])).collect())
+        .find(|pool: &Vec<usize>| !pool.is_empty())?;
     let prefs: [fn(&LabelCandidate) -> bool; 3] = [|x| x.interactive, |x| x.shown, |x| x.enabled];
     for pref in prefs {
         if pool.len() == 1 {
@@ -2081,6 +2098,7 @@ mod tests {
     fn label_ties_prefer_exact_then_interactive_then_enabled() {
         let c = |exact, interactive, enabled| LabelCandidate {
             exact,
+            fit: Fit::Yes,
             interactive,
             shown: true,
             enabled,
@@ -2128,6 +2146,22 @@ mod tests {
             ..c(true, true, true)
         };
         assert_eq!(pick_label_match(&[command, c(true, true, true)]), Some(1));
+        // For a text: the field, and not the button in it, though only the
+        // button has just that name.
+        let fits = |fit, exact, interactive| LabelCandidate {
+            fit,
+            ..c(exact, interactive, true)
+        };
+        let (field, button) = (fits(Fit::Yes, true, true), fits(Fit::No, true, true));
+        assert_eq!(pick_label_match(&[button, field]), Some(1));
+        let longer = fits(Fit::Yes, false, true);
+        assert_eq!(pick_label_match(&[button, longer]), Some(1));
+        // What may take a text beats another field with a longer name.
+        let area = fits(Fit::Maybe, true, false);
+        assert_eq!(pick_label_match(&[button, longer, area]), Some(2));
+        let caption = fits(Fit::Maybe, false, false);
+        assert_eq!(pick_label_match(&[button, caption]), Some(0));
+        assert_eq!(pick_label_match(&[field, field, button]), None);
         assert_eq!(pick_label_match(&[command, c(true, true, false)]), Some(1));
         assert_eq!(pick_label_match(&[command, c(true, false, true)]), Some(0));
         assert_eq!(pick_label_match(&[command, c(false, true, true)]), Some(0));
