@@ -57,8 +57,10 @@ use crate::task::hours::{self, Time, When};
 use crate::task::place_among_files;
 
 mod event;
+mod gone;
 mod month;
 mod text;
+use gone::Gone;
 use month::{Instead, Paging};
 use text::Reading;
 
@@ -1387,6 +1389,8 @@ pub struct CompactPlanner {
     timing: Mutex<Option<Timing>>,
     /// The events that the calendar showed before one was made.
     before: Mutex<Vec<String>>,
+    /// What was taken out of a text, and for which request.
+    gone: Mutex<Option<(String, Gone)>>,
 }
 
 /// The time of an event being set in a form ([`event`]).
@@ -1415,6 +1419,26 @@ impl CompactPlanner {
             turning: Arc::default(),
             timing: Mutex::default(),
             before: Mutex::default(),
+            gone: Mutex::default(),
+        }
+    }
+
+    /// The step that takes something out of the text in front, if the request
+    /// wants just that, and then the news that it is gone. If it does not go
+    /// at once, the model has to see to it.
+    fn take_out(&self, view: &TaskView) -> Option<String> {
+        let mut last = lock(&self.gone);
+        if view.did.is_empty() {
+            *last = None;
+        }
+        match &mut *last {
+            Some((request, gone)) if *request == view.request => gone.done(view),
+            _ => {
+                let gone = Gone::of(view)?;
+                let step = json(&gone.step);
+                *last = Some((view.request.clone(), gone));
+                Some(step)
+            }
         }
     }
 
@@ -1548,7 +1572,8 @@ impl Planner for CompactPlanner {
             let screen = view.screen.as_deref();
             let small = screen.and_then(|s| event::close(&s.elements, &view.did));
             let known = view.next.as_ref().or(small.as_ref()).map(json);
-            let mut known = known.or_else(|| self.turn_on(view));
+            let known = known.or_else(|| self.turn_on(view));
+            let mut known = known.or_else(|| self.take_out(view));
             let (mut view, mut when) = (view.clone(), None);
             if known.is_none() {
                 match self.timed(&mut view) {

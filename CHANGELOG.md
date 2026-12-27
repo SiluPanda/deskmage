@@ -19,6 +19,8 @@ Ubuntu 26.04, and for the right day and time in a calendar.
 - **In a Mac's terminal, Return is judged by the line that it runs,** however much stands above it.
   With 0.2.0, only the first 2,000 characters of a terminal were read. After that, an old line was
   judged in its place, and a dangerous command could run without a question.
+- **A run that changed a text of several lines is not kept as a playbook.** Replayed, it would have
+  put the text of that day back, whatever was there by then.
 - A button that goes on in spite of a warning asks first, in 18 languages: "Run anyway" of Windows
   SmartScreen, or "Keep dangerous file" and "Accept the Risk and Continue" in a browser. Before, only
   the Mac's "Open Anyway" did.
@@ -35,6 +37,8 @@ Ubuntu 26.04, and for the right day and time in a calendar.
   and did nothing, until you removed Deskmage from the list by hand.
 - The installer puts the app in `/Applications`, where macOS 27.3 looks for it, and no longer in
   `~/Applications`. It takes away the older copy there.
+- Commands are typed into Terminal. Before, Deskmage could put the text in without the keyboard:
+  Terminal said that it had taken it, and nothing was there.
 - `deskmage task` in a terminal without the permissions says that the app is easier: it asks for its
   own.
 - The Mac app is signed with a key of our own. From the next update on, macOS keeps the
@@ -69,6 +73,9 @@ Ubuntu 26.04, and for the right day and time in a calendar.
 - It finds the right day in a small month to pick from, as GNOME's Calendar has one on Ubuntu 24.04.
   Before, it pressed the number on the page that was open: "January 2" became December 2, and
   "March 14" became December 14.
+- **"Remove socks from Packing list.txt" takes out that line, and nothing else.** Deskmage does it
+  without the model where the text is a plain one. "Delete all the text in Letter.txt" works in the
+  same way, and asks first. Before, the model could write "socks" in the place of the whole list.
 - "Change Oslo to Bergen and save it" ends with the file saved. If the model says that it is done and
   has not saved, Deskmage does that itself. Before, the change stayed unsaved.
 - "Make a new folder called Trips in Documents" makes it there, also where the file manager's sidebar
@@ -107,6 +114,8 @@ Ubuntu 26.04, and for the right day and time in a calendar.
 **Windows**
 
 - A model can read what is in Windows 11's Notepad. Before, it could only write there.
+- The Notepad of Windows 10 and Windows Server gives 4,096 characters of a longer text. Before,
+  Deskmage took those for all of it. Now it reads the rest as well.
 - Lines stay lines when Deskmage fills in a text in an older app, such as the Notepad of Windows
   Server. Before, all of them could end up in one.
 

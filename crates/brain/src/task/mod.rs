@@ -2061,7 +2061,7 @@ fn not_saved(request: &str, did: &[Did], screen: Option<&Snapshot>) -> Option<Ac
     };
     let wrote = done.clone().any(|a| words(a).is_some() || on(a, "replace"));
     let saved = done.clone().any(|a| saves(a) || on(a, "save"));
-    if !says_to_save(request) || !wrote || saved {
+    if order_to_save(request).is_none() || !wrote || saved {
         return None;
     }
     // In a terminal the keys stop the output, and a window that cannot be
@@ -2093,7 +2093,7 @@ fn not_saved(request: &str, did: &[Did], screen: Option<&Snapshot>) -> Option<Ac
 const SAVE: &str = "Save";
 
 /// Whether `a` is the shortcut that saves.
-fn saves(a: &Action) -> bool {
+pub(crate) fn saves(a: &Action) -> bool {
     matches!(a, Action::Key { combo, .. }
         if combo.key == Key::Char('s') && !combo.mods.is_empty())
 }
@@ -2107,9 +2107,9 @@ fn told_to_save(step: &Action) -> String {
     format!("The task says to save, and nothing was saved yet. Save it with {way}.\n")
 }
 
-/// Whether `request` ends with an order to save what was written: "and save
+/// Which word of `request` begins an order to save what was written: "and save
 /// it", "then save the file". A note that says "save the date" is none.
-fn says_to_save(request: &str) -> bool {
+pub(crate) fn order_to_save(request: &str) -> Option<usize> {
     const WHAT: &[&str] = &[
         "it",
         "them",
@@ -2126,7 +2126,8 @@ fn says_to_save(request: &str) -> bool {
         "spreadsheet",
     ];
     let words = plain_words(request);
-    (0..words.len()).filter(|&i| words[i] == "save").any(|i| {
+    let mut saves = (0..words.len()).filter(|&i| words[i] == "save");
+    saves.find(|&i| {
         let before = i.checked_sub(1).map_or("then", |i| words[i].as_str());
         let mut after = words[i + 1..].iter().map(String::as_str);
         let what = after.find(|w| !["the", "my"].contains(w));

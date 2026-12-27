@@ -261,6 +261,8 @@ deskmage playbook run find-note --param "search=Trip ideas"
 - **Secrets are never written down.** Text typed into a password, one-time-code or card
   field, or that looks like a key or a card number, becomes a secret parameter. It is
   read from `$DESKMAGE_SECRET_<NAME>` each time, never from the command line.
+- **No old texts.** A run that changed a text of several lines, such as a list, is not kept.
+  A replay would put the text of that day back, whatever is there by then.
 - **Drift is handed back.** After each batch, the playbook waits for what it saw appear
   (a dialog, the next control). A target that is gone, or a check that fails, stops the
   replay there, with the error and a fresh look at the screen, for the planner to

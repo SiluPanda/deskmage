@@ -465,6 +465,53 @@ fn a_spot_with_no_name_cannot_be_recorded() {
     );
 }
 
+/// "Remove milk from my list", kept as a playbook, would put the list of that
+/// day back each time.
+#[test]
+fn a_text_that_was_changed_is_not_kept() {
+    let set = |v: &str| Action::SetValue {
+        target: Target::label("Body"),
+        value: v.into(),
+    };
+    let over = |v: &str| Action::Type {
+        text: v.into(),
+        clear_first: true,
+        target: Some(Target::label("Body")),
+    };
+    let list = "bread\nmilk\ntea";
+    let goal = "remove milk from my list";
+    let kept = |goal: &str, was: Option<&str>, steps: Vec<Action>| {
+        let mut body = el(1, Role::TextArea, "Body");
+        body.value = was.map(Into::into);
+        let before = was.map(|_| screen(vec![el(0, Role::Window, "Notes"), body]));
+        let on = |a: Action| (a, Some(acted("text_area", "Body")));
+        let (batch, result) = ran(steps.into_iter().map(on).collect());
+        let mut r = Recorder::new(goal);
+        r.batch(&batch, &result, before.clone(), before);
+        r.finish("a-list").map(|_| ())
+    };
+    let old = |step| Err(RecordError::OldText { step });
+    assert_eq!(kept(goal, Some(list), vec![set("bread\ntea")]), old(0));
+    assert_eq!(kept(goal, Some(list), vec![over("bread")]), old(0));
+    // The app was opened by the same plan: nobody saw what was in it.
+    assert_eq!(kept(goal, None, vec![set("bread\ntea")]), old(0));
+    let typed = vec![key("cmd+a"), typing("bread\ntea")];
+    assert_eq!(kept(goal, Some(list), typed), old(1));
+    // Nothing was there, more was added, or the words come with the request.
+    for (goal, was, step) in [
+        (goal, Some(""), set("Dear all,\nsee you soon.")),
+        (goal, Some(list), typing("\neggs")),
+        (goal, None, set("bread")),
+        (
+            "write out of office in my note",
+            Some(list),
+            set("out of office"),
+        ),
+    ] {
+        assert_eq!(kept(goal, was, vec![step.clone()]), Ok(()), "{step:?}");
+    }
+}
+
 #[test]
 fn the_next_batch_waits_for_its_first_target() {
     let mut r = Recorder::new("share the groceries note");

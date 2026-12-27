@@ -1054,6 +1054,49 @@ async fn the_small_window_for_an_event_is_closed() {
     }
 }
 
+/// A small model wrote what was to go in the place of all the rest.
+#[tokio::test]
+async fn a_line_goes_out_of_a_list_without_the_model() {
+    let list = |text: &str| {
+        let mut e = vec![
+            element(0, "window", "Packing list.txt"),
+            element(1, "text_area", ""),
+        ];
+        e[1].value = Some(text.into());
+        let s = Arc::try_unwrap(screen("Text Editor", e));
+        let mut s = s.unwrap_or_else(|_| unreachable!());
+        s.apps[0].1.window_title = Some("Packing list.txt (~/Documents) - Text Editor".into());
+        Arc::new(s)
+    };
+    let request = "remove socks from Packing list.txt in Documents and save it";
+    let (was, left) = (
+        list("passport\ncharger\nsocks\n"),
+        list("passport\ncharger\n"),
+    );
+    let set = r#"set 1 "" = "passport\ncharger\n""#;
+    let asked = Asked::new(request, "ask What?");
+    let step = asked.says(&was, &[r#"open "Files""#]).await;
+    assert!(
+        step.contains(r#""op":"set_value""#) && step.contains(r#""value":"passport\ncharger\n""#),
+        "{step}"
+    );
+    let gone = "“socks” is no longer in Packing list.txt";
+    let said = asked.says(&left, &[set]).await;
+    assert_eq!(said, format!("Done: {gone}.\n"));
+    let said = asked.says(&left, &[set, "key ctrl+s"]).await;
+    assert_eq!(said, format!("Done: {gone}, and the file is saved.\n"));
+    assert_eq!(asked.inner.requests().len(), 0);
+    // It is not said again and again to somebody who does not believe it.
+    let said = asked.says(&left, &[set, "key ctrl+s"]).await;
+    assert_eq!(said, "Question: What?\n");
+    // Where the text is as it was, the model has to see to it.
+    let asked = Asked::new(request, "ask What?");
+    asked.says(&was, &[]).await;
+    assert_eq!(asked.says(&was, &[set]).await, "Question: What?\n");
+    // A new task may want the same.
+    assert_eq!(asked.says(&was, &[]).await, step);
+}
+
 /// It was asked for 1 PM. The calendar had it at midnight, and Deskmage said:
 /// "It starts at 1:00 PM."
 #[tokio::test]

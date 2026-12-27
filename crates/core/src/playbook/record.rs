@@ -13,6 +13,7 @@ use super::{
 use crate::action::{Action, Batch, Condition, ElementQuerySpec, ExecMode, Target};
 use crate::firewall::normalize::label_key;
 use crate::firewall::{contains_card_number, known_secrets, secret_kind};
+use crate::keys::{Key, Modifier};
 use crate::runner::{ActedOn, BatchResult, StepOutcome};
 use crate::snapshot::{Element, ElementSource, Role, Snapshot};
 
@@ -29,6 +30,11 @@ pub enum RecordError {
     Unnamed { step: usize, op: &'static str },
     #[error("the task typed more than {MAX_PARAMS} different values")]
     TooManyParams,
+    #[error(
+        "step {step} wrote a text anew that was there already: a playbook would put the text of \
+         that day back, whatever is there by then"
+    )]
+    OldText { step: usize },
     #[error(
         "a secret the task typed is also in a step that cannot hold a parameter (a tool's \
          arguments): the task is not recorded, so the secret is not written down"
@@ -246,9 +252,15 @@ impl Recorder {
         };
 
         let mut steps: Vec<PlayStep> = Vec::new();
+        let mut last = None;
         for (bi, tb) in self.batches.iter().enumerate() {
             let at = steps.len();
             for t in &tb.steps {
+                if let Some(text) = rewritten(t, last.replace(&t.action), tb.before.as_deref())
+                    && !by_len.iter().any(|p| p.value == *text)
+                {
+                    return Err(RecordError::OldText { step: steps.len() });
+                }
                 let mut a = t.action.clone();
                 let keep = selectors(&mut a, t).ok_or(RecordError::Unnamed {
                     step: steps.len(),
@@ -707,6 +719,37 @@ fn describe(label: &str, role: Option<&str>) -> String {
         Some(r) if !r.is_empty() && r != "other" => format!("the “{label}” {r}"),
         _ => format!("“{label}”"),
     }
+}
+
+/// What `t` wrote in the place of a text of several lines that was there, on
+/// the screen `before` it or else by the looks of the new one. `last` is the
+/// step that came before.
+fn rewritten<'a>(
+    t: &'a Taken,
+    last: Option<&Action>,
+    before: Option<&Snapshot>,
+) -> Option<&'a String> {
+    let all_chosen = matches!(last, Some(Action::Key { combo, .. })
+        if combo.key == Key::Char('a')
+            && (combo.mods.contains(Modifier::Command) || combo.mods.contains(Modifier::Control)));
+    let new = match &t.action {
+        Action::SetValue { value, .. } => value,
+        Action::Type {
+            text, clear_first, ..
+        } if *clear_first || all_chosen => text,
+        _ => return None,
+    };
+    let is = |e: &&Element| {
+        let on = t.acted_on.as_ref();
+        on.is_some_and(|on| on.role.as_deref() == Some(e.role.as_str()) && on.label == e.label)
+    };
+    let was: Vec<&Element> = before.map_or(Vec::new(), |s| s.elements.iter().filter(is).collect());
+    let lines = |s: &str| s.trim().contains('\n');
+    let text = match &was[..] {
+        [] => lines(new),
+        was => was.iter().any(|e| e.value.as_deref().is_some_and(lines)),
+    };
+    text.then_some(new)
 }
 
 /// Replace a recorded step's targets by selectors. `None` when one has
