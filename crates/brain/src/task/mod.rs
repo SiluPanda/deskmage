@@ -40,7 +40,9 @@ use deskmage_core::runner::{
     BatchCancel, BatchEvent, BatchResult, BatchStatus, Engine, KeysGoTo, StepError, StepOutcome,
     StepReport,
 };
-use deskmage_core::snapshot::{AppContext, ChangedFields, Role, Snapshot, SnapshotDelta, diff};
+use deskmage_core::snapshot::{
+    AppContext, ChangedFields, Element, Role, Snapshot, SnapshotDelta, diff,
+};
 use deskmage_core::sovereignty::AbortCause;
 use serde::Serialize;
 use tokio::sync::{mpsc, watch};
@@ -2187,14 +2189,34 @@ fn way_there(request: &str, did: &[Did], screen: Option<&Snapshot>) -> Option<St
         };
         leads && e.enabled && is(&e.label)
     })?;
-    // One press opens it in the sidebar. Among the files it only selects.
-    let among_files = match &way.role {
+    let how = if among_files(way) {
+        "Double-click"
+    } else {
+        "Press"
+    };
+    Some(format!("{how} “{}”.", way.label))
+}
+
+/// Whether `e` is one of the files and folders in the middle of a file
+/// manager. One press selects it. In the sidebar, one press opens.
+fn among_files(e: &Element) -> bool {
+    match &e.role {
         Role::Cell => true,
         Role::Other(r) => r == "list_item",
         _ => false,
-    };
-    let how = if among_files { "Double-click" } else { "Press" };
-    Some(format!("{how} “{}”.", way.label))
+    }
+}
+
+/// Whether `e` is one of [`PLACES`] among the files that a file manager
+/// shows. Such a folder is only ever opened: nobody selects "Documents" to
+/// move or to rename it.
+pub(crate) fn place_among_files(screen: &Snapshot, e: &Element) -> bool {
+    let front = screen.apps.first();
+    front.is_some_and(|(_, app)| is_file_manager(app))
+        && among_files(e)
+        && PLACES
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(e.label.trim()))
 }
 
 /// Which of [`PLACES`] a request wants a new folder in.

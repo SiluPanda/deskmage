@@ -49,6 +49,7 @@ use super::{
 };
 use crate::instant::{looks_like_url, to_url};
 use crate::task::days::{self, Day};
+use crate::task::place_among_files;
 
 mod month;
 use month::{Instead, Paging};
@@ -1084,6 +1085,15 @@ impl Translator {
             modifiers: Vec::new(),
         };
         Ok(match s {
+            // Where one press would only select it.
+            Step::Press(n)
+                if screen
+                    .as_deref()
+                    .zip(find(elements, &n))
+                    .is_some_and(|(s, e)| place_among_files(s, e)) =>
+            {
+                click(&n, MouseButton::Left, 2)
+            }
             Step::Press(n) => Action::Press { target: target(&n) },
             Step::Double(n) => click(&n, MouseButton::Left, 2),
             Step::Menu(n) => click(&n, MouseButton::Right, 1),

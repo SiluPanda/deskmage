@@ -492,6 +492,38 @@ fn a_row_is_filled_in_by_the_one_field_in_it() {
     assert_eq!(press[0]["target"], row);
 }
 
+/// The model learned that one press opens Documents, as in a sidebar. Among the
+/// files that selects it, and what was meant for it went into the home folder.
+#[test]
+fn a_press_opens_documents_among_the_files_too() {
+    let files = |app: Option<&str>| {
+        let mut s = Snapshot::clone(&screen(
+            "Files",
+            vec![
+                element(0, "cell", "Documents"),
+                element(1, "list_item", "Downloads"),
+                element(2, "cell", "Trips"),
+                element(3, "row", "Documents"),
+            ],
+        ));
+        s.apps[0].1.bundle_id = app.map(str::to_string);
+        Arc::new(s)
+    };
+    let nautilus = files(Some("org.gnome.Nautilus"));
+    for (line, op, count) in [
+        ("press 0 \"Documents\"", "click", json!(2)),
+        ("press 1 \"Downloads\"", "click", json!(2)),
+        // Another folder may be meant to be renamed, or moved.
+        ("press 2 \"Trips\"", "press", Value::Null),
+        ("press 3 \"Documents\"", "press", Value::Null),
+    ] {
+        let a = &actions(&nautilus, line)[0];
+        assert_eq!((&a["op"], &a["count"]), (&json!(op), &count), "{line}");
+    }
+    let other = &actions(&files(Some("org.gnome.Notes")), "press 0 \"Documents\"")[0];
+    assert_eq!(other["op"], "press");
+}
+
 /// The model took the 14 it saw for the 14 it meant, and Anna's birthday in
 /// March was put on a day in December.
 #[test]
