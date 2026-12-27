@@ -1162,7 +1162,8 @@ impl SnapshotRegistry {
             }
             let named = !e.label.trim().is_empty();
             let Some(n) = look.is[i] else {
-                if named && !(typed && look.pushed_out(i)) {
+                let hint = is_placeholder(&snap.elements, i);
+                if named && !hint && !(typed && look.pushed_out(i)) {
                     return Reaffirmed::Changed;
                 }
                 continue;
@@ -1244,6 +1245,15 @@ impl SnapshotRegistry {
             .map(|e| e.token)
             .collect()
     }
+}
+
+/// Is this what an empty field shows of what it is for? That is gone once
+/// there is something in it.
+fn is_placeholder(all: &[Element], i: usize) -> bool {
+    let within = std::iter::successors(all[i].parent, |p| all[*p as usize].parent);
+    let mut within = within.map(|p| &all[p as usize]);
+    let empty = |e: &Element| e.value.as_deref().is_none_or(|v| v.trim().is_empty());
+    all[i].role == Role::StaticText && within.any(|e| e.role.is_text_input() && empty(e))
 }
 
 /// Whole-word label match on normalized strings.
@@ -1755,6 +1765,42 @@ mod tests {
             assert_eq!(is, Reaffirmed::Changed, "{what}");
             assert!(reg.resolve(at(1)).is_err(), "{what}");
         }
+    }
+
+    /// GNOME's Text Editor: with "Search" filled in, what that field was for
+    /// is no longer told in it, and other things are. "Replace" is still there.
+    #[test]
+    fn a_field_that_no_longer_says_what_it_is_for_leaves_the_rest_good() {
+        let bar = |holds: &str, says: &str| {
+            let mut v = vec![
+                raw(10, Role::Window, "Trip.txt", None),
+                raw(11, Role::TextField, "Search", Some(0)),
+                raw(12, Role::StaticText, says, Some(1)),
+                raw(13, Role::TextField, "Replace", Some(0)),
+                raw(14, Role::Button, "Replace All", Some(0)),
+            ];
+            v[1].value = Some(holds.into());
+            v
+        };
+        let filled = || {
+            let mut now = bar("Oslo", "1 of 2");
+            now[2].identity = 20;
+            now.insert(3, raw(21, Role::Image, "Clear Entry", Some(1)));
+            now
+        };
+        let after = |then: Vec<RawElement>, typed: bool| {
+            let mut reg = SnapshotRegistry::new();
+            reg.install(vec![part(then)]).unwrap();
+            reg.invalidate(InvalidationScope::Source(ElementSource::Sim), CREATED);
+            let n = reg.changes();
+            let is = reg.reaffirm(&[part(filled())], n, typed);
+            (is, reg.resolve(ElementToken::new(1, 3)).is_ok())
+        };
+        assert_eq!(after(bar("", "Search"), true), (Reaffirmed::Same, true));
+        assert_eq!(after(bar("", "Search"), false), (Reaffirmed::Same, true));
+        // It was a text that somebody wrote.
+        let written = bar("Rome", "Rome");
+        assert_eq!(after(written, true), (Reaffirmed::Changed, false));
     }
 
     /// A calendar: the events of the day on one side, and on the other a bar

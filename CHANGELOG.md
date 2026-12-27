@@ -53,6 +53,8 @@ Ubuntu 26.04, and for the right day and time in a calendar.
   second failed if the form took a moment to come.
 - A step that opens a file in a file manager waits for its app. Before, the local model could look
   while that was still starting, and make up what the file says.
+- A form can be filled in at once in apps made with GTK 4. Before, the hint in the first field ("Search")
+  was gone once that was filled in, and Deskmage stopped there, as the screen had changed.
 
 **The local model**
 
