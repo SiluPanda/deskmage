@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use deskmage_core::action::MouseButton;
 use deskmage_core::geometry::Point;
-use deskmage_core::keys::{Key, Modifiers};
+use deskmage_core::keys::{Key, KeyCombo, Modifiers, NamedKey};
 use deskmage_core::platform::{
     KeyDest, MouseEvent, MouseEventKind, PlatformError, PlatformFuture, PlatformInput,
     PlatformResult, RawEventHandler, StreamHandle,
@@ -310,6 +310,10 @@ impl PlatformInput for WinInput {
             }
             Ok(())
         })
+    }
+
+    fn clear_command(&self) -> KeyCombo {
+        KeyCombo::named(NamedKey::Escape)
     }
 
     fn types_exactly(&self) -> bool {

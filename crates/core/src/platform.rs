@@ -452,6 +452,11 @@ pub trait PlatformInput: Send + Sync {
         KeyCombo::new(Modifiers::from_list(&[Modifier::Control]), Key::Char('a'))
     }
 
+    /// The keys that clear what is typed at a terminal's prompt.
+    fn clear_command(&self) -> KeyCombo {
+        KeyCombo::new(Modifiers::from_list(&[Modifier::Control]), Key::Char('u'))
+    }
+
     /// Does a field get exactly the letters that are typed with keys? Not on
     /// Wayland, nor in the Notepad of Windows 11. There, text goes in through
     /// accessibility wherever a field takes it, in every mode.

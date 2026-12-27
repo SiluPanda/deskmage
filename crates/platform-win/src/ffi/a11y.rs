@@ -196,8 +196,8 @@ fn pattern_of<T: Interface>(el: &IUIAutomationElement, id: i32) -> Option<T> {
     unsafe { el.GetCurrentPatternAs::<T>(UIA_PATTERN_ID(id)).ok() }
 }
 
-/// The text of a document that is written in, as Notepad's. Of a very long one
-/// only the beginning and the end are asked for.
+/// The text of a document that is written in, as Notepad's, or of a field. Of
+/// a very long one only the beginning and the end are asked for.
 fn document_text(el: &IUIAutomationElement) -> Option<String> {
     let p = pattern_of::<IUIAutomationTextPattern>(el, pattern::TEXT)?;
     // Counted in UTF-16, where a character is one or two.
@@ -218,6 +218,13 @@ fn document_text(el: &IUIAutomationElement) -> Option<String> {
         let end = text(&end.GetText(most as i32).ok()?);
         Some(uia::kept_value(&(start + &end)))
     }
+}
+
+/// All that is in the field `el`, which gives `value` as its value.
+fn field_text(el: &IUIAutomationElement, value: &str) -> String {
+    let told = uia::kept_value(value);
+    let all = uia::may_go_on(value).then(|| document_text(el)).flatten();
+    all.filter(|all| all.len() > told.len()).unwrap_or(told)
 }
 
 /// What it is (a control type), and the toolkit that made it.
@@ -602,7 +609,7 @@ impl Uia {
                     .map(|b| text(&b))
                     .filter(|v| !v.is_empty());
                 if let Some(v) = value {
-                    out.insert(id, uia::kept_value(&v));
+                    out.insert(id, field_text(&el, &v));
                 }
             }
         }
@@ -737,7 +744,7 @@ impl Uia {
             _ => pattern_of::<IUIAutomationValuePattern>(fresh, pattern::VALUE)
                 // SAFETY: a getter on a live pattern; the BSTR owns its text.
                 .and_then(|p| unsafe { p.CurrentValue() }.ok())
-                .map(|b| uia::kept_value(&text(&b))),
+                .map(|b| field_text(fresh, &text(&b))),
         };
         let value = value.filter(|v| !v.is_empty());
         // SAFETY: a walker call on a live element, its result's cache read.

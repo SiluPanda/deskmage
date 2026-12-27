@@ -3523,8 +3523,12 @@ impl Engine {
             };
             if !cleared {
                 self.has_keys_for(text)?;
-                let select_all = self.input.backend().select_all();
-                for combo in [select_all, KeyCombo::named(NamedKey::Delete)] {
+                let keys = self.input.backend();
+                let combos = match field.is_some_and(is_a_terminals) {
+                    true => vec![keys.clear_command()],
+                    false => vec![keys.select_all(), KeyCombo::named(NamedKey::Delete)],
+                };
+                for combo in combos {
                     self.key(run, source, field, &combo, || Ok(dest)).await?;
                     *sent = true;
                 }
@@ -3544,10 +3548,11 @@ impl Engine {
 
     /// Does text go into `field` through accessibility or DevTools, if it
     /// takes that? In Drive mode a person sees it typed, but only where that
-    /// puts in just the same.
+    /// puts in just the same. What a terminal shows is no field: Apple's says
+    /// that it took a text, and it is nowhere.
     fn inserts(&self, run: &Run, field: Option<&Resolved>) -> bool {
         let typed = run.mode == ExecMode::Drive && self.input.backend().types_exactly();
-        !typed && field.is_some_and(|f| f.live.is_some())
+        !typed && field.is_some_and(|f| f.live.is_some() && !is_a_terminals(f))
     }
 
     /// Keys are to type `text`: is there one for each letter? One that is
@@ -3608,7 +3613,7 @@ impl Engine {
                 && f.live.as_ref().is_some_and(|l| l.role == Role::TextArea)
         };
         let segments: Vec<&str> =
-            if !self.input.backend().types_exactly() && field.is_some_and(of_lines) {
+            if semantic && !self.input.backend().types_exactly() && field.is_some_and(of_lines) {
                 // All lines at once: those after the first Return would be typed.
                 // One at the end stays a key, which may send what was written.
                 let lines = text.trim_end_matches('\n');
@@ -4676,12 +4681,14 @@ impl Engine {
                     Ok(None)
                 }
                 Action::SetValue { value, .. } => {
+                    let field = target.expect("set_value has a target");
+                    if is_a_terminals(field) {
+                        let why = "a terminal takes only what is typed: type it instead";
+                        return Err(PlatformError::NotTaken(why.into()).into());
+                    }
                     self.keys_first(run).await?;
-                    self.perform(
-                        target.expect("set_value has a target"),
-                        ElementOp::SetValue(value.clone()),
-                    )
-                    .await?;
+                    self.perform(field, ElementOp::SetValue(value.clone()))
+                        .await?;
                     Ok(None)
                 }
                 Action::Type {
@@ -5991,6 +5998,14 @@ fn takes_the_focus(role: &Role) -> bool {
         role,
         Role::Button | Role::CheckBox | Role::RadioButton | Role::Link
     )
+}
+
+/// Is this what a terminal shows? It takes what is typed, and nothing else.
+fn is_a_terminals(t: &Resolved) -> bool {
+    let shows = |l: &LiveElement| l.role == Role::TextArea || !l.role.is_text_input();
+    t.live
+        .as_ref()
+        .is_some_and(|l| is_terminal(&l.app) && shows(l))
 }
 
 /// Is the action a press, or a click?
@@ -10268,6 +10283,65 @@ mod page_backend_tests {
                 }
             }
         }
+    }
+
+    /// Apple's terminal says that it took a text that is put into it, and
+    /// drops that. So a command is typed there, in every mode.
+    #[tokio::test(start_paused = true)]
+    async fn a_terminal_gets_its_commands_by_keys() {
+        async fn typed_there<I: PlatformInput + 'static>(input: Arc<I>, keys: &RecordingInput) {
+            let mut shell = app("Terminal", 7);
+            shell.bundle_id = Some("com.apple.Terminal".into());
+            let mut elements = vec![
+                el(1, Role::Window, "bash", None),
+                el(3, Role::TextArea, "shell", Some(0)),
+                el(4, Role::TextField, "Name", Some(0)),
+            ];
+            elements[1].value = Some("mac $ ".into());
+            let window = RawSnapshot {
+                source: ElementSource::Ax,
+                app: shell,
+                elements,
+            };
+            let desk = Covering::new(vec![window], 7);
+            *desk.focus.lock().unwrap() = Some(3);
+            let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+            let types = |text: &str, clear_first| Action::Type {
+                text: text.into(),
+                clear_first,
+                target: None,
+            };
+            let mut batch = one(ExecMode::Auto, types("make", false));
+            batch.actions.push(types("ls\n", true));
+            let res = e.run_batch(batch, None, None).await;
+            assert!(res.is_completed(), "{:?}", res.status);
+            let typed = keys.posted().into_iter().filter_map(|p| match p {
+                Posted::Text(t) => Some(t),
+                Posted::Key { key, down, .. } => down.then(|| format!("<{key}>")),
+                _ => None,
+            });
+            assert_eq!(typed.collect::<String>(), "make<ctrl><u>ls<Return>");
+            // Its planner is told how it goes.
+            let set = |field: &str| Action::SetValue {
+                target: Target::label(field),
+                value: "ls".into(),
+            };
+            let res = e.run_batch(one(ExecMode::Auto, set("shell")), None, None);
+            let BatchStatus::Failed { error, .. } = &res.await.status else {
+                panic!("a terminal has no value")
+            };
+            assert!(error.to_string().contains("type it instead"), "{error}");
+            assert!(desk.done.lock().unwrap().is_empty());
+            // A field in the same window is like any other.
+            let res = e.run_batch(one(ExecMode::Auto, set("Name")), None, None);
+            assert!(res.await.is_completed());
+            let done = desk.done.lock().unwrap().last().cloned();
+            assert_eq!(done, Some((4, ElementOp::SetValue("ls".into()))));
+        }
+        let exact = Arc::new(RecordingInput::default());
+        typed_there(exact.clone(), &exact).await;
+        let wayland = Arc::new(NoAccents::default());
+        typed_there(wayland.clone(), &wayland.0).await;
     }
 
     /// Esc twice while it is seen whether the keys emptied a field: from then

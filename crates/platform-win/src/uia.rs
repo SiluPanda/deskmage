@@ -182,6 +182,15 @@ pub fn kept_value(v: &str) -> String {
     shorten_value(lines)
 }
 
+/// So much of its text an edit window tells as its value, in UTF-16. Of a
+/// longer one that is the beginning, and nothing says so.
+const TOLD: usize = 4096;
+
+/// May `value` be only the beginning of what is in the field?
+pub fn may_go_on(value: &str) -> bool {
+    value.encode_utf16().count() >= TOLD
+}
+
 /// UI Automation's errors as deskmage's (`UIAutomationCoreApi.h`, and the
 /// COM errors of an app that went away).
 pub fn platform_error(hresult: i32, what: &str, message: &str) -> PlatformError {
@@ -590,6 +599,17 @@ mod tests {
         assert_eq!(kept_value("milk\reggs\r"), "milk\neggs\n");
         let long = kept_value(&"milk\r\n".repeat(20_000));
         assert!(long.chars().count() < 20_100 && long.ends_with("milk\n"));
+    }
+
+    /// Notepad on Windows 10 gave 4096 characters of a longer text, and that
+    /// was taken for all of it.
+    #[test]
+    fn a_value_may_be_only_the_beginning() {
+        assert!(!may_go_on(""));
+        assert!(!may_go_on(&"a".repeat(4095)));
+        assert!(may_go_on(&"a".repeat(4096)));
+        // Two units each.
+        assert!(may_go_on(&"😀".repeat(2048)));
     }
 
     #[test]

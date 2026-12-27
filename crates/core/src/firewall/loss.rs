@@ -11,11 +11,16 @@ use crate::snapshot::{is_shortened, unshown};
 /// Fewer words than this on one line are a draft, and soon typed again.
 const A_FEW: usize = 12;
 
+/// The same for words on several lines. A list may be as short as this.
+const A_LIST: usize = 3;
+
 /// Much of a text goes, or a part of it that its planner has not read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Loss {
     /// So many of the words that are there.
     Words { gone: usize, of: usize },
+    /// Most of a text so long that nobody counted its words.
+    Most,
     /// What its planner was not shown.
     Unread,
     /// A document, of which only the paragraph with the cursor is known.
@@ -27,6 +32,7 @@ impl fmt::Display for Loss {
         match self {
             Loss::Words { gone, of } if gone == of => write!(f, "all {of} words of this text"),
             Loss::Words { gone, of } => write!(f, "{gone} of the {of} words of this text"),
+            Loss::Most => f.write_str("most of this text"),
             Loss::Unread => f.write_str("a part of this text that was not read"),
             Loss::All => f.write_str("all of the text here"),
         }
@@ -38,7 +44,7 @@ impl Loss {
     pub fn between(old: &str, new: &str) -> Option<Loss> {
         let lines = old.lines().filter(|l| !l.trim().is_empty()).count();
         let of = words(old).len();
-        if lines < 2 && of < A_FEW {
+        if of < if lines < 2 { A_FEW } else { A_LIST } {
             return None;
         }
         let mut left: HashMap<&str, usize> = HashMap::new();
@@ -58,12 +64,16 @@ impl Loss {
         // Nobody means to change what they have not seen. (To put a word in
         // the place of another in all of a text is no cut, though.)
         let middle = unshown(old).unwrap_or(0..0);
-        let mut gone = gone_of(&old[..middle.start]) + gone_of(&old[middle.end..]);
+        let read = gone_of(&old[..middle.start]) + gone_of(&old[middle.end..]);
         let middle = &old[middle];
         let unread = gone_of(middle);
-        gone += unread;
+        // A word that is half in the middle was counted twice.
+        let gone = (read + unread).min(of);
         if gone > 0 && gone * 2 >= of {
-            Some(Loss::Words { gone, of })
+            Some(match is_shortened(old) {
+                true => Loss::Most,
+                false => Loss::Words { gone, of },
+            })
         } else if is_shortened(old) || unread * 4 > words(middle).len() {
             Some(Loss::Unread)
         } else {
@@ -159,7 +169,14 @@ mod tests {
 
     #[test]
     fn a_draft_of_a_few_words_is_none() {
-        for old in ["", "\n\n", "see you soon", "Type a message", "1764"] {
+        for old in [
+            "",
+            "\n\n",
+            "see you soon",
+            "Type a message",
+            "1764",
+            "ab\ncd",
+        ] {
             assert_eq!(Loss::between(old, "ok"), None, "{old:?}");
         }
     }
@@ -186,9 +203,15 @@ mod tests {
         assert_eq!(Loss::between(&long, &long.replace("soup3", "rice3")), None);
         let more = format!("{long}The end.");
         assert_eq!(Loss::between(&long, &more), None);
+        // Wherever it is cut, no word counts twice.
+        let of = words(&long).len();
+        let all = Loss::between(&long, "").unwrap();
+        assert_eq!(all, Loss::Words { gone: of, of });
+        assert_eq!(all.to_string(), format!("all {of} words of this text"));
         // Of a very long one not even the snapshot has all.
         let longer = shorten_value("word ".repeat(MAX_VALUE));
         assert_eq!(Loss::between(&longer, &longer), Some(Loss::Unread));
+        assert_eq!(Loss::between(&longer, "word"), Some(Loss::Most));
     }
 
     #[test]
