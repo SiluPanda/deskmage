@@ -22,6 +22,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,73 @@ use crate::geometry::Rect;
 use crate::menus::in_closed_menu;
 use crate::token::ElementToken;
 use crate::under::is_layer;
+
+/// The most of a value that a snapshot keeps, in characters.
+pub const MAX_VALUE: usize = 20_000;
+/// So much of a longer one is its end.
+pub const VALUE_END: usize = 4_000;
+/// The most that a model is shown of a text of several lines.
+pub const SHOWN_TEXT: usize = 2_000;
+/// The most that it is shown of another value.
+const SHOWN_VALUE: usize = 80;
+
+/// A value as a snapshot keeps it: a long one without its middle. The end
+/// stays, because in a terminal that is the line which Return runs.
+pub fn shorten_value(v: String) -> String {
+    match middle(&v, MAX_VALUE, MAX_VALUE - VALUE_END) {
+        Some(m) => format!("{}…{}", &v[..m.start], &v[m.end..]),
+        None => v,
+    }
+}
+
+/// Has this value lost its middle?
+pub fn is_shortened(v: &str) -> bool {
+    v.chars().nth(MAX_VALUE).is_some()
+}
+
+/// What a value has after the middle that it has lost.
+pub fn after_the_gap(v: &str) -> Option<&str> {
+    let (end, _) = v.char_indices().nth(MAX_VALUE - VALUE_END + 1)?;
+    is_shortened(v).then(|| &v[end..])
+}
+
+/// Is this field for a text of several lines, or has it one? Windows calls
+/// both kinds of fields the same.
+pub fn holds_a_text(role: &Role, value: Option<&str>) -> bool {
+    *role == Role::TextArea || value.is_some_and(|v| v.trim().contains('\n'))
+}
+
+/// The part of a text of several lines that a model is not shown: the middle
+/// of a long one. (In a terminal the end says more than the beginning, and in
+/// a letter it is the other way round.)
+pub fn unshown(v: &str) -> Option<Range<usize>> {
+    middle(v, SHOWN_TEXT, SHOWN_TEXT / 2)
+}
+
+/// What to leave out of `v` if it has more than `most` characters: all but
+/// the first `start`, and the last of the others.
+fn middle(v: &str, most: usize, start: usize) -> Option<Range<usize>> {
+    let n = v.chars().count();
+    let at = |i| v.char_indices().nth(i).map_or(v.len(), |(at, _)| at);
+    (n > most).then(|| at(start)..at(n - (most - start)))
+}
+
+/// A value for a model, which is told what is left out of it.
+fn shown(v: &str, role: &Role) -> String {
+    let out = match holds_a_text(role, Some(v)) {
+        true => unshown(v),
+        false => middle(v, SHOWN_VALUE, SHOWN_VALUE),
+    };
+    let Some(m) = out else {
+        return format!("{v:?}");
+    };
+    let n = v[m.clone()].chars().count();
+    let start = format!("{:?} … {n} more characters", &v[..m.start]);
+    match &v[m.end..] {
+        "" => start,
+        end => format!("{start} … {end:?}"),
+    }
+}
 
 /// Which backend produced an element (and therefore must act on it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -496,8 +564,7 @@ impl Snapshot {
             // Never a secure field's value, however the snapshot was made
             // (it is public and deserializable, not only installed).
             if let Some(v) = e.value.as_ref().filter(|_| !e.is_secure()) {
-                let v: String = v.chars().take(80).collect();
-                out.push_str(&format!(" ={v:?}"));
+                out.push_str(&format!(" ={}", shown(v, &e.role)));
             }
             if e.focused {
                 out.push_str(" focused");
@@ -1891,6 +1958,43 @@ mod tests {
                 .all(|e| e.value.is_none() && e.is_secure())
         );
         assert!(!snap.to_compact_text().contains("hunter2"));
+    }
+
+    #[test]
+    fn a_long_value_loses_its_middle_and_says_so() {
+        let line = |i: usize| format!("Línea {i}\n");
+        let text: String = (0..5_000).map(line).collect();
+        let short = shorten_value(text.clone());
+        assert_eq!(short.chars().count(), MAX_VALUE + 1);
+        assert!(short.starts_with("Línea 0\n") && short.ends_with("Línea 4999\n"));
+        assert!(is_shortened(&short) && !is_shortened(&text[..5_000]));
+        assert_eq!(shorten_value(short.clone()), short);
+        let fits = "ü".repeat(MAX_VALUE);
+        assert_eq!(shorten_value(fits.clone()), fits);
+        assert!(!is_shortened(&fits));
+    }
+
+    #[test]
+    fn nobody_takes_a_part_of_a_value_for_the_whole() {
+        let outline = |role: Role, value: &str| {
+            let mut field = raw(1, role, "", None);
+            field.value = Some(value.into());
+            let snap = SnapshotRegistry::new().install(vec![part(vec![field])]);
+            let text = snap.unwrap().to_compact_text();
+            text.trim_end().rsplit_once("] =").unwrap().1.to_string()
+        };
+        let (a, b) = ("a".repeat(1_000), "b\n".repeat(500));
+        assert_eq!(outline(Role::TextField, "a\tb"), "\"a\\tb\"");
+        let cut = format!("{:?} … 920 more characters", &a[..80]);
+        assert_eq!(outline(Role::TextField, &a), cut);
+        assert_eq!(outline(Role::TextArea, &a), format!("{a:?}"));
+        let cut = format!("{a:?} … 70 more characters … {b:?}");
+        let letter = format!("{a}{}{b}", "-".repeat(70));
+        assert_eq!(outline(Role::TextArea, &letter), cut);
+        // One of several lines, also where the field does not say so.
+        assert_eq!(outline(Role::TextField, &b), format!("{b:?}"));
+        assert!(!holds_a_text(&Role::TextField, Some("milk\n")));
+        assert!(holds_a_text(&Role::TextArea, None));
     }
 
     #[test]

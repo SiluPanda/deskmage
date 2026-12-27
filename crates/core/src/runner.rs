@@ -38,9 +38,11 @@ use crate::action::{
 use crate::aim::{AimCalibration, AimHow, AimReport, ScreenKey, pick_by_aim};
 use crate::decide::{Choice, DecisionGate, Question, QuestionKind};
 use crate::events::{EventRouter, UiEvent, UiEventKind};
+use crate::firewall::loss::{self, Loss};
 use crate::firewall::normalize::label_key;
 use crate::firewall::{
-    ActionContext, ElementInfo, Firewall, RiskTier, TerminalLine, Verdict, presses_return,
+    ActionContext, ElementInfo, Firewall, RiskTier, TerminalLine, Verdict, is_calculator,
+    is_terminal, presses_return,
 };
 use crate::frame::{BusyConfig, FrameDiffConfig, FramePipeline, TileSet};
 use crate::gate::{
@@ -61,8 +63,8 @@ use crate::privacy::{MaskedFrame, SecureFieldMask};
 use crate::shadow::ShadowTools;
 use crate::snapshot::{
     AppContext, Element, ElementSource, LabelCandidate, NativeHandle, RawElement, RawSnapshot,
-    Reaffirmed, Role, Snapshot, SnapshotDelta, SnapshotRegistry, TokenError, diff, label_matches,
-    pick_label_match,
+    Reaffirmed, Role, Snapshot, SnapshotDelta, SnapshotRegistry, TokenError, diff, holds_a_text,
+    label_matches, pick_label_match,
 };
 use crate::sovereignty::{
     AbortCause, HumanSovereignty, KillSwitch, SovereigntyConfig, SovereigntySignal, YieldControl,
@@ -763,6 +765,9 @@ pub struct Engine {
     /// The app with a field that text went into, while the focus has not
     /// moved since ([`PlatformAccessibility::reads_on_leaving`]).
     unread: Mutex<Option<i32>>,
+    /// All of a text was chosen by the last input, of any batch: what is
+    /// typed next takes its place.
+    all_chosen: AtomicBool,
 }
 
 /// While it lives, observations list what fits a request in the closed menus
@@ -1161,6 +1166,7 @@ impl Engine {
             looked: AtomicBool::new(false),
             typed: AtomicBool::new(false),
             unread: Mutex::new(None),
+            all_chosen: AtomicBool::new(false),
         })
     }
 
@@ -3916,6 +3922,7 @@ impl Engine {
                 terminal_line: &TerminalLine::Unknown,
                 default_button: None,
                 access_keys: false,
+                loses: None,
             });
             let Action::OpenApp { name: other } = &action else {
                 unreachable!("made above")
@@ -4223,6 +4230,61 @@ impl Engine {
             _ => return,
         };
         *self.unread.lock().unwrap_or_else(|e| e.into_inner()) = now;
+    }
+
+    /// Keep in mind that all of a text was chosen, until something is done
+    /// that may end that.
+    fn keep_chosen(&self, action: &Action, target: Option<&Resolved>) {
+        let all = match action {
+            Action::Scroll { .. } => return,
+            Action::Key { combo, .. } => {
+                let all = *combo == self.input.backend().select_all() || loss::chooses_on(combo);
+                if !all && loss::leaves_chosen(combo) {
+                    return;
+                }
+                all
+            }
+            a if presses(a) => match target.and_then(|t| t.live.as_ref()) {
+                Some(l) if label_key(&l.label) == "select all" => true,
+                // It may make what is chosen bold.
+                Some(l) if l.role.is_activatable() => return,
+                _ => false,
+            },
+            _ => false,
+        };
+        self.all_chosen.store(all, Ordering::SeqCst);
+    }
+
+    /// What `action` takes away of the text of several lines in `field`, if
+    /// that is much. (A terminal keeps what is there, whatever is typed.)
+    fn loses(
+        &self,
+        action: &Action,
+        field: Option<&LiveElement>,
+        app: &AppContext,
+    ) -> Option<Loss> {
+        let chosen = self.all_chosen.load(Ordering::SeqCst);
+        let new = match action {
+            Action::SetValue { value, .. } => value.as_str(),
+            Action::Type {
+                text, clear_first, ..
+            } if *clear_first || chosen => text,
+            Action::Key { combo, .. } if chosen && loss::overwrites(combo) => "",
+            _ => return None,
+        };
+        let f = field.filter(|f| !f.secure && !is_terminal(app) && !is_calculator(app))?;
+        let has = f.value.as_deref();
+        match f.role {
+            // In some editors each paragraph is an element. All of them are
+            // chosen.
+            Role::StaticText if chosen => {
+                let said = [Some(f.label.as_str()), has];
+                let any = said.into_iter().flatten().any(|s| !s.trim().is_empty());
+                any.then_some(Loss::All)
+            }
+            _ if holds_a_text(&f.role, has) => Loss::between(has?, new),
+            _ => None,
+        }
     }
 
     /// Click in the text field `t`, if it is what is there.
@@ -5208,7 +5270,7 @@ impl Engine {
                 return stop_with(run, err_end(e), None, String::new());
             }
         }
-        let is_terminal = crate::firewall::is_terminal(&app);
+        let is_terminal = is_terminal(&app);
         let line_field = target
             .as_ref()
             .and_then(|t| t.live.as_ref())
@@ -5276,6 +5338,7 @@ impl Engine {
             terminal_line: &terminal_line,
             default_button: b_info.as_ref(),
             access_keys: self.primary.has_access_keys(),
+            loses: self.loses(action, line_field, &app),
         });
         if run.mode == ExecMode::DryRun {
             finish(
@@ -5443,6 +5506,7 @@ impl Engine {
                     run.stirred = true;
                     self.keep_opener(action, run.mode, target.as_ref(), &app);
                     self.keep_unread(action, run.mode, target.as_ref(), &app);
+                    self.keep_chosen(action, target.as_ref());
                     if matches!(action, Action::SetValue { .. } | Action::Type { .. }) {
                         self.typed.store(true, Ordering::SeqCst);
                     }
@@ -9675,6 +9739,97 @@ mod page_backend_tests {
                 };
                 assert!((least..=most).contains(&took), "{case}: {took:?}");
             }
+        }
+    }
+
+    /// A model wrote a part of a list where all of it was, and saved that.
+    #[tokio::test]
+    async fn a_text_is_not_lost_without_a_question() {
+        let list = "passport\ncharger\nsocks\nsun cream";
+        let run = async |app: AppContext, role: Role, has: &str, steps: &[Action]| {
+            let mut field = el(2, role, "Text", Some(0));
+            field.value = Some(has.into());
+            let window = RawSnapshot {
+                source: ElementSource::Ax,
+                app,
+                elements: vec![
+                    el(1, Role::Window, "Packing", None),
+                    field,
+                    el(3, Role::Button, "Bold", Some(0)),
+                    el(4, Role::MenuItem, "Select All", Some(0)),
+                ],
+            };
+            let desk = Covering::new(vec![window], 7);
+            *desk.focus.lock().unwrap() = Some(2);
+            let input = Arc::new(RecordingInput::default());
+            let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+            // Each in a batch of its own, as a model plans them.
+            for (i, step) in steps.iter().enumerate() {
+                e.observe().await.unwrap();
+                let status = all_of(&e, vec![step.clone()]).await;
+                match status {
+                    BatchStatus::Completed => {}
+                    BatchStatus::Denied { .. } => return Some(i),
+                    s => panic!("{step:?}: {s:?}"),
+                }
+            }
+            None
+        };
+        let set = |value: &str| Action::SetValue {
+            target: Target::label("Text"),
+            value: value.into(),
+        };
+        let types = |text: &str, clear_first| Action::Type {
+            text: text.into(),
+            clear_first,
+            target: None,
+        };
+        let key = |combo: &str| Action::Key {
+            combo: combo.parse().unwrap(),
+            target: None,
+        };
+        let less = list.replace("socks\n", "");
+        for (steps, asks) in [
+            (vec![set("socks")], Some(0)),
+            (vec![set("")], Some(0)),
+            (vec![set(&less)], None),
+            (vec![types("socks", true)], Some(0)),
+            (vec![types("socks", false)], None),
+            (vec![key("ctrl+a"), types("\nsocks", false)], Some(1)),
+            (vec![key("ctrl+a"), types(&less, false)], None),
+            (vec![key("ctrl+a"), key("Delete")], Some(1)),
+            (vec![key("ctrl+a"), key("ctrl+c"), key("ctrl+x")], Some(2)),
+            (vec![key("ctrl+a"), press("Bold"), key("Return")], Some(2)),
+            (vec![press("Select All"), types("socks", false)], Some(1)),
+            (
+                vec![key("ctrl+End"), key("ctrl+shift+Home"), key("Delete")],
+                Some(2),
+            ),
+            (vec![key("ctrl+a"), key("End"), types("hat", false)], None),
+            (
+                vec![key("ctrl+a"), press("Text"), types("hat", false)],
+                None,
+            ),
+            (vec![key("Delete")], None),
+        ] {
+            for role in [Role::TextArea, Role::TextField] {
+                let editor = app("Editor", 7);
+                assert_eq!(run(editor, role, list, &steps).await, asks, "{steps:?}");
+            }
+            // In a field of one line, that is what is wanted.
+            let editor = app("Editor", 7);
+            let one = run(editor, Role::TextField, "Packing list", &steps).await;
+            assert_eq!(one, None, "{steps:?}");
+        }
+        // Some editors have an element for each paragraph.
+        let paragraph = "It rained all day.";
+        for (steps, asks) in [
+            (vec![key("ctrl+a"), types("socks", false)], Some(1)),
+            (vec![types("socks", false)], None),
+        ] {
+            let editor = app("Editor", 7);
+            let all = run(editor, Role::StaticText, paragraph, &steps).await;
+            assert_eq!(all, asks, "{steps:?}");
         }
     }
 

@@ -10,7 +10,7 @@
 use deskmage_core::events::AxNotification;
 use deskmage_core::geometry::Rect;
 use deskmage_core::platform::PlatformError;
-use deskmage_core::snapshot::Role;
+use deskmage_core::snapshot::{Role, shorten_value};
 
 /// Control type ids (`UIA_*ControlTypeId`).
 pub mod control {
@@ -89,6 +89,7 @@ pub mod pattern {
     pub const EXPAND_COLLAPSE: i32 = 10005;
     pub const WINDOW: i32 = 10009;
     pub const SELECTION_ITEM: i32 = 10010;
+    pub const TEXT: i32 = 10014;
     pub const TOGGLE: i32 = 10015;
     pub const LEGACY_IACCESSIBLE: i32 = 10018;
 }
@@ -154,7 +155,8 @@ pub const WALKED: [i32; 17] = [
 
 /// The values query's condition: elements with a value pattern that are
 /// not password fields, and not documents (whose value is the whole
-/// document). As (property, value) pairs, all of which must hold.
+/// document: of one that is written in, a part is read). As (property,
+/// value) pairs, all of which must hold.
 pub fn value_query() -> [(i32, Matches); 3] {
     [
         (property::IS_VALUE_PATTERN_AVAILABLE, Matches::Is(true)),
@@ -170,15 +172,14 @@ pub enum Matches {
     Not(i32),
 }
 
-/// The most of a value a snapshot keeps, in characters.
-pub const MAX_VALUE_CHARS: usize = 4096;
-
-/// A value as a snapshot keeps it: at most [`MAX_VALUE_CHARS`].
-pub fn clip_value(v: &str) -> String {
-    match v.char_indices().nth(MAX_VALUE_CHARS) {
-        Some((i, _)) => format!("{}…", &v[..i]),
-        None => v.to_string(),
-    }
+/// A value as a snapshot keeps it, with line ends as they are elsewhere: an
+/// edit window has two characters there, and Notepad a CR.
+pub fn kept_value(v: &str) -> String {
+    let lines = match v.contains('\r') {
+        true => v.replace("\r\n", "\n").replace('\r', "\n"),
+        false => v.to_string(),
+    };
+    shorten_value(lines)
 }
 
 /// UI Automation's errors as deskmage's (`UIAutomationCoreApi.h`, and the
@@ -580,9 +581,15 @@ mod tests {
         let q = value_query();
         assert!(q.contains(&(property::IS_PASSWORD, Matches::Is(false))));
         assert!(q.contains(&(property::IS_VALUE_PATTERN_AVAILABLE, Matches::Is(true))));
-        let long = "x".repeat(MAX_VALUE_CHARS + 10);
-        assert_eq!(clip_value(&long).chars().count(), MAX_VALUE_CHARS + 1);
-        assert_eq!(clip_value("héllo"), "héllo");
+    }
+
+    #[test]
+    fn a_value_is_kept_with_the_line_ends_of_other_systems() {
+        assert_eq!(kept_value("héllo"), "héllo");
+        assert_eq!(kept_value("milk\r\neggs\r\n"), "milk\neggs\n");
+        assert_eq!(kept_value("milk\reggs\r"), "milk\neggs\n");
+        let long = kept_value(&"milk\r\n".repeat(20_000));
+        assert!(long.chars().count() < 20_100 && long.ends_with("milk\n"));
     }
 
     #[test]

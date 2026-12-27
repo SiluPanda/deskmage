@@ -17,6 +17,7 @@
 //!   payments, credential entry, system settings, destructive shell commands.
 
 mod lexicon;
+pub mod loss;
 pub mod normalize;
 mod plain;
 pub mod shell;
@@ -32,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use crate::action::{Action, ExecMode};
 use crate::keys::{Key, KeyCombo, Modifier, Modifiers, NamedKey};
 use crate::platform::terminal_line_candidates;
-use crate::snapshot::{AppContext, Role};
+use crate::snapshot::{AppContext, Role, after_the_gap};
 use normalize::{contains_phrase, label_forms};
 
 #[derive(
@@ -247,6 +248,10 @@ pub enum TerminalLine {
 impl TerminalLine {
     /// Read the line a Return would run from a terminal's text.
     pub fn read(buffer: &str) -> Self {
+        // It may be longer than what is left of a long text after its middle.
+        if after_the_gap(buffer).is_some_and(|end| !end.trim_end().contains('\n')) {
+            return Self::Unknown;
+        }
         let lines: Vec<&str> = buffer
             .lines()
             .map(str::trim_end)
@@ -363,6 +368,8 @@ pub struct ActionContext<'a> {
     /// underlined, as on Linux and Windows. On a Mac they write a
     /// character.
     pub access_keys: bool,
+    /// What the step takes away of the text that it goes into, if much.
+    pub loses: Option<loss::Loss>,
 }
 
 /// Does this step press Return, by itself or in the text that it types?
@@ -1211,6 +1218,10 @@ impl Firewall {
                     );
                 }
             }
+        }
+
+        if let Some(loss) = ctx.loses {
+            v.add(RiskTier::Red, "text_loss", loss.to_string());
         }
 
         // App-wide escalations: any mutating input inside these apps is Red.

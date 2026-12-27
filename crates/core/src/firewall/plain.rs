@@ -52,6 +52,7 @@ fn sentence(r: &Reason) -> String {
     }
     let what = match r.code.as_str() {
         "pressed_by_key" => return format!("It presses {} here.", cut(&r.detail, MAX_DETAIL)),
+        "text_loss" => return format!("This takes away {}.", cut(&r.detail, MAX_DETAIL)),
         "terminal_execute" | "shell_command" => {
             return format!("Command: {}", cut(&r.detail, MAX_COMMAND));
         }

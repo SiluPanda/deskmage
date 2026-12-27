@@ -17,7 +17,8 @@ breaks.
     says "Send" counts as sending. On Linux and Windows, Alt and a letter press a button
     too, and which one cannot be told, so that always asks. The Delete key asks unless it
     takes away text: in a list it deletes files, messages or appointments;
-  - for terminals, the command line a Return would execute.
+  - for terminals, the command line a Return would execute. If that cannot be read from its
+    beginning, the step asks.
 - **Red steps need a human.** They wait for approval through the daemon's own
   confirmation gate.
 - **An agent cannot approve its own Red steps.** The protocol has no approve message.
@@ -33,6 +34,11 @@ breaks.
   German, Hindi, Indonesian, Italian, Japanese, Korean, Polish, Portuguese, Russian,
   Spanish, Swedish, Turkish and Ukrainian. Native speakers have not reviewed the
   [word lists](../crates/core/src/firewall/lexicon.rs) yet: corrections are welcome.
+- **A long text is not lost without a word.** A model changes a word in a text by writing it
+  anew, and what it leaves out is gone. So a step asks first if it would take away half of
+  the words of a note, a letter or a list, or a part that the model was not shown. The card
+  says how much: "This takes away 212 of the 230 words of this text." That goes for filling in
+  the field, and for choosing all of it and typing over it or deleting it.
 - **A warning is for you.** To go on in spite of one asks first: "Run anyway" when Windows
   does not know a program, "Open Anyway" on a Mac, "Keep dangerous file" or "Accept the Risk
   and Continue" in a browser.

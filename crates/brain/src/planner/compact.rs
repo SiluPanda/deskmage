@@ -37,11 +37,14 @@ use std::time::Instant;
 
 use deskmage_core::action::{Action, Condition, ElementQuerySpec, MAX_LABEL_LEN, Target};
 use deskmage_core::action::{DEFAULT_DRAG_MS, MouseButton};
+use deskmage_core::firewall::is_terminal;
 use deskmage_core::firewall::normalize::is_invisible;
 use deskmage_core::keys::KeyCombo;
 use deskmage_core::platform::PlatformError;
 use deskmage_core::runner::StepError;
-use deskmage_core::snapshot::{Element, ElementSource, Role, Snapshot, TokenError};
+use deskmage_core::snapshot::{
+    AppContext, Element, ElementSource, Role, Snapshot, TokenError, holds_a_text,
+};
 use deskmage_core::token::ElementToken;
 
 use super::{
@@ -55,7 +58,9 @@ use crate::task::place_among_files;
 
 mod event;
 mod month;
+mod text;
 use month::{Instead, Paging};
+use text::Reading;
 
 /// The instructions, the same for every task.
 pub const SYSTEM: &str = r#"You operate a computer for its user. You get a task, the open apps, the steps done so far and the screen, one element per line with its number. Answer with the next steps, one per line:
@@ -142,14 +147,6 @@ fn one_line(s: &str, n: usize) -> String {
     cut(&words.join(" "), n).trim_end().to_string()
 }
 
-/// `s`, or its first `n` characters and a mark that it goes on.
-fn some(s: &str, n: usize) -> String {
-    if s.chars().nth(n).is_none() {
-        return s.to_string();
-    }
-    format!("{}…", cut(s, n).trim_end())
-}
-
 /// How a step names an element: the first four words of its label as the
 /// screen shows it.
 fn short(label: &str) -> String {
@@ -224,6 +221,11 @@ fn value_of(e: &Element) -> Option<&str> {
     }
 }
 
+/// Is the value of `e` a text to read? Of others, the beginning says enough.
+fn is_read(e: &Element) -> bool {
+    e.role == Role::StaticText || holds_a_text(&e.role, value_of(e))
+}
+
 /// `i` and the elements around it, from the inside out.
 fn upward(elements: &[Element], i: usize) -> impl Iterator<Item = usize> + '_ {
     std::iter::successors(Some(i), |&i| {
@@ -290,11 +292,11 @@ fn open_dialog(elements: &[Element], front: Option<usize>) -> Option<usize> {
 /// The elements, one per line under their index. Of windows that are not in
 /// front only the title is told (of nameless ones everything: they may be
 /// menus). Elements that say nothing or lie behind a dialog are left out;
-/// past the limits, those least likely to matter for `task` are too, and a
-/// last line says how many. `title` is that of the window in front.
-fn screen_lines(elements: &[Element], task: &str, title: &str) -> Vec<String> {
-    let want = words(task);
-    let (windows, front) = windows(elements, title);
+/// past the limits, those least likely to matter for the task are too, and a
+/// last line says how many.
+fn screen_lines(elements: &[Element], reading: &Reading) -> Vec<String> {
+    let want = words(&reading.task);
+    let (windows, front) = windows(elements, &reading.title);
     let dialog = open_dialog(elements, front);
     let around: HashSet<usize> = dialog
         .into_iter()
@@ -372,10 +374,11 @@ fn screen_lines(elements: &[Element], task: &str, title: &str) -> Vec<String> {
             }
         }
         // Nothing above needs more than the beginning.
-        let to_read = matches!(e.role, Role::StaticText | Role::TextArea);
         let name = match days.get(&i).filter(|d| d.grey()) {
             Some(d) => quote(&d.name()),
-            None if to_read => quote(&some(&one_line(&e.label, usize::MAX), MAX_READ)),
+            None if matches!(e.role, Role::StaticText | Role::TextArea) => {
+                quote(&reading.shown(&one_line(&e.label, usize::MAX)))
+            }
             None => quote(&label),
         };
         let mut line = format!("{i} {} {name}", e.role.as_str());
@@ -383,7 +386,7 @@ fn screen_lines(elements: &[Element], task: &str, title: &str) -> Vec<String> {
             line.push_str(" secure");
         } else if let Some(v) = &value {
             let v = match value_of(e) {
-                Some(all) if to_read => some(&clean(all, MAX_READ + 1), MAX_READ),
+                Some(all) if is_read(e) => reading.shown(all),
                 _ => v.clone(),
             };
             line.push_str(&format!(" ={}", quote(&v)));
@@ -441,11 +444,30 @@ pub const OS: &str = if cfg!(target_os = "macos") {
     "Linux"
 };
 
+/// The app in front, and its page if it is a browser that is driven: that is
+/// a part of its own, and names itself.
+fn in_front(view: &TaskView) -> (Option<&AppContext>, Option<&AppContext>) {
+    let apps = view.screen.as_ref().map_or(&[][..], |s| &s.apps);
+    let mut all = apps.iter().map(|(_, a)| a);
+    (all.clone().next(), all.find(|a| a.url.is_some()))
+}
+
+/// What the texts on the screen are read for.
+fn reading(view: &TaskView) -> Reading {
+    let task: Vec<&str> = view.request.split_whitespace().collect();
+    let (front, page) = in_front(view);
+    let title = |a: Option<&AppContext>| a.and_then(|a| a.window_title.clone());
+    Reading {
+        task: cut(&task.join(" "), MAX_TASK),
+        title: title(page).or_else(|| title(front)).unwrap_or_default(),
+        ends: front.is_some_and(is_terminal),
+    }
+}
+
 /// The message for one turn.
 pub fn user_text(view: &TaskView, os: &str) -> String {
-    let task: Vec<&str> = view.request.split_whitespace().collect();
-    let task = cut(&task.join(" "), MAX_TASK);
-    let mut out = format!("Task: {task}\nOS: {os}\n");
+    let reading = reading(view);
+    let mut out = format!("Task: {}\nOS: {os}\n", reading.task);
     if let Some(today) = &view.today {
         out.push_str(&format!("Today: {}\n", one_line(today, MAX_NAME)));
     }
@@ -483,18 +505,11 @@ pub fn user_text(view: &TaskView, os: &str) -> String {
     if let Some(h) = &view.hint {
         out.push_str(&format!("Hint: {}\n", one_line(h, MAX_HINT)));
     }
-    let apps = view.screen.as_ref().map_or(&[][..], |s| &s.apps);
-    let front = apps.first().map(|(_, a)| a);
-    // A driven browser's page is a part of its own, and names itself.
-    let page = apps.iter().map(|(_, a)| a).find(|a| a.url.is_some());
-    let title = page
-        .and_then(|p| p.window_title.as_deref())
-        .or_else(|| front.and_then(|a| a.window_title.as_deref()))
-        .unwrap_or_default();
+    let (front, page) = in_front(view);
     out.push_str(&format!(
         "Screen: {} {}",
         quote(&one_line(front.map_or("", |a| &a.name), MAX_TEXT)),
-        quote(&one_line(title, MAX_TEXT)),
+        quote(&one_line(&reading.title, MAX_TEXT)),
     ));
     if let Some(u) = page
         .and_then(|p| p.url.as_deref())
@@ -504,7 +519,7 @@ pub fn user_text(view: &TaskView, os: &str) -> String {
         out.push_str(&cut(u, MAX_URL));
     }
     let lines = match &view.screen {
-        Some(s) => screen_lines(&s.elements, &task, title),
+        Some(s) => screen_lines(&s.elements, &reading),
         // No window has the keyboard, or its app does not answer.
         None => vec!["(nothing could be read)".into()],
     };
@@ -953,6 +968,7 @@ struct Translator {
     when: Option<When>,
     /// What is asked for.
     request: String,
+    reading: Reading,
     /// A press on a day, held back until the next step is known
     /// ([`event::on_a_day`]).
     day: Option<Action>,
@@ -976,6 +992,7 @@ impl Translator {
             turned: None,
             when: None,
             request: String::new(),
+            reading: Reading::default(),
             day: None,
             wrong: None,
         }
@@ -993,6 +1010,23 @@ impl Translator {
             request,
             ..self
         }
+    }
+
+    /// As the texts on the screen were read for the model.
+    fn read(self, reading: Reading) -> Self {
+        Translator { reading, ..self }
+    }
+
+    /// The whole text of `field`, if the model has seen a part of it and has
+    /// written `new` for that part.
+    fn whole(&self, field: &Element, new: &str) -> Option<String> {
+        let text = field.value.as_deref().filter(|_| !field.is_secure())?;
+        if is_read(field) {
+            return self.reading.change(text, new);
+        }
+        // The start of an address is another address.
+        let words = text.trim().contains(char::is_whitespace);
+        words.then(|| self.reading.change_line(text, MAX_TEXT, new))?
     }
 
     /// What the calendar has got wrong, if anything.
@@ -1144,16 +1178,18 @@ impl Translator {
             Step::Set(n, value) => {
                 let e = find(elements, &n);
                 let field = e.and_then(|e| field_in(elements, e));
-                let shows = field.or(e).and_then(|f| f.value.as_deref());
+                let to = field.or(e);
+                let shows = to.and_then(|f| f.value.as_deref());
                 let today = self.dates.as_ref().map(|(today, _)| *today);
                 let digits = shows.zip(today);
                 let digits = digits.and_then(|(shows, d)| days::in_digits(&value, shows, d));
+                let text = to.and_then(|f| self.whole(f, &value));
                 Action::SetValue {
                     target: match field {
                         Some(f) => named(f),
                         None => target(&n),
                     },
-                    value: digits.unwrap_or(value),
+                    value: digits.or(text).unwrap_or(value),
                 }
             }
             Step::Type(text) => Action::Type {
@@ -1553,6 +1589,7 @@ impl Planner for CompactPlanner {
             let mut steps = Translator::new(view.screen.clone(), &view.did)
                 .on(dates)
                 .at(when, &asked)
+                .read(reading(&view))
                 .but(wrong);
             let (request, turning) = (asked, self.turning.clone());
             Ok(spawn_reply(

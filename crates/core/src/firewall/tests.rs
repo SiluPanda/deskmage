@@ -1,3 +1,4 @@
+use super::loss::Loss;
 use super::*;
 use crate::action::{Action, ExecMode, Target};
 use crate::snapshot::{AppContext, Role};
@@ -37,6 +38,7 @@ fn ctx<'a>(
         terminal_line: line,
         default_button: None,
         access_keys: false,
+        loses: None,
     }
 }
 
@@ -848,6 +850,30 @@ fn a_terminal_line_that_continues_another_is_never_read_alone() {
     assert_eq!(type_into(&term, ta(), "sh\n", open).tier, RiskTier::Red);
 }
 
+/// Of a terminal with a long history only the beginning was read once. What
+/// Return would run was not seen, and an old line was judged in its place.
+#[test]
+fn return_after_a_long_history_is_judged_by_the_last_line() {
+    let term = app("com.apple.Terminal");
+    let history = "user@mac ~ % ls\nDocuments\n".repeat(3_000);
+    let read = |line: &str| {
+        let all = format!("{history}user@mac ~ % {line}\n\n");
+        TerminalLine::read(&crate::snapshot::shorten_value(all))
+    };
+    let tier = |line: &str| {
+        let shell = ElementInfo::new(Role::TextArea, "shell");
+        key(&term, Some(shell), "Return", read(line)).tier
+    };
+    assert_eq!(tier("ls"), RiskTier::Yellow);
+    assert_eq!(tier("rm -rf ~"), RiskTier::Red);
+    // How this one begins is not known.
+    let long = format!("rm -rf ~ # {}", "x".repeat(5_000));
+    assert_eq!(read(&long), TerminalLine::Unknown);
+    assert_eq!(tier(&long), RiskTier::Red);
+    let long = format!("ls {}", "x".repeat(3_000));
+    assert_eq!(tier(&long), RiskTier::Yellow);
+}
+
 #[test]
 fn messaging_rules() {
     let slack = app("com.tinyspeck.slackmacgap");
@@ -1339,8 +1365,48 @@ fn drag_to_trash_is_red() {
         terminal_line: &TerminalLine::Unknown,
         default_button: None,
         access_keys: false,
+        loses: None,
     };
     assert_eq!(Firewall::default().classify(&c).tier, RiskTier::Red);
+}
+
+#[test]
+fn to_take_away_a_text_asks_first() {
+    let text = ElementInfo::new(Role::TextArea, "");
+    let set = Action::SetValue {
+        target: Target::label("whatever the model said"),
+        value: "socks".into(),
+    };
+    let app = app("org.gnome.TextEditor");
+    for (loses, says) in [
+        (None, None),
+        (
+            Some(Loss::Words { gone: 2, of: 3 }),
+            Some("This takes away 2 of the 3 words of this text."),
+        ),
+        (
+            Some(Loss::Words { gone: 3, of: 3 }),
+            Some("This takes away all 3 words of this text."),
+        ),
+        (
+            Some(Loss::Unread),
+            Some("This takes away a part of this text that was not read."),
+        ),
+        (
+            Some(Loss::All),
+            Some("This takes away all of the text here."),
+        ),
+    ] {
+        let line = TerminalLine::Unknown;
+        let v = Firewall::default().classify(&ActionContext {
+            loses,
+            ..ctx(&set, &app, Some(&text), None, &line)
+        });
+        assert_eq!(v.requires_confirmation(), says.is_some(), "{loses:?}");
+        if let Some(says) = says {
+            assert_eq!(v.explain(), says);
+        }
+    }
 }
 
 #[test]

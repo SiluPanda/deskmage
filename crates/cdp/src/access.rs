@@ -45,7 +45,7 @@ use deskmage_core::platform::{
     PlatformFuture, PlatformResult, StreamHandle,
 };
 use deskmage_core::snapshot::{
-    AppContext, ElementSource, NativeHandle, RawElement, RawSnapshot, Role,
+    AppContext, ElementSource, NativeHandle, RawElement, RawSnapshot, Role, shorten_value,
 };
 use futures_util::future::join_all;
 use serde_json::{Value, json};
@@ -329,7 +329,7 @@ impl AxNode {
             ignored: v["ignored"].as_bool().unwrap_or(false),
             role: v["role"]["value"].as_str().unwrap_or_default().to_string(),
             name: norm(v["name"]["value"].as_str().unwrap_or_default()),
-            value: ax_str(&v["value"]),
+            value: ax_str(&v["value"]).map(shorten_value),
             props,
             backend: v["backendDOMNodeId"].as_u64(),
         })

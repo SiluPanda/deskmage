@@ -18,7 +18,11 @@ import ApplicationServices
 // MARK: - Limits
 
 let maxLabelChars = 512
-let maxValueChars = 2000
+let maxAddressChars = 2000
+/// The most of a value, and how much of a longer one is its end: `MAX_VALUE`
+/// and `VALUE_END` in deskmage-core.
+let maxValueChars = 20_000
+let valueEndChars = 4_000
 
 // MARK: - Handle table
 
@@ -142,6 +146,14 @@ private func clip(_ s: String, _ n: Int) -> String {
     s.count <= n ? s : String(s.prefix(n))
 }
 
+/// A long value without its middle, as `shorten_value` in deskmage-core. The
+/// end of all that a terminal has is the line which Return runs.
+private func shorten(_ s: String) -> String {
+    let u = s.unicodeScalars
+    guard s.utf16.count > maxValueChars, u.count > maxValueChars else { return s }
+    return String(u.prefix(maxValueChars - valueEndChars)) + "…" + String(u.suffix(valueEndChars))
+}
+
 private func settable(_ el: AXUIElement, _ name: String) -> Bool {
     var yes: DarwinBoolean = false
     return AXUIElementIsAttributeSettable(el, name as CFString, &yes) == .success && yes.boolValue
@@ -238,7 +250,7 @@ private func readInfo(_ el: AXUIElement) -> (Info?, AXError) {
     i.selected = !menuRoles.contains(i.role) && asBool(v[11]) ?? false
     // Secure fields: never ask for the value.
     if !i.secure, valueRoles.contains(i.role), let raw = asString(copyAttr(el, "AXValue")) {
-        i.value = clip(raw, maxValueChars)
+        i.value = shorten(raw)
     }
     var label = nonEmpty(asString(v[2])) ?? nonEmpty(asString(v[3]))
     if label == nil, i.role == "AXStaticText" { label = nonEmpty(i.value) }
@@ -402,7 +414,7 @@ private func pageAddress(_ webArea: AXUIElement) -> String? {
     guard let url = copyAttr(webArea, "AXURL") as? URL, let scheme = url.scheme?.lowercased(),
         scheme == "http" || scheme == "https"
     else { return nil }
-    return clip(url.absoluteString, maxValueChars)
+    return clip(url.absoluteString, maxAddressChars)
 }
 
 /// The address of the page `el` is in: the outermost one, for an element

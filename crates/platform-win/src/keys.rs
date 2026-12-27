@@ -186,11 +186,16 @@ impl Late {
     }
 }
 
-/// `text` as an edit window takes it: CR LF ends each line, and NUL the
-/// whole.
-pub fn edit_text(text: &str) -> Vec<u16> {
+/// `text` with CR LF at the end of each line. An edit window shows a text
+/// with other line ends as one line; the rest takes these too.
+pub fn with_line_ends(text: &str) -> String {
     let lines = text.replace("\r\n", "\n").replace('\r', "\n");
-    let whole = lines.replace('\0', "").replace('\n', "\r\n");
+    lines.replace('\n', "\r\n")
+}
+
+/// `text` as an edit window takes it, with NUL at the end of the whole.
+pub fn edit_text(text: &str) -> Vec<u16> {
+    let whole = with_line_ends(text).replace('\0', "");
     whole.encode_utf16().chain([0]).collect()
 }
 
@@ -366,6 +371,7 @@ mod tests {
         let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
         assert_eq!(edit_text("Milk\nEggs"), wide("Milk\r\nEggs"));
         assert_eq!(edit_text("a\r\nb\rc\n"), wide("a\r\nb\r\nc\r\n"));
+        assert_eq!(with_line_ends("a\nb\r\nc"), "a\r\nb\r\nc");
         // Nothing after a NUL would arrive.
         assert_eq!(edit_text("1\0 € 😀"), wide("1 € 😀"));
     }

@@ -115,8 +115,8 @@ in the instructions to a model:
 
 - **Every step is sorted before it runs:** Green, Yellow or Red. Buttons that send, delete or
   buy are Red, in 18 languages, and so are those that brush a warning aside ("Run anyway").
-  So is pressing Return when it would press such a button, and a shell command that changes
-  something.
+  So is pressing Return when it would press such a button, a shell command that changes
+  something, and a step that would take away much of a text.
 - **Red waits for you.** An agent cannot approve its own steps: the protocol has no message
   for it, and a click made by software on the red card counts for nothing.
 - **Nothing leaves your computer** unless you choose a cloud model. There is no account, no

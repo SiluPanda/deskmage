@@ -4,8 +4,24 @@ All notable changes to `deskmage` are documented in this file.
 
 ## [Unreleased]
 
-Fixes for macOS 27.3's new permissions, for GNOME's own apps on Ubuntu 26.04, and for the right day
-and time in a calendar.
+**If you use 0.2.0, please update.** A model could save a longer document without most of its text:
+see Safety below. There are also fixes for macOS 27.3's new permissions, for GNOME's own apps on
+Ubuntu 26.04, and for the right day and time in a calendar.
+
+**Safety**
+
+- **A step that would take away much of a text asks first.** A model changes a word in a document by
+  writing the text anew. With 0.2.0, the local model saw no more than the first 300 characters of it,
+  and a cloud model the first 80 in what it is told of the screen. So it could write back that part
+  alone and save it, and the rest was gone. Nobody was asked. Now a step asks if half of the words
+  would go, or a part that the model has not seen, and the card says how much.
+- **The local model changes the part of a text that it was shown,** and Deskmage keeps the rest.
+- **In a Mac's terminal, Return is judged by the line that it runs,** however much stands above it.
+  With 0.2.0, only the first 2,000 characters of a terminal were read. After that, an old line was
+  judged in its place, and a dangerous command could run without a question.
+- A button that goes on in spite of a warning asks first, in 18 languages: "Run anyway" of Windows
+  SmartScreen, or "Keep dangerous file" and "Accept the Risk and Continue" in a browser. Before, only
+  the Mac's "Open Anyway" did.
 
 **On a Mac**
 
@@ -59,12 +75,8 @@ and time in a calendar.
   that something was saved while the form was still open.
 - It may take 16 turns for a task, and no longer 12, as it takes small steps. Before, it could make a
   folder, move a file into it, and give up right before it said so.
-
-**Safety**
-
-- A button that goes on in spite of a warning asks first, in 18 languages: "Run anyway" of Windows
-  SmartScreen, or "Keep dangerous file" and "Accept the Risk and Continue" in a browser. Before, only
-  the Mac's "Open Anyway" did.
+- Of a long text it reads the part that your request is about. Before, it read the first 300
+  characters, whatever you asked.
 
 **Linux**
 
@@ -90,8 +102,17 @@ and time in a calendar.
 - The installer works without `curl`, and "mute" without PulseAudio's tools. Ubuntu's desktop comes
   with neither.
 
+**Windows**
+
+- A model can read what is in Windows 11's Notepad. Before, it could only write there.
+- Lines stay lines when Deskmage fills in a text in an older app, such as the Notepad of Windows
+  Server. Before, all of them could end up in one.
+
 **Also**
 
+- Cloud models are told more of a long text, its first and its last 1,000 characters, and that there
+  is more between.
+- A step can fill in a text of up to 20,000 characters. It was 10,000 before.
 - The guide says how to update and remove Deskmage, and what it sends: nothing, unless you choose a
   cloud model.
 - `deskmage demo | head` ends quietly. It looked like a crash before.

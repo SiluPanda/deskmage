@@ -103,7 +103,8 @@ There is deliberately **no `approve` message**:
   - `source`
   - `role`
   - `label`
-  - `value` (optional)
+  - `value` (optional), at most 20,000 characters: a longer one has its first 16,000, a "…"
+    and its last 4,000
   - `frame`, in global screen points
   - `enabled`
   - `focused` (optional)
@@ -114,7 +115,8 @@ There is deliberately **no `approve` message**:
   stripped when the snapshot is built. This is enforced in code; it does not depend on
   the client behaving.
 - **`text`** is the same snapshot as compact text, one element per line. It is meant
-  for a model's context.
+  for a model's context. A long value is cut there, and it says so: `"…" … 900 more
+  characters`. Of a text of several lines the first and the last 1,000 characters are there.
 
 **Element tokens are bound to their snapshot.** The daemon checks `s<gen>:<idx>` against
 live state before acting, and rejects it if:
@@ -229,7 +231,7 @@ until a human re-arms the daemon.
 | `focus_or_click` | `target` |
 | `press` | `target`: semantic activation (AXPress / DOM click), no pointer movement. In `auto` and `drive`, an element that cannot be pressed is clicked instead, and the step report says `click`. A row in a list is selected |
 | `focus` | `target` |
-| `set_value` | `target`, `value`. A slider takes a number or a share of its range (`"40"`, `"50%"`), a check box `on` or `off` (macOS) |
+| `set_value` | `target`, `value`. A slider takes a number or a share of its range (`"40"`, `"50%"`), a check box `on` or `off` (macOS). In a text of several lines this is Red if half of its words would go, or a part that `text` in the snapshot leaves out |
 | `type` | `text`, *`clear_first`*, *`target`* (default: the focused element). In `drive` it is typed with keys, otherwise it goes into the field through accessibility where the app offers that. On Wayland it does so in `drive` too: keys type there only what the keyboard layout has. Where only keys work, a text with a letter that has no key is refused before anything is typed |
 | `key` | `combo` (`"Return"`, `"cmd+shift+t"`, …), *`target`*. Outside `drive`, a key for a browser tab over DevTools goes to that tab as a trusted key event, never OS input, even when the tab is headless or behind other tabs. So do the newlines in `type`. The browser's own shortcuts (new tab, close tab, address bar) use OS input |
 | `scroll` | *`target`*, *`dx`*, *`dy`*: points, as in the DOM: `dy > 0` scrolls down (towards the end), `dx > 0` scrolls right |
@@ -245,7 +247,7 @@ until a human re-arms the daemon.
 
 **Limits:**
 
-- `text` and `value`: at most 10,000 characters;
+- `text` and `value`: at most 20,000 characters (10,000 in deskmage 0.2.0 and before);
 - labels: at most 512 characters;
 - URLs: at most 8,192 characters;
 - timeouts: at most 60,000 ms.

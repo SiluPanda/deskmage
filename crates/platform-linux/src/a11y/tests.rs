@@ -342,6 +342,30 @@ async fn a_password_field_is_secure_and_its_text_is_never_read() {
     assert!(read.contains(&(APP.to_string(), p(4))));
 }
 
+/// In a terminal, the end is the line that Return runs.
+#[tokio::test]
+async fn a_very_long_text_is_read_from_both_of_its_ends() {
+    let desk = desktop();
+    let (ax, _server) = backend(&desk, None);
+    let lines = |n: usize| {
+        (0..n)
+            .map(|i| format!("Zeile {i} – ä\n"))
+            .collect::<String>()
+    };
+    for text in [lines(100), lines(5_000)] {
+        desk.lock().unwrap().node(APP, &p(4)).text = text.clone();
+        let s = &ax.snapshot(&visible()).await.unwrap()[0];
+        let mut fields = s.elements.iter().filter(|e| e.role == Role::TextField);
+        let field = fields.find(|e| e.label == "Email").unwrap();
+        let read = field.value.clone().unwrap();
+        assert_eq!(read, shorten_value(text.clone()));
+        assert_eq!(is_shortened(&read), text.len() > 50_000);
+        assert!(read.starts_with("Zeile 0 –") && read.ends_with(&text[text.len() - 100..]));
+        let live = ax.read_live(field.handle).await.unwrap();
+        assert_eq!(live.value, Some(read));
+    }
+}
+
 #[tokio::test]
 async fn presses_values_text_and_focus_reach_the_app() {
     let desk = desktop();

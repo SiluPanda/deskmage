@@ -320,7 +320,10 @@ fn words_that_are_not_steps_never_read_as_an_answer() {
     assert_eq!(out.lines().count(), 2, "{out}");
     assert_eq!(translated(&s, " \n\n"), "");
     // A step too long for the engine is not one either.
-    let long = format!("type \"{}\"", "x".repeat(20_000));
+    let long = format!(
+        "type \"{}\"",
+        "x".repeat(deskmage_core::action::MAX_TEXT_LEN + 1)
+    );
     assert!(translated(&s, &long).starts_with(UNREAD));
 }
 
@@ -418,6 +421,65 @@ fn a_reply_that_was_cut_off_loses_its_last_line() {
     assert_eq!(cut("open \"Notes\""), "");
     // A summary cut short is still a claim.
     assert_eq!(cut("done The meeting is"), "Done: The meeting is\n");
+}
+
+/// A model sees a part of a long text, and writes that part anew. The rest of
+/// the text was gone after that.
+#[test]
+fn a_long_text_keeps_what_the_model_did_not_see() {
+    let line = |i: usize| format!("Day {i}: we went to town{i} by bus and had a good lunch.");
+    let text = (1..=40).map(line).collect::<Vec<_>>().join("\n");
+    let view = |app: &str, role: &str, text: &str| {
+        let mut e = vec![element(0, "window", "Trip"), element(1, role, "Text")];
+        e[1].value = Some(text.into());
+        TaskView {
+            request: "change town30 to Lucerne".into(),
+            screen: Some(screen(app, e)),
+            ..TaskView::default()
+        }
+    };
+    // What the model is told of the field, and what it says for it.
+    let told = |view: &TaskView| {
+        let all = user_text(view, "Linux");
+        let line = all.lines().find(|l| l.starts_with("1 ")).unwrap();
+        let value = line.split_once(" =\"").unwrap().1;
+        value.strip_suffix('"').unwrap().to_string()
+    };
+    let set = |view: &TaskView, value: &str| {
+        let mut t = Translator::new(view.screen.clone(), &[]).read(reading(view));
+        let reply = format!("set 1 \"Text\" = \"{value}\"\n");
+        let plan = parse_plan(&(t.push(&reply) + &t.finish(true))).unwrap();
+        serde_json::to_value(&plan[0]).unwrap()["value"].clone()
+    };
+    // Windows calls it a field, however many lines it has.
+    for role in ["text_area", "text_field"] {
+        let view = view("Text Editor", role, &text);
+        let part = told(&view);
+        assert!(part.starts_with('…') && part.ends_with('…'), "{part}");
+        assert!(part.contains("Day 30: we went to town30 by"), "{part}");
+        assert!(part.chars().count() < 340, "{part}");
+        let new = part.replace("town30", "Lucerne");
+        assert_eq!(set(&view, &new), text.replace("town30", "Lucerne"));
+        // All of it is to be another one: the firewall asks about that.
+        assert_eq!(set(&view, "Hello"), "Hello");
+    }
+    // Of one line, it sees the beginning.
+    let one = text.replace('\n', " ");
+    let field = view("Mail", "text_field", &one);
+    let part = told(&field);
+    assert_eq!(part, one[..80]);
+    let new = part.replace("bus", "train");
+    assert_eq!(set(&field, &new), one.replacen("bus", "train", 1));
+    // The start of an address is another one.
+    let long = format!("https://example.com/{}", "x/".repeat(50));
+    let home = "https://example.com/";
+    assert_eq!(set(&view("Files", "text_field", &long), home), home);
+    // The last lines say what a command has done.
+    let mut shell = view("Terminal", "text_area", &text);
+    let screen = Arc::make_mut(shell.screen.as_mut().unwrap());
+    screen.apps[0].1.bundle_id = Some("org.gnome.Ptyxis".into());
+    let part = told(&shell);
+    assert!(part.ends_with(&line(40)), "{part}");
 }
 
 /// Filling in a field leaves the focus where it was: in an app that has it
@@ -1418,7 +1480,11 @@ fn little_month(head: &[&str], days: &[std::ops::RangeInclusive<u32>]) -> Arc<Sn
 fn the_grey_days_of_a_little_month_say_their_month() {
     let shows = |head: &str, days: &[_]| little_month(&[head], days);
     let lines = |s: &Arc<Snapshot>| {
-        let lines = screen_lines(&s.elements, "", "Calendar");
+        let calendar = Reading {
+            title: "Calendar".into(),
+            ..Reading::default()
+        };
+        let lines = screen_lines(&s.elements, &calendar);
         lines.join("\n").replace(" button ", " ")
     };
     let december = shows("December", &[29..=30, 1..=31, 1..=9]);

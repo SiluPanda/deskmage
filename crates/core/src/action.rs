@@ -12,7 +12,7 @@ use crate::keys::{KeyCombo, Modifier};
 use crate::shadow::ToolCall;
 use crate::token::ElementToken;
 
-pub const MAX_TEXT_LEN: usize = 10_000;
+pub const MAX_TEXT_LEN: usize = 20_000;
 pub const MAX_LABEL_LEN: usize = 512;
 pub const MAX_URL_LEN: usize = 8_192;
 pub const MAX_TIMEOUT_MS: u32 = 60_000;

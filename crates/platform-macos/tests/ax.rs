@@ -14,7 +14,9 @@ use deskmage_core::events::{AxNotification, UiEventKind};
 use deskmage_core::geometry::Rect;
 use deskmage_core::menus::MenuLook;
 use deskmage_core::platform::{ElementOp, ObserveScope, PlatformAccessibility, PlatformError};
-use deskmage_core::snapshot::{ElementSource, RawElement, RawSnapshot, Role, TokenError};
+use deskmage_core::snapshot::{
+    ElementSource, RawElement, RawSnapshot, Role, TokenError, is_shortened, shorten_value,
+};
 use deskmage_core::under::{Under, under};
 use deskmage_platform_macos::ax::{self, MacAccessibility};
 use deskmage_platform_macos::fixture::{Fixture, skip_desktop_test};
@@ -273,6 +275,35 @@ async fn commands_of_closed_menus_are_listed_for_a_request_and_pressed() {
     let seen = f.sync();
     let opened = |l: &String| l.starts_with("event menu") || l.starts_with("event mouse");
     assert!(!seen.iter().any(opened), "nothing opens for it: {seen:?}");
+}
+
+/// Terminal gives all that it has shown. The last line is the one that
+/// Return runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_very_long_value_keeps_its_end() {
+    if skip_desktop_test() {
+        return;
+    }
+    let f = Fixture::launch(0.0, 30.0, &["--no-banner"]).unwrap();
+    let ax = MacAccessibility::scoped_to(f.pid);
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let name = find(s, "Name", Role::TextField).handle;
+    for (words, long) in [(300, false), (4_000, true)] {
+        let text: Vec<String> = (0..words).map(|i| format!("Käse{i}")).collect();
+        let text = text.join(" ");
+        ax.perform(name, ElementOp::SetValue(text.clone()))
+            .await
+            .unwrap();
+        // macOS 27 tells it up to a third of a second later.
+        let want = shorten_value(text);
+        let set = Instant::now();
+        let mut now = ax.read_live(name).await.unwrap().value;
+        while now.as_ref() != Some(&want) && set.elapsed() < WAIT {
+            now = ax.read_live(name).await.unwrap().value;
+        }
+        assert_eq!(now, Some(want.clone()));
+        assert_eq!(is_shortened(&want), long);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

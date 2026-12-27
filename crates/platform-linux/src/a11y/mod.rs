@@ -53,7 +53,8 @@ use deskmage_core::platform::{
     PlatformFuture, PlatformResult, StreamHandle, date_command,
 };
 use deskmage_core::snapshot::{
-    AppContext, ElementSource, NativeHandle, RawElement, RawSnapshot, Role,
+    AppContext, ElementSource, MAX_VALUE, NativeHandle, RawElement, RawSnapshot, Role, VALUE_END,
+    is_shortened, shorten_value,
 };
 use deskmage_core::under::is_layer;
 use tokio::sync::OnceCell;
@@ -105,8 +106,6 @@ pub const COORD_WINDOW: u32 = 1;
 pub const RELATION_LABELLED_BY: u32 = 2;
 /// Objects read at once during a walk (each is a handful of calls).
 pub const IN_FLIGHT: usize = 64;
-/// The most text read as a field's value (characters).
-const MAX_TEXT: i32 = 4000;
 /// The most handles kept; older generations are dropped past it.
 const MAX_HANDLES: usize = 50_000;
 /// Most apps whose changes reach the router at once.
@@ -473,9 +472,7 @@ async fn read_value(conn: &Connection, obj: &ObjRef, info: &NodeInfo) -> Option<
         );
     }
     if text_valued(info.role) && info.has(TEXT) {
-        return call::<_, String>(conn, b, p, TEXT, "GetText", &(0i32, MAX_TEXT))
-            .await
-            .ok();
+        return read_text(conn, b, p).await;
     }
     if info.has(VALUE) {
         return property::<f64>(conn, b, p, VALUE, "CurrentValue")
@@ -484,6 +481,25 @@ async fn read_value(conn: &Connection, obj: &ObjRef, info: &NodeInfo) -> Option<
             .map(number);
     }
     None
+}
+
+/// The text of a field. Of a very long one only the beginning and the end are
+/// asked for.
+async fn read_text(conn: &Connection, bus: &str, path: &str) -> Option<String> {
+    let part = |from: i32, to: i32| async move {
+        call::<_, String>(conn, bus, path, TEXT, "GetText", &(from, to))
+            .await
+            .ok()
+    };
+    let start = part(0, MAX_VALUE as i32 + 1).await?;
+    if !is_shortened(&start) {
+        return Some(start);
+    }
+    let n = property::<i32>(conn, bus, path, TEXT, "CharacterCount")
+        .await
+        .ok()?;
+    let end = part((n - VALUE_END as i32).max(0), n).await?;
+    Some(shorten_value(start + &end))
 }
 
 /// A number as a person writes it (no `.0` on whole numbers).
