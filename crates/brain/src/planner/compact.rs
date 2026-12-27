@@ -1045,7 +1045,11 @@ impl Translator {
             None => {}
         }
         let step = step.map(|s| self.action(s));
+        let when = self.when.as_ref();
+        let undoes = |a: &Action| when.is_some_and(|w| event::undoes(elements, a, w));
         match step {
+            // Left out. If the reply says nothing else, there is another look.
+            Some(Ok(a)) if undoes(&a) => self.said = true,
             Some(Ok(a)) if a.validate().is_ok() => {
                 self.steps += 1;
                 out.push_str(&json(&a));

@@ -704,6 +704,50 @@ fn the_time_of_an_event_is_set_in_the_form_with_fields() {
     assert_eq!(told_steps(&mail(), until), None);
 }
 
+/// The model read of no time, and chose "All Day" after the time was set. The
+/// event was saved without one, and Deskmage said that it had one.
+#[test]
+fn the_model_does_not_take_back_the_time_that_was_set() {
+    let plan = |form: &Arc<Snapshot>, request: &str, reply: &str| {
+        let when = hours::when(request);
+        let mut t = Translator::new(Some(form.clone()), &[]).at(when, request);
+        let plan = t.push(reply) + &t.finish(true);
+        let steps = parse_plan(&plan).unwrap().into_iter().map(|a| match a {
+            Action::Press { target } => format!("press {}", target.label.unwrap()),
+            Action::SetValue { target, .. } => format!("set {}", target.label.unwrap()),
+            Action::Observe {} => "look".into(),
+            a => panic!("{a:?}"),
+        });
+        steps.collect::<Vec<_>>().join("; ")
+    };
+    let form = event_50(Some(["12:00", "13:00"]));
+    let reply = "set 2 \"Title\" = \"Lunch\"\npress 3 \"All Day\"\n\
+                 set 6 \"Start Time\" = \"00:00\"\nset 9 \"End Time\" = \"14:00\"\n\
+                 press 8 \"Save\"\n";
+    let whole = "set Title; press All Day; set Start Time; set End Time; press Save";
+    for (request, want) in [
+        ("Lunch at noon", "set Title; set End Time; press Save"),
+        ("Lunch from 12 to 1 pm", "set Title; press Save"),
+        ("Lunch on Thursday", whole),
+    ] {
+        assert_eq!(plan(&form, request, reply), want, "{request}");
+    }
+    assert_eq!(
+        plan(&form, "Lunch at noon", "press 3 \"All Day\"\n"),
+        "look"
+    );
+    let form = event_46(
+        false,
+        ["Tomorrow, 12:00 pm", "Tomorrow, 01:00 pm"],
+        None,
+        false,
+    );
+    for i in form.elements.iter().filter(|e| e.label == "All Day") {
+        let reply = format!("press {} \"All Day\"\npress 13 \"Save\"\n", i.token.index);
+        assert_eq!(plan(&form, "Lunch at noon", &reply), "press Save");
+    }
+}
+
 /// GNOME's Calendar goes from December 28 to January 5 by way of December of
 /// the next year, and leaves the end of the event there. It ends one for a
 /// whole day on the day before, and starts it there as well.

@@ -11,7 +11,7 @@
 //! Since GNOME 48 there is a choice of "All Day" and "Time Slot", with a field
 //! "Start Time" that takes a time as text.
 
-use deskmage_core::action::Action;
+use deskmage_core::action::{Action, Target};
 use deskmage_core::snapshot::{Element, Role};
 
 use super::{Did, named, typed_into, upward};
@@ -24,6 +24,28 @@ pub fn steps(elements: &[Element], when: &When) -> Option<Vec<Action>> {
     // The form for an event that is there already has other words on top.
     form.one(&Role::StaticText, "New Event")?;
     form.rows(when).or_else(|| form.fields(when))
+}
+
+/// Whether `a` would take back the time that was set. The model is asked for
+/// an event without one, and now and then it chooses "All Day" for that.
+pub fn undoes(elements: &[Element], a: &Action, when: &When) -> bool {
+    let form = Form { elements };
+    if form.one(&Role::StaticText, "New Event").is_none() {
+        return false;
+    }
+    let on = |target: &Target| {
+        let e = elements.get(target.element?.index as usize)?;
+        Some(e.label.trim())
+    };
+    match a {
+        Action::Press { target } => on(target) == Some("All Day"),
+        Action::SetValue { target, .. } => match on(target) {
+            Some("Start Time") => true,
+            Some("End Time") => when.end.is_some(),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// What to fill in as well when `a` sets the day on which an event starts, so
