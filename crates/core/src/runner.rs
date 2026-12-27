@@ -3532,8 +3532,9 @@ impl Engine {
                     self.key(run, source, field, &combo, || Ok(dest)).await?;
                     *sent = true;
                 }
+                let page = field.is_some_and(|f| f.live.as_ref().is_some_and(|l| l.by_keys));
                 if let Some(f) = field
-                    && run.mode == ExecMode::Drive
+                    && (page || run.mode == ExecMode::Drive)
                     && self.keeps_text(run, f).await
                 {
                     // Where it cannot be told to be empty, the keys are all
@@ -3552,7 +3553,8 @@ impl Engine {
     /// that it took a text, and it is nowhere.
     fn inserts(&self, run: &Run, field: Option<&Resolved>) -> bool {
         let typed = run.mode == ExecMode::Drive && self.input.backend().types_exactly();
-        !typed && field.is_some_and(|f| f.live.is_some() && !is_a_terminals(f))
+        let takes = |f: &Resolved| f.live.as_ref().is_some_and(|l| !l.by_keys);
+        !typed && field.is_some_and(|f| takes(f) && !is_a_terminals(f))
     }
 
     /// Keys are to type `text`: is there one for each letter? One that is
@@ -4116,7 +4118,7 @@ impl Engine {
             return Ok(());
         }
         let refused = match self.perform(t, ElementOp::Focus).await {
-            Ok(()) => return Ok(()),
+            Ok(()) => return self.focus_arrives(run, t).await.map_err(fail),
             Err(e @ StepError::Platform(PlatformError::Unsupported(_))) => e,
             Err(e) => return Err(fail(e)),
         };
@@ -4148,6 +4150,40 @@ impl Engine {
             false => Err(fail(StepError::Shifted(
                 "a click did not put the focus in the field".into(),
             ))),
+        }
+    }
+
+    /// `t` was asked to take the focus. The page of a browser does that only a
+    /// moment later: keys that come before it go into the field that had it.
+    async fn focus_arrives(&self, run: &Run, t: &Resolved) -> Result<(), StepError> {
+        use tokio::sync::broadcast::error::RecvError;
+        let Some(live) = t.live.as_ref().filter(|l| l.by_keys) else {
+            return Ok(());
+        };
+        let mut news = self.router.bus().subscribe();
+        let end = Instant::now() + PAGE_FOCUSES_WITHIN;
+        loop {
+            let over = Instant::now() >= end;
+            let now = self.focused(t.source).await?;
+            if run.cancel.is_cancelled() || now.as_ref().is_some_and(|l| same_thing(l, live)) {
+                return Ok(());
+            }
+            if over {
+                let other = now.filter(|l| l.role.is_text_input());
+                return other.map_or(Ok(()), |l| {
+                    let e = format!("the focus did not go there: {} has it", called(&l));
+                    Err(StepError::Shifted(e))
+                });
+            }
+            let look_again = end.min(Instant::now() + LOOK_AGAIN);
+            tokio::select! {
+                biased;
+                () = run.cancel.cancelled() => {}
+                () = tokio::time::sleep_until(look_again) => {}
+                heard = news.recv() => if let Err(RecvError::Closed) = heard {
+                    return Ok(());
+                },
+            }
         }
     }
 
@@ -6078,6 +6114,9 @@ const DROP_RESTS: Duration = Duration::from_millis(300);
 /// How long the focus may take to move after a click.
 const FOCUS_MOVES_WITHIN: Duration = Duration::from_millis(400);
 
+/// How long a browser may take to focus a field in its page.
+const PAGE_FOCUSES_WITHIN: Duration = Duration::from_secs(1);
+
 /// How long a window that opens may take to put the focus in the field that
 /// text is for. After that, a person is asked, or the text is not typed.
 const FIELD_COMES_WITHIN: Duration = Duration::from_secs(2);
@@ -6385,6 +6424,7 @@ mod doing_tests {
             parent_label: None,
             autocomplete: None,
             input_type: None,
+            by_keys: false,
             identity: 1,
             handle: crate::snapshot::NativeHandle(1),
             app: AppContext::default(),
@@ -6596,6 +6636,7 @@ mod page_backend_tests {
                 parent_label: None,
                 autocomplete: None,
                 input_type: None,
+                by_keys: false,
                 identity: h.0,
                 handle: h,
                 app: self.parts[0].app.clone(),
@@ -6790,6 +6831,7 @@ mod page_backend_tests {
                 parent_label: None,
                 autocomplete: None,
                 input_type: None,
+                by_keys: false,
                 identity: e.identity,
                 handle: h,
                 app: now.app.clone(),
@@ -7185,6 +7227,10 @@ mod page_backend_tests {
         unseen: AtomicBool,
         /// The element that has the focus.
         focus: Mutex<Option<u64>>,
+        /// Its elements are in a page, which takes only what is typed. One
+        /// that is asked to takes the focus so much later.
+        page: Mutex<Option<Duration>>,
+        comes: Mutex<Option<(u64, Instant)>>,
         done: Mutex<Vec<(u64, ElementOp)>>,
         /// When each was begun, and how long each takes.
         begun: Mutex<Vec<Instant>>,
@@ -7221,6 +7267,8 @@ mod page_backend_tests {
                 placeless: AtomicBool::default(),
                 unseen: AtomicBool::default(),
                 focus: Mutex::default(),
+                page: Mutex::default(),
+                comes: Mutex::default(),
                 done: Mutex::default(),
                 begun: Mutex::default(),
                 takes: Mutex::default(),
@@ -7303,6 +7351,7 @@ mod page_backend_tests {
                     parent_label: None,
                     autocomplete: None,
                     input_type: None,
+                    by_keys: false,
                     identity: c.identity,
                     handle: h,
                     app,
@@ -7325,6 +7374,7 @@ mod page_backend_tests {
                     parent_label: None,
                     autocomplete: None,
                     input_type: None,
+                    by_keys: self.page.lock().unwrap().is_some(),
                     identity: e.identity,
                     handle: h,
                     app,
@@ -7337,6 +7387,9 @@ mod page_backend_tests {
         }
         fn perform(&self, h: NativeHandle, op: ElementOp) -> PlatformFuture<'_, ()> {
             let refuses = self.refuses.lock().unwrap().contains(&(h.0, op.clone()));
+            if let (ElementOp::Focus, Some(late)) = (&op, *self.page.lock().unwrap()) {
+                *self.comes.lock().unwrap() = Some((h.0, Instant::now() + late));
+            }
             self.done.lock().unwrap().push((h.0, op));
             self.begun.lock().unwrap().push(Instant::now());
             let takes = *self.takes.lock().unwrap();
@@ -7351,6 +7404,10 @@ mod page_backend_tests {
             })
         }
         fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {
+            let comes = *self.comes.lock().unwrap();
+            if let Some((h, _)) = comes.filter(|(_, at)| Instant::now() >= *at) {
+                *self.focus.lock().unwrap() = Some(h);
+            }
             let on = *self.focus.lock().unwrap();
             Box::pin(async move {
                 match on {
@@ -7409,6 +7466,7 @@ mod page_backend_tests {
                 parent_label: None,
                 autocomplete: None,
                 input_type: None,
+                by_keys: false,
                 identity: 999,
                 handle: NativeHandle(999),
                 app: AppContext {
@@ -8887,6 +8945,7 @@ mod page_backend_tests {
                 parent_label: None,
                 autocomplete: None,
                 input_type: None,
+                by_keys: false,
                 identity: e.identity,
                 handle: h,
                 app: file_manager(),
@@ -9521,6 +9580,7 @@ mod page_backend_tests {
             parent_label: None,
             autocomplete: None,
             input_type: None,
+            by_keys: false,
             identity: id,
             handle: NativeHandle(id),
             app: app("Notes", 7),
@@ -10281,6 +10341,71 @@ mod page_backend_tests {
                     let want = std::iter::once(empty.clone()).chain(given.clone());
                     assert_eq!(ops.collect::<Vec<_>>(), want.collect::<Vec<_>>(), "{case}");
                 }
+            }
+        }
+    }
+
+    /// Pages of Safari and Chrome drop what is put into them, and focus a
+    /// field only some time after they are asked to: until then, the one that
+    /// had the focus would get the keys.
+    #[tokio::test(start_paused = true)]
+    async fn a_page_gets_its_text_by_keys_once_the_field_has_the_focus() {
+        let mut elements = vec![
+            el(1, Role::Window, "Sign up", None),
+            el(3, Role::TextField, "Name", Some(0)),
+            el(4, Role::TextField, "City", Some(0)),
+        ];
+        elements[2].value = Some("Rome".into());
+        let window = RawSnapshot {
+            source: ElementSource::Ax,
+            app: app("Safari", 7),
+            elements,
+        };
+        let city = |text: &str, clear_first| Action::Type {
+            text: text.into(),
+            clear_first,
+            target: Some(Target::label("City")),
+        };
+        for mode in [ExecMode::Background, ExecMode::Auto, ExecMode::Drive] {
+            // How long the focus takes, and what is typed: nothing, if it does
+            // not come.
+            for (late, clear, want) in [
+                (300, false, Some("Oslo")),
+                (300, true, Some("<ctrl><a><Delete>Oslo")),
+                (5000, false, None),
+            ] {
+                let input = Arc::new(RecordingInput::default());
+                let desk = Covering::new(vec![window.clone()], 7);
+                *desk.focus.lock().unwrap() = Some(3);
+                *desk.page.lock().unwrap() = Some(Duration::from_millis(late));
+                let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+                let began = Instant::now();
+                let res = e.run_batch(one(mode, city("Oslo", clear)), None, None);
+                let res = res.await;
+                let typed = input.posted().into_iter().filter_map(|p| match p {
+                    Posted::Text(t) => Some(t),
+                    Posted::Key { key, down, .. } => down.then(|| format!("<{key}>")),
+                    _ => None,
+                });
+                let (typed, case) = (typed.collect::<String>(), format!("{mode:?}, {late} ms"));
+                match (&res.status, want) {
+                    (BatchStatus::Completed, Some(want)) => {
+                        assert_eq!(typed, want, "{case}");
+                        assert!(began.elapsed() >= Duration::from_millis(late), "{case}");
+                    }
+                    (
+                        BatchStatus::Failed { error, .. } | BatchStatus::Diverged { error, .. },
+                        None,
+                    ) => {
+                        assert_eq!(typed, "", "{case}");
+                        let error = error.to_string();
+                        assert!(error.contains("the focus did not go there"), "{error}");
+                    }
+                    other => panic!("{case}: {other:?}"),
+                }
+                let done = desk.done.lock().unwrap();
+                let put = |op: &ElementOp| matches!(op, ElementOp::InsertText(_));
+                assert!(!done.iter().any(|(_, op)| put(op)), "{case}: {done:?}");
             }
         }
     }
@@ -11274,6 +11399,7 @@ mod page_backend_tests {
                 parent_label: None,
                 autocomplete: None,
                 input_type: None,
+                by_keys: false,
                 identity: h,
                 handle: e.handle,
                 app: app("Calendar", 7),

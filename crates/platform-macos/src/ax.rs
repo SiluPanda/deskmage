@@ -77,6 +77,8 @@ struct ElementJson {
     #[serde(default)]
     parent_label: Option<String>,
     #[serde(default)]
+    by_keys: bool,
+    #[serde(default)]
     app: Option<AppJson>,
 }
 
@@ -128,6 +130,7 @@ impl ElementJson {
             parent_label: self.parent_label,
             autocomplete: None,
             input_type: None,
+            by_keys: self.by_keys,
             identity: self.identity,
             handle: NativeHandle(self.handle),
             app,

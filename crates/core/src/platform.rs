@@ -162,6 +162,11 @@ pub struct LiveElement {
     /// Web only: `<input type>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_type: Option<String>,
+    /// Text has to be typed here. The pages of Safari and of Chromium on a
+    /// Mac say that they took one that is put in at the cursor
+    /// ([`ElementOp::InsertText`]), and drop it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_keys: bool,
     pub identity: u64,
     pub handle: NativeHandle,
     pub app: AppContext,

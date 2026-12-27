@@ -116,8 +116,8 @@ Ubuntu 26.04, and for the right day and time in a calendar.
 - A model can read what is in Windows 11's Notepad. Before, it could only write there.
 - The Notepad of Windows 10 and Windows Server gives 4,096 characters of a longer text. Before,
   Deskmage took those for all of it. Now it reads the rest as well.
-- Lines stay lines when Deskmage fills in a text in an older app, such as the Notepad of Windows
-  Server. Before, all of them could end up in one.
+- A text of several lines keeps Windows' line ends when Deskmage writes it anew in an older app,
+  such as the Notepad of Windows Server. Before, the file had Unix' afterwards.
 
 **Also**
 

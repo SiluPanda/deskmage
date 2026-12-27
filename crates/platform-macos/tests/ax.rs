@@ -389,6 +389,53 @@ async fn a_web_page_gives_its_address() {
     assert_eq!(live.app.url, None);
 }
 
+/// WebKit says that a page took a text that is put in at the cursor, and
+/// drops it: there the text is typed, and the page hears of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_page_is_typed_into() {
+    if skip_desktop_test() {
+        return;
+    }
+    let mut f = Fixture::launch(0.0, 30.0, &["--no-banner", "--page"]).unwrap();
+    assert!(f.expect(|l| l == "event loaded", WAIT).is_some());
+    f.send("activate");
+    assert!(f.expect(|l| l == "event activated", WAIT).is_some());
+    let (engine, ax) = default_engine(f.pid);
+    let field = |s: &RawSnapshot, label: &str| {
+        let is_it = |e: &&RawElement| e.label == label && e.role == Role::TextField;
+        s.elements.iter().find(is_it).map(|e| e.handle)
+    };
+    let asked = Instant::now();
+    let mut s = ax.snapshot(&visible()).await.unwrap().remove(0);
+    while field(&s, "To").is_none() && asked.elapsed() < WAIT {
+        s = ax.snapshot(&visible()).await.unwrap().remove(0);
+    }
+    let to = field(&s, "To").expect("the field in the page");
+    let name = field(&s, "Name").expect("the window's own field");
+    assert!(ax.read_live(to).await.unwrap().by_keys);
+    assert!(!ax.read_live(name).await.unwrap().by_keys);
+    ax.perform(to, ElementOp::Focus).await.unwrap();
+    let put = ax.perform(to, ElementOp::InsertText("lost".into())).await;
+    assert!(matches!(put, Err(PlatformError::Unsupported(_))), "{put:?}");
+
+    for (text, clear_first, heard) in [("Ana", false, "Ana"), ("Bo", true, "Bo")] {
+        engine.observe().await.unwrap();
+        let batch = Batch {
+            id: None,
+            mode: ExecMode::Auto,
+            actions: vec![Action::Type {
+                text: text.into(),
+                clear_first,
+                target: Some(Target::label("To")),
+            }],
+        };
+        let r = engine.run_batch(batch, None, None).await;
+        assert!(r.is_completed(), "{:?}", r.status);
+        let heard = format!("event heard {heard}");
+        assert!(f.expect(|l| l == heard, WAIT).is_some(), "{heard}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_destroyed_element_reads_as_gone() {
     if skip_desktop_test() {

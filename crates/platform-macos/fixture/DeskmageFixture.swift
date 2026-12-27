@@ -14,6 +14,7 @@
 //   event selected <row>    event opened <row>    event menu <row>
 //   event command <title>   (of the menu at the top of the screen)
 //   event loaded            (--page: the web page is there)
+//   event heard <text>      (--page: its field told the page of a change)
 //   event value Name=<text>
 //   event value Password len=<n>        (never the password itself)
 //   event key down code=<kc> synthetic=<0|1>
@@ -118,7 +119,7 @@ final class Crowd: NSView {
 @MainActor
 final class Fixture: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate,
     NSTextFieldDelegate, NSWindowDelegate, NSMenuDelegate, NSMenuItemValidation,
-    WKNavigationDelegate
+    WKNavigationDelegate, WKScriptMessageHandler
 {
     let opts: Options
     var window: NSWindow!
@@ -233,11 +234,19 @@ final class Fixture: NSObject, NSApplicationDelegate, NSTableViewDataSource, NST
         }
 
         if opts.page {
-            let page = WKWebView(frame: NSRect(x: 380, y: 90, width: 120, height: 80))
+            let config = WKWebViewConfiguration()
+            config.userContentController.add(self, name: "heard")
+            let page = WKWebView(frame: NSRect(x: 380, y: 90, width: 120, height: 80), configuration: config)
             page.navigationDelegate = self
             root.addSubview(page)
             page.loadHTMLString(
-                "<title>Inbox</title><button>Reply</button>", baseURL: URL(string: "https://fixture.example/inbox"))
+                """
+                <title>Inbox</title><button>Reply</button><input aria-label="To" size="8">
+                <script>
+                document.querySelector("input").addEventListener(
+                    "input", e => webkit.messageHandlers.heard.postMessage(e.target.value))
+                </script>
+                """, baseURL: URL(string: "https://fixture.example/inbox"))
         }
 
         monitors.append(
@@ -399,6 +408,10 @@ final class Fixture: NSObject, NSApplicationDelegate, NSTableViewDataSource, NST
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         emit("event loaded")
+    }
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        emit("event heard \(message.body)")
     }
 
     func row(_ i: Int) -> String { rows.indices.contains(i) ? rows[i] : "-" }

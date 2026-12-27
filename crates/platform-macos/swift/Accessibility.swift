@@ -142,6 +142,12 @@ private func asSize(_ v: AnyObject?) -> CGSize? {
     return AXValueGetValue(unsafeDowncast(v, to: AXValue.self), .cgSize, &s) ? s : nil
 }
 
+private func asRange(_ v: AnyObject?) -> CFRange? {
+    guard let v, CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
+    var r = CFRange()
+    return AXValueGetValue(unsafeDowncast(v, to: AXValue.self), .cfRange, &r) ? r : nil
+}
+
 private func clip(_ s: String, _ n: Int) -> String {
     s.count <= n ? s : String(s.prefix(n))
 }
@@ -417,9 +423,8 @@ private func pageAddress(_ webArea: AXUIElement) -> String? {
     return clip(url.absoluteString, maxAddressChars)
 }
 
-/// The address of the page `el` is in: the outermost one, for an element
-/// in a frame.
-private func pageAround(_ el: AXUIElement) -> String? {
+/// The page `el` is in: the outermost one, for an element in a frame.
+private func webArea(around el: AXUIElement) -> AXUIElement? {
     var at = el
     var page: AXUIElement?
     for _ in 0..<96 {
@@ -429,7 +434,19 @@ private func pageAround(_ el: AXUIElement) -> String? {
         guard let parent = asElement(v[1]) else { break }
         at = parent
     }
-    return page.flatMap(pageAddress)
+    return page
+}
+
+/// The address of that page.
+private func pageAround(_ el: AXUIElement) -> String? {
+    webArea(around: el).flatMap(pageAddress)
+}
+
+/// Is the app built on Firefox? Its pages take a text at the cursor. Those
+/// of WebKit and of Chromium say so, and do nothing.
+private func isGecko(_ pid: pid_t) -> Bool {
+    guard let app = appBundle(pid) else { return false }
+    return FileManager.default.fileExists(atPath: app.appendingPathComponent("Contents/MacOS/XUL").path)
 }
 
 /// Is the app built on Chromium (a browser, an Electron app)? Such an app
@@ -758,7 +775,10 @@ private func writeLive(
             ?? nonEmpty(asString(copyAttr(parent, "AXDescription")))
     }
     w.field("parent_label", parentLabel)
-    writeApp(&w, pid: pid, windowTitle: false, page: showsPages(pid) ? pageAround(element) : nil)
+    let shows = showsPages(pid)
+    let page = shows || textRoles.contains(info.role) ? webArea(around: element) : nil
+    if page != nil, !isGecko(pid) { w.field("by_keys", true) }
+    writeApp(&w, pid: pid, windowTitle: false, page: shows ? page.flatMap(pageAddress) : nil)
     w.endObject()
 }
 
@@ -1079,6 +1099,34 @@ private func setValue(_ el: AXUIElement, _ text: String) -> Int32 {
     return AXUIElementSetAttributeValue(el, "AXValue" as CFString, n as CFNumber).rawValue
 }
 
+/// Where the cursor is in a text, and how long that is. One of them is
+/// another once something was put in. Nil: it is not told.
+private func written(_ el: AXUIElement) -> [Int]? {
+    let (v, err) = copyMany(el, ["AXNumberOfCharacters", "AXSelectedTextRange"])
+    guard err == .success, let long = (v[0] as? NSNumber)?.intValue ?? asString(copyAttr(el, "AXValue"))?.utf16.count
+    else { return nil }
+    let chosen = asRange(v[1])
+    return [long, chosen?.location ?? -1, chosen?.length ?? -1]
+}
+
+/// Put `text` in at the cursor, in place of what is selected.
+///
+/// Some apps say that they took it, and drop it. Then it is not supported
+/// after all, and the caller has it typed.
+private func insert(_ el: AXUIElement, pid: pid_t, _ text: String) -> Int32 {
+    let was = written(el)
+    let err = AXUIElementSetAttributeValue(el, "AXSelectedText" as CFString, text as CFString)
+    guard err == .success, !text.isEmpty, was != nil else { return err.rawValue }
+    let deadline = DispatchTime.now() + fieldWait
+    var changes: Changes?
+    while written(el) == was {
+        guard DispatchTime.now() < deadline else { return AXError.attributeUnsupported.rawValue }
+        if changes == nil { changes = Changes(in: pid) }
+        changes?.wait(until: min(deadline, .now() + fieldLook))
+    }
+    return 0
+}
+
 /// Returns 0 on success, 1 when an action was delivered but not yet
 /// acknowledged, an AXError raw value, -1 for an unknown handle, -3 when
 /// the element is covered, -4 when another control is in its middle, or -5
@@ -1106,7 +1154,7 @@ public func od_ax_perform(
     case .setValue:
         return fillIn(handle, entry, odString(text))
     case .insertText:
-        return AXUIElementSetAttributeValue(el, "AXSelectedText" as CFString, odString(text) as CFString).rawValue
+        return insert(el, pid: entry.pid, odString(text))
     case .scrollBy:
         guard let p = asPoint(copyAttr(el, "AXPosition")), let s = asSize(copyAttr(el, "AXSize")) else {
             return AXError.cannotComplete.rawValue

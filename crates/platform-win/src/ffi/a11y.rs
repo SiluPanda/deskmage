@@ -57,7 +57,7 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::WindowsAndMessaging::{
     DC_HASDEFID, DM_GETDEFID, ES_READONLY, GA_ROOT, GWL_STYLE, GetAncestor, GetClassNameW,
     GetDlgItem, GetForegroundWindow, GetWindowLongW, IsIconic, SMTO_ABORTIFHUNG, SW_RESTORE,
-    SendMessageTimeoutW, SetForegroundWindow, ShowWindow,
+    SendMessageTimeoutW, SetForegroundWindow, ShowWindow, WM_GETTEXT, WM_GETTEXTLENGTH,
 };
 use windows::core::{BSTR, Interface};
 use windows_core::{ComObject, HRESULT, IUnknown, Ref};
@@ -220,11 +220,53 @@ fn document_text(el: &IUIAutomationElement) -> Option<String> {
     }
 }
 
+/// All the text of the edit window that `el` is. UI Automation tells no more
+/// than its beginning ([`uia::may_go_on`]), as its value and as its text.
+fn window_text(el: &IUIAutomationElement) -> Option<String> {
+    /// Of a text that goes on after so much, only this is read.
+    const MOST: usize = 8 << 20;
+    // SAFETY: a getter on a live element.
+    let window = unsafe { el.CurrentNativeWindowHandle() }.ok()?;
+    if window.is_invalid() {
+        return None;
+    }
+    let ask = |message: u32, into: &mut [u16]| {
+        let mut answer = 0;
+        let to = match into.is_empty() {
+            true => 0,
+            false => into.as_mut_ptr() as isize,
+        };
+        // SAFETY: a query on a window that may be gone by now (it fails then).
+        // Both messages are of those that Windows itself takes to another
+        // process: the text comes into our buffer, which is as long as we say,
+        // before the call returns.
+        let answered = unsafe {
+            SendMessageTimeoutW(
+                window,
+                message,
+                WPARAM(into.len()),
+                LPARAM(to),
+                SMTO_ABORTIFHUNG,
+                TIMEOUT_MS,
+                Some(&mut answer),
+            )
+        };
+        (answered.0 != 0).then_some(answer)
+    };
+    let long = ask(WM_GETTEXTLENGTH, &mut [])?.min(MOST);
+    let mut all = vec![0; long + 1];
+    let long = ask(WM_GETTEXT, &mut all)?.min(long);
+    Some(uia::kept_value(&String::from_utf16_lossy(&all[..long])))
+}
+
 /// All that is in the field `el`, which gives `value` as its value.
 fn field_text(el: &IUIAutomationElement, value: &str) -> String {
     let told = uia::kept_value(value);
-    let all = uia::may_go_on(value).then(|| document_text(el)).flatten();
-    all.filter(|all| all.len() > told.len()).unwrap_or(told)
+    if !uia::may_go_on(value) {
+        return told;
+    }
+    let all = [window_text(el), document_text(el)].into_iter().flatten();
+    all.fold(told, |a, b| if b.len() > a.len() { b } else { a })
 }
 
 /// What it is (a control type), and the toolkit that made it.
@@ -769,6 +811,7 @@ impl Uia {
             parent_label,
             autocomplete: None,
             input_type: None,
+            by_keys: false,
             identity: n.identity,
             handle,
             app: system::app_context(n.pid, None),

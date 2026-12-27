@@ -810,6 +810,7 @@ impl CdpAccessibility {
             parent_label,
             autocomplete: facts.autocomplete,
             input_type: facts.input_type,
+            by_keys: false,
             identity: backend,
             handle: NativeHandle(backend),
             app: self.app_context(&ctx),

@@ -736,6 +736,7 @@ impl SimDesktop {
             parent_label,
             autocomplete: None,
             input_type: None,
+            by_keys: false,
             identity: e.id,
             handle: NativeHandle(e.id),
             app: Self::app_ctx(&w.model, e.pid),
