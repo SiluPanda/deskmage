@@ -49,9 +49,10 @@ On macOS, `deskmage daemon` needs three permissions:
 
 macOS grants these to the app that starts deskmage, such as your terminal. The Deskmage app
 asks for them in a window: each has a button that leads to its list in System Settings, and
-Deskmage starts by itself once all three are on. macOS 15 and later then ask whether Deskmage may
-"bypass the system private window picker". That is how it sees the screen without asking you to
-choose a window each time: click Allow.
+Deskmage starts by itself once all three are on. If Deskmage is not in a list, click "+" below it and
+choose Deskmage in Applications. macOS 15 and later then ask whether Deskmage may "bypass the system
+private window picker". That is how it sees the screen without asking you to choose a window each
+time: click Allow.
 
 **macOS 27.3 and later** put no app in these lists by themselves. You add it, and the window tells
 you what to click:

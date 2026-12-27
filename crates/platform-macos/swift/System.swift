@@ -8,6 +8,7 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import IOKit.hid
+import ScreenCaptureKit
 
 /// What System Settings calls the permission to use other apps: each macOS
 /// has a name of its own for it.
@@ -78,10 +79,23 @@ public func od_request_permissions(_ mask: UInt32) -> UInt32 {
         options["AXTrustedCheckOptionPrompt"] = true
         _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
     }
-    if mask & (1 << 1) != 0 { _ = CGRequestScreenCaptureAccess() }
+    if mask & (1 << 1) != 0 {
+        _ = CGRequestScreenCaptureAccess()
+        askForScreen()
+    }
     if mask & (1 << 2) != 0 { _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent) }
     if mask & (1 << 3) != 0 { _ = CGRequestPostEventAccess() }
     return od_permissions()
+}
+
+/// Ask for Screen Recording in a way that works more than once.
+///
+/// macOS lists the app when it asks, but drops the question without a word
+/// while another of its questions is open: the one about Accessibility, say.
+/// And CGRequestScreenCaptureAccess() asks only once in the life of a process.
+/// Once the app is listed, this shows nothing. (Tried on macOS 15, 26 and 27.)
+func askForScreen() {
+    SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: true) { _, _ in }
 }
 
 /// A modal alert with one OK button, for an app started without a

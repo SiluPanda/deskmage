@@ -6,9 +6,9 @@
 // what was granted when it first asked, so a copy of the program that ends
 // at once (`deskmage permissions`) looks what is granted meanwhile.
 //
-// Up to macOS 27.2 the app is in the list by then, and the user turns on its
-// switch. Since 27.3 the user adds it with "+", and macOS asks a lot more
-// before an app may use the others. So there the window says what to click,
+// Up to macOS 27.2 the app is in the list once it has asked, and the user
+// turns on its switch. Since 27.3 the user adds it with "+", and macOS asks a
+// lot more before an app may use the others. The window says what to click,
 // and stands beside System Settings meanwhile.
 //
 // Main thread only, before the overlay runs.
@@ -22,7 +22,7 @@ private struct Needed {
     /// What System Settings calls it.
     let name: String
     let why: String
-    /// What to click there, if it takes more than a switch.
+    /// What to click there.
     let steps: String
     /// Where its list is.
     let pane: String
@@ -46,12 +46,17 @@ private var place: String {
     return "It is in \(short): press ⇧⌘G in the file window and type that."
 }
 
+/// What to click where a switch is enough.
+private func turnOnIn(_ list: String, below: String) -> String {
+    "Turn on Deskmage in \(list). Not there? Click “+” below \(below) and choose it. \(place)"
+}
+
 private let everyPermission = [
     Needed(
         // Posting events comes with it.
         bits: 1 << 0 | 1 << 3, name: "\(accessibilityName)",
         why: "To read what is in a window, and to click and type for you.",
-        steps: !addedByHand ? "" : """
+        steps: !addedByHand ? turnOnIn("the list", below: "it") : """
             1. Click “+” below the list and choose Deskmage. Not offered? Click “Choose App…”. \
             \(place)
             2. Click “Override System Protections”. With “Choose Apps”, it cannot type, and Esc \
@@ -64,21 +69,17 @@ private let everyPermission = [
     Needed(
         bits: 1 << 1, name: "Screen & System Audio Recording",
         why: "To see your screen. macOS may ask once more when Deskmage starts: click Allow.",
-        steps: !addedByHand ? "" : """
-            Turn on Deskmage in the upper list. Not there? Click “+” below that list and choose \
-            it. \(place)
-            """,
+        steps: turnOnIn("the upper list", below: "that list"),
         pane: "Privacy_ScreenCapture", entries: ["ScreenCapture"]),
     Needed(
         bits: 1 << 2, name: "Input Monitoring",
         why: "To notice when you press Esc twice, which stops everything.",
-        steps: !addedByHand ? "" : """
-            Turn on Deskmage in the list. Not there? Click “+” below it and choose it. \(place)
-            """,
+        steps: turnOnIn("the list", below: "it"),
         pane: "Privacy_ListenEvent", entries: ["ListenEvent"]),
 ]
 
-/// In `od_permissions`: only some apps are allowed, not all.
+/// In `od_permissions`: the screen; and that only some apps are allowed, not all.
+private let screen: UInt32 = 1 << 1
 private let someAppsOnly: UInt32 = 1 << 4
 
 /// A button that also counts the click that brings its window to the front.
@@ -123,6 +124,8 @@ private final class EagerButton: NSButton {
         "macOS lets Deskmage use only the apps you chose, and it needs all of them. Click Turn On… "
         + "again, and choose “Override System Protections” this time."
     static let width: CGFloat = 500
+    /// How much of System Settings may be covered: its sidebar, and not the list.
+    private static let sidebar: CGFloat = 240
 
     /// `wanted`: what the app needs, as bits; `granted`: what it has.
     init(wanted: UInt32, granted: UInt32) {
@@ -251,19 +254,23 @@ private final class EagerButton: NSButton {
     /// Beside System Settings once that is open, so that the user can read
     /// here what to click there. In front of it, but of no other app.
     private func standBeside() {
+        if !beside, let settings = Self.settings(),
+            let room = (NSScreen.screens.first { $0.frame.intersects(settings) } ?? .main)?.visibleFrame
+        {
+            let size = window.frame.size
+            var x = settings.maxX
+            // Without room on either side, over its sidebar.
+            if x + size.width > room.maxX { x = max(settings.minX - size.width, room.minX) }
+            // On a small screen that hides the list, too. Where a switch is all it takes, the list matters more.
+            if !addedByHand && x < settings.maxX && x + size.width > settings.minX + Self.sidebar { return }
+            beside = true
+            let y = min(max(settings.maxY - size.height, room.minY), room.maxY - size.height)
+            window.setFrameOrigin(NSPoint(x: x, y: y))
+        }
+        guard beside else { return }
         let level: NSWindow.Level =
             NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Self.settingsApp ? .floating : .normal
         if window.level != level { window.level = level }
-        guard !beside, let settings = Self.settings(),
-            let room = (NSScreen.screens.first { $0.frame.intersects(settings) } ?? .main)?.visibleFrame
-        else { return }
-        beside = true
-        let size = window.frame.size
-        var x = settings.maxX
-        // Without room on either side, over its sidebar.
-        if x + size.width > room.maxX { x = max(settings.minX - size.width, room.minX) }
-        let y = min(max(settings.maxY - size.height, room.minY), room.maxY - size.height)
-        window.setFrameOrigin(NSPoint(x: x, y: y))
     }
 
     /// Where the window of System Settings is.
@@ -273,14 +280,15 @@ private final class EagerButton: NSButton {
             let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
                 as? [[String: AnyObject]]
         else { return nil }
-        for info in list where (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid {
-            // Its window, not a menu or a tip.
-            guard (info[kCGWindowLayer as String] as? NSNumber)?.intValue == 0, let b = boundsOf(info), b.height > 200
-            else { continue }
-            // Counted from the top there, from the bottom here.
-            return NSRect(x: b.minX, y: main.frame.maxY - b.maxY, width: b.width, height: b.height)
+        let its = list.filter {
+            ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid
+                && ($0[kCGWindowLayer as String] as? NSNumber)?.intValue == 0
         }
-        return nil
+        // The largest: what asks for the password there is a window, too.
+        guard let b = its.compactMap(boundsOf).max(by: { $0.width * $0.height < $1.width * $1.height }), b.height > 200
+        else { return nil }
+        // Counted from the top there, from the bottom here.
+        return NSRect(x: b.minX, y: main.frame.maxY - b.maxY, width: b.width, height: b.height)
     }
 
     /// What another build of Deskmage was allowed does not count for this
@@ -322,7 +330,7 @@ private final class EagerButton: NSButton {
     }
 
     private func look() {
-        if addedByHand && looks != nil { standBeside() }
+        if looks != nil { standBeside() }
         guard !looking, let program = Bundle.main.executableURL else { return }
         looking = true
         let copy = Process(), out = Pipe()
@@ -344,6 +352,7 @@ private final class EagerButton: NSButton {
             looks = n + 1
             if n >= Self.patience && hint.isHidden { advise(Self.takesLong) }
         }
+        if let bits, let clicked, bits & screen == 0, rows[clicked].needed.bits == screen { askForScreen() }
         guard let bits, bits != granted else { return }
         let news = bits & ~granted & wanted != 0
         if news { clicked = nil }
@@ -369,11 +378,13 @@ private final class EagerButton: NSButton {
     }
 
     /// Tick off what is granted. Return presses the button of the next. The
-    /// steps to read are its, or those of the one the user went for.
+    /// steps to read are those of the one the user went for; before that, only
+    /// where they are many, those of the next.
     private func show(_ bits: UInt32) {
         granted = bits
         func isOn(_ r: Row) -> Bool { r.needed.bits & wanted & ~bits == 0 }
         let next = rows.firstIndex { !isOn($0) }
+        let read = clicked ?? (addedByHand ? next : nil)
         for (i, r) in rows.enumerated() {
             let on = isOn(r)
             r.mark.image = NSImage(
@@ -382,7 +393,7 @@ private final class EagerButton: NSButton {
             r.mark.contentTintColor = on ? .systemGreen : .tertiaryLabelColor
             r.button.isHidden = on
             r.button.keyEquivalent = i == next ? "\r" : ""
-            r.steps.isHidden = on || i != clicked ?? next || r.needed.steps.isEmpty
+            r.steps.isHidden = on || i != read
         }
         advise(bits & someAppsOnly != 0 ? Self.needsEvery : nil)
     }

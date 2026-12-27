@@ -33,8 +33,11 @@ in a calendar.
 - A task that goes round in circles stops after the second round. Before, it could add the same event
   to a calendar six times.
 - `deskmage demo | head` ends quietly. It looked like a crash before.
-- After an update, the Mac app's permission window works at once. Before, System Settings could
-  show a switch that was on and did nothing, until you removed Deskmage from the list by hand.
+- The Mac app's permission window says what to click in System Settings, and stands beside it. Before,
+  Deskmage could be missing from the list for Screen Recording: macOS leaves an app out if it asks
+  while another of macOS's questions is open. Now it asks again until it is there.
+- After an update, that window works at once. Before, System Settings could show a switch that was on
+  and did nothing, until you removed Deskmage from the list by hand.
 - On a Mac, `deskmage task` in a terminal without the permissions says that the app is easier: it asks
   for its own.
 - The guide says how to update and remove Deskmage, and what it sends: nothing, unless you choose
