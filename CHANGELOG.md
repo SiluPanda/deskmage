@@ -28,6 +28,8 @@ in a calendar.
   December 2, and "March 14" became December 14.
 - The local model is told when the button or the shortcut that it pressed last did nothing. Before, it
   could say that something was saved while the form was still open.
+- "Make a new folder called Trips in Documents" makes it there, also where the file manager's sidebar does
+  not list Documents. Before, the local model could select Documents without opening it.
 - "Change Oslo to Bergen and save it" ends with the file saved. If the local model says that it is done
   and has not saved, Deskmage does that itself. Before, the change stayed unsaved.
 - A task that goes round in circles stops after the second round. Before, it could add the same event

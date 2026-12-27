@@ -2187,7 +2187,14 @@ fn way_there(request: &str, did: &[Did], screen: Option<&Snapshot>) -> Option<St
         };
         leads && e.enabled && is(&e.label)
     })?;
-    Some(format!("Press “{}”.", way.label))
+    // One press opens it in the sidebar. Among the files it only selects.
+    let among_files = match &way.role {
+        Role::Cell => true,
+        Role::Other(r) => r == "list_item",
+        _ => false,
+    };
+    let how = if among_files { "Double-click" } else { "Press" };
+    Some(format!("{how} “{}”.", way.label))
 }
 
 /// Which of [`PLACES`] a request wants a new folder in.

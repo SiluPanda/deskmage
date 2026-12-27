@@ -331,6 +331,12 @@ fn the_way_leads_to_the_folder_that_a_new_one_goes_into() {
     );
     let failed = step("Documents", Some(StepError::NotFound("Documents".into())));
     assert_eq!(way_there(trip, &[failed], Some(&home)), to("Documents"));
+    // Among the files, one press only selects it.
+    for role in [Role::Cell, Role::Other("list_item".into())] {
+        let files = finder("Home", &[(role, "Documents"), (Role::Row, "Home")]);
+        let twice = Some("Double-click “Documents”.".to_string());
+        assert_eq!(way_there(trip, &[], Some(&files)), twice);
+    }
     // Windows says more in its names.
     let mut explorer = finder("Home - File Explorer", &[(Role::Row, "Documents (pinned)")]);
     explorer.apps[0].1.bundle_id = Some("explorer.exe".into());
