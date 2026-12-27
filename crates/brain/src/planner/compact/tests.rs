@@ -1097,6 +1097,99 @@ async fn a_line_goes_out_of_a_list_without_the_model() {
     assert_eq!(asked.says(&was, &[]).await, step);
 }
 
+/// A window of `app` with a text in it.
+fn a_text(app: &str, title: &str, text: &str) -> Arc<Snapshot> {
+    let mut e = vec![element(0, "window", title), element(1, "text_area", "")];
+    e[1].value = Some(text.into());
+    let mut s = Arc::unwrap_or_clone(screen(app, e));
+    s.apps[0].1.window_title = Some(title.into());
+    Arc::new(s)
+}
+
+/// On a Mac, a small model pressed Cmd+H, which hides the window. Then it said
+/// that the word was another one, and the file saved.
+#[tokio::test]
+async fn a_word_is_changed_without_the_model() {
+    let request = "in Trip report.txt in Documents, change Basel to Bern and save it";
+    let text = |city: &str| format!("Trip report\n\nWe took the train to {city}.\n");
+    let title = "Trip report.txt — Edited";
+    let (was, new) = (
+        a_text("TextEdit", title, &text("Basel")),
+        a_text("TextEdit", title, &text("Bern")),
+    );
+    let asked = Asked::new(request, "ask What?");
+    let step = asked.says(&was, &[r#"open "Finder""#]).await;
+    let value = json!(text("Bern")).to_string();
+    assert!(
+        step.contains(r#""op":"set_value""#) && step.contains(&value),
+        "{step}"
+    );
+    let set = format!("set 1 \"\" = {value}");
+    let said = asked.says(&new, &[&set, "key cmd+s"]).await;
+    let is = "“Basel” is “Bern” now in Trip report.txt, and the file is saved";
+    assert_eq!(said, format!("Done: {is}.\n"));
+    assert_eq!(asked.inner.requests().len(), 0);
+}
+
+/// Other letters may be open behind this one, and a window that asks something
+/// may lie before it.
+#[tokio::test]
+async fn the_text_in_front_is_the_one_that_changes() {
+    let with = |more: Vec<Element>| {
+        let mut s = Arc::unwrap_or_clone(a_text("TextEdit", "Shopping.txt", "milk\nmint\n"));
+        s.elements[1].parent = Some(0);
+        s.elements.extend(more);
+        Arc::new(s)
+    };
+    let letter = |i: u32| {
+        let mut text = element(i as usize + 1, "text_area", "");
+        text.value = Some("milk\n".into());
+        text.parent = Some(i);
+        vec![element(i as usize, "window", "Letter.txt"), text]
+    };
+    let request = "change milk to tea in Shopping.txt";
+    let says = |screen: Arc<Snapshot>| async move {
+        Asked::new(request, "ask What?").says(&screen, &[]).await
+    };
+    let step = says(with([letter(2), letter(4)].concat())).await;
+    assert!(
+        step.contains(r#""ref":"s7:1""#) && step.contains(r#""value":"tea\nmint\n""#),
+        "{step}"
+    );
+    let mut sheet = element(2, "dialog", "Save changes?");
+    sheet.parent = Some(0);
+    let mut save = element(3, "button", "Save");
+    save.parent = Some(2);
+    assert_eq!(says(with(vec![sheet, save])).await, "Question: What?\n");
+}
+
+/// Where the model does it, its word is not taken for that.
+#[tokio::test]
+async fn it_is_not_done_while_the_text_is_as_it_was() {
+    let done = "done The word \"Basel\" is now \"Bern\".";
+    let says = |request: &'static str, screen: Arc<Snapshot>| async move {
+        Asked::new(request, done)
+            .says(&screen, &["key cmd+h"])
+            .await
+    };
+    let letter = |city: &str| {
+        let text = format!("Dear Ana,\nwe were in {city}, and in {city} again.\n");
+        a_text("Pages", "Letter", &text)
+    };
+    let request = "change Basel to Bern in my letter";
+    let still = "Question: “Basel” is still in the letter. Please change it there.\n";
+    assert_eq!(says(request, letter("Basel")).await, still);
+    let yes = "Done: The word \"Basel\" is now \"Bern\".\n";
+    assert_eq!(says(request, letter("Bern")).await, yes);
+    // Another text, and one that nobody can tell from the request.
+    let other = a_text("Pages", "Recipe", "Basel cakes\n");
+    assert_eq!(says(request, other).await, yes);
+    let list = a_text("Notes", "Shopping", "Shopping\nmilk\ntea\n");
+    assert_eq!(says("remove the last line", list.clone()).await, yes);
+    let still = "Question: “milk” is still in the list. Please take it out there.\n";
+    assert_eq!(says("remove milk from my list", list).await, still);
+}
+
 /// It was asked for 1 PM. The calendar had it at midnight, and Deskmage said:
 /// "It starts at 1:00 PM."
 #[tokio::test]

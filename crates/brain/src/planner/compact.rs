@@ -59,9 +59,11 @@ use crate::task::place_among_files;
 mod event;
 mod gone;
 mod month;
+mod plain;
+mod swap;
 mod text;
-use gone::Gone;
 use month::{Instead, Paging};
+use plain::Change;
 use text::Reading;
 
 /// The instructions, the same for every task.
@@ -974,7 +976,7 @@ struct Translator {
     /// A press on a day, held back until the next step is known
     /// ([`event::on_a_day`]).
     day: Option<Action>,
-    /// What to say instead of "done" ([`event::misplaced`]).
+    /// What to say instead of "done" ([`event::misplaced`], [`plain::undone`]).
     wrong: Option<String>,
 }
 
@@ -1031,7 +1033,7 @@ impl Translator {
         words.then(|| self.reading.change_line(text, MAX_TEXT, new))?
     }
 
-    /// What the calendar has got wrong, if anything.
+    /// What is not as it was asked for, if anything.
     fn but(self, wrong: Option<String>) -> Self {
         Translator { wrong, ..self }
     }
@@ -1389,8 +1391,8 @@ pub struct CompactPlanner {
     timing: Mutex<Option<Timing>>,
     /// The events that the calendar showed before one was made.
     before: Mutex<Vec<String>>,
-    /// What was taken out of a text, and for which request.
-    gone: Mutex<Option<(String, Gone)>>,
+    /// What was changed in a text, and for which request.
+    changed: Mutex<Option<(String, Change)>>,
 }
 
 /// The time of an event being set in a form ([`event`]).
@@ -1419,24 +1421,24 @@ impl CompactPlanner {
             turning: Arc::default(),
             timing: Mutex::default(),
             before: Mutex::default(),
-            gone: Mutex::default(),
+            changed: Mutex::default(),
         }
     }
 
-    /// The step that takes something out of the text in front, if the request
-    /// wants just that, and then the news that it is gone. If it does not go
-    /// at once, the model has to see to it.
-    fn take_out(&self, view: &TaskView) -> Option<String> {
-        let mut last = lock(&self.gone);
+    /// The step that changes the text in front, if the request wants just that
+    /// ([`plain`]), and then the news that it is so. If that does not work at
+    /// once, the model has to see to it.
+    fn change(&self, view: &TaskView) -> Option<String> {
+        let mut last = lock(&self.changed);
         if view.did.is_empty() {
             *last = None;
         }
         match &mut *last {
-            Some((request, gone)) if *request == view.request => gone.done(view),
+            Some((request, change)) if *request == view.request => change.done(view),
             _ => {
-                let gone = Gone::of(view)?;
-                let step = json(&gone.step);
-                *last = Some((view.request.clone(), gone));
+                let change = Change::of(view)?;
+                let step = json(&change.step);
+                *last = Some((view.request.clone(), change));
                 Some(step)
             }
         }
@@ -1568,12 +1570,12 @@ impl Planner for CompactPlanner {
             let started = Instant::now();
             let model = self.inner.model().to_string();
             let asked = view.request.clone();
-            let wrong = self.misplaced(view);
+            let wrong = self.misplaced(view).or_else(|| plain::undone(view));
             let screen = view.screen.as_deref();
             let small = screen.and_then(|s| event::close(&s.elements, &view.did));
             let known = view.next.as_ref().or(small.as_ref()).map(json);
             let known = known.or_else(|| self.turn_on(view));
-            let mut known = known.or_else(|| self.take_out(view));
+            let mut known = known.or_else(|| self.change(view));
             let (mut view, mut when) = (view.clone(), None);
             if known.is_none() {
                 match self.timed(&mut view) {

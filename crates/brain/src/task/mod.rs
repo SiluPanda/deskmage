@@ -1031,8 +1031,13 @@ impl<'a> Task<'a> {
                     seen.or_else(|| result.observation.clone())
                 }
             };
+            let actions = ran.actions.iter();
+            let plan: Vec<String> = actions.map(|a| attempt_line(0, a, None)).collect();
+            // What was saved a moment ago is saved.
+            let again = plan == last_plan;
+            let changes = |a: &Action| changes_screen(std::slice::from_ref(a)) || again && saves(a);
             let unchanged = result.is_completed()
-                && changes_screen(&ran.actions)
+                && ran.actions.iter().any(changes)
                 && matches!((&now, &after), (Some(b), Some(a)) if difference(b, a).is_empty());
             let lost = match (&now, &after) {
                 (Some(b), Some(a)) if result.is_completed() => lost_press(&ran.actions, b, a),
@@ -1062,7 +1067,7 @@ impl<'a> Task<'a> {
                 did.push(Did::Step {
                     action: Box::new(known.unwrap_or_else(|| a.clone())),
                     failed,
-                    idle: unchanged && changes_screen(std::slice::from_ref(a)) || lost == Some(i),
+                    idle: unchanged && changes(a) || lost == Some(i),
                 });
             }
             if attempts.len() > 12 {
@@ -1128,13 +1133,8 @@ impl<'a> Task<'a> {
                 "The batch ended: {}\n",
                 serde_json::to_string(&batch_response(&result, None, None)).unwrap_or_default()
             ));
-            let plan: Vec<String> = ran
-                .actions
-                .iter()
-                .map(|a| attempt_line(0, a, None))
-                .collect();
             same = match dead_end {
-                true if last_plan == plan => same + 1,
+                true if again => same + 1,
                 true => 1,
                 false => 0,
             };

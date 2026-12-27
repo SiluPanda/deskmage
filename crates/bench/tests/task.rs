@@ -826,6 +826,28 @@ async fn a_small_model_is_told_that_nothing_changed_and_stopped_when_it_goes_on(
     assert!(prompts[2].contains(&told), "{}", prompts[2]);
 }
 
+/// Many apps show nothing when they save, so once is well. A small model
+/// saved a text fourteen times that it was to change.
+#[tokio::test(start_paused = true)]
+async fn a_small_model_that_saves_again_and_again_is_stopped() {
+    let r = ready().await;
+    let small = Arc::new(ScriptedPlanner::new("small", |_| Ok("key cmd+s".into())));
+    let planner = CompactPlanner::new(small.clone());
+    let cfg = config();
+    let secrets = Args::new();
+    let task = Task {
+        planner: Some(&planner),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    let report = task.run("change it and save it").await;
+    let reason = "it tried the same thing 3 times, and nothing came of it".into();
+    assert_eq!(report.outcome, TaskOutcome::Stuck { reason }, "{report:#?}");
+    let last = last_user_text(small.requests().last().unwrap());
+    let (once, again) = ("- key cmd+s\n", "- key cmd+s -> nothing changed\n");
+    let told = format!("Did:\n{once}{again}{again}Screen: ");
+    assert!(last.contains(&told), "{last}");
+}
+
 /// What an app can do is often in none of its windows. A small model is shown
 /// the commands of the closed menus that have to do with the request.
 #[tokio::test(start_paused = true)]

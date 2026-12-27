@@ -73,9 +73,12 @@ Ubuntu 26.04, and for the right day and time in a calendar.
 - It finds the right day in a small month to pick from, as GNOME's Calendar has one on Ubuntu 24.04.
   Before, it pressed the number on the page that was open: "January 2" became December 2, and
   "March 14" became December 14.
-- **"Remove socks from Packing list.txt" takes out that line, and nothing else.** Deskmage does it
-  without the model where the text is a plain one. "Delete all the text in Letter.txt" works in the
-  same way, and asks first. Before, the model could write "socks" in the place of the whole list.
+- **"Remove socks from Packing list.txt" takes out that line, and "change Basel to Bern in Trip
+  report.txt" changes that word. Nothing else changes.** Deskmage does both without the model where
+  the text is a plain one. "Delete all the text in Letter.txt" works in the same way, and asks first.
+  Before, the model could write "socks" in the place of the whole list, or say that the word was
+  changed when it was not.
+- If the model says that it is done, and the word or the line is still there, Deskmage tells you so.
 - "Change Oslo to Bergen and save it" ends with the file saved. If the model says that it is done and
   has not saved, Deskmage does that itself. Before, the change stayed unsaved.
 - "Make a new folder called Trips in Documents" makes it there, also where the file manager's sidebar
