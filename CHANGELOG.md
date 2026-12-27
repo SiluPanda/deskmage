@@ -29,6 +29,9 @@ Ubuntu 26.04, and for the right day and time in a calendar.
   without a question.
 - **A run that changed a text of several lines is not kept as a playbook.** Replayed, it would have
   put the text of that day back, whatever was there by then.
+- **A change in Windows' Settings app asks first,** as one in a Mac's System Settings does. Before,
+  Deskmage took that app for another one: its window belongs to a program that Windows has for apps of
+  its Store.
 - A button that goes on in spite of a warning asks first, in 18 languages: "Run anyway" of Windows
   SmartScreen, or "Keep dangerous file" and "Accept the Risk and Continue" in a browser. Before, only
   the Mac's "Open Anyway" did.
@@ -47,6 +50,10 @@ Ubuntu 26.04, and for the right day and time in a calendar.
   `~/Applications`. It takes away the older copy there.
 - Commands are typed into Terminal. Before, Deskmage could put the text in without the keyboard:
   Terminal said that it had taken it, and nothing was there.
+- **A changed word leaves the rest of a formatted text as it is.** Before, everything in it took the
+  look of its first letter: what was bold or a heading in TextEdit was so no more.
+- Text for "Search" goes into the search field in System Settings and Contacts. Before, the step
+  failed, as the button in that field has the same name.
 - `deskmage task` in a terminal without the permissions says that the app is easier: it asks for its
   own.
 - The Mac app is signed with a key of our own. From the next update on, macOS keeps the
@@ -75,6 +82,10 @@ Ubuntu 26.04, and for the right day and time in a calendar.
   for the cursor. If that does not get there, nothing is typed, and the step says why.
 - The same goes for a form that is filled in with Tab, and for text after a shortcut that opens a
   field, such as Ctrl+F.
+- **On a Mac, text arrives in web pages** in Safari, in Chrome and Edge, and in apps built on them
+  (Electron). Before, it could be lost there, while the step said that it was done.
+- On a Mac, an address typed into the address bar of Chrome or Edge opens. Before, it stood there, and
+  Return did nothing.
 - On Linux, Firefox keeps all of a text. Before, the second of two lines could be lost, while the step
   said that it was done.
 - **On Linux, Deskmage reads the words of a page in Firefox,** and what its fields hold. Before, it saw
@@ -138,6 +149,9 @@ Ubuntu 26.04, and for the right day and time in a calendar.
 
 **Windows**
 
+- **Windows 11's own apps open by their names:** Calculator, Settings, Paint, Photos, Snipping Tool,
+  Terminal, Clock, and all others from the Store. Before, Deskmage said that no app is called that, or
+  it opened another one: "Settings" could open those of WSL.
 - A model can read what is in Windows 11's Notepad. Before, it could only write there.
 - The Notepad of Windows 10 and Windows Server gives 4,096 characters of a longer text. Before,
   Deskmage took those for all of it. Now it reads the rest as well.

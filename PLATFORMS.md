@@ -337,6 +337,13 @@ Password fields never leave capture, and their text is never read:
 The frames for change detection are scaled-down brightness only. They never leave the
 process.
 
+An app is opened by the name that the Start menu has for it: its shortcut, or, for one from
+the Store, the shell's folder of all apps. Calculator, Settings and others made for the Store
+have no window of their own. A process of Windows' (`ApplicationFrameHost.exe`) has all of
+those, and shows the app inside. deskmage looks for the app in there: that is the one whose
+rules count, and the only one whose window is read. Keys still go to the process that has the
+window.
+
 Coordinates are the desktop's physical pixels: deskmage is per-monitor DPI aware. The
 overlay lays itself out at the primary monitor's scale, so its text is as large as the
 apps'.
