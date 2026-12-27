@@ -68,7 +68,7 @@ mod tests;
 /// The answer a "done" check is asked about.
 const DONE: &str = "done";
 /// How much of what happened a [`TaskView`] tells.
-const MAX_DID: usize = 40;
+pub(crate) const MAX_DID: usize = 40;
 /// A plan that comes to nothing this many times in a row ends the task: a
 /// small model would go on with it until its turns run out.
 const SAME_PLAN: u32 = 3;

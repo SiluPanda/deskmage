@@ -7,50 +7,56 @@ All notable changes to `deskmage` are documented in this file.
 Fixes for macOS 27.3's new permissions, for GNOME's own apps on Ubuntu 26.04, and for the right day
 and time in a calendar.
 
-- **macOS 27.3** has a new way to give an app its permissions. The Mac app's permission window now
-  shows what to click there, and notices if you allowed only some apps. Before, it led to a list
-  without Deskmage and without a switch. We could not run it on 27.3 yet.
-- The installer puts the Mac app in `/Applications`, where macOS 27.3 looks for it, and no longer
-  in `~/Applications`. It takes away the older copy there.
-- **`deskmage task` does plain commands at once,** without a model, as the Mac's command bar does:
-  "open Firefox", "go to example.com", "open Chrome and go to wikipedia.org", "mute". The guide
-  [lists them all](https://github.com/SiluPanda/deskmage/blob/main/docs/GUIDE.md#commands-that-need-no-model).
-- A task that cannot read what it has opened says so and stops. Before, the local model
-  could open the same thing up to twelve times.
-- A step can use what the step before it opens: press "Add Event", then fill in "Title". Before, the
-  second failed if the form took a moment to come.
-- A step that opens a file in a file manager waits for its app. Before, the local model could look
-  while that was still starting, and make up what the file says.
-- The local model knows which date "Friday", "the 3rd" or "in two weeks" is when it puts something in
-  a calendar. Deskmage works it out and tells it. Before, it was often a day off, or a year.
-- The local model finds the right day in a small month to pick from, as GNOME's Calendar has one on
-  Ubuntu 24.04. Before, it pressed the number on the page that was open: "January 2" became
-  December 2, and "March 14" became December 14.
-- **An event has its time in GNOME's Calendar.** "Lunch with Sam on Friday at 1 pm" is there at 1:00 PM,
-  and "from 2 to 3:30 pm" or "for 30 minutes" sets its end. Deskmage finds the time in what you ask
-  for, and sets it in the form. Before, the event was one for the whole day with "1 PM" in its title.
-- The local model may take 16 turns for a task, and no longer 12: it takes small steps. It could make a
-  folder, move a file into it, and give up right before it said so.
-- The local model is told when the button or the shortcut that it pressed last did nothing. Before, it
-  could say that something was saved while the form was still open.
-- "Make a new folder called Trips in Documents" makes it there, also where the file manager's sidebar does
-  not list Documents. Before, the local model could select Documents without opening it.
-- "Change Oslo to Bergen and save it" ends with the file saved. If the local model says that it is done
-  and has not saved, Deskmage does that itself. Before, the change stayed unsaved.
-- A task that goes round in circles stops after the second round. Before, it could add the same event
-  to a calendar six times.
-- `deskmage demo | head` ends quietly. It looked like a crash before.
-- The Mac app's permission window says what to click in System Settings, and stands beside it. Before,
+**On a Mac**
+
+- **macOS 27.3** has a new way to give an app its permissions. The app's permission window now shows
+  what to click there, and notices if you allowed only some apps. Before, it led to a list without
+  Deskmage and without a switch. We could not run it on 27.3 yet.
+- On every macOS, that window says what to click in System Settings, and stands beside it. Before,
   Deskmage could be missing from the list for Screen Recording: macOS leaves an app out if it asks
   while another of macOS's questions is open. Now it asks again until it is there.
 - After an update, that window works at once. Before, System Settings could show a switch that was on
   and did nothing, until you removed Deskmage from the list by hand.
-- On a Mac, `deskmage task` in a terminal without the permissions says that the app is easier: it asks
-  for its own.
-- The guide says how to update and remove Deskmage, and what it sends: nothing, unless you choose
-  a cloud model.
+- The installer puts the app in `/Applications`, where macOS 27.3 looks for it, and no longer in
+  `~/Applications`. It takes away the older copy there.
+- `deskmage task` in a terminal without the permissions says that the app is easier: it asks for its
+  own.
 - The Mac app is signed with a key of our own. From the next update on, macOS keeps the
   permissions you gave it.
+
+**Tasks**
+
+- **`deskmage task` does plain commands at once,** without a model, as the Mac's command bar does:
+  "open Firefox", "go to example.com", "open Chrome and go to wikipedia.org", "mute". The guide
+  [lists them all](https://github.com/SiluPanda/deskmage/blob/main/docs/GUIDE.md#commands-that-need-no-model).
+- A task that goes round in circles stops after the second round. Before, it could add the same event
+  to a calendar six times.
+- A task that cannot read what it has opened says so and stops. Before, the local model could open
+  the same thing up to twelve times.
+- A step can use what the step before it opens: press "Add Event", then fill in "Title". Before, the
+  second failed if the form took a moment to come.
+- A step that opens a file in a file manager waits for its app. Before, the local model could look
+  while that was still starting, and make up what the file says.
+
+**The local model**
+
+- **It puts events on the right day.** Deskmage works out which date "Friday", "the 3rd" or "in two
+  weeks" is, and tells it. Before, it was often a day off, or a year.
+- **An event has its time in GNOME's Calendar.** "Lunch with Sam on Friday at 1 pm" is there at
+  1:00 PM, and "from 2 to 3:30 pm" or "for 30 minutes" sets its end. Deskmage finds the time in what
+  you ask for, and sets it in the form. Before, the event was one for the whole day with "1 PM" in its
+  title.
+- It finds the right day in a small month to pick from, as GNOME's Calendar has one on Ubuntu 24.04.
+  Before, it pressed the number on the page that was open: "January 2" became December 2, and
+  "March 14" became December 14.
+- "Change Oslo to Bergen and save it" ends with the file saved. If the model says that it is done and
+  has not saved, Deskmage does that itself. Before, the change stayed unsaved.
+- "Make a new folder called Trips in Documents" makes it there, also where the file manager's sidebar
+  does not list Documents. Before, the model could select Documents without opening it.
+- It is told when the button or the shortcut that it pressed last did nothing. Before, it could say
+  that something was saved while the form was still open.
+- It may take 16 turns for a task, and no longer 12, as it takes small steps. Before, it could make a
+  folder, move a file into it, and give up right before it said so.
 
 **Safety**
 
@@ -70,6 +76,9 @@ and time in a calendar.
   asks once.
 - A web page opens in the browser in front, and not always in the default one.
 - A date typed into GNOME's Calendar is kept. Before, the event was saved on today's date.
+- An event ends on the day it starts. GNOME's Calendar 48 to 50 mixes up the end when the date changes:
+  an event on January 5 that is made in December ends in December of the next year. Deskmage now sets
+  the end as well.
 - "Open files" opens the file manager without a model, and so does "open file explorer" on Windows.
 - In GNOME's Files 49 and later, files go by their names again: "Documents" and "notes.txt". That
   app now adds the words for a screen reader, as in "Documents. Folder", and steps and playbooks
@@ -78,6 +87,12 @@ and time in a calendar.
   icons on Ubuntu's desktop, and warnings that an app has folded away.
 - The installer works without `curl`, and "mute" without PulseAudio's tools. Ubuntu's desktop comes
   with neither.
+
+**Also**
+
+- The guide says how to update and remove Deskmage, and what it sends: nothing, unless you choose a
+  cloud model.
+- `deskmage demo | head` ends quietly. It looked like a crash before.
 
 ## [0.2.0] — 2026-12-25
 

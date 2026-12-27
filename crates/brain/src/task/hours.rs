@@ -29,7 +29,7 @@ impl Time {
     }
 
     /// So many minutes later, if that is on the same day.
-    fn later(self, minutes: u32) -> Option<Time> {
+    pub fn later(self, minutes: u32) -> Option<Time> {
         let all = self.hour * 60 + self.minute + minutes;
         (all < 24 * 60).then_some(Time {
             hour: all / 60,

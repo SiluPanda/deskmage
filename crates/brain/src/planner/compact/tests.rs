@@ -524,10 +524,15 @@ fn a_press_opens_documents_among_the_files_too() {
     assert_eq!(other["op"], "press");
 }
 
-/// The form for a new event in GNOME's Calendar 46, as Ubuntu 24.04 has it.
-/// `open`: the row "Starts", with the hour, the minute, and AM or PM if there
-/// is such a menu; `menu`: that is open.
-fn event_46(whole_day: bool, starts: &str, open: Option<[&str; 3]>, menu: bool) -> Arc<Snapshot> {
+/// The form for a new event in GNOME's Calendar 46, as Ubuntu 24.04 has it:
+/// what its rows "Starts" and "Ends" show. `open`: one of them, with the hour,
+/// the minute, and AM or PM if there is such a menu; `menu`: that is open.
+fn event_46(
+    whole_day: bool,
+    rows: [&str; 2],
+    open: Option<(&str, [&str; 3])>,
+    menu: bool,
+) -> Arc<Snapshot> {
     let mut e: Vec<(&str, String, Option<&str>, Option<u32>)> = Vec::new();
     let mut add = |role, label: &str, value, parent| {
         e.push((role, label.to_string(), value, parent));
@@ -540,11 +545,14 @@ fn event_46(whole_day: bool, starts: &str, open: Option<[&str; 3]>, menu: bool) 
     let day = add("row", "All Day", None, Some(0));
     let on = if whole_day { "1" } else { "0" };
     add("check_box", "All Day", Some(on), Some(day));
-    let row = add("row", "Starts", None, Some(0));
-    let head = add("row", "Starts", None, Some(row));
-    add("static_text", "Starts", None, Some(head));
-    add("static_text", starts, None, Some(head));
-    if let Some([hour, minute, half]) = open {
+    for (name, shows) in ["Starts", "Ends"].into_iter().zip(rows) {
+        let row = add("row", name, None, Some(0));
+        let head = add("row", name, None, Some(row));
+        add("static_text", name, None, Some(head));
+        add("static_text", shows, None, Some(head));
+        let Some((_, [hour, minute, half])) = open.filter(|(n, _)| *n == name) else {
+            continue;
+        };
         let boxes = add("row", ":", None, Some(row));
         add("text_field", "", Some("12/28/26"), Some(boxes));
         add("text_field", "", Some(hour), Some(boxes));
@@ -559,8 +567,6 @@ fn event_46(whole_day: bool, starts: &str, open: Option<[&str; 3]>, menu: bool) 
             }
         }
     }
-    let ends = add("row", "Ends", None, Some(0));
-    add("row", "Ends", None, Some(ends));
     add("button", "Save", None, Some(0));
     let e = e
         .into_iter()
@@ -621,43 +627,54 @@ fn told_steps(screen: &Snapshot, request: &str) -> Option<String> {
 /// the whole day.
 #[test]
 fn the_time_of_an_event_is_set_in_the_form_with_rows() {
-    let at_one = "put Lunch with Sam in my calendar on Friday at 1 pm";
+    let row = |i: usize, starts, hour, minute, half, menu| {
+        let name = ["Starts", "Ends"][i];
+        event_46(false, starts, Some((name, [hour, minute, half])), menu)
+    };
+    let closed = |rows| event_46(false, rows, None, false);
+    let (midnight, one) = (["Tomorrow, 12:00 am"; 2], ["Tomorrow, 01:00 am"; 2]);
+    let at_one = ["Tomorrow, 01:00 pm", "Tomorrow, 02:00 pm"];
+    let day = ["Tomorrow", "Tomorrow"];
+    let request = "put Lunch with Sam in my calendar on Friday at 1 pm";
     for (form, steps) in [
         (
-            event_46(true, "Tomorrow", None, false),
+            event_46(true, day, None, false),
             "press All Day; press Starts",
         ),
+        (closed(midnight), "press Starts"),
         (
-            event_46(false, "Tomorrow, 12:00 am", None, false),
-            "press Starts",
-        ),
-        (
-            event_46(false, "Tomorrow, 12:00 am", Some(["12", "00", "AM"]), false),
+            row(0, midnight, "12", "00", "AM", false),
             "set 12 = 1; press AM",
         ),
-        (
-            event_46(false, "Tomorrow, 01:00 am", Some(["01", "00", "AM"]), true),
-            "press PM",
-        ),
+        (row(0, one, "01", "00", "AM", true), "press PM"),
         // Closed again, as the model knows it.
         (
-            event_46(false, "Tomorrow, 01:00 pm", Some(["01", "00", "PM"]), false),
-            "press Starts",
+            row(0, at_one, "01", "00", "PM", false),
+            "press Starts; press Title",
         ),
-        (event_46(false, "Tomorrow, 01:00 pm", None, false), ""),
+        (closed(at_one), ""),
         // On a clock of 24 hours.
         (
-            event_46(false, "Tomorrow, 00:30", Some(["00", "30", ""]), false),
+            row(0, ["Tomorrow, 00:30"; 2], "00", "30", "", false),
             "set 12 = 13; set 14 = 0",
         ),
-        (event_46(false, "Tomorrow, 13:00", None, false), ""),
+        (closed(["Tomorrow, 13:00", "Tomorrow, 14:00"]), ""),
     ] {
-        assert_eq!(told_steps(&form, at_one).as_deref(), Some(steps));
+        assert_eq!(told_steps(&form, request).as_deref(), Some(steps));
     }
-    // With an end, that is next.
-    let until = "a meeting tomorrow from 1 to 2:30 pm";
-    let starts = event_46(false, "Tomorrow, 13:00", None, false);
-    assert_eq!(told_steps(&starts, until).as_deref(), Some("press Ends"));
+    // With an end, that is next. It is never before the start on its way.
+    let request = "a workshop on January 12 from 9 to 5";
+    let at_nine = |ends| ["Tomorrow, 09:00 am", ends];
+    let (ten, late) = (at_nine("Tomorrow, 10:00 am"), at_nine("Tomorrow, 10:00 pm"));
+    for (form, steps) in [
+        (closed(ten), "press Ends"),
+        (row(1, ten, "10", "00", "AM", false), "press AM"),
+        (row(1, ten, "10", "00", "AM", true), "press PM"),
+        (row(1, late, "10", "00", "PM", false), "set 16 = 5"),
+        (closed(at_nine("Tomorrow, 05:00 pm")), ""),
+    ] {
+        assert_eq!(told_steps(&form, request).as_deref(), Some(steps));
+    }
 }
 
 #[test]
@@ -685,6 +702,86 @@ fn the_time_of_an_event_is_set_in_the_form_with_fields() {
     );
     // It is not a form for a new event.
     assert_eq!(told_steps(&mail(), until), None);
+}
+
+/// GNOME's Calendar goes from December 28 to January 5 by way of December of
+/// the next year, and leaves the end of the event there. It ends one for a
+/// whole day on the day before, and starts it there as well.
+#[test]
+fn an_event_ends_on_the_day_it_starts() {
+    let (start, end) = ("Start Date 1/5/27", "End Date 1/5/27");
+    let until = "End Time 03:30 PM";
+    for (form, want) in [
+        (event_50(None), &[start, end, start][..]),
+        (event_50(Some(["02:00 PM", "03:00 PM"])), &[start, end]),
+        // It would become an hour long.
+        (
+            event_50(Some(["02:00 PM", "03:30 PM"])),
+            &[start, end, until],
+        ),
+    ] {
+        let start = form.elements.iter().find(|e| e.label == "Start Date");
+        let i = start.unwrap().token.index;
+        let reply = format!("set {i} \"Start Date\" = \"1/5/27\"\n");
+        let filled: Vec<_> = actions(&form, &reply)
+            .iter()
+            .map(|a| format!("{} {}", a["target"]["label"], a["value"]).replace('"', ""))
+            .collect();
+        assert_eq!(filled, want);
+    }
+    // The model reads of what it wrote.
+    for (form, save) in [(event_50(None), 7), (event_50(Some(["14:00", "15:30"])), 8)] {
+        let reply = format!(
+            "set 2 \"Title\" = \"Talk\"\nset 5 \"Start Date\" = \"1/5/27\"\n\
+             press {save} \"Save\"\n"
+        );
+        let done = parse_plan(&translated(&form, &reply)).unwrap();
+        let done = done.into_iter().map(|a| Did::Step {
+            action: Box::new(a),
+            failed: None,
+            idle: false,
+        });
+        let mut done: Vec<_> = done.collect();
+        assert_eq!(done.len(), 5);
+        event::hide_ends(&mut done);
+        let told: Vec<_> = done.iter().filter_map(did_line).collect();
+        let want = [
+            r#"set "Title" = "Talk""#,
+            r#"set "Start Date" = "1/5/27""#,
+            r#"press "Save""#,
+        ];
+        assert_eq!(told, want);
+    }
+    // One of several days is as the model wants it.
+    let form = event_50(None);
+    let several = form.elements.iter().map(|e| match e.label.as_str() {
+        "End Date" => Element {
+            value: Some("12/30/26".into()),
+            ..e.clone()
+        },
+        _ => e.clone(),
+    });
+    let form = screen("Calendar", several.collect());
+    let reply = "set 5 \"Start Date\" = \"12/29/26\"\n";
+    assert_eq!(actions(&form, reply).len(), 1);
+}
+
+/// GNOME's Calendar took "January 12" for a day in the year 12.
+#[test]
+fn a_day_in_words_is_put_in_the_digits_of_a_date_field() {
+    let dates = days::dates("a workshop on January 12", "Monday, December 28, 2026");
+    let mut t = Translator::new(Some(event_50(None)), &[]).on(dates);
+    let plan = t.push(
+        "set 2 \"Title\" = \"January 12\"\n\
+         set 5 \"Start Date\" = \"January 12\"\n",
+    );
+    let filled = parse_plan(&plan).unwrap().into_iter().map(|a| match a {
+        Action::SetValue { target, value } => format!("{} {value}", target.label.unwrap()),
+        a => panic!("{a:?}"),
+    });
+    let filled: Vec<_> = filled.collect();
+    let (start, end) = ("Start Date 1/12/27", "End Date 1/12/27");
+    assert_eq!(filled, ["Title January 12", start, end, start]);
 }
 
 /// The model took the 14 it saw for the 14 it meant, and Anna's birthday in

@@ -14,7 +14,7 @@
 use deskmage_core::action::Action;
 use deskmage_core::snapshot::{Element, Role};
 
-use super::{named, typed_into, upward};
+use super::{Did, named, typed_into, upward};
 use crate::task::hours::{Time, When, shown};
 
 /// What to do next so that the form for a new event is one for `when`.
@@ -24,6 +24,80 @@ pub fn steps(elements: &[Element], when: &When) -> Option<Vec<Action>> {
     // The form for an event that is there already has other words on top.
     form.one(&Role::StaticText, "New Event")?;
     form.rows(when).or_else(|| form.fields(when))
+}
+
+/// What to fill in as well when `a` sets the day on which an event starts, so
+/// that an event of one day stays one.
+///
+/// GNOME's Calendar moves the end along when the start comes after it, but not
+/// well (48 to 50, `gcal-event-schedule.c`):
+/// - It goes to a date in another year in two steps, first the year and then
+///   the month, and the end stays where the first one took it: an event on
+///   January 5 that is made in December ended in December of the next year.
+/// - One for a whole day then ends on the day before it starts. As soon as the
+///   cursor comes into the field for its end, the start moves there too, and
+///   has to be put right again.
+/// - One with a time is an hour long afterwards, however long it was.
+pub fn end_too(elements: &[Element], a: &Action) -> Vec<Action> {
+    let Action::SetValue { target, value } = a else {
+        return Vec::new();
+    };
+    let form = Form { elements };
+    let field = |name| form.one(&Role::TextField, name);
+    let (Some(start), Some(end)) = (field("Start Date"), field("End Date")) else {
+        return Vec::new();
+    };
+    if target.element != Some(start.token) || start.value != end.value {
+        return Vec::new();
+    }
+    let mut also = vec![set(end, value.clone())];
+    let time = |e: &Element| shown(e.value.as_deref()?);
+    match (field("Start Time"), field("End Time")) {
+        (Some(from), Some(to)) => {
+            let hour = time(from).and_then(|t| t.later(60));
+            if hour.is_none() || hour != time(to) {
+                also.extend(to.value.clone().map(|v| set(to, v)));
+            }
+        }
+        _ => also.push(set(start, value.clone())),
+    }
+    also
+}
+
+/// Takes what [`end_too`] added out of what was done. The model wrote none of
+/// it, and once it read of it, it began the event anew.
+pub fn hide_ends(did: &mut Vec<Did>) {
+    // The day an event was set to start on, and whether its end was, too.
+    let mut start: Option<(String, bool)> = None;
+    did.retain(|d| {
+        let set = match d {
+            Did::Step {
+                action,
+                failed: None,
+                ..
+            } => match &**action {
+                Action::SetValue { target, value } => target.label.as_deref().zip(Some(value)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some((field, value)) = set else {
+            start = None;
+            return true;
+        };
+        match (field, &mut start) {
+            ("End Date", Some((day, ended))) if day == value && !*ended => {
+                *ended = true;
+                false
+            }
+            ("Start Date", Some((day, true))) if day == value => false,
+            ("End Time", Some((_, true))) => false,
+            _ => {
+                start = (field == "Start Date").then(|| (value.clone(), false));
+                true
+            }
+        }
+    });
 }
 
 fn press(e: &Element) -> Action {
@@ -146,8 +220,14 @@ impl<'a> Form<'a> {
             };
         };
         if shown == Some(time) {
-            // It is closed again: the model knows it so.
-            return vec![press(head)];
+            // It is closed again, and the cursor is back in the title: the
+            // model knows the form so.
+            let title = self.one(&Role::TextField, "Title");
+            return [Some(head), title]
+                .into_iter()
+                .flatten()
+                .map(press)
+                .collect();
         }
         let half = self.inside(row).find(|e| {
             matches!(e.role, Role::Button | Role::ComboBox) && is_half(&e.label).is_some()
@@ -156,18 +236,26 @@ impl<'a> Form<'a> {
             Some(_) => (time.on_a_clock(), Some(time.hour >= 12)),
             None => (time.hour, None),
         };
+        let half = half
+            .filter(|menu| is_half(&menu.label) != wanted)
+            .map(|menu| {
+                let other = |e: &&Element| e.role == Role::Row && is_half(&e.label) == wanted;
+                press(self.inside(row).find(other).unwrap_or(menu))
+            });
+        // An end that comes before the start would move that: it is 10 PM on
+        // its way to 5 PM, and not 5 AM.
+        if row.label.trim() == "Ends"
+            && let Some(half) = half
+        {
+            return vec![half];
+        }
         let mut steps = Vec::new();
         for (e, n) in [(hour, hours), (minute, time.minute)] {
             if e.value.as_deref().and_then(|v| v.parse().ok()) != Some(n) {
                 steps.push(set(e, n.to_string()));
             }
         }
-        if let Some(menu) = half
-            && is_half(&menu.label) != wanted
-        {
-            let other = |e: &&Element| e.role == Role::Row && is_half(&e.label) == wanted;
-            steps.push(press(self.inside(row).find(other).unwrap_or(menu)));
-        }
+        steps.extend(half);
         steps
     }
 }

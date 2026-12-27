@@ -88,6 +88,17 @@ pub(crate) fn dates(request: &str, today: &str) -> Option<(Day, Vec<Day>)> {
     (!days.is_empty()).then_some((today, days))
 }
 
+/// The day that `text` names in words, as "January 12" and "Friday" do, in the
+/// digits of a field that shows today's date as `field`. GNOME's Calendar
+/// takes "January 12" for a January of the year 12.
+pub(crate) fn in_digits(text: &str, field: &str, today: Day) -> Option<String> {
+    let notation = Notation::of(field, today)?;
+    match all(text, today).as_slice() {
+        [one] => Some(notation.write(one.day)),
+        _ => None,
+    }
+}
+
 /// `request` with a date in place of "in a month": a small model finds no day
 /// in those words, whatever it is told beside them.
 pub fn dated(request: &str, today: &str) -> Option<String> {
@@ -700,6 +711,25 @@ mod tests {
             on("Wednesday, May 5, 2027", "05/05/2027"),
             "The 9th of May is Sunday, May 9, 2027."
         );
+    }
+
+    #[test]
+    fn a_day_in_words_is_written_in_the_digits_of_the_field() {
+        let today = Day::read(TODAY).unwrap();
+        for (text, field, digits) in [
+            ("January 12", "12/26/26", Some("1/12/27")),
+            ("12 January", "26.12.2026", Some("12.1.2027")),
+            ("Friday", "2026-12-26", Some("2027-1-1")),
+            // It is one already, or says all there is to say.
+            ("1/12/27", "12/26/26", None),
+            ("January 12, 2027", "12/26/26", None),
+            // No date is asked for.
+            ("January 12", "", None),
+            ("Party on Friday", "Title", None),
+        ] {
+            let told = in_digits(text, field, today);
+            assert_eq!(told.as_deref(), digits, "{text} in {field}");
+        }
     }
 
     #[test]

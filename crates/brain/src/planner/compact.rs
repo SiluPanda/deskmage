@@ -31,6 +31,7 @@
 //! `tests/data/compact.json` holds examples both sides are tested against.
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -49,7 +50,7 @@ use super::{
 };
 use crate::instant::{looks_like_url, to_url};
 use crate::task::days::{self, Day};
-use crate::task::hours::{self, When};
+use crate::task::hours::{self, Time, When};
 use crate::task::place_among_files;
 
 mod event;
@@ -1040,6 +1041,7 @@ impl Translator {
             Some(Ok(a)) if a.validate().is_ok() => {
                 self.steps += 1;
                 out.push_str(&json(&a));
+                out.extend(event::end_too(elements, &a).iter().map(json));
             }
             Some(Err(prose)) => out.push_str(&prose),
             _ => {
@@ -1107,13 +1109,21 @@ impl Translator {
             Step::Press(n) => Action::Press { target: target(&n) },
             Step::Double(n) => click(&n, MouseButton::Left, 2),
             Step::Menu(n) => click(&n, MouseButton::Right, 1),
-            Step::Set(n, value) => Action::SetValue {
-                target: match find(elements, &n).and_then(|e| field_in(elements, e)) {
-                    Some(f) => named(f),
-                    None => target(&n),
-                },
-                value,
-            },
+            Step::Set(n, value) => {
+                let e = find(elements, &n);
+                let field = e.and_then(|e| field_in(elements, e));
+                let shows = field.or(e).and_then(|f| f.value.as_deref());
+                let today = self.dates.as_ref().map(|(today, _)| *today);
+                let digits = shows.zip(today);
+                let digits = digits.and_then(|(shows, d)| days::in_digits(&value, shows, d));
+                Action::SetValue {
+                    target: match field {
+                        Some(f) => named(f),
+                        None => target(&n),
+                    },
+                    value: digits.unwrap_or(value),
+                }
+            }
             Step::Type(text) => Action::Type {
                 text,
                 clear_first: false,
@@ -1311,16 +1321,16 @@ pub struct CompactPlanner {
 
 /// The time of an event being set in a form ([`event`]).
 struct Timing {
-    /// For which request.
-    request: String,
-    turns: u32,
-    /// Which of the things that were done were for this: from one up to,
-    /// once it is set, another.
-    from: usize,
-    to: Option<usize>,
+    /// What is being set: when it starts, and ends.
+    time: (Time, Option<Time>),
+    /// Since which of the things that were done, and for how many turns.
+    /// `None`: it is set, or the form is gone.
+    now: Option<(usize, u32)>,
+    /// Which of the things that were done were for this.
+    ours: Vec<Range<usize>>,
 }
 
-/// So many turns may go into it.
+/// So many turns may go into one form.
 const MAX_TIMING: u32 = 12;
 
 /// How many turns a small model may take. Most are a single step: a folder
@@ -1342,26 +1352,29 @@ impl CompactPlanner {
     /// and nothing is said of these steps: the model was never shown any.
     fn timed(&self, view: &mut TaskView) -> Result<Option<When>, String> {
         let mut timing = lock(&self.timing);
-        if view.did.is_empty() || timing.as_ref().is_some_and(|t| t.request != view.request) {
-            *timing = None;
-        }
         let Some(when) = hours::when(&view.request) else {
+            *timing = None;
             return Ok(None);
         };
+        let time = (when.start, when.end);
+        if view.did.is_empty() || timing.as_ref().is_some_and(|t| t.time != time) {
+            *timing = None;
+        }
         let screen = view.screen.as_deref();
         let steps = screen.and_then(|s| event::steps(&s.elements, &when));
         if steps.is_none() && timing.is_none() {
             return Ok(None);
         }
-        let now = timing.get_or_insert_with(|| Timing {
-            request: view.request.clone(),
-            turns: 0,
-            from: view.did.len(),
-            to: None,
+        let t = timing.get_or_insert_with(|| Timing {
+            time,
+            now: None,
+            ours: Vec::new(),
         });
+        let done = view.did.len();
         if let Some(steps) = steps.filter(|s| !s.is_empty()) {
-            now.turns += 1;
-            if now.turns > MAX_TIMING {
+            let (_, turns) = t.now.get_or_insert((done, 0));
+            *turns += 1;
+            if *turns > MAX_TIMING {
                 let start = when.start;
                 return Err(format!(
                     "Question: This form does not take the time {start} from me. Please set it \
@@ -1370,9 +1383,15 @@ impl CompactPlanner {
             }
             return Err(steps.iter().map(json).collect());
         }
-        let to = *now.to.get_or_insert(view.did.len());
-        let ours = now.from.min(view.did.len())..to.min(view.did.len());
-        view.did.drain(ours);
+        if let Some((from, _)) = t.now.take() {
+            t.ours.push(from..done);
+        }
+        // What was done first is left out of a very long list.
+        if done < crate::task::MAX_DID {
+            for ours in t.ours.iter().rev() {
+                view.did.drain(ours.clone());
+            }
+        }
         view.request = when.rest.clone();
         Ok(Some(when))
     }
@@ -1461,6 +1480,7 @@ impl Planner for CompactPlanner {
                     },
                 ));
             }
+            event::hide_ends(&mut view.did);
             let ask = PlanRequest {
                 system: SYSTEM.into(),
                 turns: vec![Turn::user(user_text(&view, OS))],
