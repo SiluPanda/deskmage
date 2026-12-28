@@ -1,20 +1,21 @@
-// The overlay: a click-through layer over every screen (mode pill,
-// companion pointer, Guide-mode rings / labels / arrows, the Red-tier
-// spotlight), the review card, the menu-bar item and the floating command
-// bar.
+// The overlay: a click-through layer over every screen (companion pointer,
+// Guide-mode rings / labels / arrows, the Red-tier spotlight), and what
+// runs it with the pill (Pill.swift), the review card (ReviewCard.swift),
+// the command bar and the menu-bar item (CommandBar.swift). How they move
+// and look is in Motion.swift.
 //
 // * AppKit runs on the main thread: `od_overlay_run` is called from the
 //   process's main thread and does not return until `od_overlay_quit`.
 //   Commands arrive from any thread as JSON and are applied on the main
 //   queue.
-// * Animation is driven by a CADisplayLink asking for up to 120 Hz
-//   (ProMotion) and paused whenever nothing moves, so a static overlay
-//   costs no CPU. Every frame's interval and main-thread cost are recorded.
-// * The review card reports a decision only for a mouse-down and mouse-up
-//   that both lack deskmage's synthetic tag, on an armed card (armed a
-//   short dwell after it appears, so a click already in flight cannot
-//   approve it). The agent's own clicks can never approve its actions.
-//   A paused or stopped pill takes a click on the same terms: go on.
+// * The pointer is driven by a CADisplayLink asking for up to 120 Hz
+//   (ProMotion), as deskmage must know when it has arrived. The link is
+//   paused whenever the pointer rests, so a static overlay costs no CPU.
+//   Every frame's interval and main-thread cost are recorded. Everything
+//   else moves in the window server's render process.
+// * A layer over the whole screen makes macOS put every frame together
+//   anew, also those of a full-screen video. So it is there only while
+//   something is drawn on it.
 
 import AppKit
 import Carbon.HIToolbox
@@ -46,7 +47,7 @@ enum OverlayEvent: Int32 {
 
 private let sink = Locked<(cb: OverlayCallback?, ctx: UInt)>((nil, 0))
 
-private func notify(_ e: OverlayEvent, _ id: UInt64 = 0, _ text: String? = nil) {
+func notify(_ e: OverlayEvent, _ id: UInt64 = 0, _ text: String? = nil) {
     let (cb, ctx) = sink.with { ($0.cb, $0.ctx) }
     guard let cb else { return }
     let p = UnsafeMutableRawPointer(bitPattern: ctx)
@@ -81,15 +82,15 @@ struct OverlayStats {
     }
 }
 
-private let stats = Locked(OverlayStats())
+let stats = Locked(OverlayStats())
 /// Regions synthetic input must never click (the review card), CG space.
-private let guards = Locked<[CGRect]>([])
-/// The review card's Continue / Cancel buttons (CG space) and its window.
-/// The review card's buttons and window, in global CG coordinates.
-private let cardButtons = Locked<(rects: [CGRect], window: Int, frame: CGRect)>(([], 0, .zero))
+let guards = Locked<[CGRect]>([])
+/// The review card's buttons (Continue, Cancel) and window, in global CG
+/// coordinates.
+let cardButtons = Locked<(rects: [CGRect], window: Int, frame: CGRect)>(([], 0, .zero))
 /// The pill's window and where it is, in the same (tests click it).
-private let pillAt = Locked<(window: Int, frame: CGRect)>((0, .zero))
-private let statusPresent = Locked(false)
+let pillAt = Locked<(window: Int, frame: CGRect)>((0, .zero))
+let statusPresent = Locked(false)
 /// The main screen's canvas window (tests screenshot what was drawn).
 private let canvasWindow = Locked(0)
 /// Observers and handlers the overlay has registered and not yet removed.
@@ -103,11 +104,11 @@ private let registrations = Locked(0)
     NSScreen.screens.first?.frame.height ?? 0
 }
 
-@MainActor private func toAppKit(_ r: CGRect) -> NSRect {
+@MainActor func toAppKit(_ r: CGRect) -> NSRect {
     NSRect(x: r.minX, y: primaryHeight() - r.maxY, width: r.width, height: r.height)
 }
 
-@MainActor private func toCG(_ r: NSRect) -> CGRect {
+@MainActor func toCG(_ r: NSRect) -> CGRect {
     CGRect(x: r.minX, y: primaryHeight() - r.maxY, width: r.width, height: r.height)
 }
 
@@ -126,9 +127,7 @@ private func point(_ v: Any?) -> CGPoint? {
 }
 
 private let accent = NSColor(calibratedRed: 0.25, green: 0.55, blue: 1.0, alpha: 1)
-private let danger = NSColor(calibratedRed: 1.0, green: 0.42, blue: 0.2, alpha: 1)
-/// The panels' text is white: they stay dark when the system's look is light.
-@MainActor private let dark = NSAppearance(named: .darkAqua)
+let danger = NSColor(calibratedRed: 1.0, green: 0.42, blue: 0.2, alpha: 1)
 
 // MARK: - Canvas (one per screen)
 
@@ -165,7 +164,11 @@ private let danger = NSColor(calibratedRed: 1.0, green: 0.42, blue: 0.2, alpha: 
         root.frame = CGRect(origin: .zero, size: frame.size)
         host.addSublayer(root)
         window.contentView = view
-        window.orderFrontRegardless()
+    }
+
+    /// Something is drawn on it.
+    func show() {
+        if !window.isVisible { window.orderFrontRegardless() }
     }
 
     func contains(_ p: CGPoint) -> Bool { cgFrame.contains(p) }
@@ -187,7 +190,7 @@ private let danger = NSColor(calibratedRed: 1.0, green: 0.42, blue: 0.2, alpha: 
     var target = CGPoint.zero
     var animating = false
     var placed = false
-    weak var canvas: Canvas?
+    private(set) weak var canvas: Canvas?
 
     init() {
         let p = CGMutablePath()
@@ -209,7 +212,7 @@ private let danger = NSColor(calibratedRed: 1.0, green: 0.42, blue: 0.2, alpha: 
         layer.shadowOffset = CGSize(width: 0, height: 1)
         layer.bounds = CGRect(x: 0, y: 0, width: 14, height: 21)
         layer.anchorPoint = .zero
-        layer.isHidden = true
+        layer.opacity = 0
     }
 
     func move(to p: CGPoint, on canvas: Canvas) {
@@ -225,9 +228,54 @@ private let danger = NSColor(calibratedRed: 1.0, green: 0.42, blue: 0.2, alpha: 
             pos = CGPoint(x: p.x - 40, y: p.y - 40)
             vel = CGVector(dx: 0, dy: 0)
             placed = true
+            Motion.fade(layer, from: layer.presentation()?.opacity ?? 0, to: 1)
         }
-        layer.isHidden = false
+        canvas.show()
         animating = true
+    }
+
+    /// It has done its work.
+    func hide() {
+        guard placed else { return }
+        placed = false
+        animating = false
+        Motion.fade(layer, to: 0)
+    }
+
+    /// Off the canvases, which are being rebuilt.
+    func leaveCanvas() {
+        layer.removeFromSuperlayer()
+        canvas = nil
+        placed = false
+    }
+
+    /// A ring spreads from the tip: this is where it acts.
+    func ripple() {
+        guard placed, !Motion.reduced, let root = canvas?.root else { return }
+        let r: CGFloat = 17, time = 0.45
+        let ring = CAShapeLayer()
+        ring.path = CGPath(ellipseIn: CGRect(x: 0, y: 0, width: 2 * r, height: 2 * r), transform: nil)
+        ring.bounds = CGRect(x: 0, y: 0, width: 2 * r, height: 2 * r)
+        ring.position = layer.position
+        ring.fillColor = accent.withAlphaComponent(0.16).cgColor
+        ring.strokeColor = accent.cgColor
+        ring.lineWidth = 1.5
+        ring.opacity = 0
+        let grow = CABasicAnimation(keyPath: "transform.scale")
+        grow.fromValue = 0.15
+        grow.toValue = 1
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.9
+        fade.toValue = 0
+        let both = CAAnimationGroup()
+        both.animations = [grow, fade]
+        both.duration = time
+        both.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1, 0.3, 1)
+        ring.add(both, forKey: nil)
+        root.insertSublayer(ring, below: layer)
+        DispatchQueue.main.asyncAfter(deadline: .now() + time) {
+            MainActor.assumeIsolated { ring.removeFromSuperlayer() }
+        }
     }
 
     /// Advance a critically damped spring; true while still moving.
@@ -262,14 +310,14 @@ private let danger = NSColor(calibratedRed: 1.0, green: 0.42, blue: 0.2, alpha: 
 @MainActor final class Highlight {
     let container = CALayer()
     let ring = CAShapeLayer()
-    var bubble: CALayer?
-    var arrow: CAShapeLayer?
-    var progress = 0.0
-
     init(rect r: CGRect, label: String?, canvas: Canvas) {
         let local = canvas.local(r).insetBy(dx: -5, dy: -5)
-        container.frame = canvas.root.bounds
-        ring.path = CGPath(roundedRect: local, cornerWidth: 8, cornerHeight: 8, transform: nil)
+        let all = canvas.root.bounds
+        // It grows around its target.
+        container.bounds = all
+        container.anchorPoint = CGPoint(x: local.midX / all.width, y: local.midY / all.height)
+        container.position = CGPoint(x: local.midX, y: local.midY)
+        ring.path = CGPath(roundedRect: local, cornerWidth: 9, cornerHeight: 9, transform: nil)
         ring.fillColor = accent.withAlphaComponent(0.10).cgColor
         ring.strokeColor = accent.cgColor
         ring.lineWidth = 3
@@ -295,10 +343,10 @@ private let danger = NSColor(calibratedRed: 1.0, green: 0.42, blue: 0.2, alpha: 
             b.frame = CGRect(x: bx, y: by, width: bw, height: bh)
             b.backgroundColor = accent.cgColor
             b.cornerRadius = bh / 2
+            b.cornerCurve = .continuous
             text.frame = CGRect(x: 0, y: 5, width: bw, height: bh - 8)
             b.addSublayer(text)
             container.addSublayer(b)
-            bubble = b
             let a = CAShapeLayer()
             let from = CGPoint(x: b.frame.midX, y: above ? b.frame.maxY : b.frame.minY)
             let to = CGPoint(x: local.midX, y: above ? local.minY - 2 : local.maxY + 2)
@@ -318,643 +366,13 @@ private let danger = NSColor(calibratedRed: 1.0, green: 0.42, blue: 0.2, alpha: 
             a.fillColor = nil
             a.frame = container.bounds
             container.addSublayer(a)
-            arrow = a
         }
-        container.opacity = 0
+        canvas.show()
         canvas.root.addSublayer(container)
+        Motion.pop(container, from: 1.14)
     }
 
-    /// Pop-in; true while animating.
-    func advance(_ dt: Double) -> Bool {
-        guard progress < 1 else { return false }
-        progress = min(1, progress + dt / 0.16)
-        let e = 1 - pow(1 - progress, 3)
-        container.opacity = Float(e)
-        let s = 1.08 - 0.08 * e
-        let c = CGPoint(x: container.bounds.midX, y: container.bounds.midY)
-        var t = CATransform3DIdentity
-        t = CATransform3DTranslate(t, c.x, c.y, 0)
-        t = CATransform3DScale(t, s, s, 1)
-        t = CATransform3DTranslate(t, -c.x, -c.y, 0)
-        container.transform = t
-        return progress < 1
-    }
-
-    func remove() { container.removeFromSuperlayer() }
-}
-
-// MARK: - Review card
-
-final class KeyablePanel: NSPanel {
-    override var canBecomeKey: Bool { true }
-}
-
-@MainActor final class DecisionButton: NSView {
-    let decision: OverlayEvent
-    private var downValid = false
-    weak var card: ReviewCard?
-
-    init(title: String, decision: OverlayEvent, primary: Bool) {
-        self.decision = decision
-        super.init(frame: .zero)
-        wantsLayer = true
-        layer?.cornerRadius = 8
-        layer?.backgroundColor = (primary ? danger : NSColor(white: 1, alpha: 0.14)).cgColor
-        let label = NSTextField(labelWithString: title)
-        label.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
-        label.textColor = .white
-        label.alignment = .center
-        label.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(label)
-        NSLayoutConstraint.activate([
-            label.centerXAnchor.constraint(equalTo: centerXAnchor),
-            label.centerYAnchor.constraint(equalTo: centerYAnchor),
-        ])
-    }
-
-    required init?(coder: NSCoder) { fatalError("not used") }
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    /// The whole button is the target, never its label.
-    override func hitTest(_ p: NSPoint) -> NSView? { frame.contains(p) ? self : nil }
-
-    override func mouseDown(with e: NSEvent) {
-        downValid = card?.acceptsPhysical(e) ?? false
-    }
-
-    override func mouseUp(with e: NSEvent) {
-        let inside = bounds.contains(convert(e.locationInWindow, from: nil))
-        let valid = downValid && inside && (card?.acceptsPhysical(e) ?? false)
-        downValid = false
-        if valid { card?.decide(decision) }
-    }
-}
-
-@MainActor final class ReviewCard {
-    let panel: NSPanel
-    let title = NSTextField(wrappingLabelWithString: "")
-    let detail = NSTextField(wrappingLabelWithString: "")
-    let proceed = DecisionButton(title: "Continue", decision: .reviewContinue, primary: true)
-    let cancel = DecisionButton(title: "Cancel", decision: .reviewCancel, primary: false)
-    var requestId: UInt64?
-    var armed = false
-    private var generation = 0
-    var spotlight: CAShapeLayer?
-    /// What the shown card points at, to lay it out again when the screens
-    /// change.
-    private var target: CGRect?
-    static let size = NSSize(width: 380, height: 168)
-    static let dwell = 0.35
-
-    init() {
-        panel = NSPanel(
-            contentRect: NSRect(origin: .zero, size: Self.size),
-            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.isFloatingPanel = true
-        panel.becomesKeyOnlyIfNeeded = true
-        panel.hidesOnDeactivate = false
-        panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 3)
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.appearance = dark
-        let fx = NSVisualEffectView(frame: NSRect(origin: .zero, size: Self.size))
-        fx.material = .hudWindow
-        fx.blendingMode = .behindWindow
-        fx.state = .active
-        fx.wantsLayer = true
-        fx.layer?.cornerRadius = 14
-        fx.layer?.masksToBounds = true
-        fx.layer?.borderColor = danger.withAlphaComponent(0.8).cgColor
-        fx.layer?.borderWidth = 1.5
-        panel.contentView = fx
-        title.font = NSFont.systemFont(ofSize: 15, weight: .bold)
-        title.textColor = .white
-        title.isSelectable = false
-        title.maximumNumberOfLines = 2
-        title.cell?.truncatesLastVisibleLine = true
-        detail.font = NSFont.systemFont(ofSize: 12)
-        detail.textColor = NSColor(white: 1, alpha: 0.78)
-        detail.maximumNumberOfLines = 3
-        detail.cell?.truncatesLastVisibleLine = true
-        let w = Self.size.width
-        layoutText()
-        cancel.frame = NSRect(x: w - 18 - 2 * 104 - 10, y: 16, width: 104, height: 34)
-        proceed.frame = NSRect(x: w - 18 - 104, y: 16, width: 104, height: 34)
-        for v in [title, detail, cancel, proceed] as [NSView] { fx.addSubview(v) }
-        proceed.card = self
-        cancel.card = self
-    }
-
-    /// The title takes a second line when it needs one, and the text below
-    /// it moves down.
-    private func layoutText() {
-        let w = Self.size.width - 36, h = Self.size.height
-        let room = NSRect(x: 0, y: 0, width: w, height: 1000)
-        let long = (title.cell?.cellSize(forBounds: room).height ?? 0) > 24
-        title.frame = NSRect(x: 18, y: h - (long ? 53 : 42), width: w, height: long ? 40 : 22)
-        detail.frame = NSRect(x: 18, y: long ? 56 : 62, width: w, height: long ? 54 : 60)
-    }
-
-    func acceptsPhysical(_ e: NSEvent) -> Bool {
-        guard let cg = e.cgEvent else { return false }
-        if cg.getIntegerValueField(.eventSourceUserData) == odSyntheticTag {
-            stats.with { $0.rejected += 1 }
-            notify(.syntheticClickRejected, requestId ?? 0)
-            return false
-        }
-        return armed && requestId != nil
-    }
-
-    func decide(_ d: OverlayEvent) {
-        guard let id = requestId, armed else { return }
-        hide()
-        notify(d, id)
-    }
-
-    func show(id: UInt64, titleText: String, detailText: String, target: CGRect?, canvases: [Canvas]) {
-        hide()
-        generation += 1
-        requestId = id
-        armed = false
-        title.stringValue = titleText
-        detail.stringValue = detailText
-        layoutText()
-        self.target = target
-        place(canvases: canvases)
-        notify(.reviewShown, id)
-        armAfterDwell(id)
-    }
-
-    /// The screens changed and the canvases were rebuilt (the spotlight's
-    /// with them): lay a shown card out again on the new ones, its guard
-    /// and button rects included, and arm it again only after another
-    /// dwell, as it may have moved under the pointer.
-    func relayout(canvases: [Canvas]) {
-        guard let id = requestId else { return }
-        generation += 1
-        armed = false
-        spotlight?.removeFromSuperlayer()
-        spotlight = nil
-        place(canvases: canvases)
-        armAfterDwell(id)
-    }
-
-    private func armAfterDwell(_ id: UInt64) {
-        let gen = generation
-        // Arm after a dwell: a click already in flight when the card
-        // appears must not count as a decision about it.
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.dwell) { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, self.generation == gen, self.requestId == id else { return }
-                self.armed = true
-                notify(.reviewArmed, id)
-            }
-        }
-    }
-
-    /// Put the card (and the spotlight on its target) on `canvases`, and
-    /// publish where it is.
-    private func place(canvases: [Canvas]) {
-        let screen = canvases.first(where: { c in
-            target.map { c.contains(CGPoint(x: $0.midX, y: $0.midY)) } ?? false
-        }) ?? canvases.first
-        guard let canvas = screen else { return }
-        let s = Self.size
-        let bounds = canvas.cgFrame.insetBy(dx: 12, dy: 12)
-        var origin: CGPoint
-        if let t = target {
-            let below = t.maxY + 14 + s.height < bounds.maxY
-            origin = CGPoint(
-                x: min(max(bounds.minX, t.midX - s.width / 2), bounds.maxX - s.width),
-                y: below ? t.maxY + 14 : max(bounds.minY, t.minY - 14 - s.height))
-            let sp = CAShapeLayer()
-            let p = CGMutablePath()
-            p.addRect(canvas.root.bounds)
-            p.addRoundedRect(in: canvas.local(t).insetBy(dx: -6, dy: -6), cornerWidth: 8, cornerHeight: 8)
-            sp.path = p
-            sp.fillRule = .evenOdd
-            sp.fillColor = NSColor(white: 0, alpha: 0.28).cgColor
-            sp.strokeColor = nil
-            sp.frame = canvas.root.bounds
-            let ring = CAShapeLayer()
-            ring.path = CGPath(
-                roundedRect: canvas.local(t).insetBy(dx: -6, dy: -6), cornerWidth: 8, cornerHeight: 8,
-                transform: nil)
-            ring.fillColor = nil
-            ring.strokeColor = danger.cgColor
-            ring.lineWidth = 3
-            ring.frame = canvas.root.bounds
-            sp.addSublayer(ring)
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            canvas.root.addSublayer(sp)
-            CATransaction.commit()
-            spotlight = sp
-        } else {
-            origin = CGPoint(x: bounds.midX - s.width / 2, y: bounds.minY + 110)
-        }
-        let cgFrame = CGRect(origin: origin, size: s)
-        panel.setFrame(toAppKit(cgFrame), display: true)
-        panel.orderFrontRegardless()
-        guards.with { $0 = [cgFrame] }
-        let toCGButton = { (b: NSView) -> CGRect in
-            let inWindow = b.convert(b.bounds, to: nil)
-            return toCG(self.panel.convertToScreen(inWindow))
-        }
-        cardButtons.with { $0 = ([toCGButton(proceed), toCGButton(cancel)], panel.windowNumber, toCG(panel.frame)) }
-    }
-
-    func hide() {
-        generation += 1
-        requestId = nil
-        armed = false
-        target = nil
-        panel.orderOut(nil)
-        spotlight?.removeFromSuperlayer()
-        spotlight = nil
-        guards.with { $0 = [] }
-        cardButtons.with { $0 = ([], 0, .zero) }
-    }
-}
-
-// MARK: - Mode pill
-
-/// What the pill is drawn on. While deskmage is paused or stopped, a click
-/// on it means: go on.
-@MainActor final class PillView: NSView {
-    /// Since when it takes clicks: one already on its way when it appears
-    /// does not count.
-    var takesClicks: CFTimeInterval?
-    private var downValid = false
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    /// All of it is the target, never its label.
-    override func hitTest(_ p: NSPoint) -> NSView? { frame.contains(p) ? self : nil }
-
-    private func acceptsPhysical(_ e: NSEvent) -> Bool {
-        guard let since = takesClicks, CACurrentMediaTime() - since >= ReviewCard.dwell, let cg = e.cgEvent
-        else { return false }
-        return cg.getIntegerValueField(.eventSourceUserData) != odSyntheticTag
-    }
-
-    override func mouseDown(with e: NSEvent) { downValid = acceptsPhysical(e) }
-
-    override func mouseUp(with e: NSEvent) {
-        let inside = bounds.contains(convert(e.locationInWindow, from: nil))
-        let valid = downValid && inside && acceptsPhysical(e)
-        downValid = false
-        if valid { notify(.menuResume) }
-    }
-}
-
-@MainActor final class Pill {
-    let panel: NSPanel
-    private let view: PillView
-    let dot = CALayer()
-    let label = NSTextField(wrappingLabelWithString: "")
-    let background = CALayer()
-    /// Counts what was shown: a message leaves only if nothing replaced it.
-    private var shown = 0
-    static let maxWidth: CGFloat = 520
-    /// A longer text ends in "…" there.
-    static let maxLines = 4
-    /// What the dot and the margins take of the width.
-    private static let around: CGFloat = 46
-
-    init() {
-        panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 200, height: 32),
-            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.ignoresMouseEvents = true
-        panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 2)
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        let v = PillView(frame: panel.contentRect(forFrameRect: panel.frame))
-        view = v
-        v.wantsLayer = true
-        background.backgroundColor = NSColor(white: 0.08, alpha: 0.86).cgColor
-        background.cornerRadius = 16
-        v.layer?.addSublayer(background)
-        dot.cornerRadius = 5
-        v.layer?.addSublayer(dot)
-        label.font = NSFont.systemFont(ofSize: 13, weight: .medium)
-        label.textColor = .white
-        label.isSelectable = false
-        label.maximumNumberOfLines = Self.maxLines
-        label.cell?.truncatesLastVisibleLine = true
-        v.addSubview(label)
-        panel.contentView = v
-    }
-
-    /// How long a message stays: time to notice it and to read it.
-    static func readingTime(_ text: String) -> TimeInterval {
-        min(30, 5 + 0.07 * Double(text.count))
-    }
-
-    static func color(_ mode: String) -> NSColor {
-        switch mode {
-        case "listening": return .systemBlue
-        case "thinking": return .systemPurple
-        case "guide": return .systemTeal
-        case "act": return .systemGreen
-        case "review": return danger
-        case "paused": return .systemYellow
-        case "stopped": return .systemRed
-        default: return .systemGray
-        }
-    }
-
-    /// Show `text`, or the mode's name. When idle, a text is a message (an
-    /// answer, what went wrong): it leaves once there was time to read it.
-    /// Everything else stays until the next.
-    func show(mode: String, text: String) {
-        shown += 1
-        let waits = mode == "paused" || mode == "stopped"
-        panel.ignoresMouseEvents = !waits
-        view.takesClicks = waits ? view.takesClicks ?? CACurrentMediaTime() : nil
-        pillAt.with { $0 = (0, .zero) }
-        if mode == "idle" && text.isEmpty {
-            panel.orderOut(nil)
-            return
-        }
-        guard let screen = NSScreen.screens.first else { return }
-        let size = lay(mode: mode, text: text.isEmpty ? mode.capitalized : text)
-        let top = screen.visibleFrame.maxY - 8
-        panel.setFrame(
-            NSRect(
-                x: screen.frame.midX - size.width / 2, y: top - size.height, width: size.width,
-                height: size.height), display: false)
-        panel.orderFrontRegardless()
-        pillAt.with { $0 = (panel.windowNumber, toCG(panel.frame)) }
-        if mode == "idle" { leave(shown, after: Self.readingTime(text)) }
-    }
-
-    /// Take the message `this` away after `time`. What macOS asks in a box
-    /// of its own ("… is requesting to bypass the system private window
-    /// picker") is read first, so the time starts anew when that is gone.
-    private func leave(_ this: Int, after time: TimeInterval, asked: Bool = false) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + (asked ? 1 : time)) { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, self.shown == this else { return }
-                if Self.macOSAsks() {
-                    self.leave(this, after: time, asked: true)
-                } else if asked {
-                    self.leave(this, after: time)
-                } else {
-                    self.panel.orderOut(nil)
-                }
-            }
-        }
-    }
-
-    private static func macOSAsks() -> Bool {
-        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-        return (windows as? [[String: Any]] ?? []).contains {
-            $0[kCGWindowOwnerName as String] as? String == "UserNotificationCenter"
-        }
-    }
-
-    /// Lay out the pill's contents; the size they need.
-    func lay(mode: String, text: String) -> NSSize {
-        label.stringValue = text
-        let room = Self.maxWidth - Self.around
-        let fit = label.sizeThatFits(NSSize(width: room, height: .greatestFiniteMagnitude))
-        let tw = ceil(min(fit.width, room)), th = ceil(fit.height)
-        let w = tw + Self.around, h = max(32, th + 14)
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        background.frame = CGRect(x: 0, y: 0, width: w, height: h)
-        // Beside the first line.
-        dot.frame = CGRect(x: 14, y: h - 21, width: 10, height: 10)
-        dot.backgroundColor = Pill.color(mode).cgColor
-        CATransaction.commit()
-        label.frame = NSRect(x: 32, y: (h - th) / 2, width: tw, height: th)
-        return NSSize(width: w, height: h)
-    }
-}
-
-// MARK: - Command bar
-
-@MainActor final class CommandBar: NSObject, NSTextFieldDelegate {
-    let panel: KeyablePanel
-    let field = NSTextField()
-    private let microphone = NSImageView()
-    private let hearing = Hearing()
-    /// What is typed or said answers a question.
-    private var answering = false
-
-    override init() {
-        let size = NSSize(width: 580, height: 54)
-        panel = KeyablePanel(
-            contentRect: NSRect(origin: .zero, size: size),
-            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        super.init()
-        panel.isFloatingPanel = true
-        panel.hidesOnDeactivate = false
-        panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 2)
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.appearance = dark
-        let fx = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
-        fx.material = .hudWindow
-        fx.state = .active
-        fx.wantsLayer = true
-        fx.layer?.cornerRadius = 14
-        fx.layer?.masksToBounds = true
-        field.frame = NSRect(x: 18, y: 13, width: size.width - 36, height: 28)
-        field.isBordered = false
-        field.drawsBackground = false
-        field.focusRingType = .none
-        field.font = NSFont.systemFont(ofSize: 20)
-        field.textColor = .white
-        field.delegate = self
-        fx.addSubview(field)
-        microphone.frame = NSRect(x: size.width - 40, y: 15, width: 24, height: 24)
-        microphone.image = NSImage(systemSymbolName: "mic.fill", accessibilityDescription: "Listening")
-        microphone.contentTintColor = .systemRed
-        microphone.isHidden = true
-        fx.addSubview(microphone)
-        panel.contentView = fx
-        invite()
-        Hearing.prepare()
-    }
-
-    var isShown: Bool { panel.isVisible }
-
-    /// Whether what is typed or said answers a question.
-    func setAnswering(_ yes: Bool) {
-        answering = yes
-        invite()
-    }
-
-    /// What the empty field says.
-    private func invite() {
-        hint(answering ? "Your answer, typed or spoken…" : "Type, or hold ⌃⌥Space and speak…")
-    }
-
-    /// The shortcut is still held: listen until it is let go.
-    func listen() {
-        guard isShown, !hearing.isListening else { return }
-        let missing = hearing.start { [weak self] news in self?.heard(news) }
-        field.stringValue = ""
-        if let missing { tell(missing) } else { hint("Listening…") }
-        microphone.isHidden = missing != nil
-    }
-
-    /// The shortcut was let go: what was said counts as typed.
-    func letGo() {
-        guard hearing.isListening else { return }
-        microphone.isHidden = true
-        hint("One moment…")
-        hearing.finish()
-    }
-
-    private func heard(_ news: Hearing.News) {
-        switch news {
-        case .words(let text): field.stringValue = text
-        case .slow(let why): hint(why)
-        case .end(let text):
-            field.stringValue = text
-            submit()
-        case .nothing(let why):
-            microphone.isHidden = true
-            tell(why)
-        }
-    }
-
-    /// What the empty field is for.
-    private func hint(_ text: String) { fill(text, .placeholderTextColor) }
-
-    /// What the user should read.
-    func tell(_ text: String) { fill(text, NSColor(white: 1, alpha: 0.85)) }
-
-    /// Show `text` while the field is empty, in letters that let all of it
-    /// fit.
-    private func fill(_ text: String, _ color: NSColor) {
-        let most: CGFloat = 20
-        var size = most
-        let width = field.frame.width - 24
-        while size > 12,
-            (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: size)]).width > width
-        {
-            size -= 1
-        }
-        field.placeholderAttributedString = NSAttributedString(
-            string: text,
-            attributes: [
-                .font: NSFont.systemFont(ofSize: size), .foregroundColor: color,
-                .baselineOffset: (size - most) / 2,
-            ])
-    }
-
-    private func submit() {
-        let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !text.isEmpty { notify(.command, 0, text) }
-        hide()
-    }
-
-    func show() {
-        guard let screen = NSScreen.screens.first else { return }
-        let s = panel.frame.size
-        panel.setFrameOrigin(NSPoint(x: screen.frame.midX - s.width / 2, y: screen.visibleFrame.maxY - 180))
-        panel.makeKeyAndOrderFront(nil)
-        panel.makeFirstResponder(field)
-        Hearing.prepare()
-        notify(.commandBarShown)
-    }
-
-    func hide() {
-        guard panel.isVisible else { return }
-        hearing.cancel()
-        microphone.isHidden = true
-        invite()
-        field.stringValue = ""
-        panel.orderOut(nil)
-        notify(.commandBarHidden)
-    }
-
-    /// The user types: that counts, and not what they said before, whose
-    /// words may still come.
-    func controlTextDidChange(_ note: Notification) {
-        hearing.cancel()
-        microphone.isHidden = true
-        invite()
-    }
-
-    func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
-        if sel == #selector(NSResponder.insertNewline(_:)) {
-            submit()
-            return true
-        }
-        if sel == #selector(NSResponder.cancelOperation(_:)) {
-            hide()
-            return true
-        }
-        return false
-    }
-}
-
-// MARK: - Menu-bar item
-
-@MainActor final class StatusMenu: NSObject {
-    let item: NSStatusItem
-    let menu = NSMenu()
-    private let pauseItem = NSMenuItem(title: "Pause", action: nil, keyEquivalent: "")
-    private var paused = false
-    weak var bar: CommandBar?
-
-    init(bar: CommandBar) {
-        self.bar = bar
-        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        super.init()
-        if let b = item.button {
-            b.image = NSImage(systemSymbolName: "wand.and.stars", accessibilityDescription: "Deskmage")
-        }
-        let open = NSMenuItem(title: "Command Bar", action: #selector(openBar), keyEquivalent: " ")
-        open.keyEquivalentModifierMask = [.control, .option]
-        let stop = NSMenuItem(title: "Stop Now", action: #selector(stopNow), keyEquivalent: "")
-        let quit = NSMenuItem(title: "Quit Deskmage", action: #selector(quitApp), keyEquivalent: "q")
-        pauseItem.action = #selector(togglePause)
-        for i in [open, pauseItem, stop] { i.target = self; menu.addItem(i) }
-        menu.addItem(.separator())
-        quit.target = self
-        menu.addItem(quit)
-        item.menu = menu
-        statusPresent.with { $0 = true }
-    }
-
-    @objc func openBar() { bar?.show() }
-
-    @objc func togglePause() {
-        setPaused(!paused)
-        notify(paused ? .menuPause : .menuResume)
-    }
-
-    /// Show the state the engine is in: after a stop, a panic or a mouse
-    /// yield, the item offers Resume.
-    func setPaused(_ p: Bool) {
-        paused = p
-        pauseItem.title = p ? "Resume" : "Pause"
-    }
-
-    @objc func stopNow() {
-        setPaused(true)
-        notify(.menuStop)
-    }
-    @objc func quitApp() { notify(.menuQuit) }
-
-    func remove() {
-        NSStatusBar.system.removeStatusItem(item)
-        statusPresent.with { $0 = false }
-    }
+    func remove() { Motion.drop(container) }
 }
 
 // MARK: - The overlay
@@ -976,6 +394,8 @@ final class KeyablePanel: NSPanel {
     private static let hold: TimeInterval = 0.25
     /// How often the shortcut went down or up.
     private var shortcuts = 0
+    /// Counts what might have left a canvas empty.
+    private var tidying = 0
     /// Letting go of the shortcut closes the bar.
     private var closes = false
     private var hotKey: EventHotKeyRef?
@@ -995,6 +415,8 @@ final class KeyablePanel: NSPanel {
             MainActor.assumeIsolated { Overlay.shared?.buildCanvases() }
         }
         registrations.with { $0 += 1 }
+        review.left = { Overlay.shared?.tidy() }
+        bar.sent = { text, from in Overlay.shared?.sent(text, from) }
         if flags & 1 != 0 { status = StatusMenu(bar: bar) }
         if flags & 2 != 0 {
             registerHotKey()
@@ -1013,8 +435,7 @@ final class KeyablePanel: NSPanel {
     func buildCanvases() {
         for c in canvases { c.close() }
         canvases = NSScreen.screens.map { Canvas(screen: $0) }
-        cursor.layer.removeFromSuperlayer()
-        cursor.placed = false
+        cursor.leaveCanvas()
         for h in highlights.values { h.remove() }
         highlights.removeAll()
         guard let first = canvases.first else { return }
@@ -1027,6 +448,29 @@ final class KeyablePanel: NSPanel {
         link = l
         stats.with { $0.maxRequestedHz = 120 }
         review.relayout(canvases: canvases)
+    }
+
+    /// Take away the canvases once nothing is drawn on them, and what went
+    /// has faded.
+    func tidy() {
+        tidying += 1
+        let this = tidying
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            MainActor.assumeIsolated {
+                guard let o = Overlay.shared, o.tidying == this, !o.cursor.placed, o.highlights.isEmpty,
+                    !o.review.usesCanvas
+                else { return }
+                for c in o.canvases { c.close() }
+            }
+        }
+    }
+
+    /// A command was sent from the bar at `from`: the pill grows out of it
+    /// and says what was asked, until deskmage says what it does.
+    func sent(_ text: String, _ from: NSRect) {
+        let most = 60
+        let line = text.split(whereSeparator: \.isNewline).joined(separator: " ")
+        pill.show(mode: "thinking", text: line.count > most ? line.prefix(most) + "…" : line, from: from, most: 20)
     }
 
     func canvas(for p: CGPoint) -> Canvas? {
@@ -1047,13 +491,15 @@ final class KeyablePanel: NSPanel {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         let wasMoving = cursor.animating
-        var busy = cursor.advance(dt)
-        for h in highlights.values where h.advance(dt) { busy = true }
+        let busy = cursor.advance(dt)
         CATransaction.commit()
         let work = (CACurrentMediaTime() - t0) * 1000
         let frameMs = (link.targetTimestamp - link.timestamp) * 1000
         stats.with { $0.record(interval: interval, work: work, frameMs: frameMs) }
-        if wasMoving && !cursor.animating { notify(.cursorSettled) }
+        if wasMoving && !cursor.animating {
+            cursor.ripple()
+            notify(.cursorSettled)
+        }
         if !busy {
             link.isPaused = true
             lastStamp = 0
@@ -1070,23 +516,19 @@ final class KeyablePanel: NSPanel {
                 cursor.move(to: p, on: c)
                 wake()
             } else {
-                cursor.layer.isHidden = true
-                cursor.animating = false
-                cursor.placed = false
+                cursor.hide()
+                tidy()
             }
         case "highlight":
             guard let id = (cmd["id"] as? NSNumber)?.uint32Value, let r = rect(cmd["rect"]),
                 let c = canvas(for: CGPoint(x: r.midX, y: r.midY))
             else { return }
             highlights[id]?.remove()
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            highlights[id] = Highlight(rect: r, label: cmd["label"] as? String, canvas: c)
-            CATransaction.commit()
-            wake()
+            Motion.still { highlights[id] = Highlight(rect: r, label: cmd["label"] as? String, canvas: c) }
         case "clear_highlights":
             for h in highlights.values { h.remove() }
             highlights.removeAll()
+            tidy()
         case "review":
             if let card = cmd["card"] as? [String: Any],
                 let id = (card["request_id"] as? NSNumber)?.uint64Value
@@ -1155,9 +597,9 @@ final class KeyablePanel: NSPanel {
     func teardown() {
         link?.invalidate()
         link = nil
-        review.hide()
-        bar.hide()
-        pill.panel.orderOut(nil)
+        review.close()
+        bar.close()
+        pill.close()
         status?.remove()
         if let screenObserver {
             NotificationCenter.default.removeObserver(screenObserver)
