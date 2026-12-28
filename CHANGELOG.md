@@ -2,6 +2,33 @@
 
 All notable changes to `deskmage` are documented in this file.
 
+## [Unreleased]
+
+### Changed
+
+- **On a Mac, everything Deskmage shows moves as one.** The pill grows out of
+  the command bar when you send a request, says at once what you asked, and
+  becomes as wide as its text needs. Its words roll into each other. The bar,
+  the approval card and the rings come and go softly instead of at once. A
+  movement that is interrupted goes on from where it is.
+- **The command bar and the approval card are made of glass** (Liquid Glass
+  on macOS 26 and later, the system's own material before) and follow the
+  light or dark look. The bar is on the screen that you work on.
+- The approval card's buttons answer the mouse, and look dimmed until a click
+  counts.
+- The pointer fades in and out, and a small ring spreads where it stops.
+- With "Reduce motion" on, things only fade. With "Reduce transparency" on,
+  nothing shines through.
+
+### Improved
+
+- **The program is a third smaller** (12.5 instead of 19.5 MB on a Mac) and
+  starts as fast as before.
+- The clear layer over the whole screen is there only while something is
+  drawn on it, and not all the time.
+- While Deskmage works, the pill takes no click at all: what you click there
+  goes to the window beneath.
+
 ## [0.2.1] — 2026-12-27
 
 **If you use 0.2.0, please update.** A model could save a longer document without most of its text,

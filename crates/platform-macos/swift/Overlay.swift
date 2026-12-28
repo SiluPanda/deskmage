@@ -13,9 +13,9 @@
 //   paused whenever the pointer rests, so a static overlay costs no CPU.
 //   Every frame's interval and main-thread cost are recorded. Everything
 //   else moves in the window server's render process.
-// * A layer over the whole screen makes macOS put every frame together
-//   anew, also those of a full-screen video. So it is there only while
-//   something is drawn on it.
+// * A layer over the whole screen is one more that macOS has to put
+//   together for every frame below it. So it is there only while something
+//   is drawn on it.
 
 import AppKit
 import Carbon.HIToolbox
