@@ -346,6 +346,27 @@ fn the_way_leads_to_the_folder_that_a_new_one_goes_into() {
     );
     explorer.apps[0].1.window_title = Some("Documents - File Explorer".into());
     assert_eq!(way_there(trip, &[], Some(&explorer)), None);
+    // Dolphin has rows among the files and in the sidebar.
+    let items = [
+        (Role::Other("list".into()), "anna"),
+        (Role::Row, "Documents"),
+        (Role::Other("list".into()), ""),
+        (Role::Row, "Documents"),
+    ];
+    let mut dolphin = finder("Home — Dolphin", &items);
+    dolphin.apps[0].1.bundle_id = Some("dolphin".into());
+    dolphin.elements[1].parent = Some(0);
+    dolphin.elements[3].parent = Some(2);
+    let twice = Some("Double-click “Documents”.".to_string());
+    assert_eq!(way_there(trip, &[], Some(&dolphin)), twice);
+    let places = |s: &Snapshot| s.elements.iter().map(|e| place_among_files(s, e)).collect();
+    let among: Vec<bool> = places(&dolphin);
+    assert_eq!(among, [false, true, false, false]);
+    dolphin.elements.remove(1);
+    dolphin.elements[2].parent = Some(1);
+    assert_eq!(way_there(trip, &[], Some(&dolphin)), to("Documents"));
+    dolphin.apps[0].1.window_title = Some("Documents — Dolphin".into());
+    assert_eq!(way_there(trip, &[], Some(&dolphin)), None);
     // Nothing leads there, or this is another app.
     let bare = finder("anna", &rows[..2]);
     assert_eq!(way_there(trip, &[], Some(&bare)), None);

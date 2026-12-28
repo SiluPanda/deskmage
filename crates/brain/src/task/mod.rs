@@ -2165,11 +2165,12 @@ fn way_there(request: &str, did: &[Did], screen: Option<&Snapshot>) -> Option<St
         return None;
     }
     let place = new_folder_in(request)?;
-    // Also "Documents - File Explorer" and "Documents (pinned)".
+    // Also "Documents - File Explorer", "Documents — Dolphin" and "Documents
+    // (pinned)".
     let is = |name: &str| {
         let (n, rest) = name.split_at_checked(place.len()).unwrap_or_default();
         n.eq_ignore_ascii_case(place)
-            && (rest.is_empty() || rest.starts_with(" - ") || rest.starts_with(" ("))
+            && (rest.is_empty() || [" - ", " — ", " ("].iter().any(|s| rest.starts_with(s)))
     };
     let been = |d: &Did| match d {
         Did::Step { action, failed, .. } => {
@@ -2193,7 +2194,7 @@ fn way_there(request: &str, did: &[Did], screen: Option<&Snapshot>) -> Option<St
         };
         leads && e.enabled && is(&e.label)
     })?;
-    let how = if among_files(way) {
+    let how = if among_files(screen, way) {
         "Double-click"
     } else {
         "Press"
@@ -2203,10 +2204,21 @@ fn way_there(request: &str, did: &[Did], screen: Option<&Snapshot>) -> Option<St
 
 /// Whether `e` is one of the files and folders in the middle of a file
 /// manager. One press selects it. In the sidebar, one press opens.
-fn among_files(e: &Element) -> bool {
+fn among_files(screen: &Snapshot, e: &Element) -> bool {
     match &e.role {
         Role::Cell => true,
         Role::Other(r) => r == "list_item",
+        // Dolphin has rows in both. The list of the files is called what the
+        // folder is, and the one in the sidebar has no name.
+        Role::Row => {
+            let app = screen
+                .apps
+                .first()
+                .and_then(|(_, app)| app.bundle_id.as_deref());
+            let list = e.parent.and_then(|p| screen.get(p));
+            app.is_some_and(|b| ["dolphin", "org.kde.dolphin"].contains(&b))
+                && list.is_some_and(|l| !l.label.trim().is_empty())
+        }
         _ => false,
     }
 }
@@ -2217,7 +2229,7 @@ fn among_files(e: &Element) -> bool {
 pub(crate) fn place_among_files(screen: &Snapshot, e: &Element) -> bool {
     let front = screen.apps.first();
     front.is_some_and(|(_, app)| is_file_manager(app))
-        && among_files(e)
+        && among_files(screen, e)
         && PLACES
             .iter()
             .any(|p| p.eq_ignore_ascii_case(e.label.trim()))
