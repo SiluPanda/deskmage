@@ -20,6 +20,7 @@
   --gap: clamp(20px, 2.2vw, 32px);
   --line: 4px;
   --ease: cubic-bezier(.22, .7, .2, 1);
+  --day: block; --night: none; /* which of two pictures shows */
   color-scheme: light;
 }
 
@@ -27,6 +28,7 @@
   :root:not([data-theme="light"]) {
     --paper: #0a0e18; --sheet: #131926; --ink: #e8edf6; --soft: #9ba5b8; --rule: rgba(232, 237, 246, .2);
     --wall: #e8edf6; --plate: #0a0e18; --sapphire: #2f6fed; --green: #58b978; --red: #f4623f;
+    --day: none; --night: block;
     color-scheme: dark;
   }
 }
@@ -34,6 +36,7 @@
 :root[data-theme="dark"] {
   --paper: #0a0e18; --sheet: #131926; --ink: #e8edf6; --soft: #9ba5b8; --rule: rgba(232, 237, 246, .2);
   --wall: #e8edf6; --plate: #0a0e18; --sapphire: #2f6fed; --green: #58b978; --red: #f4623f;
+  --day: none; --night: block;
   color-scheme: dark;
 }
 
@@ -138,6 +141,14 @@ html:not(.js) :is(#theme-toggle, .maze-note, [data-copy]) { display: none; }
 .film figcaption { grid-column: 1 / 4; align-self: start; font-size: .94rem; color: var(--soft); }
 .film figcaption p:first-child { margin-bottom: 12px; color: var(--ink); font: 400 1.55rem/1.2 var(--serif); letter-spacing: -.01em; }
 
+/* A Mac's screen, light or dark like the page */
+.shot img { width: 100%; height: auto; background: var(--sheet); outline: 1px solid var(--rule); }
+.day { display: var(--day); }
+.night { display: var(--night); }
+.shot figcaption { margin-top: 12px; font-size: .94rem; color: var(--soft); }
+.rows .shot { padding-top: 14px; }
+.broad { grid-column: 1 / 13; margin-top: clamp(48px, 6vw, 88px); }
+
 /* Sections: the heading stays while its content passes */
 .band {
   display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 0 var(--gap);
@@ -147,6 +158,8 @@ html:not(.js) :is(#theme-toggle, .maze-note, [data-copy]) { display: none; }
 .band { position: relative; border-top: 0; --at: calc((100% + var(--gap)) * 5 / 12); }
 .band::before { content: ""; position: absolute; inset: 0 0 auto; height: 1px; background: linear-gradient(90deg, var(--rule) calc(var(--at) - 18px), transparent 0 calc(var(--at) + 22px), var(--rule) 0); }
 .band::after { content: ""; position: absolute; top: -32px; left: var(--at); width: var(--line); height: 64px; background: var(--sapphire); transform-origin: top; }
+/* Where more follows below, the heading stays only beside its own content */
+.pair { grid-column: 1 / 13; display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 0 var(--gap); }
 .head { grid-column: 1 / 5; align-self: start; }
 .head p { margin-top: 20px; color: var(--soft); max-width: 34em; }
 .head code { color: var(--ink); }
@@ -265,6 +278,7 @@ footer p, footer a { padding: 4px 0; }
   .nav nav { flex-wrap: wrap; justify-content: space-between; gap: 0 12px; font-size: .86rem; }
   .nav nav a { white-space: nowrap; }
   .rows > div { grid-template-columns: 1fr; gap: 8px; }
+  .broad img { aspect-ratio: 4 / 5; object-fit: cover; object-position: 88% 50%; } /* the card, large enough to read */
   .facts { grid-template-columns: 1fr; }
   .facts > * { grid-column: 1; }
   .facts { --c: 13px; }

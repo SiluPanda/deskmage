@@ -88,6 +88,15 @@ have turned them on. Then press ⌃⌥Space anywhere and type what you want, or 
 say it: your Mac turns it into text by itself, and no audio leaves it. When a request needs a
 model, Deskmage offers to download ours (3.4 GB).
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/mac-card-dark.webp" />
+    <img src="docs/assets/mac-card-light.webp" alt="“Empty the trash” on a Mac: a ring marks the Empty button in the Finder, and a card asks before it is clicked" width="800" />
+  </picture>
+  <br />
+  <sub>“Empty the trash”, on macOS 26. A ring shows what would be clicked, and nothing happens until you say so.</sub>
+</p>
+
 **On any system,** ask in the terminal:
 
 ```sh

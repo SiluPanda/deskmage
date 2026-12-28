@@ -115,6 +115,11 @@
           <h3>Ask in the terminal</h3>
           <p>On any system: <code>deskmage task "add Anna Silva to my contacts, her number is 555 0142"</code></p>
         </div>
+        <figure class="shot">
+          <img class="day" src="assets/mac-bar-light.webp" loading="lazy" width="1520" height="560" alt="Deskmage's command bar on a Mac, with a request typed into it" />
+          <img class="night" src="assets/mac-bar-dark.webp" loading="lazy" width="1520" height="560" alt="Deskmage's command bar on a Mac, with a request typed into it" />
+          <figcaption>The command bar on macOS 26</figcaption>
+        </figure>
       </div>
     </section>
 
@@ -176,27 +181,34 @@
     </section>
 
     <section id="safety" class="band">
-      <div class="head">
-        <h2>Safety is code, not a prompt</h2>
-        <p>
-          An agent that can click can also click the wrong thing. So every step is sorted before it
-          runs, by rules in Rust and not by instructions to a model. Green only looks, Yellow
-          changes something, and Red waits for you.
-        </p>
-        <p class="more"><a href="https://github.com/SiluPanda/deskmage/blob/main/docs/SAFETY.md">Everything the rules cover</a></p>
+      <div class="pair">
+        <div class="head">
+          <h2>Safety is code, not a prompt</h2>
+          <p>
+            An agent that can click can also click the wrong thing. So every step is sorted before it
+            runs, by rules in Rust and not by instructions to a model. Green only looks, Yellow
+            changes something, and Red waits for you.
+          </p>
+          <p class="more"><a href="https://github.com/SiluPanda/deskmage/blob/main/docs/SAFETY.md">Everything the rules cover</a></p>
+        </div>
+        <div class="body">
+          <svg width="0" height="0" class="vh" aria-hidden="true"><symbol id="go" viewBox="0 0 48 24"><path class="w" d="M24 0v7M24 17v7" /><path d="M0 12h48" /></symbol><symbol id="stop" viewBox="0 0 48 24"><path class="w" d="M24 0v24" /><path d="M0 12h17" /></symbol></svg>
+          <ul class="ledger">
+            <li class="green"><svg aria-hidden="true"><use href="#go" /></svg><span>Scroll down, or look at the screen</span><b>Green: runs</b></li>
+            <li class="yellow"><svg aria-hidden="true"><use href="#go" /></svg><span>Press “New Note”, or type into it</span><b>Yellow: runs</b></li>
+            <li class="red"><svg aria-hidden="true"><use href="#stop" /></svg><span>Press “Send”, “Delete” or “Buy”, in 18 languages, also spelled “Sénd”</span><b>Red: asks you</b></li>
+            <li class="red"><svg aria-hidden="true"><use href="#stop" /></svg><span>Press Return when that would press “Send”</span><b>Red: asks you</b></li>
+            <li class="red"><svg aria-hidden="true"><use href="#stop" /></svg><span>Press “Run anyway” when Windows warns of a program</span><b>Red: asks you</b></li>
+            <li class="red"><svg aria-hidden="true"><use href="#stop" /></svg><span>Press the Delete key on a file or a message</span><b>Red: asks you</b></li>
+            <li class="red"><svg aria-hidden="true"><use href="#stop" /></svg><span>Run <code>rm -rf</code> in a terminal, however it is written</span><b>Red: asks you</b></li>
+          </ul>
+        </div>
       </div>
-      <div class="body">
-        <svg width="0" height="0" class="vh" aria-hidden="true"><symbol id="go" viewBox="0 0 48 24"><path class="w" d="M24 0v7M24 17v7" /><path d="M0 12h48" /></symbol><symbol id="stop" viewBox="0 0 48 24"><path class="w" d="M24 0v24" /><path d="M0 12h17" /></symbol></svg>
-        <ul class="ledger">
-          <li class="green"><svg aria-hidden="true"><use href="#go" /></svg><span>Scroll down, or look at the screen</span><b>Green: runs</b></li>
-          <li class="yellow"><svg aria-hidden="true"><use href="#go" /></svg><span>Press “New Note”, or type into it</span><b>Yellow: runs</b></li>
-          <li class="red"><svg aria-hidden="true"><use href="#stop" /></svg><span>Press “Send”, “Delete” or “Buy”, in 18 languages, also spelled “Sénd”</span><b>Red: asks you</b></li>
-          <li class="red"><svg aria-hidden="true"><use href="#stop" /></svg><span>Press Return when that would press “Send”</span><b>Red: asks you</b></li>
-          <li class="red"><svg aria-hidden="true"><use href="#stop" /></svg><span>Press “Run anyway” when Windows warns of a program</span><b>Red: asks you</b></li>
-          <li class="red"><svg aria-hidden="true"><use href="#stop" /></svg><span>Press the Delete key on a file or a message</span><b>Red: asks you</b></li>
-          <li class="red"><svg aria-hidden="true"><use href="#stop" /></svg><span>Run <code>rm -rf</code> in a terminal, however it is written</span><b>Red: asks you</b></li>
-        </ul>
-      </div>
+      <figure class="shot broad">
+        <img class="day" src="assets/mac-card-light.webp" loading="lazy" width="2240" height="1260" alt="“Empty the trash” on a Mac: a ring marks the Empty button in the Finder, and a card asks before it is clicked" />
+        <img class="night" src="assets/mac-card-dark.webp" loading="lazy" width="2240" height="1260" alt="“Empty the trash” on a Mac: a ring marks the Empty button in the Finder, and a card asks before it is clicked" />
+        <figcaption>“Empty the trash”, on macOS 26. A ring shows what would be clicked, and nothing happens until you say so.</figcaption>
+      </figure>
       <div class="columns">
         <div>
           <h3>An agent cannot approve itself</h3>
