@@ -810,23 +810,32 @@ impl<'a> Task<'a> {
                 did.drain(..did.len() - MAX_DID);
             }
             let request_now = in_dates(request, today.as_deref(), shown.as_deref());
+            let mut view = TaskView {
+                request: request_now.clone(),
+                today: today.clone(),
+                apps: self.engine.open_apps().await,
+                did: did.clone(),
+                hint: both(
+                    hint.take()
+                        .or_else(|| way_there(request, &did, shown.as_deref())),
+                    the_days(&request_now, today.as_deref(), shown.as_deref()),
+                ),
+                screen: shown.clone(),
+                text: None,
+                next: next.take(),
+            };
+            if shown.is_some() && planner.reads(&view) {
+                view.text = match self.unless_stopped(self.engine.read_in_front()).await {
+                    Ok(text) => text.map(Arc::from),
+                    Err(cause) => return TaskOutcome::Stopped { cause },
+                };
+            }
             let req = PlanRequest {
                 system: system.clone(),
                 turns: turns.clone(),
                 max_tokens: cfg.max_tokens,
-                task: Some(TaskView {
-                    request: request_now.clone(),
-                    today: today.clone(),
-                    apps: self.engine.open_apps().await,
-                    did: did.clone(),
-                    hint: both(
-                        hint.take()
-                            .or_else(|| way_there(request, &did, shown.as_deref())),
-                        the_days(&request_now, today.as_deref(), shown.as_deref()),
-                    ),
-                    screen: shown.clone(),
-                    next: next.take(),
-                }),
+                task: Some(view),
+                grammar: None,
             };
             self.tell(Progress::Planning { turn });
             let turn_started = Instant::now();

@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use super::{
-    Part, PlanFuture, PlanReply, PlanRequest, Planner, PlannerError, StopReason, Turn, Usage, http,
-    spawn_reply,
+    Part, PlanFuture, PlanReply, PlanRequest, Planner, PlannerError, StopReason, TaskView, Turn,
+    Usage, http, spawn_reply,
 };
 
 /// Where it is written.
@@ -102,6 +102,10 @@ impl Planner for LoggedPlanner {
 
     fn turns(&self) -> u32 {
         self.inner.turns()
+    }
+
+    fn reads(&self, task: &TaskView) -> bool {
+        self.inner.reads(task)
     }
 
     fn ready(&self) -> bool {
@@ -226,6 +230,7 @@ mod tests {
             turns: vec![Turn::user("the first"), Turn::user("Task: open it\n")],
             max_tokens: 100,
             task: None,
+            grammar: None,
         }
     }
 

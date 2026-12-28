@@ -16,7 +16,7 @@ use tokio::time::Instant;
 use super::compact::CompactPlanner;
 use super::compat::{CompatConfig, CompatPlanner};
 use super::log::{LoggedPlanner, PlanLog};
-use super::{PlanFuture, PlanReply, PlanRequest, Planner, PlannerError};
+use super::{PlanFuture, PlanReply, PlanRequest, Planner, PlannerError, TaskView};
 use crate::models::{ModelServer, ServerSpec};
 
 pub const NAME: &str = "local";
@@ -90,6 +90,8 @@ impl LocalPlanner {
         let mut cfg = CompatConfig::new(server.url(), &*self.model, key);
         cfg.think = Some(false);
         cfg.temperature = Some(0.0);
+        cfg.grammars = true;
+        cfg.add_on = self.spec.has_add_on();
         let mut model: Arc<dyn Planner> = Arc::new(CompatPlanner::new(cfg)?);
         if let Some(log) = &self.log {
             model = Arc::new(LoggedPlanner::new(model, log.clone()));
@@ -167,6 +169,10 @@ impl Planner for LocalPlanner {
 
     fn turns(&self) -> u32 {
         super::compact::TURNS
+    }
+
+    fn reads(&self, task: &TaskView) -> bool {
+        super::compact::reads(task)
     }
 
     fn ready(&self) -> bool {

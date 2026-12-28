@@ -113,6 +113,10 @@ pub struct PlanRequest {
     /// The same task as data, for a planner that words its own prompt
     /// ([`compact`]). The others read `turns`.
     pub task: Option<TaskView>,
+    /// What the reply can look like, in llama.cpp's notation. Only the model
+    /// on this machine takes it ([`local`]), and answers without the add-on
+    /// that has taught it to write steps. The others leave it out.
+    pub grammar: Option<String>,
 }
 
 /// A task and where it stands.
@@ -130,6 +134,9 @@ pub struct TaskView {
     pub hint: Option<String>,
     /// The screen now.
     pub screen: Option<Arc<Snapshot>>,
+    /// All that the page or the window in front says, with what is out of
+    /// view, if the planner asked for it ([`Planner::reads`]).
+    pub text: Option<Arc<str>>,
     /// The next step, if that is known without a model.
     pub next: Option<Action>,
 }
@@ -268,6 +275,11 @@ pub trait Planner: Send + Sync {
     /// How many turns it may take for a task, unless told otherwise.
     fn turns(&self) -> u32 {
         12
+    }
+    /// Whether it wants all of the text in front for this turn
+    /// ([`TaskView::text`]), which takes longer than a look at the screen.
+    fn reads(&self, _task: &TaskView) -> bool {
+        false
     }
     /// Whether a question can be answered now, with nothing to load first.
     fn ready(&self) -> bool {

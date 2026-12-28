@@ -86,6 +86,11 @@ impl ServerSpec {
         self
     }
 
+    /// Whether it has one ([`Self::with_adapter`]).
+    pub(crate) fn has_add_on(&self) -> bool {
+        self.args.iter().any(|a| a == "--lora")
+    }
+
     fn llama(program: PathBuf, model: &Path, context: u32) -> Self {
         let args = [
             "--model",

@@ -1,0 +1,596 @@
+//! Filling in a form from a text, such as an application from a CV: where the
+//! text is, what to ask the model, and what becomes of its answers.
+//!
+//! The small model was trained on steps for a screen, one or two at a time.
+//! With a form of fifteen fields it lost its way, and what it wrote was not in
+//! the text. So here it is asked one question about all fields in view, with
+//! the text before it ([`form::question`]). Each line of its answer becomes a
+//! step the moment it has ended. The rest needs no model: opening the text,
+//! coming back, scrolling on, and saying what was left empty and why.
+//!
+//! Nobody but the user fills in a password or agrees to something. Those are
+//! named at the end, and so is what the text does not say.
+
+use std::cmp::Reverse;
+use std::sync::Arc;
+
+use deskmage_core::action::Action;
+use deskmage_core::firewall::normalize::label_key;
+use deskmage_core::platform::PlatformError;
+use deskmage_core::runner::StepError;
+use deskmage_core::snapshot::{Element, Role, Snapshot};
+
+use super::form::{self, Field, Takes};
+use super::{Did, TaskView, json, named, open_dialog, scroll, upward, windows};
+
+/// Fewer fields are no form: a page to sign in, or one to search.
+const FIELDS: usize = 3;
+/// So often a field is tried.
+const TRIES: u32 = 2;
+/// So often it goes on down the page.
+const SCROLLS: u32 = 12;
+/// A text of fewer characters says nothing about a person.
+const SAYS_LITTLE: usize = 20;
+const MAX_TEXT: usize = 12_000;
+
+/// What the user wants of a form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Wish {
+    /// What goes in it, if the request says that itself.
+    text: Option<String>,
+    /// What the text is called, as in "from my CV".
+    source: Option<String>,
+    /// What the form is called, as in "the job application".
+    form: Vec<String>,
+    /// What to press in the end: "save", "submit".
+    end: Option<&'static [&'static str]>,
+}
+
+const SAVE: &[&str] = &["save"];
+const SUBMIT: &[&str] = &["submit", "send", "apply", "register", "sign up"];
+
+/// The rest of `s` after the first of `starts`, which are whole words.
+fn after<'a>(s: &'a str, starts: &[&str]) -> Option<&'a str> {
+    let lower = s.to_ascii_lowercase();
+    let found = starts.iter().filter_map(|w| {
+        let mut from = 0;
+        while let Some(at) = lower[from..].find(w).map(|at| from + at) {
+            let whole = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
+            let end = at + w.len();
+            if whole(lower[..at].chars().next_back()) && whole(lower[end..].chars().next()) {
+                return Some((at, end));
+            }
+            from = end;
+        }
+        None
+    });
+    // "fill in" and not "fill", where both are there.
+    let first = found.min_by_key(|(at, end)| (*at, Reverse(*end)));
+    first.map(|(_, end)| s[end..].trim_start())
+}
+
+/// The first words of `s` that can be a name: up to a comma, or an "and".
+fn name_at(s: &str) -> Option<String> {
+    const OWN: [&str; 9] = [
+        "the", "my", "this", "that", "a", "an", "his", "her", "their",
+    ];
+    const ENDS: [&str; 14] = [
+        "and", "then", "with", "from", "using", "in", "on", "for", "but", "so", "as", "to", "is",
+        "at",
+    ];
+    let end = s.find([',', '.', ';', ':', '!', '?', '\n']);
+    let words = s[..end.unwrap_or(s.len())].split_whitespace();
+    let words = words.skip_while(|w| OWN.contains(&&*w.to_ascii_lowercase()));
+    let words = words.take_while(|w| !ENDS.contains(&&*w.to_ascii_lowercase()));
+    let name: Vec<&str> = words.take(4).collect();
+    let name = label_key(&name.join(" "));
+    (!name.is_empty()).then_some(name)
+}
+
+impl Wish {
+    fn read(request: &str) -> Option<Wish> {
+        const FILL: [&str; 9] = [
+            "fill in",
+            "fill out",
+            "filling in",
+            "filling out",
+            "fill",
+            "complete",
+            "fill up",
+            "apply for",
+            "apply to",
+        ];
+        const FORMS: [&str; 7] = [
+            "form",
+            "application",
+            "questionnaire",
+            "registration",
+            "survey",
+            "claim",
+            "enrolment",
+        ];
+        let what = after(request, &FILL)?;
+        let form = name_at(what)?;
+        let form: Vec<String> = form.split(' ').map(str::to_string).collect();
+        let is_form = |w: &String| FORMS.iter().any(|f| w.starts_with(f));
+        if !form.iter().any(is_form) {
+            return None;
+        }
+        // "… the form: Dana Whitfield, dana@example.com"
+        let given = what.split_once(':').map(|(_, t)| t.trim());
+        let text = given.filter(|t| t.chars().count() >= SAYS_LITTLE);
+        let source = after(what, &["from", "with", "using"]);
+        // "with the details in my CV"
+        let details = |s: &str| {
+            let first = name_at(s).unwrap_or_default();
+            let of = ["details", "information", "data", "info", "facts", "text"];
+            of.contains(&&*first)
+        };
+        let source = source.and_then(|s| match details(s) {
+            true => after(s, &["in", "from", "on", "of"]),
+            false => Some(s),
+        });
+        let has = |words: &[&str]| after(request, words).is_some();
+        Some(Wish {
+            text: text.map(str::to_string),
+            source: source.and_then(name_at).filter(|_| text.is_none()),
+            form,
+            end: match (has(&["submit", "send it", "send in"]), has(SAVE)) {
+                (true, _) => Some(SUBMIT),
+                (false, true) => Some(SAVE),
+                _ => None,
+            },
+        })
+    }
+}
+
+/// The names of the same thing.
+fn also_called(name: &str) -> Vec<&str> {
+    const CV: [&str; 4] = ["cv", "resume", "résumé", "curriculum vitae"];
+    match CV.iter().any(|c| label_key(c) == name) {
+        true => CV.to_vec(),
+        false => vec![name],
+    }
+}
+
+/// What opens the thing called `name`: a tab before a link, and that before
+/// the rest. `None` if there is none, or if two of a kind have it.
+fn opener<'a>(elements: &'a [Element], name: &str) -> Option<&'a Element> {
+    let kind = |r: &Role| match r {
+        Role::Tab => Some(0),
+        Role::Link => Some(1),
+        Role::Button | Role::RadioButton => Some(2),
+        Role::Row | Role::MenuItem => Some(3),
+        _ => None,
+    };
+    let calls = |e: &Element| {
+        let key = format!(" {} ", label_key(&e.label));
+        let names = also_called(name);
+        names
+            .iter()
+            .any(|n| key.contains(&format!(" {} ", label_key(n))))
+    };
+    let all = elements.iter().filter(|e| e.enabled && calls(e));
+    let mut all: Vec<(i32, &Element)> = all.filter_map(|e| Some((kind(&e.role)?, e))).collect();
+    all.sort_by_key(|(k, _)| *k);
+    match &all[..] {
+        [] => None,
+        [(a, e), (b, other), ..] if a == b && e.label != other.label => None,
+        [(_, e), ..] => Some(e),
+    }
+}
+
+/// The form in front, and its fields.
+fn in_front(screen: &Snapshot) -> Vec<Field> {
+    let elements = &screen.elements;
+    let title = screen
+        .apps
+        .first()
+        .and_then(|(_, a)| a.window_title.as_deref());
+    let (_, front) = windows(elements, title.unwrap_or_default());
+    let front = open_dialog(elements, front).or(front);
+    let is_in_front = |i: usize| front.is_none_or(|f| upward(elements, i).any(|a| a == f));
+    let pages = (0..elements.len()).filter(|i| {
+        elements[*i].role == Role::WebArea
+            && (elements[*i].source != elements[0].source || is_in_front(*i))
+    });
+    let forms = pages.map(|p| form::read(elements, p));
+    let form = forms.max_by_key(Vec::len).filter(|f| !f.is_empty());
+    let form = form.or_else(|| Some(form::read(elements, front?)));
+    form.filter(|f| f.len() >= FIELDS).unwrap_or_default()
+}
+
+/// What is known of a question.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Known {
+    /// To be written, and how often that was tried.
+    Write(String, u32),
+    /// It is a list, and has only these.
+    Choices(Vec<String>),
+    Set,
+    /// It had something in it before.
+    Full,
+    /// The text does not say it.
+    Unsaid,
+    /// It is not for a model.
+    Yours,
+    Failed,
+}
+
+/// What comes next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Next {
+    /// These lines, as if a model had said them.
+    Say(String),
+    /// Ask this. Each line of the answer goes to [`Filling::line`].
+    Ask { question: String, grammar: String },
+}
+
+/// A form being filled in.
+pub struct Filling {
+    pub request: String,
+    wish: Wish,
+    text: Option<Arc<str>>,
+    /// The name of each question, and its key.
+    known: Vec<(String, String, Known)>,
+    /// The fields that the model was asked about, in the order of the lines.
+    asked: Vec<Field>,
+    /// The steps since the last look, and which question each is for.
+    sent: Vec<(Action, String)>,
+    /// The text was opened a moment ago, and this leads back.
+    opened: bool,
+    back: Option<String>,
+    scrolls: u32,
+    /// "Save" was pressed.
+    ended: bool,
+}
+
+fn key(f: &Field) -> String {
+    label_key(&f.name)
+}
+
+impl Filling {
+    /// `None`: `request` is about no form.
+    pub fn new(request: &str) -> Option<Filling> {
+        let wish = Wish::read(request)?;
+        Some(Filling {
+            request: request.into(),
+            text: wish.text.as_deref().map(Arc::from),
+            wish,
+            known: Vec::new(),
+            asked: Vec::new(),
+            sent: Vec::new(),
+            opened: false,
+            back: None,
+            scrolls: 0,
+            ended: false,
+        })
+    }
+
+    /// Whether all of the text in front is of use now: it can be what goes in
+    /// the form.
+    pub fn reads(view: &TaskView) -> bool {
+        let source = Wish::read(&view.request).and_then(|w| w.source);
+        let Some(source) = source else { return false };
+        match view.did.last() {
+            None => true,
+            Some(Did::Step { action, .. }) => match &**action {
+                Action::Press { target } => target.label.as_deref().is_some_and(|l| {
+                    let key = format!(" {} ", label_key(l));
+                    let names = also_called(&source);
+                    names
+                        .iter()
+                        .any(|n| key.contains(&format!(" {} ", label_key(n))))
+                }),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn about(&mut self, key: &str) -> Option<&mut Known> {
+        let mut all = self.known.iter_mut();
+        all.find(|(_, k, _)| k == key).map(|(_, _, known)| known)
+    }
+
+    fn learn(&mut self, f: &Field, now: Known) {
+        let key = key(f);
+        match self.about(&key) {
+            Some(known) => *known = now,
+            None => self.known.push((f.name.clone(), key, now)),
+        }
+    }
+
+    /// Takes in what became of the steps that were sent.
+    fn look_back(&mut self, did: &[Did]) {
+        let sent = std::mem::take(&mut self.sent);
+        let same = |d: &Did, (action, _): &(Action, String)| match (d, action) {
+            (Did::Step { action: a, .. }, Action::SetValue { target, value }) => {
+                let label = |t: &deskmage_core::action::Target| t.label.clone();
+                matches!(&**a, Action::SetValue { target: t, value: v }
+                    if v == value && label(t) == label(target))
+            }
+            _ => false,
+        };
+        // They stopped at the first that failed.
+        let ran = (0..=sent.len()).rev().find(|n| {
+            let last = did.len().checked_sub(*n).map(|at| &did[at..]);
+            last.is_some_and(|l| l.iter().zip(&sent).all(|(d, s)| same(d, s)))
+        });
+        let last = did.len() - ran.unwrap_or(0);
+        for (d, (_, key)) in did[last..].iter().zip(&sent) {
+            let Did::Step { failed, .. } = d else {
+                continue;
+            };
+            let Some(known) = self.about(key) else {
+                continue;
+            };
+            *known = match (failed, &*known) {
+                (None, _) => Known::Set,
+                (Some(StepError::Platform(PlatformError::NoSuchChoice { choices, .. })), _) => {
+                    match &*known {
+                        // It was asked with those before.
+                        Known::Write(_, n) if *n >= TRIES => Known::Failed,
+                        _ => Known::Choices(choices.clone()),
+                    }
+                }
+                (Some(_), Known::Write(v, n)) if *n < TRIES => Known::Write(v.clone(), *n),
+                (Some(_), _) => Known::Failed,
+            };
+        }
+    }
+
+    /// The steps that write what is known for `f`.
+    fn write(&mut self, elements: &[Element], f: &Field) -> String {
+        let id = key(f);
+        let Some(Known::Write(value, tries)) = self.about(&id) else {
+            return String::new();
+        };
+        *tries += 1;
+        let steps = form::steps(elements, f, value);
+        if steps.is_empty() {
+            self.learn(f, Known::Set);
+        }
+        let mut out = String::new();
+        for s in steps {
+            out.push_str(&json(&s));
+            self.sent.push((s, id.clone()));
+        }
+        out
+    }
+
+    /// A line of the model's answer, as the steps that it comes to.
+    pub fn line(&mut self, screen: &Snapshot, line: &str) -> String {
+        let Some((n, said)) = form::answer(line) else {
+            return String::new();
+        };
+        let Some(f) = n.checked_sub(1).and_then(|n| self.asked.get(n)).cloned() else {
+            return String::new();
+        };
+        let text = self.text.clone().unwrap_or_default();
+        let value = said.and_then(|said| form::wanted(&f, said, &text));
+        let tries = match self.about(&key(&f)) {
+            Some(Known::Choices(_)) => 1,
+            _ => 0,
+        };
+        match value {
+            Some(v) => self.learn(&f, Known::Write(v, tries)),
+            None => self.learn(&f, Known::Unsaid),
+        }
+        self.write(&screen.elements, &f)
+    }
+
+    /// Presses `e` and nothing more.
+    fn press(e: &Element) -> Next {
+        Next::Say(json(&Action::Press { target: named(e) }))
+    }
+
+    /// The way to the text, from the form.
+    fn open_the_text(&mut self, elements: &[Element]) -> Next {
+        let ask = |s: &str| Next::Say(format!("Question: {s}\n"));
+        let Some(source) = self.wish.source.clone() else {
+            return ask(
+                "What goes in this form? Tell me after a colon, or say where it is, \
+                 as in: fill in this form from my CV.",
+            );
+        };
+        let Some(e) = opener(elements, &source) else {
+            return ask(&format!(
+                "I cannot see {source:?} here. Please open it in a tab beside the form, or tell me \
+                 after a colon what goes in the form."
+            ));
+        };
+        self.back = back_from(elements, e, &self.wish.form);
+        self.opened = true;
+        Self::press(e)
+    }
+
+    /// The way to the form. `None`: a model may find it.
+    fn go_back(&self, elements: &[Element]) -> Option<Next> {
+        let back = self.back.as_deref();
+        let back = back.and_then(|b| {
+            let mut all = elements.iter().filter(|e| e.enabled && e.label == b);
+            all.find(|e| e.role.is_activatable())
+        });
+        let words = || {
+            let mut words = self.wish.form.iter().rev();
+            words.find_map(|w| opener(elements, w))
+        };
+        back.or_else(words).map(Self::press)
+    }
+
+    /// What to do on this screen. `None`: whatever the model thinks.
+    pub fn next(&mut self, view: &TaskView) -> Option<Next> {
+        let screen = view.screen.as_deref()?;
+        let elements = &screen.elements;
+        self.look_back(&view.did);
+        if std::mem::take(&mut self.opened) || view.did.is_empty() {
+            self.read(view);
+        }
+        let fields = in_front(screen);
+        if fields.is_empty() {
+            return match self.known.is_empty() {
+                true => self.go_back(elements),
+                false => Some(self.done()),
+            };
+        }
+        if self.text.is_none() {
+            return Some(self.open_the_text(elements));
+        }
+        if self.ended {
+            return Some(self.done());
+        }
+        for f in &fields {
+            if self.about(&key(f)).is_none() {
+                let set = f.holds.is_some() && f.takes != Takes::Entry;
+                match () {
+                    () if f.takes == Takes::Secret || f.is_a_promise() => {
+                        self.learn(f, Known::Yours)
+                    }
+                    () if set => self.learn(f, Known::Full),
+                    () => {}
+                }
+            }
+        }
+        // What is known and was not reached before needs no question.
+        let mut steps = String::new();
+        for f in &fields {
+            if matches!(self.about(&key(f)), Some(Known::Write(..))) {
+                steps.push_str(&self.write(elements, f));
+            }
+        }
+        if !steps.is_empty() {
+            return Some(Next::Say(steps));
+        }
+        self.asked.clear();
+        for f in &fields {
+            let mut f = f.clone();
+            match self.about(&key(&f)) {
+                None if !f.name.is_empty() => {}
+                Some(Known::Choices(c)) => f.takes = Takes::One(c.clone()),
+                _ => continue,
+            }
+            self.asked.push(f);
+        }
+        if !self.asked.is_empty() {
+            self.scrolls = 0;
+            let text = self.text.clone().unwrap_or_default();
+            let asked: Vec<&Field> = self.asked.iter().collect();
+            return Some(Next::Ask {
+                question: form::question(&text, &asked),
+                grammar: form::grammar(&asked),
+            });
+        }
+        Some(self.further(view, elements, &fields))
+    }
+
+    /// All in view is seen to: what is below it, and then the end.
+    fn further(&mut self, view: &TaskView, elements: &[Element], fields: &[Field]) -> Next {
+        let last = fields.iter().flat_map(|f| f.at.iter().copied()).max();
+        let ends = |words: &[&str]| {
+            let after = elements.iter().skip(last.unwrap_or(0));
+            let mut buttons = after.filter(|e| e.role == Role::Button);
+            buttons.find(|e| {
+                let key = format!("{} ", label_key(&e.label));
+                words.iter().any(|w| key.starts_with(&format!("{w} ")))
+            })
+        };
+        let is_last = ends(SAVE).or_else(|| ends(SUBMIT)).is_some();
+        let stuck = matches!(view.did.last(), Some(Did::Step { action, idle: true, .. })
+            if matches!(**action, Action::Scroll { .. }));
+        if !is_last && !stuck && self.scrolls < SCROLLS {
+            self.scrolls += 1;
+            return Next::Say(json(&scroll(elements, true)));
+        }
+        if let Some(e) = self.wish.end.and_then(ends) {
+            self.ended = true;
+            return Self::press(e);
+        }
+        self.done()
+    }
+
+    /// Takes the text in front as the one for the form, if it can be that.
+    fn read(&mut self, view: &TaskView) {
+        let Some(text) = view.text.as_deref().filter(|_| self.text.is_none()) else {
+            return;
+        };
+        let first = view.did.is_empty();
+        // Before anything was done it has to be called so.
+        let here = || {
+            let source = self.wish.source.as_deref()?;
+            let screen = view.screen.as_deref()?;
+            let names = also_called(source);
+            let is = |s: &str| {
+                let key = format!(" {} ", label_key(s));
+                names
+                    .iter()
+                    .any(|n| key.contains(&format!(" {} ", label_key(n))))
+            };
+            let title = screen
+                .apps
+                .first()
+                .and_then(|(_, a)| a.window_title.as_deref());
+            let mut chosen = screen.elements.iter().filter(|e| super::chosen(e));
+            (title.is_some_and(is) || chosen.any(|e| is(&e.label))).then_some(())
+        };
+        if first
+            && (here().is_none()
+                || view
+                    .screen
+                    .as_deref()
+                    .is_some_and(|s| !in_front(s).is_empty()))
+        {
+            return;
+        }
+        if text.chars().count() >= SAYS_LITTLE {
+            self.text = Some(super::cut(text, MAX_TEXT).into());
+        }
+    }
+
+    /// What was done, and what was not.
+    fn done(&self) -> Next {
+        let of = |is: fn(&Known) -> bool| -> Vec<&str> {
+            let all = self.known.iter().filter(|(_, _, k)| is(k));
+            all.map(|(name, _, _)| &**name).collect()
+        };
+        let set = of(|k| *k == Known::Set).len();
+        let mut said = format!(
+            "Done: Filled in {set} field{}.",
+            if set == 1 { "" } else { "s" }
+        );
+        for (why, names) in [
+            ("The text does not say", of(|k| *k == Known::Unsaid)),
+            ("Left for you", of(|k| *k == Known::Yours)),
+            (
+                "Did not work",
+                of(|k| matches!(k, Known::Failed | Known::Write(..) | Known::Choices(_))),
+            ),
+        ] {
+            if !names.is_empty() {
+                said.push_str(&format!(" {why}: {}.", names.join(", ")));
+            }
+        }
+        said.push('\n');
+        Next::Say(said)
+    }
+}
+
+/// What leads back to where the form is, once `to` was pressed: the tab that is
+/// chosen now, or the only other one, or the one that is called like the form.
+fn back_from(elements: &[Element], to: &Element, form: &[String]) -> Option<String> {
+    let beside = |e: &&Element| e.role == to.role && e.parent == to.parent && e.label != to.label;
+    let others: Vec<&Element> = elements.iter().filter(beside).collect();
+    let chosen = others.iter().find(|e| super::chosen(e));
+    let called = || {
+        let is = |e: &&&Element| {
+            let key = label_key(&e.label);
+            form.iter().any(|w| key.split(' ').any(|k| k == w))
+        };
+        others.iter().find(is)
+    };
+    let only = others.first().filter(|_| others.len() == 1);
+    chosen.or_else(called).or(only).map(|e| e.label.clone())
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,386 @@
+use deskmage_core::geometry::Rect;
+use deskmage_core::runner::StepError;
+use deskmage_core::snapshot::{AppContext, ElementSource};
+use deskmage_core::token::ElementToken;
+
+use super::super::CompactPlanner;
+use super::*;
+use crate::planner::mock::ScriptedPlanner;
+use crate::planner::{PlanRequest, Planner, StopReason};
+
+/// A page in a browser: two spaces for each level, a role, a name, and a value
+/// if there is one; "!" for what is chosen.
+fn page(title: &str, lines: &str) -> Arc<Snapshot> {
+    let mut elements: Vec<Element> = Vec::new();
+    let mut around: Vec<u32> = Vec::new();
+    let head = format!("window \"{title}\"\n  web_area \"{title}\"\n");
+    let body = lines.lines().filter(|l| !l.trim().is_empty());
+    let body = body.map(|l| format!("    {}", l.strip_prefix("        ").unwrap_or(l)));
+    for line in head.lines().map(str::to_string).chain(body) {
+        let deep = (line.len() - line.trim_start().len()) / 2;
+        let (role, rest) = line.trim().split_once(' ').unwrap();
+        let (rest, chosen) = match rest.strip_suffix(" !") {
+            Some(r) => (r, true),
+            None => (rest, false),
+        };
+        let (label, value) = match rest.split_once("\" = \"") {
+            Some((l, v)) => (l, Some(v.trim_end_matches('"'))),
+            None => (rest, None),
+        };
+        let i = u32::try_from(elements.len()).unwrap();
+        around.truncate(deep);
+        elements.push(Element {
+            token: ElementToken::new(7, i),
+            source: ElementSource::Ax,
+            role: Role::from_name(role),
+            label: label.trim_matches('"').into(),
+            value: value.map(str::to_string),
+            frame: Rect::new(10.0, f64::from(i) * 30.0, 200.0, 20.0),
+            enabled: true,
+            focused: false,
+            selected: chosen,
+            secure: role == "secure_text_field",
+            parent: around.last().copied(),
+            identity: u64::from(i),
+        });
+        around.push(i);
+    }
+    let app = AppContext {
+        name: "Firefox".into(),
+        window_title: Some(title.into()),
+        ..AppContext::default()
+    };
+    Arc::new(Snapshot {
+        generation: 7,
+        apps: vec![(ElementSource::Ax, app)],
+        elements,
+    })
+}
+
+const CV: &str = "Dana Whitfield\nPortland · dana@example.com · 555 0100\nWork\n\
+                  Nurse at Fernway Clinic, 2019 to now\nLanguages: English, Spanish";
+
+/// A task as it goes on: what is on the screen, and what was done.
+struct Play {
+    filling: Filling,
+    view: TaskView,
+}
+
+impl Play {
+    fn new(request: &str) -> Play {
+        Play {
+            filling: Filling::new(request).expect("it is about a form"),
+            view: TaskView {
+                request: request.into(),
+                ..TaskView::default()
+            },
+        }
+    }
+
+    /// What comes next with `screen` in front, which says `text`.
+    fn at(&mut self, screen: &Arc<Snapshot>, text: Option<&str>) -> Option<Next> {
+        self.view.screen = Some(screen.clone());
+        let reads = Filling::reads(&self.view);
+        self.view.text = text.filter(|_| reads).map(Arc::from);
+        self.filling.next(&self.view)
+    }
+
+    /// The steps that `screen` leads to, which then have run.
+    fn steps(&mut self, screen: &Arc<Snapshot>, text: Option<&str>) -> Vec<String> {
+        match self.at(screen, text) {
+            Some(Next::Say(steps)) => self.run(&steps, |_| None),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The question that `screen` leads to: its fields, a line for each.
+    fn question(&mut self, screen: &Arc<Snapshot>) -> Vec<String> {
+        match self.at(screen, None) {
+            Some(Next::Ask { question, grammar }) => {
+                assert!(grammar.starts_with("root ::= \"1: \" "), "{grammar}");
+                let (text, fields) = question.split_once("\n\nFields:\n").unwrap();
+                assert!(text.starts_with("Text:\n"), "{question}");
+                fields.lines().map(str::to_string).collect()
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The model says `answer`.
+    fn answer(&mut self, answer: &str, fails: impl Fn(&str) -> Option<StepError>) -> Vec<String> {
+        let screen = self.view.screen.clone().unwrap();
+        let lines = answer.lines();
+        let steps: String = lines.map(|l| self.filling.line(&screen, l)).collect();
+        self.run(&steps, fails)
+    }
+
+    /// Runs `steps` up to the first that fails.
+    fn run(&mut self, steps: &str, fails: impl Fn(&str) -> Option<StepError>) -> Vec<String> {
+        let mut told = Vec::new();
+        for line in steps.lines() {
+            let Ok(action) = serde_json::from_str::<Action>(line) else {
+                told.push(line.to_string());
+                continue;
+            };
+            let label = |t: &deskmage_core::action::Target| t.label.clone().unwrap_or_default();
+            told.push(match &action {
+                Action::SetValue { target, value } => format!("{} = {value}", label(target)),
+                Action::Press { target } => format!("press {}", label(target)),
+                Action::Scroll { .. } => "scroll".into(),
+                other => format!("{other:?}"),
+            });
+            let failed = fails(told.last().unwrap());
+            let over = failed.is_some();
+            self.view.did.push(Did::Step {
+                action: Box::new(action),
+                failed,
+                idle: false,
+            });
+            if over {
+                break;
+            }
+        }
+        told
+    }
+}
+
+const TOP: &str = r#"
+        tab "CV"
+        tab "Application" !
+        static_text "First name"
+        text_field "First name"
+        static_text "Email"
+        text_field "Email"
+        static_text "City"
+        text_field "City" = "Salem"
+        static_text "Highest level of education"
+        pop_up_button "Highest level of education" = "Choose one…"
+        static_text "Password"
+        secure_text_field "Password"
+"#;
+const BOTTOM: &str = r#"
+        tab "CV"
+        tab "Application" !
+        static_text "Referral code"
+        text_field "Referral code"
+        group "Languages"
+          check_box "English" = "0"
+          check_box "French" = "0"
+          check_box "Spanish" = "0"
+        check_box "I agree to the terms" = "0"
+        button "Save draft"
+        button "Submit application"
+"#;
+
+/// The whole way: to the CV and back, the fields in view, one that the list
+/// has other names for, the rest of the page, and what is left for the user.
+#[test]
+fn a_form_is_filled_in_from_a_text_behind_a_tab() {
+    let mut play = Play::new("fill in the application from my CV and save it");
+    let (top, bottom) = (page("Job Desk", TOP), page("Job Desk", BOTTOM));
+    let cv = page(
+        "Job Desk",
+        "        tab \"CV\" !\n        tab \"Application\"\n        heading \"Dana Whitfield\"",
+    );
+    assert_eq!(play.steps(&top, Some("Job Desk")), ["press CV"]);
+    assert_eq!(play.steps(&cv, Some(CV)), ["press Application"]);
+    let asked = play.question(&top);
+    let want = ["1. First name", "2. Email", "3. Highest level of education"];
+    assert_eq!(asked, want);
+    let said = "1: Dana\n2: dana@example.com\n3: Nurse";
+    let list = |s: &str| {
+        let choices = ["High school", "Bachelor's degree"].map(str::to_string);
+        s.starts_with("Highest").then(|| {
+            StepError::Platform(PlatformError::NoSuchChoice {
+                value: "Nurse".into(),
+                choices: choices.to_vec(),
+            })
+        })
+    };
+    let done = play.answer(said, list);
+    let want = [
+        "First name = Dana",
+        "Email = dana@example.com",
+        "Highest level of education = Nurse",
+    ];
+    assert_eq!(done, want);
+    // Now with the names that the list has.
+    let asked = play.question(&top);
+    assert_eq!(
+        asked,
+        ["1. Highest level of education: High school / Bachelor's degree"]
+    );
+    let done = play.answer("1: Bachelor's degree", |_| None);
+    assert_eq!(done, ["Highest level of education = Bachelor's degree"]);
+    assert_eq!(play.steps(&top, None), ["scroll"]);
+    // A code that the text does not have was made up.
+    let asked = play.question(&bottom);
+    let languages = "2. Languages: any of English, French, Spanish";
+    assert_eq!(asked, ["1. Referral code", languages]);
+    let done = play.answer("1: FERN-2027\n2: English, Spanish", |_| None);
+    assert_eq!(done, ["English = 1", "Spanish = 1"]);
+    assert_eq!(play.steps(&bottom, None), ["press Save draft"]);
+    let end = play.steps(&bottom, None);
+    let want = "Done: Filled in 4 fields. The text does not say: Referral code. \
+                Left for you: Password, I agree to the terms.";
+    assert_eq!(end, [want]);
+}
+
+/// Steps stop at the first that fails, and those after it are still to do. A
+/// field that takes nothing twice is given up.
+#[test]
+fn what_was_not_reached_is_done_next() {
+    let mut play = Play::new("fill in this form: Dana Whitfield, dana@example.com, Portland");
+    let form = page(
+        "Sign up",
+        r#"
+        text_field "Name"
+        text_field "Email"
+        text_field "Town"
+        button "Send"
+"#,
+    );
+    assert_eq!(play.question(&form), ["1. Name", "2. Email", "3. Town"]);
+    let refuses = |s: &str| {
+        s.starts_with("Email")
+            .then(|| StepError::Platform(PlatformError::Backend("no".into())))
+    };
+    let said = "1: Dana Whitfield\n2: dana@example.com\n3: Portland";
+    let done = play.answer(said, refuses);
+    assert_eq!(done, ["Name = Dana Whitfield", "Email = dana@example.com"]);
+    let Some(Next::Say(steps)) = play.at(&form, None) else {
+        panic!("nothing is new to ask");
+    };
+    assert_eq!(play.run(&steps, refuses), ["Email = dana@example.com"]);
+    assert_eq!(play.steps(&form, None), ["Town = Portland"]);
+    // Nobody asked to send it.
+    let end = "Done: Filled in 2 fields. Did not work: Email.";
+    assert_eq!(play.steps(&form, None), [end]);
+}
+
+#[test]
+fn it_says_what_is_missing() {
+    let form = page("Job Desk", TOP);
+    let no_cv = page("Job Desk", &TOP.replace("\"CV\"", "\"Help\""));
+    let mut play = Play::new("fill in this form");
+    let said = play.steps(&form, None);
+    assert!(
+        said[0].starts_with("Question: What goes in this form?"),
+        "{said:?}"
+    );
+    let mut play = Play::new("fill out the application with the details in my resume");
+    // Another word for the same.
+    assert_eq!(play.steps(&form, None), ["press CV"]);
+    let mut play = Play::new("fill out the application with the details in my resume");
+    let said = play.steps(&no_cv, None);
+    assert!(
+        said[0].starts_with("Question: I cannot see \"resume\" here."),
+        "{said:?}"
+    );
+}
+
+#[test]
+fn only_some_requests_are_about_a_form() {
+    let wish = |r: &str| Wish::read(r);
+    let form = |w: &str| w.split(' ').map(str::to_string).collect::<Vec<_>>();
+    let w = wish("Fill in the job application from my CV and save it").unwrap();
+    assert_eq!(w.form, form("job application"));
+    assert_eq!((w.source.as_deref(), w.end), (Some("cv"), Some(SAVE)));
+    let w = wish("complete the registration form using the info in the Contact tab, then submit")
+        .unwrap();
+    assert_eq!(w.source.as_deref(), Some("contact tab"));
+    assert_eq!(w.end, Some(SUBMIT));
+    let w = wish("fill out this form: my name is Dana Whitfield, from Portland").unwrap();
+    assert_eq!(w.source, None);
+    assert_eq!(
+        w.text.as_deref(),
+        Some("my name is Dana Whitfield, from Portland")
+    );
+    for other in [
+        "fill in my name",
+        "open the application",
+        "save the form",
+        "complete the order",
+        "write a mail about the application from my CV",
+        "fill the cells with zeros",
+    ] {
+        assert_eq!(wish(other), None, "{other}");
+    }
+}
+
+/// Through the planner: the question goes to the model with what its answer
+/// can look like, and its lines come out as steps.
+#[tokio::test]
+async fn the_model_is_asked_once_for_all_fields_in_view() {
+    let request = "fill in the application from my CV";
+    let model = Arc::new(ScriptedPlanner::replies(
+        "small",
+        ["1: Dana\n2: dana@example.com\n3: -".to_string()],
+    ));
+    let planner = CompactPlanner::new(model.clone());
+    let (top, cv) = (
+        page("Job Desk", TOP),
+        page("Job Desk", "        tab \"Application\""),
+    );
+    let press = |label: &str| Did::Step {
+        action: Box::new(Action::Press {
+            target: named(top.elements.iter().find(|e| e.label == label).unwrap()),
+        }),
+        failed: None,
+        idle: false,
+    };
+    let plans = async |screen: &Arc<Snapshot>, text: Option<&str>, did: Vec<Did>| {
+        let view = TaskView {
+            request: request.into(),
+            screen: Some(screen.clone()),
+            text: text.map(Arc::from),
+            did,
+            ..TaskView::default()
+        };
+        let read = planner.reads(&view);
+        let req = PlanRequest {
+            system: String::new(),
+            turns: Vec::new(),
+            max_tokens: 4096,
+            task: Some(view),
+            grammar: None,
+        };
+        let out = planner.plan(&req).await.unwrap().finish().await.unwrap();
+        assert_eq!(out.stop, StopReason::Done);
+        (out.reply.text, out.asked, read)
+    };
+    let (steps, asked, read) = plans(&top, None, vec![]).await;
+    assert!(
+        steps.contains("\"press\"") && steps.contains("CV"),
+        "{steps}"
+    );
+    // At first the text could be in front already.
+    assert_eq!((asked, read), (false, true));
+    let (steps, asked, read) = plans(&cv, Some(CV), vec![press("CV")]).await;
+    assert!(steps.contains("Application"), "{steps}");
+    assert_eq!((asked, read), (false, true));
+    let back = || vec![press("CV"), press("Application")];
+    let (steps, asked, read) = plans(&top, None, back()).await;
+    assert_eq!((asked, read), (true, false));
+    let steps: Vec<Action> = steps
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let [
+        Action::SetValue { value: first, .. },
+        Action::SetValue { value: mail, .. },
+    ] = &steps[..]
+    else {
+        panic!("{steps:?}")
+    };
+    assert_eq!((&**first, &**mail), ("Dana", "dana@example.com"));
+    let requests = model.requests();
+    let [asked] = &requests[..] else {
+        panic!("{requests:?}")
+    };
+    assert_eq!(asked.system, form::SYSTEM);
+    assert!(asked.grammar.as_deref().unwrap().contains("\"3: \" line"));
+    // The next task of the same words starts anew.
+    let (steps, ..) = plans(&top, None, vec![]).await;
+    assert!(steps.contains("CV"), "{steps}");
+}

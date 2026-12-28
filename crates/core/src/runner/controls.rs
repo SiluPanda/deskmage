@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 
 use super::*;
+use crate::texts;
 
 /// How long an app may take to open a list, to close it, and to show what was
 /// chosen or typed.
@@ -1330,8 +1331,29 @@ impl Engine {
         unreachable!("the second press opens it, or an error is returned")
     }
 
+    /// All that the app in front says ([`texts::all`]), with what one has to
+    /// scroll to. Refs stay valid: no generation is installed. `None`: nothing
+    /// is in front, or it says nothing in time.
+    pub async fn read_in_front(&self) -> Option<String> {
+        let screen = self.current_snapshot()?;
+        let app = &screen.apps.first()?.1;
+        let mut parts = Vec::new();
+        for source in [ElementSource::Ax, ElementSource::Cdp] {
+            parts.extend(self.all_of(source, app).await);
+        }
+        texts::all(&parts)
+    }
+
     /// All of the app, with what one has to scroll to.
     async fn whole(&self, run: &Run, source: ElementSource, app: &AppContext) -> Vec<RawSnapshot> {
+        tokio::select! {
+            biased;
+            () = run.cancel.cancelled() => Vec::new(),
+            all = self.all_of(source, app) => all,
+        }
+    }
+
+    async fn all_of(&self, source: ElementSource, app: &AppContext) -> Vec<RawSnapshot> {
         let Some(b) = self.backend(source) else {
             return Vec::new();
         };
@@ -1342,7 +1364,6 @@ impl Engine {
         };
         tokio::select! {
             biased;
-            () = run.cancel.cancelled() => Vec::new(),
             () = tokio::time::sleep_until(Instant::now() + LOOKS_WITHIN) => Vec::new(),
             all = b.snapshot(&scope) => all.unwrap_or_default(),
         }

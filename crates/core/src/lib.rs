@@ -60,6 +60,7 @@ pub mod shadow;
 pub mod snapshot;
 pub mod sovereignty;
 pub mod telemetry;
+pub mod texts;
 pub mod token;
 pub mod under;
 

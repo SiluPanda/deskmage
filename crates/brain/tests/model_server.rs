@@ -403,6 +403,7 @@ fn to_plan(task: &str) -> PlanRequest {
             request: task.into(),
             ..TaskView::default()
         }),
+        grammar: None,
     }
 }
 

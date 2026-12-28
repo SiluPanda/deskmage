@@ -57,11 +57,14 @@ use crate::task::hours::{self, Time, When};
 use crate::task::place_among_files;
 
 mod event;
+mod filling;
+mod form;
 mod gone;
 mod month;
 mod plain;
 mod swap;
 mod text;
+use filling::{Filling, Next};
 use month::{Instead, Paging};
 use plain::Change;
 use text::Reading;
@@ -1408,6 +1411,8 @@ pub struct CompactPlanner {
     before: Mutex<Vec<String>>,
     /// What was changed in a text, and for which request.
     changed: Mutex<Option<(String, Change)>>,
+    /// The form that is being filled in.
+    filling: Arc<Mutex<Option<Filling>>>,
 }
 
 /// The time of an event being set in a form ([`event`]).
@@ -1437,7 +1442,74 @@ impl CompactPlanner {
             timing: Mutex::default(),
             before: Mutex::default(),
             changed: Mutex::default(),
+            filling: Arc::default(),
         }
+    }
+
+    /// The next steps for a form that is to be filled in, or the question
+    /// about it ([`filling`]).
+    fn fill(&self, view: &TaskView) -> Option<Next> {
+        let mut filling = lock(&self.filling);
+        let goes_on = |f: &Filling| f.request == view.request && !view.did.is_empty();
+        if !filling.as_ref().is_some_and(goes_on) {
+            *filling = Filling::new(&view.request);
+        }
+        filling.as_mut()?.next(view)
+    }
+
+    /// Asks `question` and makes steps of the answer, line by line.
+    async fn fill_in(
+        &self,
+        view: &TaskView,
+        question: String,
+        grammar: String,
+    ) -> Result<PlanReply, PlannerError> {
+        let started = Instant::now();
+        let ask = PlanRequest {
+            system: form::SYSTEM.into(),
+            turns: vec![Turn::user(question)],
+            max_tokens: MAX_REPLY_TOKENS,
+            task: None,
+            grammar: Some(grammar),
+        };
+        let PlanReply {
+            mut text,
+            outcome,
+            guard,
+        } = self.inner.plan(&ask).await?;
+        let model = self.inner.model().to_string();
+        let (filling, screen) = (self.filling.clone(), view.screen.clone());
+        let steps = move |line: &str| {
+            let mut filling = lock(&filling);
+            let to = filling.as_mut().zip(screen.as_deref());
+            to.map_or(String::new(), |(f, s)| f.line(s, line))
+        };
+        Ok(spawn_reply(
+            started,
+            http::Redact::default(),
+            move |mut sink| async move {
+                let mut line = String::new();
+                while let Some(chunk) = text.recv().await {
+                    line.push_str(&chunk);
+                    while let Some(end) = line.find('\n') {
+                        let whole: String = line.drain(..=end).collect();
+                        if !sink.push(&steps(&whole)).await {
+                            let none = Usage::default();
+                            return Ok(sink.outcome(StopReason::Abandoned, none, model, None));
+                        }
+                    }
+                }
+                let said = outcome
+                    .await
+                    .unwrap_or_else(|_| Err(PlannerError::Stream("the reply task ended".into())))?;
+                drop(guard);
+                // A line that broke off is no answer.
+                if said.stop == StopReason::Done && !sink.push(&steps(&line)).await {
+                    return Ok(sink.outcome(StopReason::Abandoned, said.usage, model, None));
+                }
+                Ok(sink.outcome(StopReason::Done, said.usage, said.model, None))
+            },
+        ))
     }
 
     /// The step that changes the text in front, if the request wants just that
@@ -1548,6 +1620,11 @@ impl CompactPlanner {
     }
 }
 
+/// Whether all of the text in front is of use for `task`.
+pub(super) fn reads(task: &TaskView) -> bool {
+    Filling::reads(task)
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -1569,6 +1646,10 @@ impl Planner for CompactPlanner {
         TURNS
     }
 
+    fn reads(&self, task: &TaskView) -> bool {
+        reads(task)
+    }
+
     fn ready(&self) -> bool {
         self.inner.ready()
     }
@@ -1585,10 +1666,17 @@ impl Planner for CompactPlanner {
             let started = Instant::now();
             let model = self.inner.model().to_string();
             let asked = view.request.clone();
+            let filled = match self.fill(view) {
+                Some(Next::Ask { question, grammar }) => {
+                    return self.fill_in(view, question, grammar).await;
+                }
+                Some(Next::Say(steps)) => Some(steps),
+                None => None,
+            };
             let wrong = self.misplaced(view).or_else(|| plain::undone(view));
             let screen = view.screen.as_deref();
             let small = screen.and_then(|s| event::close(&s.elements, &view.did));
-            let known = view.next.as_ref().or(small.as_ref()).map(json);
+            let known = filled.or_else(|| view.next.as_ref().or(small.as_ref()).map(json));
             let known = known.or_else(|| self.turn_on(view));
             let mut known = known.or_else(|| self.change(view));
             let (mut view, mut when) = (view.clone(), None);
@@ -1620,6 +1708,7 @@ impl Planner for CompactPlanner {
                 turns: vec![Turn::user(user_text(&view, OS))],
                 max_tokens: req.max_tokens.min(MAX_REPLY_TOKENS),
                 task: None,
+                grammar: None,
             };
             let PlanReply {
                 mut text,

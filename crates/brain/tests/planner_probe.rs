@@ -43,6 +43,7 @@ async fn probe(planner: &dyn Planner) {
         turns: vec![Turn::user("Open the Calculator app.")],
         max_tokens: 4096,
         task: None,
+        grammar: None,
     };
     let (tx, mut rx) = mpsc::channel(MAX_BATCH_LEN);
     let mut notes = Vec::new();

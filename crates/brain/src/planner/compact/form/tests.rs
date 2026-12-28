@@ -1,0 +1,271 @@
+use deskmage_core::snapshot::ElementSource;
+use deskmage_core::token::ElementToken;
+
+use super::*;
+
+/// A tree as `tests/data/forms.txt` has it: two spaces for each level, a role,
+/// where it is, a name, and a value if there is one.
+fn tree(text: &str) -> Vec<Element> {
+    let mut elements: Vec<Element> = Vec::new();
+    let mut around: Vec<u32> = Vec::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let deep = (line.len() - line.trim_start().len()) / 2;
+        let (role, rest) = line.trim().split_once(" [").unwrap();
+        let (frame, rest) = rest.split_once("] ").unwrap();
+        let [x, y, w, h] = frame
+            .split(", ")
+            .map(|n| n.parse().unwrap())
+            .collect::<Vec<f64>>()[..]
+        else {
+            panic!("{line}");
+        };
+        let mut texts = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+        let label = texts.next().unwrap().unwrap();
+        let value = rest[texts.byte_offset()..].trim().strip_prefix("= ");
+        let i = u32::try_from(elements.len()).unwrap();
+        around.truncate(deep);
+        elements.push(Element {
+            token: ElementToken::new(7, i),
+            source: ElementSource::Ax,
+            role: Role::from_name(role),
+            label,
+            value: value.map(|v| serde_json::from_str(v).unwrap()),
+            frame: Rect::new(x, y, w, h),
+            enabled: true,
+            focused: false,
+            selected: false,
+            secure: false,
+            parent: around.last().copied(),
+            identity: 0,
+        });
+        around.push(i);
+    }
+    elements
+}
+
+/// The fields as one line each.
+fn fields(elements: &[Element]) -> Vec<String> {
+    let line = |f: &Field| {
+        let mut l = f.name.clone();
+        l.push_str(if f.must { "*" } else { "" });
+        if !f.hint.is_empty() {
+            l.push_str(&format!(" ({})", f.hint));
+        }
+        l.push_str(&format!(": {:?}", f.takes));
+        if let Some(h) = &f.holds {
+            l.push_str(&format!(" = {h}"));
+        }
+        l
+    };
+    read(elements, 0).iter().map(line).collect()
+}
+
+const FIRST: [&str; 7] = [
+    "First name*: Text",
+    "Last name: Text",
+    "Email: Text",
+    "Phone: Text",
+    "Street: Text",
+    "ZIP code: Text",
+    "Hours per week (At least two.): Number",
+];
+const SECOND: [&str; 8] = [
+    "Highest level of education: Entry = Choose one…",
+    "Country: Entry = Argentina",
+    "Earliest start date: Day",
+    r#"Do you have a driving licence?: One(["Yes", "No"])"#,
+    r#"Languages (Tick all that you speak.): Any(["English", "French", "German", "Spanish"])"#,
+    "Preferred shift: Entry = Please choose",
+    "Why do you want to help?: Text",
+    "I have read the house rules: Tick",
+];
+
+/// One page as six browsers gave it, in two halves. On Windows the last fields
+/// were out of view.
+#[test]
+fn a_form_reads_the_same_in_every_browser() {
+    let all = include_str!("../../../../tests/data/forms.txt");
+    let pages: Vec<&str> = all.split("== ").filter(|p| !p.is_empty()).collect();
+    assert_eq!(pages.len(), 11);
+    for page in pages {
+        let (which, text) = page.split_once('\n').unwrap();
+        let want: Vec<&str> = match which {
+            // This one shows all at once.
+            "Chrome on macOS, 1" => FIRST.iter().chain(&SECOND).copied().collect(),
+            w if w.ends_with('1') => FIRST.to_vec(),
+            _ => SECOND.to_vec(),
+        };
+        let got = fields(&tree(text));
+        let seen = if which.contains("Windows") {
+            5
+        } else {
+            want.len()
+        };
+        assert!(got.len() >= seen, "{which}: {got:#?}");
+        for (got, want) in got.iter().zip(want) {
+            // Here a caption is a single text, whatever is in it.
+            let one = "Languages Tick all that you speak.: ";
+            let got = got.replace(one, "Languages (Tick all that you speak.): ");
+            assert_eq!(got, want, "{which}");
+        }
+    }
+}
+
+/// A small page without any frames, as a layout that says nothing.
+fn page(lines: &str) -> Vec<Element> {
+    let mut y = 0;
+    let all = lines.lines().filter(|l| !l.trim().is_empty()).map(|l| {
+        let l = l.strip_prefix("        ").unwrap_or(l);
+        let deep = l.len() - l.trim_start().len();
+        let (role, rest) = l.trim().split_once(' ').unwrap();
+        y += 30;
+        format!("{}{role} [0, {y}, 100, 20] {rest}\n", " ".repeat(deep))
+    });
+    tree(&all.collect::<String>())
+}
+
+#[test]
+fn what_is_said_near_a_field_is_about_it_or_the_next() {
+    let form = page(
+        r#"
+        web_area "Sign up"
+          heading "Sign up"
+          static_text "It takes two minutes."
+          static_text "* Your name:"
+          text_field "* Your name:" = ""
+          static_text "As in your passport."
+          heading "Where you live"
+          static_text "Town (required)"
+          text_field "" = "Bergen"
+          static_text "Newsletter"
+          radio_button "Every week" = "0"
+          static_text "Every week"
+          radio_button "Never" = "1"
+          static_text "Never"
+          static_text "Password"
+          secure_text_field "Password" = ""
+          check_box "I agree to the terms" = "0"
+          search_field "Search this site" = ""
+          button "Join"
+          static_text "We never share your data."
+        "#,
+    );
+    let want = [
+        "Your name* (As in your passport.): Text",
+        "Town*: Text = Bergen",
+        r#"Newsletter: One(["Every week", "Never"]) = Never"#,
+        "Password: Secret",
+        "I agree to the terms: Tick",
+    ];
+    assert_eq!(fields(&form), want);
+    let all = read(&form, 0);
+    let promises: Vec<&str> = all
+        .iter()
+        .filter(|f| f.is_a_promise())
+        .map(|f| &*f.name)
+        .collect();
+    assert_eq!(promises, ["I agree to the terms"]);
+}
+
+#[test]
+fn a_question_names_every_field_and_what_it_takes() {
+    let form = page(
+        r#"
+        web_area "Volunteers"
+          text_field "Name" = ""
+          text_field "Hours per week" = ""
+          date_field "First day"
+            text_field "Month" = "0"
+            text_field "Day" = "0"
+            text_field "Year" = "0"
+          group "Shift"
+            radio_button "Morning" = "0"
+            radio_button "Evening, or \"late\"" = "0"
+          group "Languages"
+            check_box "English" = "0"
+            check_box "French, Belgian" = "0"
+            check_box "French" = "1"
+          check_box "I have a car" = "0"
+        "#,
+    );
+    let all = read(&form, 0);
+    let asked: Vec<&Field> = all.iter().collect();
+    let want = r#"Text:
+Ada Byron, London
+
+Fields:
+1. Name
+2. Hours per week: a number
+3. First day: YYYY-MM-DD
+4. Shift: Morning / Evening, or "late"
+5. Languages: any of English, French, Belgian, French
+6. I have a car: Yes / No"#;
+    assert_eq!(question("Ada Byron, London", &asked), want);
+    let rules = grammar(&asked);
+    let root = r#"root ::= "1: " line "\n" "2: " sum "\n" "3: " day "\n" "4: " (("Morning" | "Evening, or \"late\"") | "-") "\n" "5: " (("English" | "French, Belgian" | "French") (", " ("English" | "French, Belgian" | "French"))* | "-") "\n" "6: " ("Yes" | "No" | "-")"#;
+    assert_eq!(rules.lines().next(), Some(root));
+
+    let told = |n: usize, said: &str| -> Vec<String> {
+        let steps = steps(&form, &all[n - 1], said);
+        let told = steps.iter().map(|a| match a {
+            Action::SetValue { target, value } => {
+                format!("{}={value}", target.label.clone().unwrap_or_default())
+            }
+            other => panic!("{other:?}"),
+        });
+        told.collect()
+    };
+    assert_eq!(told(1, "Ada Byron"), ["Name=Ada Byron"]);
+    assert_eq!(told(3, "2027-01-18"), ["First day=2027-01-18"]);
+    assert_eq!(
+        told(4, r#"Evening, or "late""#),
+        [r#"Evening, or "late"=1"#]
+    );
+    // The one that is ticked stays so, and is not touched.
+    let languages = "French, Belgian, French, English";
+    assert_eq!(told(5, languages), ["English=1", "French, Belgian=1"]);
+    assert_eq!(told(6, "Yes"), ["I have a car=1"]);
+    assert!(told(6, "No").is_empty());
+}
+
+#[test]
+fn an_answer_counts_only_if_the_text_says_so() {
+    assert_eq!(answer("3: 2027-01-18"), Some((3, Some("2027-01-18"))));
+    assert_eq!(answer("12. Ada Byron "), Some((12, Some("Ada Byron"))));
+    assert_eq!(answer("4: -"), Some((4, None)));
+    assert_eq!(answer("4:"), Some((4, None)));
+    assert_eq!(answer("Here are the fields"), None);
+
+    let field = |takes| Field::new(0, "x", takes);
+    let text = "Ada Byron · 12 St James's Square, London\nada@example.org";
+    let written = |said: &str| wanted(&field(Takes::Text), said, text);
+    assert_eq!(written("Ada  Byron").as_deref(), Some("Ada Byron"));
+    assert_eq!(written("London").as_deref(), Some("London"));
+    assert_eq!(
+        written("ada@example.org").as_deref(),
+        Some("ada@example.org")
+    );
+    // Neither what it does not say, nor half a word of it.
+    assert_eq!(written("Ada Lovelace"), None);
+    assert_eq!(written("Lond"), None);
+    assert_eq!(written("·"), None);
+}
+
+#[test]
+fn a_number_is_worked_out() {
+    let of = |s: &str| wanted(&Field::new(0, "x", Takes::Number), s, "");
+    for (sum, want) in [
+        ("7", "7"),
+        ("(12 - 9) + 4 * 2", "11"),
+        ("(2026 - 2019) + (2018 - 2015)", "10"),
+        ("2.5 * 4", "10"),
+        ("0.75 + 1", "1.75"),
+        ("1 - 1.25", "-0.25"),
+        ("10.5", "10.50"),
+    ] {
+        assert_eq!(of(sum).as_deref(), Some(want), "{sum}");
+    }
+    for no in ["", "seven", "7 +", "(7", "1.234", "99999999999999999999"] {
+        assert_eq!(of(no), None, "{no}");
+    }
+}

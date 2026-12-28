@@ -37,6 +37,7 @@ pub(super) fn request() -> PlanRequest {
         ],
         max_tokens: 1024,
         task: None,
+        grammar: None,
     }
 }
 
@@ -316,4 +317,29 @@ async fn dropping_a_reply_cancels_its_request() {
         s.closed_by_client(WAIT).await,
         "the provider stops generating"
     );
+}
+
+/// Only llama.cpp's server knows what to do with a grammar, and it answers
+/// such a question without the add-on, if it has one.
+#[test]
+fn a_grammar_goes_only_to_our_own_server() {
+    let req = PlanRequest {
+        grammar: Some("root ::= \"yes\"".into()),
+        ..request()
+    };
+    let body = |grammars: bool, add_on: bool, req: &PlanRequest| {
+        let mut cfg = CompatConfig::new("http://127.0.0.1:9/v1", "m", None);
+        (cfg.grammars, cfg.add_on) = (grammars, add_on);
+        let body = CompatPlanner::new(cfg).unwrap().body(req).unwrap();
+        (body["grammar"].clone(), body["lora"].clone())
+    };
+    let without = json!([{ "id": 0, "scale": 0.0 }]);
+    assert_eq!(body(false, false, &req), (Value::Null, Value::Null));
+    assert_eq!(
+        body(true, false, &req),
+        (json!("root ::= \"yes\""), Value::Null)
+    );
+    assert_eq!(body(true, true, &req), (json!("root ::= \"yes\""), without));
+    // Every other question is one for the add-on.
+    assert_eq!(body(true, true, &request()), (Value::Null, Value::Null));
 }

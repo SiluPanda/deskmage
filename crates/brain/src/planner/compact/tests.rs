@@ -172,6 +172,7 @@ fn the_prompt_is_the_one_the_model_was_trained_on() {
                     elements,
                 })
             }),
+            text: None,
             next: None,
         };
         let text = user_text(&view, c["os"].as_str().unwrap());
@@ -1008,6 +1009,7 @@ impl Asked {
                 did: all_done(did),
                 ..TaskView::default()
             }),
+            grammar: None,
         };
         let reply = self.planner.plan(&req).await.unwrap();
         reply.finish().await.unwrap().reply.text
@@ -1431,6 +1433,7 @@ async fn a_page_is_turned_until_it_is_there() {
                 did,
                 ..TaskView::default()
             }),
+            grammar: None,
         };
         let out = planner.plan(&req).await.unwrap().finish().await.unwrap();
         assert_eq!(out.stop, StopReason::Done);
@@ -1592,6 +1595,7 @@ async fn it_asks_with_the_short_prompt_and_answers_with_actions() {
             screen: Some(mail()),
             ..TaskView::default()
         }),
+        grammar: None,
     };
     let out = planner.plan(&req).await.unwrap().finish().await.unwrap();
     assert_eq!(out.stop, StopReason::Done);
