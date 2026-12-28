@@ -357,7 +357,14 @@ private final class EagerButton: NSButton {
         let news = bits & ~granted & wanted != 0
         if news { clicked = nil }
         show(bits)
-        if isComplete { return stop() }
+        if isComplete {
+            timer?.invalidate()
+            // The last tick is seen, too.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
+                MainActor.assumeIsolated { self?.stop() }
+            }
+            return
+        }
         // One is on: back here for the next.
         if news {
             looks = nil
@@ -387,9 +394,15 @@ private final class EagerButton: NSButton {
         let read = clicked ?? (addedByHand ? next : nil)
         for (i, r) in rows.enumerated() {
             let on = isOn(r)
-            r.mark.image = NSImage(
+            let mark = NSImage(
                 systemSymbolName: on ? "checkmark.circle.fill" : "circle",
                 accessibilityDescription: on ? "On" : "Off")
+            // The tick is seen to come: the user is just back from the switch.
+            if on, r.button.isHidden == false, window.isVisible, let mark {
+                r.mark.setSymbolImage(mark, contentTransition: .replace.downUp)
+            } else if r.mark.image == nil || r.button.isHidden != on {
+                r.mark.image = mark
+            }
             r.mark.contentTintColor = on ? .systemGreen : .tertiaryLabelColor
             r.button.isHidden = on
             r.button.keyEquivalent = i == next ? "\r" : ""
