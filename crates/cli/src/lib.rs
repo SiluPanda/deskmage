@@ -1,8 +1,9 @@
 //! The `deskmage` command-line interface, as a library so every command is
-//! testable. `main.rs` only parses arguments.
+//! testable. `app.rs` parses the arguments, `main.rs` only starts it.
 
 #![forbid(unsafe_code)]
 
+pub mod app;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub mod bar;
 pub mod check;

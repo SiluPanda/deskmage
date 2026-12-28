@@ -192,7 +192,8 @@ final class KeyablePanel: NSPanel {
         }
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(field)
-        Motion.fade(panel, to: 1)
+        // Once the glass is there, the shadow can take its shape.
+        Motion.fade(panel, to: 1) { [weak self] in self?.panel.invalidateShadow() }
         Hearing.prepare()
         notify(.commandBarShown)
     }

@@ -110,13 +110,44 @@ import QuartzCore
         layer.add(a, forKey: "fade")
     }
 
-    /// The text of `layer`'s view changes: the old one fades into the new.
-    static func crossfade(_ layer: CALayer?) {
-        let t = CATransition()
-        t.type = .fade
-        t.duration = fade
-        layer?.add(t, forKey: "crossfade")
+    /// The old words `out` go up and fade, then the new ones `in` come from
+    /// below.
+    static func roll(out: CALayer, in new: CALayer) {
+        let now = CACurrentMediaTime(), way: CGFloat = reduced ? 0 : 7
+        still {
+            out.opacity = 0
+            new.opacity = 1
+        }
+        for (l, from, to, dy0, dy1, begin, time, timing) in [
+            (out, out.presentation()?.opacity ?? 1, Float(0), CGFloat(0), -way, 0.0, 0.1, CAMediaTimingFunctionName.easeIn),
+            (new, Float(0), Float(1), way, CGFloat(0), 0.07, 0.2, .easeOut),
+        ] {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = from
+            fade.toValue = to
+            let move = CABasicAnimation(keyPath: "transform.translation.y")
+            move.fromValue = dy0
+            move.toValue = dy1
+            let both = CAAnimationGroup()
+            both.animations = [fade, move]
+            both.beginTime = l.convertTime(now, from: nil) + begin
+            both.duration = time
+            both.fillMode = .backwards
+            both.timingFunction = CAMediaTimingFunction(name: timing)
+            l.removeAnimation(forKey: "roll")
+            l.add(both, forKey: "roll")
+        }
     }
+
+    /// The corners of `layer` follow it from a radius of `start` to theirs.
+    static func round(_ layer: CALayer, from start: CGFloat, _ s: Spring) {
+        guard !reduced else { return }
+        let a = spring("cornerRadius", s)
+        a.fromValue = start
+        a.toValue = layer.cornerRadius
+        layer.add(a, forKey: "round")
+    }
+
 
     /// A light that breathes: there is work under way. It needs few frames.
     static func breathe(_ layer: CALayer, _ on: Bool) {

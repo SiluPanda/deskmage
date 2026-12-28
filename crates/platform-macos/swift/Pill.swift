@@ -69,7 +69,9 @@ import QuartzCore
     private let shade = StageView()
     private let shape = StageView()
     private let dot = StageView()
-    private let label = NSTextField(wrappingLabelWithString: "")
+    /// What the pill says, and what it said before, which rolls away.
+    private var label = Pill.words()
+    private var before = Pill.words()
     /// Where the shape is, or is headed, in the window.
     private var at = CGRect.zero
     private var isThere = false
@@ -96,7 +98,8 @@ import QuartzCore
         shade.wantsLayer = true
         let soft = NSShadow()
         soft.shadowColor = NSColor(white: 0, alpha: 0.32)
-        soft.shadowBlurRadius = 14
+        // It must end before the menu bar, where the window does.
+        soft.shadowBlurRadius = 11
         soft.shadowOffset = NSSize(width: 0, height: -4)
         shade.shadow = soft
         stage.addSubview(shade)
@@ -113,18 +116,24 @@ import QuartzCore
         dot.wantsLayer = true
         dot.layer?.cornerRadius = 4.5
         shape.addSubview(dot)
-        label.wantsLayer = true
-        label.font = NSFont.systemFont(ofSize: 13, weight: .medium)
-        label.textColor = NSColor(white: 1, alpha: 0.96)
-        label.isSelectable = false
-        label.maximumNumberOfLines = Self.maxLines
-        label.cell?.truncatesLastVisibleLine = true
+        shape.addSubview(before)
         shape.addSubview(label)
         panel.contentView = stage
 
         touch.ignoresMouseEvents = false
         touch.contentView = button
         button.touched = { [weak self] over, down in self?.answer(over, down) }
+    }
+
+    private static func words() -> NSTextField {
+        let f = NSTextField(wrappingLabelWithString: "")
+        f.wantsLayer = true
+        f.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        f.textColor = NSColor(white: 1, alpha: 0.96)
+        f.isSelectable = false
+        f.maximumNumberOfLines = maxLines
+        f.cell?.truncatesLastVisibleLine = true
+        return f
     }
 
     private static func window(_ r: NSRect, level: Int) -> NSPanel {
@@ -180,6 +189,7 @@ import QuartzCore
 
         let words = text.isEmpty ? mode.capitalized : text
         let changes = isThere && label.stringValue != words
+        if changes { (label, before) = (before, label) }
         let size = lay(words)
         let new = CGRect(
             x: ((Self.room.width - size.width) / 2).rounded(), y: Self.gap, width: size.width, height: size.height)
@@ -189,8 +199,16 @@ import QuartzCore
             shape.frame = new
             shape.layer?.cornerRadius = Self.height / 2
         }
-        if let l = shape.layer { Motion.glide(l, from: old, to: new, Motion.morph) }
-        if changes { Motion.crossfade(label.layer) }
+        if let l = shape.layer {
+            Motion.glide(l, from: old, to: new, Motion.morph)
+            if start != nil { Motion.round(l, from: old.height / 2, Motion.morph) }
+        }
+        // What it holds stays in the middle of a shape that was higher.
+        let above = (old.height - new.height) / 2
+        for v in [dot, label] where above > 0 {
+            if let l = v.layer { Motion.glide(l, from: v.frame.offsetBy(dx: 0, dy: above), to: v.frame, Motion.morph) }
+        }
+        if changes { roll() }
         tint(mode)
         if !isThere || (shape.layer?.opacity ?? 1) < 1 {
             isThere = true
@@ -199,6 +217,16 @@ import QuartzCore
         panel.orderFrontRegardless()
         if waits { takeClicks() }
         if let time = most ?? (mode == "idle" ? Self.readingTime(text) : nil) { leave(shown, after: time) }
+    }
+
+    /// The old words go up and the new ones come from below, one after the
+    /// other: two texts on top of each other cannot be read.
+    private func roll() {
+        guard let new = label.layer, let old = before.layer else { return }
+        Motion.roll(out: old, in: new)
+        // Nobody should be told the old words again.
+        before.setAccessibilityElement(false)
+        label.setAccessibilityElement(true)
     }
 
     /// Put the window on the user's screen, and the shape where it starts.
@@ -215,7 +243,12 @@ import QuartzCore
             at = small
         }
         shape.layer?.removeAllAnimations()
-        Motion.still { shape.layer?.opacity = 0 }
+        Motion.still {
+            shape.layer?.opacity = 0
+            before.layer?.opacity = 0
+            label.layer?.removeAllAnimations()
+            label.layer?.opacity = 1
+        }
         return true
     }
 

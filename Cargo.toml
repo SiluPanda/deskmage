@@ -88,3 +88,17 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 debug = "line-tables-only"
+
+# The libraries are built small: they carry requests, texts and options,
+# and nobody waits for them. Those that go over every pixel or every letter
+# of a screen stay fast.
+[profile.release.package."*"]
+opt-level = "s"
+[profile.release.package.jpeg-encoder]
+opt-level = 3
+[profile.release.package.memchr]
+opt-level = 3
+[profile.release.package.regex-automata]
+opt-level = 3
+[profile.release.package.aho-corasick]
+opt-level = 3
