@@ -50,6 +50,10 @@ sees. Deskmage turns the month to March first, and names the grey days of the mo
 And it can forget to save. If you said "and save it", and it says that it is done but has not saved,
 Deskmage presses the "Save" button that it sees, or else Ctrl+S (⌘S on a Mac).
 
+Nor does it set the time of an event in GNOME's Calendar. In training it learned that this calendar
+takes none from it, and that the time goes into the title. So Deskmage finds "at 1 pm", "from 2 to
+3:30 pm" or "for 30 minutes" in your request, sets that in the form, and asks the model about the rest.
+
 ## How well it works
 
 Requests carried out to the end, on requests and screens it was not trained on:
@@ -62,8 +66,8 @@ Requests carried out to the end, on requests and screens it was not trained on:
 
 The simulated computer is ours, and so are its requests: it shows what the training did, not
 how well the model does on your computer. So we also asked for 30 everyday things in real
-apps on a GNOME desktop (Ubuntu 24.04). A script checked each one afterwards, in the files, in
-the app's own data or in what the app showed:
+apps on a GNOME desktop (Ubuntu 24.04), with version 0.2.0. A script checked each one afterwards,
+in the files, in the app's own data or in what the app showed:
 
 **It did 25 of 30.** Done means that the file, the event or the setting is as asked, and that
 Deskmage said so.
@@ -81,14 +85,21 @@ Deskmage said so.
 What went wrong:
 
 - **Oslo and Bergen:** it changed the word in the open file, did not save it, and said that it was
-  done.
-- **Dentist, and lunch with Sam:** the event is on the right day, but its time is only in the title.
-  It said so. Repeated on a Friday, "on Friday" became Saturday. And its answer can name the day
-  after, because GNOME's calendar shows that as the end of an all-day event.
+  done. Since 0.2.1, Deskmage saves it then.
+- **Dentist, and lunch with Sam:** the event was on the right day, but its time was only in the title.
+  It said so. Repeated on a Friday, "on Friday" became Saturday. Since 0.2.1, Deskmage works out the
+  day and sets the time.
 - **Scientific mode:** GNOME's calculator calls it "Advanced". It pressed that, did not see that this
   was it, and went round the menu until it ran out of turns.
 - **Water the plants:** the to-do app (Endeavour) does not tell anyone what its to-dos are called. It
   tried a few things and gave up.
+
+**Shortly before version 0.2.1, it did 28 of the same 30.** Deskmage now saves what the model forgets
+to save, works out the day, and sets the time. We changed that after we had seen these requests fail,
+so the 25 says more about requests of your own.
+
+**So we wrote down 30 new ones before we tried any of them.** At the first try, 23 went right on the same
+desktop, and 21 on Wayland with Ubuntu 26.04. We fixed some of what they showed, and then it was 25 and 24.
 
 Please read the number with this in mind:
 
@@ -104,9 +115,13 @@ a design from 2016) it took 8 to 94 s, half of them less than 35 s, and it did t
 
 **On other systems** we tried less, on the machines that GitHub lends out:
 
-- **GNOME on Wayland:** 24 of the same 30, on a virtual PC with Ubuntu 24.04, 15 to 58 s each. Copying
-  the file went wrong too: it selected the Desktop folder, did not open it, and the copy went to the
-  folder around it.
+- **GNOME on Wayland:** with 0.2.0, 24 of the same 30 on a virtual PC with Ubuntu 24.04, 15 to 58 s
+  each. Shortly before 0.2.1, 27 of 30 on Ubuntu 24.04 and 25 of 30 on 26.04, on virtual screens. Nobody
+  could click the red card there, so the trash and deleting a contact stopped at it, as they should.
+- **Days and times:** 21 more requests for GNOME's calendar, such as "add Rent to my calendar on the
+  3rd", "add a car inspection to my calendar in 5 weeks" and "put a call with Leo in my calendar
+  tomorrow at 4:15 pm for 30 minutes". Shortly before 0.2.1, 21 of 21 were right on Ubuntu 24.04 and 21 of 21 on
+  26.04: one event, on that day, with that start and end.
 - **Windows Server 2025:** 6 of 6. It wrote in Notepad, worked out 18 times 7, made a folder and
   renamed a file in File Explorer, opened github.com, and waited for a click before deleting a file.
   Nobody clicked, and the file stayed. A turn took 2 to 14 s on that machine's 4 virtual processors.

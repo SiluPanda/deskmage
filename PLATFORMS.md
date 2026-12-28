@@ -223,6 +223,9 @@ keyboard and a mouse of its own, which play the user:
 
 With GNOME 46 as Ubuntu 24.04 has it, and GNOME 50 as Ubuntu 26.04 has it, on virtual screens:
 
+- 30 everyday requests to the small local model: 27 went right on 24.04 and 25 on 26.04. Two of the
+  others waited for a click on the red card, which nobody could give there. And 21 for events on a
+  day, and at a time, that a person would name: 21 and 21 ([docs/MODEL.md](docs/MODEL.md)).
 - Nine of GNOME's own apps opened by name, and four of them once more from behind the others.
   Each was in front afterwards. (Up to 0.2.0, most of them opened without a window on 26.04.)
 - Firefox and Chrome by name, and web pages in both: with the browser closed, behind another
