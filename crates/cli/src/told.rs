@@ -8,7 +8,8 @@ use std::io::{self, Write};
 use deskmage_brain::planner::compact;
 use deskmage_brain::task::{Progress, TaskOutcome, TaskReport, is_verdict};
 use deskmage_core::platform::PlatformError;
-use deskmage_core::runner::{BatchEvent, StepError, StepOutcome, StepReport};
+use deskmage_core::playbook::ReplayOutcome;
+use deskmage_core::runner::{BatchEvent, BatchStatus, StepError, StepOutcome, StepReport};
 use deskmage_core::snapshot::TokenError;
 
 use crate::demo::Style;
@@ -59,6 +60,40 @@ pub fn lacked_a_planner(report: &TaskReport) -> bool {
         )
 }
 
+/// Where a saved task stopped, or why the built-in rules did, if no planner
+/// went on from there: in words for a person. A client gets the exact ones.
+fn stopped_at(report: &TaskReport) -> Option<String> {
+    if !report.turns.is_empty() {
+        return None;
+    }
+    match (&report.outcome, &report.instant, &report.playbook) {
+        (TaskOutcome::Failed { .. }, Some(run), _) => match &run.batch.status {
+            // The planner was asked about that, and it is what failed.
+            BatchStatus::Failed {
+                error: StepError::NoSuchApp { .. },
+                ..
+            } => None,
+            BatchStatus::Failed { error, .. } | BatchStatus::Diverged { error, .. } => {
+                Some(why(error))
+            }
+            _ => None,
+        },
+        (TaskOutcome::GaveUp { .. }, None, Some(run)) => match &run.replay.as_ref()?.outcome {
+            ReplayOutcome::Drifted(d) => {
+                let place = if d.check { "after" } else { "at" };
+                let why = why(&d.error);
+                Some(format!(
+                    "stopped {place} step {} ({}): {why}",
+                    d.step + 1,
+                    d.what
+                ))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// How the task ended. `no_planner` is why there was none, if so.
 pub fn ending(report: &TaskReport, no_planner: Option<&str>) -> String {
     match &report.outcome {
@@ -88,7 +123,7 @@ pub fn ending(report: &TaskReport, no_planner: Option<&str>) -> String {
                     format!("{}. If it is something else, {why}", no_app(app))
                 }
                 (_, Some(why)) => why.to_string(),
-                (_, None) => reason.clone(),
+                (_, None) => stopped_at(report).unwrap_or_else(|| reason.clone()),
             }
         }
     }
@@ -112,6 +147,10 @@ fn why(e: &StepError) -> String {
         | StepError::Platform(PlatformError::ElementGone) => "the screen changed".into(),
         StepError::Disabled => "it is disabled".into(),
         StepError::Timeout { .. } => "it took too long".into(),
+        // The backends say which app it is.
+        StepError::Platform(PlatformError::Timeout(who)) if who.ends_with(" does not answer") => {
+            who.clone()
+        }
         e => {
             let e = e.to_string();
             match e.char_indices().nth(ERROR) {
@@ -268,9 +307,9 @@ mod tests {
 
     use deskmage_bench::rig::Rig;
     use deskmage_bench::sim::SimConfig;
-    use deskmage_brain::task::{Task, TaskConfig, TaskUsage};
-    use deskmage_core::playbook::Args;
-    use deskmage_core::runner::StepError;
+    use deskmage_brain::task::{InstantRun, PlaybookRun, Task, TaskConfig, TaskUsage};
+    use deskmage_core::playbook::{Args, Drift, Replay};
+    use deskmage_core::runner::{BatchResult, StepError};
     use tokio::sync::mpsc;
 
     use super::*;
@@ -453,6 +492,82 @@ mod tests {
             "Not done: no app here is called “trip ideas”. If it is something else, that needs \
              a planning model. (0 steps, 0.2 s)\n"
         );
+    }
+
+    /// The bar says only how it ended, so that has to say what went wrong.
+    #[test]
+    fn a_saved_task_and_a_rule_that_stopped_say_where_and_why() {
+        let hangs = || PlatformError::Timeout("Finder does not answer".into());
+        let drift = |check, error| {
+            let mut r = report(TaskOutcome::GaveUp {
+                reason: "playbook empty-the-trash stopped at step 1".into(),
+            });
+            r.playbook = Some(PlaybookRun {
+                name: "empty-the-trash".into(),
+                version: 1,
+                trigger: "empty the trash".into(),
+                skipped: None,
+                replay: Some(Replay {
+                    playbook: "empty-the-trash".into(),
+                    version: 1,
+                    outcome: ReplayOutcome::Drifted(Drift {
+                        step: 0,
+                        check,
+                        error,
+                        what: "open Finder".into(),
+                        observation: None,
+                    }),
+                    batches: Vec::new(),
+                    elapsed: Duration::ZERO,
+                }),
+            });
+            r
+        };
+        let late = || StepError::Timeout {
+            op: "open_app",
+            ms: 5000,
+        };
+        assert_eq!(
+            ending(&drift(false, hangs().into()), None),
+            "stopped at step 1 (open Finder): Finder does not answer"
+        );
+        assert_eq!(
+            ending(&drift(false, late()), None),
+            "stopped at step 1 (open Finder): it took too long"
+        );
+        assert_eq!(
+            ending(&drift(true, late()), None),
+            "stopped after step 1 (open Finder): it took too long"
+        );
+
+        let by_rule = |error: StepError| {
+            let mut r = report(TaskOutcome::Failed {
+                error: error.to_string(),
+            });
+            r.instant = Some(InstantRun {
+                rule: "open_app",
+                batch: BatchResult {
+                    id: "task-open_app".into(),
+                    status: BatchStatus::Failed { step: 0, error },
+                    steps: Vec::new(),
+                    generation: 0,
+                    delta: None,
+                    observation: None,
+                },
+            });
+            r
+        };
+        assert_eq!(
+            ending(&by_rule(hangs().into()), None),
+            "Finder does not answer"
+        );
+
+        // A planner took over, and what it says counts.
+        let mut r = drift(false, late());
+        r.outcome = TaskOutcome::Failed {
+            error: "the planner timed out".into(),
+        };
+        assert_eq!(ending(&r, None), "the planner timed out");
     }
 
     #[test]

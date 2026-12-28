@@ -21,9 +21,15 @@ All notable changes to `deskmage` are documented in this file.
 - **On a Mac, the menu bar and the command bar show Deskmage's own mark,** a
   pointer inside an open pointer, instead of a wand. It is dimmed in the menu
   bar while Deskmage is stopped.
+- **When a saved task cannot go on, the command bar says where it stopped and
+  why** in plain words, such as "stopped at step 1 (open Finder): Finder does
+  not answer".
 
 ### Fixed
 
+- **On a Mac, an app that hangs no longer holds Deskmage up.** Opening one could
+  take over half a minute, and the next step failed with an error number. Now
+  Deskmage says after about five seconds that the app does not answer.
 - **On Linux and Windows, the approval card shows names in Chinese, Japanese,
   Korean, Arabic, Hebrew and Hindi.** It drew an empty box for every letter that
   its font lacks, and could not say which file it was about. Such a letter now

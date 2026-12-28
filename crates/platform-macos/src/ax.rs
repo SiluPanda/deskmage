@@ -215,7 +215,7 @@ fn perform_error(code: i32) -> PlatformError {
         -5 => PlatformError::NotTaken("it takes a number, a percentage, or on or off".into()),
         -25201 => PlatformError::Unsupported("the element takes no such value".into()),
         -25211 => PlatformError::PermissionDenied("Accessibility".into()),
-        -25204 => PlatformError::Timeout("the app did not complete the AX request".into()),
+        -25204 => PlatformError::Timeout("the app does not answer".into()),
         -25205 | -25206 | -25208 => {
             PlatformError::Unsupported("the element does not support this operation".into())
         }

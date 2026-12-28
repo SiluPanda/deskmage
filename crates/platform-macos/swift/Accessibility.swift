@@ -78,10 +78,12 @@ private func currentEpoch(pid: pid_t) -> UInt64 {
 
 // MARK: - Attribute access
 
+/// The most seconds that an app gets to answer a request. One that stops
+/// answering must not stall the engine for the default six.
+private let answerWait: Float = 1.0
+
 private let setupOnce: Void = {
-    // Bound every AX request: an app that stops answering must not stall
-    // the engine for the default six seconds.
-    AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 1.0)
+    AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), answerWait)
 }()
 
 private func isAXError(_ v: AnyObject) -> Bool {
@@ -399,6 +401,12 @@ private func writeApp(_ w: inout JSONWriter, pid: pid_t, windowTitle: Bool, page
     w.endObject()
 }
 
+/// That an app answers nothing, for a person too. deskmage-cli knows the end
+/// of it, and the Linux backend says the same.
+private func silent(_ app: String) -> String {
+    "\(app) does not answer"
+}
+
 private func axErrorCode(_ e: AXError) -> String {
     switch e {
     case .apiDisabled: return "permission"
@@ -582,7 +590,9 @@ public func od_ax_snapshot(
         }
     }
     guard let found else {
-        return odError(axErrorCode(err), "reading windows of pid \(pid): AXError \(err.rawValue)", len)
+        let what = err == .cannotComplete
+            ? silent(appIdentity(pid).name) : "reading windows of pid \(pid): AXError \(err.rawValue)"
+        return odError(axErrorCode(err), what, len)
     }
     pagePids.with { pids in
         if found.page == nil { pids.remove(pid) } else { pids.insert(pid) }
@@ -1457,9 +1467,27 @@ private func showsWindow(_ pid: pid_t) -> Bool {
     }
 }
 
+/// How many requests in a row an app may leave without an answer before it
+/// counts as hanging: it can be busy for a moment.
+private let unanswered = 4
+
+/// Whether `pid` hangs, so that every request to it waits until it times out.
+/// An app that takes no requests at all says so at once, and does not hang.
+private func hangs(_ pid: pid_t) -> Bool {
+    let app = appElement(pid)
+    let soon = DispatchTimeInterval.milliseconds(Int(answerWait * 900))
+    return (0..<unanswered).allSatisfy { _ in
+        let asked = DispatchTime.now()
+        var v: CFTypeRef?
+        return AXUIElementCopyAttributeValue(app, "AXRole" as CFString, &v) == .cannotComplete
+            && DispatchTime.now() > asked + soon
+    }
+}
+
 /// Launch or activate an app by name, bundle id or absolute `.app` path. One
 /// that is running without a window is opened as by a click in the Dock, so
-/// that it makes one.
+/// that it makes one. One that hangs is told of and left alone: whoever opened
+/// it would wait half a minute for a window.
 /// Returns the app record once it is running (activation is reported by
 /// AX notifications; the engine waits for it).
 @_cdecl("od_ax_open_app")
@@ -1477,6 +1505,9 @@ public func od_ax_open_app(_ name: UnsafePointer<CChar>?, _ len: UnsafeMutablePo
         writeApp(&w, pid: running.processIdentifier, windowTitle: false)
         w.endObject()
         return odBuffer(w.out, len)
+    }
+    if let running, running.isFinishedLaunching, hangs(running.processIdentifier) {
+        return odError("timeout", silent(running.localizedName ?? name), len)
     }
     guard let url = running?.bundleURL ?? findApp(name) else {
         return odError("not_found", "no application named \(name)", len)
