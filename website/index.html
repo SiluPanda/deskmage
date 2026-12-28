@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -13,255 +13,287 @@
   <meta property="og:image:width" content="1280" />
   <meta property="og:image:height" content="640" />
   <meta name="twitter:card" content="summary_large_image" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="theme-color" content="#f0f0ec" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#0f1013" media="(prefers-color-scheme: dark)" />
   <link rel="icon" type="image/svg+xml" href="assets/deskmage.svg" />
   <link rel="stylesheet" href="styles.css" />
+  <script>
+    // Before the first paint: the saved theme, and a mark that scripts run
+    (function (r) {
+      r.className = 'js';
+      try { var t = localStorage.getItem('deskmage-theme'); if (t === 'light' || t === 'dark') r.setAttribute('data-theme', t); } catch (e) {}
+    })(document.documentElement);
+  </script>
 </head>
 <body>
+  <a class="skip" href="#main">Skip to the content</a>
+
   <header class="nav">
-    <div class="container nav-inner">
-      <a class="brand" href="#">
-        <img src="assets/deskmage.svg" alt="deskmage logo" />
-        <span>deskmage</span>
-      </a>
-      <nav class="nav-links" aria-label="Primary">
-        <a href="#brain">Choose the brain</a>
-        <a href="#safety">Safety</a>
-        <a href="#install">Install</a>
-        <a href="#agents">Connect your agent</a>
-      </nav>
-      <div class="nav-actions">
-        <button id="theme-toggle" class="icon-btn" type="button" title="Toggle theme" aria-label="Switch to light theme">☀</button>
-        <a class="btn btn-primary btn-sm" href="https://github.com/SiluPanda/deskmage">GitHub</a>
-      </div>
+    <a class="brand" href="#">
+      <img src="assets/deskmage.svg" alt="" width="34" height="34" />
+      <span>Deskmage</span>
+    </a>
+    <nav aria-label="Primary">
+      <a href="#brain">Choose the brain</a>
+      <a href="#safety">Safety</a>
+      <a href="#install">Install</a>
+      <a href="#agents">Connect your agent</a>
+    </nav>
+    <div class="nav-actions">
+      <button id="theme-toggle" type="button" aria-label="Switch theme">
+        <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true"><path d="M2 2h16v16H2z" fill="none" stroke="currentColor" stroke-width="2" /><path d="M10 2h8v16h-8z" fill="currentColor" /></svg>
+      </button>
+      <a class="nav-git" href="https://github.com/SiluPanda/deskmage">GitHub</a>
     </div>
   </header>
 
-  <main>
+  <main id="main">
     <section class="hero">
-      <div class="container">
-        <h1>Tell your computer what to do.<br />It does the clicking.</h1>
-        <p class="hero-sub">
+      <h1>Tell your computer what to do. <i>It does the clicking.</i></h1>
+      <div class="hero-more">
+        <p>
           Deskmage is an open-source alternative to OpenAI Skydive that runs on your own computer.
           Use our small local model, a cloud model, or just the built-in rules. It asks you before
           anything risky.
         </p>
-        <div class="hero-ctas">
-          <a class="btn btn-primary" href="#install">Install</a>
-          <a class="btn btn-secondary" href="https://github.com/SiluPanda/deskmage">See it on GitHub</a>
-        </div>
-
-        <div class="terminal-frame">
-          <video id="film" autoplay muted loop playsinline controls poster="assets/desktop.jpg" width="1280" height="800"
-            aria-label="Deskmage on an Ubuntu desktop: it adds a contact, makes a folder and moves a file into it, and shows a card that asks before it puts a file in the trash">
-            <source src="assets/desktop.mp4" type="video/mp4" />
-          </video>
-        </div>
-        <p class="terminal-caption">
-          Real apps on Ubuntu 24.04, in real time. Our local model does the thinking, on a server's
-          processor and without a graphics card. The last request would delete a file, so it waits
-          for a click.
+        <p class="actions">
+          <a class="btn" href="#install">Install</a>
+          <a class="btn btn-line" href="https://github.com/SiluPanda/deskmage">See it on GitHub</a>
+        </p>
+      </div>
+      <span class="lead" aria-hidden="true"></span>
+      <div class="maze">
+        <!-- The picture is maze(356) from app.js, and the line is its one way from the edge to the pointer. -->
+        <svg viewBox="0 0 880 760" preserveAspectRatio="xMinYMid slice" aria-hidden="true" focusable="false">
+          <path class="walls" d="M405.1 212.8L389.9 175.3L389.9 527.7L405.1 492.3ZM405.1 492.3L389.9 527.7L485.6 432.1L480.4 416.9ZM480.4 416.9L485.6 432.1L513.6 432.1L513.6 416.9ZM546.4 416.9L546.4 432.1L646.7 432.1L609.2 416.9ZM405.1 212.8L389.9 175.3L646.7 432.1L609.2 416.9ZM377.8 146.8L364.2 113.3L364.2 257.2L377.8 257.2ZM377.8 290L364.2 290L364.2 589.8L377.8 558.1ZM377.8 558.1L364.2 589.8L496.3 457.8L491.6 444.2ZM491.6 444.2L496.3 457.8L708.7 457.8L675.2 444.2ZM377.8 146.8L364.2 113.3L410.2 159.2L400.1 169.2ZM423.4 192.4L433.4 182.4L493.6 242.7L483.6 252.7ZM506.8 275.9L516.9 265.9L708.7 457.8L675.2 444.2ZM350.5 81L338.5 51.2L338.5 112.5L350.5 112.5ZM350.5 145.3L338.5 145.3L338.5 358.5L350.5 358.5ZM350.5 391.3L338.5 391.3L338.5 652L350.5 623.9ZM350.5 623.9L338.5 652L507 483.5L502.9 471.5ZM502.9 471.5L507 483.5L770.8 483.5L741 471.5ZM350.5 81L338.5 51.2L542.8 255.5L533.9 264.4ZM557.1 287.6L566.1 278.7L770.8 483.5L741 471.5ZM323.3 15.3L312.7 -11.1L312.7 54.4L323.3 54.4ZM323.3 87.3L312.7 87.3L312.7 714.3L323.3 689.5ZM323.3 689.5L312.7 714.3L517.7 509.3L514.1 498.7ZM514.1 498.7L517.7 509.3L833.1 509.3L806.7 498.7ZM323.3 15.3L312.7 -11.1L381.9 58.2L374.1 66ZM397.3 89.3L405.2 81.4L690.2 366.4L682.3 374.3ZM705.6 397.5L713.4 389.7L833.1 509.3L806.7 498.7ZM296.1 -50.3L286.9 -73.4L286.9 120.4L296.1 120.4ZM296.1 153.2L286.9 153.2L286.9 345.2L296.1 345.2ZM296.1 378L286.9 378L286.9 631.8L296.1 631.8ZM296.1 664.7L286.9 664.7L286.9 776.8L296.1 755ZM296.1 755L286.9 776.8L528.5 535.1L525.3 525.9ZM525.3 525.9L528.5 535.1L580.2 535.1L580.2 525.9ZM613 525.9L613 535.1L895.4 535.1L872.3 525.9ZM296.9 -49.6L303.8 -56.4L543 182.7L536.1 189.6ZM559.4 212.9L566.2 206L816.2 455.9L809.3 462.8ZM832.5 486L839.4 479.1L895.4 535.1L872.3 525.9ZM269 -53L261 -53L261 668.8L269 668.8ZM269 701.7L261 701.7L261 813L269 813ZM279.1 810.3L284.6 815.7L539.2 561L536.5 553ZM536.5 553L539.2 561L719.2 561L719.2 553ZM752 553L752 561L933 561L933 553ZM334.9 -50L340.9 -56L836.3 439.4L830.3 445.4ZM853.5 468.7L859.5 462.7L936 539.1L930 545.1ZM242 -53L235 -53L235 280L242 280ZM242 312.8L235 312.8L235 632.8L242 632.8ZM242 665.7L235 665.7L235 813L242 813ZM317 810.7L321.7 815.3L550 587L547.6 580ZM547.6 580L550 587L610.8 587L610.8 580ZM643.7 580L643.7 587L933 587L933 580ZM372.8 -50.4L377.9 -55.6L663.5 230L658.3 235.2ZM681.6 258.4L686.7 253.2L822.4 388.9L817.3 394.1ZM840.5 417.3L845.7 412.2L935.6 502.1L930.4 507.2ZM215 -53L209 -53L209 152.7L215 152.7ZM215 185.6L209 185.6L209 478.8L215 478.8ZM215 511.7L209 511.7L209 813L215 813ZM354.8 811L358.8 815L496 677.8L492 673.8ZM515.2 650.6L519.2 654.6L560.8 613L558.8 607ZM558.8 607L560.8 613L933 613L933 607ZM410.6 -50.8L415 -55.2L492.6 22.3L488.1 26.7ZM511.4 50L515.8 45.6L737.9 267.7L733.5 272.1ZM756.7 295.3L761.1 290.9L935.2 465L930.8 469.4ZM188 -53L183 -53L183 186.1L188 186.1ZM188 219L183 219L183 575.7L188 575.7ZM188 608.6L183 608.6L183 813L188 813ZM392.6 811.3L396 814.7L571.7 639L569.9 634ZM569.9 634L571.7 639L795.6 639L795.6 634ZM828.5 634L828.5 639L933 639L933 634ZM448.4 -51.1L452.2 -54.9L546.2 39.1L542.4 42.9ZM565.7 66.1L569.4 62.4L607.7 100.7L603.9 104.4ZM627.2 127.6L630.9 123.9L793.3 286.2L789.5 290ZM812.8 313.2L816.5 309.5L934.9 427.8L931.1 431.6ZM161.1 -53L156.9 -53L156.9 97L161.1 97ZM161.1 129.8L156.9 129.8L156.9 392.1L161.1 392.1ZM161.1 424.9L156.9 424.9L156.9 813L161.1 813ZM430.4 811.6L433.2 814.4L582.5 665.1L581 660.9ZM581 660.9L582.5 665.1L667 665.1L667 660.9ZM699.9 660.9L699.9 665.1L933 665.1L933 660.9ZM486.2 -51.4L489.3 -54.6L651.7 107.8L648.5 110.9ZM671.8 134.1L674.9 131L934.6 390.7L931.4 393.8ZM134.2 -53L130.8 -53L130.8 177.9L134.2 177.9ZM134.2 210.8L130.8 210.8L130.8 518.1L134.2 518.1ZM134.2 550.9L130.8 550.9L130.8 813L134.2 813ZM468.1 811.8L470.4 814.2L593.3 691.2L592.1 687.8ZM592.1 687.8L593.3 691.2L634.6 691.2L634.6 687.8ZM667.5 687.8L667.5 691.2L933 691.2L933 687.8ZM524 -51.7L526.5 -54.3L610.1 29.2L607.5 31.8ZM630.7 55.1L633.3 52.5L698.5 117.7L695.9 120.3ZM719.2 143.5L721.8 140.9L934.3 353.5L931.7 356ZM107.4 -53L104.6 -53L104.6 371.8L107.4 371.8ZM107.4 404.6L104.6 404.6L104.6 648.3L107.4 648.3ZM107.4 681.2L104.6 681.2L104.6 813L107.4 813ZM505.8 812L507.7 814L604.2 717.4L603.2 714.6ZM603.2 714.6L604.2 717.4L741.6 717.4L741.6 714.6ZM774.5 714.6L774.5 717.4L933 717.4L933 714.6ZM561.7 -51.9L563.8 -54.1L648.3 30.5L646.2 32.6ZM669.4 55.8L671.6 53.7L773.9 156.1L771.8 158.2ZM795.1 181.4L797.2 179.3L934.1 316.2L931.9 318.3ZM80.7 -53L78.3 -53L78.3 101.3L80.7 101.3ZM80.7 134.2L78.3 134.2L78.3 439.5L80.7 439.5ZM80.7 472.4L78.3 472.4L78.3 813L80.7 813ZM543.4 812.2L545 813.8L615.1 743.7L614.3 741.3ZM614.3 741.3L615.1 743.7L660.5 743.7L660.5 741.3ZM693.4 741.3L693.4 743.7L933 743.7L933 741.3ZM599.3 -52.1L601.1 -53.9L720.5 65.6L718.8 67.3ZM742 90.5L743.7 88.8L933.9 278.9L932.1 280.7ZM53.9 -53L52.1 -53L52.1 126.5L53.9 126.5ZM53.9 159.3L52.1 159.3L52.1 590.2L53.9 590.2ZM53.9 623.1L52.1 623.1L52.1 813L53.9 813ZM637 -52.3L638.4 -53.7L801.8 109.8L800.4 111.2ZM823.7 134.4L825.1 133L933.7 241.6L932.3 243ZM27.3 -53L25.7 -53L25.7 28.3L27.3 28.3ZM27.3 61.2L25.7 61.2L25.7 345.9L27.3 345.9ZM27.3 378.7L25.7 378.7L25.7 533.6L27.3 533.6ZM27.3 566.5L25.7 566.5L25.7 687.8L27.3 687.8ZM27.3 720.6L25.7 720.6L25.7 813L27.3 813ZM674.6 -52.4L675.7 -53.6L824.1 94.8L823 96ZM846.2 119.2L847.3 118L933.6 204.3L932.4 205.4ZM0.6 -53L-0.6 -53L-0.6 363.6L0.6 363.6ZM0.6 396.4L-0.6 396.4L-0.6 813L0.6 813ZM712.1 -52.5L713.1 -53.5L804.6 38L803.7 39ZM826.9 62.2L827.9 61.3L933.5 166.9L932.5 167.9ZM749.7 -52.6L750.5 -53.4L834.3 30.3L833.4 31.2ZM856.7 54.4L857.5 53.6L933.4 129.5L932.6 130.3ZM787.2 -52.6L788 -53.4L933.4 92L932.6 92.8ZM824.6 -52.6L825.5 -53.4L933.4 54.5L932.6 55.4ZM397.5 459.3L371 459.3L371 473.6L397.5 473.6ZM441.4 200.5L460.2 181.7L469.6 191.2L450.9 209.9ZM344.5 316.7L318 316.7L318 328L344.5 328ZM577.7 299.3L596.5 280.6L604.9 289L586.1 307.7ZM318 253.9L291.5 253.9L291.5 263.8L318 263.8ZM583.6 267.7L602.3 248.9L609.7 256.3L591 275.1ZM291.5 182.2L265 182.2L265 190.8L291.5 190.8ZM291.5 614.3L265 614.3L265 623L291.5 623ZM580.9 227.5L599.6 208.7L606 215.2L587.3 233.9ZM265 466.9L238.5 466.9L238.5 474.4L265 474.4ZM679.9 289L698.6 270.3L704.2 275.9L685.5 294.6ZM446.1 55.2L464.8 36.5L470.4 42.1L451.7 60.8ZM238.5 357.1L212 357.1L212 363.6L238.5 363.6ZM513.2 84.8L531.9 66.1L536.7 70.9L518 89.6ZM212 439.5L185.5 439.5L185.5 445L212 445ZM642.2 176.4L661 157.7L665 161.7L646.3 180.5ZM185.5 289.6L159 289.6L159 294.3L185.5 294.3ZM185.5 657.3L159 657.3L159 661.9L185.5 661.9ZM577.6 74.3L596.4 55.6L599.8 59L581.1 77.8ZM159 496L132.5 496L132.5 499.9L159 499.9ZM159 687.8L132.5 687.8L132.5 691.6L159 691.6ZM626.7 86L645.5 67.2L648.3 70.1L629.6 88.8ZM132.5 499.3L106 499.3L106 502.5L132.5 502.5ZM106 324.2L79.5 324.2L79.5 326.8L106 326.8ZM684.3 68.6L703.1 49.9L705 51.8L686.2 70.5ZM79.5 233.8L53 233.8L53 235.9L79.5 235.9ZM79.5 691.5L53 691.5L53 693.6L79.5 693.6ZM53 401.2L26.5 401.2L26.5 402.9L53 402.9ZM53 643L26.5 643L26.5 644.7L53 644.7ZM26.5 290.3L0 290.3L0 291.8L26.5 291.8Z" />
+          <path class="home" d="M424 258L564 398L472 398L424 446Z" />
+          <path class="thread" d="M0 380L13.3 380L13.3 550.1L39.8 550.1L39.8 606.6L66.3 606.6L66.3 456L92.8 456L92.8 388.2L119.3 388.2L119.3 194.4L145.8 194.4L145.8 408.5L172.3 408.5L172.3 592.2L198.8 592.2L198.8 495.2L225.3 495.2L225.3 649.3L251.8 649.3L251.8 685.2L278.3 685.2L278.3 648.3L304.8 648.3L304.8 733.9L521.4 517.3L851.9 517.3L707.3 372.6L688.5 391.3L787.9 490.8L510.4 490.8L331.3 669.9L331.3 374.9L357.8 374.9L357.8 605.9L499.4 464.3L723.9 464.3L509.6 249.9L490.9 268.7L660 437.8L530 437.8L530 398" />
+        </svg>
+        <canvas aria-hidden="true"></canvas>
+        <svg class="pointer" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M2 2v19l5.600-5.600h8z" /></svg>
+        <p class="maze-note">
+          <span>Pick any spot in the maze.</span>
+          <button type="button" id="again">Draw another</button>
         </p>
       </div>
     </section>
 
+    <figure class="film">
+      <video id="film" autoplay muted loop playsinline controls poster="assets/desktop.jpg" width="1280" height="800"
+        aria-label="Deskmage on an Ubuntu desktop: it adds a contact, makes a folder and moves a file into it, and shows a card that asks before it puts a file in the trash">
+        <source src="assets/desktop.mp4" type="video/mp4" />
+      </video>
+      <figcaption>
+        <p>Real apps on Ubuntu 24.04, in real time.</p>
+        <p>
+          Our local model does the thinking, on a server's processor and without a graphics card.
+          The last request would delete a file, so it waits for a click.
+        </p>
+      </figcaption>
+    </figure>
+
     <section id="use" class="band">
-      <div class="container">
-        <div class="section-head">
-          <h2>Ask in your own words</h2>
-          <p>Deskmage names each step as it does it, and asks when something is missing.</p>
+      <div class="head">
+        <h2>Ask in your own words</h2>
+        <p>Deskmage names each step as it does it, and asks when something is missing.</p>
+      </div>
+      <div class="body rows">
+        <div>
+          <h3>Type it</h3>
+          <p>On a Mac, press <kbd>⌃⌥Space</kbd> in any app and type what you want.</p>
         </div>
-        <div class="cards three">
-          <div class="card">
-            <h3>Type it</h3>
-            <p>On a Mac, press <kbd>⌃⌥Space</kbd> in any app and type what you want.</p>
-          </div>
-          <div class="card">
-            <h3>Say it</h3>
-            <p>Hold the same keys and speak. Your Mac turns it into text by itself, and no audio leaves it.</p>
-          </div>
-          <div class="card">
-            <h3>Ask in the terminal</h3>
-            <p>On any system: <code>deskmage task "add Anna Silva to my contacts, her number is 555 0142"</code></p>
-          </div>
+        <div>
+          <h3>Say it</h3>
+          <p>Hold the same keys and speak. Your Mac turns it into text by itself, and no audio leaves it.</p>
+        </div>
+        <div>
+          <h3>Ask in the terminal</h3>
+          <p>On any system: <code>deskmage task "add Anna Silva to my contacts, her number is 555 0142"</code></p>
         </div>
       </div>
     </section>
 
     <section id="model" class="band">
-      <div class="container">
-        <div class="section-head">
-          <h2>A small model of our own</h2>
-          <p>
-            A 48 MB add-on teaches Google's Gemma 4 E2B to use a computer, offline and without a graphics
-            card. It reads the names of buttons and fields, not pictures.
-          </p>
-        </div>
-        <div class="cards three stats">
-          <div class="card">
-            <h3>5% → 95%</h3>
-            <p>Tasks finished in our simulator, without the add-on and with it.</p>
-          </div>
-          <div class="card">
-            <h3>25 of 30</h3>
-            <p>Everyday requests in real apps on Ubuntu, such as moving a file or adding a contact.</p>
-          </div>
-          <div class="card">
-            <h3>11 of 11</h3>
-            <p>Everyday requests in Apple's own apps, on each of macOS 15, 26 and 27.</p>
-          </div>
-        </div>
+      <div class="head">
+        <h2>A small model of our own</h2>
+        <p>
+          A 48&nbsp;MB add-on teaches Google's Gemma&nbsp;4&nbsp;E2B to use a computer, offline and without a graphics
+          card. It reads the names of buttons and fields, not pictures.
+        </p>
         <p class="more"><a href="https://github.com/SiluPanda/deskmage/blob/main/docs/MODEL.md">The numbers, and what it gets wrong</a></p>
+      </div>
+      <div class="body facts">
+        <div class="fact wide">
+          <h3>5% <span aria-hidden="true">→</span><span class="vh">to</span> 95%</h3>
+          <p>Tasks finished in our simulator, without the <span class="nb">add-on</span> and with it.</p>
+          <div class="tally" aria-hidden="true">
+            <span>Without</span><i style="--n:20;--on:1"></i>
+            <span>With</span><i style="--n:20;--on:19"></i>
+          </div>
+        </div>
+        <div class="fact">
+          <h3>25 of 30</h3>
+          <p>Everyday requests in real apps on Ubuntu, such as moving a file or adding a contact.</p>
+          <div class="tally" aria-hidden="true">
+            <i style="--n:15;--on:15"></i><i style="--n:15;--on:10"></i>
+          </div>
+        </div>
+        <div class="fact">
+          <h3>11 of 11</h3>
+          <p>Everyday requests in Apple's own apps, on each of macOS 15, 26 and 27.</p>
+          <div class="tally" aria-hidden="true">
+            <span>15</span><i style="--n:11;--on:11"></i>
+            <span>26</span><i style="--n:11;--on:11"></i>
+            <span>27</span><i style="--n:11;--on:11"></i>
+          </div>
+        </div>
       </div>
     </section>
 
-    <section id="brain" class="band">
-      <div class="container">
-        <div class="section-head">
-          <h2>Choose the brain</h2>
-          <p>
-            You can mix them. Rules go first, and a model is asked only for what they can't do. A task
-            that went well can be saved, and the next time it needs no model at all.
-          </p>
-        </div>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>Brain</th><th>You need</th><th>Good for</th></tr></thead>
-            <tbody>
-              <tr><td><strong>Built-in rules</strong></td><td>nothing</td><td><a href="https://github.com/SiluPanda/deskmage/blob/main/docs/GUIDE.md#commands-that-need-no-model">Plain commands</a>, at once: “open Firefox”, “go to github.com”, “mute”, and on a Mac “new tab” or “scroll down”. Tasks you have saved, with new values.</td></tr>
-              <tr><td><strong>Our local model</strong></td><td><code>deskmage models pull</code></td><td>Short requests in plain words, worked out on your computer, also offline.</td></tr>
-              <tr><td><strong>Another local model</strong></td><td>Ollama, or a server that speaks OpenAI's API</td><td>Trying what a bigger model can do on your computer.</td></tr>
-              <tr><td><strong>A cloud model</strong></td><td>a key from Anthropic, OpenAI or Google</td><td>Long tasks with many steps.</td></tr>
-              <tr><td><strong>Your AI agent</strong></td><td>Claude Code, Codex, Cursor or another MCP client</td><td>Letting an agent you already use work your computer, under your rules.</td></tr>
-            </tbody>
-          </table>
-        </div>
+    <section id="brain" class="band flat">
+      <div class="head">
+        <h2>Choose the brain</h2>
+        <p>
+          You can mix them. Rules go first, and a model is asked only for what they can't do. A task
+          that went well can be saved, and the next time it needs no model at all.
+        </p>
       </div>
+      <table>
+        <thead><tr><th scope="col">Brain</th><th scope="col">You need</th><th scope="col">Good for</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Built-in rules</th><td data-label="You need">nothing</td><td data-label="Good for"><a href="https://github.com/SiluPanda/deskmage/blob/main/docs/GUIDE.md#commands-that-need-no-model">Plain commands</a>, at once: “open Firefox”, “go to github.com”, “mute”, and on a Mac “new tab” or “scroll down”. Tasks you have saved, with new values.</td></tr>
+          <tr><th scope="row">Our local model</th><td data-label="You need"><code>deskmage models pull</code></td><td data-label="Good for">Short requests in plain words, worked out on your computer, also offline.</td></tr>
+          <tr><th scope="row">Another local model</th><td data-label="You need">Ollama, or a server that speaks OpenAI's API</td><td data-label="Good for">Trying what a bigger model can do on your computer.</td></tr>
+          <tr><th scope="row">A cloud model</th><td data-label="You need">a key from Anthropic, OpenAI or Google</td><td data-label="Good for">Long tasks with many steps.</td></tr>
+          <tr><th scope="row">Your AI agent</th><td data-label="You need">Claude Code, Codex, Cursor or another MCP client</td><td data-label="Good for">Letting an agent you already use work your computer, under your rules.</td></tr>
+        </tbody>
+      </table>
     </section>
 
     <section id="safety" class="band">
-      <div class="container">
-        <div class="section-head">
-          <h2>Safety is code, not a prompt</h2>
-          <p>
-            An agent that can click can also click the wrong thing. So every step is sorted before it
-            runs, by rules in Rust and not by instructions to a model. Green only looks, Yellow
-            changes something, and Red waits for you.
-          </p>
-        </div>
-        <div class="safety-grid">
-          <div class="firewall-examples">
-            <div class="verdict-row"><span>Scroll down, or look at the screen</span><span class="pill pill-green">Green: runs</span></div>
-            <div class="verdict-row"><span>Press “New Note”, or type into it</span><span class="pill pill-yellow">Yellow: runs</span></div>
-            <div class="verdict-row"><span>Press “Send”, “Delete” or “Buy”, in 18 languages, also spelled “Sénd”</span><span class="pill pill-red">Red: asks you</span></div>
-            <div class="verdict-row"><span>Press Return when that would press “Send”</span><span class="pill pill-red">Red: asks you</span></div>
-            <div class="verdict-row"><span>Press “Run anyway” when Windows warns of a program</span><span class="pill pill-red">Red: asks you</span></div>
-            <div class="verdict-row"><span>Press the Delete key on a file or a message</span><span class="pill pill-red">Red: asks you</span></div>
-            <div class="verdict-row"><span>Run <code>rm -rf</code> in a terminal, however it is written</span><span class="pill pill-red">Red: asks you</span></div>
-          </div>
-          <div class="cards">
-            <div class="card">
-              <h3>An agent cannot approve itself</h3>
-              <p>The protocol has no message for it, and a click made by software on the red card counts for nothing.</p>
-            </div>
-            <div class="card">
-              <h3>Passwords stay private</h3>
-              <p>What is in a password field is left out of what a model reads, and blacked out in every screenshot.</p>
-            </div>
-            <div class="card">
-              <h3>You always win</h3>
-              <p>Press <kbd>Esc</kbd> twice and everything stops. Move your mouse, and Deskmage lets go of it.</p>
-            </div>
-          </div>
-        </div>
+      <div class="head">
+        <h2>Safety is code, not a prompt</h2>
+        <p>
+          An agent that can click can also click the wrong thing. So every step is sorted before it
+          runs, by rules in Rust and not by instructions to a model. Green only looks, Yellow
+          changes something, and Red waits for you.
+        </p>
         <p class="more"><a href="https://github.com/SiluPanda/deskmage/blob/main/docs/SAFETY.md">Everything the rules cover</a></p>
+      </div>
+      <div class="body">
+        <svg width="0" height="0" class="vh" aria-hidden="true"><symbol id="go" viewBox="0 0 48 24"><path class="w" d="M24 0v7M24 17v7" /><path d="M0 12h48" /></symbol><symbol id="stop" viewBox="0 0 48 24"><path class="w" d="M24 0v24" /><path d="M0 12h17" /></symbol></svg>
+        <ul class="ledger">
+          <li class="green"><svg aria-hidden="true"><use href="#go" /></svg><span>Scroll down, or look at the screen</span><b>Green: runs</b></li>
+          <li class="yellow"><svg aria-hidden="true"><use href="#go" /></svg><span>Press “New Note”, or type into it</span><b>Yellow: runs</b></li>
+          <li class="red"><svg aria-hidden="true"><use href="#stop" /></svg><span>Press “Send”, “Delete” or “Buy”, in 18 languages, also spelled “Sénd”</span><b>Red: asks you</b></li>
+          <li class="red"><svg aria-hidden="true"><use href="#stop" /></svg><span>Press Return when that would press “Send”</span><b>Red: asks you</b></li>
+          <li class="red"><svg aria-hidden="true"><use href="#stop" /></svg><span>Press “Run anyway” when Windows warns of a program</span><b>Red: asks you</b></li>
+          <li class="red"><svg aria-hidden="true"><use href="#stop" /></svg><span>Press the Delete key on a file or a message</span><b>Red: asks you</b></li>
+          <li class="red"><svg aria-hidden="true"><use href="#stop" /></svg><span>Run <code>rm -rf</code> in a terminal, however it is written</span><b>Red: asks you</b></li>
+        </ul>
+      </div>
+      <div class="columns">
+        <div>
+          <h3>An agent cannot approve itself</h3>
+          <p>The protocol has no message for it, and a click made by software on the red card counts for nothing.</p>
+        </div>
+        <div>
+          <h3>Passwords stay private</h3>
+          <p>What is in a password field is left out of what a model reads, and blacked out in every screenshot.</p>
+        </div>
+        <div>
+          <h3>You always win</h3>
+          <p>Press <kbd>Esc</kbd> twice and everything stops. Move your mouse, and Deskmage lets go of it.</p>
+        </div>
       </div>
     </section>
 
     <section id="install" class="band">
-      <div class="container">
-        <div class="section-head">
-          <h2>Install</h2>
-          <p>Start with <code>deskmage demo</code>: a short tour on a simulated desktop.</p>
-        </div>
-        <div class="tab-box" data-tabs>
-          <div class="tab-list" role="tablist" aria-label="Systems">
-            <button class="tab-btn active" type="button" role="tab" aria-selected="true" data-tab="macos">macOS</button>
-            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="linux">Linux</button>
-            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="windows">Windows</button>
-          </div>
-          <div class="tab-panel active" data-panel="macos">
-            <p class="tab-panel-note">macOS 14 or later on Apple silicon. The download is about 10 MB, is checked against the release's checksums, and needs no sudo.</p>
-            <div class="code-block">
-              <div class="code-head"><span>Terminal</span><button class="copy-btn" type="button" data-copy>Copy</button></div>
-              <pre>curl -fsSL https://raw.githubusercontent.com/SiluPanda/deskmage/main/scripts/install.sh | sh
+      <div class="head">
+        <h2>Install</h2>
+        <p>Start with <code>deskmage demo</code>: a short tour on a simulated desktop.</p>
+      </div>
+      <div class="body">
+        <div class="tabs" data-tabs="Systems">
+          <div class="panel" id="macos">
+            <h3>macOS</h3>
+            <p>macOS 14 or later on Apple silicon. The download is about 10&nbsp;MB, is checked against the release's checksums, and needs no sudo.</p>
+            <div class="code">
+              <div><span>Terminal</span><button type="button" data-copy>Copy</button></div>
+              <pre tabindex="0">curl -fsSL https://raw.githubusercontent.com/SiluPanda/deskmage/main/scripts/install.sh | sh
 ~/.local/bin/deskmage demo</pre>
             </div>
           </div>
-          <div class="tab-panel" data-panel="linux">
-            <p class="tab-panel-note">x86_64 with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36). Works with GNOME's own apps and Chrome, on X11 and on Wayland (Ubuntu 24.04 and 26.04), on virtual screens. On Wayland it needs GNOME to click. KDE is untried. Ubuntu comes without <code>curl</code>: there, write <code>wget -qO-</code> instead of <code>curl -fsSL</code>.</p>
-            <div class="code-block">
-              <div class="code-head"><span>Terminal</span><button class="copy-btn" type="button" data-copy>Copy</button></div>
-              <pre>curl -fsSL https://raw.githubusercontent.com/SiluPanda/deskmage/main/scripts/install.sh | sh
+          <div class="panel" id="linux">
+            <h3>Linux</h3>
+            <p>x86_64 with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36). Works with GNOME's own apps and Chrome, on X11 and on Wayland (Ubuntu 24.04 and 26.04), on virtual screens. On Wayland it needs GNOME to click. KDE is untried. Ubuntu comes without <code>curl</code>: there, write <code>wget -qO-</code> instead of <code>curl -fsSL</code>.</p>
+            <div class="code">
+              <div><span>Terminal</span><button type="button" data-copy>Copy</button></div>
+              <pre tabindex="0">curl -fsSL https://raw.githubusercontent.com/SiluPanda/deskmage/main/scripts/install.sh | sh
 ~/.local/bin/deskmage demo</pre>
             </div>
           </div>
-          <div class="tab-panel" data-panel="windows">
-            <p class="tab-panel-note">Works with Notepad, File Explorer and a browser on Windows 11 and Windows Server 2025, on virtual screens. Windows 10 is untried. Unzip the file from the <a href="https://github.com/SiluPanda/deskmage/releases/latest">latest release</a> and put its folder on your <code>PATH</code>.</p>
-            <div class="code-block">
-              <div class="code-head"><span>PowerShell</span><button class="copy-btn" type="button" data-copy>Copy</button></div>
-              <pre>deskmage demo</pre>
+          <div class="panel" id="windows">
+            <h3>Windows</h3>
+            <p>Works with Notepad, File Explorer and a browser on Windows 11 and Windows Server 2025, on virtual screens. Windows 10 is untried. Unzip the file from the <a href="https://github.com/SiluPanda/deskmage/releases/latest">latest release</a> and put its folder on your <code>PATH</code>.</p>
+            <div class="code">
+              <div><span>PowerShell</span><button type="button" data-copy>Copy</button></div>
+              <pre tabindex="0">deskmage demo</pre>
             </div>
           </div>
         </div>
         <div class="then">
-          <p class="tab-panel-note">Then get the model that runs on your computer. It is 3.4 GB, and it asks before it downloads. On a Mac you can also just open Deskmage: it offers the model when a request needs one.</p>
-            <div class="code-block">
-              <div class="code-head"><span>Terminal</span><button class="copy-btn" type="button" data-copy>Copy</button></div>
-              <pre>deskmage models pull</pre>
-            </div>
+          <h3>Then get the local model</h3>
+          <p>The model that runs on your computer is 3.4&nbsp;GB, and it asks before it downloads. On a Mac you can also just open Deskmage: it offers the model when a request needs one.</p>
+          <div class="code">
+            <div><span>Terminal</span><button type="button" data-copy>Copy</button></div>
+            <pre tabindex="0">deskmage models pull</pre>
+          </div>
         </div>
       </div>
     </section>
 
     <section id="agents" class="band">
-      <div class="container">
-        <div class="section-head">
-          <h2>Or let your AI agent use it</h2>
-          <p>
-            Start <code>deskmage daemon</code> (the Mac app runs it for you) and add Deskmage to your
-            agent as an MCP server. The daemon holds the permissions, the safety checks and the red card.
-            Try <code>deskmage daemon --sim</code> first: the agent then works on a simulated desktop.
-          </p>
-        </div>
-        <div class="tab-box" data-tabs>
-          <div class="tab-list" role="tablist" aria-label="Agents">
-            <button class="tab-btn active" type="button" role="tab" aria-selected="true" data-tab="claude">Claude Code</button>
-            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="codex">Codex</button>
-            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="agy">Antigravity</button>
-            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="other">Cursor, Claude Desktop and others</button>
-          </div>
-          <div class="tab-panel active" data-panel="claude">
-            <div class="code-block">
-              <div class="code-head"><span>Terminal</span><button class="copy-btn" type="button" data-copy>Copy</button></div>
-              <pre>claude mcp add --scope user deskmage -- deskmage mcp</pre>
+      <div class="head">
+        <h2>Or let your AI agent use it</h2>
+        <p>
+          Start <code>deskmage daemon</code> (the Mac app runs it for you) and add Deskmage to your
+          agent as an MCP server. The daemon holds the permissions, the safety checks and the red card.
+        </p>
+        <p>
+          Try <code>deskmage daemon --sim</code> first: the agent then works on a simulated desktop.
+        </p>
+        <p class="more"><a href="https://github.com/SiluPanda/deskmage/blob/main/docs/AGENTS.md">Setup for each agent, and tips for good results</a></p>
+      </div>
+      <div class="body">
+        <div class="tabs" data-tabs="Agents">
+          <div class="panel" id="claude">
+            <h3>Claude Code</h3>
+            <div class="code">
+              <div><span>Terminal</span><button type="button" data-copy>Copy</button></div>
+              <pre tabindex="0">claude mcp add --scope user deskmage -- deskmage mcp</pre>
             </div>
           </div>
-          <div class="tab-panel" data-panel="codex">
-            <div class="code-block">
-              <div class="code-head"><span>Terminal</span><button class="copy-btn" type="button" data-copy>Copy</button></div>
-              <pre>codex mcp add deskmage -- deskmage mcp</pre>
+          <div class="panel" id="codex">
+            <h3>Codex</h3>
+            <div class="code">
+              <div><span>Terminal</span><button type="button" data-copy>Copy</button></div>
+              <pre tabindex="0">codex mcp add deskmage -- deskmage mcp</pre>
             </div>
           </div>
-          <div class="tab-panel" data-panel="agy">
-            <div class="code-block">
-              <div class="code-head"><span>Terminal</span><button class="copy-btn" type="button" data-copy>Copy</button></div>
-              <pre>agy mcp add deskmage -- deskmage mcp</pre>
+          <div class="panel" id="agy">
+            <h3>Antigravity</h3>
+            <div class="code">
+              <div><span>Terminal</span><button type="button" data-copy>Copy</button></div>
+              <pre tabindex="0">agy mcp add deskmage -- deskmage mcp</pre>
             </div>
           </div>
-          <div class="tab-panel" data-panel="other">
-            <div class="code-block">
-              <div class="code-head"><span>MCP settings</span><button class="copy-btn" type="button" data-copy>Copy</button></div>
-              <pre>{
+          <div class="panel" id="other">
+            <h3>Cursor, Claude Desktop and others</h3>
+            <div class="code">
+              <div><span>MCP settings</span><button type="button" data-copy>Copy</button></div>
+              <pre tabindex="0">{
   "mcpServers": {
     "deskmage": { "command": "deskmage", "args": ["mcp"] }
   }
@@ -269,25 +301,27 @@
             </div>
           </div>
         </div>
-        <p class="more"><a href="https://github.com/SiluPanda/deskmage/blob/main/docs/AGENTS.md">Setup for each agent, and tips for good results</a></p>
       </div>
     </section>
   </main>
 
   <footer>
-    <div class="container footer-inner">
-      <div>Free and open source, under MIT or Apache-2.0.</div>
-      <div class="footer-links">
-        <a href="https://github.com/SiluPanda/deskmage">GitHub</a>
-        <a href="https://github.com/SiluPanda/deskmage/blob/main/docs/GUIDE.md">Guide</a>
-        <a href="https://github.com/SiluPanda/deskmage/blob/main/BENCHMARKS.md">Benchmarks</a>
-        <a href="https://github.com/SiluPanda/deskmage/blob/main/PROTOCOL.md">Protocol</a>
-        <a href="https://github.com/SiluPanda/deskmage/blob/main/SECURITY.md">Security</a>
-        <a href="https://github.com/SiluPanda/deskmage/blob/main/CONTRIBUTING.md">Contributing</a>
-      </div>
-    </div>
+  <svg class="word" viewBox="-.52 -.52 31.39 5.04" aria-hidden="true" focusable="false">
+    <defs><g id="desk"><path transform="translate(0)" d="M0 0H1.7L2.7 1V3L1.7 4H0Z" /><path transform="translate(4.05)" d="M2.3 0H0V4H2.3M0 2H2.05" /><path transform="translate(7.7)" d="M2.5 0H.8L0 .8V1.2L.8 2H1.7L2.5 2.8V3.2L1.7 4H0" /><path transform="translate(11.55)" d="M0 0V4M2.5 0V.2L.7 2H0M.7 2L2.5 3.8V4" /></g><g id="mage"><path transform="translate(15.4)" d="M0 4V0H.35L1.65 1.3L2.95 0H3.3V4" /><path transform="translate(20.05)" d="M0 4V1L1 0H1.7L2.7 1V4M0 2.6H2.7" /><path transform="translate(24.1)" d="M2.6 0H.9L0 .9V3.1L.9 4H2.6V2.1H1.4" /><path transform="translate(28.05)" d="M2.3 0H0V4H2.3M0 2H2.05" /></g></defs>
+    <g><use href="#desk" /><use href="#mage" /></g><g><use href="#desk" /><use href="#mage" /></g><g><use href="#desk" /><use href="#mage" /></g><g><use href="#desk" /><use href="#mage" /></g><use class="lit" href="#mage" />
+  </svg>
+    <p>Free and open source, under MIT or Apache-2.0.</p>
+    <nav aria-label="Project">
+      <a href="https://github.com/SiluPanda/deskmage">GitHub</a>
+      <a href="https://github.com/SiluPanda/deskmage/blob/main/docs/GUIDE.md">Guide</a>
+      <a href="https://github.com/SiluPanda/deskmage/blob/main/BENCHMARKS.md">Benchmarks</a>
+      <a href="https://github.com/SiluPanda/deskmage/blob/main/PROTOCOL.md">Protocol</a>
+      <a href="https://github.com/SiluPanda/deskmage/blob/main/SECURITY.md">Security</a>
+      <a href="https://github.com/SiluPanda/deskmage/blob/main/CONTRIBUTING.md">Contributing</a>
+    </nav>
   </footer>
 
-  <script src="app.js"></script>
+  <p class="vh" id="said" role="status"></p>
+  <script src="app.js" onerror="document.documentElement.className = ''"></script>
 </body>
 </html>
