@@ -29,10 +29,14 @@
   <sub>Real apps on Ubuntu 24.04, in real time. Our local model does the thinking, on a server's processor and without a graphics card. The last request would delete a file, so it waits for a click.</sub>
 </p>
 
-**New in 0.2: a small model of our own.** A 48 MB add-on teaches Google's Gemma 4 E2B to use a
+**A small model of our own.** A 48 MB add-on teaches Google's Gemma 4 E2B to use a
 computer, offline and without a graphics card. With it, the model finishes 95% of the tasks in our
 simulator, up from 5%, and 25 of 30 everyday requests in real Linux apps.
 [The numbers, and what it gets wrong](docs/MODEL.md).
+
+**New in 0.3.** On a Mac, the command bar and the approval card are made of the system's own glass,
+and everything moves as one. On Linux and Windows, the pill and the card move the same way. KDE
+Plasma 6 works, on X11 and on Wayland. The download is a quarter smaller. [All changes](CHANGELOG.md).
 
 ## Install
 
