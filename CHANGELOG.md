@@ -19,9 +19,9 @@ Ubuntu 26.04, and for the right day and time in a calendar.
 - **In a Mac's terminal, Return is judged by the line that it runs,** however much stands above it.
   With 0.2.0, only the first 2,000 characters of a terminal were read. After that, an old line was
   judged in its place, and a dangerous command could run without a question.
-- **A command is found behind any prompt.** With 0.2.0 and the prompt of Oh My Zsh (`➜  ~`), and many
-  others, `rm -rf` ran without a question, as Deskmage took the prompt for a part of the command. The
-  other way round, a harmless command on Fedora's prompt no longer asks.
+- **A command is found behind any prompt.** With 0.2.0 and the prompt that Oh My Zsh shows in your home
+  folder (`➜  ~`), `rm -rf` ran without a question: Deskmage took the prompt for a part of the command.
+  The other way round, `ls` no longer asks behind Fedora's prompt, or Oh My Zsh's in a git folder.
 - **Deskmage knows the commands of Windows,** those of PowerShell and of the old prompt, such as
   `Remove-Item -Recurse -Force`. That matters for PowerShell on Linux and on a Mac. In a terminal on
   Windows, Deskmage cannot read the line yet, so Return always asks there, as before.
