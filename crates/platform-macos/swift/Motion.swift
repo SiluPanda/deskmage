@@ -216,6 +216,40 @@ class StageView: NSView {
         return fx
     }
 
+    /// `face` (of `size`) with a shadow around it, in a view that is `margin`
+    /// larger on every side. macOS gives a window whose glass holds a field
+    /// with the keyboard an angular shadow; and this one grows with the face.
+    static func raised(_ face: NSView, _ size: NSSize, radius: CGFloat, margin: CGFloat) -> NSView {
+        let all = NSRect(x: 0, y: 0, width: size.width + 2 * margin, height: size.height + 2 * margin)
+        let host = NSView(frame: all)
+        host.wantsLayer = true
+        let hole = all.insetBy(dx: margin, dy: margin)
+        let edge = CGPath(roundedRect: hole, cornerWidth: radius, cornerHeight: radius, transform: nil)
+        let dark = CAShapeLayer()
+        dark.frame = all
+        dark.path = edge
+        dark.fillColor = nil
+        dark.strokeColor = NSColor(white: 0, alpha: 0.22).cgColor
+        dark.lineWidth = 1
+        dark.shadowPath = edge
+        dark.shadowOpacity = 0.3
+        dark.shadowRadius = 13
+        dark.shadowOffset = CGSize(width: 0, height: -7)
+        // Only around the face: what is under the glass shines through it.
+        let around = CGMutablePath()
+        around.addRect(all)
+        around.addPath(edge)
+        let mask = CAShapeLayer()
+        mask.frame = all
+        mask.path = around
+        mask.fillRule = .evenOdd
+        dark.mask = mask
+        host.layer?.addSublayer(dark)
+        face.frame = hole
+        host.addSubview(face)
+        return host
+    }
+
     /// A stretchable shape with Apple's continuous corners. A mask, unlike a
     /// layer's own corners, shapes the window's shadow too.
     private static func mask(_ r: CGFloat) -> NSImage {

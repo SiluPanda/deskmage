@@ -85,16 +85,28 @@ all = { level = "warn", priority = -1 }
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 debug = "line-tables-only"
 
-# The libraries are built small: they carry requests, texts and options,
-# and nobody waits for them. Those that go over every pixel or every letter
-# of a screen stay fast.
+# Light: what carries requests, texts and options is built small, as nobody
+# waits for it. The engine, the browser's and the system's side stay fast, and
+# so do the libraries that go over a whole screen, page or model file.
 [profile.release.package."*"]
 opt-level = "s"
+[profile.release.package.deskmage-brain]
+opt-level = "s"
+[profile.release.package.deskmage-cli]
+opt-level = "s"
+[profile.release.package.deskmage-mcp]
+opt-level = "s"
+[profile.release.package.deskmage-bench]
+opt-level = "s"
 [profile.release.package.jpeg-encoder]
+opt-level = 3
+[profile.release.package.serde_json]
+opt-level = 3
+[profile.release.package.sha2]
 opt-level = 3
 [profile.release.package.memchr]
 opt-level = 3

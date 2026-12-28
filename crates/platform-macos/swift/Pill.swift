@@ -87,7 +87,9 @@ import QuartzCore
     /// From the menu bar.
     private static let gap: CGFloat = 8
     /// Room for the widest pill, its shadow, and the way up from the bar.
-    private static let room = NSSize(width: 760, height: 330)
+    private static let room = NSSize(width: 760, height: 350)
+    /// How much of it is over the menu bar, for the shadow.
+    private static let over: CGFloat = 20
 
     init() {
         panel = Pill.window(NSRect(origin: .zero, size: Self.room), level: 2)
@@ -98,8 +100,7 @@ import QuartzCore
         shade.wantsLayer = true
         let soft = NSShadow()
         soft.shadowColor = NSColor(white: 0, alpha: 0.32)
-        // It must end before the menu bar, where the window does.
-        soft.shadowBlurRadius = 11
+        soft.shadowBlurRadius = 10
         soft.shadowOffset = NSSize(width: 0, height: -4)
         shade.shadow = soft
         stage.addSubview(shade)
@@ -192,7 +193,7 @@ import QuartzCore
         if changes { (label, before) = (before, label) }
         let size = lay(words)
         let new = CGRect(
-            x: ((Self.room.width - size.width) / 2).rounded(), y: Self.gap, width: size.width, height: size.height)
+            x: ((Self.room.width - size.width) / 2).rounded(), y: Self.over + Self.gap, width: size.width, height: size.height)
         let old = at
         at = new
         Motion.still {
@@ -234,7 +235,7 @@ import QuartzCore
         guard let screen = NSScreen.main ?? NSScreen.screens.first else { return false }
         let top = screen.visibleFrame.maxY
         let frame = NSRect(
-            x: (screen.frame.midX - Self.room.width / 2).rounded(), y: top - Self.room.height,
+            x: (screen.frame.midX - Self.room.width / 2).rounded(), y: top + Self.over - Self.room.height,
             width: Self.room.width, height: Self.room.height)
         if panel.frame != frame { panel.setFrame(frame, display: false) }
         if let s = start, frame.contains(s) {
@@ -254,7 +255,7 @@ import QuartzCore
 
     /// The point that it comes from and goes to.
     private var small: CGRect {
-        CGRect(x: Self.room.width / 2 - 22, y: Self.gap - 4, width: 44, height: Self.height - 6)
+        CGRect(x: Self.room.width / 2 - 22, y: Self.over + Self.gap - 4, width: 44, height: Self.height - 6)
     }
 
     private func tint(_ mode: String) {

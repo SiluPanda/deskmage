@@ -15,6 +15,8 @@ final class KeyablePanel: NSPanel {
 /// What the bar shows: the wand, the field, the microphone.
 @MainActor private final class BarFace {
     static let size = NSSize(width: 640, height: 58)
+    /// Room for the shadow around it.
+    static let margin: CGFloat = 44
     let view: NSView
     let field = NSTextField()
     let microphone = NSImageView()
@@ -46,15 +48,12 @@ final class KeyablePanel: NSPanel {
 
     /// Put the face into `panel`, in a layer that can grow and shrink.
     func fill(_ panel: NSPanel) {
-        let host = NSView(frame: view.frame)
-        host.wantsLayer = true
-        host.addSubview(view)
-        panel.contentView = host
+        panel.contentView = Material.raised(view, Self.size, radius: Self.size.height / 2, margin: Self.margin)
     }
 
     static func panel(_ kind: NSPanel.Type) -> NSPanel {
         let p = kind.init(
-            contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless, .nonactivatingPanel],
+            contentRect: NSRect(origin: .zero, size: size).insetBy(dx: -margin, dy: -margin), styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered, defer: false)
         p.isFloatingPanel = true
         p.hidesOnDeactivate = false
@@ -62,7 +61,7 @@ final class KeyablePanel: NSPanel {
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         p.isOpaque = false
         p.backgroundColor = .clear
-        p.hasShadow = true
+        p.hasShadow = false
         return p
     }
 }
@@ -173,7 +172,7 @@ final class KeyablePanel: NSPanel {
 
     private func submit() {
         let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let from = panel.frame
+        let from = panel.frame.insetBy(dx: BarFace.margin, dy: BarFace.margin)
         if !text.isEmpty { notify(.command, 0, text) }
         hide()
         // Seen at once, before the command starts.
@@ -185,15 +184,14 @@ final class KeyablePanel: NSPanel {
         turns += 1
         let s = panel.frame.size
         panel.setFrameOrigin(
-            NSPoint(x: (screen.frame.midX - s.width / 2).rounded(), y: screen.visibleFrame.maxY - 190))
+            NSPoint(x: (screen.frame.midX - s.width / 2).rounded(), y: screen.visibleFrame.maxY - 190 - BarFace.margin))
         if !isShown {
             panel.alphaValue = 0
             if let l = panel.contentView?.layer { Motion.scale(l, from: 0.96, to: 1, Motion.quick) }
         }
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(field)
-        // Once the glass is there, the shadow can take its shape.
-        Motion.fade(panel, to: 1) { [weak self] in self?.panel.invalidateShadow() }
+        Motion.fade(panel, to: 1)
         Hearing.prepare()
         notify(.commandBarShown)
     }
