@@ -2,7 +2,7 @@
 
 All notable changes to `deskmage` are documented in this file.
 
-## [Unreleased]
+## [0.3.0] — 2026-12-28
 
 ### Changed
 
@@ -29,9 +29,9 @@ All notable changes to `deskmage` are documented in this file.
 
 ### Improved
 
-- **The program is a third smaller** (12.5 instead of 19.5 MB on a Mac) and
-  starts as fast as before. The download is 8.2 instead of 11.0 MB for a Mac,
-  8.5 instead of 11.5 MB for Linux, and 6.8 instead of 9.3 MB for Windows.
+- **The program is 30% smaller** (16.3 instead of 23.5 MB on a Mac) and
+  starts as fast as before. The download is 7.2 instead of 11.0 MB for a Mac,
+  8.7 instead of 11.5 MB for Linux, and 6.8 instead of 9.3 MB for Windows.
 - The clear layer over the whole screen is there only while something is
   drawn on it, and not all the time.
 - While Deskmage works, the pill takes no click at all: what you click there
