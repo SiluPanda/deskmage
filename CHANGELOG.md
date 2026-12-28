@@ -15,13 +15,17 @@ All notable changes to `deskmage` are documented in this file.
   font,** the one that its windows use, such as Ubuntu Sans, Adwaita Sans, Noto
   Sans or Segoe UI Variable. Before, it was DejaVu Sans wherever that was
   installed.
+- **On a Mac, the menu bar and the command bar show Deskmage's own mark,** a
+  pointer inside an open pointer, instead of a wand. It is dimmed in the menu
+  bar while Deskmage is stopped.
 
 ### Fixed
 
-- **On Linux and Windows, the approval card shows Chinese, Japanese and Korean
-  names.** It drew an empty box for every letter that its font lacks, and could
-  not say which file it was about. Such a letter now comes from another font of
-  the system, and so do signs such as ✓.
+- **On Linux and Windows, the approval card shows names in Chinese, Japanese,
+  Korean, Arabic, Hebrew and Hindi.** It drew an empty box for every letter that
+  its font lacks, and could not say which file it was about. Such a letter now
+  comes from another font of the system, and so do signs such as ✓. Arabic and
+  Hebrew run from right to left, and Arabic letters join.
 
 ## [0.3.0] — 2026-12-28
 

@@ -12,7 +12,7 @@ final class KeyablePanel: NSPanel {
     nonisolated override var canBecomeKey: Bool { true }
 }
 
-/// What the bar shows: the wand, the field, the microphone.
+/// What the bar shows: the mark, the field, the microphone.
 @MainActor private final class BarFace {
     static let size = NSSize(width: 640, height: 58)
     /// Room for the shadow around it.
@@ -24,11 +24,10 @@ final class KeyablePanel: NSPanel {
     init() {
         let content = StageView(frame: NSRect(origin: .zero, size: Self.size))
         view = Material.panel(Self.size, radius: Self.size.height / 2, content: content)
-        let wand = NSImageView(frame: NSRect(x: 20, y: 15, width: 28, height: 28))
-        wand.image = NSImage(systemSymbolName: "wand.and.stars", accessibilityDescription: nil)?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 19, weight: .medium))
-        wand.contentTintColor = .secondaryLabelColor
-        content.addSubview(wand)
+        let mark = NSImageView(frame: NSRect(x: 20, y: 15, width: 28, height: 28))
+        mark.image = Mark.image(25)
+        mark.contentTintColor = .secondaryLabelColor
+        content.addSubview(mark)
         field.frame = NSRect(x: 56, y: 15, width: Self.size.width - 56 - 56, height: 28)
         field.isBordered = false
         field.drawsBackground = false
@@ -268,7 +267,7 @@ final class KeyablePanel: NSPanel {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         super.init()
         if let b = item.button {
-            b.image = NSImage(systemSymbolName: "wand.and.stars", accessibilityDescription: "Deskmage")
+            b.image = Mark.image(18, "Deskmage")
         }
         let open = NSMenuItem(title: "Command Bar", action: #selector(openBar), keyEquivalent: " ")
         open.keyEquivalentModifierMask = [.control, .option]
@@ -291,9 +290,10 @@ final class KeyablePanel: NSPanel {
     }
 
     /// Show the state the engine is in: after a stop, a panic or a mouse
-    /// yield, the item offers Resume.
+    /// yield, the mark is dimmed and the item offers Resume.
     func setPaused(_ p: Bool) {
         paused = p
+        item.button?.appearsDisabled = p
         pauseItem.title = p ? "Resume" : "Pause"
     }
 
