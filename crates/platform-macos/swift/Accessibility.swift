@@ -192,6 +192,7 @@ private let valueRoles: Set<String> = [
 private let titledControls: Set<String> = [
     "AXTextField", "AXTextArea", "AXComboBox", "AXSecureTextField", "AXPopUpButton",
     "AXSlider", "AXCheckBox", "AXRadioButton", "AXTable", "AXOutline", "AXList",
+    "AXDateField",
 ]
 
 /// Roles that, without a label of their own, take the text of their first
@@ -227,6 +228,40 @@ private func descendantText(_ el: AXUIElement, role: String) -> String? {
     return nil
 }
 
+/// The text of a label, which may be in several pieces.
+private func textInside(_ label: AXUIElement) -> String? {
+    var stack = [label]
+    var pieces: [String] = []
+    var visited = 0
+    while let e = stack.popLast(), visited < 16 {
+        visited += 1
+        let (v, err) = copyMany(e, ["AXRole", "AXValue", "AXChildren"])
+        guard err == .success else { continue }
+        if asString(v[0]) == "AXStaticText", let t = asString(v[1]) {
+            pieces.append(t)
+        } else {
+            stack.append(contentsOf: asElements(v[2]).reversed())
+        }
+    }
+    return nonEmpty(pieces.joined()).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+}
+
+/// The value of an element with the role `role`. Firefox has no number for a
+/// box that is empty, nor for the parts of a date, which show theirs as a text.
+private func valueText(_ el: AXUIElement, role: String) -> String? {
+    let v = copyAttr(el, "AXValue")
+    if let n = v as? NSNumber, n.doubleValue.isNaN { return descendantText(el, role: role) ?? "" }
+    return asString(v)
+}
+
+/// Firefox calls a date what it calls any group, with a title that says what
+/// it is in the user's language. In it are a number, a stroke, and a number.
+private func isDate(_ group: AXUIElement, _ children: [AXUIElement]) -> Bool {
+    var pid: pid_t = 0
+    guard children.count >= 5, AXUIElementGetPid(group, &pid) == .success, isGecko(pid) else { return false }
+    return [0, 2].allSatisfy { asString(copyAttr(children[$0], "AXRole")) == "AXIncrementor" }
+}
+
 private struct Info {
     var role = "AXUnknown"
     var subrole: String?
@@ -257,15 +292,20 @@ private func readInfo(_ el: AXUIElement) -> (Info?, AXError) {
     // In a menu it is only the item under the pointer.
     i.selected = !menuRoles.contains(i.role) && asBool(v[11]) ?? false
     // Secure fields: never ask for the value.
-    if !i.secure, valueRoles.contains(i.role), let raw = asString(copyAttr(el, "AXValue")) {
+    if !i.secure, valueRoles.contains(i.role), let raw = valueText(el, role: i.role) {
         i.value = shorten(raw)
     }
     var label = nonEmpty(asString(v[2])) ?? nonEmpty(asString(v[3]))
+    if i.role == "AXGroup", nonEmpty(asString(v[2])) != nil, isDate(el, i.children) {
+        i.role = "AXDateField"
+        label = nonEmpty(asString(v[3]))
+    }
     if label == nil, i.role == "AXStaticText" { label = nonEmpty(i.value) }
     if label == nil, titledControls.contains(i.role),
         let t = asElement(copyAttr(el, "AXTitleUIElement"))
     {
         label = nonEmpty(asString(copyAttr(t, "AXValue"))) ?? nonEmpty(asString(copyAttr(t, "AXTitle")))
+            ?? textInside(t)
     }
     if label == nil { label = nonEmpty(asString(v[9])) ?? nonEmpty(asString(v[8])) }
     i.label = clip(label ?? "", maxLabelChars)
