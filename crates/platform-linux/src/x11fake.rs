@@ -139,6 +139,8 @@ pub struct State {
     pub keyboard_held: bool,
     /// The compositing manager's selection owner (0: none runs).
     pub cm_owner: u32,
+    /// Who holds the desktop's settings (0: nobody).
+    pub settings_owner: u32,
     /// Images put: x, y, width, height, pixels (B, G, R, A).
     pub images: Vec<(i16, i16, u16, u16, Vec<u8>)>,
     /// The last shape set, by kind (0 bounding, 2 input): x, y, w, h.
@@ -196,6 +198,7 @@ impl Default for State {
             lets_through: Vec::new(),
             keyboard_held: false,
             cm_owner: 0,
+            settings_owner: 0,
             images: Vec::new(),
             shapes: HashMap::new(),
             damage_to: None,
@@ -1068,6 +1071,8 @@ fn answer(st: &mut State, r: Request<'_>, sequence: u16) -> Option<Vec<u8>> {
                 length: 0,
                 owner: if name.starts_with("_NET_WM_CM_S") {
                     st.cm_owner
+                } else if name.starts_with("_XSETTINGS_S") {
+                    st.settings_owner
                 } else {
                     0
                 },

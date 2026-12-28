@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use deskmage_core::geometry::{IRect, Point, Rect};
-use deskmage_core::overlay::{Click, Font, Scene};
+use deskmage_core::overlay::{Click, Dirty, Font, Motion, Scene};
 use deskmage_core::platform::{
     OverlayCommand, PlatformError, PlatformOverlay, PlatformResult, ReviewCard, ReviewDecision,
     ReviewHandler, StreamHandle,
@@ -48,10 +48,11 @@ use x11rb::wrapper::ConnectionExt as _;
 use crate::capture::{atom, connect_display, x_err, x11_displays};
 use crate::input::watch::{watch_evdev_presses, xtest_devices};
 use crate::windows::apps_scale;
+use crate::xsettings;
 
 const CONN: Token = Token(0);
 const WAKE: Token = Token(1);
-/// A frame of the cursor's glide.
+/// A frame of whatever moves.
 const FRAME: Duration = Duration::from_millis(8);
 /// How often the window is put back on top while it changes.
 const RAISE: Duration = Duration::from_secs(1);
@@ -66,7 +67,7 @@ struct Shared {
     zoom: f64,
     font: Font,
     /// What to repaint (the scene's points).
-    dirty: Mutex<Option<Rect>>,
+    dirty: Mutex<Dirty>,
     handlers: Mutex<Vec<Handler>>,
     resume: Mutex<Vec<ResumeHandler>>,
     waker: Waker,
@@ -76,11 +77,9 @@ struct Shared {
 }
 
 impl Shared {
-    fn mark(&self, r: Option<Rect>) {
-        if let Some(r) = r {
-            let mut d = self.dirty.lock().unwrap();
-            *d = Some(d.map_or(r, |d| d.union(&r)));
-        }
+    fn mark(&self, regions: impl IntoIterator<Item = Rect>) {
+        let mut dirty = self.dirty.lock().unwrap();
+        regions.into_iter().for_each(|r| dirty.add(r));
     }
 }
 
@@ -267,13 +266,21 @@ impl X11Overlay {
             scene: Mutex::new(Scene::new(surface, scale, screens)),
             zoom,
             font,
-            dirty: Mutex::new(None),
+            dirty: Mutex::new(Dirty::default()),
             handlers: Mutex::new(Vec::new()),
             resume: Mutex::new(Vec::new()),
             waker,
             stop: AtomicBool::new(false),
             pairing: paired.then(|| Mutex::new(Pairing::default())),
         });
+        let moves = if !xsettings::animations(&conn, screen) {
+            Motion::None
+        } else if w.translucent {
+            Motion::Full
+        } else {
+            Motion::CursorOnly
+        };
+        shared.scene.lock().unwrap().set_motion(moves);
         let window = w.id;
         let s2 = shared.clone();
         let thread = std::thread::Builder::new()
@@ -649,10 +656,10 @@ fn run(conn: RustConnection, w: Window, mut poll: Poll, shared: Arc<Shared>) {
         let busy = {
             let mut scene = shared.scene.lock().unwrap();
             if scene.animating() {
-                // A glide starts from where the cursor is, not from when
+                // A movement starts from where things are, not from when
                 // the last one ended.
                 let dt = if gliding { now - last } else { Duration::ZERO };
-                shared.mark(scene.advance(dt));
+                shared.mark(scene.advance(dt, &shared.font));
                 gliding = true;
             } else {
                 gliding = false;
@@ -661,8 +668,9 @@ fn run(conn: RustConnection, w: Window, mut poll: Poll, shared: Arc<Shared>) {
             gliding
         };
         let dirty = shared.dirty.lock().unwrap().take();
-        if let Some(d) = dirty
-            && painter.paint(d, &shared).is_err()
+        if dirty
+            .into_iter()
+            .any(|d| painter.paint(d, &shared).is_err())
         {
             break;
         }
@@ -670,7 +678,7 @@ fn run(conn: RustConnection, w: Window, mut poll: Poll, shared: Arc<Shared>) {
             break;
         }
         let verdict = paired_clicks(&shared, Instant::now());
-        let frame = (busy || shared.dirty.lock().unwrap().is_some()).then_some(FRAME);
+        let frame = (busy || !shared.dirty.lock().unwrap().is_empty()).then_some(FRAME);
         let verdict = verdict.map(|t| t.saturating_duration_since(Instant::now()));
         let timeout = match (frame, verdict) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -897,6 +905,7 @@ mod tests {
 
     use super::*;
     use crate::x11fake::{ARGB_VISUAL, FakeX, HEIGHT, ROOT, ROOT_VISUAL, State, WIDTH};
+    use crate::xsettings::tests::settings;
 
     fn font() -> Font {
         Font::system().expect("a desktop font: DejaVu, Noto, Liberation, Segoe UI or Arial")
@@ -926,6 +935,27 @@ mod tests {
             .unwrap()
             .pill_rect(&ov.shared.font)
             .unwrap()
+    }
+
+    /// A user who wants no animations gets none: the pill is painted once,
+    /// at its end.
+    #[test]
+    fn a_desktop_without_animations_gets_none() {
+        for (animations, moves) in [(0, false), (1, true)] {
+            let mut st = State::default();
+            (st.cm_owner, st.settings_owner) = (0x77, 0x78);
+            let all = settings(animations, cfg!(target_endian = "big"));
+            let words = all.as_chunks::<4>().0.iter();
+            let words = words.map(|w| u32::from_ne_bytes(*w)).collect();
+            st.set_prop(0x78, "_XSETTINGS_SETTINGS", 8, words);
+            let (fake, conn) = FakeX::start(st);
+            let ov = X11Overlay::over(conn, 0, font()).unwrap();
+            let r = pill(&ov, PillMode::Act, "Working");
+            let (x, y) = ((r.x + 19.0) as i16, (r.y + 16.0) as i16);
+            fake.wait_for("the pill", |s| s.drawn(x, y) == Some([88, 209, 48, 255]));
+            let painted = fake.state.lock().unwrap().images.len();
+            assert_eq!(painted > 1, moves, "{painted} pictures");
+        }
     }
 
     fn at(r: Rect) -> (i16, i16) {
@@ -1181,9 +1211,9 @@ mod tests {
         };
         let hidpi = "Xft.antialias:\t1\nXft.dpi:\t192\n";
         let usual = show(None, None);
-        assert_eq!((usual.w, usual.h), (380.0, 168.0));
+        assert_eq!(usual.w, 380.0);
         let large = show(Some(hidpi), None);
-        assert_eq!((large.w, large.h), (760.0, 336.0));
+        assert_eq!((large.w, large.h), (760.0, 2.0 * usual.h));
         for card in [usual, large] {
             assert_eq!(card.center().x, target.center().x);
             let below = card.y - target.max_y();
@@ -1193,7 +1223,7 @@ mod tests {
         // the apps are to make up for.
         let half = Rect::new(0.0, 0.0, f64::from(WIDTH) / 2.0, f64::from(HEIGHT) / 2.0);
         let finer = show(Some(hidpi), Some(half));
-        assert_eq!((finer.w, finer.h), (380.0, 168.0));
+        assert_eq!((finer.w, finer.h), (usual.w, usual.h));
     }
 
     /// On XWayland, a program's click through the portal comes from the

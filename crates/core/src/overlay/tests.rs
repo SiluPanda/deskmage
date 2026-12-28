@@ -36,6 +36,19 @@ fn card(target: Option<Rect>) -> OverlayCommand {
     }
 }
 
+const FRAME: Duration = Duration::from_millis(8);
+
+/// Let everything come to rest; returns how many frames that took.
+fn rest(sc: &mut Scene, m: &dyn Measure) -> usize {
+    let mut frames = 0;
+    while sc.animating() {
+        sc.advance(FRAME, m);
+        frames += 1;
+        assert!(frames < 250, "it never rests");
+    }
+    frames
+}
+
 fn pill(mode: PillMode, text: &str) -> OverlayCommand {
     OverlayCommand::Pill {
         mode,
@@ -46,14 +59,14 @@ fn pill(mode: PillMode, text: &str) -> OverlayCommand {
 #[test]
 fn the_card_goes_below_its_target_else_above_else_high_in_the_middle() {
     let s = screens();
-    let (f, screen) = place_card(&s, Some(Rect::new(100.0, 100.0, 80.0, 30.0)));
+    let (f, screen) = place_card(&s, Some(Rect::new(100.0, 100.0, 80.0, 30.0)), 168.0);
     assert_eq!((f, screen), (Rect::new(12.0, 144.0, 380.0, 168.0), s[0]));
-    let (f, _) = place_card(&s, Some(Rect::new(900.0, 1000.0, 100.0, 40.0)));
+    let (f, _) = place_card(&s, Some(Rect::new(900.0, 1000.0, 100.0, 40.0)), 168.0);
     assert_eq!(f, Rect::new(760.0, 818.0, 380.0, 168.0));
     // On the second screen, and kept inside it.
-    let (f, screen) = place_card(&s, Some(Rect::new(3150.0, 50.0, 40.0, 20.0)));
+    let (f, screen) = place_card(&s, Some(Rect::new(3150.0, 50.0, 40.0, 20.0)), 168.0);
     assert_eq!((f, screen), (Rect::new(2808.0, 84.0, 380.0, 168.0), s[1]));
-    let (f, _) = place_card(&s, None);
+    let (f, _) = place_card(&s, None, 168.0);
     assert_eq!(f, Rect::new(770.0, 122.0, 380.0, 168.0));
 }
 
@@ -68,6 +81,21 @@ fn a_decision_needs_an_armed_card_and_one_of_its_buttons() {
     assert_eq!(sc.input_rects(), [c.frame]);
     assert!(dirty.contains(c.frame.center()));
     assert!(c.cancel.max_x() < c.proceed.x);
+    // It is as high as its text needs, and no higher.
+    let mut long = scene();
+    let words = "To Alex and to everybody else in the group: ".repeat(9);
+    let mut say = |detail: &str| {
+        let card = Some(ReviewCard {
+            request_id: 1,
+            title: "Send the message?".into(),
+            detail: detail.into(),
+            target: None,
+        });
+        long.apply(OverlayCommand::Review { card }, t0, &Fixed);
+        long.card().unwrap().frame.h
+    };
+    assert_eq!(say("To Alex"), c.frame.h);
+    assert_eq!((say(""), say(&words)), (c.frame.h - 22.0, c.frame.h + 32.0));
     for b in [c.cancel, c.proceed] {
         assert_eq!(b.intersection(&c.frame), Some(b));
     }
@@ -124,6 +152,7 @@ fn the_pill_is_centred_on_the_primary_screen_and_sized_to_its_text() {
     sc.apply(pill(PillMode::Act, &"x".repeat(200)), now, &Fixed);
     let w = sc.pill_rect(&Fixed).unwrap().w;
     assert!((500.0..=520.0).contains(&w), "{w}");
+    rest(&mut sc, &Fixed);
     let d = sc.apply(pill(PillMode::Idle, ""), now, &Fixed).unwrap();
     assert!(sc.pill_rect(&Fixed).is_none() && d.w >= w);
 }
@@ -172,18 +201,287 @@ fn the_cursor_glides_to_where_it_is_sent_repainting_only_its_path() {
     assert_eq!(sc.cursor(), Some(Point::new(460.0, 360.0)));
     let mut steps = 0;
     while sc.animating() {
-        let d = sc.advance(Duration::from_millis(8)).unwrap();
-        assert!(d.w < 80.0 && d.h < 80.0, "{d:?}");
+        for d in sc.advance(FRAME, &Fixed) {
+            assert!(d.w < 80.0 && d.h < 80.0, "{d:?}");
+        }
         steps += 1;
         assert!(steps < 200);
     }
     assert_eq!(sc.cursor(), Some(at));
     assert!(steps > 5, "it glides, it does not jump");
-    assert!(sc.advance(Duration::from_millis(8)).is_none());
+    assert!(sc.advance(FRAME, &Fixed).is_empty());
     let d = sc
         .apply(OverlayCommand::Cursor { at, visible: false }, now, &Fixed)
         .unwrap();
     assert!(d.contains(at) && sc.cursor().is_none());
+}
+
+/// The pill grows on both sides of its middle, its old words leave and the
+/// new ones come, and then nothing moves any more.
+#[test]
+fn a_pill_grows_to_its_new_words_and_then_rests() {
+    let mut sc = scene();
+    let now = Instant::now();
+    sc.apply(pill(PillMode::Thinking, "Thinking"), now, &Fixed);
+    assert!((15..100).contains(&rest(&mut sc, &Fixed)));
+    let first = sc.pill_drawn().unwrap();
+    assert_eq!(Some(first), sc.pill_rect(&Fixed));
+    let all = sc
+        .apply(pill(PillMode::Act, "Opening the settings"), now, &Fixed)
+        .unwrap();
+    // Where it takes clicks and is guarded is its end from the start.
+    let end = sc.pill_rect(&Fixed).unwrap();
+    assert!(end.w > first.w + 50.0);
+    assert_eq!(sc.pill_drawn(), Some(first), "it does not jump");
+    assert!(all.contains(first.center()));
+    let (mut was, mut widest, mut frames) = (first, first.w, 0);
+    while sc.animating() {
+        let dirty = sc.advance(FRAME, &Fixed);
+        let r = sc.pill_drawn().unwrap();
+        assert!((r.center().x - end.center().x).abs() < 0.01);
+        assert!((r.w - was.w).abs() < 16.0, "{} to {}", was.w, r.w);
+        // What it was and what it is, no more and no less.
+        assert_eq!(dirty, [was.outset(SHADOW).union(&r.outset(SHADOW))]);
+        assert_eq!(sc.drawn(&Fixed), [r.outset(SHADOW)]);
+        (was, widest) = (r, widest.max(r.w));
+        frames += 1;
+    }
+    assert_eq!(was, end);
+    assert!((20..100).contains(&frames), "{frames}");
+    assert!((end.w + 0.1..end.w + 6.0).contains(&widest), "{widest}");
+    assert!(sc.pill_look.as_ref().unwrap().before.is_none());
+    // The same again, or more words of the same: nothing rolls.
+    assert_eq!(rest(&mut sc, &Fixed), 0);
+    sc.apply(pill(PillMode::Act, "Opening the settings"), now, &Fixed);
+    assert!(!sc.animating());
+    sc.apply(pill(PillMode::Act, "Opening the settings now"), now, &Fixed);
+    assert!(sc.pill_look.as_ref().unwrap().before.is_none());
+    rest(&mut sc, &Fixed);
+    // It fades, and is gone.
+    sc.apply(pill(PillMode::Idle, ""), now, &Fixed);
+    assert!(sc.pill_rect(&Fixed).is_none() && !sc.drawn(&Fixed).is_empty());
+    assert!((5..40).contains(&rest(&mut sc, &Fixed)));
+    assert!(sc.drawn(&Fixed).is_empty() && sc.pill_look.is_none());
+}
+
+/// Whatever comes while it moves, it goes on from where it is.
+#[test]
+fn a_change_in_the_middle_of_a_movement_does_not_jump() {
+    let mut sc = scene();
+    let now = Instant::now();
+    let says = [
+        (PillMode::Thinking, "Thinking"),
+        (PillMode::Act, "Typing the whole of a rather long letter"),
+        (PillMode::Idle, ""),
+        (PillMode::Act, "Done"),
+        (PillMode::Stopped, "Stopped by Esc Esc"),
+        (PillMode::Idle, ""),
+        (PillMode::Listening, ""),
+    ];
+    let mut was: Option<Rect> = None;
+    for (i, (mode, text)) in says.iter().cycle().take(40).enumerate() {
+        sc.apply(pill(*mode, text), now, &Fixed);
+        for _ in 0..i % 9 {
+            sc.advance(FRAME, &Fixed);
+            let r = sc.pill_drawn();
+            if let (Some(a), Some(b)) = (was, r) {
+                assert!((a.w - b.w).abs() < 30.0, "{a:?} to {b:?}");
+                assert!((a.y - b.y).abs() < 3.0, "{a:?} to {b:?}");
+            }
+            was = r;
+        }
+    }
+    rest(&mut sc, &Fixed);
+}
+
+#[test]
+fn a_card_takes_no_click_on_its_way_out_and_is_guarded_from_the_first() {
+    let mut sc = scene();
+    let t0 = Instant::now();
+    let target = Rect::new(500.0, 500.0, 80.0, 20.0);
+    sc.apply(card(Some(target)), t0, &Fixed);
+    let frame = sc.card().unwrap().frame;
+    let proceed = sc.card().unwrap().proceed.center();
+    // Not to be seen yet, but already guarded.
+    assert_eq!(sc.guard_rects(), [frame]);
+    // Its movement repaints the card, not the screen its spotlight dims.
+    for d in sc.advance(FRAME, &Fixed) {
+        assert_eq!(d, frame.outset(SHADOW));
+    }
+    // Its buttons come up over its dwell.
+    let mut shown = FRAME;
+    while sc.card().unwrap().armed < 1.0 {
+        sc.advance(FRAME, &Fixed);
+        shown += FRAME;
+    }
+    assert!(shown >= DWELL && shown < DWELL + 3 * FRAME, "{shown:?}");
+    assert!(sc.click(proceed, t0 + DWELL).is_some());
+    assert!(sc.animating() && sc.guard_rects().is_empty() && sc.input_rects().is_empty());
+    assert_eq!(sc.click(proceed, t0 + DWELL * 9), None);
+    assert_eq!(sc.drawn(&Fixed), [frame.outset(SHADOW)]);
+    rest(&mut sc, &Fixed);
+    assert!(sc.drawn(&Fixed).is_empty());
+}
+
+#[test]
+fn highlights_and_the_cursor_come_and_go_softly() {
+    let mut sc = scene();
+    let now = Instant::now();
+    let ring = |id, x| OverlayCommand::Highlight {
+        id,
+        rect: Rect::new(x, 300.0, 100.0, 40.0),
+        label: Some("Here".into()),
+    };
+    sc.apply(ring(1, 400.0), now, &Fixed).unwrap();
+    assert!((10..60).contains(&rest(&mut sc, &Fixed)));
+    assert_eq!(sc.apply(ring(1, 400.0), now, &Fixed), None, "it is there");
+    // Moved: the old one leaves as the new one comes.
+    sc.apply(ring(1, 700.0), now, &Fixed).unwrap();
+    assert_eq!(sc.drawn(&Fixed).len(), 2);
+    rest(&mut sc, &Fixed);
+    assert_eq!(sc.drawn(&Fixed).len(), 1);
+    let at = Point::new(100.0, 900.0);
+    sc.apply(OverlayCommand::Cursor { at, visible: true }, now, &Fixed);
+    sc.apply(OverlayCommand::ClearHighlights, now, &Fixed);
+    // Far from each other: they are repainted apart.
+    assert_eq!(sc.advance(FRAME, &Fixed).len(), 2);
+    assert!(sc.highlight_layout(1, &Fixed).is_none());
+    rest(&mut sc, &Fixed);
+    sc.apply(OverlayCommand::Cursor { at, visible: false }, now, &Fixed);
+    assert!(sc.cursor().is_none() && sc.animating());
+    rest(&mut sc, &Fixed);
+    assert!(sc.drawn(&Fixed).is_empty());
+}
+
+/// Without animations, or on a window that is cut to its drawing, all is
+/// at its end at once.
+#[test]
+fn nothing_moves_where_nothing_should() {
+    for motion in [Motion::None, Motion::CursorOnly] {
+        let mut sc = scene();
+        sc.set_motion(motion);
+        let now = Instant::now();
+        for (mode, text) in [
+            (PillMode::Act, "Working"),
+            (PillMode::Review, "Is this right?"),
+        ] {
+            let all = sc.apply(pill(mode, text), now, &Fixed).unwrap();
+            let r = sc.pill_rect(&Fixed).unwrap();
+            assert_eq!(sc.pill_drawn(), Some(r));
+            assert_eq!(all.union(&r.outset(SHADOW)), all, "all of it is repainted");
+            assert!(!sc.animating());
+        }
+        sc.apply(card(None), now, &Fixed);
+        assert!(
+            !sc.animating() && !sc.armed(now),
+            "its dwell is no animation"
+        );
+        sc.apply(OverlayCommand::Review { card: None }, now, &Fixed);
+        let gone = sc.apply(pill(PillMode::Idle, ""), now, &Fixed);
+        assert!(gone.is_some() && !sc.animating() && sc.drawn(&Fixed).is_empty());
+        let at = Point::new(500.0, 400.0);
+        let moved = sc.apply(OverlayCommand::Cursor { at, visible: true }, now, &Fixed);
+        assert_eq!(sc.animating(), motion == Motion::CursorOnly);
+        if motion == Motion::None {
+            assert_eq!(sc.cursor(), Some(at));
+            assert!(moved.unwrap().contains(at));
+        }
+        rest(&mut sc, &Fixed);
+        sc.apply(OverlayCommand::Cursor { at, visible: false }, now, &Fixed);
+        assert!(!sc.animating());
+    }
+}
+
+/// At every moment, repainting only what the scene says has changed gives
+/// the same picture as painting all of it.
+#[test]
+fn what_is_repainted_is_all_that_changed() {
+    let f = font();
+    let mut sc = Scene::new(Rect::new(0.0, 0.0, 700.0, 420.0), 1.0, vec![]);
+    let all = sc.pixels();
+    let mut shown = Pixmap::new(all.w, all.h).unwrap();
+    let mut keep = |sc: &Scene, dirty: Vec<Rect>, what: &str| {
+        for r in dirty {
+            let Some(px) = sc.to_pixels(r) else { continue };
+            let part = sc.render(px, &f).unwrap();
+            let row = px.w as usize * 4;
+            for y in 0..px.h as usize {
+                let to = ((px.y as usize + y) * all.w as usize + px.x as usize) * 4;
+                shown.data_mut()[to..to + row]
+                    .copy_from_slice(&part.data()[y * row..(y + 1) * row]);
+            }
+        }
+        let whole = sc.render(all, &f).unwrap();
+        // A curve that the region's border cuts is covered a sixteenth or
+        // two more or less, on the few pixels of its edge. A part that was
+        // forgotten is many pixels, or far off.
+        let pixels = whole.data().chunks(4).zip(shown.data().chunks(4));
+        let off = pixels.map(|(a, b)| a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max());
+        let off: Vec<u8> = off.flatten().filter(|d| *d > 4).collect();
+        assert!(
+            off.len() < 60 && off.iter().all(|d| *d < 50),
+            "{what}: {off:?}"
+        );
+    };
+    let at = |x, y, visible| OverlayCommand::Cursor {
+        at: Point::new(x, y),
+        visible,
+    };
+    let ring = |id, x| OverlayCommand::Highlight {
+        id,
+        rect: Rect::new(x, 340.0, 60.0, 20.0),
+        label: Some("Save".into()),
+    };
+    let steps = [
+        pill(PillMode::Thinking, "Thinking"),
+        at(300.0, 200.0, true),
+        pill(PillMode::Act, "Opening the settings"),
+        ring(1, 100.0),
+        ring(1, 400.0),
+        card(Some(Rect::new(500.0, 300.0, 40.0, 20.0))),
+        pill(PillMode::Review, "Is this right?"),
+        OverlayCommand::Review { card: None },
+        at(40.0, 380.0, true),
+        OverlayCommand::ClearHighlights,
+        at(40.0, 380.0, false),
+        pill(PillMode::Idle, ""),
+    ];
+    let now = Instant::now();
+    for (i, step) in steps.into_iter().enumerate() {
+        let name = format!("{step:?}");
+        let dirty = sc.apply(step, now, &f);
+        keep(&sc, dirty.into_iter().collect(), &name);
+        for n in 0..5 + 7 * (i % 3) {
+            let dirty = sc.advance(FRAME * 2, &f);
+            keep(&sc, dirty, &format!("{name}, frame {n}"));
+        }
+    }
+    while sc.animating() {
+        let dirty = sc.advance(FRAME, &f);
+        keep(&sc, dirty, "to the end");
+    }
+    let last = sc.render(all, &f).unwrap();
+    assert!(last.data().iter().all(|b| *b == 0));
+}
+
+#[test]
+fn regions_that_touch_are_repainted_as_one() {
+    let mut d = Dirty::default();
+    d.add(Rect::new(0.0, 0.0, 10.0, 10.0));
+    d.add(Rect::new(30.0, 0.0, 10.0, 10.0));
+    d.add(Rect::new(0.0, 90.0, 10.0, 10.0));
+    // This one joins the first two.
+    d.add(Rect::new(5.0, 5.0, 30.0, 2.0));
+    let mut all = d.take();
+    all.sort_by(|a, b| a.y.total_cmp(&b.y));
+    assert_eq!(
+        all,
+        [
+            Rect::new(0.0, 0.0, 40.0, 10.0),
+            Rect::new(0.0, 90.0, 10.0, 10.0)
+        ]
+    );
+    assert!(d.is_empty());
 }
 
 #[test]
@@ -287,7 +585,8 @@ fn px(pm: &Pixmap, x: u32, y: u32) -> [u8; 4] {
 }
 
 fn close(a: [u8; 4], b: [u8; 4]) -> bool {
-    a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 2)
+    // A sixteenth: how finely the edge of a curve is covered.
+    a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 16)
 }
 
 #[test]
@@ -304,9 +603,7 @@ fn the_scene_paints_what_it_shows_and_nothing_else() {
     sc.apply(ring, now, &f);
     let at = Point::new(700.0, 500.0);
     sc.apply(OverlayCommand::Cursor { at, visible: true }, now, &f);
-    while sc.animating() {
-        sc.advance(Duration::from_millis(8));
-    }
+    rest(&mut sc, &f);
     let full = sc.render(sc.pixels(), &f).unwrap();
     assert_eq!(px(&full, 50, 700), [0, 0, 0, 0]);
     // The pill: dark, its dot in the mode's colour, its label in white.
@@ -356,6 +653,7 @@ fn the_card_dims_all_but_its_target_and_shows_its_choice() {
         Instant::now(),
         &f,
     );
+    rest(&mut sc, &f);
     let full = sc.render(sc.pixels(), &f).unwrap();
     let c = sc.card().unwrap().clone();
     assert_eq!(px(&full, 20, 780), [0, 0, 0, 71]);
@@ -376,6 +674,7 @@ fn the_card_dims_all_but_its_target_and_shows_its_choice() {
     // At two pixels a point, everything is twice as far.
     let mut hi = Scene::new(Rect::new(0.0, 0.0, 1280.0, 800.0), 2.0, vec![]);
     hi.apply(pill(PillMode::Act, "Working"), Instant::now(), &f);
+    rest(&mut hi, &f);
     let r = hi.pill_rect(&f).unwrap();
     let pm = hi.render(hi.pixels(), &f).unwrap();
     assert_eq!((pm.width(), pm.height()), (2560, 1600));
@@ -401,6 +700,7 @@ fn text_is_as_large_as_its_size_says() {
         origin: (0.0, 0.0),
         scale: 1.0,
         font: &f,
+        until: f64::INFINITY,
     };
     p.text("H", 10.0, 5.0, 40.0, false, WHITE);
     let inked = |y: u32| (0..200).any(|x| pm.pixel(x, y).unwrap().alpha() > 128);

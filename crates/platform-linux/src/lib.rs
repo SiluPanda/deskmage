@@ -56,6 +56,8 @@ mod startup;
 pub mod windows;
 #[cfg(all(test, unix))]
 mod x11fake;
+#[cfg(unix)]
+mod xsettings;
 
 /// Platform name used in error messages.
 pub const PLATFORM: &str = "Linux";

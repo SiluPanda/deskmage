@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use deskmage_core::geometry::{IRect, Point, Rect};
-use deskmage_core::overlay::{Click, Font, Scene};
+use deskmage_core::overlay::{Click, Dirty, Font, Motion, Scene};
 use deskmage_core::platform::{
     OverlayCommand, PlatformError, PlatformOverlay, PlatformResult, ReviewDecision, ReviewHandler,
 };
@@ -47,9 +47,10 @@ use windows::Win32::UI::Input::{GetCurrentInputMessageSource, IMO_HARDWARE, INPU
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HWND_TOPMOST, LWA_ALPHA,
     MA_NOACTIVATE, MONITORINFOF_PRIMARY, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
-    QS_ALLINPUT, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
-    TranslateMessage, ULW_ALPHA, UPDATELAYEREDWINDOWINFO, UnregisterClassW,
+    QS_ALLINPUT, RegisterClassExW, SPI_GETCLIENTAREAANIMATION, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, ULW_ALPHA, UPDATELAYEREDWINDOWINFO, UnregisterClassW,
     UpdateLayeredWindowIndirect, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WM_LBUTTONDOWN,
     WM_MOUSEACTIVATE, WM_QUIT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -60,7 +61,7 @@ use super::com::err;
 use super::system::Event;
 use crate::screen::{self, OverlaySpace, VirtualDesktop};
 
-/// A frame of the cursor's glide.
+/// A frame of whatever moves.
 const FRAME: Duration = Duration::from_millis(8);
 /// How often the windows are put back on top while they change.
 const RAISE: Duration = Duration::from_secs(1);
@@ -74,7 +75,7 @@ struct Shared {
     font: Font,
     space: OverlaySpace,
     /// What to repaint (the scene's points).
-    dirty: Mutex<Option<Rect>>,
+    dirty: Mutex<Dirty>,
     handlers: Mutex<Vec<Handler>>,
     resume: Mutex<Vec<ResumeHandler>>,
     wake: Event,
@@ -82,11 +83,9 @@ struct Shared {
 }
 
 impl Shared {
-    fn mark(&self, r: Option<Rect>) {
-        if let Some(r) = r {
-            let mut d = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
-            *d = Some(d.map_or(r, |d| d.union(&r)));
-        }
+    fn mark(&self, regions: impl IntoIterator<Item = Rect>) {
+        let mut dirty = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        regions.into_iter().for_each(|r| dirty.add(r));
     }
 }
 
@@ -147,6 +146,21 @@ fn primary_scale() -> f64 {
         GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut x, &mut y).is_ok()
     };
     screen::dpi_scale(if ok { x } else { 96 })
+}
+
+/// Does the user want animations (Settings, Accessibility, Visual effects)?
+fn animations() -> bool {
+    let mut on = windows_core::BOOL(1);
+    // SAFETY: this query writes one BOOL, into `on`, during the call.
+    let asked = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut on).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    asked.is_err() || on.as_bool()
 }
 
 /// Did the message being handled come from a physical device?
@@ -507,10 +521,10 @@ fn run(shared: Arc<Shared>, desk: VirtualDesktop, ready: mpsc::Sender<PlatformRe
         let busy = {
             let mut scene = shared.scene.lock().unwrap_or_else(|e| e.into_inner());
             if scene.animating() {
-                // A glide starts from where the cursor is, not from when
+                // A movement starts from where things are, not from when
                 // the last one ended.
                 let dt = if gliding { now - last } else { Duration::ZERO };
-                shared.mark(scene.advance(dt));
+                shared.mark(scene.advance(dt, &shared.font));
                 gliding = true;
             } else {
                 gliding = false;
@@ -523,16 +537,14 @@ fn run(shared: Arc<Shared>, desk: VirtualDesktop, ready: mpsc::Sender<PlatformRe
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        if let Some(d) = dirty
-            && !surface.paint(d, &shared)
-        {
+        if !dirty.into_iter().all(|d| surface.paint(d, &shared)) {
             break;
         }
-        let pending = shared
+        let pending = !shared
             .dirty
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .is_some();
+            .is_empty();
         let timeout = if busy || pending {
             FRAME.as_millis() as u32
         } else {
@@ -576,11 +588,15 @@ impl WinOverlay {
             f64::from(desk.height),
         ));
         let screens = monitors().into_iter().map(|r| space.to_scene(r)).collect();
+        let mut scene = Scene::new(surface, space.scale, screens);
+        if !animations() {
+            scene.set_motion(Motion::None);
+        }
         let shared = Arc::new(Shared {
-            scene: Mutex::new(Scene::new(surface, space.scale, screens)),
+            scene: Mutex::new(scene),
             font,
             space,
-            dirty: Mutex::new(None),
+            dirty: Mutex::new(Dirty::default()),
             handlers: Mutex::new(Vec::new()),
             resume: Mutex::new(Vec::new()),
             wake: Event::new(false)?,

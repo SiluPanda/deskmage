@@ -16,6 +16,11 @@
 //! A paused or stopped pill lets the agent go on, on the same terms: a
 //! physical click, after the dwell, on a rectangle synthetic input never
 //! clicks. (On macOS too, where the menu bar offers it as well.)
+//!
+//! What is drawn follows what is so: a pill grows to its new width and its
+//! words roll, a card fades in. The rectangles that take or refuse clicks
+//! are where things end up, from the first moment, and what is on its way
+//! out takes none. At rest nothing moves, and nobody needs to look.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -27,11 +32,16 @@ use tiny_skia::{FillRule, LineCap, LineJoin, Paint, PathBuilder, Stroke, Transfo
 use crate::geometry::{IRect, Point, Rect};
 use crate::platform::{OverlayCommand, PillMode, ReviewCard, ReviewDecision};
 
+mod motion;
+
+use motion::Spring;
+pub use motion::{Dirty, Motion};
+
 /// A rendered region: premultiplied RGBA.
 pub use tiny_skia::Pixmap;
 
-/// The review card's size (points), as on macOS.
-pub const CARD: (f64, f64) = (380.0, 168.0);
+/// The review card's width (points). It is as high as its text needs.
+pub const CARD: f64 = 380.0;
 /// A click on the card counts only this long after it appeared.
 pub const DWELL: Duration = Duration::from_millis(350);
 /// The pill's distance from the top of the primary screen, below the
@@ -45,8 +55,28 @@ const ACCENT: Rgba = [64, 140, 255, 255];
 const DANGER: Rgba = [255, 107, 51, 255];
 const WHITE: Rgba = [255, 255, 255, 255];
 
+/// What the card keeps free around its text and buttons, and the height of
+/// a line of its title and of its detail.
+const EDGE: f64 = 18.0;
+const LINE: (f64, f64) = (19.0, 16.0);
+
+/// How far the soft shadow of the pill and the card reaches.
+const SHADOW: f64 = 18.0;
+
 fn alpha(c: Rgba, a: u8) -> Rgba {
     [c[0], c[1], c[2], a]
+}
+
+/// `c` with `share` of its opacity.
+fn faded(c: Rgba, share: f64) -> Rgba {
+    alpha(c, (f64::from(c[3]) * share.clamp(0.0, 1.0)).round() as u8)
+}
+
+/// `share` of the way from `a` to `b`.
+fn mixed(a: Rgba, b: Rgba, share: f64) -> Rgba {
+    std::array::from_fn(|i| {
+        (f64::from(a[i]) + (f64::from(b[i]) - f64::from(a[i])) * share).round() as u8
+    })
 }
 
 /// The pill's dot, by mode (the system colours macOS uses).
@@ -285,6 +315,18 @@ struct Cursor {
     vel: (f64, f64),
     target: Point,
     moving: bool,
+    look: Spring,
+}
+
+/// The pill as it is drawn, on its way to what the scene's pill says.
+#[derive(Clone, Debug)]
+struct PillLook {
+    label: (PillMode, String),
+    /// What it said before, rolling out as `roll` goes from 0 to 1.
+    before: Option<(PillMode, String)>,
+    roll: Spring,
+    width: Spring,
+    look: Spring,
 }
 
 /// The arrow, tip at the origin, y down (as on macOS).
@@ -306,6 +348,7 @@ fn cursor_bounds(p: Point) -> Rect {
 struct Highlight {
     rect: Rect,
     label: Option<String>,
+    look: Spring,
 }
 
 /// A highlight's parts: the ring, the label's bubble and its arrow.
@@ -326,6 +369,14 @@ impl HighlightLayout {
         }
         b
     }
+
+    /// The ring closes in on its target as it comes.
+    fn coming(&self, look: &Spring) -> HighlightLayout {
+        HighlightLayout {
+            ring: self.ring.outset(10.0 * (1.0 - look.share())),
+            bubble: self.bubble.clone(),
+        }
+    }
 }
 
 /// A review card on screen.
@@ -337,29 +388,42 @@ pub struct Card {
     pub proceed: Rect,
     /// The screen it is on, which its spotlight dims.
     pub screen: Rect,
+    /// Its text, by line.
+    title: Vec<String>,
+    detail: Vec<String>,
     shown: Instant,
+    look: Spring,
+    /// How much of its dwell has passed, from 0 to 1, as its buttons show it.
+    armed: f64,
 }
 
 impl Card {
+    /// All it changes on screen, its spotlight too.
     fn bounds(&self) -> Rect {
         if self.card.target.is_some() {
-            self.screen
+            self.screen.union(&self.moves())
         } else {
-            self.frame.outset(2.0)
+            self.moves()
         }
+    }
+
+    /// The part that moves. (The spotlight does not: fading it would
+    /// repaint the whole screen, frame by frame.)
+    fn moves(&self) -> Rect {
+        self.frame.outset(SHADOW)
     }
 }
 
-/// Where a card goes: by its target (below it if there is room, else
-/// above), or high in the middle of the primary screen.
-pub fn place_card(screens: &[Rect], target: Option<Rect>) -> (Rect, Rect) {
+/// Where a card `h` high goes: by its target (below it if there is room,
+/// else above), or high in the middle of the primary screen.
+pub fn place_card(screens: &[Rect], target: Option<Rect>, h: f64) -> (Rect, Rect) {
     let screen = target
         .and_then(|t| screens.iter().find(|s| s.contains(t.center())))
         .or(screens.first())
         .copied()
         .unwrap_or(Rect::new(0.0, 0.0, 1280.0, 800.0));
     let b = screen.outset(-12.0);
-    let (w, h) = CARD;
+    let w = CARD;
     let (x, y) = match target {
         Some(t) => {
             let below = t.max_y() + 14.0 + h < b.max_y();
@@ -402,6 +466,17 @@ pub struct Scene {
     card: Option<Card>,
     /// How long a card or a resuming pill waits before a click counts.
     dwell: Duration,
+    motion: Motion,
+    pill_look: Option<PillLook>,
+    leaving: Leaving,
+}
+
+/// What is gone, and still fading.
+#[derive(Default)]
+struct Leaving {
+    cursor: Option<Cursor>,
+    highlights: Vec<(HighlightLayout, Spring)>,
+    cards: Vec<Card>,
 }
 
 impl Scene {
@@ -421,7 +496,15 @@ impl Scene {
             highlights: BTreeMap::new(),
             card: None,
             dwell: DWELL,
+            motion: Motion::default(),
+            pill_look: None,
+            leaving: Leaving::default(),
         }
+    }
+
+    /// What may move (everything, by default).
+    pub fn set_motion(&mut self, motion: Motion) {
+        self.motion = motion;
     }
 
     /// Change the dwell ([`DWELL`] by default).
@@ -490,16 +573,115 @@ impl Scene {
     /// Every region something is drawn in.
     pub fn drawn(&self, m: &dyn Measure) -> Vec<Rect> {
         let mut out = Vec::new();
-        out.extend(self.pill_rect(m).map(|r| r.outset(2.0)));
-        out.extend(self.cursor.map(|c| cursor_bounds(c.pos)));
-        out.extend(
-            self.highlights
-                .keys()
-                .filter_map(|id| self.highlight_layout(*id, m))
-                .map(|l| l.bounds()),
-        );
+        out.extend(self.pill_bounds());
+        let cursors = self.cursor.iter().chain(&self.leaving.cursor);
+        out.extend(cursors.map(|c| cursor_bounds(c.pos)));
+        for h in self.highlights.values() {
+            out.push(self.layout_of(h, m).coming(&h.look).bounds());
+        }
+        out.extend(self.leaving.highlights.iter().map(|(l, _)| l.bounds()));
         out.extend(self.card.as_ref().map(Card::bounds));
+        out.extend(self.leaving.cards.iter().map(Card::moves));
         out
+    }
+
+    /// Where the pill is drawn now, on its way to [`Scene::pill_rect`].
+    fn pill_drawn(&self) -> Option<Rect> {
+        let l = self.pill_look.as_ref()?;
+        let p = self.screens[0];
+        let w = l.width.at;
+        let y = p.y + PILL_TOP - 10.0 * (1.0 - l.look.share());
+        Some(Rect::new(p.center().x - w / 2.0, y, w, 32.0))
+    }
+
+    fn pill_bounds(&self) -> Option<Rect> {
+        self.pill_drawn().map(|r| r.outset(SHADOW))
+    }
+
+    /// Send the drawn pill to what the pill now says.
+    fn pill_changed(&mut self, m: &dyn Measure) {
+        let Some((mode, text)) = &self.pill else {
+            if let Some(l) = &mut self.pill_look {
+                l.look.leave();
+            }
+            return;
+        };
+        let label = (*mode, self.pill_text(*mode, text, m));
+        let width = self.pill_at.map_or(0.0, |r| r.w);
+        let Some(l) = &mut self.pill_look else {
+            let mut roll = Spring::coming();
+            roll.finish();
+            self.pill_look = Some(PillLook {
+                label,
+                before: None,
+                roll,
+                width: Spring::length((width * 0.7).max(60.0), width),
+                look: Spring::coming(),
+            });
+            return;
+        };
+        l.look.stay();
+        l.width.to = width;
+        if l.label == label {
+            return;
+        }
+        // Words added to the ones there (someone is speaking) stay in place.
+        let goes_on = l.label.0 == label.0 && label.1.starts_with(l.label.1.trim_end_matches('…'));
+        let was = std::mem::replace(&mut l.label, label);
+        if goes_on {
+            return;
+        }
+        // What is still more to be seen rolls out: not a label that had
+        // barely come.
+        if l.before.is_none() || l.roll.at > 0.5 {
+            l.before = Some(was);
+            l.roll = Spring::coming();
+        }
+    }
+
+    /// Where only the cursor may move, all else is at its end at once.
+    fn jump(&mut self) {
+        if self.motion == Motion::Full {
+            return;
+        }
+        if let Some(l) = &mut self.pill_look {
+            for s in [&mut l.roll, &mut l.width, &mut l.look] {
+                s.finish();
+            }
+        }
+        for h in self.highlights.values_mut() {
+            h.look.finish();
+        }
+        if let Some(c) = &mut self.card {
+            c.look.finish();
+            c.armed = 1.0;
+        }
+        self.leaving = Leaving::default();
+        if let Some(c) = &mut self.cursor {
+            c.look.finish();
+            if self.motion == Motion::None {
+                (c.pos, c.vel, c.moving) = (c.target, (0.0, 0.0), false);
+            }
+        }
+        self.settle();
+    }
+
+    /// Forget what has gone.
+    fn settle(&mut self) {
+        let gone = |s: &Spring| s.to == 0.0 && !s.moving();
+        if self.pill_look.as_ref().is_some_and(|l| gone(&l.look)) {
+            self.pill_look = None;
+        }
+        if let Some(l) = &mut self.pill_look
+            && !l.roll.moving()
+        {
+            l.before = None;
+        }
+        if self.leaving.cursor.is_some_and(|c| gone(&c.look)) {
+            self.leaving.cursor = None;
+        }
+        self.leaving.highlights.retain(|(_, look)| !gone(look));
+        self.leaving.cards.retain(|c| !gone(&c.look));
     }
 
     pub fn pill_rect(&self, m: &dyn Measure) -> Option<Rect> {
@@ -528,7 +710,10 @@ impl Scene {
     }
 
     pub fn highlight_layout(&self, id: u32, m: &dyn Measure) -> Option<HighlightLayout> {
-        let h = self.highlights.get(&id)?;
+        self.highlights.get(&id).map(|h| self.layout_of(h, m))
+    }
+
+    fn layout_of(&self, h: &Highlight, m: &dyn Measure) -> HighlightLayout {
         let ring = h.rect.outset(5.0);
         let bubble = h.label.as_ref().filter(|l| !l.is_empty()).map(|label| {
             let screen = self.screen_of(ring.center());
@@ -556,14 +741,31 @@ impl Scene {
             );
             (r, label, from, to)
         });
-        Some(HighlightLayout { ring, bubble })
+        HighlightLayout { ring, bubble }
     }
 
     /// Apply `cmd`; returns the region to repaint.
     pub fn apply(&mut self, cmd: OverlayCommand, now: Instant, m: &dyn Measure) -> Option<Rect> {
+        let (pill, cursor) = (
+            matches!(cmd, OverlayCommand::Pill { .. }),
+            matches!(cmd, OverlayCommand::Cursor { .. }),
+        );
+        let dirty = self.change(cmd, now, m);
+        self.jump();
+        // What did not move there, but jumped, is drawn at its end too.
+        let there = if pill {
+            self.pill_bounds()
+        } else {
+            let c = self.cursor.filter(|_| cursor);
+            c.map(|c| cursor_bounds(c.pos))
+        };
+        join(dirty, there)
+    }
+
+    fn change(&mut self, cmd: OverlayCommand, now: Instant, m: &dyn Measure) -> Option<Rect> {
         match cmd {
             OverlayCommand::Pill { mode, text } => {
-                let old = self.pill_rect(m);
+                let old = self.pill_bounds();
                 let resumes = matches!(mode, PillMode::Paused | PillMode::Stopped);
                 self.pill = (!(mode == PillMode::Idle && text.is_empty())).then_some((mode, text));
                 let new = self.pill_rect(m);
@@ -575,12 +777,16 @@ impl Scene {
                     (true, Some(t)) => Some(t),
                     (true, None) => Some(now),
                 };
-                join(old.map(|r| r.outset(2.0)), new.map(|r| r.outset(2.0)))
+                self.pill_changed(m);
+                join(old, self.pill_bounds())
             }
             OverlayCommand::Cursor { at, visible } => {
                 let old = self.cursor.map(|c| cursor_bounds(c.pos));
                 if !visible || !at.is_finite() {
-                    self.cursor = None;
+                    if let Some(mut c) = self.cursor.take() {
+                        c.look.leave();
+                        self.leaving.cursor = Some(c);
+                    }
                     return old;
                 }
                 let c = self.cursor.get_or_insert(Cursor {
@@ -590,48 +796,57 @@ impl Scene {
                     vel: (0.0, 0.0),
                     target: at,
                     moving: true,
+                    look: Spring::coming(),
                 });
                 c.target = at;
                 c.moving = true;
                 join(old, Some(cursor_bounds(c.pos)))
             }
             OverlayCommand::Highlight { id, rect, label } => {
-                let old = self.highlight_layout(id, m).map(|l| l.bounds());
-                self.highlights.insert(id, Highlight { rect, label });
-                join(old, self.highlight_layout(id, m).map(|l| l.bounds()))
+                let same = |h: &Highlight| h.rect == rect && h.label == label;
+                if self.highlights.get(&id).is_some_and(same) {
+                    return None;
+                }
+                let old = self.highlights.remove(&id);
+                let old = old.map(|h| self.fade_out(h, m));
+                let look = Spring::coming();
+                self.highlights.insert(id, Highlight { rect, label, look });
+                let new = self.highlight_layout(id, m);
+                join(old, new.map(|l| l.coming(&look).bounds()))
             }
             OverlayCommand::ClearHighlights => {
-                let all = self
-                    .highlights
-                    .keys()
-                    .filter_map(|id| self.highlight_layout(*id, m))
-                    .map(|l| l.bounds())
-                    .reduce(|a, b| a.union(&b));
-                self.highlights.clear();
+                let there = std::mem::take(&mut self.highlights);
+                let mut all = None;
+                for h in there.into_values() {
+                    all = join(all, Some(self.fade_out(h, m)));
+                }
                 all
             }
             OverlayCommand::Review { card } => {
                 let old = self.card.as_ref().map(Card::bounds);
+                self.dismiss();
                 self.card = card.map(|card| {
-                    let (frame, screen) = place_card(&self.screens, card.target);
-                    let (w, h) = CARD;
+                    let title = wrap(m, &card.title, 15.0, true, CARD - 2.0 * EDGE, 2);
+                    let detail = wrap(m, &card.detail, 12.0, false, CARD - 2.0 * EDGE, 3);
+                    let text = LINE.0 * title.len() as f64 + LINE.1 * detail.len() as f64;
+                    let gap = if detail.is_empty() { 0.0 } else { 6.0 };
+                    let h = EDGE + text + gap + 18.0 + 34.0 + EDGE;
+                    let (frame, screen) = place_card(&self.screens, card.target, h);
+                    let button = |right: f64| {
+                        let y = frame.max_y() - EDGE - 34.0;
+                        Rect::new(frame.max_x() - EDGE - right, y, 104.0, 34.0)
+                    };
                     Card {
-                        cancel: Rect::new(
-                            frame.x + w - 18.0 - 2.0 * 104.0 - 10.0,
-                            frame.y + h - 50.0,
-                            104.0,
-                            34.0,
-                        ),
-                        proceed: Rect::new(
-                            frame.x + w - 18.0 - 104.0,
-                            frame.y + h - 50.0,
-                            104.0,
-                            34.0,
-                        ),
+                        title,
+                        detail,
+                        cancel: button(2.0 * 104.0 + 10.0),
+                        proceed: button(104.0),
                         frame,
                         screen,
                         card,
                         shown: now,
+                        look: Spring::coming(),
+                        armed: 0.0,
                     }
                 });
                 join(old, self.card.as_ref().map(Card::bounds))
@@ -639,17 +854,99 @@ impl Scene {
         }
     }
 
-    /// Is the cursor still on its way?
-    pub fn animating(&self) -> bool {
-        self.cursor.is_some_and(|c| c.moving)
+    /// Let `h` fade as it stands; returns where that is.
+    fn fade_out(&mut self, h: Highlight, m: &dyn Measure) -> Rect {
+        let l = self.layout_of(&h, m).coming(&h.look);
+        let (bounds, mut look) = (l.bounds(), h.look);
+        look.leave();
+        self.leaving.highlights.push((l, look));
+        bounds
     }
 
-    /// Move the cursor `dt` along; returns the region to repaint.
-    pub fn advance(&mut self, dt: Duration) -> Option<Rect> {
-        let c = self.cursor.as_mut().filter(|c| c.moving)?;
+    /// Take the card down: from now on it is only something that fades.
+    fn dismiss(&mut self) {
+        if let Some(mut c) = self.card.take() {
+            c.look.leave();
+            self.leaving.cards.push(c);
+        }
+    }
+
+    /// Is anything still on its way?
+    pub fn animating(&self) -> bool {
+        let pill = self.pill_look.iter();
+        self.cursor.is_some_and(|c| c.moving || c.look.moving())
+            || pill
+                .flat_map(|l| [&l.roll, &l.width, &l.look])
+                .any(Spring::moving)
+            || self.highlights.values().any(|h| h.look.moving())
+            || self
+                .card
+                .as_ref()
+                .is_some_and(|c| c.look.moving() || c.armed < 1.0)
+            || self.leaving.cursor.is_some()
+            || !self.leaving.highlights.is_empty()
+            || !self.leaving.cards.is_empty()
+    }
+
+    /// Move everything `dt` along; returns the regions to repaint.
+    pub fn advance(&mut self, dt: Duration, m: &dyn Measure) -> Vec<Rect> {
+        let mut dirty = Dirty::default();
+        // A frame that came late does not make a jump.
+        let dt = dt.as_secs_f64().clamp(0.0, 0.1);
+        if let Some(r) = self.glide(dt) {
+            dirty.add(r);
+        }
+        if let Some(c) = &mut self.leaving.cursor
+            && c.look.step(dt)
+        {
+            dirty.add(cursor_bounds(c.pos));
+        }
+        let before = self.pill_bounds();
+        if let Some(l) = &mut self.pill_look {
+            // Each of them, not up to the first that moves.
+            let moved = [&mut l.roll, &mut l.width, &mut l.look].map(|s| s.step(dt));
+            if moved.contains(&true)
+                && let Some(r) = join(before, self.pill_bounds())
+            {
+                dirty.add(r);
+            }
+        }
+        // A ring closes in: where it was covers where it is.
+        for h in self.highlights.values().filter(|h| h.look.moving()) {
+            dirty.add(self.layout_of(h, m).coming(&h.look).bounds());
+        }
+        for h in self.highlights.values_mut() {
+            h.look.step(dt);
+        }
+        for (l, look) in &mut self.leaving.highlights {
+            look.step(dt);
+            dirty.add(l.bounds());
+        }
+        if let Some(c) = &mut self.card {
+            let arming = c.armed < 1.0;
+            c.armed = (c.armed + dt / self.dwell.as_secs_f64().max(0.001)).min(1.0);
+            if c.look.step(dt) || arming {
+                dirty.add(c.moves());
+            }
+        }
+        for c in &mut self.leaving.cards {
+            c.look.step(dt);
+            dirty.add(c.moves());
+        }
+        self.settle();
+        dirty.take()
+    }
+
+    /// Move the cursor `dt` seconds along.
+    fn glide(&mut self, dt: f64) -> Option<Rect> {
+        let c = self.cursor.as_mut()?;
         let old = cursor_bounds(c.pos);
+        if !c.moving {
+            return c.look.step(dt).then_some(old);
+        }
+        c.look.step(dt);
         let w = 22.0;
-        let mut left = dt.as_secs_f64().clamp(0.0, 0.1);
+        let mut left = dt;
         while left > 0.0 {
             let h = left.min(1.0 / 240.0);
             let ax = -w * w * (c.pos.x - c.target.x) - 2.0 * w * c.vel.0;
@@ -703,7 +1000,8 @@ impl Scene {
             return None;
         };
         let dirty = c.bounds();
-        self.card = None;
+        self.dismiss();
+        self.jump();
         Some((Click::Review(d), dirty))
     }
 
@@ -733,6 +1031,7 @@ impl Scene {
             ),
             scale: s,
             font,
+            until: f64::INFINITY,
         };
         // Bottom to top: spotlight, highlights, card, pill, cursor.
         if let Some(c) = &self.card
@@ -748,93 +1047,24 @@ impl Scene {
             }
             p.stroke_rounded(hole, 8.0, DANGER, 3.0);
         }
-        for id in self.highlights.keys() {
-            let Some(l) = self.highlight_layout(*id, font) else {
-                continue;
-            };
-            if !l.bounds().intersects(&area) {
-                continue;
-            }
-            p.fill_rounded(l.ring, 8.0, alpha(ACCENT, 26));
-            p.stroke_rounded(l.ring, 8.0, ACCENT, 3.0);
-            if let Some((b, label, from, to)) = &l.bubble {
-                let mut pb = PathBuilder::new();
-                pb.move_to(from.x as f32, from.y as f32);
-                pb.line_to(to.x as f32, to.y as f32);
-                let ang = (to.y - from.y).atan2(to.x - from.x);
-                for d in [-0.5f64, 0.5] {
-                    pb.move_to(to.x as f32, to.y as f32);
-                    pb.line_to(
-                        (to.x - 8.0 * (ang + d).cos()) as f32,
-                        (to.y - 8.0 * (ang + d).sin()) as f32,
-                    );
-                }
-                if let Some(path) = pb.finish() {
-                    p.stroke(&path, ACCENT, 2.5);
-                }
-                p.fill_rounded(*b, b.h / 2.0, ACCENT);
-                p.text_centered(label, *b, 13.0, true, WHITE);
-            }
+        for (l, look) in &self.leaving.highlights {
+            p.highlight(l, look.share(), &area);
         }
-        if let Some(c) = &self.card
-            && c.frame.outset(2.0).intersects(&area)
-        {
-            let f = c.frame;
-            p.fill_rounded(f, 14.0, [28, 28, 32, 245]);
-            p.stroke_rounded(f.outset(-0.5), 14.0, [255, 255, 255, 40], 1.0);
-            let (x, w) = (f.x + 18.0, f.w - 36.0);
-            let title = wrap(font, &c.card.title, 15.0, true, w, 2);
-            let mut y = f.y + if title.len() > 1 { 15.0 } else { 20.0 };
-            for line in &title {
-                p.text(line, x, y, 15.0, true, WHITE);
-                y += 19.0;
-            }
-            y += 7.0;
-            for line in wrap(font, &c.card.detail, 12.0, false, w, 3) {
-                p.text(&line, x, y, 12.0, false, [255, 255, 255, 199]);
-                y += 16.0;
-            }
-            p.fill_rounded(c.cancel, 8.0, [255, 255, 255, 36]);
-            p.text_centered("Cancel", c.cancel, 13.0, true, WHITE);
-            p.fill_rounded(c.proceed, 8.0, DANGER);
-            p.text_centered("Continue", c.proceed, 13.0, true, WHITE);
+        for h in self.highlights.values() {
+            let l = self.layout_of(h, font).coming(&h.look);
+            p.highlight(&l, h.look.share(), &area);
         }
-        if let Some((mode, text)) = &self.pill
-            && let Some(r) = self.pill_rect(font)
-            && r.outset(2.0).intersects(&area)
-        {
-            p.fill_rounded(r, 16.0, [20, 20, 20, 219]);
-            if let Some(dot) =
-                PathBuilder::from_circle((r.x + 19.0) as f32, (r.y + 16.0) as f32, 5.0)
-            {
-                p.fill(&dot, mode_color(*mode), FillRule::Winding);
-            }
-            let shown = self.pill_text(*mode, text, font);
-            p.text(&shown, r.x + 32.0, r.y + 8.0, 13.0, false, WHITE);
+        for c in self.leaving.cards.iter().chain(&self.card) {
+            p.card(c, &area);
         }
-        if let Some(c) = self.cursor
-            && cursor_bounds(c.pos).intersects(&area)
+        if let Some(l) = &self.pill_look
+            && let Some(r) = self.pill_drawn()
+            && r.outset(SHADOW).intersects(&area)
         {
-            let arrow = |dx: f64, dy: f64| {
-                let mut pb = PathBuilder::new();
-                for (i, (x, y)) in ARROW.iter().enumerate() {
-                    let (x, y) = ((c.pos.x + x + dx) as f32, (c.pos.y + y + dy) as f32);
-                    if i == 0 {
-                        pb.move_to(x, y)
-                    } else {
-                        pb.line_to(x, y)
-                    }
-                }
-                pb.close();
-                pb.finish()
-            };
-            if let Some(shadow) = arrow(0.0, 1.0) {
-                p.fill(&shadow, [0, 0, 0, 89], FillRule::Winding);
-            }
-            if let Some(path) = arrow(0.0, 0.0) {
-                p.fill(&path, ACCENT, FillRule::Winding);
-                p.stroke(&path, WHITE, 1.6);
-            }
+            p.pill(l, r);
+        }
+        for c in self.leaving.cursor.iter().chain(&self.cursor) {
+            p.cursor(c, &area);
         }
         Some(pm)
     }
@@ -876,6 +1106,8 @@ struct Painter<'a> {
     origin: (f64, f64),
     scale: f64,
     font: &'a Font,
+    /// Text ends here (global points), softly.
+    until: f64,
 }
 
 fn paint(c: Rgba) -> Paint<'static> {
@@ -916,6 +1148,139 @@ impl Painter<'_> {
         }
     }
 
+    /// A soft shadow around `r`, a little below it.
+    fn shadow(&mut self, r: Rect, radius: f64, share: f64) {
+        // Rings laid over each other, the wider the fainter: darkest at the
+        // edge, and no end to be seen.
+        for (d, dark) in [
+            (1.0, 15),
+            (3.0, 11),
+            (5.5, 8),
+            (8.5, 5),
+            (12.0, 3),
+            (15.5, 2),
+        ] {
+            let at = Rect::new(r.x - d, r.y - d + 2.0, r.w + 2.0 * d, r.h + 2.0 * d);
+            self.fill_rounded(at, radius + d, faded([0, 0, 0, dark], share));
+        }
+    }
+
+    fn highlight(&mut self, l: &HighlightLayout, share: f64, area: &Rect) {
+        if !l.bounds().intersects(area) {
+            return;
+        }
+        let accent = faded(ACCENT, share);
+        self.fill_rounded(l.ring, 8.0, faded(alpha(ACCENT, 26), share));
+        self.stroke_rounded(l.ring, 8.0, accent, 3.0);
+        let Some((b, label, from, to)) = &l.bubble else {
+            return;
+        };
+        let mut pb = PathBuilder::new();
+        pb.move_to(from.x as f32, from.y as f32);
+        pb.line_to(to.x as f32, to.y as f32);
+        let ang = (to.y - from.y).atan2(to.x - from.x);
+        for d in [-0.5f64, 0.5] {
+            pb.move_to(to.x as f32, to.y as f32);
+            pb.line_to(
+                (to.x - 8.0 * (ang + d).cos()) as f32,
+                (to.y - 8.0 * (ang + d).sin()) as f32,
+            );
+        }
+        if let Some(path) = pb.finish() {
+            self.stroke(&path, accent, 2.5);
+        }
+        self.fill_rounded(*b, b.h / 2.0, accent);
+        self.text_centered(label, *b, 13.0, true, faded(WHITE, share));
+    }
+
+    /// The card, a little lower while it comes. Its buttons come up as its
+    /// dwell passes: until then they take no click.
+    fn card(&mut self, c: &Card, area: &Rect) {
+        if !c.moves().intersects(area) {
+            return;
+        }
+        let share = c.look.share();
+        let coming = c.look.to > 0.0;
+        let down = if coming { 8.0 * (1.0 - share) } else { 0.0 };
+        let lower = |r: Rect| Rect::new(r.x, r.y + down, r.w, r.h);
+        let f = lower(c.frame);
+        let see = |c: Rgba| faded(c, share);
+        self.shadow(f, 20.0, share);
+        self.fill_rounded(f, 20.0, see([28, 28, 32, 245]));
+        self.stroke_rounded(f.outset(-0.5), 19.5, see([255, 255, 255, 40]), 1.0);
+        let (x, mut y) = (f.x + EDGE, f.y + EDGE);
+        for line in &c.title {
+            self.text(line, x, y, 15.0, true, see(WHITE));
+            y += LINE.0;
+        }
+        y += 6.0;
+        for line in &c.detail {
+            self.text(line, x, y, 12.0, false, see([255, 255, 255, 199]));
+            y += LINE.1;
+        }
+        let up = share * if coming { 0.45 + 0.55 * c.armed } else { 1.0 };
+        let (cancel, proceed) = (lower(c.cancel), lower(c.proceed));
+        self.fill_rounded(cancel, 17.0, faded([255, 255, 255, 36], up));
+        self.text_centered("Cancel", cancel, 13.0, true, faded(WHITE, up));
+        self.fill_rounded(proceed, 17.0, faded(DANGER, up));
+        self.text_centered("Continue", proceed, 13.0, true, faded(WHITE, up));
+    }
+
+    /// The pill at `r`: its old words leave upwards as the new ones come
+    /// from below, cut softly where the pill ends for now.
+    fn pill(&mut self, l: &PillLook, r: Rect) {
+        let share = l.look.share();
+        self.shadow(r, 16.0, share);
+        self.fill_rounded(r, 16.0, faded([20, 20, 20, 235], share));
+        let roll = l.roll.share();
+        let new = mode_color(l.label.0);
+        let dot = match &l.before {
+            Some((mode, _)) => mixed(mode_color(*mode), new, roll),
+            None => new,
+        };
+        let at = ((r.x + 19.0) as f32, (r.y + 16.0) as f32);
+        if let Some(circle) = PathBuilder::from_circle(at.0, at.1, 5.0) {
+            self.fill(&circle, faded(dot, share), FillRule::Winding);
+        }
+        let (x, y) = (r.x + 32.0, r.y + 8.0);
+        self.until = r.max_x() - 4.0;
+        if let Some((_, text)) = &l.before {
+            let seen = share * (1.0 - 1.8 * roll).max(0.0);
+            self.text(text, x, y - 9.0 * roll, 13.0, false, faded(WHITE, seen));
+        }
+        let seen = share * ((roll - 0.25) / 0.75).max(0.0);
+        let below = 9.0 * (1.0 - roll);
+        self.text(&l.label.1, x, y + below, 13.0, false, faded(WHITE, seen));
+        self.until = f64::INFINITY;
+    }
+
+    fn cursor(&mut self, c: &Cursor, area: &Rect) {
+        if !cursor_bounds(c.pos).intersects(area) {
+            return;
+        }
+        let share = c.look.share();
+        let arrow = |down: f64| {
+            let mut pb = PathBuilder::new();
+            for (i, (x, y)) in ARROW.iter().enumerate() {
+                let (x, y) = ((c.pos.x + x) as f32, (c.pos.y + y + down) as f32);
+                if i == 0 {
+                    pb.move_to(x, y)
+                } else {
+                    pb.line_to(x, y)
+                }
+            }
+            pb.close();
+            pb.finish()
+        };
+        if let Some(shadow) = arrow(1.0) {
+            self.fill(&shadow, faded([0, 0, 0, 89], share), FillRule::Winding);
+        }
+        if let Some(path) = arrow(0.0) {
+            self.fill(&path, faded(ACCENT, share), FillRule::Winding);
+            self.stroke(&path, faded(WHITE, share), 1.6);
+        }
+    }
+
     fn text_centered(&mut self, text: &str, r: Rect, size: f64, bold: bool, c: Rgba) {
         let w = self.font.width(text, size, bold);
         let top = r.y + (r.h - size * 1.2) / 2.0;
@@ -924,7 +1289,12 @@ impl Painter<'_> {
 
     /// `text` with its line box's top-left at `(x, top)` (global points).
     fn text(&mut self, text: &str, x: f64, top: f64, size: f64, bold: bool, c: Rgba) {
+        if c[3] == 0 {
+            return;
+        }
         let s = self.scale;
+        let until = (self.until * s - self.origin.0) as f32;
+        let soft = (8.0 * s) as f32;
         let face = self.font.face(bold);
         let scale = em(face, size * s);
         let sf = face.as_scaled(scale);
@@ -941,6 +1311,9 @@ impl Painter<'_> {
                 pen += f64::from(sf.kern(p, id));
             }
             let g = id.with_scale_and_position(scale, ab_glyph::point(pen as f32, baseline as f32));
+            if g.position.x >= until {
+                break;
+            }
             pen += f64::from(sf.h_advance(id));
             prev = Some(id);
             let Some(o) = face.outline_glyph(g) else {
@@ -953,7 +1326,8 @@ impl Painter<'_> {
                 if px < 0 || py < 0 || px >= w || py >= h {
                     return;
                 }
-                let a = f32::from(c[3]) / 255.0 * cov.clamp(0.0, 1.0);
+                let inside = ((until - px as f32) / soft).clamp(0.0, 1.0);
+                let a = f32::from(c[3]) / 255.0 * cov.clamp(0.0, 1.0) * inside;
                 let i = (py as usize * w as usize + px as usize) * 4;
                 for k in 0..3 {
                     data[i + k] =
