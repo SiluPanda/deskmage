@@ -186,7 +186,8 @@ mod macos {
         say(PillMode::Act, "Acting in Deskmage Fixture");
         o.apply(card(40, None)).unwrap();
         events.wait("card 40 armed", |e| *e == OverlayEvent::ReviewArmed(40));
-        assert!(test_click_pill(false));
+        // There is nothing of it to click: a click goes to what is beneath.
+        assert!(!test_click_pill(false));
         assert!(test_click_review(false, false));
         let mut resumed = 0;
         events.wait("the end of the clicks", |e| {

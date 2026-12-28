@@ -198,7 +198,7 @@ import QuartzCore
         at = new
         Motion.still {
             shape.frame = new
-            shape.layer?.cornerRadius = Self.height / 2
+            shape.layer?.cornerRadius = min(new.height / 2, 21)
         }
         if let l = shape.layer {
             Motion.glide(l, from: old, to: new, Motion.morph)
