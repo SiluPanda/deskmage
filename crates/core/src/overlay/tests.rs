@@ -465,6 +465,33 @@ fn what_is_repainted_is_all_that_changed() {
 }
 
 #[test]
+fn nothing_that_is_drawn_lies_between_two_regions() {
+    let mut sc = scene();
+    let now = Instant::now();
+    let at = Point::new(960.0, 900.0);
+    sc.apply(pill(PillMode::Act, "Working"), now, &Fixed);
+    sc.apply(OverlayCommand::Cursor { at, visible: true }, now, &Fixed);
+    // The pill at the top and the cursor at the bottom: nothing between.
+    let dirty = sc.advance(FRAME, &Fixed);
+    assert_eq!(dirty.len(), 2);
+    assert_eq!(sc.without_gaps(dirty.clone(), &Fixed), dirty);
+    assert!(sc.without_gaps(Vec::new(), &Fixed).is_empty());
+    // A ring between them, or a card's spotlight all around them.
+    let all = dirty[0].union(&dirty[1]);
+    let ring = OverlayCommand::Highlight {
+        id: 1,
+        rect: Rect::new(940.0, 500.0, 40.0, 20.0),
+        label: None,
+    };
+    sc.apply(ring, now, &Fixed);
+    assert_eq!(sc.without_gaps(dirty.clone(), &Fixed), [all]);
+    sc.apply(OverlayCommand::ClearHighlights, now, &Fixed);
+    rest(&mut sc, &Fixed);
+    sc.apply(card(Some(Rect::new(10.0, 10.0, 9.0, 9.0))), now, &Fixed);
+    assert_eq!(sc.without_gaps(dirty, &Fixed), [all]);
+}
+
+#[test]
 fn regions_that_touch_are_repainted_as_one() {
     let mut d = Dirty::default();
     d.add(Rect::new(0.0, 0.0, 10.0, 10.0));

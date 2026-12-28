@@ -667,7 +667,11 @@ fn run(conn: RustConnection, w: Window, mut poll: Poll, shared: Arc<Shared>) {
             last = now;
             gliding
         };
-        let dirty = shared.dirty.lock().unwrap().take();
+        let dirty = {
+            let scene = shared.scene.lock().unwrap();
+            let dirty = shared.dirty.lock().unwrap().take();
+            scene.without_gaps(dirty, &shared.font)
+        };
         if dirty
             .into_iter()
             .any(|d| painter.paint(d, &shared).is_err())

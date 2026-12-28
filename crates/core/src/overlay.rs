@@ -937,6 +937,24 @@ impl Scene {
         dirty.take()
     }
 
+    /// `dirty` as one region, if something is drawn between its regions that
+    /// is in none of them. A compositor may repaint what lies between two
+    /// regions, and leave out the overlay there (picom does, under load):
+    /// that would be a hole in a card's spotlight.
+    pub fn without_gaps(&self, dirty: Vec<Rect>, m: &dyn Measure) -> Vec<Rect> {
+        let Some(all) = dirty.iter().copied().reduce(|a, b| a.union(&b)) else {
+            return dirty;
+        };
+        let repainted = |r: &Rect| dirty.iter().any(|d| d.intersection(r) == Some(*r));
+        let drawn = self.drawn(m);
+        let mut there = drawn.iter().filter_map(|r| r.intersection(&all));
+        if there.all(|r| repainted(&r)) {
+            dirty
+        } else {
+            vec![all]
+        }
+    }
+
     /// Move the cursor `dt` seconds along.
     fn glide(&mut self, dt: f64) -> Option<Rect> {
         let c = self.cursor.as_mut()?;
