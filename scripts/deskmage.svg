@@ -1,19 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
   <title>Deskmage</title>
-  <defs>
-    <linearGradient id="deskmage-bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#1f6bff"/>
-      <stop offset="1" stop-color="#6a35f5"/>
-    </linearGradient>
-  </defs>
-  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#deskmage-bg)"/>
-  <g transform="translate(15 20) scale(.9)">
-    <path d="M102 104v110l26-24 16 36 21-9-16-35h35z" fill="#fff" stroke="#fff" stroke-width="9" stroke-linejoin="round"/>
-    <g transform="rotate(-14 122 92)">
-      <path d="M54 100c20-18 116-18 136 0-20 24-116 24-136 0z" fill="#22d3ee"/>
-      <path d="M82 98c10-34 24-58 44-78 12-10 32-4 40 14-12-4-18 2-16 14 6 18 14 34 18 50-22 10-64 10-86 0z" fill="#22d3ee"/>
-      <path d="M85.500 85c21 10 58 10 79 0l3.500 13c-22 11-64 11-86 0z" fill="#0b2a8f"/>
-    </g>
+  <!-- A labyrinth in the shape of a mouse pointer. The gold line is the only way in. -->
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="#121317"/>
+  <g fill="#ECE8DD">
+    <path d="M54 16H82L164 98L181 81L165 65L182 48L240 106V140L198 98L181 115L240 174V200H154V176H208L56 24V232L112 176H118V204L82 240H54L32 218V38Z"/>
+    <path d="M116 16H150L162 28L145 45Z"/>
+    <path d="M184 16H209L240 47V72Z"/>
+    <path d="M116 240L132 224H228L212 240Z"/>
   </g>
-  <path d="M208 44l5.500 15.500L229 65l-15.500 5.500L208 86l-5.500-15.500L187 65l15.500-5.500z" fill="#fff"/>
+  <path d="M80 77L157 154H142V206H240V218H130V154H107L80 181Z" fill="#F5B51E"/>
 </svg>
