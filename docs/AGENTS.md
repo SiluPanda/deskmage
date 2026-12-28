@@ -3,7 +3,7 @@
 `deskmage` exposes one deterministic, code-enforced computer-use runtime to **any** AI agent — over [MCP](https://modelcontextprotocol.io) (`2026-07-28` and `2025-*` revisions), raw NDJSON local sockets ([PROTOCOL.md](../PROTOCOL.md) v1.2), CLI commands, or progressive-disclosure `SKILL.md` playbooks.
 
 > [!IMPORTANT]
-> **How the architecture works:** `deskmage daemon` owns the desktop engine, the deterministic Rust Risk Firewall, the click-through overlay, the physical-only Red review card, and the `Esc×2` kill switch. Your AI agent connects via `deskmage mcp` (stdio) or the local user-only socket, so **every agent shares the exact same safety boundaries and OS permission grants** — and no agent can ever approve its own `Red` actions.
+> **How the architecture works:** `deskmage daemon` owns the desktop engine, the deterministic Rust Risk Firewall, the click-through overlay, the Red review card (which ignores deskmage's own clicks), and the `Esc×2` kill switch. Your AI agent connects via `deskmage mcp` (stdio) or the local user-only socket, so **every agent shares the exact same safety boundaries and OS permission grants** — and no agent can ever approve its own `Red` actions.
 
 ---
 
@@ -211,7 +211,7 @@ Copy or adapt these guidelines into your agent's system prompt, `CLAUDE.md`, `AG
 > 3. **Use event-driven `wait_for` / `expect` — never blind sleeps.** Wait on `{"ax_changed": true}`, `{"title_contains": "..."}`, `{"element_exists": {"label": "..."}}`, or `{"frame_diff_pct": 1.5}` with bounded `timeout_ms`.
 > 4. **Keep `mode: "background"` (the default) whenever possible.** Background mode uses native Accessibility (`AXPress` / `AXSetValue`) and Chrome DevTools without hijacking the user's mouse cursor. Double-clicks (`count: 2`) and right-clicks work there too. Where an app offers no other way (a drag, or files in GTK 4 apps), use `mode: "auto"`: it borrows the mouse for that step only. Escalate to `mode: "drive"` only for unlabeled canvases and custom toolkits.
 > 5. **Use Shadow Tools for workspace files & data (`op: "tool"`).** When the daemon is started with `--workspace <dir>`, batch file edits (`replace_text`, `write_file`, `csv_query`, `json_query`, `rename_batch`, `undo`) execute 9× faster than GUI clicks, stay confined to the workspace, and support crash-safe atomic undo.
-> 6. **Never attempt to work around a `Red` denial.** `Red` actions (sending messages/emails, deleting files, paying, running shell commands, typing into terminals or credential fields) wait for a physical human click on the review card. If the human declines, stop and ask the user how to proceed.
+> 6. **Never attempt to work around a `Red` denial.** `Red` actions (sending messages/emails, deleting files, paying, running shell commands, typing into terminals or credential fields) wait for a physical human click on the review card. Never click that card with another tool. If the human declines, stop and ask the user how to proceed.
 
 ### Risk Firewall Tiers (Enforced in Rust, Never Trusted to Prompts)
 

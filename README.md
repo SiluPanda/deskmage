@@ -122,7 +122,7 @@ in the instructions to a model:
   So is pressing Return when it would press such a button, a shell command that changes
   something, and a step that would take away much of a text.
 - **Red waits for you.** An agent cannot approve its own steps: the protocol has no message
-  for it, and a click made by software on the red card counts for nothing.
+  for it, and Deskmage's own clicks on the red card count for nothing.
 - **Nothing leaves your computer** unless you choose a cloud model. There is no account, no
   telemetry and no check for updates.
 - **Passwords stay private.** What is in a password field is left out of what a model gets to

@@ -25,7 +25,13 @@ breaks.
     once what it gets, and nobody has looked at it.
 - **Red steps need a human.** They wait for approval through the daemon's own
   confirmation gate.
-- **An agent cannot approve its own Red steps.** The protocol has no approve message.
+- **An agent cannot approve its own Red steps.** The protocol has no approve message, and
+  deskmage's own clicks never count on the card. On Linux and Windows, the clicks that other
+  programs send do not either (through XTEST, the desktop portal or `SendInput`). A virtual
+  mouse inside the system itself would pass, and making one usually takes an administrator.
+  On a Mac, another program's click still counts. deskmage guards what goes through
+  deskmage: if your agent can also run commands, or has another tool that clicks, set limits
+  there too.
 - **A yes counts once, for what the card showed.** If the app or the element is another one
   when you click Continue, nothing is done.
 - **An open menu is closed before you are asked.** It would cover the card, and take your
