@@ -1159,7 +1159,7 @@ mod tests {
             desk.last(),
             (
                 PillMode::Idle,
-                "“Open my trip ideas”: done by playbook trip".into()
+                "“Open my trip ideas”: done by the saved task “trip”".into()
             )
         );
         assert_eq!(store.load("trip").unwrap().stats.completed, 1);

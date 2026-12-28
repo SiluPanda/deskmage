@@ -99,7 +99,7 @@ pub fn ending(report: &TaskReport, no_planner: Option<&str>) -> String {
     match &report.outcome {
         TaskOutcome::Done { .. } => match (&report.playbook, own_words(report)) {
             (_, Some(said)) => said.to_string(),
-            (Some(p), None) if replayed(report) => format!("done by playbook {}", p.name),
+            (Some(p), None) if replayed(report) => format!("done by the saved task “{}”", p.name),
             _ => "done".into(),
         },
         TaskOutcome::Unconfirmed { summary, .. } => format!(
