@@ -96,8 +96,11 @@ debug = "line-tables-only"
 opt-level = "s"
 [profile.release.package.deskmage-brain]
 opt-level = "s"
+# Said here, as Cargo does not pass the profile's own `strip` on to a program
+# whose package has settings of its own; the package scripts rely on it.
 [profile.release.package.deskmage-cli]
 opt-level = "s"
+strip = "debuginfo"
 [profile.release.package.deskmage-mcp]
 opt-level = "s"
 [profile.release.package.deskmage-bench]
