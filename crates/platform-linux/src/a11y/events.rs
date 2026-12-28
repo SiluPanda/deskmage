@@ -96,6 +96,11 @@ pub fn gains_focus(member: &str, detail: &str, detail1: i32) -> bool {
     (member == "StateChanged" && detail == "focused" && detail1 != 0) || member == "Focus"
 }
 
+/// Whether the event says this object is on the screen now.
+pub fn appears(member: &str, detail: &str, detail1: i32) -> bool {
+    member == "StateChanged" && detail == "showing" && detail1 != 0
+}
+
 /// An event's detail string and first number. The body is
 /// `(siiva{sv})`; AT-SPI before 2.? sent the app as `(so)` last instead.
 pub fn detail(body: &zbus::message::Body) -> (String, i32) {

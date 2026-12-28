@@ -41,6 +41,12 @@ All notable changes to `deskmage` are documented in this file.
   and comes 2.4 seconds sooner. Deskmage closes the menu before it asks. In
   GNOME's newer apps it did not notice that the menu was gone: it pressed
   Escape twice more, and the card pointed at the empty place.
+- **On KDE with X11, Deskmage now works in KDE's own apps.** It sees their
+  open menus and the field for a new name in Dolphin, and it presses menu items
+  so that the menu closes. Double-clicks open files in Dolphin, the calculator
+  loses no digit of a number like 311, and text goes into Kate. Of eight
+  everyday requests to the small local model, seven went right on Plasma 6;
+  before, it was two.
 
 ## [0.2.1] — 2026-12-27
 

@@ -283,6 +283,12 @@ pub trait PlatformAccessibility: Send + Sync {
         std::time::Duration::ZERO
     }
 
+    /// How long after a key the same one is lost to the app in front. KDE's
+    /// calculator shows for a moment that the button of a digit is down.
+    fn key_rests(&self) -> PlatformFuture<'_, std::time::Duration> {
+        Box::pin(async { Ok(std::time::Duration::ZERO) })
+    }
+
     /// Whether Alt and a letter press the button that has this letter
     /// underlined (Linux and Windows).
     fn has_access_keys(&self) -> bool {

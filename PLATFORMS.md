@@ -8,7 +8,7 @@ logic) is the same everywhere. Each OS plugs in behind six traits:
 | OS | backend | state |
 |---|---|---|
 | macOS 14+ (Apple Silicon) | `deskmage-platform-macos`, a Swift bridge | Tested on a real Mac (Phases 1–3). |
-| Linux (X11, Wayland) | `deskmage-platform-linux`, safe Rust | Unit-tested against protocol fakes, and run live under GNOME [on X11](#run-live-on-x11) and [on Wayland](#run-live-on-wayland), with GTK 3, GTK 4 and Qt 6 apps and Chrome. **KDE is awaiting validation.** |
+| Linux (X11, Wayland) | `deskmage-platform-linux`, safe Rust | Unit-tested against protocol fakes, and run live under GNOME [on X11](#run-live-on-x11) and [on Wayland](#run-live-on-wayland), with GTK 3, GTK 4 and Qt 6 apps and Chrome, and under [KDE Plasma 6 on X11](#run-live-on-kde). **KDE on Wayland is awaiting validation.** |
 | Windows 10 1809+ / 11 | `deskmage-platform-win`, the `windows` crate | Unit-tested, and run live on Windows 11 and Windows Server 2025 ([what was tried](#run-live-on-windows)). **Windows 10 is awaiting validation.** |
 
 `--sim` (the simulated desktop) works on every OS.
@@ -251,14 +251,33 @@ when it was clicked:
   accessibility there.
 - Double-clicks, right-clicks, drag-and-drop, and scrolling by most of a page.
 
+### Run live on KDE
+
+On Ubuntu 26.04 with KDE Plasma 6, on X11 and a virtual screen, eight everyday requests to the small
+local model, in Dolphin (25.12), Kate and KCalc:
+
+- Seven went right: a new folder, a new name for a file, a file moved, one put in the trash (the red
+  card came first, and pointed at the file), a file opened, a sum, and a line added to a file and
+  saved.
+- One went wrong. Asked to show the Downloads folder, the model only selected it, and said that it
+  was open.
+
+KDE's apps needed four things that GNOME's do not. They leave open menus, and Dolphin's field for a
+new name, out of what they list, so deskmage remembers those as the apps announce them. A menu item
+that is pressed through accessibility does its work and leaves the menu open, so it is clicked. A
+double-click without any time between its events mostly does nothing in Dolphin, so a button stays
+down for 15 ms. And KCalc loses a digit that comes twice within 100 ms, so the second one waits.
+
+The overlay and its card lie above other windows under KWin, on X11 and on Wayland.
+
 ### Awaiting a live Linux desktop
 
 None of the following has run on a real Linux desktop yet:
 
-- Firefox beyond its first screen, and large Qt apps;
-- the portal dialogs of KDE, and what they allow;
+- Firefox beyond its first screen, and large Qt apps other than KDE's own;
+- requests on KDE with Wayland, which is what Plasma 6 starts with, its portal dialogs, and what they
+  allow;
 - XInput2 with a keyboard and mouse that are not a VNC server's;
-- the overlay stacking above other windows under KWin;
 - whether a given PipeWire or PulseAudio install ships `module-echo-cancel`, and how
   well it cancels;
 - the Secret Service of GNOME Keyring and KWallet.

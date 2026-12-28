@@ -60,6 +60,11 @@ const LENT: &str = "_DESKMAGE_KEYS";
 /// reply of the server has taken it in. So the wait looks this often.
 const LOOK_AGAIN: Duration = Duration::from_millis(20);
 
+/// How long a button is down. Of a double-click whose four events have the
+/// same time, down to the millisecond, KDE's Dolphin mostly makes nothing.
+/// (2 ms do.)
+const PRESS_LASTS: Duration = Duration::from_millis(15);
+
 /// How many keycodes a server's range holds. The core protocol keeps
 /// keycodes within 8..=255, so the count fits the request's byte; a server
 /// that says otherwise is refused rather than misread.
@@ -921,6 +926,10 @@ impl PlatformInput for X11Input {
             }
         }
         x.sync()
+    }
+
+    fn press_lasts(&self) -> Duration {
+        PRESS_LASTS
     }
 
     fn cursor_position(&self) -> PlatformResult<Point> {

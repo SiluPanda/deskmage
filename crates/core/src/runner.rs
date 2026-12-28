@@ -21,6 +21,7 @@
 //! Any divergence stops the batch and returns a fresh observation plus the
 //! delta from the batch's starting snapshot so the planner can re-plan.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -4221,6 +4222,8 @@ impl Engine {
             *self.unshown() = None;
         }
         let mut looked = false;
+        let mut rests = Duration::ZERO;
+        let mut down: HashMap<char, Instant> = HashMap::new();
         for (i, seg) in segments.iter().enumerate() {
             let seg = seg.strip_suffix('\r').unwrap_or(seg);
             if !seg.is_empty() {
@@ -4245,11 +4248,22 @@ impl Engine {
                         self.has_keys_for(&segments[i..].concat())?;
                         let before = self.before_keys(field, cleared && i == 0).await;
                         self.keep_keyed(before, &segments[i..].join("\n"));
+                        rests = match self.backend(ElementSource::Ax) {
+                            Some(ax) => ax.key_rests().await.unwrap_or_default(),
+                            None => Duration::ZERO,
+                        };
                     }
                     (semantic, looked) = (false, true);
                     for c in seg.chars() {
-                        let c = c.to_string();
-                        self.keyed(run, || self.input.type_text(&c, dest)).await?;
+                        if let Some(at) = down.get(&c).filter(|_| !rests.is_zero()) {
+                            tokio::select! {
+                                () = run.cancel.cancelled() => {}
+                                () = tokio::time::sleep_until(*at + rests) => {}
+                            }
+                        }
+                        let key = c.to_string();
+                        self.keyed(run, || self.input.type_text(&key, dest)).await?;
+                        down.insert(c, Instant::now());
                     }
                 }
                 *sent = true;
@@ -10412,6 +10426,8 @@ mod page_backend_tests {
         /// The window's default button.
         button: Option<LiveElement>,
         done: Mutex<Vec<(u64, ElementOp)>>,
+        /// How long a key has to rest before it counts again.
+        rests: Mutex<Duration>,
     }
 
     impl Refocusing {
@@ -10462,6 +10478,46 @@ mod page_backend_tests {
         fn frontmost(&self) -> PlatformFuture<'_, AppContext> {
             let front = self.front.lock().unwrap().clone();
             Box::pin(async { Ok(front) })
+        }
+        fn key_rests(&self) -> PlatformFuture<'_, Duration> {
+            let rests = *self.rests.lock().unwrap();
+            Box::pin(async move { Ok(rests) })
+        }
+    }
+
+    /// KDE's calculator loses a digit that comes again too soon.
+    #[tokio::test(start_paused = true)]
+    async fn a_key_comes_again_once_the_app_can_take_it() {
+        for (rests, takes) in [(0, 0), (130, 260)] {
+            let (e, desk, input) = refocusing(vec![(3, Role::Other("display".into()))], None);
+            *desk.rests.lock().unwrap() = Duration::from_millis(rests);
+            let sum = Action::Type {
+                text: "121*31".into(),
+                clear_first: false,
+                target: None,
+            };
+            let batch = Batch {
+                id: None,
+                mode: ExecMode::Drive,
+                actions: vec![sum],
+            };
+            let run = {
+                let e = e.clone();
+                tokio::spawn(async move { e.run_batch(batch, None, None).await })
+            };
+            let start = Instant::now();
+            let typed = |p: &Posted| matches!(p, Posted::Text(_));
+            while input.posted().iter().filter(|p| typed(p)).count() < 6 {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "{:?}",
+                    input.posted()
+                );
+                tokio::time::sleep_until(Instant::now() + Duration::from_millis(1)).await;
+            }
+            let took = start.elapsed().as_millis() as u64;
+            assert!((takes..takes + 60).contains(&took), "{took} ms");
+            run.abort();
         }
     }
 
@@ -10532,6 +10588,7 @@ mod page_backend_tests {
             focus: Mutex::new(focus.into_iter().map(holder).collect()),
             button,
             done: Mutex::default(),
+            rests: Mutex::default(),
         });
         let input = Arc::new(RecordingInput::default());
         let e = Engine::new(EngineParts {

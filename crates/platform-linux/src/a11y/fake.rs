@@ -171,6 +171,10 @@ pub struct Desktop {
     /// and change it a moment later. What they are asked meanwhile is lost.
     /// Asked for more of a text than there is, they give nothing.
     pub gecko: Vec<String>,
+    /// Those made with Qt.
+    pub qt: Vec<String>,
+    /// Nothing takes the focus when asked to.
+    pub no_focus: bool,
     pub changing: Option<(Key, Instant, Change)>,
     pub lost: Vec<Change>,
     /// How many pixels a unit is of those made with Chromium, which are
@@ -220,6 +224,8 @@ impl Desktop {
             gtk4: Vec::new(),
             chromium: Vec::new(),
             gecko: Vec::new(),
+            qt: Vec::new(),
+            no_focus: false,
             changing: None,
             lost: Vec::new(),
             pixels: 1.0,
@@ -541,6 +547,7 @@ impl Application {
             let name = match (its(&d.chromium), its(&d.gecko)) {
                 (true, _) => "Chromium",
                 (_, true) => "Gecko",
+                _ if its(&d.qt) => "Qt",
                 _ => "GTK",
             };
             Ok(name.into())
@@ -611,6 +618,9 @@ impl Component {
 
     fn grab_focus(&self, #[zbus(header)] h: Header<'_>) -> fdo::Result<bool> {
         on(&self.0, key(&h), COMPONENT, |d, k| {
+            if d.no_focus {
+                return Ok(false);
+            }
             for n in d.nodes.values_mut() {
                 n.states.retain(|s| *s != state::FOCUSED);
             }

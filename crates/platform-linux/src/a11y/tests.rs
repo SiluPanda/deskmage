@@ -1509,6 +1509,155 @@ async fn an_open_menu_of_gtk3_gets_the_click_on_x11() {
     assert_eq!(hit(&ax, 100.0, 78.0).await, found("Copy"));
 }
 
+/// Qt leaves an open menu out of the windows it lists, and only an event
+/// tells of it.
+/// Dolphin's window with a file in it, which the test adds to, and a backend.
+/// What is `out` of the tree is in no list of children.
+fn dolphin(more: Vec<(u32, u32, Node)>, out: u32, popup: Option<Rect>) -> (Shared, Arc<Screen>) {
+    let mut d = Desktop::new();
+    d.app(EDITOR, 4_000_031, "dolphin");
+    d.qt.push(EDITOR.into());
+    let frame = Node::new(role::FRAME, "Documents").at(60, 40, 600, 400);
+    d.add(EDITOR, &p(1), ROOT_PATH, frame.state(state::ACTIVE));
+    let file = Node::new(role::LIST_ITEM, "Old notes.txt").at(70, 60, 100, 80);
+    d.add(EDITOR, &p(2), &p(1), file);
+    for (n, parent, node) in more {
+        d.add(EDITOR, &p(n), &p(parent), node);
+    }
+    d.node(EDITOR, &p(1)).children.retain(|(_, k)| *k != p(out));
+    let window = Window {
+        id: 1,
+        pid: Some(4_000_031),
+        title: "Documents".into(),
+        frame: Rect::new(60.0, 40.0, 600.0, 400.0),
+        shown: true,
+        active: true,
+        ..Window::default()
+    };
+    let menu = popup.map(|frame| Window {
+        id: 2,
+        popup: true,
+        title: String::new(),
+        active: false,
+        frame,
+        ..window.clone()
+    });
+    let windows = std::iter::once(window).chain(menu).collect();
+    (d.shared(), Arc::new(Screen::with(windows)))
+}
+
+/// `ax` hears of the object `n` of [`dolphin`] that its state `detail` is now
+/// `on`.
+async fn tells(ax: &LinuxAccessibility, n: u32, detail: &str, on: i32) {
+    let s = Signal {
+        obj: ObjRef::new(EDITOR, p(n)),
+        iface: "org.a11y.atspi.Event.Object".into(),
+        member: "StateChanged".into(),
+        detail: detail.into(),
+        detail1: on,
+    };
+    let inner = ax.inner.clone();
+    let heard = ax.bus.run(async move {
+        let conn = inner.conn().await?;
+        Ok(inner.on_signal(&conn, &s, None, None).await)
+    });
+    heard.await.unwrap();
+}
+
+#[tokio::test]
+async fn an_open_menu_of_qt_is_read_with_the_window_it_belongs_to() {
+    let menu = Node::new(role::POPUP_MENU, "").at(100, 90, 150, 60);
+    let trash = Node::new(role::MENU_ITEM, "Move to Trash").at(101, 91, 148, 28);
+    let more = vec![(3, 1, menu), (4, 3, trash.actions(&["Press"]))];
+    let (desk, screen) = dolphin(more, 3, Some(Rect::new(100.0, 90.0, 150.0, 60.0)));
+    let (ax, _server) = backend_on(&desk, None, Some(screen));
+    let labels = async || {
+        let s = ax.snapshot(&visible()).await.unwrap().remove(0);
+        let named = s.elements.iter().filter(|e| !e.label.is_empty());
+        named.map(|e| e.label.clone()).collect::<Vec<_>>()
+    };
+    let without = ["dolphin", "Documents", "Old notes.txt"];
+    assert_eq!(labels().await, without);
+    assert!(hit(&ax, 120.0, 100.0).await.is_err(), "something is there");
+    // Other things come up as well.
+    for n in [2, 3, 3] {
+        tells(&ax, n, "showing", 1).await;
+    }
+    let s = ax.snapshot(&visible()).await.unwrap().remove(0);
+    let item = find(&s, "Move to Trash");
+    assert_eq!(item.role, Role::MenuItem);
+    assert_eq!(item.frame, Rect::new(101.0, 91.0, 148.0, 28.0));
+    let up = |e: &RawElement| s.elements[e.parent.unwrap() as usize].clone();
+    let holder = up(item);
+    assert_eq!(up(&holder).label, "Documents");
+    let found = Ok(Some("Move to Trash".to_string()));
+    assert_eq!(hit(&ax, 120.0, 100.0).await, found);
+    // Pressed without a click, it would leave the menu open.
+    let press = async || ax.offers(item.handle, &ElementOp::Press).await.unwrap();
+    assert!(!press().await);
+    // It has closed.
+    let gone = |s: &u32| *s != state::SHOWING;
+    let states = |d: &mut Desktop| d.node(EDITOR, &p(3)).states.retain(gone);
+    states(&mut desk.lock().unwrap());
+    assert!(press().await);
+    assert_eq!(labels().await, without);
+}
+
+/// Dolphin has the field for a new name in no list. It says that this has the
+/// focus, and then that the file does.
+#[tokio::test]
+async fn a_field_of_qt_that_is_in_no_list_is_read_while_it_has_the_focus() {
+    let name = Node::new(role::TEXT, "").at(72, 110, 96, 24);
+    let name = name.text("Old notes.txt").with(EDITABLE_TEXT);
+    let more = vec![(5, 1, name.state(state::EDITABLE))];
+    let (desk, screen) = dolphin(more, 5, None);
+    let (ax, _server) = backend_on(&desk, None, Some(screen));
+    let field = async || {
+        let s = ax.snapshot(&visible()).await.unwrap().remove(0);
+        let field = s.elements.iter().find(|e| e.role.is_text_input());
+        field.and_then(|e| e.value.clone())
+    };
+    let focus = async || ax.focused().await.unwrap().map(|e| e.role);
+    let states = |n: u32, on: bool| {
+        let mut d = desk.lock().unwrap();
+        let of = &mut d.node(EDITOR, &p(n)).states;
+        of.retain(|s| *s != state::FOCUSED);
+        of.extend(on.then_some(state::FOCUSED));
+    };
+    states(2, true);
+    tells(&ax, 2, "focused", 1).await;
+    assert_eq!(field().await, None);
+    assert_eq!(focus().await, Some(Role::Row));
+    states(5, true);
+    for (n, on) in [(2, 0), (5, 1), (5, 0), (2, 1)] {
+        tells(&ax, n, "focused", on).await;
+    }
+    assert_eq!(field().await.as_deref(), Some("Old notes.txt"));
+    assert_eq!(focus().await, Some(Role::TextField));
+    // Return has closed it.
+    states(5, false);
+    assert_eq!(field().await, None);
+    assert_eq!(focus().await, Some(Role::Row));
+}
+
+/// The text in Kate says no when asked to take the focus.
+#[tokio::test]
+async fn a_field_of_qt_that_takes_no_focus_when_asked_is_clicked() {
+    let text = Node::new(role::TEXT, "Groceries.txt").at(72, 110, 300, 200);
+    let text = text.text("milk").state(state::EDITABLE);
+    let (desk, screen) = dolphin(vec![(5, 1, text)], 0, None);
+    desk.lock().unwrap().no_focus = true;
+    let (ax, _server) = backend_on(&desk, None, Some(screen));
+    let s = ax.snapshot(&visible()).await.unwrap().remove(0);
+    let text = find(&s, "Groceries.txt").handle;
+    let r = ax.perform(text, ElementOp::Focus).await;
+    assert!(matches!(r, Err(PlatformError::Unsupported(_))), "{r:?}");
+    // It is there already.
+    let focused = |d: &mut Desktop| d.node(EDITOR, &p(5)).states.push(state::FOCUSED);
+    focused(&mut desk.lock().unwrap());
+    ax.perform(text, ElementOp::Focus).await.unwrap();
+}
+
 /// By what holds the thing under the pointer, what lies over a target is told
 /// from what is a part of it. What a button opened hangs from it, in GTK 4.
 #[tokio::test]

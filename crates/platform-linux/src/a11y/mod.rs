@@ -110,6 +110,11 @@ pub const IN_FLIGHT: usize = 64;
 const MAX_HANDLES: usize = 50_000;
 /// Most apps whose changes reach the router at once.
 const MAX_WATCHED: usize = 8;
+/// KDE's calculator presses the button of a digit for each key. That takes it
+/// 100 ms, and a second press meanwhile makes the first one longer.
+const KCALC_KEY_RESTS: Duration = Duration::from_millis(130);
+/// How many menus of Qt apps are remembered: more than are ever open.
+const MAX_MENUS: usize = 8;
 
 /// An accessible object: the app's bus name and the object's path.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1472,7 +1477,17 @@ async fn perform(
                     ),
                     e => e,
                 })?;
-            done.then_some(()).ok_or_else(|| refused("focus it"))
+            match done {
+                true => Ok(()),
+                // Qt says no for what has no action for this, such as the text
+                // in Kate, also if it has the focus.
+                false if a.qt && info.states.focused() => Ok(()),
+                false if a.qt => Err(PlatformError::unsupported(
+                    "this app does not focus it when asked; a text field is clicked in auto or \
+                     drive mode",
+                )),
+                false => Err(refused("focus it")),
+            }
         }
         ElementOp::SetValue(v) => {
             // Emptied, it waits for what is typed next.
@@ -1940,11 +1955,16 @@ struct Inner {
     watched: Mutex<Vec<String>>,
     /// The object that last gained focus, from events.
     focus: Mutex<Option<ObjRef>>,
+    /// The field of a Qt app that last did. Dolphin tells of a row after it,
+    /// while the keys go into the field for the new name.
+    field: Mutex<Option<ObjRef>>,
     /// The apps made with Chromium (bus names) that were asked to tell of
     /// what is in their windows.
     woken: Mutex<HashSet<String>>,
     /// The app that was opened from here last (its desktop file's id).
     opened: Mutex<Option<String>>,
+    /// The menus of Qt apps that came up, the latest last.
+    menus: Mutex<Vec<ObjRef>>,
     max_depth: u32,
     max_elements: usize,
 }
@@ -2105,6 +2125,87 @@ impl Inner {
         if w.len() > MAX_WATCHED {
             w.remove(0);
         }
+    }
+
+    /// `obj` has gained the focus. Is it a field of a Qt app?
+    async fn note_field(&self, conn: &Connection, obj: &ObjRef) {
+        if self.app(conn, &obj.bus).await.qt {
+            let role = call(conn, &obj.bus, &obj.path, ACCESSIBLE, "GetRole", &());
+            if role.await.is_ok_and(typed_into) {
+                *lock(&self.field) = Some(obj.clone());
+            }
+        }
+    }
+
+    /// `obj` has come up. If it is a menu of a Qt app, only this tells of it:
+    /// Qt leaves its popups out of the windows that it lists.
+    async fn note_menu(&self, conn: &Connection, obj: &ObjRef) {
+        if !self.app(conn, &obj.bus).await.qt {
+            return;
+        }
+        let role = call(conn, &obj.bus, &obj.path, ACCESSIBLE, "GetRole", &());
+        if role.await != Ok(role::POPUP_MENU) {
+            return;
+        }
+        let mut menus = lock(&self.menus);
+        menus.retain(|m| m != obj);
+        menus.push(obj.clone());
+        if menus.len() > MAX_MENUS {
+            menus.remove(0);
+        }
+    }
+
+    /// Adds to `nodes`, of the Qt app `a`, what it does not list: menus that
+    /// are open, and a field with the focus that lies on its window (Dolphin's
+    /// for a new name). They belong to the window in front. On X11, where Qt
+    /// says where they are on the screen.
+    async fn add_unlisted(&self, conn: &Connection, a: &AppInfo, nodes: &mut Vec<Walked>) {
+        if !a.qt || self.windows.is_none() {
+            return;
+        }
+        let windows = || (0..nodes.len()).filter(|i| layout::is_window(nodes, *i));
+        let active = windows().find(|i| nodes[*i].info.states.has(state::ACTIVE));
+        let (Some(window), Ok(reads)) = (active.or_else(|| windows().next()), self.reads(a)) else {
+            return;
+        };
+        let bus = nodes[window].obj.bus.clone();
+        let mut menus = lock(&self.menus).clone();
+        menus.extend(lock(&self.field).clone());
+        menus.retain(|m| m.bus == bus);
+        for obj in menus {
+            // The menus of a menu bar, and most fields, are in the tree.
+            if nodes.iter().any(|n| n.obj == obj) {
+                continue;
+            }
+            let room = self.max_elements.saturating_sub(nodes.len());
+            let seen = walk(conn, obj, self.max_depth, room, true, reads).await;
+            let seen = seen.unwrap_or_default();
+            let there = |n: &NodeInfo| {
+                let open = n.role == role::POPUP_MENU || typed_into(n.role) && n.states.focused();
+                open && n.states.on_screen()
+            };
+            if !seen.first().is_some_and(|n| there(&n.info)) {
+                continue;
+            }
+            let first = nodes.len() as u32;
+            nodes.extend(seen.into_iter().map(|n| Walked {
+                parent: Some(n.parent.map_or(window as u32, |p| first + p)),
+                ..n
+            }));
+        }
+    }
+
+    /// Whether `obj` is in a menu that is open, and would stay so: Qt then
+    /// does what the item says, and closes the menu only for a click.
+    async fn stays_open(&self, conn: &Connection, a: &AppInfo, obj: &ObjRef) -> bool {
+        if !a.qt || self.windows.is_none() {
+            return false;
+        }
+        let Some(menu) = parent(conn, obj).await else {
+            return false;
+        };
+        let role = call(conn, &menu.bus, &menu.path, ACCESSIBLE, "GetRole", &());
+        role.await == Ok(role::POPUP_MENU) && states(conn, &menu).await.is_ok_and(|s| s.on_screen())
     }
 
     /// The desktop's windows now; none if it does not answer. `None` where
@@ -2758,6 +2859,7 @@ impl Inner {
         };
         let walked = self.walk_app(&conn, &a, &root, reach).await;
         let mut walked = self.told(&root.bus, walked)?.nodes;
+        self.add_unlisted(&conn, &a, &mut walked).await;
         let placed = self.place(&conn, &a, &mut walked).await;
         let all_placed = placed.all || self.windows.is_some();
         self.all_placed.store(all_placed, Ordering::SeqCst);
@@ -2805,11 +2907,16 @@ impl Inner {
 
     async fn focused(&self) -> PlatformResult<Option<LiveElement>> {
         let conn = self.conn().await?;
-        let tracked = lock(&self.focus).clone();
+        let tracked = [lock(&self.field).clone(), lock(&self.focus).clone()];
         let (window, tracked) = tokio::join!(self.active_window(&conn), async {
-            let obj = tracked?;
-            let el = self.live(&conn, &obj).await.ok()?;
-            el.focused.then_some((obj, el))
+            for obj in tracked.into_iter().flatten() {
+                if let Ok(el) = self.live(&conn, &obj).await
+                    && el.focused
+                {
+                    return Some((obj, el));
+                }
+            }
+            None
         });
         // A control in an app that is not in front keeps its focus, and
         // gets no keys.
@@ -2894,7 +3001,9 @@ impl Inner {
         {
             // It is in the tree of the window, under what opened it. (Some
             // are windows of their own there, and then the one in front.)
-            let nodes = walk(&conn, window, 64, self.max_elements, true, self.reads(&a)?).await?;
+            let reads = self.reads(&a)?;
+            let mut nodes = walk(&conn, window, 64, self.max_elements, true, reads).await?;
+            self.add_unlisted(&conn, &a, &mut nodes).await;
             let found = layout::in_an_open_menu(&nodes, place, popup, at);
             let obj = &nodes[found.ok_or(PlatformError::Blind)?].obj;
             return self.live(&conn, obj).await.map(Some);
@@ -3265,6 +3374,10 @@ impl Inner {
     ) -> Option<AxNotification> {
         if events::gains_focus(&s.member, &s.detail, s.detail1) {
             *lock(&self.focus) = Some(s.obj.clone());
+            self.note_field(conn, &s.obj).await;
+        }
+        if self.windows.is_some() && events::appears(&s.member, &s.detail, s.detail1) {
+            self.note_menu(conn, &s.obj).await;
         }
         let router = router?;
         let n = events::notification(&s.iface, &s.member, &s.detail, s.detail1)?;
@@ -3406,8 +3519,10 @@ impl LinuxAccessibility {
                 silent: Mutex::new(HashMap::new()),
                 watched: Mutex::new(Vec::new()),
                 focus: Mutex::new(None),
+                field: Mutex::new(None),
                 woken: Mutex::default(),
                 opened: Mutex::default(),
+                menus: Mutex::default(),
                 max_depth: 64,
                 max_elements: 5000,
             }),
@@ -3694,7 +3809,32 @@ impl PlatformAccessibility for LinuxAccessibility {
                     if op == ElementOp::Focus && a.gtk4 == Some(true) {
                         return Ok(false);
                     }
+                    if op == ElementOp::Press && inner.stays_open(&conn, &a, &obj).await {
+                        return Ok(false);
+                    }
                     inner.told(&obj.bus, offers(&conn, &obj, &op, a.gtk3).await)
+                })
+                .await
+        })
+    }
+
+    fn key_rests(&self) -> PlatformFuture<'_, Duration> {
+        Box::pin(async move {
+            let inner = self.inner.clone();
+            self.bus
+                .run(async move {
+                    let is = |a: &AppInfo| a.identity.as_deref() == Some("kcalc");
+                    if !lock(&inner.apps).values().any(is) {
+                        return Ok(Duration::ZERO);
+                    }
+                    let conn = inner.conn().await?;
+                    let Some((front, _)) = inner.active_window(&conn).await? else {
+                        return Ok(Duration::ZERO);
+                    };
+                    Ok(match is(&inner.app(&conn, &front.bus).await) {
+                        true => KCALC_KEY_RESTS,
+                        false => Duration::ZERO,
+                    })
                 })
                 .await
         })
