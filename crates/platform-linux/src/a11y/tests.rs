@@ -3485,11 +3485,18 @@ async fn an_app_that_keeps_the_keyboard_is_named() {
     }]));
     let (ax, _server) = backend_on(&desk, None, Some(screen.clone()));
     let terminal = installed("org.demo.Terminal", "Demo Terminal", "demo-terminal");
-    let opened = open(&ax, terminal, || panic!("it runs")).await;
+    let opened = open(&ax, terminal.clone(), || panic!("it runs")).await;
     assert_eq!(
         opened.unwrap_err(),
         PlatformError::KeyboardHeld("Login Demo".into())
     );
+
+    // KDE's lock screen is an app as well.
+    let desk = desktop();
+    desk.lock().unwrap().node(APP, ROOT_PATH).name = "kscreenlocker_greet".into();
+    let (ax, _server) = backend_on(&desk, None, Some(screen));
+    let opened = open(&ax, terminal, || panic!("it runs")).await;
+    assert_eq!(opened.unwrap_err(), PlatformError::Locked);
 }
 
 #[tokio::test]

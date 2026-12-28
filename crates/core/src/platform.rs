@@ -52,6 +52,8 @@ pub enum PlatformError {
     /// By this app. Another window can be in front and still get no keys.
     #[error("{0} keeps the keyboard, as an app with an open menu does: close it first (Escape)")]
     KeyboardHeld(String),
+    #[error("the screen is locked: unlock it first")]
+    Locked,
     /// Wayland tells no app where a window is, nor what covers it: a click
     /// there would be blind.
     #[error("nobody can tell what is at that place of the screen")]

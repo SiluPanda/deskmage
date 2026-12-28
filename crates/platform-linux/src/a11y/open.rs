@@ -38,6 +38,8 @@ const LOOK_AGAIN: Duration = Duration::from_millis(250);
 /// How long a launcher gets, and an app that is asked to open. Some launchers
 /// end only when what they opened does.
 const LAUNCHED_WITHIN: Duration = Duration::from_secs(2);
+/// KDE's lock screen, which is an app like any other to the bus.
+const LOCK_SCREEN: &str = "kscreenlocker_greet";
 
 /// What the user wants of an app.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -433,6 +435,7 @@ impl Opening<'_> {
                     if late || since.elapsed() >= TOLD_WITHIN {
                         return match keyboard {
                             None => Ok(self.inner.context_of(window).await),
+                            Some(other) if other == LOCK_SCREEN => Err(PlatformError::Locked),
                             Some(other) => Err(PlatformError::KeyboardHeld(other)),
                         };
                     }
