@@ -27,7 +27,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use ab_glyph::{Font as _, FontVec, GlyphId, PxScale, ScaleFont, VariableFont};
+use ab_glyph::{
+    Font as _, FontVec, GlyphId, OutlineCurve, OutlinedGlyph, PxScale, ScaleFont, VariableFont,
+};
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, PathBuilder, Stroke, Transform};
 
 use crate::geometry::{IRect, Point, Rect};
@@ -38,7 +40,7 @@ mod writing;
 
 use motion::Spring;
 pub use motion::{Dirty, Motion};
-use writing::{east_asian, on_the_line, region, unseen};
+use writing::{east_asian, in_a_word, on_the_line, region, unseen};
 
 /// A rendered region: premultiplied RGBA.
 pub use tiny_skia::Pixmap;
@@ -163,7 +165,7 @@ fn called(file: &str, name: &str) -> bool {
 
 /// Fonts of many alphabets and signs, and of single ones, for a letter that
 /// the desktop's own lacks, best first.
-const SPARES: [&str; 13] = [
+const SPARES: [&str; 15] = [
     "DejaVuSans",
     "NotoSans",
     "segoeui",
@@ -177,6 +179,8 @@ const SPARES: [&str; 13] = [
     "LeelawUI",
     "FreeSans",
     "NotoSansSymbols2",
+    "NotoSansSymbols",
+    "NotoSansMath",
 ];
 
 /// The same for Chinese, Japanese and Korean.
@@ -258,6 +262,36 @@ struct Letter<'a> {
     id: GlyphId,
     scale: PxScale,
     x: f64,
+    /// It is to be bold, and its face is not.
+    thicken: bool,
+}
+
+impl Letter<'_> {
+    /// Its shape, with its origin `at` a point of the picture.
+    fn shape(&self, at: ab_glyph::Point) -> Option<OutlinedGlyph> {
+        let mut outline = self.face.outline(self.id)?;
+        if self.thicken {
+            // Drawn twice, a little apart: a stem is wider than that.
+            let apart = self.face.units_per_em()? / 24.0;
+            let moved = |p: ab_glyph::Point| ab_glyph::point(p.x + apart, p.y);
+            let again: Vec<OutlineCurve> = outline
+                .curves
+                .iter()
+                .map(|curve| match *curve {
+                    OutlineCurve::Line(a, b) => OutlineCurve::Line(moved(a), moved(b)),
+                    OutlineCurve::Quad(a, b, c) => OutlineCurve::Quad(moved(a), moved(b), moved(c)),
+                    OutlineCurve::Cubic(a, b, c, d) => {
+                        OutlineCurve::Cubic(moved(a), moved(b), moved(c), moved(d))
+                    }
+                })
+                .collect();
+            outline.curves.extend(again);
+            outline.bounds.max.x += apart;
+        }
+        let glyph = self.id.with_scale_and_position(self.scale, at);
+        let factor = self.face.as_scaled(self.scale).scale_factor();
+        Some(OutlinedGlyph::new(glyph, outline, factor))
+    }
 }
 
 impl Font {
@@ -370,19 +404,16 @@ impl Font {
         }
     }
 
-    /// The glyph for `c`, and the face it is from: the desktop's own, or the
-    /// first spare one that has the letter. One that nobody has is the empty
-    /// box of the desktop's own.
-    fn glyph(&self, c: char, bold: bool) -> (&FontVec, GlyphId) {
-        let own = (self.face(bold), self.face(bold).glyph_id(c));
-        if own.1.0 != 0 {
-            return own;
-        }
-        let kin = self.spares.iter().filter(|s| s.east_asian == east_asian(c));
-        kin.filter_map(Spare::face)
-            .map(|f| (f, f.glyph_id(c)))
-            .find(|(_, id)| id.0 != 0)
-            .unwrap_or(own)
+    /// The face that has all these letters, the desktop's own or else the
+    /// first spare one, and whether it has to be thickened to be bold.
+    fn with(&self, letters: &[char], bold: bool) -> Option<(&FontVec, bool)> {
+        let all = |f: &&FontVec| letters.iter().all(|c| f.glyph_id(*c).0 != 0);
+        let own = Some(self.face(bold)).filter(all);
+        own.map(|f| (f, bold && self.bold.is_none())).or_else(|| {
+            let theirs = letters.iter().any(|c| east_asian(*c));
+            let kin = self.spares.iter().filter(|s| s.east_asian == theirs);
+            kin.filter_map(Spare::face).find(all).map(|f| (f, bold))
+        })
     }
 
     /// Sets `text` in a line, at `size` pixels: hands each letter to `put`,
@@ -395,23 +426,38 @@ impl Font {
         mut put: impl FnMut(Letter<'a>) -> bool,
     ) -> f64 {
         // A shape that only a font with all of Arabic's has.
-        let joins = || self.glyph('\u{fefb}', bold).1.0 != 0;
+        let joins = || self.with(&['\u{fefb}'], bold).is_some();
         let line = on_the_line(text, joins);
+        let line: Vec<char> = line.chars().filter(|c| !unseen(*c)).collect();
         let mut x = 0.0;
         let mut last: Option<(&FontVec, PxScale, GlyphId)> = None;
-        for c in line.chars().filter(|c| !unseen(*c)) {
-            let (face, id) = self.glyph(c, bold);
-            let same = last.filter(|(f, ..)| std::ptr::eq(*f, face));
-            let scale = same.map_or_else(|| em(face, size), |(_, scale, _)| scale);
-            let sized = face.as_scaled(scale);
-            if let Some((_, _, before)) = same {
-                x += f64::from(sized.kern(before, id));
+        // A word comes from one font, if one has all its letters. (Segoe UI
+        // Variable has two of Hebrew's.) A letter that no font has is the
+        // empty box of the desktop's own.
+        for word in line.chunk_by(|a, b| in_a_word(*a) && in_a_word(*b)) {
+            let whole = self.with(word, bold);
+            for c in word {
+                let of = whole.or_else(|| self.with(&[*c], bold));
+                let (face, thicken) = of.unwrap_or((self.face(bold), false));
+                let id = face.glyph_id(*c);
+                let same = last.filter(|(f, ..)| std::ptr::eq(*f, face));
+                let scale = same.map_or_else(|| em(face, size), |(_, scale, _)| scale);
+                let sized = face.as_scaled(scale);
+                if let Some((_, _, before)) = same {
+                    x += f64::from(sized.kern(before, id));
+                }
+                if !put(Letter {
+                    face,
+                    id,
+                    scale,
+                    x,
+                    thicken,
+                }) {
+                    return x;
+                }
+                x += f64::from(sized.h_advance(id));
+                last = Some((face, scale, id));
             }
-            if !put(Letter { face, id, scale, x }) {
-                break;
-            }
-            x += f64::from(sized.h_advance(id));
-            last = Some((face, scale, id));
         }
         x
     }
@@ -1528,8 +1574,7 @@ impl Painter<'_> {
             if at.x >= until {
                 return false;
             }
-            let glyph = l.id.with_scale_and_position(l.scale, at);
-            let Some(o) = l.face.outline_glyph(glyph) else {
+            let Some(o) = l.shape(at) else {
                 return true;
             };
             let b = o.px_bounds();

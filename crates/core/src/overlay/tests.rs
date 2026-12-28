@@ -1,6 +1,7 @@
 //! The overlay scene: placement, the card's arming, the cursor's glide,
 //! text fitting, and the pixels (with the desktop's own font).
 
+use std::ops::RangeInclusive;
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -618,9 +619,9 @@ fn fonts_are_found_by_name_best_first() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A font with one letter, a square that fills its em, and an empty glyph
-/// for all others.
-fn square(letter: char) -> Vec<u8> {
+/// A font in which all these letters are a square that fills its em, and all
+/// others are empty.
+fn square(letters: RangeInclusive<char>) -> Vec<u8> {
     fn be(out: &mut Vec<u8>, words: &[i32]) {
         for w in words {
             out.extend_from_slice(&(*w as u16).to_be_bytes());
@@ -628,10 +629,10 @@ fn square(letter: char) -> Vec<u8> {
     }
     let long = |n: u32| [(n >> 16) as i32, (n & 0xffff) as i32];
     let mut table: Vec<(&[u8; 4], Vec<u8>)> = Vec::new();
-    // One group of characters, of one, which is glyph 1.
+    // One group of characters, each of them glyph 1.
     let mut cmap = Vec::new();
-    be(&mut cmap, &[0, 1, 3, 10, 0, 12, 12, 0, 0, 28, 0, 0, 0, 1]);
-    for n in [letter as u32, letter as u32, 1] {
+    be(&mut cmap, &[0, 1, 3, 10, 0, 12, 13, 0, 0, 28, 0, 0, 0, 1]);
+    for n in [*letters.start() as u32, *letters.end() as u32, 1] {
         be(&mut cmap, &long(n));
     }
     table.push((b"cmap", cmap));
@@ -687,15 +688,15 @@ fn square(letter: char) -> Vec<u8> {
 #[test]
 fn a_letter_that_the_desktops_font_lacks_comes_from_another() {
     let dir = tempfile::tempdir().unwrap();
-    let file = |name: &str, letter| {
+    let file = |name: &str, letters| {
         let p = dir.path().join(name);
-        std::fs::write(&p, square(letter)).unwrap();
+        std::fs::write(&p, square(letters)).unwrap();
         p
     };
-    let mut f = Font::from_bytes(square('a'), None).unwrap();
+    let mut f = Font::from_bytes(square('a'..='a'), None).unwrap();
     f.spares = vec![
-        Spare::new(file("greek", 'ω'), false),
-        Spare::new(file("chinese", '删'), true),
+        Spare::new(file("greek", 'ω'..='ω'), false),
+        Spare::new(file("chinese", '删'..='删'), true),
     ];
     let read =
         |f: &Font| -> Vec<bool> { f.spares.iter().map(|s| s.face.get().is_some()).collect() };
@@ -727,6 +728,39 @@ fn a_letter_that_the_desktops_font_lacks_comes_from_another() {
     let inked = |x: u32| pm.pixel(x, 10).unwrap().alpha() > 200;
     let row: Vec<u32> = (0..60).filter(|x| inked(*x)).collect();
     assert_eq!(row, (0..10).chain(15..25).collect::<Vec<u32>>());
+}
+
+/// Windows' font has two letters of Hebrew: a word that is half in one font
+/// and half in another is hard to read.
+#[test]
+fn a_word_comes_from_one_font_if_one_has_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let spare = |name: &str, letters| {
+        let p = dir.path().join(name);
+        std::fs::write(&p, square(letters)).unwrap();
+        Spare::new(p, false)
+    };
+    let mut f = Font::from_bytes(square(' '..='ב'), None).unwrap();
+    f.spares = vec![spare("hebrew", 'א'..='ת'), spare("thai", 'ก'..='๛')];
+    let from = |text: &str| -> String {
+        let mut said = String::new();
+        f.set(text, 10.0, false, |l| {
+            let spare = |s: &Spare| s.face().is_some_and(|f| std::ptr::eq(f, l.face));
+            said.push(match f.spares.iter().position(spare) {
+                Some(n) => char::from(b'1' + n as u8),
+                None => 'o',
+            });
+            true
+        });
+        said
+    };
+    assert_eq!(from("a.b"), "ooo");
+    assert_eq!(from("אב"), "oo");
+    assert_eq!(from("אבג"), "111");
+    // On the line it is "x 1 אג בא", each of the two words in its own font.
+    assert_eq!(from("x אב גא 1"), "oooo11ooo");
+    // No font has both alphabets, so each letter is on its own.
+    assert_eq!(from("אก"), "o2");
 }
 
 #[test]
@@ -880,6 +914,39 @@ fn bold_is_bolder() {
     };
     let (regular, bold) = (ink(false), ink(true));
     assert!(bold > regular * 11 / 10, "{regular} {bold}");
+}
+
+/// A font without bold letters is made bolder: a title in Chinese is a title
+/// too.
+#[test]
+fn letters_that_are_not_bold_are_thickened() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hebrew");
+    std::fs::write(&path, square('א'..='ת')).unwrap();
+    let latin = || square('a'..='z');
+    let mut two = Font::from_bytes(latin(), Some(latin())).unwrap();
+    two.spares = vec![Spare::new(path, false)];
+    let one = Font::from_bytes(latin(), None).unwrap();
+    let right = |f: &Font, text: &str, bold| {
+        let mut pm = Pixmap::new(60, 60).unwrap();
+        let mut p = Painter {
+            pm: &mut pm,
+            t: Transform::identity(),
+            origin: (0.0, 0.0),
+            scale: 1.0,
+            font: f,
+            until: f64::INFINITY,
+        };
+        p.text(text, 0.0, 0.0, 48.0, bold, WHITE);
+        let inked = |x: &u32| pm.pixel(*x, 30).unwrap().alpha() > 200;
+        (0..60).filter(inked).count()
+    };
+    assert_eq!(right(&one, "a", false), 48);
+    assert_eq!(right(&one, "a", true), 50);
+    // A font's own bold letters stay as they are.
+    assert_eq!(right(&two, "a", true), 48);
+    assert_eq!(right(&two, "א", false), 48);
+    assert_eq!(right(&two, "א", true), 50);
 }
 
 /// A font size is the height of its em, as everywhere else: a capital H is

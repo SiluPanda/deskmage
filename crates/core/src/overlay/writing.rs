@@ -28,6 +28,12 @@ pub fn region(locale: &str) -> u32 {
     }
 }
 
+/// The letters that a font may lack, and may have only some of: all but
+/// Latin's plain ones.
+pub fn in_a_word(c: char) -> bool {
+    !c.is_ascii() && (c.is_alphabetic() || is_combining_mark(c))
+}
+
 /// Characters that only steer the text around them, such as a joiner or a
 /// direction mark: nothing is drawn for one, and none turns a file's name
 /// around.
