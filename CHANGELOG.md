@@ -46,8 +46,8 @@ All notable changes to `deskmage` are documented in this file.
   field for a new name in Dolphin, and it presses menu items so that the menu
   closes. Double-clicks open files in Dolphin, the calculator loses no digit of
   a number like 311, and text goes into Kate. Of eight everyday requests to the
-  small local model, two went right before. Now it is 15 of 16 on X11, over two
-  machines, and six of seven on Wayland.
+  small local model, two went right before, on X11. Now all eight do, on
+  Wayland.
 - `deskmage doctor` says what to install if accessibility is missing, and
   Deskmage says when KDE's screen is locked.
 

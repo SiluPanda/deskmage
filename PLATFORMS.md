@@ -270,12 +270,15 @@ in Dolphin (25.12), Kate and KCalc: a folder shown, a new folder, a new name for
 one put in the trash (the red card comes first, and points at the file), a file opened, a sum, and a
 line added to a file and saved.
 
-- On X11, on two machines, 15 of 16 went right.
-- On Wayland, six of seven, in the same time. (The trash was not among them: the card waits for a click
-  of a real mouse, which that machine does not have.)
-- Both that went wrong were the same. Asked to show the Downloads folder, the model only selected it,
-  and said that it was open.
-- KDE's question about remote control comes the first time on Wayland, and not again.
+- On Wayland, in a virtual PC (QEMU) with a keyboard and a mouse of its own, which play the user:
+  eight of eight, and three of three with the screen scaled to 150%.
+- On Wayland, on another machine: seven of seven, without the trash. Nobody could click the card there.
+- On X11, on two machines, 15 of 16. The one that went wrong, and one on each of the Wayland machines
+  before, was the Downloads folder: the model only selected it, and said that it was open. deskmage
+  now opens such a folder where the model presses it. That is what the numbers for Wayland are with.
+- KDE asks about remote control the first time on Wayland, and not again, not even after a restart.
+- Esc, twice, on the PC's own keyboard stops a task.
+- KDE asks once about screenshots too, if a cloud model is to see the screen. The picture arrives.
 - Letters that no layout there has, typed as keys on Wayland: Russian, Japanese, an emoji.
 - GTK apps on KDE's Wayland (GNOME's Text Editor and Mousepad): menus, a dialog, a click into the text.
 
@@ -292,7 +295,7 @@ The overlay and its card lie above other windows under KWin, on X11 and on Wayla
 None of the following has run on a real Linux desktop yet:
 
 - Firefox beyond its first screen, and large Qt apps other than KDE's own;
-- KDE's Wayland with more than one screen, and screenshots there;
+- KDE's Wayland with more than one screen;
 - XInput2 with a keyboard and mouse that are not a VNC server's;
 - whether a given PipeWire or PulseAudio install ships `module-echo-cancel`, and how
   well it cancels;
