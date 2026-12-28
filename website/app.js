@@ -246,7 +246,7 @@
   // ---------------------------------------------------------------- the film
   // It starts by itself, except for people who asked for less motion. Out of sight it waits.
   const film = $('#film');
-  if (calm.matches) { film.removeAttribute('autoplay'); film.pause(); }
+  if (calm.matches) { film.autoplay = false; film.preload = 'none'; film.load(); }
   else {
     let ours = false;
     new IntersectionObserver(([e]) => {
@@ -309,10 +309,19 @@
   const page = document.documentElement, toggle = $('#theme-toggle'), night = matchMedia('(prefers-color-scheme: dark)');
   const dark = () => (page.dataset.theme || (night.matches ? 'dark' : 'light')) === 'dark';
   const label = () => toggle.setAttribute('aria-label', dark() ? 'Switch to light theme' : 'Switch to dark theme');
-  label(); night.addEventListener('change', label);
+  // The film goes on in the page's colors. (index.html has picked the first one by the system's.)
+  const recolor = (first) => {
+    const file = `assets/desktop-${dark() ? 'dark' : 'light'}`, at = film.currentTime;
+    film.poster = file + '.jpg';
+    if (first ? dark() === night.matches : film.currentSrc.endsWith(file + '.mp4')) return;
+    if (at) film.autoplay = !film.paused;
+    film.src = file + '.mp4'; film.currentTime = at;
+  };
+  label(); recolor(true);
+  night.addEventListener('change', () => { label(); recolor(); });
   toggle.addEventListener('click', () => {
     page.dataset.theme = dark() ? 'light' : 'dark';
     try { localStorage.setItem('deskmage-theme', page.dataset.theme); } catch {}
-    label();
+    label(); recolor();
   });
 })();

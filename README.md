@@ -22,11 +22,16 @@
 </div>
 
 <p align="center">
-  <img src="docs/assets/desktop.gif" alt="Deskmage on an Ubuntu desktop: it adds a contact, makes a folder and moves a file into it, and shows a card that asks before it puts a file in the trash" width="900" />
+  <picture>
+    <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/assets/desktop-dark.jpg" />
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/desktop-light.jpg" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/desktop-dark.webp" />
+    <img src="docs/assets/desktop-light.webp" alt="Deskmage on an Ubuntu desktop: it adds Anna Silva to the contacts, then finds a file and shows a card that asks before it puts it in the trash" width="900" />
+  </picture>
 </p>
 
 <p align="center">
-  <sub>Real apps on Ubuntu 24.04, in real time. Our local model does the thinking, on a server's processor and without a graphics card. The last request would delete a file, so it waits for a click.</sub>
+  <sub>Real apps on Ubuntu 24.04, in real time. Our local model does the thinking, on a server's processor and without a graphics card. Putting a file in the trash waits for a click.</sub>
 </p>
 
 **A small model of our own.** A 48 MB add-on teaches Google's Gemma 4 E2B to use a

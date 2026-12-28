@@ -133,7 +133,7 @@ html:not(.js) :is(#theme-toggle, .maze-note, [data-copy]) { display: none; }
 
 /* The film */
 .film { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: var(--gap); padding: clamp(28px, 3.4vw, 48px) var(--edge) clamp(56px, 7.5vw, 112px); }
-.film video { grid-column: 4 / 13; grid-row: 1; display: block; width: 100%; height: auto; background: #0b1020; outline: 1px solid var(--rule); }
+.film video { grid-column: 4 / 13; grid-row: 1; display: block; width: 100%; height: auto; background: var(--sheet); outline: 1px solid var(--rule); }
 .film video:focus-visible { outline: 2px solid var(--ink); }
 .film figcaption { grid-column: 1 / 4; align-self: start; font-size: .94rem; color: var(--soft); }
 .film figcaption p:first-child { margin-bottom: 12px; color: var(--ink); font: 400 1.55rem/1.2 var(--serif); letter-spacing: -.01em; }

@@ -83,15 +83,16 @@
     </section>
 
     <figure class="film">
-      <video id="film" autoplay muted loop playsinline controls poster="assets/desktop.jpg" width="1280" height="800"
-        aria-label="Deskmage on an Ubuntu desktop: it adds a contact, makes a folder and moves a file into it, and shows a card that asks before it puts a file in the trash">
-        <source src="assets/desktop.mp4" type="video/mp4" />
+      <video id="film" autoplay muted loop playsinline controls width="1280" height="800"
+        aria-label="Deskmage on an Ubuntu desktop: it adds Anna Silva to the contacts, then finds a file and shows a card that asks before it puts it in the trash">
+        <source src="assets/desktop-dark.mp4" type="video/mp4" media="(prefers-color-scheme: dark)" />
+        <source src="assets/desktop-light.mp4" type="video/mp4" />
       </video>
       <figcaption>
         <p>Real apps on Ubuntu 24.04, in real time.</p>
         <p>
           Our local model does the thinking, on a server's processor and without a graphics card.
-          The last request would delete a file, so it waits for a click.
+          Putting a file in the trash waits for a click.
         </p>
       </figcaption>
     </figure>
