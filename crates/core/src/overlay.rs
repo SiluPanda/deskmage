@@ -24,9 +24,10 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use ab_glyph::{Font as _, FontVec, PxScale, ScaleFont};
+use ab_glyph::{Font as _, FontVec, GlyphId, PxScale, ScaleFont, VariableFont};
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, PathBuilder, Stroke, Transform};
 
 use crate::geometry::{IRect, Point, Rect};
@@ -112,35 +113,175 @@ pub trait Measure {
     fn width(&self, text: &str, size: f64, bold: bool) -> f64;
 }
 
-/// A system font, regular and (where there is one) bold. None is
-/// bundled: the overlay uses what the desktop has.
+/// The desktop's own font, regular and (where there is one) bold, and behind
+/// it the fonts that have the letters it lacks. None is bundled: the overlay
+/// uses what the desktop has.
 pub struct Font {
     regular: FontVec,
     bold: Option<FontVec>,
+    spares: Vec<Spare>,
 }
 
-/// Font files looked for, best first: regular and bold.
-const FONTS: [(&str, Option<&str>); 10] = [
-    ("DejaVuSans.ttf", Some("DejaVuSans-Bold.ttf")),
+/// Font files looked for, best first: regular and bold. The ones desktops
+/// draw themselves with come first (Ubuntu's, GNOME's, KDE's, Windows'). A
+/// file that holds all weights is named twice.
+const FONTS: [(&str, Option<&str>); 15] = [
+    (
+        "UbuntuSans[wdth,wght].ttf",
+        Some("UbuntuSans[wdth,wght].ttf"),
+    ),
+    ("Ubuntu-R.ttf", Some("Ubuntu-B.ttf")),
+    ("AdwaitaSans-Regular.ttf", Some("AdwaitaSans-Regular.ttf")),
+    ("Cantarell-VF.otf", Some("Cantarell-VF.otf")),
+    ("Cantarell-Regular.otf", Some("Cantarell-Bold.otf")),
     ("NotoSans-Regular.ttf", Some("NotoSans-Bold.ttf")),
+    ("NotoSans[wght].ttf", Some("NotoSans[wght].ttf")),
+    ("SegUIVar.ttf", Some("SegUIVar.ttf")),
+    ("segoeui.ttf", Some("segoeuib.ttf")),
+    ("DejaVuSans.ttf", Some("DejaVuSans-Bold.ttf")),
     (
         "LiberationSans-Regular.ttf",
         Some("LiberationSans-Bold.ttf"),
     ),
-    ("Ubuntu-R.ttf", Some("Ubuntu-B.ttf")),
-    ("Cantarell-VF.otf", None),
     ("FreeSans.ttf", Some("FreeSansBold.ttf")),
-    ("segoeui.ttf", Some("segoeuib.ttf")),
     ("arial.ttf", Some("arialbd.ttf")),
     ("Arial.ttf", Some("Arial Bold.ttf")),
     ("Helvetica.ttc", None),
 ];
 
+/// Is `file` of the font that a desktop calls `name`, such as "Noto Sans 10"?
+fn called(file: &str, name: &str) -> bool {
+    let plain = |s: &str| -> String {
+        let letters = s.chars().filter(char::is_ascii_alphabetic);
+        letters.map(|c| c.to_ascii_lowercase()).collect()
+    };
+    let family = file.split(['-', '[', '.']).next().unwrap_or(file);
+    plain(name).starts_with(&plain(family))
+}
+
+/// Fonts of many alphabets and signs, for a letter that the desktop's own
+/// lacks, best first.
+const SPARES: [&str; 11] = [
+    "DejaVuSans.ttf",
+    "NotoSans-Regular.ttf",
+    "NotoSans[wght].ttf",
+    "segoeui.ttf",
+    "seguisym.ttf",
+    "Nirmala.ttc",
+    "Nirmala.ttf",
+    "Lohit-Devanagari.ttf",
+    "NotoSansDevanagari-Regular.ttf",
+    "NotoSansDevanagari[wdth,wght].ttf",
+    "FreeSans.ttf",
+];
+
+/// The same for Chinese, Japanese and Korean.
+const EAST_ASIAN: [&str; 14] = [
+    "NotoSansCJK-Regular.ttc",
+    "NotoSansCJK-VF.ttc",
+    "SourceHanSans.ttc",
+    "wqy-microhei.ttc",
+    "DroidSansFallbackFull.ttf",
+    "wqy-zenhei.ttc",
+    "NotoSansSC-Regular.otf",
+    "NotoSansJP-Regular.otf",
+    "NotoSansKR-Regular.otf",
+    "NanumGothic.ttf",
+    "msyh.ttc",
+    "YuGothM.ttc",
+    "malgun.ttf",
+    "msgothic.ttc",
+];
+
+/// A font whose file is read when a letter is first missing from the
+/// desktop's own: one with all of Chinese has 20 MB.
+struct Spare {
+    path: PathBuf,
+    east_asian: bool,
+    face: OnceLock<Option<FontVec>>,
+}
+
+impl Spare {
+    fn new(path: PathBuf, east_asian: bool) -> Spare {
+        Spare {
+            path,
+            east_asian,
+            face: OnceLock::new(),
+        }
+    }
+
+    fn face(&self) -> Option<&FontVec> {
+        let read = |index| {
+            let data = std::fs::read(&self.path).ok()?;
+            weighing(FontVec::try_from_vec_and_index(data, index).ok()?, REGULAR)
+        };
+        let locale = || {
+            ["LC_ALL", "LC_CTYPE", "LANG"]
+                .iter()
+                .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+                .unwrap_or_default()
+        };
+        self.face
+            .get_or_init(|| read(region(&locale())).or_else(|| read(0)))
+            .as_ref()
+    }
+}
+
+/// The weights of a font that has all of them in one file.
+const REGULAR: f32 = 400.0;
+const BOLD: f32 = 700.0;
+
+/// `face` at a weight: such a file may start at its thinnest. (One with a
+/// single weight stays as it is.)
+fn weighing(mut face: FontVec, weight: f32) -> Option<FontVec> {
+    face.set_variation(b"wght", weight);
+    Some(face)
+}
+
+/// Which font of a collection writes Chinese characters as people do here.
+/// Noto's has Japan's, Korea's, China's, Taiwan's and Hong Kong's, in this
+/// order, each with the letters of all.
+fn region(locale: &str) -> u32 {
+    match locale.get(..5).unwrap_or(locale) {
+        "zh_CN" | "zh_SG" => 2,
+        "zh_TW" => 3,
+        "zh_HK" | "zh_MO" => 4,
+        l if l.starts_with("ko") => 1,
+        _ => 0,
+    }
+}
+
+/// Chinese, Japanese and Korean letters, and their punctuation.
+fn east_asian(c: char) -> bool {
+    matches!(c, '\u{1100}'..='\u{11ff}' | '\u{2e80}'..='\u{9fff}'
+        | '\u{a960}'..='\u{a97f}' | '\u{ac00}'..='\u{d7ff}' | '\u{f900}'..='\u{faff}'
+        | '\u{fe30}'..='\u{fe4f}' | '\u{ff00}'..='\u{ffef}' | '\u{20000}'..='\u{3ffff}')
+}
+
+/// Characters that only steer the text around them, such as a joiner or a
+/// direction mark: nothing is drawn for one.
+fn unseen(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
+        | '\u{e0000}'..='\u{e0fff}')
+}
+
+/// A letter of a line of text: its glyph, from which face, at which scale,
+/// and how far from the start of the line.
+struct Letter<'a> {
+    face: &'a FontVec,
+    id: GlyphId,
+    scale: PxScale,
+    x: f64,
+}
+
 impl Font {
     pub fn from_bytes(regular: Vec<u8>, bold: Option<Vec<u8>>) -> Option<Font> {
+        let face = |data, weight| weighing(FontVec::try_from_vec(data).ok()?, weight);
         Some(Font {
-            regular: FontVec::try_from_vec(regular).ok()?,
-            bold: bold.and_then(|b| FontVec::try_from_vec(b).ok()),
+            regular: face(regular, REGULAR)?,
+            bold: bold.and_then(|b| face(b, BOLD)),
+            spares: Vec::new(),
         })
     }
 
@@ -153,15 +294,23 @@ impl Font {
             PathBuf::from("/System/Library/Fonts"),
             PathBuf::from("/Library/Fonts"),
         ];
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            dirs.push(home.join(".local/share/fonts"));
+        }
         let windir =
             std::env::var_os("WINDIR").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
         dirs.push(windir.join("Fonts"));
         dirs
     }
 
-    /// The best known font in `dirs` (searched four levels deep).
-    pub fn find(dirs: &[PathBuf]) -> Option<(PathBuf, Option<PathBuf>)> {
-        let mut found: BTreeMap<String, PathBuf> = BTreeMap::new();
+    /// The font files in `dirs` that the overlay can use, by name (searched
+    /// four levels deep).
+    fn files(dirs: &[PathBuf]) -> BTreeMap<String, PathBuf> {
+        fn wanted(name: &str) -> bool {
+            FONTS.iter().any(|(r, b)| *r == name || *b == Some(name))
+                || SPARES.contains(&name)
+                || EAST_ASIAN.contains(&name)
+        }
         fn walk(dir: &Path, depth: u32, found: &mut BTreeMap<String, PathBuf>) {
             let Ok(entries) = std::fs::read_dir(dir) else {
                 return;
@@ -173,26 +322,58 @@ impl Font {
                         walk(&path, depth - 1, found);
                     }
                 } else if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                    && FONTS.iter().any(|(r, b)| *r == name || *b == Some(name))
+                    && wanted(name)
                 {
                     found.entry(name.to_string()).or_insert(path);
                 }
             }
         }
+        let mut found = BTreeMap::new();
         for d in dirs {
             walk(d, 4, &mut found);
         }
-        FONTS.iter().find_map(|(r, b)| {
-            let regular = found.get(*r)?.clone();
-            Some((regular, b.and_then(|b| found.get(b).cloned())))
-        })
+        found
     }
 
-    /// The desktop's font, if it has one deskmage knows.
-    pub fn system() -> Option<Font> {
-        let (regular, bold) = Self::find(&Self::system_dirs())?;
+    /// Of these files, the font called `name`, else the best: regular and
+    /// bold.
+    fn best(
+        files: &BTreeMap<String, PathBuf>,
+        name: Option<&str>,
+    ) -> Option<(PathBuf, Option<PathBuf>)> {
+        let first = |name: Option<&str>| {
+            let these = FONTS
+                .iter()
+                .filter(|(r, _)| name.is_none_or(|n| called(r, n)));
+            these.into_iter().find_map(|(r, b)| {
+                let regular = files.get(*r)?.clone();
+                Some((regular, b.and_then(|b| files.get(b).cloned())))
+            })
+        };
+        name.and_then(|n| first(Some(n))).or_else(|| first(None))
+    }
+
+    /// The font in `dirs` that a desktop calls `name`, else the best known
+    /// one: regular and bold.
+    pub fn find(dirs: &[PathBuf], name: Option<&str>) -> Option<(PathBuf, Option<PathBuf>)> {
+        Self::best(&Self::files(dirs), name)
+    }
+
+    /// The desktop's font, if it has one deskmage knows. `name` is what the
+    /// desktop calls the font of its windows, if it says.
+    pub fn system(name: Option<&str>) -> Option<Font> {
+        let files = Self::files(&Self::system_dirs());
+        let (regular, bold) = Self::best(&files, name)?;
         let bold = bold.and_then(|b| std::fs::read(b).ok());
-        Self::from_bytes(std::fs::read(regular).ok()?, bold)
+        let mut font = Self::from_bytes(std::fs::read(&regular).ok()?, bold)?;
+        let spares = |names: &[&str], east_asian| -> Vec<Spare> {
+            let paths = names.iter().filter_map(|n| files.get(*n));
+            let others = paths.filter(|p| **p != regular).cloned();
+            others.map(|p| Spare::new(p, east_asian)).collect()
+        };
+        font.spares = spares(&SPARES, false);
+        font.spares.extend(spares(&EAST_ASIAN, true));
+        Some(font)
     }
 
     fn face(&self, bold: bool) -> &FontVec {
@@ -201,6 +382,49 @@ impl Font {
         } else {
             &self.regular
         }
+    }
+
+    /// The glyph for `c`, and the face it is from: the desktop's own, or the
+    /// first spare one that has the letter. One that nobody has is the empty
+    /// box of the desktop's own.
+    fn glyph(&self, c: char, bold: bool) -> (&FontVec, GlyphId) {
+        let own = (self.face(bold), self.face(bold).glyph_id(c));
+        if own.1.0 != 0 {
+            return own;
+        }
+        let kin = self.spares.iter().filter(|s| s.east_asian == east_asian(c));
+        kin.filter_map(Spare::face)
+            .map(|f| (f, f.glyph_id(c)))
+            .find(|(_, id)| id.0 != 0)
+            .unwrap_or(own)
+    }
+
+    /// Sets `text` in a line, at `size` pixels: hands each letter to `put`,
+    /// until that says false. The line's width.
+    fn set<'a>(
+        &'a self,
+        text: &str,
+        size: f64,
+        bold: bool,
+        mut put: impl FnMut(Letter<'a>) -> bool,
+    ) -> f64 {
+        let mut x = 0.0;
+        let mut last: Option<(&FontVec, PxScale, GlyphId)> = None;
+        for c in text.chars().filter(|c| !unseen(*c)) {
+            let (face, id) = self.glyph(c, bold);
+            let same = last.filter(|(f, ..)| std::ptr::eq(*f, face));
+            let scale = same.map_or_else(|| em(face, size), |(_, scale, _)| scale);
+            let sized = face.as_scaled(scale);
+            if let Some((_, _, before)) = same {
+                x += f64::from(sized.kern(before, id));
+            }
+            if !put(Letter { face, id, scale, x }) {
+                break;
+            }
+            x += f64::from(sized.h_advance(id));
+            last = Some((face, scale, id));
+        }
+        x
     }
 }
 
@@ -215,19 +439,7 @@ fn em(face: &FontVec, size: f64) -> PxScale {
 
 impl Measure for Font {
     fn width(&self, text: &str, size: f64, bold: bool) -> f64 {
-        let face = self.face(bold);
-        let face = face.as_scaled(em(face, size));
-        let mut w = 0.0;
-        let mut prev = None;
-        for c in text.chars() {
-            let id = face.glyph_id(c);
-            if let Some(p) = prev {
-                w += face.kern(p, id);
-            }
-            w += face.h_advance(id);
-            prev = Some(id);
-        }
-        f64::from(w)
+        self.set(text, size, bold, |_| true)
     }
 }
 
@@ -1313,29 +1525,23 @@ impl Painter<'_> {
         let s = self.scale;
         let until = (self.until * s - self.origin.0) as f32;
         let soft = (8.0 * s) as f32;
-        let face = self.font.face(bold);
-        let scale = em(face, size * s);
-        let sf = face.as_scaled(scale);
-        let line = f64::from(sf.ascent() - sf.descent());
+        let font = self.font;
+        let own = font.face(bold);
+        let own = own.as_scaled(em(own, size * s));
+        let line = f64::from(own.ascent() - own.descent());
         // Centre the face's own line in the 1.2em box.
         let baseline =
-            (top * s - self.origin.1) + (size * 1.2 * s - line) / 2.0 + f64::from(sf.ascent());
-        let mut pen = x * s - self.origin.0;
-        let mut prev = None;
+            (top * s - self.origin.1) + (size * 1.2 * s - line) / 2.0 + f64::from(own.ascent());
+        let start = x * s - self.origin.0;
         let (w, h) = (self.pm.width() as i32, self.pm.height() as i32);
-        for ch in text.chars() {
-            let id = sf.glyph_id(ch);
-            if let Some(p) = prev {
-                pen += f64::from(sf.kern(p, id));
+        font.set(text, size * s, bold, |l| {
+            let at = ab_glyph::point((start + l.x) as f32, baseline as f32);
+            if at.x >= until {
+                return false;
             }
-            let g = id.with_scale_and_position(scale, ab_glyph::point(pen as f32, baseline as f32));
-            if g.position.x >= until {
-                break;
-            }
-            pen += f64::from(sf.h_advance(id));
-            prev = Some(id);
-            let Some(o) = face.outline_glyph(g) else {
-                continue;
+            let glyph = l.id.with_scale_and_position(l.scale, at);
+            let Some(o) = l.face.outline_glyph(glyph) else {
+                return true;
             };
             let b = o.px_bounds();
             let data = self.pm.data_mut();
@@ -1353,7 +1559,8 @@ impl Painter<'_> {
                 }
                 data[i + 3] = (255.0 * a + f32::from(data[i + 3]) * (1.0 - a)).round() as u8;
             });
-        }
+            true
+        });
     }
 }
 

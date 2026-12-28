@@ -593,17 +593,160 @@ fn fonts_are_found_by_name_best_first() {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, b"").unwrap();
     }
-    let (regular, bold) = Font::find(std::slice::from_ref(&dir)).unwrap();
+    let find = |name| Font::find(std::slice::from_ref(&dir), name).unwrap();
+    let (regular, bold) = find(None);
     assert!(regular.ends_with("b/c/DejaVuSans.ttf"));
     assert!(bold.unwrap().ends_with("b/c/DejaVuSans-Bold.ttf"));
-    assert!(Font::find(&[dir.join("none")]).is_none());
+    // The desktop's own goes first. Ubuntu's has both weights in one file.
+    std::fs::write(dir.join("a/UbuntuSans[wdth,wght].ttf"), b"").unwrap();
+    let (regular, bold) = find(None);
+    assert!(regular.ends_with("a/UbuntuSans[wdth,wght].ttf"));
+    assert_eq!(bold, Some(regular));
+    // The one that its windows use goes before that, if it is there.
+    for (name, file) in [
+        ("DejaVu Sans 10", "b/c/DejaVuSans.ttf"),
+        ("Arial, 11", "a/arial.ttf"),
+        ("Ubuntu Sans Medium 11", "a/UbuntuSans[wdth,wght].ttf"),
+        ("Noto Sans,  10", "a/UbuntuSans[wdth,wght].ttf"),
+        ("", "a/UbuntuSans[wdth,wght].ttf"),
+    ] {
+        assert!(find(Some(name)).0.ends_with(file), "{name}");
+    }
+    assert!(Font::find(&[dir.join("none")], None).is_none());
     // Not font files: no font.
     assert!(Font::from_bytes(Vec::new(), None).is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A font with one letter, a square that fills its em, and an empty glyph
+/// for all others.
+fn square(letter: char) -> Vec<u8> {
+    fn be(out: &mut Vec<u8>, words: &[i32]) {
+        for w in words {
+            out.extend_from_slice(&(*w as u16).to_be_bytes());
+        }
+    }
+    let long = |n: u32| [(n >> 16) as i32, (n & 0xffff) as i32];
+    let mut table: Vec<(&[u8; 4], Vec<u8>)> = Vec::new();
+    // One group of characters, of one, which is glyph 1.
+    let mut cmap = Vec::new();
+    be(&mut cmap, &[0, 1, 3, 10, 0, 12, 12, 0, 0, 28, 0, 0, 0, 1]);
+    for n in [letter as u32, letter as u32, 1] {
+        be(&mut cmap, &long(n));
+    }
+    table.push((b"cmap", cmap));
+    // A square from (0, 0) to (1000, 1000): one contour, its last point,
+    // no instructions, four points on the curve.
+    let mut glyf = Vec::new();
+    be(&mut glyf, &[1, 0, 0, 1000, 1000, 3, 0, 0x0101, 0x0101]);
+    be(&mut glyf, &[0, 1000, 0, -1000, 0, 0, 1000, 0]);
+    let size = glyf.len() as u32;
+    table.push((b"glyf", glyf));
+    // 1000 units an em, and long offsets in "loca".
+    let mut head = Vec::new();
+    be(&mut head, &[1, 0, 1, 0, 0, 0, 0x5f0f, 0x3cf5, 0, 1000]);
+    be(&mut head, &[0; 8]);
+    be(&mut head, &[0, 0, 1000, 1000, 0, 8, 2, 1, 0]);
+    table.push((b"head", head));
+    // As high as its em, and two widths in "hmtx".
+    let mut hhea = Vec::new();
+    be(&mut hhea, &[1, 0, 1000, 0, 0, 1000, 0, 0, 1000, 1, 0, 0]);
+    be(&mut hhea, &[0, 0, 0, 0, 0, 2]);
+    table.push((b"hhea", hhea));
+    let mut hmtx = Vec::new();
+    be(&mut hmtx, &[500, 0, 1000, 0]);
+    table.push((b"hmtx", hmtx));
+    let mut loca = Vec::new();
+    for n in [0, 0, size] {
+        be(&mut loca, &long(n));
+    }
+    table.push((b"loca", loca));
+    let mut maxp = Vec::new();
+    be(&mut maxp, &[0, 0x5000, 2]);
+    table.push((b"maxp", maxp));
+
+    let mut out = Vec::new();
+    be(&mut out, &[1, 0, table.len() as i32, 64, 2, 48]);
+    let mut at = 12 + 16 * table.len() as u32;
+    for (tag, data) in &table {
+        out.extend_from_slice(*tag);
+        for n in [0, at, data.len() as u32] {
+            be(&mut out, &long(n));
+        }
+        at += (data.len() as u32).next_multiple_of(4);
+    }
+    for (_, data) in table {
+        out.extend_from_slice(&data);
+        out.resize(out.len().next_multiple_of(4), 0);
+    }
+    out
+}
+
+/// The approval card must be readable on a desktop in Chinese too, and few
+/// fonts have those letters.
+#[test]
+fn a_letter_that_the_desktops_font_lacks_comes_from_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str, letter| {
+        let p = dir.path().join(name);
+        std::fs::write(&p, square(letter)).unwrap();
+        p
+    };
+    let mut f = Font::from_bytes(square('a'), None).unwrap();
+    f.spares = vec![
+        Spare::new(file("greek", 'ω'), false),
+        Spare::new(file("chinese", '删'), true),
+    ];
+    let read =
+        |f: &Font| -> Vec<bool> { f.spares.iter().map(|s| s.face.get().is_some()).collect() };
+    let width = |f: &Font, text: &str| f.width(text, 10.0, false).round();
+    // Nothing is missing, so no other file is read.
+    assert_eq!(width(&f, "aa"), 20.0);
+    assert_eq!(read(&f), [false, false]);
+    // Chinese is looked for only where it can be, and so is the rest.
+    assert_eq!(width(&f, "a删"), 20.0);
+    assert_eq!(read(&f), [false, true]);
+    assert_eq!(width(&f, "aω"), 20.0);
+    assert_eq!(read(&f), [true, true]);
+    // A letter that nobody has is as wide as the first font's empty glyph,
+    // and what only steers the text takes no room.
+    assert_eq!(width(&f, "aж"), 15.0);
+    assert_eq!(width(&f, "a除"), 15.0);
+    assert_eq!(width(&f, "a\u{200d}\u{fe0f}\u{202e}a"), 20.0);
+
+    let mut pm = Pixmap::new(60, 20).unwrap();
+    let mut p = Painter {
+        pm: &mut pm,
+        t: Transform::identity(),
+        origin: (0.0, 0.0),
+        scale: 1.0,
+        font: &f,
+        until: f64::INFINITY,
+    };
+    p.text("a除删", 0.0, 4.0, 10.0, false, WHITE);
+    let inked = |x: u32| pm.pixel(x, 10).unwrap().alpha() > 200;
+    let row: Vec<u32> = (0..60).filter(|x| inked(*x)).collect();
+    assert_eq!(row, (0..10).chain(15..25).collect::<Vec<u32>>());
+}
+
+#[test]
+fn chinese_is_written_as_people_do_here() {
+    for (locale, n) in [
+        ("zh_CN.UTF-8", 2),
+        ("zh_TW.UTF-8", 3),
+        ("zh_HK", 4),
+        ("ko_KR.UTF-8", 1),
+        ("ja_JP.UTF-8", 0),
+        ("en_US.UTF-8", 0),
+        ("C", 0),
+        ("", 0),
+    ] {
+        assert_eq!(region(locale), n, "{locale}");
+    }
+}
+
 fn font() -> Font {
-    Font::system().expect("a desktop font: DejaVu, Noto, Liberation, Segoe UI or Arial")
+    Font::system(None).expect("a desktop font: DejaVu, Noto, Liberation, Segoe UI or Arial")
 }
 
 fn px(pm: &Pixmap, x: u32, y: u32) -> [u8; 4] {
@@ -715,11 +858,36 @@ fn the_card_dims_all_but_its_target_and_shows_its_choice() {
     );
 }
 
+/// Titles and buttons are in bold, also where the desktop's font keeps all
+/// its weights in one file.
+#[test]
+fn bold_is_bolder() {
+    let f = font();
+    let ink = |bold| {
+        let mut pm = Pixmap::new(400, 60).unwrap();
+        let mut p = Painter {
+            pm: &mut pm,
+            t: Transform::identity(),
+            origin: (0.0, 0.0),
+            scale: 1.0,
+            font: &f,
+            until: f64::INFINITY,
+        };
+        p.text("Continue", 10.0, 5.0, 40.0, bold, WHITE);
+        pm.pixels()
+            .iter()
+            .map(|p| u64::from(p.alpha()))
+            .sum::<u64>()
+    };
+    let (regular, bold) = (ink(false), ink(true));
+    assert!(bold > regular * 11 / 10, "{regular} {bold}");
+}
+
 /// A font size is the height of its em, as everywhere else: a capital H is
 /// about 0.7 of it high.
 #[test]
 fn text_is_as_large_as_its_size_says() {
-    let Some(f) = Font::system() else { return };
+    let Some(f) = Font::system(None) else { return };
     let mut pm = Pixmap::new(200, 60).unwrap();
     let mut p = Painter {
         pm: &mut pm,

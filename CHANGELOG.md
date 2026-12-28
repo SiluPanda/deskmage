@@ -9,6 +9,20 @@ All notable changes to `deskmage` are documented in this file.
 - **Linux on ARM:** a package for 64-bit ARM processors, such as a virtual
   machine on a Mac with Apple silicon. The install line picks it by itself.
 
+### Changed
+
+- **On Linux and Windows, the pill and the approval card use the desktop's own
+  font,** the one that its windows use, such as Ubuntu Sans, Adwaita Sans, Noto
+  Sans or Segoe UI Variable. Before, it was DejaVu Sans wherever that was
+  installed.
+
+### Fixed
+
+- **On Linux and Windows, the approval card shows Chinese, Japanese and Korean
+  names.** It drew an empty box for every letter that its font lacks, and could
+  not say which file it was about. Such a letter now comes from another font of
+  the system, and so do signs such as ✓.
+
 ## [0.3.0] — 2026-12-28
 
 ### Changed

@@ -48,7 +48,7 @@ use x11rb::wrapper::ConnectionExt as _;
 use crate::capture::{atom, connect_display, x_err, x11_displays};
 use crate::input::watch::{watch_evdev_presses, xtest_devices};
 use crate::windows::apps_scale;
-use crate::xsettings;
+use crate::xsettings::Settings;
 
 const CONN: Token = Token(0);
 const WAKE: Token = Token(1);
@@ -167,6 +167,15 @@ struct Window {
     height: usize,
 }
 
+/// The font that the desktop's own windows use, or the best one there is.
+fn desktop_font(conn: &RustConnection, screen: usize) -> PlatformResult<Font> {
+    Font::system(Settings::read(conn, screen).font()).ok_or_else(|| {
+        PlatformError::Unsupported(
+            "no font for the overlay: install DejaVu, Noto or Liberation fonts".into(),
+        )
+    })
+}
+
 /// The overlay window, and the thread that paints it and hears clicks on
 /// the review card.
 pub struct X11Overlay {
@@ -181,12 +190,8 @@ impl X11Overlay {
     /// On the X display (`DISPLAY`; XWayland on Wayland), in the desktop's
     /// font.
     pub fn new() -> PlatformResult<Self> {
-        let font = Font::system().ok_or_else(|| {
-            PlatformError::Unsupported(
-                "no font for the overlay: install DejaVu, Noto or Liberation fonts".into(),
-            )
-        })?;
         let (conn, screen) = connect_display()?;
+        let font = desktop_font(&conn, screen)?;
         Self::over(conn, screen, font)
     }
 
@@ -196,12 +201,8 @@ impl X11Overlay {
     /// heard on the kernel's pointing devices. Refused where they cannot
     /// be read: no card can then be decided.
     pub fn on_xwayland(logical: &[Rect]) -> PlatformResult<Self> {
-        let font = Font::system().ok_or_else(|| {
-            PlatformError::Unsupported(
-                "no font for the overlay: install DejaVu, Noto or Liberation fonts".into(),
-            )
-        })?;
         let (conn, screen) = connect_display()?;
+        let font = desktop_font(&conn, screen)?;
         let ov = Self::paired(conn, screen, font, logical)?;
         let shared = Arc::downgrade(&ov.shared);
         let heard = watch_evdev_presses(Box::new(move || {
@@ -273,7 +274,7 @@ impl X11Overlay {
             stop: AtomicBool::new(false),
             pairing: paired.then(|| Mutex::new(Pairing::default())),
         });
-        let moves = if !xsettings::animations(&conn, screen) {
+        let moves = if !Settings::read(&conn, screen).animations() {
             Motion::None
         } else if w.translucent {
             Motion::Full
@@ -912,7 +913,7 @@ mod tests {
     use crate::xsettings::tests::settings;
 
     fn font() -> Font {
-        Font::system().expect("a desktop font: DejaVu, Noto, Liberation, Segoe UI or Arial")
+        Font::system(None).expect("a desktop font: DejaVu, Noto, Liberation, Segoe UI or Arial")
     }
 
     fn display(composited: bool) -> (FakeX, X11Overlay) {
@@ -942,7 +943,7 @@ mod tests {
     }
 
     /// A user who wants no animations gets none: the pill is painted once,
-    /// at its end.
+    /// at its end. (And the desktop says which font its windows use.)
     #[test]
     fn a_desktop_without_animations_gets_none() {
         for (animations, moves) in [(0, false), (1, true)] {
@@ -953,6 +954,7 @@ mod tests {
             let words = words.map(|w| u32::from_ne_bytes(*w)).collect();
             st.set_prop(0x78, "_XSETTINGS_SETTINGS", 8, words);
             let (fake, conn) = FakeX::start(st);
+            assert_eq!(Settings::read(&conn, 0).font(), Some("Noto Sans 10"));
             let ov = X11Overlay::over(conn, 0, font()).unwrap();
             let r = pill(&ov, PillMode::Act, "Working");
             let (x, y) = ((r.x + 19.0) as i16, (r.y + 16.0) as i16);

@@ -27,7 +27,7 @@ pub fn gather() -> Facts {
         ocr: capture::ocr_languages(),
         microphone: system::microphone_access(),
         audio: audio::default_devices(),
-        font: Font::find(&Font::system_dirs()).and_then(|(regular, _)| {
+        font: Font::find(&Font::system_dirs(), None).and_then(|(regular, _)| {
             regular
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())

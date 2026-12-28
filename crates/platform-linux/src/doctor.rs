@@ -17,6 +17,7 @@ use crate::input::watch::event_devices;
 use crate::kwin::KwinWindows;
 use crate::portal;
 use crate::session::{DisplayKind, Session};
+use crate::xsettings::Settings;
 
 const GNOME: &str = "GNOME tells where the window in front is";
 const KDE: &str = "KDE tells where the windows are";
@@ -155,10 +156,18 @@ impl Facts {
             sandboxed: sandbox.is_sandboxed(),
             bwrap: bwrap().is_some(),
             landlock: landlock_available(),
-            font: Font::find(&Font::system_dirs())
-                .and_then(|(r, _)| r.file_name().map(|n| n.to_string_lossy().to_string())),
+            font: font_file(),
         }
     }
+}
+
+/// The file of the overlay's font: the one of the desktop's own windows, if
+/// it says and deskmage knows it.
+fn font_file() -> Option<String> {
+    let settings = crate::capture::connect_display().map(|(c, s)| Settings::read(&c, s));
+    let settings = settings.unwrap_or_default();
+    let (regular, _) = Font::find(&Font::system_dirs(), settings.font())?;
+    Some(regular.file_name()?.to_string_lossy().to_string())
 }
 
 /// The X screen's monitors (XWayland's on Wayland), if an X display

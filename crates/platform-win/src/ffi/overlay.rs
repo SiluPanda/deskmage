@@ -570,7 +570,7 @@ impl WinOverlay {
     /// Over the whole virtual desktop, in Segoe UI (or Arial).
     pub fn new() -> PlatformResult<Self> {
         super::system::dpi_aware();
-        let font = Font::system().ok_or_else(|| {
+        let font = Font::system(None).ok_or_else(|| {
             PlatformError::Unsupported(
                 "no font for the overlay: Segoe UI and Arial are missing from Windows\\Fonts"
                     .into(),
