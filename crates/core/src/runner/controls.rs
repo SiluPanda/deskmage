@@ -342,13 +342,17 @@ fn days_in(year: u32, month: u32) -> u32 {
     }
 }
 
-/// What a date or a time says: `2027-01-18`, `2027-01`, `14:30`, or a day and
-/// a time.
+/// What a date or a time says: `2027-01-18`, `2027-01`, `14:30`, `2:30 PM`, or
+/// a day and a time.
 fn written(value: &str) -> Option<Vec<(Part, u32)>> {
-    let value = value.trim();
-    let (day, time) = match value.split_once([' ', 'T']) {
+    let value = value.trim().to_ascii_lowercase();
+    let halves = [("a.m.", 0), ("am", 0), ("p.m.", 12), ("pm", 12)];
+    let mut halves = halves.iter();
+    let half = halves.find_map(|(h, from)| Some((value.strip_suffix(h)?.trim_end(), *from)));
+    let (value, half) = half.map_or((&*value, None), |(v, from)| (v, Some(from)));
+    let (day, time) = match value.split_once([' ', 't']) {
         Some((day, time)) => (Some(day), Some(time)),
-        None if value.contains(':') => (None, Some(value)),
+        None if value.contains(':') || half.is_some() => (None, Some(value)),
         None => (Some(value), None),
     };
     let number = |s: &str, long: usize, from: u32, to: u32| {
@@ -372,8 +376,18 @@ fn written(value: &str) -> Option<Vec<(Part, u32)>> {
     if let Some(time) = time {
         // The seconds have no field.
         let mut parts = time.split(':');
-        all.push((Part::Hour, number(parts.next()?, 2, 0, 23)?));
-        all.push((Part::Minute, number(parts.next()?, 2, 0, 59)?));
+        let hour = parts.next()?;
+        let (long, minute) = (hour.len().clamp(1, 2), parts.next());
+        let hour = match half {
+            Some(from) => number(hour, long, 1, 12)? % 12 + from,
+            None => number(hour, long, 0, 23)?,
+        };
+        // "2 PM" says enough, and "14" does not.
+        let minute = minute.or(half.map(|_| "00"))?;
+        all.extend([
+            (Part::Hour, hour),
+            (Part::Minute, number(minute, 2, 0, 59)?),
+        ]);
     }
     Some(all)
 }
@@ -467,9 +481,12 @@ fn told(l: &LiveElement) -> &str {
 
 /// Does the field of a part show `typed`?
 fn has_typed(l: &LiveElement, typed: &str) -> bool {
-    match typed.parse::<u32>() {
-        Ok(n) => told(l).parse() == Ok(n),
-        Err(_) => told(l).to_ascii_lowercase().starts_with(typed),
+    match (typed, typed.parse::<u32>()) {
+        (_, Ok(n)) => told(l).parse() == Ok(n),
+        // Chrome counts the halves of the day.
+        ("a", _) if told(l) == "1" => true,
+        ("p", _) if told(l) == "2" => true,
+        _ => told(l).to_ascii_lowercase().starts_with(typed),
     }
 }
 

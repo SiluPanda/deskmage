@@ -799,6 +799,21 @@ fn a_date_is_told_by_its_parts() {
     }
 }
 
+/// Chrome counts the halves of the day, where others show "PM".
+#[test]
+fn a_half_of_the_day_is_told_in_two_ways() {
+    let (page, _) = Page::new(MAC);
+    let shows = |value: &str, typed| {
+        let live = page.live(NAME).unwrap();
+        let value = Some(value.into());
+        has_typed(&LiveElement { value, ..live }, typed)
+    };
+    assert!(shows("1", "a") && shows("AM", "a") && shows("2", "p") && shows("pm", "p"));
+    // Not set yet, or the other one.
+    assert!(!shows("0", "a") && !shows("0", "p") && !shows("--", "p"));
+    assert!(!shows("2", "a") && !shows("AM", "p") && !shows("1", "p"));
+}
+
 #[test]
 fn dates_and_times_are_taken_apart() {
     use Part::{Day, Half, Hour, Minute, Month, Year};
@@ -811,7 +826,25 @@ fn dates_and_times_are_taken_apart() {
     let both = [day, time].concat();
     assert_eq!(written("2027-01-08 14:05"), Some(both.clone()));
     assert_eq!(written("2027-01-08T14:05"), Some(both.clone()));
+    assert_eq!(written("2027-01-08 2:05 PM"), Some(both.clone()));
+    for (as_people_say, hour, minute) in [
+        ("9:05", 9, 5),
+        ("2:05 pm", 14, 5),
+        ("2:05pm", 14, 5),
+        ("12:30 a.m.", 0, 30),
+        ("12 PM", 12, 0),
+        ("9 am", 9, 0),
+    ] {
+        let time = vec![(Hour, hour), (Minute, minute)];
+        assert_eq!(written(as_people_say), Some(time), "{as_people_say}");
+    }
     for no in [
+        "14",
+        "pm",
+        "14:05 PM",
+        "0:05 AM",
+        "9:5",
+        "noon",
         "",
         "2027",
         "27-01-08",
