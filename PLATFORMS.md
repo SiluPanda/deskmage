@@ -8,7 +8,7 @@ logic) is the same everywhere. Each OS plugs in behind six traits:
 | OS | backend | state |
 |---|---|---|
 | macOS 14+ (Apple Silicon) | `deskmage-platform-macos`, a Swift bridge | Tested on a real Mac (Phases 1–3). |
-| Linux (X11, Wayland) | `deskmage-platform-linux`, safe Rust | Unit-tested against protocol fakes, and run live under GNOME [on X11](#run-live-on-x11) and [on Wayland](#run-live-on-wayland), with GTK 3, GTK 4 and Qt 6 apps and Chrome, and under [KDE Plasma 6 on X11](#run-live-on-kde). **KDE on Wayland is awaiting validation.** |
+| Linux (X11, Wayland) | `deskmage-platform-linux`, safe Rust | Unit-tested against protocol fakes, and run live under GNOME [on X11](#run-live-on-x11) and [on Wayland](#run-live-on-wayland), with GTK 3, GTK 4 and Qt 6 apps and Chrome, and under [KDE Plasma 6 on both](#run-live-on-kde). |
 | Windows 10 1809+ / 11 | `deskmage-platform-win`, the `windows` crate | Unit-tested, and run live on Windows 11 and Windows Server 2025 ([what was tried](#run-live-on-windows)). **Windows 10 is awaiting validation.** |
 
 `--sim` (the simulated desktop) works on every OS.
@@ -265,14 +265,19 @@ when it was clicked:
 
 ### Run live on KDE
 
-On Ubuntu 26.04 with KDE Plasma 6, on X11 and a virtual screen, eight everyday requests to the small
-local model, in Dolphin (25.12), Kate and KCalc:
+On Ubuntu 26.04 with KDE Plasma 6.6, on virtual screens, everyday requests to the small local model,
+in Dolphin (25.12), Kate and KCalc: a folder shown, a new folder, a new name for a file, a file moved,
+one put in the trash (the red card comes first, and points at the file), a file opened, a sum, and a
+line added to a file and saved.
 
-- Seven went right: a new folder, a new name for a file, a file moved, one put in the trash (the red
-  card came first, and pointed at the file), a file opened, a sum, and a line added to a file and
-  saved.
-- One went wrong. Asked to show the Downloads folder, the model only selected it, and said that it
-  was open.
+- On X11, on two machines, 15 of 16 went right.
+- On Wayland, six of seven, in the same time. (The trash was not among them: the card waits for a click
+  of a real mouse, which that machine does not have.)
+- Both that went wrong were the same. Asked to show the Downloads folder, the model only selected it,
+  and said that it was open.
+- KDE's question about remote control comes the first time on Wayland, and not again.
+- Letters that no layout there has, typed as keys on Wayland: Russian, Japanese, an emoji.
+- GTK apps on KDE's Wayland (GNOME's Text Editor and Mousepad): menus, a dialog, a click into the text.
 
 KDE's apps needed four things that GNOME's do not. They leave open menus, and Dolphin's field for a
 new name, out of what they list, so deskmage remembers those as the apps announce them. A menu item
@@ -287,8 +292,7 @@ The overlay and its card lie above other windows under KWin, on X11 and on Wayla
 None of the following has run on a real Linux desktop yet:
 
 - Firefox beyond its first screen, and large Qt apps other than KDE's own;
-- requests on KDE with Wayland, which is what Plasma 6 starts with, its portal dialogs, and what they
-  allow;
+- KDE's Wayland with more than one screen, and screenshots there;
 - XInput2 with a keyboard and mouse that are not a VNC server's;
 - whether a given PipeWire or PulseAudio install ships `module-echo-cancel`, and how
   well it cancels;
@@ -299,15 +303,15 @@ None of the following has run on a real Linux desktop yet:
 - **Wayland**:
   - There are no live frames. Streaming the screen needs PipeWire, which deskmage does
     not link. Waits rest on accessibility events.
-  - Outside GNOME nothing tells where a window is, so nothing is clicked there. Controls are
-    pressed, filled in and focused through accessibility.
+  - Outside GNOME and KDE Plasma 6 nothing tells where a window is, so nothing is clicked there.
+    Controls are pressed, filled in and focused through accessibility.
   - Under GNOME, only the window in front has a place, and its open menus. These have none:
     submenus of GTK 3 apps, a menu opened from a GTK 3 menu bar, Chrome's list of suggestions
     under the address bar, windows of Qt 6.8 and later that fill half of the screen, and any
     toolkit whose shadow is not in the table. They are pressed, not clicked.
   - If the screens change while deskmage runs (another scale, another screen), it stops using
     the mouse until it is started again.
-  - The pointer's position is only where deskmage last put it.
+  - Under GNOME, the pointer's position is only where deskmage last put it.
   - Nothing tells which of several keyboard layouts is in use. Where only keys work, a letter that
     only another one has is lost.
   - The kill switch reads `/dev/input`, so the user must be in the `input` group. If

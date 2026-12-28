@@ -135,6 +135,12 @@ where
                      desktop's backend for it)"
                     .into(),
             ),
+            // KDE's does nothing else while a question of its own is open.
+            PlatformError::Timeout(_) => PlatformError::Timeout(
+                "your desktop does not answer. It may still show another question: \
+                 answer that first, then try again"
+                    .into(),
+            ),
             e => e,
         })?;
     if handle.as_str() != expected {

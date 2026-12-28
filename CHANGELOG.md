@@ -41,12 +41,15 @@ All notable changes to `deskmage` are documented in this file.
   and comes 2.4 seconds sooner. Deskmage closes the menu before it asks. In
   GNOME's newer apps it did not notice that the menu was gone: it pressed
   Escape twice more, and the card pointed at the empty place.
-- **On KDE with X11, Deskmage now works in KDE's own apps.** It sees their
-  open menus and the field for a new name in Dolphin, and it presses menu items
-  so that the menu closes. Double-clicks open files in Dolphin, the calculator
-  loses no digit of a number like 311, and text goes into Kate. Of eight
-  everyday requests to the small local model, seven went right on Plasma 6;
-  before, it was two.
+- **On KDE Plasma 6, Deskmage now works in KDE's own apps,** on X11 and on
+  Wayland. On Wayland it could not click at all. It sees open menus and the
+  field for a new name in Dolphin, and it presses menu items so that the menu
+  closes. Double-clicks open files in Dolphin, the calculator loses no digit of
+  a number like 311, and text goes into Kate. Of eight everyday requests to the
+  small local model, two went right before. Now it is 15 of 16 on X11, over two
+  machines, and six of seven on Wayland.
+- `deskmage doctor` says what to install if accessibility is missing, and
+  Deskmage says when KDE's screen is locked.
 
 ## [0.2.1] — 2026-12-27
 

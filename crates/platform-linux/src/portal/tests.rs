@@ -700,3 +700,14 @@ async fn an_open_dialog_is_explained_and_one_without_the_switch_says_which() {
         other => panic!("{other:?}"),
     }
 }
+
+#[tokio::test]
+async fn a_desktop_that_is_busy_with_a_question_of_its_own_is_told_of() {
+    // KDE's portal answers no call while one of its own dialogs is open.
+    let never = Arc::new(tokio::sync::Notify::new());
+    let (client, _server, _log) = portal_that_asks(PathBuf::new(), never).await;
+    match screenshot(&client, || {}).await {
+        Err(PlatformError::Timeout(m)) => assert!(m.contains("another question"), "{m}"),
+        other => panic!("{:?}", other.map(drop)),
+    }
+}
