@@ -8,6 +8,10 @@ All notable changes to `deskmage` are documented in this file.
 
 - **Linux on ARM:** a package for 64-bit ARM processors, such as a virtual
   machine on a Mac with Apple silicon. The install line picks it by itself.
+- **Models from a mirror:** where Hugging Face is blocked, name a mirror of it
+  in `HF_ENDPOINT`, as for Hugging Face's own tools. The files are checked
+  against the same SHA-256. When a site cannot be reached, `deskmage models
+  pull` says which one, and what helps.
 
 ### Changed
 

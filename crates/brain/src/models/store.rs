@@ -19,7 +19,7 @@ use super::runtime::{self, Build};
 use super::server::find_program;
 use crate::planner::http::is_loopback;
 
-/// Where models come from.
+/// Where models come from, unless a mirror is named.
 pub const DEFAULT_SOURCE: &str = "https://huggingface.co";
 
 /// Where the files of a [`Release`] come from.
@@ -55,6 +55,13 @@ pub enum StoreError {
         /// How much of it is kept, for the next try.
         kept: u64,
     },
+    #[error("downloading {file}: {host} cannot be reached{}", next_try(*.kept))]
+    Unreached {
+        file: String,
+        host: String,
+        /// How much of it is kept, for the next try.
+        kept: u64,
+    },
     #[error(
         "{file} is not the pinned file (expected {expected_size} bytes with SHA-256 \
          {expected}, got {size} bytes with SHA-256 {got}); it was not kept"
@@ -84,6 +91,19 @@ fn next_try(n: u64) -> String {
 
 fn io(what: &Path) -> impl Fn(std::io::Error) -> StoreError + '_ {
     move |e| StoreError::Io(format!("{}: {e}", what.display()))
+}
+
+/// An address to download from: https, or http to this machine.
+fn address(source: &str) -> Result<Url, StoreError> {
+    let u = Url::parse(source.trim_end_matches('/'))
+        .map_err(|e| StoreError::Config(format!("bad model source {source:?}: {e}")))?;
+    match u.scheme() {
+        "https" => Ok(u),
+        "http" if u.host_str().is_some_and(is_loopback) => Ok(u),
+        _ => Err(StoreError::Config(format!(
+            "the model source must be https (or http to this machine): {source}"
+        ))),
+    }
 }
 
 /// A file on disk, without reading it.
@@ -140,6 +160,8 @@ struct Pinned<'a> {
 enum Stop {
     /// The connection: another may go on from there.
     Broken(String),
+    /// There was none: this host gives no answer.
+    Unreached(String),
     /// It is not the pinned file, or it cannot be kept.
     Failed(StoreError),
 }
@@ -157,23 +179,32 @@ impl ModelStore {
     /// Downloads from `source` instead of Hugging Face and GitHub: https,
     /// or http to this machine.
     pub fn with_source(dir: impl Into<PathBuf>, source: &str) -> Result<Self, StoreError> {
-        let u = Url::parse(source.trim_end_matches('/'))
-            .map_err(|e| StoreError::Config(format!("bad model source {source:?}: {e}")))?;
-        match u.scheme() {
-            "https" => {}
-            "http" if u.host_str().is_some_and(is_loopback) => {}
-            _ => {
-                return Err(StoreError::Config(format!(
-                    "the model source must be https (or http to this machine): {source}"
-                )));
-            }
-        }
+        let u = address(source)?;
         Ok(ModelStore {
             dir: dir.into(),
             releases: u.clone(),
             source: u,
             headroom: HEADROOM,
         })
+    }
+
+    /// Takes what Hugging Face has from `mirror` instead: https, or http
+    /// to this machine. The files are pinned, so it makes no difference to
+    /// what they are.
+    pub fn with_mirror(mut self, mirror: &str) -> Result<Self, StoreError> {
+        self.source = address(mirror)?;
+        Ok(self)
+    }
+
+    /// The mirror's host, if models do not come from Hugging Face itself.
+    pub fn mirror(&self) -> Option<&str> {
+        let own = |host: &&str| DEFAULT_SOURCE.strip_prefix("https://") == Some(*host);
+        self.source.host_str().filter(|h| !own(h))
+    }
+
+    /// The address of `m`'s repository, there.
+    pub fn page(&self, m: &CatalogModel) -> String {
+        format!("{}/{}", self.source.as_str().trim_end_matches('/'), m.repo)
     }
 
     /// Disk space a download must leave free (default [`HEADROOM`]).
@@ -364,13 +395,7 @@ impl ModelStore {
                 name: f.name(),
                 url: match f.release {
                     Some(r) => self.in_release(r, f.path),
-                    None => format!(
-                        "{}/{}/resolve/{}/{}",
-                        self.source.as_str().trim_end_matches('/'),
-                        m.repo,
-                        m.revision,
-                        f.path
-                    ),
+                    None => format!("{}/resolve/{}/{}", self.page(m), m.revision, f.path),
                 },
                 size: f.size,
                 sha256: f.sha256,
@@ -484,20 +509,21 @@ impl ModelStore {
             match r {
                 Ok(()) => break,
                 Err(Stop::Broken(_)) if done > before => {}
-                Err(Stop::Broken(error)) => {
+                Err(Stop::Failed(e)) => {
+                    let _ = std::fs::remove_file(&part);
+                    return Err(e);
+                }
+                Err(stop) => {
                     file.sync_all().await.map_err(io(&part))?;
                     if done == 0 {
                         let _ = std::fs::remove_file(&part);
                     }
-                    return Err(StoreError::Download {
-                        file: f.name.into(),
-                        error,
-                        kept: done,
+                    let (file, kept) = (f.name.into(), done);
+                    return Err(match stop {
+                        Stop::Unreached(host) => StoreError::Unreached { file, host, kept },
+                        Stop::Broken(error) => StoreError::Download { file, error, kept },
+                        Stop::Failed(e) => e,
                     });
-                }
-                Err(Stop::Failed(e)) => {
-                    let _ = std::fs::remove_file(&part);
-                    return Err(e);
                 }
             }
         }
@@ -529,7 +555,13 @@ impl ModelStore {
         if *done > 0 {
             ask = ask.header(reqwest::header::RANGE, format!("bytes={done}-"));
         }
-        let mut resp = ask.send().await.map_err(broken)?;
+        let mut resp = ask.send().await.map_err(|e| {
+            let none = e.is_connect() || e.is_timeout();
+            match e.url().and_then(Url::host_str).filter(|_| none) {
+                Some(host) => Stop::Unreached(host.into()),
+                None => broken(e),
+            }
+        })?;
         match resp.status().as_u16() {
             206 if *done > 0 => {
                 let from = resp

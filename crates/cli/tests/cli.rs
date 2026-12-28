@@ -44,8 +44,9 @@ fn deskmage_env(args: &[&str], stdin: &str, env: &[(&str, &Path)]) -> Output {
     }
     let mut child = Command::new(env!("CARGO_BIN_EXE_deskmage"))
         .args(args)
-        // Never a model installed on this machine.
+        // Never a model installed on this machine, nor a mirror it uses.
         .env("DESKMAGE_MODELS", NO_MODELS)
+        .env_remove("HF_ENDPOINT")
         .envs(env.iter().map(|(k, v)| (*k, *v)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -327,6 +328,32 @@ fn models_lists_the_catalog_and_downloads_nothing_without_a_yes() {
     ] {
         assert!(err.contains(want), "{want}: {err}");
     }
+    // Where Hugging Face's own tools go, if they are told of a mirror.
+    let from = |mirror: &str, args: &[&str]| {
+        let env = [env[0], ("HF_ENDPOINT", Path::new(mirror))];
+        deskmage_env(args, "", &env)
+    };
+    let out = from("https://hf-mirror.com/", &["models", "pull"]);
+    assert!(!out.status.success(), "{}", both(&out));
+    let err = text(&out.stderr);
+    for want in [
+        "3.35 GB from https://hf-mirror.com/google/",
+        "hf-mirror.com is the mirror of Hugging Face that HF_ENDPOINT names",
+        "deskmage-e2b.gguf, 48.3 MB from https://github.com/SiluPanda/deskmage/releases/tag/",
+        "--yes",
+    ] {
+        assert!(err.contains(want), "{want}: {err}");
+    }
+    // One that is not safe is refused, but only where something is downloaded.
+    let out = from("http://hf-mirror.com", &["models", "pull", "--yes"]);
+    assert!(!out.status.success(), "{}", both(&out));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("HF_ENDPOINT: ") && err.contains("must be https"),
+        "{err}"
+    );
+    let out = from("http://hf-mirror.com", &["models"]);
+    assert!(out.status.success(), "{}", both(&out));
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     let out = run(&["models", "pull", "gpt-5"]);
     let err = text(&out.stderr);

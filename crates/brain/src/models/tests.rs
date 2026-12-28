@@ -449,20 +449,24 @@ async fn what_was_added_to_a_model_comes_from_where_it_was_published() {
         ..files[1]
     };
     m.files = Box::leak(files.into_boxed_slice());
-    let mut server = MockHttp::start().await;
+    // The model from a mirror of Hugging Face, and the rest from GitHub.
+    let (mut hub, mut github) = (MockHttp::start().await, MockHttp::start().await);
     let store = Arc::new(
-        ModelStore::with_source(dir.path(), &server.url(""))
+        ModelStore::with_source(dir.path(), &github.url(""))
+            .and_then(|s| s.with_mirror(&hub.url("/hf/")))
             .unwrap()
             .with_headroom(0),
     );
     let st = store.clone();
     let pull = tokio::spawn(async move { st.pull(&m, &mut |_| {}).await });
-    for (path, data) in [
+    for (server, path, data) in [
         (
-            format!("/acme/test-GGUF/resolve/{REV}/sub/model.gguf"),
+            &mut hub,
+            format!("/hf/acme/test-GGUF/resolve/{REV}/sub/model.gguf"),
             &b"weights"[..],
         ),
         (
+            &mut github,
             "/acme/desk/releases/download/model-1/added.gguf".into(),
             b"more",
         ),
@@ -477,6 +481,25 @@ async fn what_was_added_to_a_model_comes_from_where_it_was_published() {
     // Side by side, however far apart they were.
     let paths = store.ready(&m).unwrap();
     assert_eq!(paths[0].parent(), paths[1].parent());
+}
+
+#[tokio::test]
+async fn a_host_that_cannot_be_reached_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = test_model(&[("model.gguf", b"weights")]);
+    // A port that nobody listens on any more.
+    let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = format!("http://{}", gone.local_addr().unwrap());
+    drop(gone);
+    let store = ModelStore::with_source(dir.path(), &at)
+        .unwrap()
+        .with_headroom(0);
+    let e = store.pull(&m, &mut |_| {}).await.unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "downloading model.gguf: 127.0.0.1 cannot be reached"
+    );
+    assert!(parts_left(dir.path()).is_empty());
 }
 
 #[tokio::test]
@@ -607,6 +630,23 @@ async fn a_pull_needs_the_disk_space_first_and_a_safe_source() {
         );
     }
     assert!(ModelStore::with_source(dir.path(), "https://huggingface.co").is_ok());
+}
+
+#[test]
+fn a_mirror_is_named_and_as_safe_as_the_real_one() {
+    let mirror = |at: &str| {
+        let store = ModelStore::new("models").with_mirror(at)?;
+        Ok::<_, StoreError>(store.mirror().map(str::to_string))
+    };
+    assert_eq!(ModelStore::new("models").mirror(), None);
+    assert_eq!(mirror("https://huggingface.co/").unwrap(), None);
+    assert_eq!(
+        mirror("https://hf-mirror.com").unwrap().as_deref(),
+        Some("hf-mirror.com")
+    );
+    for bad in ["http://hf-mirror.com", "hf-mirror.com", ""] {
+        assert!(matches!(mirror(bad), Err(StoreError::Config(_))), "{bad}");
+    }
 }
 
 #[test]

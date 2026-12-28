@@ -18,7 +18,9 @@ use deskmage_brain::models::catalog::{
     self, CATALOG, CatalogFile, CatalogModel, FileRole, Job, Runtime,
 };
 use deskmage_brain::models::runtime::{self, Build};
-use deskmage_brain::models::store::{FileState, ModelStore, Progress, PullReport, bytes};
+use deskmage_brain::models::store::{
+    FileState, ModelStore, Progress, PullReport, StoreError, bytes,
+};
 use deskmage_brain::models::{ModelServer, ServerSpec, find_program};
 use deskmage_brain::planner::local::{CONTEXT, LocalPlanner};
 use deskmage_core::ground::Grounder;
@@ -27,12 +29,25 @@ use tokio_util::sync::CancellationToken;
 
 use crate::bar::Getter;
 
+/// Names a mirror of Hugging Face, for Hugging Face's own tools and here.
+const MIRROR: &str = "HF_ENDPOINT";
+
 /// The store in the default folder (`$DESKMAGE_MODELS`, or the user's
 /// Application Support).
 pub fn store() -> Result<ModelStore, String> {
     ModelStore::default_dir()
         .map(ModelStore::new)
         .ok_or_else(|| "HOME is not set: no folder for models".into())
+}
+
+/// `store`, to download from: from the mirror that `$HF_ENDPOINT` names, if
+/// it names one.
+pub fn mirrored(store: ModelStore) -> Result<ModelStore, String> {
+    let named = std::env::var(MIRROR).unwrap_or_default();
+    match named.trim() {
+        "" => Ok(store),
+        at => store.with_mirror(at).map_err(|e| format!("{MIRROR}: {e}")),
+    }
 }
 
 fn model(id: &str) -> Result<&'static CatalogModel, String> {
@@ -174,8 +189,11 @@ pub fn pull(store: &ModelStore, id: Option<&str>, yes: bool) -> Result<String, S
     let free = store.free_space().map_err(|e| e.to_string())?;
     eprintln!("{}: {}", m.id, m.summary);
     if !here {
-        for line in sources(m, &wanted) {
+        for line in sources(store, m, &wanted) {
             eprintln!("  {line}");
+        }
+        if let Some(host) = store.mirror() {
+            eprintln!("  ({host} is the mirror of Hugging Face that {MIRROR} names)");
         }
     }
     if let Some(b) = build {
@@ -220,7 +238,10 @@ pub fn pull(store: &ModelStore, id: Option<&str>, yes: bool) -> Result<String, S
         }
         shown = (p.file.to_string(), pct);
     };
-    let report = waiting(fetch(store, m, build, &mut progress))?;
+    let report = waiting(async {
+        let got = fetch(store, m, build, &mut progress).await;
+        got.map_err(|e| with_a_way(&e))
+    })?;
     let mut out = String::new();
     if let Some(b) = build {
         out.push_str(&format!(
@@ -260,15 +281,24 @@ async fn fetch(
     m: &CatalogModel,
     build: Option<&Build>,
     progress: &mut (dyn FnMut(Progress<'_>) + Send),
-) -> Result<PullReport, String> {
+) -> Result<PullReport, StoreError> {
     // The small one first: what cannot be had ends it before gigabytes are.
     if let Some(b) = build {
-        store
-            .pull_runtime(b, progress)
-            .await
-            .map_err(|e| e.to_string())?;
+        store.pull_runtime(b, progress).await?;
     }
-    store.pull(m, progress).await.map_err(|e| e.to_string())
+    store.pull(m, progress).await
+}
+
+/// `e`, and what helps where a network blocks the host.
+fn with_a_way(e: &StoreError) -> String {
+    let StoreError::Unreached { host, .. } = e else {
+        return e.to_string();
+    };
+    let mirror = match host == "huggingface.co" || host.ends_with(".hf.co") {
+        true => format!("{MIRROR} to a mirror of it, or "),
+        false => String::new(),
+    };
+    format!("{e}. If your network blocks it, set {mirror}HTTPS_PROXY to a proxy")
 }
 
 /// What comes of `work`, on this thread.
@@ -293,7 +323,7 @@ impl PlanningModel {
     /// The one that is installed (what runs it may be missing), else the
     /// first of the catalog.
     pub fn new(llama_server: Option<PathBuf>) -> Option<Self> {
-        let store = store().ok()?;
+        let store = mirrored(store().ok()?).ok()?;
         let model = installed_planner(&store).or_else(|| catalog::for_job(Job::Plan).next())?;
         Some(PlanningModel {
             store,
@@ -311,6 +341,13 @@ impl Getter for PlanningModel {
     fn left(&self) -> Option<String> {
         let left = self.store.left(self.model) + self.build().map_or(0, |b| b.size);
         (left > 0).then(|| bytes(left))
+    }
+
+    fn source(&self) -> String {
+        format!(
+            "{} and GitHub",
+            self.store.mirror().unwrap_or("Hugging Face")
+        )
     }
 
     fn get(
@@ -342,7 +379,9 @@ impl Getter for PlanningModel {
             tokio::select! {
                 biased;
                 () = stop.cancelled() => Err("it was stopped".into()),
-                r = fetch(&self.store, self.model, build, &mut progress) => r.map(|_| ()),
+                r = fetch(&self.store, self.model, build, &mut progress) => {
+                    r.map(|_| ()).map_err(|e| e.to_string())
+                }
             }
         })
     }
@@ -351,7 +390,7 @@ impl Getter for PlanningModel {
 /// What of `m` is to come from where: a line for its repository, and one
 /// for each file that is published elsewhere. All of it, if every file is
 /// here and one of them is not what it should be.
-fn sources(m: &CatalogModel, wanted: &[&CatalogFile]) -> Vec<String> {
+fn sources(store: &ModelStore, m: &CatalogModel, wanted: &[&CatalogFile]) -> Vec<String> {
     let all: Vec<&CatalogFile> = m.files.iter().collect();
     let files = if wanted.is_empty() { &all } else { wanted };
     let (elsewhere, own): (Vec<&CatalogFile>, Vec<&CatalogFile>) =
@@ -365,7 +404,7 @@ fn sources(m: &CatalogModel, wanted: &[&CatalogFile]) -> Vec<String> {
                 n => format!("{n} files"),
             },
             bytes(own.iter().map(|f| f.size).sum()),
-            m.page(),
+            store.page(m),
             m.license,
             &m.revision[..12],
         ));
@@ -679,6 +718,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_host_out_of_reach_comes_with_what_may_help() {
+        let told = |host: &str, kept| {
+            with_a_way(&StoreError::Unreached {
+                file: "a.gguf".into(),
+                host: host.into(),
+                kept,
+            })
+        };
+        assert_eq!(
+            told("huggingface.co", 0),
+            "downloading a.gguf: huggingface.co cannot be reached. If your network blocks it, \
+             set HF_ENDPOINT to a mirror of it, or HTTPS_PROXY to a proxy"
+        );
+        assert!(told("us.aws.cdn.hf.co", 5_000).contains("; 5 KB of it is kept"));
+        assert!(told("us.aws.cdn.hf.co", 5_000).contains("HF_ENDPOINT"));
+        let github = told("github.com", 0);
+        assert!(github.contains("HTTPS_PROXY") && !github.contains("HF_ENDPOINT"));
+    }
+
     /// `m.get`, beside the test. What it tells goes in `told`.
     fn begin(
         m: &Arc<PlanningModel>,
@@ -701,6 +760,8 @@ mod tests {
             &[("big.gguf", &big), ("small.gguf", &small)],
         ));
         assert_eq!(m.left().as_deref(), Some("40 KB"));
+        // It says where from: not Hugging Face, here.
+        assert_eq!(m.source(), "127.0.0.1 and GitHub");
 
         // Stopped when a third of the big file is here: no answer is waited
         // for, and what there is is kept.

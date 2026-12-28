@@ -287,6 +287,11 @@ deskmage daemon --grounder deixis-0.8b
   file is checked against the size and SHA-256 pinned in the catalog, and nothing is kept
   that does not match. A download that breaks goes on where it stopped. Files go to
   `~/Library/Application Support/Deskmage/models` (`$DESKMAGE_MODELS` overrides it).
+- **From a mirror, if you need one.** Where Hugging Face is blocked, name a mirror of it in
+  `HF_ENDPOINT`, as for Hugging Face's own tools:
+  `HF_ENDPOINT=https://hf-mirror.com deskmage models pull`. Its files are checked the same way.
+  Our add-on and llama.cpp still come from GitHub. All of it goes through the proxy that
+  `HTTPS_PROXY` names, or on a Mac and on Windows through the system's.
 - **With what runs it.** On a Mac with Apple silicon, on Linux and on Windows, the first
   model brings llama.cpp's own build of `llama-server` (18 to 31 MB), pinned the same way
   and kept in the models' folder. If you have `llama-server` already, that one is used. On
@@ -340,7 +345,7 @@ deskmage decide ask "Is this the sign-in page?" \
 account and no telemetry, and Deskmage does not check for updates. It goes online only for what
 you choose:
 
-- **Downloading a model** gets files from huggingface.co and github.com.
+- **Downloading a model** gets files from huggingface.co, or the mirror you named, and github.com.
 - **A cloud model** gets your request, the names and texts in the window in front, and a picture
   of the screen, again after each step. What is in a password field is left out of the text, and
   the field is black in the picture.

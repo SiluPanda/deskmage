@@ -59,6 +59,8 @@ type Find = dyn Fn() -> Result<Arc<dyn Planner>, String> + Send + Sync;
 pub trait Getter: Send + Sync {
     /// How much is still to come, in words ("3.40 GB"). `None`: nothing.
     fn left(&self) -> Option<String>;
+    /// Where it comes from, in words ("Hugging Face and GitHub").
+    fn source(&self) -> String;
     /// Download it, until it is here or `stop` is cancelled. `told` hears
     /// how far it is ("12% of 3.40 GB"). Blocking.
     fn get(
@@ -592,10 +594,11 @@ impl Bar {
                 *lock(&self.waiting) = Some(typed.request.clone());
                 return;
             }
-            if let Some(size) = self.planning.getter.as_ref().and_then(|g| g.left()) {
+            let offer = self.planning.getter.as_ref();
+            if let Some((size, source)) = offer.and_then(|g| Some((g.left()?, g.source()))) {
                 let question = format!(
-                    "That needs a model on this computer: {size}, downloaded once from Hugging \
-                     Face and GitHub. Get it?"
+                    "That needs a model on this computer: {size}, downloaded once from {source}. \
+                     Get it?"
                 );
                 return self.ask(typed.request.clone(), &question, Asker::Offer);
             }
@@ -916,6 +919,10 @@ mod tests {
     impl Getter for Parcel {
         fn left(&self) -> Option<String> {
             (!self.was(|p| &p.here)).then(|| "3.40 GB".into())
+        }
+
+        fn source(&self) -> String {
+            "Hugging Face and GitHub".into()
         }
 
         fn get(

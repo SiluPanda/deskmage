@@ -1001,7 +1001,9 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             let store = models::store()?;
             let out = match cmd.unwrap_or(ModelsCmd::List) {
                 ModelsCmd::List => Ok(models::list(&store)),
-                ModelsCmd::Pull { model, yes } => models::pull(&store, model.as_deref(), yes),
+                ModelsCmd::Pull { model, yes } => {
+                    models::pull(&models::mirrored(store)?, model.as_deref(), yes)
+                }
                 ModelsCmd::Verify { model } => models::verify(&store, model.as_deref()),
                 ModelsCmd::Remove { model } => models::remove(&store, &model),
                 ModelsCmd::Dir => Ok(format!("{}\n", store.dir().display())),
