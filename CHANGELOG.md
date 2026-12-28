@@ -35,6 +35,13 @@ All notable changes to `deskmage` are documented in this file.
 - While Deskmage works, the pill takes no click at all: what you click there
   goes to the window beneath.
 
+### Fixed
+
+- **On Linux, the approval card for a menu's command points at the file again,**
+  and comes 2.4 seconds sooner. Deskmage closes the menu before it asks. In
+  GNOME's newer apps it did not notice that the menu was gone: it pressed
+  Escape twice more, and the card pointed at the empty place.
+
 ## [0.2.1] — 2026-12-27
 
 **If you use 0.2.0, please update.** A model could save a longer document without most of its text,

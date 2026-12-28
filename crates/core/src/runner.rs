@@ -624,6 +624,14 @@ impl Resolved {
         })
     }
 
+    /// Is a menu's item, read again as `now`, still shown as it was found?
+    /// GTK 4 keeps the items of a closed menu, and says where they were. But
+    /// they have no place on the screen any more.
+    fn still_shown(&self, now: &LiveElement) -> bool {
+        let had_a_place = self.live.as_ref().is_some_and(|l| l.placed);
+        Some(live_identity(self.source, now)) == self.identity() && (now.placed || !had_a_place)
+    }
+
     fn identity(&self) -> Option<TargetIdentity> {
         self.live.as_ref().map(|l| {
             TargetIdentity::new(self.source, l.identity, l.role.as_str(), &l.label, &l.frame)
@@ -3122,10 +3130,9 @@ impl Engine {
                     }));
                 };
                 let now = backend.read_live(live.handle).await.ok();
-                let there = |n: &LiveElement| Some(live_identity(t.source, n)) == t.identity();
                 match (now, &opener) {
                     // Its menu was closed: for the card, or by the click.
-                    (n, Some(o)) if !n.as_ref().is_some_and(there) => {
+                    (n, Some(o)) if !n.as_ref().is_some_and(|n| t.still_shown(n)) => {
                         let again = self.reopen(run, index, action, o, t).await?;
                         let Some(live) = again.live.as_ref() else {
                             return changed();
@@ -3272,7 +3279,7 @@ impl Engine {
             let deadline = Instant::now() + CLOSES_WITHIN;
             loop {
                 let there = b.read_live(h).await.ok();
-                if there.is_none_or(|l| Some(live_identity(t.source, &l)) != t.identity()) {
+                if !there.is_some_and(|l| t.still_shown(&l)) {
                     return true;
                 }
                 if !self.screen_changes(run, &mut rx, deadline).await {
@@ -9726,6 +9733,8 @@ mod page_backend_tests {
         escapes: Mutex<usize>,
         /// Nobody knows where the menu is on the screen.
         placeless: AtomicBool,
+        /// A closed menu's item can still be read, as in GTK 4: where it was.
+        keeps: AtomicBool,
         /// What a double click on the file brings to the front, so long after
         /// it. And when that was.
         opens: Mutex<Option<(Duration, AppContext)>>,
@@ -9754,6 +9763,7 @@ mod page_backend_tests {
                 input: Arc::default(),
                 escapes: Mutex::default(),
                 placeless: AtomicBool::default(),
+                keeps: AtomicBool::default(),
                 opens: Mutex::default(),
                 opened: Mutex::default(),
             })
@@ -9841,8 +9851,15 @@ mod page_backend_tests {
             Box::pin(async move { Ok(vec![window]) })
         }
         fn read_live(&self, h: NativeHandle) -> PlatformFuture<'_, LiveElement> {
-            let found = self.elements().into_iter().find(|e| e.handle == h);
-            let placeless = self.placeless.load(Ordering::SeqCst);
+            let mut found = self.elements().into_iter().find(|e| e.handle == h);
+            let closed = found.is_none() && self.keeps.load(Ordering::SeqCst);
+            if closed && h.0 >= 100 {
+                let name = self.items[usize::from(h.0 > 100)];
+                let mut item = el(h.0, Role::MenuItem, name, Some(0));
+                item.frame = ITEM;
+                found = Some(item);
+            }
+            let placeless = closed || self.placeless.load(Ordering::SeqCst);
             let live = found.map(|e| LiveElement {
                 placed: !placeless || e.role != Role::MenuItem,
                 role: e.role,
@@ -9962,10 +9979,12 @@ mod page_backend_tests {
             ),
             (None, "More", "More", ""),
         ];
-        let placed = [false, true].into_iter();
-        for (placeless, (first, then, of, about)) in placed.flat_map(|p| cases.map(|c| (p, c))) {
+        let kinds = [(false, false), (true, false), (false, true)].into_iter();
+        for (kind, (first, then, of, about)) in kinds.flat_map(|k| cases.map(|c| (k, c))) {
             let desk = Folder::new(TRASH);
+            let (placeless, keeps) = kind;
             desk.placeless.store(placeless, Ordering::SeqCst);
+            desk.keeps.store(keeps, Ordering::SeqCst);
             let gate = Arc::new(ScriptedGate::new([Scripted::Approve]));
             let e = desk.engine(gate.clone());
             let opens = |what: &str| match what {
@@ -9987,8 +10006,10 @@ mod page_backend_tests {
             assert_eq!(asked.len(), 1);
             let summary = format!("Click menu item “Move to Trash”{about} in Files");
             assert_eq!(asked[0].summary, summary);
-            // The menu was gone, so the card points at what it is about.
+            // The menu was gone, so the card points at what it is about. And
+            // it was closed once: another Escape is for what is under it.
             assert_ne!(asked[0].target_rect, Some(ITEM));
+            assert_eq!(*desk.escapes.lock().unwrap(), 1, "{kind:?}");
             // One yes, one press: the next asks again.
             desk.show_menu("the file");
             let status = all_of(&e, vec![press("Move to Trash")]).await;
