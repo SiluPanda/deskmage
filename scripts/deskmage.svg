@@ -1,12 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
   <title>Deskmage</title>
-  <!-- A labyrinth in the shape of a mouse pointer. The gold line is the only way in. -->
-  <rect x="8" y="8" width="240" height="240" rx="54" fill="#121317"/>
-  <g fill="#ECE8DD">
+  <!-- A labyrinth in the shape of a mouse pointer. The blue line is the only way in. -->
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="#0B1020"/>
+  <g fill="#E8EDF6">
     <path d="M54 16H82L164 98L181 81L165 65L182 48L240 106V140L198 98L181 115L240 174V200H154V176H208L56 24V232L112 176H118V204L82 240H54L32 218V38Z"/>
     <path d="M116 16H150L162 28L145 45Z"/>
     <path d="M184 16H209L240 47V72Z"/>
     <path d="M116 240L132 224H228L212 240Z"/>
   </g>
-  <path d="M80 77L157 154H142V206H240V218H130V154H107L80 181Z" fill="#F5B51E"/>
+  <path d="M80 77L157 154H142V206H240V218H130V154H107L80 181Z" fill="#2F6FED"/>
 </svg>
