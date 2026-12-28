@@ -19,10 +19,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use deskmage_core::geometry::{Point, Rect};
 use deskmage_core::platform::{PlatformError, PlatformResult};
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant};
 
 use crate::dbus::{call, from_zbus, next_message};
+use crate::kwin::{self, Kwin};
 
 pub const BUS: &str = "org.freedesktop.portal.Desktop";
 pub const PATH: &str = "/org/freedesktop/portal/desktop";
@@ -359,6 +361,28 @@ impl Stream {
     }
 }
 
+/// A screen of a desktop that lets the pointer move without sharing it.
+fn unshared(screen: Rect) -> Stream {
+    Stream {
+        node: 0,
+        x: screen.x as i32,
+        y: screen.y as i32,
+        w: screen.w as i32,
+        h: screen.h as i32,
+    }
+}
+
+/// Can KDE's pointer go to `to`?
+fn on_a_screen(now: &kwin::Pointer, to: Point) -> PlatformResult<()> {
+    match now.screens().any(|s| s.contains(to)) {
+        true => Ok(()),
+        false => Err(PlatformError::Unsupported(format!(
+            "({}, {}) is on none of the screens",
+            to.x, to.y
+        ))),
+    }
+}
+
 /// `streams` (`a(ua{sv})`) from a Start response.
 pub fn streams(r: &Results) -> Vec<Stream> {
     let Some(v) = r.get("streams") else {
@@ -443,6 +467,9 @@ pub struct RemoteSession {
     pub streams: Vec<Stream>,
     /// GNOME's screens when the streams were given.
     screens: Option<Vec<Screen>>,
+    /// KDE's KWin, which tells where the pointer is. `streams` are its
+    /// screens then: nothing on them is shared.
+    kwin: Option<Kwin>,
     pointer: Mutex<Pointer>,
     /// Starts the next session without a dialog, once.
     pub restore: Option<String>,
@@ -492,15 +519,24 @@ impl RemoteSession {
             (&session, o)
         })
         .await?;
-        // Monitors, for absolute pointer positions. A desktop without
-        // screen casting still allows keys and relative motion.
-        let _ = request(conn, SCREEN_CAST, "SelectSources", |t| {
-            let mut o = options(t);
-            o.insert("types", Variant::from(MONITOR));
-            o.insert("multiple", Variant::from(true));
-            (&session, o)
-        })
-        .await;
+        // KDE's needs no screen for the pointer, so it is not asked for one.
+        let on_kde = async {
+            let kwin = Kwin::find(conn).await?;
+            let pointer = kwin.pointer().await?;
+            Ok::<_, PlatformError>((kwin, pointer))
+        };
+        let on_kde = on_kde.await.ok();
+        if on_kde.is_none() {
+            // Monitors, for absolute pointer positions. A desktop without
+            // screen casting still allows keys and relative motion.
+            let _ = request(conn, SCREEN_CAST, "SelectSources", |t| {
+                let mut o = options(t);
+                o.insert("types", Variant::from(MONITOR));
+                o.insert("multiple", Variant::from(true));
+                (&session, o)
+            })
+            .await;
+        }
         let start = request(conn, REMOTE_DESKTOP, "Start", |t| {
             (&session, "", options(t))
         });
@@ -513,11 +549,13 @@ impl RemoteSession {
                     .into(),
             ));
         }
+        let (kwin, pointer) = on_kde.unzip();
         Ok(RemoteSession {
             conn: conn.clone(),
             session,
             devices,
-            streams: streams(&r),
+            streams: pointer.map_or_else(|| streams(&r), |p| p.screens().map(unshared).collect()),
+            kwin,
             screens: screens(conn).await?,
             pointer: Mutex::default(),
             restore: get(&r, "restore_token"),
@@ -564,7 +602,38 @@ impl RemoteSession {
     /// Can the pointer go to a desktop position?
     pub async fn reaches(&self, x: f64, y: f64) -> PlatformResult<()> {
         self.permits_pointer()?;
+        if let Some(kwin) = &self.kwin {
+            return on_a_screen(&kwin.pointer().await?, Point::new(x, y));
+        }
         self.scale_of(self.stream_at(x, y)?).await.map(drop)
+    }
+
+    /// Where the pointer is, if the desktop tells.
+    pub async fn pointer_at(&self) -> PlatformResult<Option<Point>> {
+        match &self.kwin {
+            Some(kwin) => Ok(Some(kwin.pointer().await?.at())),
+            None => Ok(None),
+        }
+    }
+
+    /// Put the pointer at a position of KDE's desktop: by the way from where
+    /// it is, until it is there. The user may move it at the same time.
+    async fn push_to(&self, kwin: &Kwin, to: Point) -> PlatformResult<()> {
+        const TRIES: usize = 4;
+        for _ in 0..TRIES {
+            let now = kwin.pointer().await?;
+            on_a_screen(&now, to)?;
+            let (dx, dy) = (to.x - now.at().x, to.y - now.at().y);
+            // KWin tells it to the pixel.
+            if dx.abs() <= 1.0 && dy.abs() <= 1.0 {
+                return Ok(());
+            }
+            let body = (&self.session, Self::no_options(), dx, dy);
+            self.notify("NotifyPointerMotion", &body).await?;
+        }
+        Err(PlatformError::Backend(
+            "the pointer does not stay where deskmage puts it: something else moves it".into(),
+        ))
     }
 
     /// The shared screen that has a desktop position.
@@ -619,6 +688,9 @@ impl RemoteSession {
     /// be a drag.
     pub async fn move_to(&self, x: f64, y: f64) -> PlatformResult<()> {
         self.permits_pointer()?;
+        if let Some(kwin) = &self.kwin {
+            return self.push_to(kwin, Point::new(x, y)).await;
+        }
         let s = self.stream_at(x, y)?;
         let scale = self.scale_of(s).await?;
         let (left, top) = (f64::from(s.x), f64::from(s.y));
@@ -673,9 +745,10 @@ impl RemoteSession {
         const VERTICAL: u32 = 0;
         const HORIZONTAL: u32 = 1;
         self.permits_pointer()?;
+        let click = self.kwin.as_ref().map_or(1, |k| k.wheel_click);
         for (axis, clicks) in [(VERTICAL, dy), (HORIZONTAL, dx)] {
             if clicks != 0 {
-                let body = (&self.session, Self::no_options(), axis, clicks);
+                let body = (&self.session, Self::no_options(), axis, clicks * click);
                 self.notify("NotifyPointerAxisDiscrete", &body).await?;
             }
         }

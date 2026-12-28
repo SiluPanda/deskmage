@@ -147,7 +147,8 @@ fn backend_on(
     scope: Option<i32>,
     windows: Option<Arc<dyn Windows>>,
 ) -> (LinuxAccessibility, Connection) {
-    let shell = desktop.lock().unwrap().wayland;
+    // Without KWin it is GNOME's.
+    let shell = desktop.lock().unwrap().wayland && windows.is_none();
     let shell = shell.then(|| Shell::raising(true));
     let bus = BusThread::start("test-atspi").unwrap();
     let d = desktop.clone();
@@ -1171,6 +1172,8 @@ struct Screen {
     message: Option<Rect>,
     /// How much larger than usual the apps draw, if they do.
     scale: f64,
+    /// It is KDE's Wayland: the apps do not know where their windows are.
+    wayland: bool,
     raised: Mutex<Vec<u32>>,
     /// What bringing a window to the front does to its app.
     on_raise: Option<Box<dyn Fn(u32) + Send + Sync>>,
@@ -1203,6 +1206,10 @@ impl Screen {
 }
 
 impl Windows for Screen {
+    fn apps_know(&self) -> bool {
+        !self.wayland
+    }
+
     fn list(&self) -> PlatformResult<Vec<Window>> {
         Ok(self.windows.lock().unwrap().clone())
     }
@@ -1601,6 +1608,58 @@ async fn an_open_menu_of_qt_is_read_with_the_window_it_belongs_to() {
     states(&mut desk.lock().unwrap());
     assert!(press().await);
     assert_eq!(labels().await, without);
+}
+
+/// On KDE's Wayland, apps count from the corner of their window, and in a menu
+/// from that of the menu. KWin knows where these are.
+#[tokio::test]
+async fn on_kdes_wayland_a_window_and_its_menu_are_where_kwin_has_them() {
+    let menu = Node::new(role::POPUP_MENU, "").at(0, 0, 150, 60);
+    let trash = Node::new(role::MENU_ITEM, "Move to Trash").at(1, 1, 148, 28);
+    let name = Node::new(role::TEXT, "Name").at(10, 220, 96, 24);
+    let more = vec![
+        (3, 1, menu),
+        (4, 3, trash.actions(&["Press"])),
+        (6, 1, name.text("abc").state(state::EDITABLE)),
+    ];
+    let (desk, screen) = dolphin(more, 3, Some(Rect::new(180.0, 150.0, 150.0, 60.0)));
+    {
+        let mut d = desk.lock().unwrap();
+        d.wayland = true;
+        d.node(EDITOR, &p(1)).extents = (0, 0, 600, 400);
+        d.node(EDITOR, &p(2)).extents = (10, 20, 100, 80);
+    }
+    let mut screen = Arc::into_inner(screen).unwrap();
+    screen.wayland = true;
+    let screen = Arc::new(screen);
+    let (ax, _server) = backend_on(&desk, None, Some(screen.clone()));
+    let frame = async |label: &str| {
+        let s = ax.snapshot(&visible()).await.unwrap().remove(0);
+        find(&s, label).frame
+    };
+    // Dolphin's window is at (60, 40).
+    let row = Rect::new(70.0, 60.0, 100.0, 80.0);
+    assert_eq!(frame("Old notes.txt").await, row);
+    let hits = async |x, y| hit(&ax, x, y).await;
+    let there = |label: &str| Ok(Some(label.to_string()));
+    assert_eq!(hits(90.0, 80.0).await, there("Old notes.txt"));
+    assert_eq!(hits(80.0, 270.0).await, there("Name"));
+    assert!(hits(200.0, 160.0).await.is_err(), "nobody told of the menu");
+    tells(&ax, 3, "showing", 1).await;
+    let item = Rect::new(181.0, 151.0, 148.0, 28.0);
+    assert_eq!(frame("Move to Trash").await, item);
+    assert_eq!(hits(200.0, 160.0).await, there("Move to Trash"));
+    let s = ax.snapshot(&visible()).await.unwrap().remove(0);
+    let trash = find(&s, "Move to Trash").handle;
+    assert_eq!(ax.read_live(trash).await.unwrap().frame, item);
+    assert!(!ax.offers(trash, &ElementOp::Press).await.unwrap());
+    // KWin tells of a move at once.
+    for w in screen.windows.lock().unwrap().iter_mut() {
+        w.frame = Rect::new(w.frame.x + 100.0, w.frame.y, w.frame.w, w.frame.h);
+    }
+    let moved = Rect::new(281.0, 151.0, 148.0, 28.0);
+    assert_eq!(ax.read_live(trash).await.unwrap().frame, moved);
+    assert_eq!(hits(200.0, 80.0).await, there("Old notes.txt"));
 }
 
 /// Dolphin has the field for a new name in no list. It says that this has the

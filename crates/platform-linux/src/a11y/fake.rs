@@ -347,7 +347,8 @@ impl Desktop {
     /// Whether the app on `bus` has to be asked for positions in its
     /// windows. The others take their window for the screen on Wayland.
     fn in_windows(&self, bus: &str) -> bool {
-        self.gtk4.iter().any(|b| b == bus)
+        let its = |apps: &[String]| apps.iter().any(|b| b == bus);
+        its(&self.gtk4) || self.wayland && its(&self.qt)
     }
 
     /// What Chromium says is at a point in `from`. In a page it answers with

@@ -601,6 +601,7 @@ dependencies = [
  "mio",
  "png",
  "serde",
+ "serde_json",
  "tokio",
  "x11rb",
  "x11rb-protocol",

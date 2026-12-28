@@ -1,10 +1,11 @@
 //! Where the controls of an app are on the screen, if it only says where
 //! they are in its window: GTK 4 anywhere, and every app on Wayland.
 //!
-//! Where the window is, the X server knows ([`crate::windows`]), or GNOME's
-//! shell ([`super::shell`]). A popup of GTK 4 (a menu, a popover) is drawn as
-//! a window of its own, while its app gives positions in it as if it lay
-//! over the control that opened it.
+//! Where the window is, the X server knows ([`crate::windows`]), or on Wayland
+//! KDE's KWin ([`crate::kwin`]) or GNOME's shell ([`super::shell`]). A popup
+//! of GTK 4 (a menu, a popover) or of Qt is drawn as a window of its own. An
+//! app of GTK 4 gives positions in it as if it lay over the control that
+//! opened it, and one of Qt from the corner of the popup.
 //!
 //! GTK 4 has no position of a control ready: it adds up how far each thing
 //! is inside of what it is in. That goes wrong at the pages of a stack
@@ -105,9 +106,11 @@ pub async fn offs(conn: &Connection, up: &[ObjRef]) -> Vec<Point> {
     offs
 }
 
-/// Whether `obj`, in a GTK 4 app, says that it is a popup.
+/// Whether `obj` says that it is a popup: by its layer in a GTK 4 app, and by
+/// its role in one of Qt.
 pub async fn is_popup(conn: &Connection, obj: &ObjRef) -> bool {
-    call::<_, u32>(conn, &obj.bus, &obj.path, COMPONENT, "GetLayer", &()).await == Ok(LAYER_POPUP)
+    let layer = call::<_, u32>(conn, &obj.bus, &obj.path, COMPONENT, "GetLayer", &());
+    layer.await == Ok(LAYER_POPUP) || is(conn, obj, role::POPUP_MENU).await
 }
 
 /// Which of `nodes` are popups with a window of their own: those that say

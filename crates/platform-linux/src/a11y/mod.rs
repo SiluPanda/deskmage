@@ -62,6 +62,7 @@ use tokio::task::JoinSet;
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant};
 
 use crate::dbus::{BusThread, CALL_TIMEOUT, call, next_message, property};
+use crate::kwin::KwinWindows;
 use crate::session::{DisplayKind, Session};
 use crate::windows::{self, Place, Window, Windows, X11Windows, fits};
 use layout::{Above, Seen};
@@ -1941,6 +1942,9 @@ struct Inner {
     windows: Option<Arc<dyn Windows>>,
     /// On Wayland, where only GNOME's shell says something of it.
     shell: Option<Shell>,
+    /// Apps tell where things are in their window, and not on the screen: on
+    /// Wayland.
+    in_window: bool,
     /// Everything in the last snapshot has its place on the screen.
     all_placed: AtomicBool,
     /// What each app (by its bus name) last was found to count in, on X11,
@@ -2362,7 +2366,7 @@ impl Inner {
     /// How an app's windows are read, whatever it is made with.
     fn reads_any(&self) -> Reads {
         Reads {
-            in_window: self.shell.is_some(),
+            in_window: self.in_window,
             ..Reads::default()
         }
     }
@@ -2375,7 +2379,7 @@ impl Inner {
             gtk3: a.gtk3,
             chromium: a.chromium,
             gecko: a.gecko,
-            in_window: gtk4 || self.shell.is_some(),
+            in_window: gtk4 || self.in_window,
             files: a.name == "org.gnome.Nautilus",
         })
     }
@@ -2494,7 +2498,7 @@ impl Inner {
             false => vec![false; nodes.len()],
         };
         let mut open = Vec::new();
-        let places = if a.gtk4 == Some(true) || self.shell.is_some() {
+        let places = if a.gtk4 == Some(true) || self.in_window {
             let active = |i: &usize| window(i) && nodes[*i].info.states.has(state::ACTIVE);
             let front = (0..nodes.len()).find(active).map(|i| nodes[i].info.clone());
             let Some(seen) = self.seen(conn, a, front.as_ref()).await else {
@@ -2525,7 +2529,7 @@ impl Inner {
             places.into_iter().map(|(h, _)| (h, place)).collect()
         };
         // What is in one of these is drawn elsewhere than its app says.
-        let menus = match a.gtk3 && self.shell.is_some() {
+        let menus = match a.gtk3 && self.in_window {
             true => layout::in_open_menus(nodes),
             false => vec![None; nodes.len()],
         };
@@ -2569,10 +2573,10 @@ impl Inner {
     /// The place of a page of Chromium that counts `finer` times finer than
     /// its window, which is at `window`.
     fn place_of_page(&self, window: Option<Place>, finer: Option<f64>) -> Option<Place> {
-        match self.shell {
-            Some(_) => window.zip(finer).map(|(place, k)| place.finer(k)),
+        match self.in_window {
+            true => window.zip(finer).map(|(place, k)| place.finer(k)),
             // It counts in pixels, as X11 does.
-            None => Some(Place::in_units_of(1.0)),
+            false => Some(Place::in_units_of(1.0)),
         }
     }
 
@@ -2676,7 +2680,8 @@ impl Inner {
         }
         let seen = self.seen(conn, a, Some(&info)).await;
         let mut holder = window;
-        for (at, off) in within.iter().filter(|(at, _)| reads.gtk4 && at != window) {
+        let apart = reads.gtk4 || a.qt;
+        for (at, off) in within.iter().filter(|(at, _)| apart && at != window) {
             if layout::is_popup(conn, at).await {
                 let Ok(popup) = read_node(conn, at, reads).await else {
                     return (None, *off);
@@ -2972,15 +2977,17 @@ impl Inner {
         };
         let a = self.app(&conn, &window.bus).await;
         let mut popup = None;
+        let mut beside = None;
         match top {
             OnTop::Popup(w) => popup = Some(w.frame),
             OnTop::Beside(w) => {
                 let found = self.window_called(&conn, &a, window.app_root(), &w).await;
                 (window, info) = found.ok_or(PlatformError::Blind)?;
+                beside = Some(w);
             }
             OnTop::Front | OnTop::Another(_) => {}
         }
-        if a.gtk4()? {
+        if a.gtk4()? || self.in_window && popup.is_some() {
             let (nodes, placed) = self.walk_placed(&conn, &a, window).await?;
             let there = |i: &usize| nodes[*i].info.extents.is_some_and(|r| r.contains(at));
             // The app does not tell of all that pops up: not of a tooltip.
@@ -2989,12 +2996,25 @@ impl Inner {
             }
             return self.hit_among(&conn, &nodes, &placed, at).await;
         }
-        let unit = match self.windows {
-            Some(_) => self.unit(info.extents.as_slice()).await,
-            None => Some(1.0),
+        let place = if self.in_window {
+            let there = match beside {
+                Some(w) => Some(w),
+                None => self.active().await,
+            };
+            let at = |own| {
+                let w = there.as_ref()?;
+                Place::between(own, w.frame).or_else(|| Place::between(own, w.outer))
+            };
+            info.extents.and_then(at)
+        } else {
+            let unit = match self.windows {
+                Some(_) => self.unit(info.extents.as_slice()).await,
+                None => Some(1.0),
+            };
+            self.note_unit(&window.bus, unit);
+            unit.map(Place::in_units_of)
         };
-        self.note_unit(&window.bus, unit);
-        let place = Place::in_units_of(unit.ok_or(PlatformError::Blind)?);
+        let place = place.ok_or(PlatformError::Blind)?;
         let own = info.extents.map(|r| place.put(r));
         if let Some(popup) =
             popup.filter(|p| !a.chromium && !own.is_some_and(|r| r.approx_eq(p, 2.0)))
@@ -3142,7 +3162,7 @@ impl Inner {
         let (coords, max) = (reads.coords(), self.max_elements);
         let nothing = HashSet::new();
         // It is asked in pixels: those of the screen on X11.
-        let mut asked = self.shell.is_none().then_some(at);
+        let mut asked = (!self.in_window).then_some(at);
         if asked.is_none() {
             let own = place.own(at);
             let mut in_a_page = false;
@@ -3252,6 +3272,7 @@ impl Inner {
     ) -> PlatformResult<(Vec<Walked>, Placed)> {
         let reads = self.reads(a)?;
         let mut nodes = walk(conn, window, 64, self.max_elements, true, reads).await?;
+        self.add_unlisted(conn, a, &mut nodes).await;
         let placed = self.place(conn, a, &mut nodes).await;
         Ok((nodes, placed))
     }
@@ -3481,12 +3502,13 @@ impl LinuxAccessibility {
     /// connected to at first use.
     pub fn new() -> PlatformResult<Self> {
         let display = Session::current().display;
-        let windows = match display {
-            DisplayKind::X11 => X11Windows::new().ok(),
-            DisplayKind::Wayland | DisplayKind::None => None,
+        let windows: Option<Arc<dyn Windows>> = match display {
+            DisplayKind::X11 => X11Windows::new().ok().map(|w| Arc::new(w) as _),
+            DisplayKind::Wayland => KwinWindows::new().ok().map(|w| Arc::new(w) as _),
+            DisplayKind::None => None,
         };
-        let windows = windows.map(|w| Arc::new(w) as Arc<dyn Windows>);
-        let shell = (display == DisplayKind::Wayland).then(Shell::here);
+        let told = windows.is_some();
+        let shell = (display == DisplayKind::Wayland && !told).then(Shell::here);
         let bus = BusThread::start("deskmage-atspi")?;
         Ok(Self::with_bus(bus, None, windows, shell))
     }
@@ -3510,6 +3532,7 @@ impl LinuxAccessibility {
             inner: Arc::new(Inner {
                 conn: OnceCell::new_with(conn),
                 registered: OnceCell::new(),
+                in_window: shell.is_some() || windows.as_ref().is_some_and(|w| !w.apps_know()),
                 windows,
                 shell,
                 all_placed: AtomicBool::new(false),

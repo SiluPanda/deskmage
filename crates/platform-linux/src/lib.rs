@@ -5,7 +5,7 @@
 //!
 //! | trait | X11 | Wayland |
 //! |---|---|---|
-//! | `PlatformAccessibility` | AT-SPI2 ([`a11y`]) | AT-SPI2, with places from GNOME's shell |
+//! | `PlatformAccessibility` | AT-SPI2 ([`a11y`]) | AT-SPI2, with places from GNOME's shell or KDE's KWin |
 //! | `PlatformInput` | XTEST ([`input::X11Input`]) | RemoteDesktop portal ([`input::PortalInput`]) |
 //! | physical input (yield, Esc×2) | XInput2 raw events | `/dev/input` (the `input` group) |
 //! | `PlatformCapture` | XRender-scaled frames, `GetImage` screenshots ([`capture::X11Capture`]) | portal screenshots only ([`capture::PortalCapture`]) |
@@ -39,6 +39,8 @@ pub mod doctor;
 #[cfg(unix)]
 pub mod input;
 pub mod keys;
+#[cfg(unix)]
+pub mod kwin;
 #[cfg(unix)]
 pub mod layout;
 #[cfg(unix)]

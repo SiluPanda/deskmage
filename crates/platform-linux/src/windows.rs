@@ -5,8 +5,8 @@
 //! its window, and never where the window is. And an app that already runs
 //! is to come to the front, not to be started again.
 //!
-//! Wayland tells no app any of this. GNOME's shell tells some of it there
-//! ([`crate::a11y::shell`]).
+//! Wayland tells no app any of this. KDE's KWin tells all of it there
+//! ([`crate::kwin`]), and GNOME's shell some ([`crate::a11y::shell`]).
 
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
@@ -55,6 +55,11 @@ pub trait Windows: Send + Sync {
     /// How much larger than usual the desktop has its apps draw.
     fn scale(&self) -> f64 {
         1.0
+    }
+    /// Whether apps know where on the screen their windows are. On Wayland
+    /// they do not, and count from the corner of the window.
+    fn apps_know(&self) -> bool {
+        true
     }
     /// Ask the window manager to bring `id` to the front.
     fn activate(&self, id: u32) -> PlatformResult<()>;
@@ -136,7 +141,12 @@ impl Place {
             .iter()
             .filter(|w| w.shown && w.popup == popup)
             .filter(|w| known(w) || (!by_pid && !title.is_empty() && w.title == title))
-            .filter_map(|w| Place::between(own, w.frame).map(|p| (w, p)))
+            .filter_map(|w| {
+                let at = Place::between(own, w.frame);
+                // GTK 3 and Chromium count the shadow in, on Wayland.
+                let at = at.or_else(|| Place::between(own, w.outer));
+                at.map(|p| (w, p))
+            })
             .collect();
         if popup {
             // The one opened last is on top.

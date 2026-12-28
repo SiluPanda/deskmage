@@ -14,8 +14,12 @@ use deskmage_core::shadow::{Sandbox, bwrap, landlock_available};
 use crate::audio::Tools;
 use crate::dbus::{BusThread, call, from_zbus, property};
 use crate::input::watch::event_devices;
+use crate::kwin::KwinWindows;
 use crate::portal;
 use crate::session::{DisplayKind, Session};
+
+const GNOME: &str = "GNOME tells where the window in front is";
+const KDE: &str = "KDE tells where the windows are";
 
 /// One thing deskmage needs, and whether it is there.
 #[derive(Clone, Debug, PartialEq)]
@@ -49,8 +53,8 @@ pub struct Facts {
     /// The portal interfaces' versions.
     pub screenshot_portal: Option<u32>,
     pub remote_desktop_portal: Option<u32>,
-    /// GNOME's shell runs, which tells where windows are on Wayland.
-    pub gnome_shell: bool,
+    /// Who tells where windows are on Wayland: GNOME's shell, or KDE's KWin.
+    pub tells: Option<&'static str>,
     /// The X display (XWayland's on Wayland), if one answers.
     pub x11: Option<X11Facts>,
     /// Keyboards among the event devices, and how many of them deskmage
@@ -94,13 +98,14 @@ impl Facts {
                 .block(async { Ok(accessibility_is_on().await) })
                 .unwrap_or_else(|e| Err(e.to_string())),
         };
-        let gnome_shell = bus
-            .as_ref()
-            .and_then(|b| {
-                b.block(async { runs(&on_the_bus().await?, "org.gnome.Shell").await })
-                    .ok()
-            })
-            .unwrap_or(false);
+        let gnome = |b: &BusThread| {
+            let runs = b.block(async { runs(&on_the_bus().await?, "org.gnome.Shell").await });
+            runs.unwrap_or(false).then_some(GNOME)
+        };
+        let kde = || KwinWindows::new().is_ok().then_some(KDE);
+        let wayland = session.display == DisplayKind::Wayland;
+        let tells = bus.as_ref().filter(|_| wayland);
+        let tells = tells.and_then(|b| gnome(b).or_else(kde));
         let secrets = bus.as_ref().and_then(|b| {
             b.block(async {
                 let c = on_the_bus().await?;
@@ -142,7 +147,7 @@ impl Facts {
             a11y,
             screenshot_portal,
             remote_desktop_portal,
-            gnome_shell,
+            tells,
             keyboards: (keyboards.len(), readable),
             audio,
             secrets,
@@ -303,15 +308,13 @@ pub fn judge(f: &Facts) -> Vec<Check> {
         });
         out.push(Check {
             name: "Clicks",
-            ok: f.gnome_shell,
-            found: if f.gnome_shell {
-                "GNOME tells where the window in front is".into()
-            } else {
+            ok: f.tells.is_some(),
+            found: f.tells.map(String::from).unwrap_or_else(|| {
                 "this desktop does not tell where windows are: controls are pressed through \
                  accessibility, and nothing is clicked"
                     .into()
-            },
-            fix: "log in to GNOME, or to an X11 session if your desktop has one",
+            }),
+            fix: "log in to GNOME or KDE Plasma 6, or to an X11 session if your desktop has one",
         });
         let (all, readable) = f.keyboards;
         out.push(Check {
@@ -426,7 +429,7 @@ mod tests {
             a11y: Ok(true),
             screenshot_portal: Some(1),
             remote_desktop_portal: Some(2),
-            gnome_shell: true,
+            tells: Some(GNOME),
             x11: Some(X11Facts {
                 xtest: true,
                 xinput: Some((2, 3)),
@@ -486,7 +489,7 @@ mod tests {
         assert_eq!(check(&judge(&f), "Overlay").found, "no XWayland display");
         // Only GNOME's shell tells where windows are.
         assert!(check(&judge(&f), "Clicks").ok);
-        f.gnome_shell = false;
+        f.tells = None;
         let c = judge(&f);
         assert!(
             !check(&c, "Clicks").ok && check(&c, "Clicks").found.contains("nothing is clicked")

@@ -381,9 +381,14 @@ impl PlatformInput for PortalInput {
         Ok(())
     }
 
-    /// Where deskmage last put the pointer. Wayland does not tell apps
-    /// where it is, so before deskmage has moved it this is unsupported.
+    /// KDE tells where the pointer is. Elsewhere it is where deskmage last
+    /// put it: Wayland does not tell apps, so before deskmage has moved it
+    /// this is unsupported.
     fn cursor_position(&self) -> PlatformResult<Point> {
+        let s = self.session.clone();
+        if let Some(at) = self.bus.block(async move { s.pointer_at().await })? {
+            return Ok(at);
+        }
         self.last
             .lock()
             .unwrap_or_else(|e| e.into_inner())

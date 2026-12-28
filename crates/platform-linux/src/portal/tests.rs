@@ -94,6 +94,8 @@ struct Remote {
     /// The next session starts with this token.
     next: Mutex<Option<&'static str>>,
     screens: Screens,
+    /// It is KDE's portal, with this KWin.
+    kwin: Option<crate::kwin::tests::Fake>,
 }
 
 fn session_of(options: &HashMap<String, OwnedVariant>) -> String {
@@ -221,6 +223,11 @@ impl Remote {
         dy: f64,
     ) {
         self.log.lock().unwrap().push(format!("Motion {dx} {dy}"));
+        if let Some(kwin) = &self.kwin {
+            let mut k = kwin.0.lock().unwrap();
+            let pushed = k.pushed.pop().unwrap_or_default();
+            k.at = (k.at.0 + dx + pushed.0, k.at.1 + dy + pushed.1);
+        }
     }
 
     fn notify_pointer_button(
@@ -339,11 +346,17 @@ async fn portal_with(
         pictures_allowed: None,
         next: Mutex::new(None),
         screens: Arc::default(),
+        kwin: None,
     };
     set(&mut remote);
+    let kwin = remote.kwin.clone();
     let screens = Displays(remote.screens.clone());
     let l = log.clone();
     let (client, server) = pair(move |b| {
+        let b = match &kwin {
+            Some(k) => crate::kwin::tests::serve(b, k),
+            None => b,
+        };
         b.serve_at(
             PATH,
             Screenshot {
@@ -442,6 +455,65 @@ async fn a_remote_desktop_session_places_the_pointer_on_the_right_screen() {
             "Close".into(),
         ]
     );
+}
+
+/// KDE lets the pointer move without a screen being shared, and KWin tells
+/// where it is.
+#[tokio::test]
+async fn on_kde_the_pointer_goes_the_way_from_where_it_is() {
+    let kwin = crate::kwin::tests::Fake::default();
+    {
+        let mut k = kwin.0.lock().unwrap();
+        k.at = (720.0, 450.0);
+        k.screens = vec![
+            Rect::new(0.0, 0.0, 1440.0, 900.0),
+            Rect::new(1440.0, 0.0, 1280.0, 720.0),
+        ];
+        k.about = "KWin version: 6.6.7".into();
+    }
+    let theirs = kwin.clone();
+    let (client, _server, log) =
+        portal_with(PathBuf::new(), 0, move |r| r.kwin = Some(theirs)).await;
+    let take = || std::mem::take(&mut *log.lock().unwrap());
+    let s = RemoteSession::start(&client, None, || {}).await.unwrap();
+    let asked = take();
+    assert!(
+        !asked.iter().any(|l| l.contains("SelectSources")),
+        "{asked:?}"
+    );
+    let screens: Vec<_> = s.streams.iter().map(|s| (s.x, s.y, s.w, s.h)).collect();
+    assert_eq!(screens, [(0, 0, 1440, 900), (1440, 0, 1280, 720)]);
+    s.move_to(700.0, 400.0).await.unwrap();
+    assert_eq!(take(), ["Motion -20 -50"]);
+    // It is there: nothing jumps between the move and the button.
+    s.move_to(700.0, 400.0).await.unwrap();
+    s.move_to(1500.5, 10.25).await.unwrap();
+    assert_eq!(take(), ["Motion 800.5 -389.75"]);
+    let at = s.pointer_at().await.unwrap().unwrap();
+    assert_eq!((at.x, at.y), (1501.0, 10.0));
+    // The user moves it in between.
+    kwin.0.lock().unwrap().pushed = vec![(30.0, -7.0)];
+    s.move_to(100.0, 100.0).await.unwrap();
+    assert_eq!(take().len(), 2);
+    assert_eq!(
+        s.pointer_at().await.unwrap(),
+        Some(Point::new(100.0, 100.0))
+    );
+    // It is held elsewhere: no click then.
+    kwin.0.lock().unwrap().pushed = vec![(30.0, 0.0); 9];
+    assert!(s.move_to(200.0, 100.0).await.is_err());
+    kwin.0.lock().unwrap().pushed.clear();
+    take();
+    // The second screen is lower than the first.
+    for (x, y) in [(1500.0, 800.0), (-5.0, 5.0)] {
+        let off = s.move_to(x, y).await;
+        assert!(matches!(off, Err(PlatformError::Unsupported(_))), "{off:?}");
+        assert!(s.reaches(x, y).await.is_err());
+    }
+    s.reaches(1500.0, 700.0).await.unwrap();
+    // A click of the wheel is 15 pixels there.
+    s.scroll(-1, 3).await.unwrap();
+    assert_eq!(take(), ["Wheel 0 45", "Wheel 1 -15"]);
 }
 
 /// GNOME divides the position by the scale, so it is not told one there.
