@@ -2001,7 +2001,7 @@ impl AppInfo {
     /// fields hide what is in them.
     fn gtk4(&self) -> PlatformResult<bool> {
         self.gtk4
-            .ok_or_else(|| PlatformError::Timeout(format!("{} is still starting", self.called())))
+            .ok_or_else(|| PlatformError::Starting(self.called().to_string()))
     }
 
     fn called(&self) -> &str {

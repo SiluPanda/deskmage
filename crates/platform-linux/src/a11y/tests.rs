@@ -3280,7 +3280,10 @@ async fn an_app_that_is_starting_is_asked_again_what_it_is() {
     let all = Rect::new(0.0, 0.0, 1920.0, 1080.0);
     ax.frontmost().await.unwrap();
     let early = ax.snapshot(&visible()).await;
-    assert!(matches!(early, Err(PlatformError::Timeout(_))), "{early:?}");
+    assert!(
+        matches!(early, Err(PlatformError::Starting(_))),
+        "{early:?}"
+    );
     let refused = ax.secure_fields(all, true).await;
     assert!(matches!(refused, Err(PlatformError::PermissionDenied(_))));
 

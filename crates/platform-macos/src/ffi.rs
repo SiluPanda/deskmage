@@ -193,6 +193,7 @@ unsafe extern "C" {
     fn od_test_secure_walk() -> i32;
     fn od_test_text_changes(old: *const c_char, new: *const c_char) -> i32;
     fn od_test_app_around(executable: *const c_char) -> i32;
+    fn od_test_age(pid: i32) -> i64;
 }
 
 // ------------------------------------------------------------------ system
@@ -1627,6 +1628,25 @@ mod tests {
         ] {
             assert_eq!(app(executable), its, "{executable}");
         }
+    }
+
+    /// An app that answers nothing is only starting if that was a moment ago.
+    #[test]
+    fn it_is_known_how_long_ago_a_program_was_started() {
+        // SAFETY: takes a number and only reads what the system says of it.
+        let age = |pid: u32| u64::try_from(unsafe { od_test_age(pid as i32) }).ok();
+        let began = std::time::Instant::now();
+        let mut cat = std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let young = age(cat.id()).expect("it runs");
+        assert!(u128::from(young) <= began.elapsed().as_millis() + 1_000);
+        assert!(age(std::process::id()) >= Some(young));
+        // It ends with what it reads.
+        drop(cat.stdin.take());
+        cat.wait().unwrap();
+        assert_eq!(age(cat.id()), None);
     }
 
     type Delivered = Arc<Mutex<Vec<(Vec<f32>, f64, u64)>>>;

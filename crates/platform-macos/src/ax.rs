@@ -188,6 +188,7 @@ fn bridge_error(e: BridgeError) -> PlatformError {
         "permission" => PlatformError::PermissionDenied(e.message),
         "gone" => PlatformError::ElementGone,
         "timeout" => PlatformError::Timeout(e.message),
+        "starting" => PlatformError::Starting(e.message),
         "unsupported" => PlatformError::Unsupported(e.message),
         "not_found" => PlatformError::NotFound(e.message),
         _ => PlatformError::Backend(e.message),

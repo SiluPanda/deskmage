@@ -624,7 +624,9 @@ fn reason<'a>(a: &Action, e: &'a StepError) -> &'a str {
         | StepError::Platform(PlatformError::ElementGone) => "the screen changed",
         StepError::Disabled => "it is disabled",
         StepError::Timeout { .. }
-        | StepError::Platform(PlatformError::Timeout(_) | PlatformError::Behind) => "it timed out",
+        | StepError::Platform(
+            PlatformError::Timeout(_) | PlatformError::Starting(_) | PlatformError::Behind,
+        ) => "it timed out",
         _ => "it did not work",
     }
 }

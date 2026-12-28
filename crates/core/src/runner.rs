@@ -1534,7 +1534,7 @@ impl Engine {
     /// make the refs it is acting on stale mid-batch (a batch observes for
     /// itself with its `observe` step, and when it fails or diverges).
     pub async fn observe(&self) -> Result<Arc<Snapshot>, StepError> {
-        self.observe_as(false).await
+        self.observe_as(None).await
     }
 
     /// Until the returned guard is dropped, observations also list the
@@ -1607,22 +1607,25 @@ impl Engine {
     }
 
     /// Observe and install for the running batch.
-    async fn observe_now(&self) -> Result<Arc<Snapshot>, StepError> {
-        self.observe_as(true).await
+    async fn observe_now(&self, run: &Run) -> Result<Arc<Snapshot>, StepError> {
+        self.observe_as(Some(&run.cancel)).await
     }
 
-    async fn observe_as(&self, batch: bool) -> Result<Arc<Snapshot>, StepError> {
-        if !batch && self.batch_running.load(Ordering::SeqCst) {
+    /// `batch`: what stops the batch that this is for.
+    async fn observe_as(
+        &self,
+        batch: Option<&CancellationToken>,
+    ) -> Result<Arc<Snapshot>, StepError> {
+        if batch.is_none() && self.batch_running.load(Ordering::SeqCst) {
             return Err(StepError::Busy);
         }
         let request = self.menus_for.lock().map(|r| r.clone());
         let menus = request.unwrap_or_default().map(MenuLook::About);
-        let before = self.router.bus().last_seq();
-        let parts = self.raw_snapshot_and(menus).await?;
+        let (before, parts) = self.look_once_it_answers(batch, menus).await?;
         let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
         // Checked again where it counts: a batch that started while the
         // sources were read must not find its refs replaced.
-        if !batch && self.batch_running.load(Ordering::SeqCst) {
+        if batch.is_none() && self.batch_running.load(Ordering::SeqCst) {
             return Err(StepError::Busy);
         }
         let installed = registry
@@ -1632,6 +1635,29 @@ impl Engine {
         self.looked.store(true, Ordering::SeqCst);
         self.typed.store(false, Ordering::SeqCst);
         Ok(installed)
+    }
+
+    /// All that can be seen, and the last event before that look. An app in
+    /// front that is still starting is given a moment: it tells nothing of
+    /// its window before.
+    async fn look_once_it_answers(
+        &self,
+        batch: Option<&CancellationToken>,
+        menus: Option<MenuLook>,
+    ) -> Result<(u64, Vec<RawSnapshot>), StepError> {
+        let never = CancellationToken::new();
+        let cancel = batch.unwrap_or(&never);
+        let mut news = self.router.bus().subscribe();
+        let end = Instant::now() + self.cfg.app_window_timeout;
+        loop {
+            let before = self.router.bus().last_seq();
+            match self.raw_snapshot_and(menus.clone()).await {
+                Err(StepError::Platform(PlatformError::Starting(_)))
+                    if Instant::now() < end && !cancel.is_cancelled() => {}
+                parts => return Ok((before, parts?)),
+            }
+            heard_or(cancel, &mut news, end.min(Instant::now() + LOOK_AGAIN)).await;
+        }
     }
 
     fn set_batch_running(&self, running: bool) {
@@ -5284,7 +5310,7 @@ impl Engine {
                     "tool steps run through the workspace's tools".into(),
                 )),
                 Action::Observe {} => {
-                    let snap = self.observe_now().await?;
+                    let snap = self.observe_now(run).await?;
                     let detail =
                         format!("gen {} · {} elements", snap.generation, snap.elements.len());
                     run.observation = Some(snap);
@@ -6640,7 +6666,7 @@ impl Engine {
 
         let (delta, observation) = match &status {
             BatchStatus::Failed { .. } | BatchStatus::Diverged { .. } => {
-                match self.observe_now().await {
+                match self.observe_now(&run).await {
                     Ok(fresh) => (run.start.as_ref().map(|s| diff(s, &fresh)), Some(fresh)),
                     Err(_) => (None, run.observation.take()),
                 }
@@ -7007,11 +7033,20 @@ fn leaves_the_focus(action: &Action) -> bool {
 
 /// Wait until an app tells of a change, and no longer than `until`.
 async fn heard(run: &Run, news: &mut broadcast::Receiver<UiEvent>, until: Instant) {
+    heard_or(&run.cancel, news, until).await;
+}
+
+/// The same where there may be no batch to stop.
+async fn heard_or(
+    cancel: &CancellationToken,
+    news: &mut broadcast::Receiver<UiEvent>,
+    until: Instant,
+) {
     use tokio::sync::broadcast::error::RecvError;
     loop {
         tokio::select! {
             biased;
-            () = run.cancel.cancelled() => return,
+            () = cancel.cancelled() => return,
             ev = news.recv() => match ev {
                 Ok(UiEvent { kind: UiEventKind::Ax { .. }, .. }) | Err(RecvError::Lagged(_)) => return,
                 Ok(_) => {}
@@ -9279,7 +9314,7 @@ mod page_backend_tests {
     /// clicked blindly. A system that can never say it is no evidence.
     #[tokio::test(start_paused = true)]
     async fn silence_about_what_is_there_is_no_yes() {
-        let starting = PlatformError::Timeout("Files is still starting".into());
+        let starting = PlatformError::Starting("Files".into());
         let never = PlatformError::unsupported("hit tests");
         for (fails, goes) in [(starting, false), (never, true)] {
             let (desk, input) = two_windows();
@@ -12993,6 +13028,8 @@ mod page_backend_tests {
         /// How often it is looked at before there is a window: first it does
         /// not answer, then it has none.
         blank: usize,
+        /// What it says to each of these looks instead.
+        refuses: Option<PlatformError>,
         looks: std::sync::atomic::AtomicUsize,
         input: Arc<RecordingInput>,
     }
@@ -13003,11 +13040,21 @@ mod page_backend_tests {
         }
 
         fn starting(apps: Vec<&'static str>, menus: usize, blank: usize) -> Arc<Self> {
+            Self::refusing(apps, menus, blank, None)
+        }
+
+        fn refusing(
+            apps: Vec<&'static str>,
+            menus: usize,
+            blank: usize,
+            refuses: Option<PlatformError>,
+        ) -> Arc<Self> {
             Arc::new(Shelf {
                 apps,
                 front: Mutex::new(app("Notes", 99)),
                 menus,
                 blank,
+                refuses,
                 looks: Default::default(),
                 input: Arc::default(),
             })
@@ -13047,10 +13094,11 @@ mod page_backend_tests {
         }
         fn snapshot<'a>(&'a self, _: &'a ObserveScope) -> PlatformFuture<'a, Vec<RawSnapshot>> {
             let n = self.looks.fetch_add(1, Ordering::SeqCst);
-            let shown = match n < self.blank {
-                true if n == 0 => Err(PlatformError::Backend("it does not answer".into())),
-                true => Ok(Vec::new()),
-                false => Ok(vec![RawSnapshot {
+            let shown = match (n < self.blank, &self.refuses) {
+                (true, Some(e)) => Err(e.clone()),
+                (true, None) if n == 0 => Err(PlatformError::Backend("it does not answer".into())),
+                (true, None) => Ok(Vec::new()),
+                (false, _) => Ok(vec![RawSnapshot {
                     source: ElementSource::Ax,
                     app: self.front.lock().unwrap().clone(),
                     elements: vec![el(1, Role::Window, "Untitled", None)],
@@ -13120,6 +13168,61 @@ mod page_backend_tests {
             let waited = began.elapsed() >= Duration::from_millis(800);
             assert_eq!(waited, blank == usize::MAX, "{:?}", began.elapsed());
         }
+    }
+
+    /// Whoever looks at an app that was opened a moment ago sees its window,
+    /// and gets no error. One that needs long is told of, and so is one that
+    /// hangs, at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_look_waits_for_an_app_that_is_starting() {
+        let starting = PlatformError::Starting("Notes".into());
+        let hangs = PlatformError::Timeout("Notes does not answer".into());
+        let limit = Duration::from_millis(800);
+        for (blank, says, looks, most) in [
+            (0, &starting, 1, Duration::ZERO),
+            (3, &starting, 4, 3 * LOOK_AGAIN),
+            (usize::MAX, &starting, 9, limit),
+            (usize::MAX, &hangs, 1, Duration::ZERO),
+        ] {
+            let desk = Shelf::refusing(Vec::new(), 0, blank, Some(says.clone()));
+            let began = Instant::now();
+            let seen = desk.engine().observe().await;
+            assert_eq!(began.elapsed(), most, "{says}: {blank}");
+            assert_eq!(desk.looks.load(Ordering::SeqCst), looks);
+            match seen {
+                Ok(s) => assert_eq!(s.elements[0].label, "Untitled"),
+                Err(e) => {
+                    assert_eq!(blank, usize::MAX);
+                    assert_eq!(e, StepError::Platform(says.clone()));
+                }
+            }
+        }
+        assert_eq!(starting.to_string(), "Notes is still starting");
+    }
+
+    /// A person who stops the batch does not wait for the app either.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_the_wait_for_an_app_that_is_starting() {
+        let says = PlatformError::Starting("Notes".into());
+        let desk = Shelf::refusing(Vec::new(), 0, usize::MAX, Some(says));
+        let batch = Batch {
+            id: None,
+            mode: ExecMode::Background,
+            actions: vec![Action::Observe {}],
+        };
+        let cancel = BatchCancel::new();
+        let e = desk.engine();
+        let began = Instant::now();
+        let stop = async {
+            while desk.looks.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+            cancel.cancel(AbortCause::DoubleEscape);
+        };
+        let ran = e.run_batch_with(batch, None, None, cancel.clone());
+        let (res, ()) = tokio::join!(ran, stop);
+        assert!(!res.is_completed(), "{:?}", res.status);
+        assert!(began.elapsed() < LOOK_AGAIN, "{:?}", began.elapsed());
     }
 
     /// On Wayland nothing tells what is in front if that app does not. Then

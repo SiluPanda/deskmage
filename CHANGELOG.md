@@ -49,6 +49,10 @@ All notable changes to `deskmage` are documented in this file.
   one took over half a minute, and the next step failed with an error number.
   Now it takes less than half of that, and Deskmage says that the app does not
   answer.
+- **On a Mac, an app that was opened a moment ago is no longer said to hang.** It
+  answers nothing at first. Whoever asks for the screen then gets its window as
+  soon as it is there, on Linux too. If that takes more than three seconds,
+  Deskmage says that the app is still starting.
 - **On Linux and Windows, the approval card shows names in Chinese, Japanese,
   Korean, Arabic, Hebrew and Hindi.** It drew an empty box for every letter that
   its font lacks, and could not say which file it was about. Such a letter now

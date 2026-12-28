@@ -348,6 +348,27 @@ private func appIdentity(_ pid: pid_t) -> (name: String, bundleId: String?) {
     return (exe.lastPathComponent, nil)
 }
 
+/// How long ago `pid` was started, in seconds. `nil`: there is no such
+/// process, or it belongs to someone else.
+private func age(_ pid: pid_t) -> Double? {
+    var info = proc_bsdinfo()
+    let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+    guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+    let started = Double(info.pbi_start_tvsec) + Double(info.pbi_start_tvusec) / 1e6
+    return max(0, Date().timeIntervalSince1970 - started)
+}
+
+/// The same in milliseconds; -1 for `nil`.
+@_cdecl("od_test_age")
+public func od_test_age(_ pid: Int32) -> Int64 {
+    age(pid).map { Int64($0 * 1000) } ?? -1
+}
+
+/// For how many seconds after its start an app that answers nothing counts
+/// as still starting. It refuses each request at once at first, and then has
+/// no time for them.
+private let startsWithin = 30.0
+
 private func executable(_ pid: pid_t) -> URL? {
     var buf = [CChar](repeating: 0, count: 4096)
     guard proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 else { return nil }
@@ -590,9 +611,12 @@ public func od_ax_snapshot(
         }
     }
     guard let found else {
-        let what = err == .cannotComplete
-            ? silent(appIdentity(pid).name) : "reading windows of pid \(pid): AXError \(err.rawValue)"
-        return odError(axErrorCode(err), what, len)
+        guard err == .cannotComplete else {
+            return odError(axErrorCode(err), "reading windows of pid \(pid): AXError \(err.rawValue)", len)
+        }
+        let name = appIdentity(pid).name
+        if let age = age(pid), age < startsWithin { return odError("starting", name, len) }
+        return odError(axErrorCode(err), silent(name), len)
     }
     pagePids.with { pids in
         if found.page == nil { pids.remove(pid) } else { pids.insert(pid) }
