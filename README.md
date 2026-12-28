@@ -39,6 +39,11 @@ computer, offline and without a graphics card. With it, the model finishes 95% o
 simulator, up from 5%, and 25 of 30 everyday requests in real Linux apps.
 [The numbers, and what it gets wrong](docs/MODEL.md).
 
+**Where Skydive isn't.** OpenAI's Skydive has no version for Linux, and on a Mac it needs macOS 26.
+In the EU, the UK and Switzerland, ChatGPT's Pro and Plus plans don't include it. Deskmage runs on
+Linux, on macOS 14 or later and, as a preview, on Windows, without an account.
+[How the two compare](#deskmage-or-skydive).
+
 **New in 0.3.** On a Mac, the command bar and the approval card are made of the system's own glass,
 and everything moves as one. On Linux and Windows, the pill and the card move the same way. KDE
 Plasma 6 works, on X11 and on Wayland. The download is a quarter smaller. [All changes](CHANGELOG.md).
@@ -125,6 +130,26 @@ Deskmage names each step as it does it, and asks when something is missing.
 
 You can mix them. Rules go first, and a model is asked only for what they can't do. A task
 that went well can be saved, and the next time it needs no model at all.
+
+## Deskmage or Skydive?
+
+Skydive is the stronger one: a much bigger model that watches your screen as video, and talks with
+you while it works. Deskmage is for you if Skydive isn't there for you yet, or if your screen should
+stay on your computer.
+
+| | OpenAI Skydive | Deskmage |
+|---|---|---|
+| **Runs on** | macOS 26 or later, Windows 10 (version 2004) or later | macOS 14 or later on Apple silicon, Linux with GNOME or KDE Plasma 6, Windows as a preview |
+| **Who can use it** | ChatGPT Pro, from $100 a month, but not in the European Economic Area, the UK or Switzerland. ChatGPT Business with a Premium seat. ChatGPT Plus has a free hour a week until January 2, 2027. | Everyone, free and without an account |
+| **Where it thinks** | At OpenAI, from a live video of your screen. OpenAI says that it does not save the video. | On your computer, with the built-in rules or a local model. Or in the cloud, with your own key. |
+| **Before “Send” or “Delete”** | It asks you to look, and pauses for a few seconds | It waits for your click. Its own clicks on that card don't count. |
+| **Good for** | Long tasks, pictures and drawings, and talking while it works | Short requests in ordinary apps, also offline, and repeating a saved task without a model |
+| **Source code** | Closed | Open, under MIT or Apache-2.0 |
+
+<sub>Skydive's side is from OpenAI's [announcement](https://openai.com/index/meet-skydive/),
+[help page](https://help.openai.com/en/articles/20001745-using-skydive-on-mac-and-windows) and
+[prices](https://chatgpt.com/pricing), read on December 28, 2026. If something has changed, please
+[tell us](https://github.com/SiluPanda/deskmage/issues). Deskmage is not affiliated with OpenAI.</sub>
 
 ## Safety is code, not a prompt
 

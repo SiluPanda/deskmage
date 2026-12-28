@@ -196,6 +196,10 @@ th:first-child { width: 42.65%; }
 th:nth-child(2) { width: 25.6%; }
 tbody th { font: 400 1.75rem/1.15 var(--serif); letter-spacing: -.015em; }
 td:last-child { padding-right: 0; }
+.two thead td { border: 0; }
+.two tbody td:nth-child(2) { color: var(--soft); }
+.note { grid-column: 1 / 13; margin-top: 36px; max-width: 62em; font-size: .94rem; color: var(--soft); }
+.note a { color: var(--ink); }
 
 /* Safety */
 .ledger { list-style: none; }
@@ -247,6 +251,11 @@ td:last-child { padding-right: 0; }
 footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 16px var(--gap); margin: 0 var(--edge); padding: 32px 0 48px; border-top: 1px solid var(--rule); font-size: .94rem; color: var(--soft); }
 footer nav { display: flex; flex-wrap: wrap; gap: 4px 28px; }
 footer p, footer a { padding: 4px 0; }
+
+@media (min-width: 721px) {
+  .two :is(th, td):first-child { width: 25.6%; }
+  .two :is(th, td):nth-child(2) { width: 37.2%; }
+}
 
 @media (min-width: 1000px) {
   .band:not(.flat) .head { position: sticky; top: 108px; padding-bottom: 24px; }
