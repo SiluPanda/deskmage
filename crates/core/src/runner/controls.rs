@@ -303,16 +303,15 @@ enum Part {
 impl Part {
     /// Browsers call these fields so. Some add the name of the whole.
     fn called(label: &str) -> Option<Part> {
-        let key = label_key(label);
-        Some(match key.split(' ').next()? {
-            "year" => Part::Year,
-            "month" => Part::Month,
-            "day" => Part::Day,
-            "hour" | "hours" => Part::Hour,
-            "minute" | "minutes" => Part::Minute,
-            "am" if key.starts_with("am pm") => Part::Half,
-            _ => return None,
-        })
+        let label = label.trim_start_matches(|c: char| !c.is_alphanumeric());
+        let label = label.to_lowercase();
+        let is = |name: &str| {
+            let rest = label.strip_prefix(name);
+            rest.is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
+        };
+        let mut all = names::NAMES.iter();
+        all.find(|(_, names)| names.split('|').any(is))
+            .map(|(part, _)| *part)
     }
 }
 
@@ -1121,5 +1120,6 @@ impl Engine {
     }
 }
 
+mod names;
 #[cfg(test)]
 mod tests;

@@ -846,6 +846,9 @@ fn a_date_is_told_by_its_parts() {
         &["Month", "Day", "Year"][..],
         &["Hours Preferred time", "Minutes Preferred time"],
         &["Hour", "Minute", "AM/PM"],
+        &["Tag", "Monat", "Jahr"],
+        &["Hodiny", "Minuty"],
+        &["年", "月", "日"],
     ] {
         assert!(are_a_date(names.iter().copied()), "{names:?}");
     }
@@ -857,6 +860,16 @@ fn a_date_is_told_by_its_parts() {
         &["Hours worked", "Hours planned"],
     ] {
         assert!(!are_a_date(names.iter().copied()), "{names:?}");
+    }
+}
+
+/// A name of two parts would be taken for the first of them.
+#[test]
+fn each_name_is_of_one_part() {
+    for (part, all) in names::NAMES {
+        for name in all.split('|') {
+            assert_eq!(Part::called(name), Some(part), "{name}");
+        }
     }
 }
 
@@ -946,8 +959,14 @@ fn dates_and_times_are_taken_apart() {
         ("year", Some(Year)),
         ("Hours", Some(Hour)),
         ("AM/PM Start", Some(Half)),
+        ("Jahr Frühester Beginn", Some(Year)),
+        ("A.M./P.M. Hora", Some(Half)),
+        ("月 入职日期", Some(Month)),
+        ("\u{200f}\u{200f}دقائق", Some(Minute)),
         ("Amount", None),
         ("Daytime phone", None),
+        ("Tagesgeld", None),
+        ("年龄", None),
         ("", None),
     ] {
         assert_eq!(Part::called(label), part, "{label}");
