@@ -125,6 +125,18 @@ const TIME: Parts = [
     (9, "AM/PM Start", 1),
 ];
 const SAFARIS: Parts = [(7, "hour", 2), (8, "minutes", 2), (9, "", 1)];
+/// In Korean the half of the day comes first. In Chrome, Safari and Firefox:
+const KOREAN: [Parts; 3] = [
+    [
+        (7, "오전/오후 Start", 1),
+        (8, "시간 Start", 2),
+        (9, "분 Start", 2),
+    ],
+    [(7, "", 1), (8, "시간", 2), (9, "분", 2)],
+    [(7, IN_WORDS, 1), (8, "시간", 2), (9, "분", 2)],
+];
+/// Firefox shows it in words. The others count it.
+const IN_WORDS: &str = "오전/오후";
 const NAME: u64 = 10;
 const HOURS: u64 = 11;
 const MENU: u64 = 20;
@@ -233,6 +245,9 @@ impl Page {
         ];
         for (i, (id, name, _)) in self.its.parts.into_iter().enumerate() {
             let shows = match (s.parts[i].as_str(), name) {
+                ("", IN_WORDS) => "--",
+                ("a", IN_WORDS) => "오전",
+                ("p", IN_WORDS) => "오후",
                 ("", "") => "-1",
                 ("a", "") | ("", _) => "0",
                 ("p", "") | ("a", _) => "1",
@@ -415,12 +430,28 @@ impl PlatformInput for Page {
             let Some(i) = parts.iter().position(|p| p.0 == s.focus) else {
                 continue;
             };
-            let long = parts[i].2;
+            let (_, name, long) = parts[i];
+            // Letters are for the words of the language, but in Firefox.
+            let c = match (long, name, c) {
+                (1, IN_WORDS, 'a' | 'p') | (2.., _, '0'..='9') => c,
+                (1, IN_WORDS, _) => continue,
+                (1, _, '1') => 'a',
+                (1, _, '2') => 'p',
+                _ => continue,
+            };
             if s.typed.len() == long {
                 s.typed.clear();
             }
             s.typed.push(c);
             s.parts[i] = s.typed.clone();
+            // There the hour brings its half of the day.
+            if long == 2 && i == 1 && parts[0].1 == IN_WORDS {
+                match &*s.typed {
+                    "12" => s.parts[0] = "p".into(),
+                    _ if s.parts[0].is_empty() => s.parts[0] = "a".into(),
+                    _ => {}
+                }
+            }
             if self.its.goes_on && s.typed.len() == long && i + 1 < parts.len() {
                 s.focus = parts[i + 1].0;
                 s.typed.clear();
@@ -708,13 +739,15 @@ async fn a_date_is_typed_part_by_part() {
 /// has no name for it.
 #[tokio::test(start_paused = true)]
 async fn a_time_goes_with_its_half_of_the_day() {
-    for (parts, hour) in [(TIME, "Hours Start"), (SAFARIS, "hour")] {
+    let all = [TIME, SAFARIS].into_iter().chain(KOREAN);
+    for (parts, hour) in all.map(|p| (p, p[usize::from(p[0].2 == 1)].1)) {
         let (page, e) = Page::new(Ways { parts, ..MAC });
         for (name, value, shows) in [
             ("Start", "14:30", "02/30/p"),
             ("Start", "9:05", "09/05/a"),
-            ("Start", "12:15 pm", "12/15/p"),
+            // In Firefox, 12 makes it PM.
             ("Start", "00:15", "12/15/a"),
+            ("Start", "12:15 pm", "12/15/p"),
             // The hour alone: 16 can only be in the afternoon.
             (hour, "16", "04/15/p"),
             (hour, "7", "07/15/p"),
@@ -722,8 +755,12 @@ async fn a_time_goes_with_its_half_of_the_day() {
             (hour, "13:45", "01/15/p"),
         ] {
             let done = set(&e, ExecMode::Auto, name, value).await;
-            assert_eq!(done, BatchStatus::Completed, "{hour}: {value}");
-            assert_eq!(page.date(), shows, "{hour}: {value}");
+            assert_eq!(done, BatchStatus::Completed, "{parts:?}: {value}");
+            let mut date = page.date();
+            if parts[0].2 == 1 {
+                date = format!("{}/{}", &date[2..], &date[..1]);
+            }
+            assert_eq!(date, shows, "{parts:?}: {value}");
         }
         let takes = error(&set(&e, ExecMode::Auto, hour, "24").await);
         assert_eq!(takes, "this takes an hour, as in 14");
@@ -873,19 +910,40 @@ fn each_name_is_of_one_part() {
     }
 }
 
-/// Chrome counts the halves of the day, where others show "PM".
+/// Chrome and Safari count the halves of the day, and Firefox shows "PM" or
+/// what that is in its language.
 #[test]
-fn a_half_of_the_day_is_told_in_two_ways() {
+fn a_half_of_the_day_is_told_in_three_ways() {
     let (page, _) = Page::new(MAC);
-    let shows = |value: &str, typed| {
-        let live = page.live(NAME).unwrap();
-        let value = Some(value.into());
-        has_typed(&LiveElement { value, ..live }, typed)
+    let live = |label: &str, value: &str| LiveElement {
+        label: label.into(),
+        value: Some(value.into()),
+        ..page.live(NAME).unwrap()
     };
-    assert!(shows("1", "a") && shows("AM", "a") && shows("2", "p") && shows("pm", "p"));
-    // Not set yet, or the other one.
-    assert!(!shows("0", "a") && !shows("0", "p") && !shows("--", "p"));
-    assert!(!shows("2", "a") && !shows("AM", "p") && !shows("1", "p"));
+    for (label, value, half) in [
+        ("AM/PM Start", "0", None),
+        ("AM/PM Start", "1", Some("a")),
+        ("오전/오후 Start", "2", Some("p")),
+        ("", "-1", None),
+        ("", "0", Some("a")),
+        ("", "1", Some("p")),
+        ("AM/PM", "--", None),
+        ("AM/PM", "PM", Some("p")),
+        ("A.M./P.M.", "a. m.", Some("a")),
+        ("오전/오후", "오전", Some("a")),
+        ("오전/오후", "오후", Some("p")),
+        ("صباحًا/مساءً", "م", Some("p")),
+        // In Malay both begin with a "p".
+        ("PG / P/M", "PG", Some("a")),
+        ("PG / P/M", "PTG", None),
+    ] {
+        assert_eq!(half_told(&live(label, value)), half, "{label}: {value}");
+    }
+    assert_eq!(number_told(&live("سال", "۲۰۲۷")), Some(2027));
+    assert_eq!(number_told(&live("Month", "mm")), None);
+    for (value, typed, keys) in [("0", "a", "1"), ("0", "p", "2"), ("--", "p", "p")] {
+        assert_eq!(keys_for(&live("AM/PM", value), typed), keys, "{value}");
+    }
 }
 
 #[test]

@@ -494,15 +494,66 @@ fn told(l: &LiveElement) -> &str {
     l.value.as_deref().unwrap_or_default().trim()
 }
 
+/// The number that the field of a part shows, in the digits of any language.
+fn number_told(l: &LiveElement) -> Option<i64> {
+    // Arabic, Persian, Hindi, Bengali, Burmese: Firefox writes them so.
+    const ZEROS: [char; 6] = ['0', '\u{660}', '\u{6f0}', '\u{966}', '\u{9e6}', '\u{1040}'];
+    let digit = |c: char| {
+        let from = |zero: &char| (c as u32).checked_sub(*zero as u32);
+        let n = ZEROS.iter().filter_map(from).find(|n| *n < 10);
+        n.and_then(|n| char::from_digit(n, 10)).unwrap_or(c)
+    };
+    told(l).chars().map(digit).collect::<String>().parse().ok()
+}
+
+/// The half of the day that its field shows, as it is typed: "a" or "p".
+fn half_told(l: &LiveElement) -> Option<&'static str> {
+    let bare = |s: &str| -> String {
+        let all = s.chars().filter(|c| c.is_alphanumeric());
+        all.flat_map(char::to_lowercase).collect()
+    };
+    // Chrome counts them from 1. Safari counts them from 0, and has no name
+    // for the field.
+    if let Some(n) = number_told(l) {
+        let n = n + i64::from(l.label.is_empty());
+        return [(1, "a"), (2, "p")].iter().find(|h| h.0 == n).map(|h| h.1);
+    }
+    let shown = bare(told(l));
+    match &*shown {
+        "" => return None,
+        "am" => return Some("a"),
+        "pm" => return Some("p"),
+        _ => {}
+    }
+    // Firefox names the field after both, as in "오전/오후".
+    let (am, pm) = l.label.split_once('/')?;
+    let is = |half: &str| {
+        let half = bare(half);
+        !half.is_empty() && (half.starts_with(&shown) || shown.starts_with(&half))
+    };
+    match (is(am), is(pm)) {
+        (true, false) => Some("a"),
+        (false, true) => Some("p"),
+        _ => None,
+    }
+}
+
 /// Does the field of a part show `typed`?
 fn has_typed(l: &LiveElement, typed: &str) -> bool {
-    match (typed, typed.parse::<u32>()) {
-        (_, Ok(n)) => told(l).parse() == Ok(n),
-        // Chrome counts the halves of the day from 1. Safari counts them from
-        // 0, and has no name for them.
-        ("a", _) if told(l) == if l.label.is_empty() { "0" } else { "1" } => true,
-        ("p", _) if told(l) == if l.label.is_empty() { "1" } else { "2" } => true,
-        _ => told(l).to_ascii_lowercase().starts_with(typed),
+    match typed.parse::<i64>() {
+        Ok(n) => number_told(l) == Some(n),
+        Err(_) => half_told(l) == Some(typed),
+    }
+}
+
+/// The keys for `typed` in the field `l`. Firefox takes "a" and "p" for the
+/// halves of the day in every language. The others, which count them, take the
+/// first letter of what they are called there, or "1" and "2".
+fn keys_for<'a>(l: &LiveElement, typed: &'a str) -> &'a str {
+    match typed {
+        "a" if number_told(l).is_some() => "1",
+        "p" if number_told(l).is_some() => "2",
+        _ => typed,
     }
 }
 
@@ -1012,15 +1063,22 @@ impl Engine {
         let field = |e: &RawElement| e.role.is_text_input() || matches!(e.role, Role::Other(_));
         let parts_in = |whole: &RawElement| -> Vec<(Part, NativeHandle)> {
             let within = |x: &Entry<'_>| x.above().any(|e| std::ptr::eq(e, whole));
-            let mut parts: Vec<(Part, NativeHandle)> = Vec::new();
-            for x in Entry::all(&now).filter(|x| its(x) && field(x.e) && within(x)) {
-                // Safari has no name for the last one.
-                let after_the_minutes = parts.last().is_some_and(|(p, _)| *p == Part::Minute);
-                let nameless = x.e.label.is_empty() && takes_a_number(&x.e.role);
-                let half = (nameless && after_the_minutes).then_some(Part::Half);
-                let part = Part::called(&x.e.label).or(half);
-                parts.extend(part.map(|p| (p, x.e.handle)));
-            }
+            let fields = Entry::all(&now).filter(|x| its(x) && field(x.e) && within(x));
+            let fields: Vec<&RawElement> = fields.map(|x| x.e).collect();
+            let named = |e: &&RawElement| Part::called(&e.label);
+            let part = |(i, e): (usize, &&RawElement)| {
+                // Safari has no name for the half of the day. It comes after
+                // the minutes, or, as in Korean, before the hour.
+                let nameless = e.label.is_empty() && takes_a_number(&e.role);
+                let before = fields[..i].iter().rev().find_map(named);
+                let after = fields[i..].iter().find_map(named);
+                let half = before == Some(Part::Minute) || after == Some(Part::Hour);
+                let half = (nameless && half).then_some(Part::Half);
+                Some((named(e).or(half)?, e.handle))
+            };
+            let mut parts: Vec<_> = fields.iter().enumerate().filter_map(part).collect();
+            // It is written last: in Firefox, an hour of 12 makes it PM.
+            parts.sort_by_key(|(p, _)| *p == Part::Half);
             let mut kinds: Vec<Part> = parts.iter().map(|(p, _)| *p).collect();
             kinds.sort();
             kinds.dedup();
@@ -1059,12 +1117,13 @@ impl Engine {
             return Ok(());
         }
         let was = told(&live).to_string();
+        let keys = keys_for(&live, typed);
         let field = found(source, live);
         self.focus_part(run, index, &field, judged).await?;
-        self.has_keys_for(typed).map_err(fail)?;
+        self.has_keys_for(keys).map_err(fail)?;
         let dest = self.key_dest(run, app).map_err(fail)?;
         let since = self.router.bus().last_seq();
-        for c in typed.chars() {
+        for c in keys.chars() {
             let key = c.to_string();
             let sent = self.keyed(run, || self.input.type_text(&key, dest)).await;
             sent.map_err(fail)?;
@@ -1072,7 +1131,10 @@ impl Engine {
         // The keys may be slower than the next request to the app. A month
         // may be shown by its name, and some tell nothing.
         let silent = |l: &LiveElement| told(l).is_empty() && was.is_empty();
-        let named = |l: &LiveElement| told(l).parse::<u32>().is_err() && told(l) != was;
+        let named = |l: &LiveElement| {
+            let half = half_told(l).is_none_or(|half| half == typed);
+            half && number_told(l).is_none() && told(l) != was
+        };
         let has = |l: &LiveElement| has_typed(l, typed) || silent(l) || named(l);
         let now = self.read_until(run, &field, SHOWS_WITHIN, has).await;
         if run.cancel.is_cancelled() {
