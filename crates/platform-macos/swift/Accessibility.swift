@@ -307,13 +307,18 @@ private func appElement(_ pid: pid_t) -> AXUIElement {
     return AXUIElementCreateApplication(pid)
 }
 
+/// The app that is worked in: the one that has the keyboard, else the one in
+/// front. Never deskmage itself, which has the keyboard while its command bar
+/// is open.
 private func frontmostPid() -> pid_t {
     _ = setupOnce
+    let me = getpid()
     if let app = asElement(copyAttr(AXUIElementCreateSystemWide(), "AXFocusedApplication")) {
         var pid: pid_t = 0
-        if AXUIElementGetPid(app, &pid) == .success, pid > 0 { return pid }
+        if AXUIElementGetPid(app, &pid) == .success, pid > 0, pid != me { return pid }
     }
-    return NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+    let front = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+    return front == me ? 0 : front
 }
 
 /// Whether `pid` is a live process (signal 0 checks without sending).
@@ -878,6 +883,9 @@ public func od_ax_default_button(
 @_cdecl("od_ax_hit_test")
 public func od_ax_hit_test(_ x: Double, _ y: Double, _ len: UnsafeMutablePointer<Int>?) -> UnsafeMutablePointer<UInt8>? {
     _ = setupOnce
+    // Of deskmage's own windows macOS would ask on this thread, and they
+    // belong to the main one.
+    if isOurs(CGPoint(x: x, y: y)) { return odBuffer("null", len) }
     var el: AXUIElement?
     let err = AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(x), Float(y), &el)
     guard err == .success, let el else {

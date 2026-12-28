@@ -9,7 +9,7 @@ import AppKit
 import QuartzCore
 
 final class KeyablePanel: NSPanel {
-    override var canBecomeKey: Bool { true }
+    nonisolated override var canBecomeKey: Bool { true }
 }
 
 /// What the bar shows: the wand, the field, the microphone.
@@ -189,6 +189,7 @@ final class KeyablePanel: NSPanel {
             panel.alphaValue = 0
             if let l = panel.contentView?.layer { Motion.scale(l, from: 0.96, to: 1, Motion.quick) }
         }
+        barAt.with { $0 = toCG(panel.frame.insetBy(dx: BarFace.margin, dy: BarFace.margin)) }
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(field)
         Motion.fade(panel, to: 1)
@@ -205,6 +206,7 @@ final class KeyablePanel: NSPanel {
         invite()
         field.stringValue = ""
         panel.orderOut(nil)
+        barAt.with { $0 = .zero }
         notify(.commandBarHidden)
     }
 

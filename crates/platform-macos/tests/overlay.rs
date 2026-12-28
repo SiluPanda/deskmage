@@ -28,11 +28,12 @@ mod macos {
     use deskmage_core::input::{InputError, SafeInput};
     use deskmage_core::keys::{Key, Modifiers, NamedKey};
     use deskmage_core::platform::{
-        OverlayCommand, PillMode, PlatformCapture, PlatformOverlay, ReviewCard,
+        ObserveScope, OverlayCommand, PillMode, PlatformAccessibility, PlatformCapture,
+        PlatformOverlay, ReviewCard,
     };
     use deskmage_core::privacy::SecureFieldMask;
     use deskmage_core::runner::{BatchStatus, Engine, EngineConfig, EngineParts};
-    use deskmage_core::snapshot::ElementSource;
+    use deskmage_core::snapshot::{ElementSource, Role};
     use deskmage_platform_macos::ax::MacAccessibility;
     use deskmage_platform_macos::capture::MacCapture;
     use deskmage_platform_macos::fixture::Fixture;
@@ -370,6 +371,8 @@ mod macos {
             *e == OverlayEvent::CommandBarShown
         });
         events.none("a tap opens the bar and closes it again", hidden);
+        the_open_bar_can_be_read(&rt, me);
+        println!("ok   command bar: reading the screen while it is open does no harm");
         test_shortcut(true);
         events.none("holding the shortcut closes the bar", hidden);
         test_shortcut(false);
@@ -392,6 +395,29 @@ mod macos {
             visible: false,
         })
         .unwrap();
+    }
+
+    /// While the bar is open it has the keyboard, and the engine still looks
+    /// at the screen, on a thread of its own. It sees the user's app and not
+    /// the bar. AppKit then asks deskmage's views on that thread, and Swift
+    /// ends the program if one of their answers belongs to the main one.
+    fn the_open_bar_can_be_read(rt: &tokio::runtime::Runtime, me: i32) {
+        let ax = MacAccessibility::new();
+        if let Ok(seen) = rt.block_on(ax.snapshot(&ObserveScope::default())) {
+            assert!(seen.iter().all(|s| s.app.pid != Some(me)), "{seen:?}");
+        }
+        let own = ObserveScope {
+            pid: Some(me),
+            ..Default::default()
+        };
+        let own = rt.block_on(ax.snapshot(&own)).unwrap();
+        let field = own
+            .iter()
+            .flat_map(|s| &s.elements)
+            .find(|e| e.focused && e.role == Role::TextField)
+            .unwrap_or_else(|| panic!("no field in {own:?}"));
+        let hit = rt.block_on(ax.hit_test(field.frame.center())).unwrap();
+        assert!(hit.is_none(), "{hit:?}");
     }
 
     fn red_action_needs_a_physical_click(
