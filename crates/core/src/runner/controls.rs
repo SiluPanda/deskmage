@@ -104,6 +104,12 @@ fn stays(l: &LiveElement, value: &str) -> Result<(), StepError> {
     }
 }
 
+/// Is it a box for a number, or a part of a date? On a Mac these are no text
+/// fields.
+fn takes_a_number(role: &Role) -> bool {
+    matches!(role, Role::Other(r) if r == "incrementor")
+}
+
 // ------------------------------------------------------------------ lists
 
 /// Are the two one name, but for capitals and spaces? “C” and “C++” are not.
@@ -474,6 +480,16 @@ fn typed_as(part: Part, value: &[(Part, u32)], halves: bool) -> Option<String> {
     })
 }
 
+/// What to type for the half of the day that an hour is in, written alone or
+/// with its minutes. An hour from 1 to 12 alone may be in either.
+fn half_of(hour: &str) -> Option<String> {
+    let alone = || {
+        let hour = hour.trim().parse().ok()?;
+        (!(1..=12).contains(&hour)).then(|| vec![(Part::Hour, hour)])
+    };
+    typed_as(Part::Half, &written(hour).or_else(alone)?, true)
+}
+
 /// What the field of a part shows: nothing, if it does not tell.
 fn told(l: &LiveElement) -> &str {
     l.value.as_deref().unwrap_or_default().trim()
@@ -483,9 +499,10 @@ fn told(l: &LiveElement) -> &str {
 fn has_typed(l: &LiveElement, typed: &str) -> bool {
     match (typed, typed.parse::<u32>()) {
         (_, Ok(n)) => told(l).parse() == Ok(n),
-        // Chrome counts the halves of the day.
-        ("a", _) if told(l) == "1" => true,
-        ("p", _) if told(l) == "2" => true,
+        // Chrome counts the halves of the day from 1. Safari counts them from
+        // 0, and has no name for them.
+        ("a", _) if told(l) == if l.label.is_empty() { "0" } else { "1" } => true,
+        ("p", _) if told(l) == if l.label.is_empty() { "1" } else { "2" } => true,
         _ => told(l).to_ascii_lowercase().starts_with(typed),
     }
 }
@@ -535,7 +552,8 @@ impl Engine {
                 Ok(Set::Done(None))
             }
             Role::TextField | Role::Other(_) if t.source == ElementSource::Ax => {
-                let is_part = Part::called(&live.label).is_some();
+                let nameless = takes_a_number(&live.role) && live.label.is_empty();
+                let is_part = nameless || Part::called(&live.label).is_some();
                 let is_whole = match live.role {
                     Role::TextField => may_be_a_date(value),
                     _ => of_a_date(&live.role),
@@ -551,7 +569,12 @@ impl Engine {
                     Some(i) => {
                         let typed = typed_alone(kinds[i], value, halves);
                         let typed = typed.ok_or_else(|| not_taken(example_of(kinds[i])));
-                        vec![(parts[i].1, typed.map_err(fail)?)]
+                        let mut all = vec![(parts[i].1, typed.map_err(fail)?)];
+                        // 16 is 4, and in the afternoon.
+                        let half = kinds.iter().position(|p| *p == Part::Half);
+                        let half = half.filter(|_| kinds[i] == Part::Hour);
+                        all.extend(half.and_then(|h| Some((parts[h].1, half_of(value)?))));
+                        all
                     }
                     None => {
                         let value = written(value).unwrap_or_default();
@@ -588,11 +611,19 @@ impl Engine {
             let all = s.chars().filter(|c| c.is_alphanumeric());
             all.flat_map(char::to_lowercase).collect()
         };
-        let field = t.live.as_ref().filter(|l| l.role.is_text_input());
-        // One that is empty may never tell what is in it, and one that shows
-        // it in its own way shows no other text now.
-        let tells = |v: &&str| !v.trim().is_empty() && v.len() <= SHORT && bare(v) != bare(value);
-        let Some(was) = field.and_then(|l| l.value.as_deref()).filter(tells) else {
+        let number = |s: &str| s.trim().parse::<f64>().ok();
+        let tells = |l: &LiveElement, v: &str| match takes_a_number(&l.role) {
+            // It tells that it is empty.
+            true => number(value).is_some_and(|n| number(v) != Some(n)),
+            // One that is empty may never tell what is in it, and one that
+            // shows it in its own way shows no other text now.
+            false => {
+                let short = !v.trim().is_empty() && v.len() <= SHORT;
+                l.role.is_text_input() && short && bare(v) != bare(value)
+            }
+        };
+        let told = t.live.as_ref().and_then(|l| Some((l, l.value.as_deref()?)));
+        let Some((_, was)) = told.filter(|(l, v)| tells(l, v)) else {
             return Ok(());
         };
         let is = |l: &LiveElement| l.value.as_deref() != Some(was);
@@ -982,10 +1013,15 @@ impl Engine {
         let field = |e: &RawElement| e.role.is_text_input() || matches!(e.role, Role::Other(_));
         let parts_in = |whole: &RawElement| -> Vec<(Part, NativeHandle)> {
             let within = |x: &Entry<'_>| x.above().any(|e| std::ptr::eq(e, whole));
-            let parts: Vec<(Part, NativeHandle)> = Entry::all(&now)
-                .filter(|x| its(x) && field(x.e) && within(x))
-                .filter_map(|x| Some((Part::called(&x.e.label)?, x.e.handle)))
-                .collect();
+            let mut parts: Vec<(Part, NativeHandle)> = Vec::new();
+            for x in Entry::all(&now).filter(|x| its(x) && field(x.e) && within(x)) {
+                // Safari has no name for the last one.
+                let after_the_minutes = parts.last().is_some_and(|(p, _)| *p == Part::Minute);
+                let nameless = x.e.label.is_empty() && takes_a_number(&x.e.role);
+                let half = (nameless && after_the_minutes).then_some(Part::Half);
+                let part = Part::called(&x.e.label).or(half);
+                parts.extend(part.map(|p| (p, x.e.handle)));
+            }
             let mut kinds: Vec<Part> = parts.iter().map(|(p, _)| *p).collect();
             kinds.sort();
             kinds.dedup();

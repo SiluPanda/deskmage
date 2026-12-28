@@ -33,6 +33,8 @@ struct Ways {
     goes_on: bool,
     /// Keys do nothing in them.
     deaf: bool,
+    /// They are of a date, or of a time.
+    parts: Parts,
 }
 
 /// [`Role`] is not `Copy`.
@@ -75,6 +77,7 @@ const MAC: Ways = Ways {
     focuses: true,
     goes_on: true,
     deaf: false,
+    parts: DAY,
 };
 /// Chrome and Edge on Windows.
 const WINDOWS: Ways = Ways {
@@ -109,12 +112,21 @@ const BOX: u64 = 3;
 const YES: u64 = 4;
 const NO: u64 = 5;
 const DATE: u64 = 6;
-const PARTS: [(u64, &str, usize); 3] = [
+/// Each with its name, and how much is typed into it.
+type Parts = [(u64, &'static str, usize); 3];
+const DAY: Parts = [
     (7, "Month Start", 2),
     (8, "Day Start", 2),
     (9, "Year Start", 4),
 ];
+const TIME: Parts = [
+    (7, "Hours Start", 2),
+    (8, "Minutes Start", 2),
+    (9, "AM/PM Start", 1),
+];
+const SAFARIS: Parts = [(7, "hour", 2), (8, "minutes", 2), (9, "", 1)];
 const NAME: u64 = 10;
+const HOURS: u64 = 11;
 const MENU: u64 = 20;
 const ENTRIES: [&str; 6] = ["Austria", "Brazil", "Delete", "Norway", "Peru", "Ukraine"];
 /// So many are in view when it opens.
@@ -129,6 +141,7 @@ struct State {
     no: bool,
     parts: [String; 3],
     name: String,
+    hours: String,
     /// What was typed into the part that has the focus, since it came there.
     typed: String,
     focus: u64,
@@ -159,6 +172,7 @@ impl Page {
                 no: false,
                 parts: Default::default(),
                 name: String::new(),
+                hours: String::new(),
                 typed: String::new(),
                 focus: NAME,
                 pressed: Vec::new(),
@@ -217,14 +231,18 @@ impl Page {
             (NO, Role::RadioButton, "No", on(s.no), Some(0)),
             (DATE, date, "Start", None, Some(0)),
         ];
-        for (i, (id, name, _)) in PARTS.into_iter().enumerate() {
-            let shows = match s.parts[i].as_str() {
-                "" => "0",
-                typed => typed,
+        for (i, (id, name, _)) in self.its.parts.into_iter().enumerate() {
+            let shows = match (s.parts[i].as_str(), name) {
+                ("", "") => "-1",
+                ("a", "") | ("", _) => "0",
+                ("p", "") | ("a", _) => "1",
+                ("p", _) => "2",
+                (typed, _) => typed,
             };
             is.push((id, part.clone(), name, Some(shows.into()), Some(5)));
         }
         is.push((NAME, Role::TextField, "Name", Some(s.name.clone()), Some(0)));
+        is.push((HOURS, part, "Hours a week", Some(s.hours.clone()), Some(0)));
         if open && (all || !self.its.away) {
             is.push((MENU, Role::Other("menu".into()), "", None, Some(0)));
             let menu = is.len() as u32 - 1;
@@ -351,7 +369,7 @@ impl PlatformAccessibility for Page {
         Box::pin(async move { self.live(h.0).ok_or(PlatformError::ElementGone) })
     }
     fn perform(&self, h: NativeHandle, op: ElementOp) -> PlatformFuture<'_, ()> {
-        let is_part = PARTS.iter().any(|p| p.0 == h.0);
+        let is_part = self.its.parts.iter().any(|p| p.0 == h.0);
         Box::pin(async move {
             match op {
                 ElementOp::Focus if self.its.focuses || !is_part => self.focus_on(h.0),
@@ -359,6 +377,7 @@ impl PlatformAccessibility for Page {
                 ElementOp::SetValue(v) => match self.its.set {
                     Told::Lie => {}
                     Told::Text if h.0 == LIST => self.state.lock().unwrap().country = v,
+                    Told::Text if h.0 == HOURS => self.state.lock().unwrap().hours = v,
                     _ => return Err(PlatformError::unsupported("a value")),
                 },
                 _ => return Err(PlatformError::unsupported("it does not do that")),
@@ -392,17 +411,18 @@ impl PlatformInput for Page {
     fn post_text(&self, text: &str, dest: KeyDest) -> PlatformResult<()> {
         let mut s = self.state.lock().unwrap();
         for c in text.chars().filter(|_| !self.its.deaf) {
-            let Some(i) = PARTS.iter().position(|p| p.0 == s.focus) else {
+            let parts = self.its.parts;
+            let Some(i) = parts.iter().position(|p| p.0 == s.focus) else {
                 continue;
             };
-            let long = PARTS[i].2;
+            let long = parts[i].2;
             if s.typed.len() == long {
                 s.typed.clear();
             }
             s.typed.push(c);
             s.parts[i] = s.typed.clone();
-            if self.its.goes_on && s.typed.len() == long && i + 1 < PARTS.len() {
-                s.focus = PARTS[i + 1].0;
+            if self.its.goes_on && s.typed.len() == long && i + 1 < parts.len() {
+                s.focus = parts[i + 1].0;
                 s.typed.clear();
             }
         }
@@ -684,6 +704,32 @@ async fn a_date_is_typed_part_by_part() {
     assert!(lost.contains("shows something else"), "{lost}");
 }
 
+/// Where the clock has twelve hours, a time has a field with AM and PM. Safari
+/// has no name for it.
+#[tokio::test(start_paused = true)]
+async fn a_time_goes_with_its_half_of_the_day() {
+    for (parts, hour) in [(TIME, "Hours Start"), (SAFARIS, "hour")] {
+        let (page, e) = Page::new(Ways { parts, ..MAC });
+        for (name, value, shows) in [
+            ("Start", "14:30", "02/30/p"),
+            ("Start", "9:05", "09/05/a"),
+            ("Start", "12:15 pm", "12/15/p"),
+            ("Start", "00:15", "12/15/a"),
+            // The hour alone: 16 can only be in the afternoon.
+            (hour, "16", "04/15/p"),
+            (hour, "7", "07/15/p"),
+            (hour, "0", "12/15/a"),
+            (hour, "13:45", "01/15/p"),
+        ] {
+            let done = set(&e, ExecMode::Auto, name, value).await;
+            assert_eq!(done, BatchStatus::Completed, "{hour}: {value}");
+            assert_eq!(page.date(), shows, "{hour}: {value}");
+        }
+        let takes = error(&set(&e, ExecMode::Auto, hour, "24").await);
+        assert_eq!(takes, "this takes an hour, as in 14");
+    }
+}
+
 /// A text field said that it took a value, and shows its old one.
 #[tokio::test(start_paused = true)]
 async fn a_field_that_takes_nothing_is_no_success() {
@@ -696,6 +742,21 @@ async fn a_field_that_takes_nothing_is_no_success() {
     assert_eq!(same, BatchStatus::Completed);
     let old = error(&set(&e, ExecMode::Auto, "Name", "Robin").await);
     assert!(old.contains("shows what was there before"), "{old}");
+    // A box for a number tells that nothing is in it.
+    for was in ["", "7"] {
+        page.state.lock().unwrap().hours = was.into();
+        let old = error(&set(&e, ExecMode::Auto, "Hours a week", "12").await);
+        assert!(old.contains("shows what was there before"), "{old}");
+    }
+    let same = set(&e, ExecMode::Auto, "Hours a week", "7.0").await;
+    assert_eq!(same, BatchStatus::Completed);
+    let (page, e) = Page::new(Ways {
+        set: Told::Text,
+        ..MAC
+    });
+    let done = set(&e, ExecMode::Auto, "Hours a week", "12").await;
+    assert_eq!(done, BatchStatus::Completed);
+    assert_eq!(page.state.lock().unwrap().hours, "12");
 }
 
 /// A stop ends it, wherever it is.

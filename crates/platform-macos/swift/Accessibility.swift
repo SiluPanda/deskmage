@@ -1331,7 +1331,25 @@ private func setValue(_ el: AXUIElement, pid: pid_t, _ text: String) -> Int32 {
         // A check box: pressed if it is not that way yet.
         return now.doubleValue == n ? 0 : act(el, "AXPress")
     }
-    return AXUIElementSetAttributeValue(el, "AXValue" as CFString, n as CFNumber).rawValue
+    // Chromium takes a number only as a text. At any other it says that all is
+    // well, and empties the box.
+    let value: CFTypeRef = isChromium(pid) ? inDigits(text, n) as CFString : n as CFNumber
+    return AXUIElementSetAttributeValue(el, "AXValue" as CFString, value).rawValue
+}
+
+/// The number `n` in digits: as it was written in `text`, if that has nothing
+/// else.
+private func inDigits(_ text: String, _ n: Double) -> String {
+    let text = text.trimmingCharacters(in: .whitespaces)
+    if text.allSatisfy({ "0123456789.-".contains($0) }) { return text }
+    return n == n.rounded() && abs(n) < 1e15 ? String(Int64(n)) : String(n)
+}
+
+/// Whether `text`, which means the number `n`, is written as `digits` there: 1
+/// for yes, 0 for no.
+@_cdecl("od_test_in_digits")
+public func od_test_in_digits(_ text: UnsafePointer<CChar>?, _ n: Double, _ digits: UnsafePointer<CChar>?) -> Int32 {
+    inDigits(odString(text), n) == odString(digits) ? 1 : 0
 }
 
 /// Where the cursor is in a text, and how long that is. One of them is

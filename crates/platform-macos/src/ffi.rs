@@ -194,6 +194,7 @@ unsafe extern "C" {
     fn od_test_text_changes(old: *const c_char, new: *const c_char) -> i32;
     fn od_test_app_around(executable: *const c_char) -> i32;
     fn od_test_age(pid: i32) -> i64;
+    fn od_test_in_digits(text: *const c_char, n: f64, digits: *const c_char) -> i32;
 }
 
 // ------------------------------------------------------------------ system
@@ -1627,6 +1628,26 @@ mod tests {
             ("/usr/bin/vim", None),
         ] {
             assert_eq!(app(executable), its, "{executable}");
+        }
+    }
+
+    /// Chromium takes no number, only what a person would type for it.
+    #[test]
+    fn a_number_is_written_in_digits() {
+        for (text, n, digits) in [
+            (" 12 ", 12.0, "12"),
+            ("3.50", 3.5, "3.50"),
+            ("-7", -7.0, "-7"),
+            ("50%", 0.5, "0.5"),
+            ("50%", 50.0, "50"),
+            ("on", 1.0, "1"),
+            ("1e3", 1000.0, "1000"),
+        ] {
+            let (from, to) = (CString::new(text).unwrap(), CString::new(digits).unwrap());
+            // SAFETY: both strings end with a NUL and outlive the call, which
+            // only reads them.
+            let same = unsafe { od_test_in_digits(from.as_ptr(), n, to.as_ptr()) };
+            assert_eq!(same, 1, "{text}");
         }
     }
 
