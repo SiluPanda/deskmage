@@ -19,6 +19,11 @@ All notable changes to `deskmage` are documented in this file.
 - The pointer fades in and out, and a small ring spreads where it stops.
 - With "Reduce motion" on, things only fade. With "Reduce transparency" on,
   nothing shines through.
+- **Linux and Windows move the same way.** The pill grows to its new words
+  while they roll into each other. The approval card, the rings and the pointer
+  come and go softly. The card is as high as its text, with rounder buttons
+  that light up as they begin to take clicks. If animations are turned off in
+  the desktop's settings, nothing moves.
 
 ### Improved
 

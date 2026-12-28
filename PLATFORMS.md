@@ -139,6 +139,10 @@ on the overlay counts only if the kernel's input devices saw a button press or a
 that moment, and no other click came with it. That needs the `input` group, as the kill
 switch does; without it the overlay does not start.
 
+Without a compositor, only the agent's cursor moves: a window that is cut to its drawing
+cannot fade. If the desktop tells its X programs that the user wants no animations
+(XSETTINGS, `Gtk/EnableAnimations`), nothing moves.
+
 The overlay may fail to start: there may be no X display, no SHAPE or XInput2
 extension, or no font. deskmage then says why. With no review card to show, every step
 that needs the user's confirmation is refused.
@@ -350,6 +354,8 @@ window.
 Coordinates are the desktop's physical pixels: deskmage is per-monitor DPI aware. The
 overlay lays itself out at the primary monitor's scale, so its text is as large as the
 apps'.
+
+With "Animation effects" off in Windows' settings, nothing on the overlay moves.
 
 There is no menu bar. After Esc Esc, or after the user takes the mouse, the pill says
 so, and the user's own click on it resumes, as on Linux. Windows says where each click
