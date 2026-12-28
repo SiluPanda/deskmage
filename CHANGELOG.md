@@ -37,6 +37,13 @@ All notable changes to `deskmage` are documented in this file.
 
 ### Fixed
 
+- **Every button that empties the trash asks you first.** "Empty" in the
+  Finder's Trash window and "Empty Recycle Bin" on Windows ran without asking,
+  and only the system's own warning was left. Both now wait for your click, in
+  18 languages.
+- On a Mac, while the command bar is open, Deskmage looks at the app you work
+  in, and no longer at its own bar.
+- On a Mac, an app that does not answer holds Deskmage up for a second less.
 - **On Linux, the approval card for a menu's command points at the file again,**
   and comes 2.4 seconds sooner. Deskmage closes the menu before it asks. In
   GNOME's newer apps it did not notice that the menu was gone: it pressed

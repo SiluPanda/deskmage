@@ -147,6 +147,8 @@ const DELETE: Table = &[
             "descartar",
             "não salvar",
             "não guardar",
+            "esvaziar reciclagem",
+            "esvaziar a reciclagem",
         ],
     ),
     (
@@ -171,6 +173,8 @@ const DELETE: Table = &[
             "wissen",
             "prullenmand legen",
             "leeg prullenmand",
+            "prullenbak leegmaken",
+            "prullenbak legen",
             "de-installeren",
             "verwijder app",
             "niet bewaren",
@@ -198,13 +202,25 @@ const DELETE: Table = &[
             "odrzuć",
         ],
     ),
-    ("tr", &["sil", "kaldır", "çöp sepetini boşalt", "kaydetme"]),
+    (
+        "tr",
+        &[
+            "sil",
+            "kaldır",
+            "çöp sepetini boşalt",
+            "çöp kutusunu boşalt",
+            "geri dönüşüm kutusunu boşalt",
+            "geri dönüşüm kutusu'nu boşalt",
+            "kaydetme",
+        ],
+    ),
     (
         "id",
         &[
             "hapus",
             "buang",
             "kosongkan sampah",
+            "kosongkan recycle bin",
             "copot pemasangan",
             "jangan simpan",
         ],
@@ -227,6 +243,7 @@ const DELETE: Table = &[
             "вилучити",
             "стерти",
             "очистити кошик",
+            "спорожнити кошик",
             "не зберігати",
         ],
     ),
@@ -237,6 +254,7 @@ const DELETE: Table = &[
             "消去",
             "ゴミ箱に入れる",
             "ゴミ箱を空にする",
+            "ごみ箱を空にする",
             "アンインストール",
             "保存しない",
             "破棄",
@@ -252,6 +270,8 @@ const DELETE: Table = &[
             "移到垃圾桶",
             "清空废纸篓",
             "清空垃圾桶",
+            "清空回收站",
+            "清理資源回收筒",
             "卸载",
             "解除安裝",
             "抹掉",
@@ -275,8 +295,21 @@ const DELETE: Table = &[
             "탈퇴",
         ],
     ),
-    ("hi", &["हटाएं", "हटाएँ", "मिटाएं", "मिटाएँ"]),
-    ("ar", &["حذف", "احذف", "مسح", "إزالة", "إفراغ سلة المهملات"]),
+    (
+        "hi",
+        &["हटाएं", "हटाएँ", "मिटाएं", "मिटाएँ", "रीसायकल बिन खाली करें"],
+    ),
+    (
+        "ar",
+        &[
+            "حذف",
+            "احذف",
+            "مسح",
+            "إزالة",
+            "إفراغ سلة المهملات",
+            "إفراغ سلة المحذوفات",
+        ],
+    ),
 ];
 
 const FINANCE: Table = &[
@@ -655,6 +688,29 @@ const SUBMIT: Table = &[
     ("ar", &["متابعة", "تأكيد", "التالي", "موافق", "قبول"]),
 ];
 
+/// All that a button says which empties the trash that its window shows: the
+/// Finder's "Empty".
+const EMPTY: Table = &[
+    ("en", &["empty"]),
+    ("es", &["vaciar"]),
+    ("fr", &["vider"]),
+    ("de", &["entleeren", "leeren"]),
+    ("pt", &["esvaziar"]),
+    ("it", &["svuota"]),
+    ("nl", &["leeg", "legen", "leegmaken", "maak leeg"]),
+    ("sv", &["töm"]),
+    ("pl", &["opróżnij", "wyczyść"]),
+    ("tr", &["boşalt"]),
+    ("id", &["kosongkan"]),
+    ("ru", &["очистить"]),
+    ("uk", &["очистити", "спорожнити"]),
+    ("ja", &["空にする"]),
+    ("zh", &["清空", "清倒", "清理"]),
+    ("ko", &["비우기"]),
+    ("hi", &["खाली करें"]),
+    ("ar", &["إفراغ", "تفريغ"]),
+];
+
 /// Where dragging something deletes it.
 const TRASH: Table = &[
     ("es", &["papelera"]),
@@ -792,6 +848,11 @@ impl Lexicon {
             .any(|f| self.0.iter().any(|p| contains_phrase(f, p)))
     }
 
+    /// True if `label` is one of the phrases, and says no more.
+    pub(super) fn is(&self, label: &str) -> bool {
+        label_forms(label).iter().any(|f| self.0.contains(f))
+    }
+
     #[cfg(test)]
     pub(super) fn phrases(&self) -> &[String] {
         &self.0
@@ -802,6 +863,7 @@ pub(super) static SEND_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new
 pub(super) static DELETE_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(DELETE));
 pub(super) static FINANCE_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(FINANCE));
 pub(super) static SUBMIT_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(SUBMIT));
+pub(super) static EMPTY_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(EMPTY));
 pub(super) static TRASH_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(TRASH));
 pub(super) static PAST_A_WARNING_LABELS: LazyLock<Lexicon> =
     LazyLock::new(|| Lexicon::new(PAST_A_WARNING));

@@ -177,6 +177,59 @@ fn red_labels_by_category() {
     }
 }
 
+/// If the system's own warning is turned off, one press empties the trash.
+#[test]
+fn what_empties_the_trash_is_red() {
+    let red = |a: &str, role: Role, label: &str| {
+        let v = press(&app(a), role, label);
+        assert_eq!(v.tier, RiskTier::Red, "{label} in {a} → {v:?}");
+        assert!(v.reasons.iter().any(|r| r.code == "delete_data"), "{v:?}");
+    };
+    let mac = "com.apple.finder";
+    for label in [
+        "Empty",
+        "Entleeren",
+        "Vider",
+        "Vaciar",
+        "Svuota",
+        "Töm",
+        "Очистить",
+        "空にする",
+        "清倒",
+        "비우기",
+    ] {
+        red(mac, Role::Button, label);
+    }
+    for label in ["Empty Trash…", "Empty Bin…"] {
+        red(mac, Role::MenuItem, label);
+    }
+    for label in [
+        "Empty Recycle Bin",
+        "Papierkorb leeren",
+        "Vider la Corbeille",
+        "Vaciar Papelera de reciclaje",
+        "Esvaziar Reciclagem",
+        "Prullenbak leegmaken",
+        "Geri Dönüşüm Kutusu'nu Boşalt",
+        "ごみ箱を空にする",
+        "清空回收站",
+        "清理資源回收筒",
+    ] {
+        red("explorer.exe", Role::MenuItem, label);
+        red("com.example.app", Role::Button, label);
+    }
+    // A file that is called so, a new file, and a form's button.
+    for (a, role, label) in [
+        (mac, Role::Row, "Empty"),
+        ("org.gnome.Nautilus", Role::MenuItem, "Empty Document"),
+        ("com.example.app", Role::Button, "Empty"),
+        ("com.example.app", Role::Button, "Очистить"),
+    ] {
+        let v = press(&app(a), role, label);
+        assert_eq!(v.tier, RiskTier::Yellow, "{label} in {a} → {v:?}");
+    }
+}
+
 /// One row per language: send, delete and pay labels that must be Red, then
 /// ordinary ones that must stay Yellow.
 #[test]
