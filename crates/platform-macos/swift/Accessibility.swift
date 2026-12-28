@@ -371,6 +371,16 @@ public func od_test_app_around(_ executable: UnsafePointer<CChar>?) -> Int32 {
     app(around: URL(fileURLWithPath: odString(executable))).map { Int32($0.path.utf8.count) } ?? -1
 }
 
+/// The window of `pid` that has the keyboard, else its main one. An app that
+/// hangs lets each question wait until it times out, so it gets only one.
+private func workWindow(_ pid: pid_t) -> AXUIElement? {
+    let app = appElement(pid)
+    var v: CFTypeRef?
+    let answer = AXUIElementCopyAttributeValue(app, "AXFocusedWindow" as CFString, &v)
+    if answer == .success, let window = asElement(v as AnyObject?) { return window }
+    return answer == .cannotComplete ? nil : asElement(copyAttr(app, "AXMainWindow"))
+}
+
 private func writeApp(_ w: inout JSONWriter, pid: pid_t, windowTitle: Bool, page: String? = nil) {
     let id = appIdentity(pid)
     w.beginObject("app")
@@ -379,9 +389,7 @@ private func writeApp(_ w: inout JSONWriter, pid: pid_t, windowTitle: Bool, page
     w.field("bundle_id", id.bundleId)
     w.field("url", page)
     if windowTitle {
-        let app = appElement(pid)
-        let win = asElement(copyAttr(app, "AXFocusedWindow")) ?? asElement(copyAttr(app, "AXMainWindow"))
-        w.field("window_title", win.flatMap { asString(copyAttr($0, "AXTitle")) })
+        w.field("window_title", workWindow(pid).flatMap { asString(copyAttr($0, "AXTitle")) })
     }
     w.endObject()
 }
