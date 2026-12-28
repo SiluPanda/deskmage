@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -87,6 +87,11 @@ tell(JSON.stringify({
 }));
 ";
 
+/// The versions of KWin that type any letter that they are told. The ones
+/// before drop those that the layout in use does not have; of the ones after,
+/// which take their input another way, that is not known.
+const TYPES_ANYTHING: std::ops::Range<[u32; 3]> = [6, 6, 0]..[6, 8, 80];
+
 /// The first version of Plasma whose portal turns the wheel by clicks. The
 /// ones before turn it by a pixel for each, of which a click has 15.
 const TURNS_BY_CLICKS: [u32; 3] = [6, 8, 80];
@@ -109,18 +114,17 @@ impl Pointer {
     }
 }
 
-/// How far the portal has to turn the wheel for one click of it, by what KWin
-/// says of itself.
-fn a_click(about: &str) -> i32 {
-    let said = about
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("KWin version:"));
-    let parts = said.map(|v| v.trim().split('.').map_while(|n| n.parse().ok()));
-    let version: Vec<u32> = parts.into_iter().flatten().collect();
-    match version.as_slice() >= TURNS_BY_CLICKS.as_slice() {
-        true => 1,
-        false => PIXELS_OF_A_CLICK,
-    }
+/// The version in what KWin says of itself (zeros: it does not say).
+fn version(about: &str) -> [u32; 3] {
+    let mut lines = about.lines();
+    let said = lines.find_map(|l| l.trim().strip_prefix("KWin version:"));
+    let said = said.unwrap_or_default().trim();
+    let number = |part: &str| {
+        let end = part.find(|c: char| !c.is_ascii_digit());
+        part[..end.unwrap_or(part.len())].parse().unwrap_or(0)
+    };
+    let mut parts = said.split('.').map(number);
+    std::array::from_fn(|_| parts.next().unwrap_or(0))
 }
 
 /// A window as KWin has it.
@@ -217,8 +221,7 @@ struct Ids {
 /// KWin, and what is known of its windows.
 pub struct Kwin {
     conn: Connection,
-    /// How far the portal has to turn the wheel for one click of it.
-    pub wheel_click: i32,
+    version: [u32; 3],
     /// Where scripts are put for KWin to read: only the user can.
     folder: PathBuf,
     waiting: Waiting,
@@ -255,14 +258,33 @@ impl Kwin {
         there.map_err(|e| from_zbus(e, "listening to KWin"))?;
         let about = call::<_, String>(&conn, KWIN, "/KWin", KWIN, "supportInformation", &());
         let about = about.await.unwrap_or_default();
-        Ok(Kwin {
+        let kwin = Kwin {
             conn,
-            wheel_click: a_click(&about),
+            version: version(&about),
             folder,
             waiting,
             ids: Mutex::default(),
             one: tokio::sync::Mutex::default(),
-        })
+        };
+        kwin.tidy().await;
+        Ok(kwin)
+    }
+
+    /// Take out the scripts of a deskmage that was killed before it could.
+    /// Their files are still there, with its process id in the name.
+    async fn tidy(&self) {
+        let left = |file: std::fs::DirEntry| {
+            let name = file.file_name().into_string().ok()?;
+            let name = name.strip_suffix(".js")?;
+            let (pid, script) = name.strip_prefix("deskmage-")?.split_once('-')?;
+            let (pid, _) = (pid.parse::<u32>().ok()?, script.parse::<u32>().ok()?);
+            let runs = pid == std::process::id() || Path::new(&format!("/proc/{pid}")).exists();
+            (!runs).then(|| name.to_string())
+        };
+        let files = std::fs::read_dir(&self.folder).into_iter().flatten();
+        for name in files.flatten().filter_map(left) {
+            self.take_out(&name).await;
+        }
     }
 
     async fn scripting(
@@ -315,7 +337,10 @@ impl Kwin {
     }
 
     async fn unload(&self, script: u32) {
-        let name = Self::name(script);
+        self.take_out(&Self::name(script)).await;
+    }
+
+    async fn take_out(&self, name: &str) {
         let _ = std::fs::remove_file(self.folder.join(format!("{name}.js")));
         let _ = self.scripting("unloadScript", &(name,)).await;
     }
@@ -342,6 +367,19 @@ impl Kwin {
         lock(&self.waiting).remove(&script);
         self.unload(script).await;
         answer
+    }
+
+    /// How far the portal has to turn the wheel for one click of it.
+    pub fn a_click(&self) -> i32 {
+        match self.version >= TURNS_BY_CLICKS {
+            true => 1,
+            false => PIXELS_OF_A_CLICK,
+        }
+    }
+
+    /// Whether it types letters that no layout has.
+    pub fn types_anything(&self) -> bool {
+        TYPES_ANYTHING.contains(&self.version)
     }
 
     pub async fn pointer(&self) -> PlatformResult<Pointer> {
@@ -774,19 +812,62 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_click_of_the_wheel_is_as_far_as_this_kwin_takes_it() {
-        for (about, click) in [
+    fn scripts_of_a_killed_deskmage_are_taken_out() {
+        let fake = Fake::default();
+        let (kwin, _server) = over(&fake);
+        // No process has a number this high.
+        let ours = format!("deskmage-{}-900001", std::process::id());
+        let names = [
+            "deskmage-4100200300-7",
+            &ours,
+            "deskmage-notes-7",
+            "other-1-2",
+        ];
+        for name in names {
+            std::fs::write(kwin.kwin.folder.join(format!("{name}.js")), "").unwrap();
+            let script = (name.to_string(), String::new(), true);
+            lock(&fake.0).scripts.push(script);
+        }
+        let there = kwin.kwin.clone();
+        let tidied = async move {
+            there.tidy().await;
+            Ok(())
+        };
+        kwin.bus.block(tidied).unwrap();
+        let left: Vec<String> = lock(&fake.0).scripts.iter().map(|s| s.0.clone()).collect();
+        assert_eq!(left, names[1..]);
+        for (name, stays) in names.iter().zip([false, true, true, true]) {
+            let file = kwin.kwin.folder.join(format!("{name}.js"));
+            assert_eq!(file.exists(), stays, "{name}");
+        }
+        std::fs::remove_dir_all(&kwin.kwin.folder).unwrap();
+    }
+
+    #[test]
+    fn what_kwin_can_do_goes_by_its_version() {
+        for (about, click, anything) in [
             (
                 "KWin Support Information:\nKWin version: 6.6.7\nQt Version: 6.10.2",
                 15,
+                true,
             ),
-            ("KWin version: 6.8.4", 15),
-            ("KWin version: 6.8.80", 1),
-            ("  KWin version: 6.9.0 (compiled against 6.9.0)", 1),
-            ("KWin version: 7.0", 1),
-            ("", 15),
+            ("KWin version: 6.5.5", 15, false),
+            ("KWin version: 6.8.4", 15, true),
+            ("KWin version: 6.8.80", 1, false),
+            (
+                "  KWin version: 6.9.0-dev (compiled against 6.9.0)",
+                1,
+                false,
+            ),
+            ("KWin version: 7", 1, false),
+            ("", 15, false),
         ] {
-            assert_eq!(a_click(about), click, "{about}");
+            let fake = Fake::default();
+            lock(&fake.0).about = about.into();
+            let (kwin, _server) = over(&fake);
+            let can = (kwin.kwin.a_click(), kwin.kwin.types_anything());
+            assert_eq!(can, (click, anything), "{about}");
+            std::fs::remove_dir(&kwin.kwin.folder).unwrap();
         }
     }
 

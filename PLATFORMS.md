@@ -22,7 +22,7 @@ through `zbus`, X11 through `x11rb`. Building needs no `cmake` and no `-dev` pac
 
 | capability | X11 | Wayland |
 |---|---|---|
-| accessibility | AT-SPI2 on the accessibility bus | same; positions come from GNOME's shell (below) |
+| accessibility | AT-SPI2 on the accessibility bus | same; positions come from GNOME's shell or KDE's KWin (below) |
 | synthetic input | XTEST: the keys of the layout in use, and spare ones for what it lacks | the RemoteDesktop portal; the desktop asks the user, and remembers the answer if the user lets it |
 | the user's own input (mouse yield, Esc×2) | XInput2 raw events; XTEST devices are synthetic | the kernel's `/dev/input` devices (the `input` group) |
 | capture | frames scaled by the server (XRender), damage-driven, with a keyframe a second; screenshots | portal screenshots only |
@@ -40,13 +40,24 @@ margin is allowed for.
 On Wayland no app knows where its window is. GNOME's shell does: it is an app on the
 accessibility bus too, and its tree has every window where it is drawn, shadow included.
 deskmage finds the window in front there by its size and by a table of the shadows that
-toolkits draw. If nothing in the table fits, or another window lies on top, or the desktop is not GNOME,
-the place counts as unknown. Then nothing is clicked: a control is still pressed
-through accessibility, and a step that needs the mouse fails and says why.
+toolkits draw. If nothing in the table fits, or another window lies on top, the place counts as
+unknown.
+
+KDE's KWin knows it as well, and runs small scripts for any app that the user has started. deskmage
+gives it one that tells the windows, their places and what lies on top of what, one that says when
+that changes, one that brings a window to the front, and one that tells where the pointer is. They
+only read, apart from the third, and are taken out again when deskmage ends.
+
+On any other Wayland desktop every place is unknown. Where a place is unknown, nothing is clicked: a
+control is still pressed through accessibility, and a step that needs the mouse fails and says why.
 
 On a screen scaled to 150% or 200%, apps count positions in different units: GTK 3, Qt and
 Chrome's own buttons in points, a page in Chrome in pixels. deskmage works out which from the
 window's size, on X11 and on Wayland.
+
+KDE's portal moves the pointer only by a distance, unless the screen is shared as well. deskmage
+does not ask for the screen: it asks KWin where the pointer is, moves it the rest of the way, and
+asks again before it clicks. The wheel turns by pixels there, 15 for a click of it, up to Plasma 6.8.
 
 
 Opening an app raises the window it has, or starts it from its desktop entry, and is done
@@ -85,7 +96,8 @@ with an error. Esc Esc does not have to wait for that.
 On Wayland GNOME looks for the key itself, in the layout in use, and drops a letter that is not
 there. So text goes into fields through accessibility in every mode. Where only keys work, as in
 Chrome and in terminals, deskmage reads the layouts from XWayland first, and refuses a text with a
-letter that none of them has. A shortcut whose letter one of your layouts lacks (Ctrl+C with a
+letter that none of them has. KDE types any letter since Plasma 6.6, also one that no layout has.
+A shortcut whose letter one of your layouts lacks (Ctrl+C with a
 Russian one) goes out as the key itself, as you would press it. With Shift as well, GTK 4 apps do
 not find it while that layout is in use, for you neither.
 

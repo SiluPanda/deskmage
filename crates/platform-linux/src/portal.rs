@@ -608,6 +608,11 @@ impl RemoteSession {
         self.scale_of(self.stream_at(x, y)?).await.map(drop)
     }
 
+    /// Whether the desktop types letters that no layout has.
+    pub fn types_anything(&self) -> bool {
+        self.kwin.as_ref().is_some_and(Kwin::types_anything)
+    }
+
     /// Where the pointer is, if the desktop tells.
     pub async fn pointer_at(&self) -> PlatformResult<Option<Point>> {
         match &self.kwin {
@@ -745,7 +750,7 @@ impl RemoteSession {
         const VERTICAL: u32 = 0;
         const HORIZONTAL: u32 = 1;
         self.permits_pointer()?;
-        let click = self.kwin.as_ref().map_or(1, |k| k.wheel_click);
+        let click = self.kwin.as_ref().map_or(1, Kwin::a_click);
         for (axis, clicks) in [(VERTICAL, dy), (HORIZONTAL, dx)] {
             if clicks != 0 {
                 let body = (&self.session, Self::no_options(), axis, clicks * click);

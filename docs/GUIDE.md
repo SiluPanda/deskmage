@@ -74,10 +74,10 @@ Linux and Windows have no such grants:
   does not start: `sudo usermod -aG input $USER`, then log out and in again. This lets every program
   you run read your keyboard. A session on Xorg, if your login screen offers one, does without it.
 - The first time on Wayland, the desktop asks whether deskmage may use your keyboard and mouse. In
-  GNOME, turn on "Allow Remote Interaction", then click "Share". It remembers your answer. If you
-  have more than one screen, choose all that deskmage may use before you share.
-- Only GNOME tells where windows are on Wayland. On KDE and other Wayland desktops deskmage presses
-  controls through accessibility and never clicks. On X11 it does both everywhere.
+  KDE, click "Approve". In GNOME, turn on "Allow Remote Interaction", then click "Share", and if you
+  have more than one screen, first choose all that deskmage may use. Both remember your answer.
+- Only GNOME and KDE Plasma 6 tell where windows are on Wayland. On other Wayland desktops deskmage
+  presses controls through accessibility and never clicks. On X11 it does both everywhere.
 - On Linux, browsers and many other apps tell what they show only once your desktop's accessibility
   is on, and on Ubuntu it is off at first. GNOME's own apps always do. `deskmage task` asks once
   whether to turn it on. Or do it yourself:

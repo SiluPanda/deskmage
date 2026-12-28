@@ -298,6 +298,10 @@ impl PlatformInput for PortalInput {
 
     fn has_no_key_for(&self, text: &str) -> Option<char> {
         let there = (self.read_layouts)();
+        if self.session.types_anything() {
+            *lock(&self.layouts) = there;
+            return None;
+        }
         let lacks = there.as_ref().and_then(|l| l.lacks(text));
         *lock(&self.layouts) = there;
         lacks

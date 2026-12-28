@@ -279,7 +279,12 @@ pub fn judge(f: &Facts) -> Vec<Check> {
             Ok(false) => "AT-SPI2 off: browsers and Qt apps do not tell what they show".into(),
             Err(e) => format!("no AT-SPI2 bus: {e}"),
         },
-        fix: "gsettings set org.gnome.desktop.interface toolkit-accessibility true, then restart them",
+        fix: match &f.a11y {
+            Err(_) => "install at-spi2-core, then log out and in again",
+            _ => {
+                "gsettings set org.gnome.desktop.interface toolkit-accessibility true, then restart them"
+            }
+        },
     });
     if wayland {
         out.push(Check {
@@ -487,7 +492,7 @@ mod tests {
         assert!(!check(&c, "Synthetic input").ok && !check(&c, "Screen").ok);
         f.x11 = None;
         assert_eq!(check(&judge(&f), "Overlay").found, "no XWayland display");
-        // Only GNOME's shell tells where windows are.
+        // Only GNOME's shell and KDE's KWin tell where windows are.
         assert!(check(&judge(&f), "Clicks").ok);
         f.tells = None;
         let c = judge(&f);
@@ -521,6 +526,14 @@ mod tests {
         assert_eq!(
             check(&c, "Shell sandbox").found,
             "nothing; kernel has no Landlock"
+        );
+        // Turning on what is not there would not help.
+        assert!(check(&c, "Accessibility").fix.starts_with("gsettings"));
+        f.a11y = Err("it is not running".into());
+        assert!(
+            check(&judge(&f), "Accessibility")
+                .fix
+                .starts_with("install at-spi2-core")
         );
         // Installing what is there would not help.
         f.bwrap = true;

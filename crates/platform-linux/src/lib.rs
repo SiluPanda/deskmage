@@ -20,8 +20,9 @@
 //!
 //! Tested here against fakes that speak the real protocols (a D-Bus
 //! accessibility tree and desktop portal, an X server, the sound tools).
-//! It has run live under GNOME, on X11 and on Wayland. `PLATFORMS.md` lists
-//! what that showed, and what still waits for a live desktop (KDE).
+//! It has run live under GNOME and KDE Plasma 6, on X11 and on Wayland.
+//! `PLATFORMS.md` lists what that showed, and what still waits for a live
+//! desktop.
 
 #![forbid(unsafe_code)]
 
