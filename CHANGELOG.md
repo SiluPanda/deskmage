@@ -103,6 +103,8 @@ Ubuntu 26.04, and for the right day and time in a calendar.
   default browser.
 - On a Mac, Deskmage waits until Firefox has taken a text before it goes on to the next field. On a
   busy page, that text could go into the field before.
+- On a Mac, a second text for the same field in Firefox comes after the first. Before, it came in front
+  of it: "s", "o" and "cks" made "cksos".
 - On Linux, Firefox keeps all of a text. Before, the second of two lines could be lost, while the step
   said that it was done.
 - **On Linux, Deskmage reads the words of a page in Firefox,** and what its fields hold. Before, it saw
