@@ -190,11 +190,11 @@ impl<W: Write> Teller<W> {
         match e {
             BatchEvent::Step(s) => self.step(s),
             BatchEvent::ConfirmPending {
-                summary, reason, ..
+                summary, detail, ..
             } => {
                 let ask = self.style.bold(&format!("{summary}?"));
-                self.line(&format!("  ! {ask} ({reason})"))?;
-                self.line("    The red card on your screen waits for your answer.")
+                self.line(&format!("  ! {ask}"))?;
+                self.line(&format!("    {detail} Please answer on the card."))
             }
             BatchEvent::Yielded { .. } => self
                 .line("  ! You took the mouse. Click the note at the top of your screen to go on."),
@@ -335,7 +335,8 @@ mod tests {
                 request_id: 1,
                 step: 0,
                 summary: "Press “Delete” in Contacts".into(),
-                reason: "it deletes something".into(),
+                reason: "delete_data: \"Delete\"".into(),
+                detail: "This deletes something.".into(),
             })
             .unwrap();
             t.event(&step("press", "Pressing “Delete”", StepOutcome::Denied))
@@ -357,8 +358,8 @@ mod tests {
             [
                 "  ✓ Opening Contacts",
                 "  ✗ Pressing “Add”: it is not there",
-                "  ! Press “Delete” in Contacts? (it deletes something)",
-                "    The red card on your screen waits for your answer.",
+                "  ! Press “Delete” in Contacts?",
+                "    This deletes something. Please answer on the card.",
                 "  ✗ Pressing “Delete”: you did not approve it",
                 "Anna is in your contacts. (1 step, 8.2 s)",
             ]

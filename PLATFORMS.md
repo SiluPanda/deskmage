@@ -240,7 +240,7 @@ keyboard and a mouse of its own, which play the user:
 With GNOME 46 as Ubuntu 24.04 has it, and GNOME 50 as Ubuntu 26.04 has it, on virtual screens:
 
 - 30 everyday requests to the small local model: 27 went right on 24.04 and 25 on 26.04. Two of the
-  others waited for a click on the red card, which nobody could give there. And 21 for events on a
+  others waited for a click on the approval card, which nobody could give there. And 21 for events on a
   day, and at a time, that a person would name: 21 and 21 ([docs/MODEL.md](docs/MODEL.md)).
 - Nine of GNOME's own apps opened by name, and four of them once more from behind the others.
   Each was in front afterwards. (Up to 0.2.0, most of them opened without a window on 26.04.)
@@ -267,7 +267,7 @@ when it was clicked:
 
 On Ubuntu 26.04 with KDE Plasma 6.6, on virtual screens, everyday requests to the small local model,
 in Dolphin (25.12), Kate and KCalc: a folder shown, a new folder, a new name for a file, a file moved,
-one put in the trash (the red card comes first, and points at the file), a file opened, a sum, and a
+one put in the trash (the approval card comes first, and points at the file), a file opened, a sum, and a
 line added to a file and saved.
 
 - On Wayland, in a virtual PC (QEMU) with a keyboard and a mouse of its own, which play the user:

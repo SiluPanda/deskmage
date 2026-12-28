@@ -356,7 +356,7 @@ no frames are arriving. They never wait out the timeout.
 | `event` | fields |
 |---|---|
 | `step` | a step report (below), sent as each step finishes |
-| `confirm_pending` | `request_id`, `step`, `summary`, `reason`: a Red step is waiting for the human |
+| `confirm_pending` | `request_id`, `step`, `summary`, `reason` (the rules, by name), `detail` (the same in words, as on the card): a Red step is waiting for the human |
 | `confirm_resolved` | `request_id`, `approved` |
 | `yielded` | `step`: while the agent had the pointer (`drive`, or such a step in `auto`) the human moved or clicked the physical mouse, so the agent let go of the pointer and paused |
 | `resumed` | `step`: the human said to go on (a click on the pill, or Resume in the menu bar on macOS), and the agent continued |

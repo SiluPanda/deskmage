@@ -107,7 +107,7 @@ Please read the number with this in mind:
   7), and we fixed bugs in Deskmage that they showed. New requests would go a little worse.
 - Three of the requests are in the training data, word for word: the two calculator modes and "open
   Photoshop". The other 27 are not.
-- Two need a click on the red card: the trash, and deleting a contact. A script gave it here.
+- Two need a click on the approval card: the trash, and deleting a contact. A script gave it here.
 
 Each request was typed into a terminal window, and there was no graphics card. On 24 cores of a server
 processor (AMD EPYC 9B45) a request took 2 to 12 s. On 8 threads of an older one (Intel Xeon at 2.2 GHz,
@@ -117,7 +117,7 @@ a design from 2016) it took 8 to 94 s, half of them less than 35 s, and it did t
 
 - **GNOME on Wayland:** with 0.2.0, 24 of the same 30 on a virtual PC with Ubuntu 24.04, 15 to 58 s
   each. Shortly before 0.2.1, 27 of 30 on Ubuntu 24.04 and 25 of 30 on 26.04, on virtual screens. Nobody
-  could click the red card there, so the trash and deleting a contact stopped at it, as they should.
+  could click the approval card there, so the trash and deleting a contact stopped at it, as they should.
 - **Days and times:** 21 more requests for GNOME's calendar, such as "add Rent to my calendar on the
   3rd", "add a car inspection to my calendar in 5 weeks" and "put a call with Leo in my calendar
   tomorrow at 4:15 pm for 30 minutes". Shortly before 0.2.1, 21 of 21 were right on Ubuntu 24.04 and 21 of 21 on

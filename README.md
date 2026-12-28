@@ -95,7 +95,7 @@ You can also [choose another brain](#choose-the-brain).
 
 Deskmage names each step as it does it, and asks when something is missing.
 
-- **Send, delete, buy:** a red card appears, and nothing happens until you click it.
+- **Send, delete, buy:** a card asks you first, and nothing happens until you click Continue.
 - **Move your mouse,** and Deskmage lets go of it.
 - **Press Esc twice,** and everything stops.
 
@@ -122,7 +122,7 @@ in the instructions to a model:
   So is pressing Return when it would press such a button, a shell command that changes
   something, and a step that would take away much of a text.
 - **Red waits for you.** An agent cannot approve its own steps: the protocol has no message
-  for it, and Deskmage's own clicks on the red card count for nothing.
+  for it, and Deskmage's own clicks on the approval card count for nothing.
 - **Nothing leaves your computer** unless you choose a cloud model. There is no account, no
   telemetry and no check for updates.
 - **Passwords stay private.** What is in a password field is left out of what a model gets to
@@ -138,8 +138,8 @@ breaks.
 
 ## Use it with your AI agent
 
-`deskmage daemon` holds the permissions, the safety checks and the red card. (The Mac app
-runs it for you.) Agents connect to it over [MCP](https://modelcontextprotocol.io):
+`deskmage daemon` holds the permissions, the safety checks and the approval card. (The Mac
+app runs it for you.) Agents connect to it over [MCP](https://modelcontextprotocol.io):
 
 | Agent | Setup |
 |---|---|

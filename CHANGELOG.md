@@ -15,6 +15,9 @@ All notable changes to `deskmage` are documented in this file.
   font,** the one that its windows use, such as Ubuntu Sans, Adwaita Sans, Noto
   Sans or Segoe UI Variable. Before, it was DejaVu Sans wherever that was
   installed.
+- **The terminal says why a step waits for you** in the same words as the card,
+  such as "This deletes something." Before, it named the rule. Programs get
+  both, as `reason` and `detail`.
 - **On a Mac, the menu bar and the command bar show Deskmage's own mark,** a
   pointer inside an open pointer, instead of a wand. It is dimmed in the menu
   bar while Deskmage is stopped.

@@ -538,7 +538,10 @@ pub enum BatchEvent {
         request_id: u64,
         step: usize,
         summary: String,
+        /// The rules that ask, by name.
         reason: String,
+        /// The same in words, as the approval card says it.
+        detail: String,
     },
     ConfirmResolved {
         request_id: u64,
@@ -3041,6 +3044,7 @@ impl Engine {
             step: index,
             summary: summary.clone(),
             reason: verdict.summary(),
+            detail: verdict.explain(),
         });
         // Pending before the card exists: a decision always finds its request.
         let rx = self.gate.request(req.clone());
