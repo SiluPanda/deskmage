@@ -730,18 +730,17 @@ fn a_letter_that_the_desktops_font_lacks_comes_from_another() {
 }
 
 #[test]
-fn chinese_is_written_as_people_do_here() {
-    for (locale, n) in [
-        ("zh_CN.UTF-8", 2),
-        ("zh_TW.UTF-8", 3),
-        ("zh_HK", 4),
-        ("ko_KR.UTF-8", 1),
-        ("ja_JP.UTF-8", 0),
-        ("en_US.UTF-8", 0),
-        ("C", 0),
-        ("", 0),
+fn a_file_of_a_font_is_known_by_its_normal_weight() {
+    for (file, font) in [
+        ("NotoSansThai-Regular.ttf", "NotoSansThai"),
+        ("NotoSansThai[wdth,wght].ttf", "NotoSansThai"),
+        ("NotoSansThai-Bold.ttf", "NotoSansThai-Bold"),
+        ("Lohit-Devanagari.ttf", "Lohit-Devanagari"),
+        ("NotoSansCJK-VF.ttc", "NotoSansCJK-VF"),
+        ("msyh.ttc", "msyh"),
+        ("README", "README"),
     ] {
-        assert_eq!(region(locale), n, "{locale}");
+        assert_eq!(normal(file), font);
     }
 }
 

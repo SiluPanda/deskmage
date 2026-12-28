@@ -34,9 +34,11 @@ use crate::geometry::{IRect, Point, Rect};
 use crate::platform::{OverlayCommand, PillMode, ReviewCard, ReviewDecision};
 
 mod motion;
+mod writing;
 
 use motion::Spring;
 pub use motion::{Dirty, Motion};
+use writing::{east_asian, on_the_line, region, unseen};
 
 /// A rendered region: premultiplied RGBA.
 pub use tiny_skia::Pixmap;
@@ -159,39 +161,49 @@ fn called(file: &str, name: &str) -> bool {
     plain(name).starts_with(&plain(family))
 }
 
-/// Fonts of many alphabets and signs, for a letter that the desktop's own
-/// lacks, best first.
-const SPARES: [&str; 11] = [
-    "DejaVuSans.ttf",
-    "NotoSans-Regular.ttf",
-    "NotoSans[wght].ttf",
-    "segoeui.ttf",
-    "seguisym.ttf",
-    "Nirmala.ttc",
-    "Nirmala.ttf",
-    "Lohit-Devanagari.ttf",
-    "NotoSansDevanagari-Regular.ttf",
-    "NotoSansDevanagari[wdth,wght].ttf",
-    "FreeSans.ttf",
+/// Fonts of many alphabets and signs, and of single ones, for a letter that
+/// the desktop's own lacks, best first.
+const SPARES: [&str; 13] = [
+    "DejaVuSans",
+    "NotoSans",
+    "segoeui",
+    "seguisym",
+    "NotoSansArabic",
+    "NotoSansHebrew",
+    "NotoSansDevanagari",
+    "Lohit-Devanagari",
+    "Nirmala",
+    "NotoSansThai",
+    "LeelawUI",
+    "FreeSans",
+    "NotoSansSymbols2",
 ];
 
 /// The same for Chinese, Japanese and Korean.
 const EAST_ASIAN: [&str; 14] = [
-    "NotoSansCJK-Regular.ttc",
-    "NotoSansCJK-VF.ttc",
-    "SourceHanSans.ttc",
-    "wqy-microhei.ttc",
-    "DroidSansFallbackFull.ttf",
-    "wqy-zenhei.ttc",
-    "NotoSansSC-Regular.otf",
-    "NotoSansJP-Regular.otf",
-    "NotoSansKR-Regular.otf",
-    "NanumGothic.ttf",
-    "msyh.ttc",
-    "YuGothM.ttc",
-    "malgun.ttf",
-    "msgothic.ttc",
+    "NotoSansCJK",
+    "NotoSansCJK-VF",
+    "SourceHanSans",
+    "wqy-microhei",
+    "DroidSansFallbackFull",
+    "wqy-zenhei",
+    "NotoSansSC",
+    "NotoSansJP",
+    "NotoSansKR",
+    "NanumGothic",
+    "msyh",
+    "YuGothM",
+    "malgun",
+    "msgothic",
 ];
+
+/// The font that a file has in its normal weight: "NotoSansThai" for
+/// "NotoSansThai-Regular.ttf" and for "NotoSansThai[wght].ttf".
+fn normal(file: &str) -> &str {
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+    let stem = stem.split('[').next().unwrap_or(stem);
+    stem.strip_suffix("-Regular").unwrap_or(stem)
+}
 
 /// A font whose file is read when a letter is first missing from the
 /// desktop's own: one with all of Chinese has 20 MB.
@@ -221,8 +233,9 @@ impl Spare {
                 .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
                 .unwrap_or_default()
         };
+        let ours = || self.east_asian.then(|| region(&locale()));
         self.face
-            .get_or_init(|| read(region(&locale())).or_else(|| read(0)))
+            .get_or_init(|| ours().and_then(read).or_else(|| read(0)))
             .as_ref()
     }
 }
@@ -236,34 +249,6 @@ const BOLD: f32 = 700.0;
 fn weighing(mut face: FontVec, weight: f32) -> Option<FontVec> {
     face.set_variation(b"wght", weight);
     Some(face)
-}
-
-/// Which font of a collection writes Chinese characters as people do here.
-/// Noto's has Japan's, Korea's, China's, Taiwan's and Hong Kong's, in this
-/// order, each with the letters of all.
-fn region(locale: &str) -> u32 {
-    match locale.get(..5).unwrap_or(locale) {
-        "zh_CN" | "zh_SG" => 2,
-        "zh_TW" => 3,
-        "zh_HK" | "zh_MO" => 4,
-        l if l.starts_with("ko") => 1,
-        _ => 0,
-    }
-}
-
-/// Chinese, Japanese and Korean letters, and their punctuation.
-fn east_asian(c: char) -> bool {
-    matches!(c, '\u{1100}'..='\u{11ff}' | '\u{2e80}'..='\u{9fff}'
-        | '\u{a960}'..='\u{a97f}' | '\u{ac00}'..='\u{d7ff}' | '\u{f900}'..='\u{faff}'
-        | '\u{fe30}'..='\u{fe4f}' | '\u{ff00}'..='\u{ffef}' | '\u{20000}'..='\u{3ffff}')
-}
-
-/// Characters that only steer the text around them, such as a joiner or a
-/// direction mark: nothing is drawn for one.
-fn unseen(c: char) -> bool {
-    matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
-        | '\u{e0000}'..='\u{e0fff}')
 }
 
 /// A letter of a line of text: its glyph, from which face, at which scale,
@@ -308,8 +293,8 @@ impl Font {
     fn files(dirs: &[PathBuf]) -> BTreeMap<String, PathBuf> {
         fn wanted(name: &str) -> bool {
             FONTS.iter().any(|(r, b)| *r == name || *b == Some(name))
-                || SPARES.contains(&name)
-                || EAST_ASIAN.contains(&name)
+                || SPARES.contains(&normal(name))
+                || EAST_ASIAN.contains(&normal(name))
         }
         fn walk(dir: &Path, depth: u32, found: &mut BTreeMap<String, PathBuf>) {
             let Ok(entries) = std::fs::read_dir(dir) else {
@@ -367,7 +352,8 @@ impl Font {
         let bold = bold.and_then(|b| std::fs::read(b).ok());
         let mut font = Self::from_bytes(std::fs::read(&regular).ok()?, bold)?;
         let spares = |names: &[&str], east_asian| -> Vec<Spare> {
-            let paths = names.iter().filter_map(|n| files.get(*n));
+            let of = |name: &str| files.iter().find(|(f, _)| normal(f) == name);
+            let paths = names.iter().filter_map(|n| of(n)).map(|(_, p)| p);
             let others = paths.filter(|p| **p != regular).cloned();
             others.map(|p| Spare::new(p, east_asian)).collect()
         };
@@ -408,9 +394,12 @@ impl Font {
         bold: bool,
         mut put: impl FnMut(Letter<'a>) -> bool,
     ) -> f64 {
+        // A shape that only a font with all of Arabic's has.
+        let joins = || self.glyph('\u{fefb}', bold).1.0 != 0;
+        let line = on_the_line(text, joins);
         let mut x = 0.0;
         let mut last: Option<(&FontVec, PxScale, GlyphId)> = None;
-        for c in text.chars().filter(|c| !unseen(*c)) {
+        for c in line.chars().filter(|c| !unseen(*c)) {
             let (face, id) = self.glyph(c, bold);
             let same = last.filter(|(f, ..)| std::ptr::eq(*f, face));
             let scale = same.map_or_else(|| em(face, size), |(_, scale, _)| scale);
