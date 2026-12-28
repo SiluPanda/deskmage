@@ -17,6 +17,8 @@
 
 use super::{Reason, RiskTier};
 
+mod windows;
+
 const MAX_LINE: usize = 16 * 1024;
 const MAX_DEPTH: usize = 4;
 
@@ -61,7 +63,36 @@ impl ShellAnalysis {
 
 /// Analyze one (possibly multi-line) command line.
 pub fn analyze(line: &str) -> ShellAnalysis {
-    analyze_at(line, 0)
+    let mut a = analyze_at(line, 0);
+    // To the shells of Windows a backslash is a part of a path.
+    if let Some(paths) = windows::with_slashes(line) {
+        // `dir C:\` is a whole line there. Any other shell shows that it waits
+        // for more, and what comes is judged with this line.
+        let open = |r: &Reason| r.code == "shell_continuation";
+        if paths.trim_end().ends_with('/') && a.reasons.iter().all(open) {
+            a = ShellAnalysis::default();
+        }
+        a.merge(analyze_at(&paths, 0));
+    }
+    // To zsh a `#` is a word like others in a line that is typed: it runs what
+    // comes after a `;` behind it.
+    if line.contains('#')
+        && let Ok(all) = lex_line(line, false).and_then(parse)
+    {
+        let mut typed = ShellAnalysis::default();
+        for p in &all {
+            analyze_pipeline(p, 0, &mut typed);
+        }
+        if typed.tier == RiskTier::Red {
+            a.merge(typed);
+        }
+    }
+    // What PowerShell runs whenever it starts.
+    let writes = |r: &Reason| r.code == "shell_file_write";
+    if line.to_ascii_lowercase().contains("$profile") && a.reasons.iter().any(writes) {
+        a.add(RiskTier::Red, "shell_sensitive_write", "$PROFILE");
+    }
+    a
 }
 
 fn analyze_at(line: &str, depth: usize) -> ShellAnalysis {
@@ -165,6 +196,8 @@ struct Lexer {
     /// Here-documents opened on the current line: their bodies start after
     /// its newline.
     heredocs: Vec<Heredoc>,
+    /// Whether what follows a `#` at the start of a word is a comment.
+    comments: bool,
 }
 
 struct Heredoc {
@@ -183,16 +216,24 @@ impl Lexer {
             c: input.chars().collect(),
             i: 0,
             heredocs: Vec::new(),
+            comments: true,
         }
     }
 }
 
 fn lex(input: &str) -> Result<Vec<Tok>, String> {
+    lex_line(input, true)
+}
+
+/// With `comments`, what follows a `#` is one.
+fn lex_line(input: &str, comments: bool) -> Result<Vec<Tok>, String> {
     let mut lx = Lexer::new(input);
+    lx.comments = comments;
     let mut toks = Vec::new();
     loop {
         lx.skip_blanks();
         let Some(ch) = lx.peek(0) else { break };
+        let at = lx.i;
         match ch {
             '\n' | '\r' => {
                 lx.i += 1;
@@ -201,7 +242,7 @@ fn lex(input: &str) -> Result<Vec<Tok>, String> {
                 // them; the shell does not read them as commands.
                 lx.heredoc_bodies(&mut toks)?;
             }
-            '#' => {
+            '#' if comments => {
                 while let Some(c) = lx.peek(0) {
                     if c == '\n' {
                         break;
@@ -265,6 +306,10 @@ fn lex(input: &str) -> Result<Vec<Tok>, String> {
                     toks.push(Tok::Word(lx.word()?));
                 }
             }
+        }
+        // Reading the same place again would never end.
+        if lx.i <= at {
+            return Err(format!("cannot read `{ch}`"));
         }
     }
     if !lx.heredocs.is_empty() {
@@ -519,7 +564,7 @@ impl Lexer {
                     w.dynamic = true;
                     w.substitutions.push(inner);
                 }
-                '#' if self.i == start => break,
+                '#' if self.i == start && self.comments => break,
                 '*' | '?' | '[' | '{' | '}' => {
                     // A lone `{`/`}` is a brace-group keyword, not a glob.
                     let lone = (c == '{' || c == '}')
@@ -967,6 +1012,7 @@ const READONLY: &[&str] = &[
     "false",
     "test",
     "[",
+    "[[",
     "basename",
     "dirname",
     "realpath",
@@ -1013,8 +1059,23 @@ const READONLY: &[&str] = &[
     "nm",
 ];
 
+/// The name of a command without its folder, and as Windows knows it too:
+/// without its extension, and without the `^` that cmd leaves out.
 fn basename_lower(s: &str) -> String {
-    s.rsplit('/').next().unwrap_or(s).to_ascii_lowercase()
+    let name = s.rsplit(['/', '\\']).next().unwrap_or(s);
+    let name = name.replace('^', "").to_ascii_lowercase();
+    match name.rsplit_once('.') {
+        Some((stem, "exe" | "com" | "cmd" | "bat")) if !stem.is_empty() => stem.into(),
+        _ => name,
+    }
+}
+
+/// Does an interactive shell put an earlier command there (`!!`, `!rm`,
+/// `^old^new`), or run one (`r`)?
+fn reruns(word: &str) -> bool {
+    word == "r"
+        || word.len() > 1 && word.starts_with('!') && word != "!="
+        || word.starts_with('^') && word[1..].contains('^')
 }
 
 /// `NAME=value`, or bash's `NAME+=value`.
@@ -1111,6 +1172,9 @@ pub(crate) fn sensitive_path(p: &str) -> Option<&'static str> {
         "/lib64",
     ];
     let p = p.trim().to_lowercase();
+    if let Some(kind) = windows::sensitive(&p) {
+        return Some(kind);
+    }
     let under = |rel: &str, list: &[&str]| {
         list.iter()
             .any(|d| rel == *d || rel.strip_prefix(d).is_some_and(|r| r.starts_with('/')))
@@ -1171,14 +1235,15 @@ fn analyze_pipeline(p: &Pipeline, depth: usize, acc: &mut ShellAnalysis) {
         names.push(name);
     }
     // Anything piped into an interpreter is code we cannot see.
+    let runs = |n: &str| {
+        INTERPRETERS.contains(&n) || n.starts_with("python3.") || windows::RUNS_INPUT.contains(&n)
+    };
+    let loads = |n: &str| DOWNLOADERS.contains(&n) || windows::DOWNLOADERS.contains(&n);
     for (pos, name) in names.iter().enumerate().skip(1) {
         if let Some(n) = name
-            && (INTERPRETERS.contains(&n.as_str()) || n.starts_with("python3."))
+            && runs(n)
         {
-            let source = names[..pos]
-                .iter()
-                .flatten()
-                .find(|n| DOWNLOADERS.contains(&n.as_str()));
+            let source = names[..pos].iter().flatten().find(|n| loads(n));
             match source {
                 Some(src) => acc.add(RiskTier::Red, "shell_remote_code", format!("{src} | {n}")),
                 None => acc.add(RiskTier::Red, "shell_pipe_interpreter", format!("… | {n}")),
@@ -1332,6 +1397,8 @@ fn analyze_simple(
             }
             "builtin" | "nohup" | "then" | "do" | "else" | "elif" | "if" | "while" | "until"
             | "!" | "{" | "}" | "coproc" | "noglob" | "nocorrect" => i += 1,
+            // fish's, and `not` is cmd's too.
+            "and" | "or" | "not" | "begin" => i += 1,
             "exec" => {
                 i += 1;
                 while let Some(o) = words.get(i).map(|w| w.text.as_str()) {
@@ -1411,7 +1478,9 @@ fn analyze_simple(
     }
 
     let head = words.get(i)?;
-    if head.dynamic || head.glob {
+    // `[` alone is a command like others.
+    let globs = head.glob && !matches!(head.text.as_str(), "[" | "[[");
+    if head.dynamic || globs || windows::is_variable(&head.text) {
         acc.add(
             RiskTier::Red,
             "shell_dynamic_command",
@@ -1419,8 +1488,22 @@ fn analyze_simple(
         );
         return None;
     }
-    let name = basename_lower(&head.text);
-    let args: Vec<&str> = words[i + 1..].iter().map(|w| w.text.as_str()).collect();
+    if reruns(&head.text) {
+        acc.add(
+            RiskTier::Red,
+            "shell_dynamic_command",
+            format!("{} runs an earlier command", head.text),
+        );
+        return None;
+    }
+    let mut args: Vec<&str> = words[i + 1..].iter().map(|w| w.text.as_str()).collect();
+    let name = match windows::glued(&head.text) {
+        Some((name, options)) => {
+            args.insert(0, options);
+            basename_lower(name)
+        }
+        None => basename_lower(&head.text),
+    };
     // xargs appends arguments read from its input: what the command gets
     // is not on the line.
     let dynamic_args = via_xargs || words[i + 1..].iter().any(|w| w.dynamic);
@@ -1512,6 +1595,10 @@ fn command_rule(
     let lower: Vec<String> = args.iter().map(|a| a.to_ascii_lowercase()).collect();
     let lower: Vec<&str> = lower.iter().map(String::as_str).collect();
     match name {
+        // What a database's own shell runs, which has a terminal too.
+        "drop" | "delete" | "dropdb" | "dropuser" | "flushall" | "flushdb" => {
+            acc.add(Red, "shell_delete", format!("{name} {}", args.join(" ")));
+        }
         "rm" | "rmdir" | "unlink" | "shred" | "srm" | "trash" | "truncate" | "wipe" => {
             acc.add(Red, "shell_delete", format!("{name} {}", args.join(" ")));
         }
@@ -1577,7 +1664,8 @@ fn command_rule(
         }
         "git" => git_rule(args, depth, acc),
         "curl" | "wget" | "http" | "https" | "fetch" | "aria2c" | "xh" => {
-            if http_client_writes(name, args) {
+            // Windows PowerShell has its own under two of these names.
+            if http_client_writes(name, args) || windows::web_writes(&lower) {
                 acc.add(Red, "shell_network_write", format!("{name} uploads data"));
             } else {
                 acc.add(Yellow, "shell_network_fetch", name);
@@ -2171,8 +2259,39 @@ fn command_rule(
             acc.add(Green, "shell_readonly", name);
         }
         "rg" | "ag" | "bat" | "man" | "less" | "more" => pager_rule(name, args, depth, acc),
+        "function" => acc.add(Red, "shell_parse_error", "function definition"),
+        "fc" => {
+            // bash and zsh run what was changed, and Windows compares files.
+            let lists = has_flag(args, 'l', &[]);
+            if lists || args.iter().any(|a| !a.starts_with(['-', '/'])) && !has_flag(args, 's', &[])
+            {
+                acc.add(Yellow, "shell_unknown", "fc");
+            } else {
+                acc.add(Red, "shell_dynamic_command", "fc runs an earlier command");
+            }
+        }
+        "apt" | "apt-get" | "dnf" | "yum" | "zypper" | "snap" | "flatpak" | "apk" | "pkg"
+        | "pacman" => {
+            let removes = matches!(
+                subcommand(&lower),
+                Some("remove" | "purge" | "uninstall" | "autoremove" | "erase" | "del" | "delete")
+            ) || name == "pacman" && args.iter().any(|a| a.starts_with("-R"));
+            acc.add(
+                if removes { Red } else { Yellow },
+                if removes {
+                    "shell_delete"
+                } else {
+                    "shell_package"
+                },
+                format!("{name} {}", args.join(" ")),
+            );
+        }
         n if READONLY.contains(&n) => acc.add(Green, "shell_readonly", n),
-        other => acc.add(Yellow, "shell_unknown", other),
+        other => {
+            if windows::rule(other, args, &lower, dynamic_args, depth, acc).is_none() {
+                acc.add(Yellow, "shell_unknown", other);
+            }
+        }
     }
 }
 
@@ -3483,6 +3602,18 @@ mod tests {
     #[test]
     fn classic_destructive_commands_are_red() {
         for cmd in [
+            // In a typed line, zsh runs what comes after the `;`.
+            "# tidy up; rm -rf ~",
+            "ls # all of it && rm -rf ~",
+            // fish's own words.
+            "cd x; and rm -rf .",
+            "test -f x; or rm y",
+            "begin; rm x; end",
+            "not rm x",
+            // In the shell of a database.
+            "DROP DATABASE shop;",
+            "delete from users;",
+            "dropdb shop",
             "rm -rf ~",
             "rm file.txt",
             "sudo ls",
@@ -3576,6 +3707,10 @@ mod tests {
     #[test]
     fn benign_commands_are_not_red() {
         for (cmd, want) in [
+            ("[ -f x ] && ls", Green),
+            ("[[ -f x ]] && ls", Green),
+            ("ls # don't remove this; it's needed", Green),
+            ("# list the files", Green),
             ("ls -la", Green),
             ("git status", Green),
             ("git log --oneline -5", Green),

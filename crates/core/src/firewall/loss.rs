@@ -124,7 +124,8 @@ pub fn chooses_on(combo: &KeyCombo) -> bool {
 pub fn leaves_chosen(combo: &KeyCombo) -> bool {
     let command = matches!(combo.key, Key::Char(_)) && is_command(combo);
     // Undo and redo may put back what was there.
-    command && !overwrites(combo) && !matches!(combo.key, Key::Char('z' | 'y'))
+    combo.key == Key::Named(NamedKey::Escape)
+        || command && !overwrites(combo) && !matches!(combo.key, Key::Char('z' | 'y'))
 }
 
 /// Does this key put something in the place of what is chosen, or take that

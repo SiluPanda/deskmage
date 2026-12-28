@@ -20,6 +20,7 @@ mod lexicon;
 pub mod loss;
 pub mod normalize;
 mod plain;
+mod prompt;
 pub mod shell;
 mod tools;
 
@@ -32,7 +33,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::action::{Action, ExecMode, MouseButton};
 use crate::keys::{Key, KeyCombo, Modifier, Modifiers, NamedKey};
-use crate::platform::terminal_line_candidates;
 use crate::snapshot::{AppContext, Role, after_the_gap};
 use normalize::{contains_phrase, label_forms};
 
@@ -257,10 +257,18 @@ impl TerminalLine {
             .map(str::trim_end)
             .filter(|l| !l.trim().is_empty())
             .collect();
-        match lines.split_last() {
-            Some((last, before)) if continues(last, before) => Self::Continued,
-            _ => Self::Known(terminal_line_candidates(buffer)),
+        let Some((last, before)) = lines.split_last() else {
+            return Self::Known(Vec::new());
+        };
+        if continues(last, before) {
+            return Self::Continued;
         }
+        if prompt::is_below_the_line(last) || prompt::is_a_question(last) {
+            return Self::Unknown;
+        }
+        // With the blanks at its end.
+        let whole = buffer.lines().rev().find(|l| !l.trim().is_empty());
+        Self::Known(prompt::readings(whole.unwrap_or(last)))
     }
 
     /// The same line with `typed` in it, which the terminal has not shown so
@@ -270,6 +278,18 @@ impl TerminalLine {
             Self::Known(mut lines) if !typed.trim().is_empty() => {
                 let longer: Vec<String> = lines.iter().map(|l| format!("{l}{typed}")).collect();
                 lines.extend(longer);
+                lines.push(typed.into());
+                Self::Known(lines)
+            }
+            line => line,
+        }
+    }
+
+    /// The same line. `typed` is a part of it, and may be all that is run: what
+    /// is taken for the end of the prompt may be typed too.
+    pub fn or(self, typed: &str) -> Self {
+        match self {
+            Self::Known(mut lines) if !typed.trim().is_empty() => {
                 lines.push(typed.into());
                 Self::Known(lines)
             }
@@ -351,11 +371,7 @@ fn continues(last: &str, before: &[&str]) -> bool {
             .iter()
             .rev()
             .find(|l| !ps2(l))
-            .is_some_and(|opening| {
-                terminal_line_candidates(opening)
-                    .iter()
-                    .any(|c| shell::incomplete(c))
-            });
+            .is_some_and(|opening| prompt::is_open(opening));
     }
     false
 }
@@ -858,6 +874,25 @@ pub fn is_terminal(app: &AppContext) -> bool {
     bundle_in(app, TERMINAL_APPS)
 }
 
+/// Is this the field that a terminal in another app reads its keys from? An
+/// editor has some, and calls them “Terminal 1, zsh” or “Terminal input”.
+pub fn is_terminal_field(role: &Role, label: &str) -> bool {
+    const NAMES: [&str; 6] = [
+        "terminal",
+        "终端",
+        "終端",
+        "ターミナル",
+        "터미널",
+        "терминал",
+    ];
+    let label = label.trim().to_lowercase();
+    let named = |n: &&str| {
+        let rest = label.strip_prefix(*n);
+        rest.is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_alphabetic()))
+    };
+    role.is_text_input() && NAMES.iter().any(named)
+}
+
 /// Whether `name`, as a person or a plan would write it, means a terminal
 /// ("Terminal", "GNOME Terminal", "PowerShell").
 pub fn names_terminal(name: &str) -> bool {
@@ -1209,7 +1244,9 @@ impl Firewall {
     }
 
     pub fn classify(&self, ctx: &ActionContext<'_>) -> Verdict {
-        let cats = AppCategories::of(ctx.app, &self.policy);
+        let mut cats = AppCategories::of(ctx.app, &self.policy);
+        let field = ctx.target.or(ctx.focused);
+        cats.terminal |= field.is_some_and(|f| is_terminal_field(&f.role, &f.label));
         let mut v = Verdict::default();
         match ctx.action {
             Action::Observe {} | Action::WaitFor { .. } | Action::Expect { .. } => {
@@ -1444,30 +1481,42 @@ impl Firewall {
                 // the way the shell reads it. A quote, a trailing `\`, `|`
                 // or `&&`, or a here-document carries a command across
                 // lines; text after the last newline is not run yet.
+                //
+                // The text is judged by itself too: the line may not show
+                // yet, or be emptied first, and what is taken for its end
+                // may be the prompt's.
                 Some(end) => {
-                    let lines: Vec<String> = match ctx.terminal_line {
-                        TerminalLine::Unknown => {
-                            v.add(
-                                RiskTier::Red,
-                                "unknown_terminal_line",
-                                "cannot read the current terminal line",
-                            );
-                            vec![String::new()]
+                    let runs = &typed[..end];
+                    let mut lines = Vec::new();
+                    match ctx.terminal_line {
+                        TerminalLine::Unknown => v.add(
+                            RiskTier::Red,
+                            "unknown_terminal_line",
+                            "cannot read the current terminal line",
+                        ),
+                        TerminalLine::Continued => v.add(
+                            RiskTier::Red,
+                            "terminal_continuation",
+                            "the line continues an earlier one the shell runs with it",
+                        ),
+                        TerminalLine::Known(c) => {
+                            lines.extend(c.iter().map(|line| format!("{line}{runs}")));
                         }
-                        TerminalLine::Continued => {
-                            v.add(
-                                RiskTier::Red,
-                                "terminal_continuation",
-                                "the line continues an earlier one the shell runs with it",
-                            );
-                            vec![String::new()]
-                        }
-                        TerminalLine::Known(c) if c.is_empty() => vec![String::new()],
-                        TerminalLine::Known(c) => c.clone(),
-                    };
-                    for line in lines {
-                        self.shell_line(&format!("{line}{}", &typed[..end]), v);
                     }
+                    // The second half of a quoted text is no command.
+                    if lines.is_empty() || !prompt::is_a_part(runs) {
+                        lines.push(runs.into());
+                    }
+                    // What the shell makes of `rm fi` and a Tab only shows
+                    // once it has.
+                    if runs.contains('\t') {
+                        v.add(
+                            RiskTier::Red,
+                            "unknown_terminal_line",
+                            "a Tab completes the line before it runs",
+                        );
+                    }
+                    self.shell_lines(&lines, v);
                 }
                 None => v.add(RiskTier::Yellow, "terminal_typing", "text without newline"),
             }
@@ -1546,15 +1595,29 @@ impl Firewall {
         }
     }
 
-    fn shell_line(&self, line: &str, v: &mut Verdict) {
-        let a = shell::analyze(line);
-        for r in a.reasons {
-            if r.tier > RiskTier::Green {
-                v.add(r.tier, &r.code, r.detail);
+    /// What a terminal runs is one of these. The command that is named is the
+    /// shortest of the worst: the others have more of the prompt in them.
+    fn shell_lines(&self, lines: &[String], v: &mut Verdict) {
+        let mut worst: Option<(RiskTier, &str)> = None;
+        for line in lines {
+            let a = shell::analyze(line);
+            for r in a.reasons {
+                let known = |k: &Reason| k.code == r.code && k.detail == r.detail;
+                if r.tier > RiskTier::Green && !v.reasons.iter().any(known) {
+                    v.add(r.tier, &r.code, r.detail);
+                }
+            }
+            let line = line.trim();
+            let is_worse = |(tier, known): (RiskTier, &str)| {
+                a.tier > tier || a.tier == tier && line.len() < known.len()
+            };
+            if worst.is_none_or(is_worse) {
+                worst = Some((a.tier, line));
             }
         }
+        let (tier, line) = worst.unwrap_or((RiskTier::Yellow, ""));
         v.add(
-            a.tier.max(RiskTier::Yellow),
+            tier.max(RiskTier::Yellow),
             "terminal_execute",
             line.chars().take(120).collect::<String>(),
         );
@@ -1586,12 +1649,7 @@ impl Firewall {
                     "terminal_continuation",
                     "the line continues an earlier one the shell runs with it",
                 ),
-                TerminalLine::Known(c) if c.is_empty() => self.shell_line("", v),
-                TerminalLine::Known(c) => {
-                    for line in c {
-                        self.shell_line(line, v);
-                    }
-                }
+                TerminalLine::Known(c) => self.shell_lines(c, v),
             }
         }
         match combo.key {

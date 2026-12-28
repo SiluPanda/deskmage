@@ -57,6 +57,7 @@ unsafe extern "C" {
     fn od_ax_hit_test(x: f64, y: f64, len: *mut isize) -> *mut u8;
     fn od_ax_holders(handle: u64, len: *mut isize) -> *mut u8;
     fn od_ax_perform(handle: u64, op: i32, text: *const c_char, dx: i32, dy: i32) -> i32;
+    fn od_ax_inserts(handle: u64) -> i32;
     fn od_ax_open_app(name: *const c_char, len: *mut isize) -> *mut u8;
     fn od_ax_open_url(url: *const c_char, len: *mut isize) -> *mut u8;
     fn od_ax_apps(len: *mut isize) -> *mut u8;
@@ -356,6 +357,12 @@ pub(crate) fn ax_perform(handle: u64, op: AxOp<'_>) -> i32 {
     let ptr = text.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
     // SAFETY: `ptr` is null or a NUL-terminated string that outlives the call.
     unsafe { od_ax_perform(handle, code, ptr, dx, dy) }
+}
+
+/// Whether a text can be put in at the cursor of an element.
+pub(crate) fn ax_inserts(handle: u64) -> bool {
+    // SAFETY: Takes a plain number; an unknown one is a no.
+    unsafe { od_ax_inserts(handle) == 1 }
 }
 
 pub(crate) fn ax_open_app(name: &str) -> Option<Vec<u8>> {

@@ -4,8 +4,8 @@ All notable changes to `deskmage` are documented in this file.
 
 ## [Unreleased]
 
-**If you use 0.2.0, please update.** A model could save a longer document without most of its text:
-see Safety below. There are also fixes for macOS 27.3's new permissions, for GNOME's own apps on
+**If you use 0.2.0, please update.** A model could save a longer document without most of its text,
+and a dangerous command could run in a terminal without a question: see Safety below. There are also fixes for macOS 27.3's new permissions, for GNOME's own apps on
 Ubuntu 26.04, and for the right day and time in a calendar.
 
 **Safety**
@@ -19,14 +19,24 @@ Ubuntu 26.04, and for the right day and time in a calendar.
 - **In a Mac's terminal, Return is judged by the line that it runs,** however much stands above it.
   With 0.2.0, only the first 2,000 characters of a terminal were read. After that, an old line was
   judged in its place, and a dangerous command could run without a question.
+- **A command is found behind any prompt.** With 0.2.0 and the prompt of Oh My Zsh (`➜  ~`), and many
+  others, `rm -rf` ran without a question, as Deskmage took the prompt for a part of the command. The
+  other way round, a harmless command on Fedora's prompt no longer asks.
+- **Deskmage knows the commands of Windows,** those of PowerShell and of the old prompt. Before, it knew
+  few of them, and `Remove-Item -Recurse -Force`, `del /s /q`, `format D:` and `irm … | iex` ran
+  without a question.
+- **The terminal in an editor is one,** as in VS Code, Cursor and JetBrains' apps. Return asks there, as
+  Deskmage cannot tell the line that it runs. Before, the terminal was taken for a text.
 - **In any terminal, Return is judged by the whole line,** also by what was typed a moment ago and does
   not show yet, what Tab completes, and the earlier command that the Up key brings back. Before, it was
-  judged by what the terminal showed at that moment.
-- **Pasting into a terminal asks first.** A terminal may run what is pasted at once, and nobody has
-  looked at it.
+  judged by what the terminal showed at that moment. If the line cannot be told, Return asks: after a
+  search with Ctrl+R, say.
+- **Pasting into a terminal asks first,** and so does dragging something into it. A terminal may run at
+  once what it gets, and nobody has looked at it.
 - A key is judged by what it goes to. If a plan presses Tab and then Return, that is the button that
-  Tab went to. Before, it could be the field before that, and a button such as "Delete" was pressed
-  without a question.
+  Tab went to, and after an arrow key it is the command in the menu that the arrow went to. Before, it
+  could be the one before that, and a button such as "Delete" was pressed without a question.
+- If no window is in front, a text waits for one, and is not typed if none comes.
 - **A run that changed a text of several lines is not kept as a playbook.** Replayed, it would have
   put the text of that day back, whatever was there by then.
 - **A key pressed in Windows' Settings app asks first,** as a click there did already. Before, Deskmage

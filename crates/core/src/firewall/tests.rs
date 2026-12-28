@@ -67,6 +67,51 @@ fn key(app: &AppContext, focused: Option<ElementInfo>, combo: &str, line: Termin
     Firewall::default().classify(&ctx(&a, app, None, focused.as_ref(), &line))
 }
 
+/// An editor has terminals too. Nobody knows what line is in them.
+#[test]
+fn a_terminal_in_an_editor_is_one() {
+    let editor = app("com.microsoft.VSCode");
+    let field = |label: &str| ElementInfo::new(Role::TextArea, label);
+    for name in [
+        "Terminal 1, zsh",
+        "Terminal 1, zsh Run the command: Toggle Screen Reader Mode",
+        "Terminal input",
+        "Terminal",
+        "终端 1, zsh",
+    ] {
+        let types = |text: &str| type_into(&editor, field(name), text, TerminalLine::Unknown);
+        assert_eq!(types("rm -rf ~\n").tier, RiskTier::Red, "{name}");
+        assert_eq!(types("ls").tier, RiskTier::Yellow, "{name}");
+        for combo in ["Return", "cmd+v"] {
+            let v = key(&editor, Some(field(name)), combo, TerminalLine::Unknown);
+            assert_eq!(v.tier, RiskTier::Red, "{name} {combo}");
+        }
+    }
+    for name in ["main.rs", "Terminals of the airport", "Search", ""] {
+        let v = type_into(&editor, field(name), "rm -rf ~\n", TerminalLine::Unknown);
+        assert_eq!(v.tier, RiskTier::Yellow, "{name}");
+    }
+}
+
+/// What is taken for the end of the prompt may be typed too, and a Tab makes
+/// something of a line that nobody has seen.
+#[test]
+fn a_text_that_runs_is_judged_by_itself_too() {
+    let shell = app("com.apple.Terminal");
+    let field = || ElementInfo::new(Role::TextArea, "shell");
+    let line = |l: &str| TerminalLine::Known(vec![l.into()]);
+    let tier = |l: &str, text: &str| type_into(&shell, field(), text, line(l)).tier;
+    assert_eq!(
+        tier("some words nobody knows ", "rm -rf ~\n"),
+        RiskTier::Red
+    );
+    assert_eq!(tier("ls ", "-la\n"), RiskTier::Yellow);
+    // The second half of a quoted text.
+    assert_eq!(tier("echo \"rm", " -rf it\"\n"), RiskTier::Yellow);
+    assert_eq!(tier("", "cat READ\t\n"), RiskTier::Red);
+    assert_eq!(tier("", "cat READ\t"), RiskTier::Yellow);
+}
+
 #[test]
 fn read_only_actions_are_green() {
     let fw = Firewall::default();
@@ -893,15 +938,15 @@ fn a_terminal_line_that_continues_another_is_never_read_alone() {
         );
     }
     // Lines that only look like continuations are read as they are.
-    for (buf, last) in [
-        ("Don't panic\nuser@mac ~ % ls", "user@mac ~ % ls"),
-        ("% ls\nfile\n% git status", "% git status"),
-        ("> echo hi", "> echo hi"),
-        ("output\n> ls", "> ls"),
-        ("% echo a > b", "% echo a > b"),
+    for (buf, command) in [
+        ("Don't panic\nuser@mac ~ % ls", "ls"),
+        ("% ls\nfile\n% git status", "git status"),
+        ("> echo hi", "echo hi"),
+        ("output\n> ls", "ls"),
+        ("% echo a > b", "echo a > b"),
     ] {
         match TerminalLine::read(buf) {
-            Known(c) => assert_eq!(c[0], last, "{buf:?}"),
+            Known(c) => assert!(c.contains(&command.into()), "{buf:?} read as {c:?}"),
             other => panic!("{buf:?} read as {other:?}"),
         }
     }

@@ -18,9 +18,11 @@ breaks.
     too, and which one cannot be told, so that always asks. The Delete key asks unless it
     takes away text: in a list it deletes files, messages or appointments;
   - for terminals, the command line a Return would execute, with all that was typed, also
-    what does not show yet. If the line cannot be read from its beginning, the step asks.
-    Pasting there always asks: a terminal may run what is pasted at once, and nobody has
-    looked at it.
+    what does not show yet. The command is found behind any prompt, and read as bash, zsh
+    and fish do, or as PowerShell and Windows' old prompt. If the line cannot be read from its
+    beginning, the step asks. So it does in the terminal of an editor, such as VS Code.
+    Pasting into a terminal always asks, and so does dragging something there: it may run at
+    once what it gets, and nobody has looked at it.
 - **Red steps need a human.** They wait for approval through the daemon's own
   confirmation gate.
 - **An agent cannot approve its own Red steps.** The protocol has no approve message.

@@ -274,6 +274,15 @@ pub trait PlatformAccessibility: Send + Sync {
         false
     }
 
+    /// How long an app is left alone after a text was changed in it, before a
+    /// shortcut or a press. AppKit looks at the file of a document when that
+    /// is changed for the first time, on macOS 26 and later for a moment longer
+    /// than the change takes. A command to save that comes before it is done
+    /// waits for it, and it for the command: the app stands still for good.
+    fn change_rests(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+
     /// Whether Alt and a letter press the button that has this letter
     /// underlined (Linux and Windows).
     fn has_access_keys(&self) -> bool {
@@ -885,32 +894,6 @@ impl PlatformOverlay for UnsupportedPlatform {
     }
 }
 
-/// Extract candidate readings of the line a terminal would execute from the
-/// text of its focused text area: the last non-empty line, plus that line
-/// with common shell prompt prefixes removed. The firewall classifies every
-/// candidate and keeps the worst.
-pub fn terminal_line_candidates(buffer: &str) -> Vec<String> {
-    let Some(last) = buffer.lines().rev().find(|l| !l.trim().is_empty()) else {
-        return Vec::new();
-    };
-    let mut out = vec![last.to_string()];
-    for prompt in ["$ ", "% ", "# ", "> ", "❯ ", "➜ ", "λ "] {
-        if let Some(i) = last.rfind(prompt) {
-            let rest = last[i + prompt.len()..].to_string();
-            if !out.contains(&rest) {
-                out.push(rest);
-            }
-        }
-        if let Some(i) = last.find(prompt) {
-            let rest = last[i + prompt.len()..].to_string();
-            if !out.contains(&rest) {
-                out.push(rest);
-            }
-        }
-    }
-    out
-}
-
 /// Today's date from the system's `date`: in the user's time zone, and in
 /// English whatever their language is.
 #[cfg(unix)]
@@ -1081,19 +1064,6 @@ mod tests {
         let s3 = s2.clone();
         StreamHandle::new(move || s3.store(true, Ordering::SeqCst)).stop();
         assert!(s2.load(Ordering::SeqCst));
-    }
-
-    #[test]
-    fn terminal_candidates() {
-        let buf = "Last login: Mon\nuser@mac ~ % ls\nfile\nuser@mac ~ % rm -rf build\n\n";
-        let c = terminal_line_candidates(buf);
-        assert_eq!(c[0], "user@mac ~ % rm -rf build");
-        assert!(c.contains(&"rm -rf build".to_string()));
-        assert!(terminal_line_candidates("   \n").is_empty());
-        // A prompt-like sequence inside the command also yields the
-        // conservative reading.
-        let c = terminal_line_candidates("$ echo '$ ' && rm -rf x");
-        assert!(c.contains(&"echo '$ ' && rm -rf x".to_string()));
     }
 
     #[test]

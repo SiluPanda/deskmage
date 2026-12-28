@@ -1135,13 +1135,11 @@ private let textChangesWithin = DispatchTimeInterval.seconds(1)
 /// cursor is behind the new one, at `end`. Whatever comes next, a text or a
 /// key, needs all of that: else it goes where the cursor was, and what this
 /// one did is taken for its own doing. Returns whether the text has come.
-private func hasCome(_ el: AXUIElement, pid: pid_t, _ was: String, end: Int, same: Bool = false) -> Bool {
+private func hasCome(_ el: AXUIElement, pid: pid_t, _ was: String, end: Int) -> Bool {
     func isBehind() -> Bool {
         let at = asRange(copyAttr(el, "AXSelectedTextRange"))
         return at?.location == end && at?.length == 0
     }
-    // One in place of its like does not show.
-    if same { return awaits(pid, within: textChangesWithin, isBehind) }
     guard awaits(pid, within: textChangesWithin, { asString(copyAttr(el, "AXValue")) != was }) else { return false }
     _ = awaits(pid, within: fieldWait, isBehind)
     return true
@@ -1296,19 +1294,30 @@ private func written(_ el: AXUIElement) -> [Int]? {
     return [long, chosen?.location ?? -1, chosen?.length ?? -1]
 }
 
+/// Whether a text can be put in at the cursor. In Firefox that is so only if
+/// nothing is there yet: it puts it before what is there, wherever the cursor
+/// is.
+private func insertsAtCursor(_ el: AXUIElement, pid: pid_t) -> Bool {
+    !isGecko(pid) || asString(copyAttr(el, "AXValue"))?.isEmpty == true
+}
+
+/// The same for the element of `handle`: 1 for yes, 0 for no.
+@_cdecl("od_ax_inserts")
+public func od_ax_inserts(_ handle: UInt64) -> Int32 {
+    guard let entry = lookup(handle) else { return 0 }
+    return insertsAtCursor(entry.element, pid: entry.pid) ? 1 : 0
+}
+
 /// Put `text` in at the cursor, in place of what is selected.
 ///
 /// Some apps say that they took it, and drop it. Then it is not supported
 /// after all, and the caller has it typed.
 private func insert(_ el: AXUIElement, pid: pid_t, _ text: String) -> Int32 {
+    guard insertsAtCursor(el, pid: pid) else { return AXError.attributeUnsupported.rawValue }
     let was = written(el)
-    let its = isGecko(pid) ? copyMany(el, ["AXValue", "AXSelectedText"]).0 : nil
     let err = AXUIElementSetAttributeValue(el, "AXSelectedText" as CFString, text as CFString)
     guard err == .success, !text.isEmpty, let was else { return err.rawValue }
-    if let its, let value = asString(its[0]) {
-        let end = max(was[1], 0) + text.utf16.count
-        if hasCome(el, pid: pid, value, end: end, same: asString(its[1]) == text) { return 0 }
-    }
+    if isGecko(pid), hasCome(el, pid: pid, "", end: text.utf16.count) { return 0 }
     // (An editor in a page may have it further inside: there the cursor tells.)
     let taken = awaits(pid, within: fieldWait) { written(el) != was }
     return taken ? 0 : AXError.attributeUnsupported.rawValue

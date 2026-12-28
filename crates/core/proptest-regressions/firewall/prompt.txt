@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 40356a411d1af2c8a975c24b65720cb2342eb4c4df63420491c3987d69655ed4 # shrinks to prompt = "project | (main|REBASE 1/3) > ", command = "make kill"

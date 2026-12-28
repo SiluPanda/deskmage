@@ -389,6 +389,12 @@ impl PlatformAccessibility for MacAccessibility {
         "macos-ax"
     }
 
+    /// TextEdit lost 10 of 16 commands to save that came at once, on macOS 26
+    /// and 27, and none of 64 that came 50 ms or more later.
+    fn change_rests(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(200)
+    }
+
     fn snapshot<'a>(&'a self, scope: &'a ObserveScope) -> PlatformFuture<'a, Vec<RawSnapshot>> {
         let pid = scope.pid.or(self.scope).unwrap_or(0);
         let depth = scope
@@ -429,6 +435,16 @@ impl PlatformAccessibility for MacAccessibility {
         Box::pin(async move {
             let el: ElementJson = blocking(move || parse(ffi::ax_read(handle.0))).await?;
             el.live()
+        })
+    }
+
+    fn offers<'a>(&'a self, handle: NativeHandle, op: &'a ElementOp) -> PlatformFuture<'a, bool> {
+        let inserts = matches!(op, ElementOp::InsertText(_));
+        Box::pin(async move {
+            match inserts {
+                true => blocking(move || Ok(ffi::ax_inserts(handle.0))).await,
+                false => Ok(true),
+            }
         })
     }
 
