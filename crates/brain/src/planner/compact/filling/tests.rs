@@ -296,6 +296,14 @@ fn only_some_requests_are_about_a_form() {
         w.text.as_deref(),
         Some("my name is Dana Whitfield, from Portland")
     );
+    let w = wish("fill in the form with the name Dana Whitfield and the email dana@example.com");
+    let w = w.unwrap();
+    let text = "the name Dana Whitfield and the email dana@example.com";
+    assert_eq!((w.text.as_deref(), w.source), (Some(text), None));
+    let w = wish("fill in the form with my resume").unwrap();
+    assert_eq!((w.text, w.source.as_deref()), (None, Some("resume")));
+    let w = wish("fill in the form with my details").unwrap();
+    assert_eq!((w.text, w.source), (None, None));
     for other in [
         "fill in my name",
         "open the application",

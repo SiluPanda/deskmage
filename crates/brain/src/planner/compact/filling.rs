@@ -109,6 +109,28 @@ impl Wish {
             "claim",
             "enrolment",
         ];
+        const DETAILS: [&str; 6] = ["details", "information", "data", "info", "facts", "text"];
+        // What a text for a form is called.
+        const TEXTS: [&str; 18] = [
+            "cv",
+            "resume",
+            "résumé",
+            "curriculum",
+            "profile",
+            "document",
+            "file",
+            "tab",
+            "page",
+            "note",
+            "notes",
+            "letter",
+            "message",
+            "pdf",
+            "contact",
+            "card",
+            "invoice",
+            "list",
+        ];
         let what = after(request, &FILL)?;
         let form = name_at(what)?;
         let form: Vec<String> = form.split(' ').map(str::to_string).collect();
@@ -118,22 +140,28 @@ impl Wish {
         }
         // "… the form: Dana Whitfield, dana@example.com"
         let given = what.split_once(':').map(|(_, t)| t.trim());
-        let text = given.filter(|t| t.chars().count() >= SAYS_LITTLE);
-        let source = after(what, &["from", "with", "using"]);
-        // "with the details in my CV"
-        let details = |s: &str| {
-            let first = name_at(s).unwrap_or_default();
-            let of = ["details", "information", "data", "info", "facts", "text"];
-            of.contains(&&*first)
+        let given = given.filter(|t| !t.is_empty());
+        // "with the details in my CV", but "with the name Dana Whitfield" says
+        // it all.
+        let with = after(what, &["with", "using"]);
+        let is = |s: &str, words: &[&str]| {
+            let name = name_at(s).unwrap_or_default();
+            name.split(' ').any(|w| words.contains(&w))
         };
-        let source = source.and_then(|s| match details(s) {
-            true => after(s, &["in", "from", "on", "of"]),
-            false => Some(s),
-        });
+        let details = with.filter(|s| is(s, &DETAILS));
+        let with = match details {
+            Some(s) => after(s, &["in", "from", "on", "of"]),
+            None => with,
+        };
+        let (named, given) = match with {
+            Some(s) if given.is_none() && details.is_none() && !is(s, &TEXTS) => (None, Some(s)),
+            s => (s, given),
+        };
+        let source = after(what, &["from"]).or(named).filter(|_| given.is_none());
         let has = |words: &[&str]| after(request, words).is_some();
         Some(Wish {
-            text: text.map(str::to_string),
-            source: source.and_then(name_at).filter(|_| text.is_none()),
+            text: given.map(str::to_string),
+            source: source.and_then(name_at),
             form,
             end: match (has(&["submit", "send it", "send in"]), has(SAVE)) {
                 (true, _) => Some(SUBMIT),
