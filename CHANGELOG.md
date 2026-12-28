@@ -2,11 +2,12 @@
 
 All notable changes to `deskmage` are documented in this file.
 
-## [Unreleased]
+## [0.2.1] — 2026-12-27
 
 **If you use 0.2.0, please update.** A model could save a longer document without most of its text,
-and a dangerous command could run in a terminal without a question: see Safety below. There are also fixes for macOS 27.3's new permissions, for GNOME's own apps on
-Ubuntu 26.04, and for the right day and time in a calendar.
+and a dangerous command could run in a terminal without a question: see Safety below. There are also
+fixes for macOS 27.3's new permissions, for GNOME's own apps on Ubuntu 26.04, and for the right day and
+time in a calendar.
 
 **Safety**
 
@@ -69,8 +70,6 @@ Ubuntu 26.04, and for the right day and time in a calendar.
   failed, as the button in that field has the same name.
 - `deskmage task` in a terminal without the permissions says that the app is easier: it asks for its
   own.
-- The Mac app is signed with a key of our own. From the next update on, macOS keeps the
-  permissions you gave it.
 
 **Tasks**
 
@@ -99,8 +98,6 @@ Ubuntu 26.04, and for the right day and time in a calendar.
   (Electron). Before, it could be lost there, while the step said that it was done.
 - On a Mac, an address typed into the address bar of Chrome or Edge opens. Before, it stood there, and
   Return did nothing.
-- On a Mac, a web page opens in Chrome or Edge if that is in front. Before, it always went to the
-  default browser.
 - On a Mac, Deskmage waits until Firefox has taken a text before it goes on to the next field. On a
   busy page, that text could go into the field before.
 - On a Mac, a second text for the same field in Firefox comes after the first. Before, it came in front
