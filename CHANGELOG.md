@@ -22,9 +22,9 @@ Ubuntu 26.04, and for the right day and time in a calendar.
 - **A command is found behind any prompt.** With 0.2.0 and the prompt of Oh My Zsh (`➜  ~`), and many
   others, `rm -rf` ran without a question, as Deskmage took the prompt for a part of the command. The
   other way round, a harmless command on Fedora's prompt no longer asks.
-- **Deskmage knows the commands of Windows,** those of PowerShell and of the old prompt. Before, it knew
-  few of them, and `Remove-Item -Recurse -Force`, `del /s /q`, `format D:` and `irm … | iex` ran
-  without a question.
+- **Deskmage knows the commands of Windows,** those of PowerShell and of the old prompt, such as
+  `Remove-Item -Recurse -Force`. That matters for PowerShell on Linux and on a Mac. In a terminal on
+  Windows, Deskmage cannot read the line yet, so Return always asks there, as before.
 - **The terminal in an editor is one,** as in VS Code, Cursor and JetBrains' apps. Return asks there, as
   Deskmage cannot tell the line that it runs. Before, the terminal was taken for a text.
 - **In any terminal, Return is judged by the whole line,** also by what was typed a moment ago and does

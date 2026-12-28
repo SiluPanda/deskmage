@@ -436,6 +436,8 @@ Still to be tried on a real machine:
   sharing does not show it either.
 - **No shell sandbox**: every shell command is Red, so the user confirms each, but it
   runs unsandboxed. AppContainer is future work.
+- **Terminals** can be typed into, but not read yet, neither Windows Terminal nor the older
+  console window. So Return always asks there: nobody knows which line it would run.
 - **Web pages** open in the default browser, not in the one in front.
 - **OCR confidence**: Windows OCR gives none, so every line it reads counts as certain.
 - **Echo cancellation** depends on the device, or on Windows 11's voice clarity. Where
