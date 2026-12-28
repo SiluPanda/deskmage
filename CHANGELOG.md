@@ -16,6 +16,8 @@ All notable changes to `deskmage` are documented in this file.
   light or dark look. The bar is on the screen that you work on.
 - The approval card's buttons answer the mouse, and look dimmed until a click
   counts.
+- Deskmage has a new logo: a labyrinth in the shape of a mouse pointer, with
+  one way in.
 - The pointer fades in and out, and a small ring spreads where it stops.
 - With "Reduce motion" on, things only fade. With "Reduce transparency" on,
   nothing shines through.
