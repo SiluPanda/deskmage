@@ -32,6 +32,7 @@ use deskmage_core::platform::{
     PlatformFuture, PlatformResult, StreamHandle,
 };
 use deskmage_core::privacy::is_password_manager;
+use deskmage_core::runner::are_a_date;
 use deskmage_core::snapshot::{
     AppContext, ElementSource, MAX_VALUE, NativeHandle, RawElement, RawSnapshot, Role, VALUE_END,
 };
@@ -40,19 +41,19 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, SetLastError, WIN32_
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, SAFEARRAY};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
-    AutomationElementMode_Full, CUIAutomation, ExpandCollapseState_Collapsed, IUIAutomation,
-    IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationCondition, IUIAutomationElement,
-    IUIAutomationElement3, IUIAutomationEventHandler, IUIAutomationEventHandler_Impl,
-    IUIAutomationExpandCollapsePattern, IUIAutomationFocusChangedEventHandler,
-    IUIAutomationFocusChangedEventHandler_Impl, IUIAutomationInvokePattern,
-    IUIAutomationLegacyIAccessiblePattern, IUIAutomationPropertyChangedEventHandler,
-    IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern,
-    IUIAutomationStructureChangedEventHandler, IUIAutomationStructureChangedEventHandler_Impl,
-    IUIAutomationTextPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker,
-    IUIAutomationValuePattern, StructureChangeType, TextPatternRangeEndpoint_End,
-    TextPatternRangeEndpoint_Start, TextUnit_Character, TreeScope, TreeScope_Children,
-    TreeScope_Descendants, TreeScope_Element, TreeScope_Subtree, UIA_EVENT_ID, UIA_PATTERN_ID,
-    UIA_PROPERTY_ID,
+    AutomationElementMode_Full, CUIAutomation, ExpandCollapseState_Collapsed,
+    ExpandCollapseState_Expanded, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest,
+    IUIAutomationCondition, IUIAutomationElement, IUIAutomationElement3, IUIAutomationEventHandler,
+    IUIAutomationEventHandler_Impl, IUIAutomationExpandCollapsePattern,
+    IUIAutomationFocusChangedEventHandler, IUIAutomationFocusChangedEventHandler_Impl,
+    IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
+    IUIAutomationPropertyChangedEventHandler, IUIAutomationScrollPattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationStructureChangedEventHandler,
+    IUIAutomationStructureChangedEventHandler_Impl, IUIAutomationTextPattern,
+    IUIAutomationTogglePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
+    StructureChangeType, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
+    TextUnit_Character, TreeScope, TreeScope_Children, TreeScope_Descendants, TreeScope_Element,
+    TreeScope_Subtree, UIA_EVENT_ID, UIA_PATTERN_ID, UIA_PROPERTY_ID,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DC_HASDEFID, DM_GETDEFID, ES_READONLY, GA_ROOT, GWL_STYLE, GetAncestor, GetClassNameW,
@@ -107,6 +108,7 @@ struct Node {
     offscreen: bool,
     pid: i32,
     class: String,
+    in_a_page: bool,
 }
 
 /// The identity, process and window of an element whose cache has them.
@@ -186,8 +188,37 @@ fn read_cached(el: &IUIAutomationElement) -> Node {
             offscreen: flag(el.CachedIsOffscreen()),
             pid: pid.unwrap_or(0),
             class,
+            in_a_page: matches!(framework.as_str(), "Chrome" | "Gecko"),
         }
     }
+}
+
+/// A group in a page may be a date or a time. Firefox, and Chromium of a time,
+/// say so only by what is in it.
+fn may_be_a_date(of: &Node) -> bool {
+    of.control_type == control::GROUP && of.in_a_page
+}
+
+/// Is `inside` what a date or a time has: numbers with no text to write in?
+fn holds_a_date(inside: impl Iterator<Item = IUIAutomationElement>) -> bool {
+    /// "Month", "/", "Day".
+    const FIRST: usize = 3;
+    let mut parts = Vec::new();
+    for el in inside.take(FIRST) {
+        let n = read_cached(&el);
+        if n.control_type == control::SPINNER
+            && pattern_of::<IUIAutomationTextPattern>(&el, pattern::TEXT).is_none()
+        {
+            parts.push(n.name);
+        } else if parts.is_empty() {
+            return false;
+        }
+    }
+    are_a_date(parts.iter().map(String::as_str))
+}
+
+fn a_date() -> Role {
+    Role::Other("date_field".into())
 }
 
 fn cached_children(el: &IUIAutomationElement) -> Vec<IUIAutomationElement> {
@@ -725,8 +756,11 @@ impl Uia {
             if elements.len() >= MAX_ELEMENTS {
                 break;
             }
-            let n = read_cached(&el);
+            let mut n = read_cached(&el);
             let kids = cached_children(&el);
+            if may_be_a_date(&n) && holds_a_date(kids.iter().cloned()) {
+                n.role = a_date();
+            }
             if parent.is_some() {
                 let tell = match scope.visible_only {
                     true => uia::tells(n.offscreen, &n.frame),
@@ -800,7 +834,10 @@ impl Uia {
 
     /// A live element from one whose cache was just built.
     fn live_from(&mut self, fresh: &IUIAutomationElement) -> LiveElement {
-        let n = read_cached(fresh);
+        let mut n = read_cached(fresh);
+        if may_be_a_date(&n) && holds_a_date(self.inside(fresh)) {
+            n.role = a_date();
+        }
         // Never a password field's, nor all of a document.
         let value = match n.role {
             _ if n.secure => None,
@@ -840,6 +877,17 @@ impl Uia {
             handle,
             app: system::app_context(n.pid, None),
         }
+    }
+
+    /// What is right in `el`, one after the other, each with its cache.
+    fn inside(&self, el: &IUIAutomationElement) -> impl Iterator<Item = IUIAutomationElement> {
+        // SAFETY: a walker call on a live element. One with nothing in it has
+        // no first.
+        let first = unsafe { self.walker.GetFirstChildElementBuildCache(el, &self.one) };
+        std::iter::successors(first.ok(), |at| {
+            // SAFETY: the same; the last one has no next.
+            unsafe { self.walker.GetNextSiblingElementBuildCache(at, &self.one) }.ok()
+        })
     }
 
     fn live(&mut self, el: &IUIAutomationElement) -> PlatformResult<LiveElement> {
@@ -901,6 +949,37 @@ impl Uia {
         Err(PlatformError::unsupported(
             "press: the element offers no action, so it is clicked instead",
         ))
+    }
+
+    /// Close the open list of a combo box that `entry`, which was just chosen,
+    /// is in, if it is in one. A click on it does that. Without the pointer,
+    /// Chromium for one leaves it open: the next Return would choose again.
+    fn close_list(&self, entry: &IUIAutomationElement) {
+        let mut at = entry.clone();
+        // The list may be an element of its own between the two.
+        for _ in 0..2 {
+            // SAFETY: calls on live elements and on a pattern of one; what is
+            // gone by now fails, which ends this.
+            unsafe {
+                let Ok(up) = self.walker.GetParentElement(&at) else {
+                    return;
+                };
+                if toolkit(&up).0 != control::COMBO_BOX {
+                    at = up;
+                    continue;
+                }
+                let of =
+                    pattern_of::<IUIAutomationExpandCollapsePattern>(&up, pattern::EXPAND_COLLAPSE);
+                let is_open = |p: &IUIAutomationExpandCollapsePattern| {
+                    let state = p.CurrentExpandCollapseState();
+                    state.is_ok_and(|s| s == ExpandCollapseState_Expanded)
+                };
+                if let Some(p) = of.filter(is_open) {
+                    let _ = p.Collapse();
+                }
+                return;
+            }
+        }
     }
 
     /// Is it a folder in the tree beside a list of files?
@@ -1078,7 +1157,13 @@ impl Uia {
                 // SAFETY: a call on a live element.
                 unsafe { el.SetFocus() }.map_err(err("focus"))
             }
-            ElementOp::Press => self.press(el),
+            ElementOp::Press => {
+                self.press(el)?;
+                if toolkit(el).0 == control::LIST_ITEM {
+                    self.close_list(el);
+                }
+                Ok(())
+            }
             ElementOp::Open => self.open(el),
             ElementOp::ShowMenu => self.show_menu(el),
             // SAFETY: a call on a live element.

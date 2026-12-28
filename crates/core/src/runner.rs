@@ -23,6 +23,8 @@
 
 mod controls;
 
+pub use controls::are_a_date;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};

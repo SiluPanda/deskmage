@@ -19,6 +19,8 @@ struct Ways {
     opens: Option<Duration>,
     /// Somebody has opened it before.
     is_open: bool,
+    /// It opens below what is in view.
+    away: bool,
     /// What its entries are.
     entries: Role3,
     /// The key to close it does nothing to it.
@@ -66,6 +68,7 @@ const MAC: Ways = Ways {
     stays_open: false,
     opens: Some(Duration::from_millis(30)),
     is_open: false,
+    away: false,
     entries: Role3::MenuItem,
     stubborn: false,
     stuck: false,
@@ -222,7 +225,7 @@ impl Page {
             is.push((id, part.clone(), name, Some(shows.into()), Some(5)));
         }
         is.push((NAME, Role::TextField, "Name", Some(s.name.clone()), Some(0)));
-        if open {
+        if open && (all || !self.its.away) {
             is.push((MENU, Role::Other("menu".into()), "", None, Some(0)));
             let menu = is.len() as u32 - 1;
             let many = match self.its.entries {
@@ -258,6 +261,8 @@ impl Page {
                     1 => Rect::new(0.0, 0.0, 4_000.0, 4_000.0),
                     // As much as its parts.
                     DATE => Rect::new(10.0, 270.0, 100.0, 120.0),
+                    // So Firefox has it.
+                    91 => Rect::default(),
                     _ => place(id),
                 },
                 enabled: true,
@@ -585,9 +590,25 @@ async fn a_list_without_the_entry_names_those_that_it_has() {
         let empty = error(&set(&e, ExecMode::Auto, "Country", " ").await);
         assert!(empty.contains("the name of one of its entries"), "{empty}");
     }
-    let (_, e) = Page::new(Ways { opens: None, ..MAC });
-    let nothing = error(&set(&e, ExecMode::Auto, "Country", "Peru").await);
-    assert_eq!(nothing, "this opens no list to choose from");
+    let away = Ways { away: true, ..MAC };
+    for (its, value, says) in [
+        (
+            Ways { opens: None, ..MAC },
+            "Peru",
+            "no list to choose from",
+        ),
+        (
+            Ways { opens: None, ..MAC },
+            "Ukraine",
+            "no list to choose from",
+        ),
+        (away, "Peru", "a list that is out of view: scroll to it"),
+        (away, "Atlantis", "no list to choose from"),
+    ] {
+        let (_, e) = Page::new(its);
+        let nothing = error(&set(&e, ExecMode::Auto, "Country", value).await);
+        assert_eq!(nothing, format!("this opens {says}"), "{value}");
+    }
 }
 
 /// An entry may do something, as those of a menu do. What a person is asked
@@ -755,6 +776,27 @@ fn names_are_compared_strictly() {
     };
     assert_eq!(id("Other"), Err(twice));
     assert_eq!(names(&all)[..3], ["C", "C++", "C#"]);
+}
+
+/// What a browser says of the numbers in a group tells whether it is a date.
+#[test]
+fn a_date_is_told_by_its_parts() {
+    for names in [
+        &["Month", "Day", "Year"][..],
+        &["Hours Preferred time", "Minutes Preferred time"],
+        &["Hour", "Minute", "AM/PM"],
+    ] {
+        assert!(are_a_date(names.iter().copied()), "{names:?}");
+    }
+    for names in [
+        &[][..],
+        &["Year"],
+        &["Adults", "Children"],
+        &["Day", "Nights"],
+        &["Hours worked", "Hours planned"],
+    ] {
+        assert!(!are_a_date(names.iter().copied()), "{names:?}");
+    }
 }
 
 #[test]

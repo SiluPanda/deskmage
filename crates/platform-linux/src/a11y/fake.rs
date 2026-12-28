@@ -844,7 +844,11 @@ impl Value {
         #[zbus(header)] h: Option<Header<'_>>,
     ) -> zbus::Result<()> {
         on(&self.0, prop_key(h), VALUE, |d, k| {
-            d.nodes.get_mut(k).unwrap().value = value;
+            // Browsers take the call too.
+            let its = |apps: &[String]| apps.contains(&k.0);
+            if !its(&d.chromium) && !its(&d.gecko) {
+                d.nodes.get_mut(k).unwrap().value = value;
+            }
             d.log.push(format!("CurrentValue {} {value}", k.1));
             Ok(())
         })

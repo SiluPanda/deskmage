@@ -471,33 +471,108 @@ async fn a_press_on_a_text_field_only_puts_the_focus_in_it() {
 /// nothing but a keyboard do it.
 #[tokio::test]
 async fn a_field_for_keys_only_takes_no_text_otherwise() {
+    for (chromium, number) in [(false, true), (true, false)] {
+        let desk = desktop();
+        let field = |role, label: &str, y| {
+            let node = Node::new(role, label).at(180, y, 200, 24).text("");
+            node.state(state::EDITABLE)
+        };
+        let of_a_date = Node::new(role::SPIN_BUTTON, "Year").at(180, 490, 200, 24);
+        for (id, node) in [
+            (41, field(role::ENTRY, "Search", 400)),
+            (42, field(role::ENTRY, "Reply", 430).with(EDITABLE_TEXT)),
+            (43, field(role::SPIN_BUTTON, "Minute", 460).with(VALUE)),
+            (44, of_a_date.text("").with(VALUE)),
+        ] {
+            desk.lock().unwrap().add(APP, &p(id), &p(2), node);
+        }
+        if chromium {
+            desk.lock().unwrap().chromium.push(APP.into());
+        }
+        let (ax, _server) = backend(&desk, None);
+        let s = ax.snapshot(&visible()).await.unwrap().remove(0);
+        for (label, set, inserted) in [
+            ("Search", false, false),
+            ("Reply", true, true),
+            ("Minute", number, false),
+            ("Year", true, !chromium),
+        ] {
+            let field = find(&s, label).handle;
+            let offers = async |op| ax.offers(field, &op).await.unwrap();
+            let given = (
+                offers(ElementOp::SetValue("5".into())).await,
+                offers(ElementOp::InsertText("5".into())).await,
+            );
+            assert_eq!(given, (set, inserted), "{label}, Chromium: {chromium}");
+            assert!(offers(ElementOp::Focus).await, "{label}");
+        }
+    }
+}
+
+/// Browsers say that they have set a number, and have not.
+#[tokio::test]
+async fn a_number_that_does_not_arrive_is_no_success() {
     let desk = desktop();
-    let field = |label: &str, y| {
-        Node::new(role::ENTRY, label)
-            .at(180, y, 200, 24)
-            .state(state::EDITABLE)
-            .text("")
+    let speed = Node::new(role::SLIDER, "Speed").at(180, 400, 200, 24);
+    let speed = Node {
+        value: 20.0,
+        range: (0.0, 100.0),
+        ..speed
     };
-    for (id, node) in [
-        (41, field("Search", 400)),
-        (42, field("Reply", 430).with(EDITABLE_TEXT)),
-        (43, field("Minute", 460).with(VALUE)),
-    ] {
-        desk.lock().unwrap().add(APP, &p(id), &p(2), node);
+    {
+        let mut d = desk.lock().unwrap();
+        d.add(APP, &p(41), &p(2), speed.with(VALUE));
+        d.chromium.push(APP.into());
     }
     let (ax, _server) = backend(&desk, None);
     let s = ax.snapshot(&visible()).await.unwrap().remove(0);
-    for (label, set, inserted) in [
-        ("Search", false, false),
-        ("Reply", true, true),
-        ("Minute", true, false),
-    ] {
-        let field = find(&s, label).handle;
-        let offers = async |op| ax.offers(field, &op).await.unwrap();
-        assert_eq!(offers(ElementOp::SetValue("5".into())).await, set);
-        assert_eq!(offers(ElementOp::InsertText("5".into())).await, inserted);
-        assert!(offers(ElementOp::Focus).await, "{label}");
+    let speed = find(&s, "Speed").handle;
+    let set = async |v: &str| ax.perform(speed, ElementOp::SetValue(v.into())).await;
+    let lost = set("35").await;
+    assert!(matches!(lost, Err(PlatformError::NotTaken(_))), "{lost:?}");
+    // It has that one.
+    set("20").await.unwrap();
+}
+
+/// A box for numbers in a page of Firefox is a field, and has its number from
+/// the text in it. The parts of a date have a text too, which nobody can
+/// change.
+#[tokio::test]
+async fn a_number_in_firefox_is_written() {
+    let desk = desktop();
+    let box_at = |label: &str, y, text: &str| {
+        let node = Node::new(role::SPIN_BUTTON, label).at(180, y, 60, 24);
+        node.text(text).with(EDITABLE_TEXT).with(VALUE)
+    };
+    let mut hours = box_at("Hours", 400, "").state(state::EDITABLE);
+    hours.range = (0.0, 40.0);
+    {
+        let mut d = desk.lock().unwrap();
+        d.add(APP, &p(41), &p(2), hours);
+        d.add(APP, &p(42), &p(2), box_at("Year", 430, "yyyy"));
+        d.gecko.push(APP.into());
     }
+    let (ax, _server) = backend(&desk, None);
+    let s = ax.snapshot(&visible()).await.unwrap().remove(0);
+    let (hours, year) = (find(&s, "Hours").handle, find(&s, "Year").handle);
+    let op = ElementOp::SetValue("6".into());
+    assert!(ax.offers(hours, &op).await.unwrap());
+    let set = async |field, v: &str| ax.perform(field, ElementOp::SetValue(v.into())).await;
+    set(hours, "6").await.unwrap();
+    assert_eq!(desk.lock().unwrap().node(APP, &p(41)).text, "6");
+    let e = set(hours, "60").await.unwrap_err();
+    let want = PlatformError::NotTaken("this box takes a number from 0 to 40".into());
+    assert_eq!(e, want);
+    let e = set(year, "2027").await.unwrap_err();
+    assert!(matches!(e, PlatformError::Unsupported(_)), "{e:?}");
+    // Emptied and typed into.
+    set(hours, "").await.unwrap();
+    let typed = ElementOp::InsertText("12".into());
+    ax.perform(hours, typed).await.unwrap();
+    let mut d = desk.lock().unwrap();
+    assert_eq!(d.node(APP, &p(41)).text, "12");
+    assert!(d.lost.is_empty(), "{:?}", d.lost);
+    assert!(!d.log.iter().any(|l| l.starts_with("CurrentValue")));
 }
 
 #[tokio::test]
@@ -663,21 +738,68 @@ async fn the_words_of_a_page_in_firefox_are_read() {
     }
 }
 
+/// A time in a page of Firefox is a group with two or three numbers in it.
+/// Other groups with numbers are not.
+#[tokio::test]
+async fn a_time_in_firefox_is_one() {
+    for gecko in [true, false] {
+        let desk = desktop();
+        let group = |label: &str, y| Node::new(role::PANEL, label).at(180, y, 200, 24);
+        let part = |label: &str, x, y| {
+            let node = Node::new(role::SPIN_BUTTON, label).at(x, y, 20, 20);
+            node.text("--").with(EDITABLE_TEXT)
+        };
+        {
+            let mut d = desk.lock().unwrap();
+            d.add(APP, &p(40), &p(2), group("Preferred time", 400));
+            d.add(APP, &p(41), &p(40), part("Hour", 180, 400));
+            d.add(APP, &p(42), &p(40), part("Minute", 200, 400));
+            d.add(APP, &p(43), &p(40), part("AM/PM", 220, 400));
+            d.add(APP, &p(50), &p(2), group("Guests", 430));
+            d.add(APP, &p(51), &p(50), part("Adults", 180, 430));
+            d.add(APP, &p(52), &p(50), part("Children", 200, 430));
+            d.add(APP, &p(60), &p(2), group("Birthday", 460));
+            for (n, label) in [(61, "Day"), (62, "Year")] {
+                let field = part(label, 180 + (n - 61) * 20, 460);
+                let n = n as u32;
+                d.add(APP, &p(n), &p(60), field.state(state::EDITABLE));
+            }
+            if gecko {
+                d.gecko.push(APP.into());
+            }
+        }
+        let (ax, _server) = backend(&desk, None);
+        let s = ax.snapshot(&visible()).await.unwrap().remove(0);
+        for (label, is) in [
+            ("Preferred time", gecko),
+            ("Guests", false),
+            ("Birthday", false),
+        ] {
+            let role = match is {
+                true => Role::Other("date_field".into()),
+                false => Role::Group,
+            };
+            let e = find(&s, label);
+            let live = ax.read_live(e.handle).await.unwrap();
+            assert_eq!((&e.role, &live.role), (&role, &role), "{label}");
+        }
+    }
+}
+
 /// Firefox says at once that it has changed a text, and does it a moment
 /// later. What it is asked meanwhile would be lost.
 #[tokio::test]
 async fn firefox_has_changed_a_text_before_it_is_asked_for_more() {
     let desk = desktop();
-    let name = Node::new(role::ENTRY, "Name")
-        .at(180, 400, 200, 24)
-        .text("")
-        .with(EDITABLE_TEXT);
-    let name = Node { caret: 0, ..name };
-    let long = "word ".repeat(1_000);
-    let notes = Node::new(role::ENTRY, "Notes")
-        .at(180, 440, 200, 24)
-        .text(&long)
-        .with(EDITABLE_TEXT);
+    let field = |label: &str, y, text: &str| {
+        let node = Node::new(role::ENTRY, label).at(180, y, 200, 24).text(text);
+        node.with(EDITABLE_TEXT).state(state::EDITABLE)
+    };
+    let name = Node {
+        caret: 0,
+        ..field("Name", 400, "")
+    };
+    let notes = field("Notes", 440, &"word ".repeat(1_000));
     {
         let mut d = desk.lock().unwrap();
         d.add(APP, &p(41), &p(2), name);

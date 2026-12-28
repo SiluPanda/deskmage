@@ -184,6 +184,15 @@ fn come<'a>(now: &'a [RawSnapshot], before: &[RawSnapshot]) -> Vec<Entry<'a>> {
         .collect()
 }
 
+/// Is the entry `value` of a list somewhere in `all`, and not in view as `now`
+/// is? What is inside another box is there while that is closed, too.
+fn has_away(all: &[RawSnapshot], now: &[RawSnapshot], value: &str) -> bool {
+    let of_a_box = |e: &RawElement| matches!(e.role, Role::ComboBox | Role::PopUpButton);
+    let mut away = come(all, now);
+    away.retain(|x| x.sure() == Some(0) && !x.e.frame.is_empty() && !x.above().any(of_a_box));
+    !matches!(called_so(&away, value), Ok(None))
+}
+
 /// Is there a list among these? A text may come and go by itself.
 fn is_a_list(entries: &[Entry<'_>]) -> bool {
     entries.iter().any(|x| x.sure() == Some(0))
@@ -299,6 +308,17 @@ impl Part {
             _ => return None,
         })
     }
+}
+
+/// Are the numbers with these names, which stand side by side and take only
+/// keys, a date or a time? Some browsers say no more of it than that it is a
+/// group.
+pub fn are_a_date<'a>(names: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut parts: Vec<Option<Part>> = names.into_iter().map(Part::called).collect();
+    let all = parts.len();
+    parts.sort();
+    parts.dedup();
+    all > 1 && parts.len() == all && parts.iter().all(Option::is_some)
 }
 
 /// May there be such parts in it? In Windows a date is a text field that has
@@ -701,7 +721,8 @@ impl Engine {
             let e = "this is a list: it takes the name of one of its entries";
             return Err(fail(not_taken(e)));
         }
-        let (before, now) = self.open_list(run, index, t, value, judged).await?;
+        let opened = self.open_list(run, index, t, value, app, judged);
+        let (before, now) = opened.await?;
         let t = &renewed(t, &now);
         let shown = come(&now, &before);
         let list = Opened::by(&shown);
@@ -762,6 +783,7 @@ impl Engine {
         index: usize,
         t: &Resolved,
         value: &str,
+        app: &AppContext,
         judged: &mut Judged<'_>,
     ) -> Result<(Vec<RawSnapshot>, Vec<RawSnapshot>), StepEnd> {
         let fail = |e| refused(index, e);
@@ -791,7 +813,11 @@ impl Engine {
                     break now;
                 }
                 if over {
-                    return Err(fail(not_taken("this opens no list to choose from")));
+                    let all = self.whole(run, t.source, app).await;
+                    return Err(fail(not_taken(match has_away(&all, &now, value) {
+                        true => "this opens a list that is out of view: scroll to it",
+                        false => "this opens no list to choose from",
+                    })));
                 }
                 heard(run, &mut news, end.min(Instant::now() + LOOK_AGAIN)).await;
             };

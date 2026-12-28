@@ -52,6 +52,7 @@ use deskmage_core::platform::{
     ElementOp, Holder, LiveElement, ObserveScope, PlatformAccessibility, PlatformError,
     PlatformFuture, PlatformResult, StreamHandle, date_command,
 };
+use deskmage_core::runner::are_a_date;
 use deskmage_core::snapshot::{
     AppContext, ElementSource, MAX_VALUE, NativeHandle, RawElement, RawSnapshot, Role, VALUE_END,
     is_shortened, shorten_value,
@@ -499,6 +500,29 @@ fn name_by_text(nodes: &mut [Walked]) {
     }
 }
 
+/// Is it a number that takes keys, and no text? The parts of a date in a page
+/// are.
+fn takes_keys_only(n: &NodeInfo) -> bool {
+    n.role == role::SPIN_BUTTON && !n.states.has(state::EDITABLE)
+}
+
+/// Firefox calls a time what it calls any group. What is in it tells: such
+/// numbers.
+fn mark_times(nodes: &mut [Walked]) {
+    let mut parts: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (i, n) in nodes.iter().enumerate() {
+        if let Some(of) = n.parent.filter(|_| takes_keys_only(&n.info)) {
+            parts.entry(of).or_default().push(i);
+        }
+    }
+    for (of, parts) in parts {
+        let names = parts.iter().map(|i| nodes[*i].info.name.as_str());
+        if nodes[of as usize].info.role == role::PANEL && are_a_date(names) {
+            nodes[of as usize].info.role = role::DATE_EDITOR;
+        }
+    }
+}
+
 /// What a menu is made of: selected there is what the pointer is on.
 fn in_menu(r: u32) -> bool {
     matches!(
@@ -556,7 +580,7 @@ async fn read_value(conn: &Connection, obj: &ObjRef, info: &NodeInfo) -> Option<
         return chosen_in(conn, obj, info).await.or(own);
     }
     // The parts of a date in Chromium's pages have a number and an empty text.
-    let is_part = info.role == role::SPIN_BUTTON && !info.states.has(state::EDITABLE);
+    let is_part = takes_keys_only(info);
     if text.as_ref().is_some_and(|t| !(t.is_empty() && is_part)) {
         return text;
     }
@@ -1316,11 +1340,11 @@ fn opens_a_dialog(info: &NodeInfo) -> bool {
 /// `gtk3`: its app is made with GTK 3, which runs a dialog inside the
 /// accessibility action that opens it, and answers nothing until the dialog
 /// is closed. A click has no such trouble.
-pub async fn offers(
+async fn offers(
     conn: &Connection,
     obj: &ObjRef,
     op: &ElementOp,
-    gtk3: bool,
+    a: &AppInfo,
 ) -> PlatformResult<bool> {
     let text = matches!(op, ElementOp::SetValue(_) | ElementOp::InsertText(_));
     if !text && !matches!(op, ElementOp::Press | ElementOp::Open | ElementOp::ShowMenu) {
@@ -1328,14 +1352,19 @@ pub async fn offers(
     }
     let info = read_node(conn, obj, Reads::default()).await?;
     if text {
+        let sets = matches!(op, ElementOp::SetValue(_));
+        let editable = info.states.has(state::EDITABLE);
+        if !sets && a.browser() && takes_keys_only(&info) {
+            return Ok(false);
+        }
         // Chromium lets a person write into its fields, and nobody else.
-        let number = matches!(op, ElementOp::SetValue(_)) && info.has(VALUE);
-        return Ok(info.has(EDITABLE_TEXT) || number || !info.states.has(state::EDITABLE));
+        let number = sets && info.has(VALUE) && !a.browser();
+        return Ok(info.has(EDITABLE_TEXT) || number || !editable);
     }
     if typed_into(info.role) {
         return Ok(*op == ElementOp::Press);
     }
-    if !info.has(ACTION) || gtk3 && opens_a_dialog(&info) {
+    if !info.has(ACTION) || a.gtk3 && opens_a_dialog(&info) {
         return Ok(false);
     }
     Ok(action_for(op, &action_names(conn, obj).await?).is_some())
@@ -1346,6 +1375,12 @@ pub async fn offers(
 /// button pressed through AT-SPI does not move the focus: the app would go
 /// on with the old number.
 async fn set_number(conn: &Connection, obj: &ObjRef, text: &str) -> PlatformResult<()> {
+    let n = number_for(conn, obj, text).await?;
+    set_current(conn, obj, n).await
+}
+
+/// The number that `text` says, if the box `obj` takes that.
+async fn number_for(conn: &Connection, obj: &ObjRef, text: &str) -> PlatformResult<f64> {
     let (b, p) = (obj.bus.as_str(), obj.path.as_str());
     let bound = async |name| property::<f64>(conn, b, p, VALUE, name).await.ok();
     let (min, max) = (bound("MinimumValue").await, bound("MaximumValue").await);
@@ -1353,10 +1388,7 @@ async fn set_number(conn: &Connection, obj: &ObjRef, text: &str) -> PlatformResu
     let n = text.trim().parse::<f64>().ok().filter(|n| n.is_finite());
     match (n, range) {
         (Some(n), Some((min, max))) if n < min || n > max => {}
-        (Some(n), _) => {
-            let set = (VALUE, "CurrentValue", Variant::from(n));
-            return call(conn, b, p, PROPERTIES, "Set", &set).await;
-        }
+        (Some(n), _) => return Ok(n),
         (None, _) => {}
     }
     Err(PlatformError::NotTaken(match range {
@@ -1368,6 +1400,38 @@ async fn set_number(conn: &Connection, obj: &ObjRef, text: &str) -> PlatformResu
         None => "this box takes a number".into(),
     }))
 }
+
+/// Set the number that `obj` has. Browsers take the call, and do nothing.
+async fn set_current(conn: &Connection, obj: &ObjRef, n: f64) -> PlatformResult<()> {
+    let (b, p) = (obj.bus.as_str(), obj.path.as_str());
+    let current = async || {
+        property::<f64>(conn, b, p, VALUE, "CurrentValue")
+            .await
+            .ok()
+    };
+    let (news, was) = tokio::join!(open::Bell::of_app(conn, b), current());
+    let set = (VALUE, "CurrentValue", Variant::from(n));
+    let () = call(conn, b, p, PROPERTIES, "Set", &set).await?;
+    let end = tokio::time::Instant::now() + TEXT_CHANGES_WITHIN;
+    loop {
+        let late = tokio::time::Instant::now() >= end;
+        let now = current().await;
+        // One that does not tell is taken at its word.
+        if now.is_none() || now != was || now == Some(n) {
+            return Ok(());
+        }
+        if late {
+            return Err(PlatformError::NotTaken(AS_BEFORE.into()));
+        }
+        let look = end.min(tokio::time::Instant::now() + TEXT_LOOK);
+        tokio::select! {
+            () = news.rung() => {}
+            () = tokio::time::sleep_until(look) => {}
+        }
+    }
+}
+
+const AS_BEFORE: &str = "the app said that it took this, and shows what was there before";
 
 /// How long Firefox may take to do to a text what it said it did: its page
 /// can be busy with what the focus brought about.
@@ -1465,7 +1529,8 @@ async fn perform(
     let info = read_node(conn, obj, Reads::default()).await?;
     let (b, p) = (obj.bus.as_str(), obj.path.as_str());
     let refused = |what: &str| PlatformError::Backend(format!("the app refused to {what}"));
-    let number_box = info.role == role::SPIN_BUTTON && info.has(VALUE);
+    // In a page, such a box has its number from its text.
+    let number_box = info.role == role::SPIN_BUTTON && info.has(VALUE) && !a.browser();
     let op = match op {
         ElementOp::Press if typed_into(info.role) => ElementOp::Focus,
         ElementOp::Open | ElementOp::ShowMenu if typed_into(info.role) => {
@@ -1534,6 +1599,15 @@ async fn perform(
             if number_box && !v.trim().is_empty() {
                 return set_number(conn, obj, &v).await;
             }
+            if a.gecko && info.has(EDITABLE_TEXT) {
+                // Firefox offers it for a list and the parts of a date, too.
+                if !info.states.has(state::EDITABLE) {
+                    return Err(PlatformError::unsupported("no text can be written here"));
+                }
+                if info.role == role::SPIN_BUTTON && !v.trim().is_empty() {
+                    number_for(conn, obj, &v).await?;
+                }
+            }
             if info.has(EDITABLE_TEXT) {
                 let mut changing = match a.gecko && info.has(TEXT) {
                     true => Changing::of(conn, obj).await,
@@ -1551,8 +1625,7 @@ async fn perform(
                 if let Some(changing) = changing.as_mut().filter(|_| done)
                     && !changing.done().await
                 {
-                    let e = "the app said that it took this, and shows what was there before";
-                    return Err(PlatformError::NotTaken(e.into()));
+                    return Err(PlatformError::NotTaken(AS_BEFORE.into()));
                 }
                 return done.then_some(()).ok_or_else(|| refused("set its text"));
             }
@@ -1560,15 +1633,7 @@ async fn perform(
                 let n: f64 = v.trim().parse().map_err(|_| {
                     PlatformError::unsupported(format!("{v:?} is not a number for this control"))
                 })?;
-                return call(
-                    conn,
-                    b,
-                    p,
-                    PROPERTIES,
-                    "Set",
-                    &(VALUE, "CurrentValue", Variant::from(n)),
-                )
-                .await;
+                return set_current(conn, obj, n).await;
             }
             Err(PlatformError::unsupported(
                 "this element's value cannot be set",
@@ -1941,6 +2006,11 @@ impl AppInfo {
 
     fn called(&self) -> &str {
         self.shown.as_ref().unwrap_or(&self.name)
+    }
+
+    /// It shows pages. (Many other apps are made with Chromium.)
+    fn browser(&self) -> bool {
+        self.chromium || self.gecko
     }
 }
 
@@ -2817,6 +2887,13 @@ impl Inner {
                 info.name = name.to_string();
             }
         }
+        if a.gecko && info.role == role::PANEL {
+            // The same.
+            let inside = walk(conn, obj.clone(), 1, 8, true, reads).await;
+            let mut inside = inside.unwrap_or_default();
+            mark_times(&mut inside);
+            info.role = inside.first().map_or(info.role, |w| w.info.role);
+        }
         let mut placed = info.extents.is_some();
         let (mut inside, mut off) = (None, Point::default());
         let item =
@@ -2912,6 +2989,9 @@ impl Inner {
         self.all_placed.store(all_placed, Ordering::SeqCst);
         layout::unwrap_buttons(&mut walked);
         name_by_text(&mut walked);
+        if a.gecko {
+            mark_times(&mut walked);
+        }
         let title = active.or_else(|| {
             walked
                 .iter()
@@ -3877,7 +3957,7 @@ impl PlatformAccessibility for LinuxAccessibility {
                     if op == ElementOp::Press && inner.stays_open(&conn, &a, &obj).await {
                         return Ok(false);
                     }
-                    inner.told(&obj.bus, offers(&conn, &obj, &op, a.gtk3).await)
+                    inner.told(&obj.bus, offers(&conn, &obj, &op, &a).await)
                 })
                 .await
         })

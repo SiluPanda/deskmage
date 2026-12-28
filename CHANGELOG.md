@@ -39,8 +39,12 @@ All notable changes to `deskmage` are documented in this file.
 - **On Linux, a closed drop-down list in Chrome or Firefox says what is chosen
   in it, and on Windows check boxes say whether they are ticked.** Before, a
   planner could not see either.
-- **A text field that says it took a text and shows its old one** fails the step.
-  Before, that was called done.
+- **On Linux, numbers arrive in the pages of Chrome and Firefox.** Both said that
+  they took one, and the box stayed empty.
+- **On Windows, Chrome and Edge close a drop-down list once an entry of it is
+  chosen.** They left it open, and the next key went to it.
+- **A field that says it took a text or a number and shows its old one** fails
+  the step. Before, that was called done.
 - **On a Mac, an app that hangs no longer holds Deskmage up for so long.** Opening
   one took over half a minute, and the next step failed with an error number.
   Now it takes less than half of that, and Deskmage says that the app does not
