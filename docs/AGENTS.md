@@ -12,7 +12,7 @@
 Before connecting an agent to your live desktop, verify your local installation in three quick commands:
 
 ```sh
-# 1. Install (macOS on Apple Silicon, Linux on x86_64), or build from source
+# 1. Install (macOS on Apple Silicon, Linux), or build from source
 curl -fsSL https://raw.githubusercontent.com/SiluPanda/deskmage/main/scripts/install.sh | sh
 
 # 2. Zero-risk tour on the simulated desktop (no API key, no OS permissions)

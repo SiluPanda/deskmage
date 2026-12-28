@@ -2,6 +2,13 @@
 
 All notable changes to `deskmage` are documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **Linux on ARM:** a package for 64-bit ARM processors, such as a virtual
+  machine on a Mac with Apple silicon. The install line picks it by itself.
+
 ## [0.3.0] — 2026-12-28
 
 ### Changed

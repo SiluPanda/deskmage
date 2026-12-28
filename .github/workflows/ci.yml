@@ -55,7 +55,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
+        os: [macos-latest, ubuntu-latest, ubuntu-24.04-arm, windows-latest]
     steps:
       - name: Keep line endings as committed
         if: runner.os == 'Windows'
@@ -113,7 +113,7 @@ jobs:
         run: cargo clippy -p deskmage-bench --lib --no-default-features --locked -- -D warnings
 
       - name: Lint the packaging scripts
-        if: runner.os == 'Linux'
+        if: matrix.os == 'ubuntu-latest'
         run: shellcheck --severity=warning scripts/*.sh
 
       # DESKMAGE_SIGN's hook, under PowerShell 7 and Windows PowerShell 5.1
@@ -188,6 +188,9 @@ jobs:
           # The oldest Ubuntu there is: a program runs only on the glibc it was
           # linked with, or a newer one.
           - os: ubuntu-22.04
+            files: |
+              target/package/deskmage-*-linux-*.tar.gz
+          - os: ubuntu-22.04-arm
             files: |
               target/package/deskmage-*-linux-*.tar.gz
           - os: windows-latest
@@ -297,7 +300,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: deskmage-${{ runner.os }}
+          name: deskmage-${{ matrix.os }}
           path: ${{ matrix.files }}
           if-no-files-found: error
 

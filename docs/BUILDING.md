@@ -57,7 +57,7 @@ prefix:
 - the licences, under `share/doc/deskmage/`.
 
 With `appimagetool` installed (or named by `APPIMAGETOOL`), it also makes an AppImage
-that is the `deskmage` command: `./Deskmage-<version>-x86_64.AppImage demo`. The script
+that is the `deskmage` command: `./Deskmage-<version>-<arch>.AppImage demo`. The script
 never downloads anything.
 
 ### Windows

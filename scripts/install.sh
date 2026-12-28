@@ -8,7 +8,7 @@
 # and installs nothing unless the checksum matches.
 #
 #   macOS (Apple Silicon)  Deskmage.app in /Applications, and a `deskmage` link
-#   Linux (x86_64)         the tarball's files under ~/.local (needs glibc 2.35)
+#   Linux (x86_64, ARM)    the tarball's files under ~/.local (needs glibc 2.35)
 #
 # Environment:
 #   DESKMAGE_VERSION   a release to install, such as v0.2.0 (default: the latest)
@@ -53,6 +53,7 @@ case "$OS/$ARCH" in
 Darwin/arm64) PATTERN='Deskmage-.*\.dmg$' ;;
 Darwin/*) die "the macOS build is for Apple Silicon only; build from source on Intel" ;;
 Linux/x86_64) PATTERN='deskmage-.*-linux-x86_64\.tar\.gz$' ;;
+Linux/aarch64 | Linux/arm64) PATTERN='deskmage-.*-linux-aarch64\.tar\.gz$' ;;
 *) die "no prebuilt package for $OS/$ARCH; see 'Build from source' in the README" ;;
 esac
 
