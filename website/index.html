@@ -218,7 +218,7 @@
         <div class="tabs" data-tabs="Systems">
           <div class="panel" id="macos">
             <h3>macOS</h3>
-            <p>macOS 14 or later on Apple silicon. The download is about 10&nbsp;MB, is checked against the release's checksums, and needs no sudo.</p>
+            <p>macOS 14 or later on Apple silicon. The download is about 8&nbsp;MB, is checked against the release's checksums, and needs no sudo.</p>
             <div class="code">
               <div><span>Terminal</span><button type="button" data-copy>Copy</button></div>
               <pre tabindex="0">curl -fsSL https://raw.githubusercontent.com/SiluPanda/deskmage/main/scripts/install.sh | sh
@@ -227,7 +227,7 @@
           </div>
           <div class="panel" id="linux">
             <h3>Linux</h3>
-            <p>x86_64 with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36). Works with GNOME's own apps and Chrome, on X11 and on Wayland (Ubuntu 24.04 and 26.04), on virtual screens. On Wayland it needs GNOME to click. KDE is untried. Ubuntu comes without <code>curl</code>: there, write <code>wget -qO-</code> instead of <code>curl -fsSL</code>.</p>
+            <p>x86_64 with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36). Works with GNOME's own apps and Chrome, on X11 and on Wayland (Ubuntu 24.04 and 26.04), on virtual screens. On KDE Plasma 6, on both, Dolphin, Kate and KCalc work. On Wayland it needs GNOME or KDE to click. Ubuntu comes without <code>curl</code>: there, write <code>wget -qO-</code> instead of <code>curl -fsSL</code>.</p>
             <div class="code">
               <div><span>Terminal</span><button type="button" data-copy>Copy</button></div>
               <pre tabindex="0">curl -fsSL https://raw.githubusercontent.com/SiluPanda/deskmage/main/scripts/install.sh | sh
