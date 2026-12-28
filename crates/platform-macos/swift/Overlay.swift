@@ -90,6 +90,14 @@ let guards = Locked<[CGRect]>([])
 let cardButtons = Locked<(rects: [CGRect], window: Int, frame: CGRect)>(([], 0, .zero))
 /// The pill's window and where it is, in the same (tests click it).
 let pillAt = Locked<(window: Int, frame: CGRect)>((0, .zero))
+/// Where the command bar is, in the same, while it is open.
+let barAt = Locked<CGRect>(.zero)
+
+/// Whether one of deskmage's own windows takes a click at `p`.
+func isOurs(_ p: CGPoint) -> Bool {
+    guards.with { $0 }.contains { $0.contains(p) } || pillAt.with { $0.frame }.contains(p)
+        || barAt.with { $0 }.contains(p)
+}
 let statusPresent = Locked(false)
 /// The main screen's canvas window (tests screenshot what was drawn).
 private let canvasWindow = Locked(0)

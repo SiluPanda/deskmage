@@ -1109,6 +1109,11 @@ const DELETE_WORDS: &[&str] = &[
     "move to bin",
     "empty trash",
     "empty bin",
+    "empty recycle bin",
+    "empty the trash",
+    "empty the bin",
+    "empty the recycle bin",
+    "empty wastebasket",
     "erase",
     "destroy",
     "wipe",
@@ -1361,6 +1366,11 @@ impl Firewall {
         }
         // What a mail or a song is called is no warning.
         let button = of.is_none_or(|t| matches!(t.role, Role::Button | Role::MenuItem));
+        // The Finder's button over what is in the Trash. If its own warning is
+        // turned off, all of that is gone at once.
+        if button && cats.file_manager && lexicon::EMPTY_LABELS.is(label) {
+            v.add(RiskTier::Red, "delete_data", format!("{label:?}"));
+        }
         if button
             && (any_phrase(label, PAST_A_WARNING_WORDS)
                 || lexicon::PAST_A_WARNING_LABELS.matches(label))

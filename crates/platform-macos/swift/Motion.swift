@@ -186,8 +186,13 @@ import QuartzCore
 }
 
 /// y grows downward, and nothing in it takes a click.
+///
+/// `nonisolated`, as all of deskmage's views that only answer yes: if a
+/// program reads its own windows through accessibility, AppKit asks them on
+/// the thread that reads, and Swift ends the program where it finds an
+/// answer that belongs to the main one.
 class StageView: NSView {
-    override var isFlipped: Bool { true }
+    nonisolated override var isFlipped: Bool { true }
 }
 
 // MARK: - Material

@@ -42,7 +42,7 @@ import QuartzCore
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
-    override var wantsUpdateLayer: Bool { true }
+    nonisolated override var wantsUpdateLayer: Bool { true }
 
     /// Drawn anew whenever the system's look changes, too.
     override func updateLayer() {
