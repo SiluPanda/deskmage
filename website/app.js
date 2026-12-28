@@ -160,7 +160,7 @@
       const s = Math.max(w / W, h / H);
       canvas.width = w * z; canvas.height = h * z;
       pen.setTransform(z, 0, 0, z, 0, 0);
-      pen.strokeStyle = css('--gold'); pen.lineWidth = parseFloat(css('--line')); pen.lineJoin = 'miter'; pen.lineCap = 'square';
+      pen.strokeStyle = css('--lit'); pen.lineWidth = parseFloat(css('--line')); pen.lineJoin = 'miter'; pen.lineCap = 'square';
       view = { s, y: (h - H * s) / 2, w, h, z };
     };
     // On whole pixels, so the pieces of the line join without a mark
