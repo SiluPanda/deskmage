@@ -225,8 +225,8 @@ td:last-child { padding-right: 0; }
 
 /* The end */
 .word { flex: 0 0 100%; display: block; width: 100%; height: auto; margin: clamp(24px, 4vw, 56px) 0; fill: none; stroke-linecap: square; stroke-miterlimit: 6; }
-.word g { stroke: var(--ink); stroke-width: 1; }
-.word g:nth-of-type(2n) { stroke: var(--paper); }
+.word > g { stroke: var(--ink); stroke-width: 1; }
+.word > g:nth-of-type(2n) { stroke: var(--paper); }
 .word > g:nth-of-type(2) { stroke-width: .76; }
 .word > g:nth-of-type(3) { stroke-width: .5; }
 .word > g:nth-of-type(4) { stroke-width: .26; }
