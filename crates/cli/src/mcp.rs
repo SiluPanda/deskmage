@@ -66,7 +66,8 @@ PDF…\", with no menu opened. Every action passes deskmage's risk firewall. Red
 approve them on screen; this tool cannot approve them. Modes: background (default) uses semantic \
 actions and never moves the pointer; auto does too, but uses the real pointer for a step that an \
 app offers no other way for; drive uses the real pointer and keyboard; dry_run only \
-classifies. Ops: click, focus_or_click, press, focus, set_value, type, key (combo like \
+classifies. Ops: click, focus_or_click, press, focus, set_value (a field's text; also 1 or 0 for a check \
+box, the name of an entry for a list, 2027-01-31 for a date and 14:30 for a time), type, key (combo like \
 \"ctrl+shift+t\"; the shortcuts of apps take cmd on macOS and ctrl on Linux and Windows, where cmd \
 is the Super or Windows key), scroll (dy > 0 is down), drag, wait_for / expect (any/all conditions such as \
 {\"title_contains\": \"Inbox\"}, {\"element_exists\": {\"label\": \"Save\"}}, {\"ax_changed\": true}), \

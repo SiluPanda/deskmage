@@ -1,0 +1,1046 @@
+//! Controls that hold a value and are no text field: a box to tick, a list to
+//! choose from, a date that is written in parts. Apps offer to set a value
+//! there and say that they did, and nothing of it arrives. So it is done as a
+//! person does it: the box is pressed, the list opened and its entry pressed,
+//! each part of a date typed. Then it is read again.
+
+use std::collections::HashSet;
+
+use super::*;
+
+/// How long an app may take to open a list, to close it, and to show what was
+/// chosen or typed.
+const OPENS_WITHIN: Duration = Duration::from_secs(2);
+const CLOSES_WITHIN: Duration = Duration::from_millis(500);
+const SHOWS_WITHIN: Duration = Duration::from_secs(1);
+/// The same for a box with a text in it, if it said that it took one.
+const TAKES_WITHIN: Duration = Duration::from_millis(500);
+/// For a look at all of an app, with what one has to scroll to.
+const LOOKS_WITHIN: Duration = Duration::from_secs(5);
+
+fn not_taken(why: &str) -> StepError {
+    PlatformError::NotTaken(why.into()).into()
+}
+
+/// A stand-in for what the engine found by itself.
+fn found(source: ElementSource, live: LiveElement) -> Resolved {
+    Resolved {
+        source,
+        point: live.frame.center(),
+        live: Some(live),
+        recognized: None,
+        described: None,
+        blind: false,
+    }
+}
+
+// ------------------------------------------------------------------ boxes
+
+/// Is it ticked, chosen, or down? `None`: it does not tell, or stands for
+/// several things of which only some are.
+fn is_on(l: &LiveElement) -> Option<bool> {
+    match l.value.as_deref()?.trim() {
+        "1" | "true" => Some(true),
+        "0" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Is `l` a thing that is on or off? A button is one if it says which.
+fn is_a_box(l: &LiveElement) -> bool {
+    match l.role {
+        Role::CheckBox | Role::RadioButton => true,
+        Role::Button | Role::MenuItem => is_on(l).is_some(),
+        _ => false,
+    }
+}
+
+/// Whether the box `l` is to be on, in the words of whoever sets it.
+fn to_be_on(l: &LiveElement, value: &str) -> Option<bool> {
+    // “No” is what one of two radio buttons is called.
+    if !value.trim().is_empty() && same_name(value, &l.label) {
+        return Some(true);
+    }
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" | "checked" | "ticked" | "selected" => Some(true),
+        "0" | "false" | "off" | "no" | "unchecked" | "unticked" | "" => Some(false),
+        _ => None,
+    }
+}
+
+/// A box is set by pressing it, if it is the other way: what is to be done,
+/// and how the box is then.
+pub(super) fn ticks(run: &Run, action: &Action, t: &Resolved) -> Option<(Action, bool)> {
+    let Action::SetValue { target, value } = action else {
+        return None;
+    };
+    let l = t.live.as_ref().filter(|l| is_a_box(l))?;
+    let (on, now) = (to_be_on(l, value)?, is_on(l)?);
+    // One of several that is chosen goes off when another one is pressed.
+    let presses = on != now && (on || l.role != Role::RadioButton);
+    let press = Action::Press {
+        target: target.clone(),
+    };
+    let press = match run.pointed {
+        true => press.with_pointer(),
+        false => press,
+    };
+    presses.then_some((press, on))
+}
+
+/// The box `l` is not pressed: it is as it is to be, or nobody can tell.
+fn stays(l: &LiveElement, value: &str) -> Result<(), StepError> {
+    let Some(on) = to_be_on(l, value) else {
+        return Err(not_taken("this is on or off: it takes 1 or 0"));
+    };
+    match is_on(l) {
+        Some(now) if now == on => Ok(()),
+        Some(_) => Err(not_taken(
+            "this goes off when another one is chosen: press that one",
+        )),
+        None => Err(not_taken(
+            "this does not tell whether it is on: press it instead",
+        )),
+    }
+}
+
+// ------------------------------------------------------------------ lists
+
+/// Are the two one name, but for capitals and spaces? “C” and “C++” are not.
+fn same_name(a: &str, b: &str) -> bool {
+    let plain = |s: &str| -> String {
+        let words: Vec<&str> = s.split_whitespace().collect();
+        words.join(" ").to_lowercase()
+    };
+    plain(a) == plain(b)
+}
+
+/// Does a list that is closed show `entry`? In some toolkits its name is what
+/// it shows.
+fn shows(l: &LiveElement, entry: &str) -> bool {
+    same_name(l.value.as_deref().unwrap_or(&l.label), entry)
+}
+
+/// Tells one thing on the screen from another.
+type Mark = (ElementSource, u64, String);
+
+fn mark(source: ElementSource, e: &RawElement) -> Mark {
+    let looks = match e.identity {
+        0 => format!("{} {:?} {:?}", e.role, e.label, e.frame),
+        _ => String::new(),
+    };
+    (source, e.identity, looks)
+}
+
+/// Something that came when a list was opened.
+#[derive(Clone, Copy)]
+struct Entry<'a> {
+    of: &'a RawSnapshot,
+    e: &'a RawElement,
+}
+
+impl<'a> Entry<'a> {
+    fn all(looks: &'a [RawSnapshot]) -> impl Iterator<Item = Entry<'a>> {
+        let its = |of: &'a RawSnapshot| of.elements.iter().map(move |e| Entry { of, e });
+        looks.iter().flat_map(its)
+    }
+
+    fn mark(&self) -> Mark {
+        mark(self.of.source, self.e)
+    }
+
+    /// What it is in, from the inside out.
+    fn above(&self) -> impl Iterator<Item = &'a RawElement> + use<'a> {
+        /// Deeper than any tree that does not lead back into itself.
+        const DEEP: usize = 64;
+        let of = self.of;
+        let up = move |e: &&'a RawElement| of.elements.get(e.parent? as usize);
+        std::iter::successors(up(&self.e), up).take(DEEP)
+    }
+
+    /// How sure it is that one can choose it: the less, the surer.
+    fn sure(&self) -> Option<u8> {
+        let sure = match self.e.role {
+            Role::MenuItem | Role::Row => 0,
+            Role::Button | Role::RadioButton | Role::CheckBox | Role::Link | Role::Cell => 1,
+            Role::StaticText | Role::Group | Role::Other(_) => 2,
+            _ => return None,
+        };
+        (!label_key(&self.e.label).is_empty()).then_some(sure)
+    }
+
+    /// The list that it is in.
+    fn list(&self) -> Option<(ElementSource, u64)> {
+        let list = self.above().next()?;
+        (list.identity != 0).then_some((self.of.source, list.identity))
+    }
+}
+
+/// What `now` has and `before` had not, as far as it may be an entry.
+fn come<'a>(now: &'a [RawSnapshot], before: &[RawSnapshot]) -> Vec<Entry<'a>> {
+    let known: HashSet<Mark> = Entry::all(before).map(|x| x.mark()).collect();
+    Entry::all(now)
+        .filter(|x| x.sure().is_some() && !known.contains(&x.mark()))
+        .collect()
+}
+
+/// Is there a list among these? A text may come and go by itself.
+fn is_a_list(entries: &[Entry<'_>]) -> bool {
+    entries.iter().any(|x| x.sure() == Some(0))
+}
+
+/// A list that is open, by the entries of it that are in view.
+struct Opened {
+    is_a_menu: bool,
+    entries: HashSet<Mark>,
+    lists: HashSet<(ElementSource, u64)>,
+}
+
+impl Opened {
+    fn by(shown: &[Entry<'_>]) -> Self {
+        let sure = shown.iter().filter(|x| x.sure() == Some(0));
+        Self {
+            is_a_menu: shown.iter().any(|x| x.e.role == Role::MenuItem),
+            entries: shown.iter().map(Entry::mark).collect(),
+            lists: sure.filter_map(Entry::list).collect(),
+        }
+    }
+
+    fn has(&self, x: &Entry<'_>) -> bool {
+        x.sure() == Some(0) && x.list().is_some_and(|l| self.lists.contains(&l))
+    }
+
+    /// Is it still there?
+    fn is_in(&self, now: &[RawSnapshot]) -> bool {
+        Entry::all(now).any(|x| self.has(&x) || self.entries.contains(&x.mark()))
+    }
+}
+
+/// The entry that is called `want`: exactly so, or else but for capitals and
+/// spaces, or for all that is no letter.
+fn called_so<'a>(entries: &[Entry<'a>], want: &str) -> Result<Option<Entry<'a>>, StepError> {
+    let ways: [fn(&str, &str) -> bool; 3] = [
+        |have, want| have.trim() == want.trim(),
+        same_name,
+        |have, want| label_key(have) == label_key(want),
+    ];
+    let by = |is: fn(&str, &str) -> bool| -> Vec<Entry<'a>> {
+        let its = entries.iter().filter(|x| is(&x.e.label, want));
+        its.copied().collect()
+    };
+    let mut named = ways.into_iter().map(by).find(|n| !n.is_empty());
+    let Some(named) = &mut named else {
+        return Ok(None);
+    };
+    let surest = named.iter().filter_map(Entry::sure).min();
+    named.retain(|x| x.sure() == surest);
+    // The text in an entry has its name.
+    let marks: HashSet<Mark> = named.iter().map(Entry::mark).collect();
+    named.retain(|x| !x.above().any(|e| marks.contains(&mark(x.of.source, e))));
+    match named.as_slice() {
+        [one] => Ok(Some(*one)),
+        all => Err(StepError::Ambiguous {
+            label: want.into(),
+            count: all.len(),
+        }),
+    }
+}
+
+fn names(entries: &[Entry<'_>]) -> Vec<String> {
+    let surest = entries.iter().filter_map(Entry::sure).min();
+    let mut names: Vec<String> = Vec::new();
+    for x in entries.iter().filter(|x| x.sure() == surest) {
+        let name = x.e.label.trim();
+        if !names.iter().any(|n| n == name) {
+            names.push(name.into());
+        }
+    }
+    names
+}
+
+/// `t` with its handle from the last look: those of older ones are let go at
+/// some time.
+fn renewed(t: &Resolved, looks: &[RawSnapshot]) -> Resolved {
+    let mut t = t.clone();
+    if let Some(l) = t.live.as_mut().filter(|l| l.identity != 0) {
+        let is_it = |x: &Entry<'_>| x.of.source == t.source && x.e.identity == l.identity;
+        if let Some(x) = Entry::all(looks).find(is_it) {
+            l.handle = x.e.handle;
+        }
+    }
+    t
+}
+
+// ------------------------------------------------------------------ dates
+
+/// A part of a date or a time that has a field of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Part {
+    Year,
+    Month,
+    Day,
+    Hour,
+    Minute,
+    /// Before or after noon.
+    Half,
+}
+
+impl Part {
+    /// Browsers call these fields so. Some add the name of the whole.
+    fn called(label: &str) -> Option<Part> {
+        let key = label_key(label);
+        Some(match key.split(' ').next()? {
+            "year" => Part::Year,
+            "month" => Part::Month,
+            "day" => Part::Day,
+            "hour" | "hours" => Part::Hour,
+            "minute" | "minutes" => Part::Minute,
+            "am" if key.starts_with("am pm") => Part::Half,
+            _ => return None,
+        })
+    }
+}
+
+/// May there be such parts in it? In Windows a date is a text field that has
+/// text fields in it.
+fn of_a_date(role: &Role) -> bool {
+    match role {
+        Role::TextField => true,
+        Role::Other(r) => r.contains("date") || r.contains("time"),
+        _ => false,
+    }
+}
+
+/// How many days `month` has.
+fn days_in(year: u32, month: u32) -> u32 {
+    let by = |n| year.is_multiple_of(n);
+    match month {
+        2 if by(4) && !by(100) || by(400) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// What a date or a time says: `2027-01-18`, `2027-01`, `14:30`, or a day and
+/// a time.
+fn written(value: &str) -> Option<Vec<(Part, u32)>> {
+    let value = value.trim();
+    let (day, time) = match value.split_once([' ', 'T']) {
+        Some((day, time)) => (Some(day), Some(time)),
+        None if value.contains(':') => (None, Some(value)),
+        None => (Some(value), None),
+    };
+    let number = |s: &str, long: usize, from: u32, to: u32| {
+        let digits = s.len() == long && s.bytes().all(|b| b.is_ascii_digit());
+        s.parse().ok().filter(|n| digits && (from..=to).contains(n))
+    };
+    let mut all = Vec::new();
+    if let Some(day) = day {
+        let parts: Vec<&str> = day.split('-').collect();
+        let (year, month, day) = match parts[..] {
+            [year, month] => (year, month, None),
+            [year, month, day] => (year, month, Some(day)),
+            _ => return None,
+        };
+        let (year, month) = (number(year, 4, 1, 9999)?, number(month, 2, 1, 12)?);
+        all.extend([(Part::Year, year), (Part::Month, month)]);
+        if let Some(day) = day {
+            all.push((Part::Day, number(day, 2, 1, days_in(year, month))?));
+        }
+    }
+    if let Some(time) = time {
+        // The seconds have no field.
+        let mut parts = time.split(':');
+        all.push((Part::Hour, number(parts.next()?, 2, 0, 23)?));
+        all.push((Part::Minute, number(parts.next()?, 2, 0, 59)?));
+    }
+    Some(all)
+}
+
+/// May `value` be meant for a date or a time, however it is written?
+fn may_be_a_date(value: &str) -> bool {
+    let numbers = value.split(|c: char| !c.is_ascii_digit());
+    value.len() <= 40 && numbers.filter(|n| !n.is_empty()).count() >= 2
+}
+
+/// How a value for a box with these parts is written.
+fn example(parts: &[Part]) -> &'static str {
+    let has = |p| parts.contains(&p);
+    match (has(Part::Day), has(Part::Month), has(Part::Hour)) {
+        (true, _, true) => "this takes a day and a time, as in 2027-01-31 14:30",
+        (true, _, false) => "this takes a date, as in 2027-01-31",
+        (false, true, _) => "this takes a month, as in 2027-01",
+        _ => "this takes a time, as in 14:30",
+    }
+}
+
+/// The same for `part` alone.
+fn example_of(part: Part) -> &'static str {
+    match part {
+        Part::Year => "this takes a year, as in 2027",
+        Part::Month => "this takes a month, as in 01",
+        Part::Day => "this takes a day, as in 31",
+        Part::Hour => "this takes an hour, as in 14",
+        Part::Minute => "this takes the minutes, as in 30",
+        Part::Half => "this takes AM or PM",
+    }
+}
+
+/// What to type for a value that is for `part` alone.
+fn typed_alone(part: Part, value: &str, halves: bool) -> Option<String> {
+    const MONTHS: [&str; 12] = [
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+    ];
+    let value = value.trim().to_ascii_lowercase();
+    if let Some(all) = written(&value) {
+        return typed_as(part, &all, halves);
+    }
+    if part == Part::Half {
+        let half = value.replace('.', "");
+        return ["am", "pm"]
+            .contains(&half.as_str())
+            .then(|| half[..1].into());
+    }
+    let named = || {
+        let is = |m: &&str| value.len() >= 3 && m.starts_with(&value);
+        let at = MONTHS.iter().position(is);
+        at.filter(|_| part == Part::Month).map(|i| i as u32 + 1)
+    };
+    let n = value.parse().ok().or_else(named)?;
+    let (from, to) = match part {
+        Part::Year => (1000, 9999),
+        Part::Month => (1, 12),
+        Part::Day => (1, 31),
+        Part::Hour => (0, 23),
+        _ => (0, 59),
+    };
+    typed_as(part, &[(part, n)], halves).filter(|_| (from..=to).contains(&n))
+}
+
+/// What to type into `part` for `value`, if that has it.
+fn typed_as(part: Part, value: &[(Part, u32)], halves: bool) -> Option<String> {
+    let of = |part| value.iter().find(|(p, _)| *p == part).map(|(_, n)| *n);
+    Some(match part {
+        Part::Year => format!("{:04}", of(part)?),
+        Part::Hour if halves => format!("{:02}", (of(part)? + 11) % 12 + 1),
+        Part::Half => String::from(if of(Part::Hour)? < 12 { "a" } else { "p" }),
+        _ => format!("{:02}", of(part)?),
+    })
+}
+
+/// What the field of a part shows: nothing, if it does not tell.
+fn told(l: &LiveElement) -> &str {
+    l.value.as_deref().unwrap_or_default().trim()
+}
+
+/// Does the field of a part show `typed`?
+fn has_typed(l: &LiveElement, typed: &str) -> bool {
+    match typed.parse::<u32>() {
+        Ok(n) => told(l).parse() == Ok(n),
+        Err(_) => told(l).to_ascii_lowercase().starts_with(typed),
+    }
+}
+
+// ------------------------------------------------------------------ engine
+
+/// What came of a value for a control.
+pub(super) enum Set {
+    /// It is none of these.
+    AsUsual,
+    Done(Option<String>),
+}
+
+impl Engine {
+    /// Set `t` to `value`, if it is one of the controls that are no text.
+    pub(super) async fn set_control(
+        &self,
+        run: &mut Run,
+        index: usize,
+        t: &Resolved,
+        value: &str,
+        app: &AppContext,
+        judged: &mut Judged<'_>,
+    ) -> Result<Set, StepEnd> {
+        let fail = |e| refused(index, e);
+        let Some(live) = &t.live else {
+            return Ok(Set::AsUsual);
+        };
+        let already = || Ok(Set::Done(Some("already so".into())));
+        if is_a_box(live) {
+            stays(live, value).map_err(fail)?;
+            return already();
+        }
+        match live.role {
+            Role::PopUpButton | Role::ComboBox => {
+                if !live.enabled {
+                    return Err(fail(StepError::Disabled));
+                }
+                if shows(live, value) {
+                    return already();
+                }
+                // A page has the lists of a browser by their entries.
+                let writes = live.role == Role::ComboBox || t.source == ElementSource::Cdp;
+                if !writes || !self.takes_text(run, index, t, value).await? {
+                    self.choose(run, index, t, value, app, judged).await?;
+                }
+                Ok(Set::Done(None))
+            }
+            Role::TextField | Role::Other(_) if t.source == ElementSource::Ax => {
+                let is_part = Part::called(&live.label).is_some();
+                let is_whole = match live.role {
+                    Role::TextField => may_be_a_date(value),
+                    _ => of_a_date(&live.role),
+                };
+                if !is_part && !is_whole {
+                    return Ok(Set::AsUsual);
+                }
+                let (parts, only) = self.parts_of(t).await.map_err(fail)?;
+                let kinds: Vec<Part> = parts.iter().map(|(p, _)| *p).collect();
+                let halves = kinds.contains(&Part::Half);
+                let typed = match only {
+                    _ if parts.is_empty() => return Ok(Set::AsUsual),
+                    Some(i) => {
+                        let typed = typed_alone(kinds[i], value, halves);
+                        let typed = typed.ok_or_else(|| not_taken(example_of(kinds[i])));
+                        vec![(parts[i].1, typed.map_err(fail)?)]
+                    }
+                    None => {
+                        let value = written(value).unwrap_or_default();
+                        let fits = value.iter().all(|(p, _)| kinds.contains(p));
+                        let typed = kinds.iter().map(|p| typed_as(*p, &value, halves));
+                        let typed: Option<Vec<String>> = typed.collect();
+                        let typed = typed.filter(|_| fits);
+                        let typed = typed.ok_or_else(|| fail(not_taken(example(&kinds))))?;
+                        parts.iter().map(|(_, h)| *h).zip(typed).collect()
+                    }
+                };
+                for (part, typed) in typed {
+                    let part = (t.source, part);
+                    self.write_part(run, index, part, &typed, app, judged)
+                        .await?;
+                }
+                Ok(Set::Done(None))
+            }
+            _ => Ok(Set::AsUsual),
+        }
+    }
+
+    /// The field `t` said that it took `value`. There are some that say so
+    /// and take nothing.
+    pub(super) async fn is_set(
+        &self,
+        run: &Run,
+        t: &Resolved,
+        value: &str,
+    ) -> Result<(), StepError> {
+        /// Of a longer one the middle may not be told.
+        const SHORT: usize = 200;
+        let bare = |s: &str| -> String {
+            let all = s.chars().filter(|c| c.is_alphanumeric());
+            all.flat_map(char::to_lowercase).collect()
+        };
+        let field = t.live.as_ref().filter(|l| l.role.is_text_input());
+        // One that is empty may never tell what is in it, and one that shows
+        // it in its own way shows no other text now.
+        let tells = |v: &&str| !v.trim().is_empty() && v.len() <= SHORT && bare(v) != bare(value);
+        let Some(was) = field.and_then(|l| l.value.as_deref()).filter(tells) else {
+            return Ok(());
+        };
+        let is = |l: &LiveElement| l.value.as_deref() != Some(was);
+        let now = self.read_until(run, t, SHOWS_WITHIN, is).await;
+        match now {
+            Some(l) if !is(&l) => Err(not_taken(
+                "it said that it took this, and shows what was there before",
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// The box `t` was pressed: wait until it is as it was to be.
+    pub(super) async fn is_ticked(
+        &self,
+        run: &Run,
+        t: &Resolved,
+        on: bool,
+    ) -> Result<(), StepError> {
+        let is = |l: &LiveElement| is_on(l) == Some(on);
+        let now = self.read_until(run, t, SHOWS_WITHIN, is).await;
+        match now.as_ref().and_then(is_on) {
+            Some(now) if now != on => Err(not_taken("this was pressed, and stays as it was")),
+            // It is gone, or does not tell any more.
+            _ => Ok(()),
+        }
+    }
+
+    /// Read `t` until it `is` what is waited for, and for no longer than
+    /// `within`. `None`: it cannot be read any more.
+    async fn read_until(
+        &self,
+        run: &Run,
+        t: &Resolved,
+        within: Duration,
+        is: impl Fn(&LiveElement) -> bool,
+    ) -> Option<LiveElement> {
+        let (handle, backend) = (t.backend_handle()?, self.backend(t.source)?);
+        let mut news = self.router.bus().subscribe();
+        let end = Instant::now() + within;
+        loop {
+            let over = Instant::now() >= end || run.cancel.is_cancelled();
+            let now = backend.read_live(handle).await.ok();
+            if over || now.as_ref().is_none_or(&is) {
+                return now;
+            }
+            heard(run, &mut news, end.min(Instant::now() + LOOK_AGAIN)).await;
+        }
+    }
+
+    /// Does the box `t`, which has a list and may have a text, take `value` as
+    /// that? One that has only the list may say so all the same.
+    async fn takes_text(
+        &self,
+        run: &Run,
+        index: usize,
+        t: &Resolved,
+        value: &str,
+    ) -> Result<bool, StepEnd> {
+        let fail = |e| refused(index, e);
+        self.keys_first(run).await.map_err(fail)?;
+        match self.perform(t, ElementOp::SetValue(value.into())).await {
+            Err(StepError::Platform(
+                PlatformError::Unsupported(_) | PlatformError::NotTaken(_),
+            )) => {
+                return Ok(false);
+            }
+            r => r.map_err(fail)?,
+        }
+        let was = t.live.as_ref().and_then(|l| l.value.clone());
+        let is = |l: &LiveElement| l.value != was;
+        let now = self.read_until(run, t, TAKES_WITHIN, is).await;
+        // One that never tells its text is taken at its word.
+        Ok(was.is_none() || now.is_none_or(|l| l.value != was))
+    }
+
+    /// Press `t`, or click it where it offers no press and the pointer may be
+    /// used.
+    async fn push(
+        &self,
+        run: &mut Run,
+        index: usize,
+        t: &Resolved,
+        judged: &mut Judged<'_>,
+    ) -> Result<(), StepEnd> {
+        let press = Action::Press {
+            target: Target::default(),
+        };
+        self.change_rests(run, &press).await;
+        let refusal = match self.press(run, t, ElementOp::Press).await {
+            Err(e @ StepError::Platform(PlatformError::Unsupported(_))) => e,
+            r => return r.map_err(|e| refused(index, e)),
+        };
+        if !may_point(run, t) {
+            let lost = would_point(run) && t.lost();
+            return Err(refused(index, if lost { t.nowhere() } else { refusal }));
+        }
+        self.by_click(run, index, t, judged).await
+    }
+
+    /// Click `t`, whatever the mode of the step.
+    async fn by_click(
+        &self,
+        run: &mut Run,
+        index: usize,
+        t: &Resolved,
+        judged: &mut Judged<'_>,
+    ) -> Result<(), StepEnd> {
+        let mode = run.mode;
+        self.step_in(run, ExecMode::Drive);
+        let clicked = self.click_in(run, index, t, judged).await;
+        self.step_in(run, mode);
+        clicked
+    }
+
+    fn stopped(&self, run: &Run) -> StepEnd {
+        let cause = self.abort_cause(run);
+        StepEnd::Stop(BatchStatus::Aborted { cause })
+    }
+
+    async fn rest_unless_stopped(&self, run: &Run, since: u64) {
+        tokio::select! {
+            biased;
+            () = run.cancel.cancelled() => {}
+            () = self.rest_since(since) => {}
+        }
+    }
+
+    // --------------------------------------------------------------- lists
+
+    /// Choose the entry `value` in the list `t`.
+    async fn choose(
+        &self,
+        run: &mut Run,
+        index: usize,
+        t: &Resolved,
+        value: &str,
+        app: &AppContext,
+        judged: &mut Judged<'_>,
+    ) -> Result<(), StepEnd> {
+        let fail = |e| refused(index, e);
+        if label_key(value).is_empty() {
+            let e = "this is a list: it takes the name of one of its entries";
+            return Err(fail(not_taken(e)));
+        }
+        let (before, now) = self.open_list(run, index, t, value, judged).await?;
+        let t = &renewed(t, &now);
+        let shown = come(&now, &before);
+        let list = Opened::by(&shown);
+        let whole;
+        let mut all = shown.clone();
+        let mut entry = called_so(&all, value);
+        let in_view = !matches!(entry, Ok(None));
+        if !in_view && is_a_list(&shown) {
+            whole = self.whole(run, t.source, app).await;
+            all = Entry::all(&whole).filter(|x| list.has(x)).collect();
+            entry = called_so(&all, value);
+        }
+        let entry = match entry {
+            Ok(Some(entry)) => entry,
+            other => {
+                let choices = names(if all.is_empty() { &shown } else { &all });
+                let none = PlatformError::NoSuchChoice {
+                    value: value.into(),
+                    choices,
+                };
+                self.leave_list(run, index, t, &list, app, judged).await;
+                return Err(fail(other.err().unwrap_or(none.into())));
+            }
+        };
+        let chosen = self.entry(run, &entry, app).await.map_err(fail)?;
+        if in_view {
+            if let Some(at) = chosen.place() {
+                self.overlay(run, OverlayCommand::Cursor { at, visible: true });
+            }
+            self.push(run, index, &chosen, judged).await?;
+        } else {
+            match self.press(run, &chosen, ElementOp::Press).await {
+                Err(StepError::Platform(PlatformError::Unsupported(_))) => {
+                    let e = "this entry is further down in the list, which is open: scroll to it";
+                    return Err(fail(not_taken(e)));
+                }
+                r => r.map_err(fail)?,
+            }
+        }
+        self.close_list(run, index, t, &list, judged).await?;
+        let name = &entry.e.label;
+        let is = |l: &LiveElement| shows(l, name);
+        let shown = self.read_until(run, t, SHOWS_WITHIN, is).await;
+        // One may show another name for what is chosen, or not tell.
+        let was = t.live.as_ref();
+        let stays = |l: &LiveElement| was.is_some_and(|w| w.value == l.value && w.label == l.label);
+        if shown.is_some_and(|l| l.value.is_some() && !is(&l) && stays(&l)) {
+            let e = "this entry was pressed, and the list stays as it was";
+            return Err(fail(not_taken(e)));
+        }
+        Ok(())
+    }
+
+    /// Open the list `t`: what was on the screen before, and what is now.
+    async fn open_list(
+        &self,
+        run: &mut Run,
+        index: usize,
+        t: &Resolved,
+        value: &str,
+        judged: &mut Judged<'_>,
+    ) -> Result<(Vec<RawSnapshot>, Vec<RawSnapshot>), StepEnd> {
+        let fail = |e| refused(index, e);
+        let mut before = self.raw_snapshot().await.map_err(fail)?;
+        for again in [false, true] {
+            let since = self.router.bus().last_seq();
+            let mut news = self.router.bus().subscribe();
+            let t = renewed(t, &before);
+            self.push(run, index, &t, judged).await?;
+            let end = Instant::now() + OPENS_WITHIN;
+            before = loop {
+                self.rest_unless_stopped(run, since).await;
+                if run.cancel.is_cancelled() {
+                    return Err(self.stopped(run));
+                }
+                let over = Instant::now() >= end;
+                let now = self.raw_snapshot().await.map_err(fail)?;
+                let is_list = |entries: &[Entry<'_>]| {
+                    let has_it = !matches!(called_so(entries, value), Ok(None));
+                    has_it || is_a_list(entries) || over && !entries.is_empty()
+                };
+                if is_list(&come(&now, &before)) {
+                    return Ok((before, now));
+                }
+                // It was open, and that has closed it.
+                if !again && is_list(&come(&before, &now)) {
+                    break now;
+                }
+                if over {
+                    return Err(fail(not_taken("this opens no list to choose from")));
+                }
+                heard(run, &mut news, end.min(Instant::now() + LOOK_AGAIN)).await;
+            };
+        }
+        unreachable!("the second press opens it, or an error is returned")
+    }
+
+    /// All of the app, with what one has to scroll to.
+    async fn whole(&self, run: &Run, source: ElementSource, app: &AppContext) -> Vec<RawSnapshot> {
+        let Some(b) = self.backend(source) else {
+            return Vec::new();
+        };
+        let scope = ObserveScope {
+            pid: app.pid,
+            visible_only: false,
+            ..ObserveScope::default()
+        };
+        tokio::select! {
+            biased;
+            () = run.cancel.cancelled() => Vec::new(),
+            () = tokio::time::sleep_until(Instant::now() + LOOKS_WITHIN) => Vec::new(),
+            all = b.snapshot(&scope) => all.unwrap_or_default(),
+        }
+    }
+
+    /// The entry `x`, to press it. It may do more than be chosen: one that
+    /// would ask first if it were pressed is not chosen without that.
+    async fn entry(
+        &self,
+        run: &Run,
+        x: &Entry<'_>,
+        app: &AppContext,
+    ) -> Result<Resolved, StepError> {
+        let source = x.of.source;
+        let backend = self.backend(source).ok_or(StepError::NoBackend(source))?;
+        let live = backend.read_live(x.e.handle).await?;
+        if !live.enabled {
+            return Err(StepError::Disabled);
+        }
+        let press = Action::Press {
+            target: Target::default(),
+        };
+        let info = live.firewall_info();
+        let verdict = self.firewall.classify(&ActionContext {
+            action: &press,
+            mode: run.mode,
+            app,
+            target: Some(&info),
+            drop_target: None,
+            focused: None,
+            terminal_line: &TerminalLine::Unknown,
+            default_button: None,
+            access_keys: false,
+            loses: None,
+        });
+        if verdict.requires_confirmation() && !run.approved {
+            return Err(not_taken(
+                "a person is asked before this entry is chosen: press it, the list is open",
+            ));
+        }
+        Ok(found(source, live))
+    }
+
+    /// The list is closed, or about to be: `None`. Else what is on the screen.
+    async fn still_open(&self, run: &Run, list: &Opened) -> Option<Vec<RawSnapshot>> {
+        let mut news = self.router.bus().subscribe();
+        let end = Instant::now() + CLOSES_WITHIN;
+        loop {
+            let over = Instant::now() >= end;
+            let now = self.raw_snapshot().await.ok();
+            let now = now.filter(|now| list.is_in(now) && !run.cancel.is_cancelled())?;
+            if over {
+                return Some(now);
+            }
+            heard(run, &mut news, end.min(Instant::now() + LOOK_AGAIN)).await;
+        }
+    }
+
+    /// Some browsers leave a list open when an entry of it is pressed without
+    /// the pointer. It would take the next key.
+    async fn close_list(
+        &self,
+        run: &mut Run,
+        index: usize,
+        t: &Resolved,
+        list: &Opened,
+        judged: &mut Judged<'_>,
+    ) -> Result<(), StepEnd> {
+        match self.still_open(run, list).await {
+            Some(now) => self.push(run, index, &renewed(t, &now), judged).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Nothing is chosen in the list of `t`: close it. The key for that goes
+    /// to a menu first of all. The dialog around another list may take it.
+    async fn leave_list(
+        &self,
+        run: &mut Run,
+        index: usize,
+        t: &Resolved,
+        list: &Opened,
+        app: &AppContext,
+        judged: &mut Judged<'_>,
+    ) {
+        for key in [list.is_a_menu, !list.is_a_menu] {
+            let now = self.raw_snapshot().await.unwrap_or_default();
+            if !list.is_in(&now) || run.cancel.is_cancelled() {
+                return;
+            }
+            // The step has failed already, and says why.
+            if key {
+                let escape = KeyCombo::named(NamedKey::Escape);
+                let dest = || self.key_dest(run, app);
+                let _ = self.key(run, t.source, None, &escape, dest).await;
+            } else {
+                let _ = self.push(run, index, &renewed(t, &now), judged).await;
+            }
+            if self.still_open(run, list).await.is_none() {
+                return;
+            }
+        }
+    }
+
+    // --------------------------------------------------------------- dates
+
+    /// The fields that a date or a time is written into, as they come one
+    /// after the other: those in `t`, or, if it is one of them, all that its
+    /// date has, and which it is. None, if it has nothing to do with a date.
+    async fn parts_of(
+        &self,
+        t: &Resolved,
+    ) -> Result<(Vec<(Part, NativeHandle)>, Option<usize>), StepError> {
+        let nothing = || Ok((Vec::new(), None));
+        let now = self.raw_snapshot().await?;
+        let same = |e: &RawElement, l: &LiveElement| match l.identity {
+            0 => e.handle == l.handle,
+            identity => e.identity == identity,
+        };
+        let its = |x: &Entry<'_>| x.of.source == t.source;
+        let is_it = |x: &Entry<'_>| its(x) && t.live.as_ref().is_some_and(|l| same(x.e, l));
+        let Some(this) = Entry::all(&now).find(is_it) else {
+            return nothing();
+        };
+        let field = |e: &RawElement| e.role.is_text_input() || matches!(e.role, Role::Other(_));
+        let parts_in = |whole: &RawElement| -> Vec<(Part, NativeHandle)> {
+            let within = |x: &Entry<'_>| x.above().any(|e| std::ptr::eq(e, whole));
+            let parts: Vec<(Part, NativeHandle)> = Entry::all(&now)
+                .filter(|x| its(x) && field(x.e) && within(x))
+                .filter_map(|x| Some((Part::called(&x.e.label)?, x.e.handle)))
+                .collect();
+            let mut kinds: Vec<Part> = parts.iter().map(|(p, _)| *p).collect();
+            kinds.sort();
+            kinds.dedup();
+            let one_each = kinds.len() == parts.len() && parts.len() > 1;
+            if one_each { parts } else { Vec::new() }
+        };
+        let parts = parts_in(this.e);
+        if !parts.is_empty() {
+            return Ok((parts, None));
+        }
+        let Some(whole) = this.above().find(|e| of_a_date(&e.role)) else {
+            return nothing();
+        };
+        let parts = parts_in(whole);
+        match parts.iter().position(|(_, h)| *h == this.e.handle) {
+            Some(i) => Ok((parts, Some(i))),
+            None => nothing(),
+        }
+    }
+
+    /// Type `typed` into the field of a part of a date.
+    async fn write_part(
+        &self,
+        run: &mut Run,
+        index: usize,
+        (source, part): (ElementSource, NativeHandle),
+        typed: &str,
+        app: &AppContext,
+        judged: &mut Judged<'_>,
+    ) -> Result<(), StepEnd> {
+        let fail = |e| refused(index, e);
+        let backend = self.backend(source).ok_or(StepError::NoBackend(source));
+        let live = backend.map_err(fail)?.read_live(part).await;
+        let live = live.map_err(|e| fail(e.into()))?;
+        if has_typed(&live, typed) {
+            return Ok(());
+        }
+        let was = told(&live).to_string();
+        let field = found(source, live);
+        self.focus_part(run, index, &field, judged).await?;
+        self.has_keys_for(typed).map_err(fail)?;
+        let dest = self.key_dest(run, app).map_err(fail)?;
+        let since = self.router.bus().last_seq();
+        for c in typed.chars() {
+            let key = c.to_string();
+            let sent = self.keyed(run, || self.input.type_text(&key, dest)).await;
+            sent.map_err(fail)?;
+        }
+        // The keys may be slower than the next request to the app. A month
+        // may be shown by its name, and some tell nothing.
+        let silent = |l: &LiveElement| told(l).is_empty() && was.is_empty();
+        let named = |l: &LiveElement| told(l).parse::<u32>().is_err() && told(l) != was;
+        let has = |l: &LiveElement| has_typed(l, typed) || silent(l) || named(l);
+        let now = self.read_until(run, &field, SHOWS_WITHIN, has).await;
+        if run.cancel.is_cancelled() {
+            return Err(self.stopped(run));
+        }
+        match now {
+            Some(l) if !has(&l) => {
+                let e = "this was typed into the date, and it shows something else";
+                Err(fail(not_taken(e)))
+            }
+            Some(l) if has_typed(&l, typed) => Ok(()),
+            _ => {
+                self.rest_unless_stopped(run, since).await;
+                Ok(())
+            }
+        }
+    }
+
+    /// Put the focus in the field of a part. A click there does no more.
+    async fn focus_part(
+        &self,
+        run: &mut Run,
+        index: usize,
+        field: &Resolved,
+        judged: &mut Judged<'_>,
+    ) -> Result<(), StepEnd> {
+        // Only keys go in.
+        let keys = Action::Key {
+            combo: KeyCombo::named(NamedKey::Tab),
+            target: None,
+        };
+        match self.focus_in(run, index, &keys, field, judged).await {
+            Err(StepEnd::Stop(BatchStatus::Failed {
+                error: StepError::Platform(PlatformError::Unsupported(_)),
+                ..
+            })) if may_point(run, field) => {}
+            r => return r,
+        }
+        self.by_click(run, index, field, judged).await?;
+        match &field.live {
+            Some(l) => self.focus_arrives(run, field.source, l).await,
+            None => Ok(()),
+        }
+        .map_err(|e| refused(index, e))
+    }
+}
+
+#[cfg(test)]
+mod tests;

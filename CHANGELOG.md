@@ -12,6 +12,11 @@ All notable changes to `deskmage` are documented in this file.
   in `HF_ENDPOINT`, as for Hugging Face's own tools. The files are checked
   against the same SHA-256. When a site cannot be reached, `deskmage models
   pull` says which one, and what helps.
+- **`set_value` works on more than text:** it ticks a check box, chooses from a
+  drop-down list by the name of the entry, and fills in a date or a time. It
+  does so in the pages of a browser and in apps. Before, such a step was often
+  called done, and nothing had changed. If a list has no such entry, the error
+  names those that it has. An entry such as "Delete" still asks you first.
 
 ### Changed
 
@@ -31,6 +36,11 @@ All notable changes to `deskmage` are documented in this file.
 
 ### Fixed
 
+- **On Linux, a closed drop-down list in Chrome or Firefox says what is chosen
+  in it, and on Windows check boxes say whether they are ticked.** Before, a
+  planner could not see either.
+- **A text field that says it took a text and shows its old one** fails the step.
+  Before, that was called done.
 - **On a Mac, an app that hangs no longer holds Deskmage up for so long.** Opening
   one took over half a minute, and the next step failed with an error number.
   Now it takes less than half of that, and Deskmage says that the app does not

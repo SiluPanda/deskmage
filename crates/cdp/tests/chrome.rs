@@ -331,6 +331,113 @@ async fn snapshot_reads_the_form_and_a_typed_password_never_crosses_the_wire() {
     );
 }
 
+/// Lists, boxes and dates: a list of the browser's and one that the page made
+/// by itself, whose entries are there only while it is open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_goes_into_controls_that_are_no_text() {
+    const PAGE: &str = r#"<!doctype html><meta charset=utf-8><title>Volunteer</title>
+<label>Country <select id=country><option value="">Choose…<option>Austria<option>Norway</select></label>
+<span id=shift-name>Shift</span>
+<div id=shift role=combobox aria-labelledby=shift-name aria-expanded=false tabindex=0>Choose</div>
+<div id=list role=listbox hidden></div>
+<label><input type=checkbox id=news> Newsletter</label>
+<label><input type=radio name=move id=yes> Yes</label> <label><input type=radio name=move id=no> No</label>
+<label>Start <input type=date id=start></label> <label>Month paid <input type=month id=paid></label>
+<label>At <input type=time id=at></label> <label>Meeting <input type=datetime-local id=meeting></label>
+<label>Ink <input type=color id=ink></label> <label>Volume <input type=range id=volume max=50></label>
+<script>
+const heard = [];
+for (const t of ['input', 'change']) addEventListener(t, e => heard.push(e.target.id + ':' + t), true);
+shift.onclick = () => {
+  const open = list.hidden = !list.hidden;
+  shift.setAttribute('aria-expanded', !open);
+  list.replaceChildren(...(open ? [] : ['Morning', 'Evening']).map(name => {
+    const entry = document.createElement('div');
+    entry.setAttribute('role', 'option');
+    entry.textContent = name;
+    entry.onclick = () => { shift.textContent = name; shift.click(); };
+    return entry;
+  }));
+};
+</script>"#;
+    let Some(s) = session(PAGE).await else { return };
+    let (engine, _) = engine_for(&s.cdp);
+    let _watch = s.cdp.attach(engine.router().clone()).await.unwrap();
+    engine.observe().await.unwrap();
+    let set = async |label: &str, value: &str| {
+        let batch = Batch {
+            id: None,
+            mode: ExecMode::Background,
+            actions: vec![Action::SetValue {
+                target: Target::label(label),
+                value: value.into(),
+            }],
+        };
+        match engine.run_batch(batch, None, None).await.status {
+            BatchStatus::Completed => None,
+            BatchStatus::Failed { error, .. } => Some(error.to_string()),
+            other => panic!("{label}: {other:?}"),
+        }
+    };
+    for (label, value) in [
+        ("Country", "norway"),
+        ("Shift", "Evening"),
+        ("Newsletter", "1"),
+        ("No", "1"),
+        ("Start", "2027-01-18"),
+        ("Month paid", "2027-02"),
+        ("At", "14:30"),
+        ("Meeting", "2027-01-18 09:15"),
+        ("Ink", "#1D5FD6"),
+        ("Volume", "40%"),
+    ] {
+        assert_eq!(set(label, value).await, None, "{label}");
+    }
+    let state = "[country.value, shift.textContent, list.hidden, news.checked, no.checked, \
+                 start.value, paid.value, at.value, meeting.value, ink.value, volume.value]";
+    let is = s.page.evaluate(state).await.unwrap();
+    let want = serde_json::json!([
+        "Norway",
+        "Evening",
+        true,
+        true,
+        true,
+        "2027-01-18",
+        "2027-02",
+        "14:30",
+        "2027-01-18T09:15",
+        "#1d5fd6",
+        "20"
+    ]);
+    assert_eq!(is, want);
+    // The page is told of each, as when a person does it.
+    let told = "['country', 'news', 'no', 'start', 'paid', 'at', 'meeting', 'ink', 'volume']\
+                .filter(id => !heard.includes(id + ':input') || !heard.includes(id + ':change'))";
+    assert_eq!(s.page.evaluate(told).await.unwrap(), serde_json::json!([]));
+    // What they do not take is said, and nothing is changed.
+    for (label, value, why) in [
+        (
+            "Country",
+            "Sweden",
+            "it has \"Choose…\", \"Austria\", \"Norway\"",
+        ),
+        ("Shift", "Night", "it has \"Morning\", \"Evening\""),
+        (
+            "Start",
+            "18 January 2027",
+            "this takes a date, as in 2027-01-31",
+        ),
+        ("At", "half past two", "this takes a time, as in 14:30"),
+        ("Ink", "blue", "this takes a color, as in #1d5fd6"),
+        ("Volume", "loud", "this takes a number"),
+        ("Newsletter", "monthly", "this is on or off"),
+    ] {
+        let error = set(label, value).await.expect(label);
+        assert!(error.contains(why), "{label}: {error}");
+    }
+    assert_eq!(s.page.evaluate(state).await.unwrap(), want);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_engine_fills_a_two_step_form_well_under_300_ms() {
     let Some(s) = session(FORM).await else { return };

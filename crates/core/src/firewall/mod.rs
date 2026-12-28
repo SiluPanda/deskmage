@@ -1278,7 +1278,14 @@ impl Firewall {
                 self.activation(ctx.target, &cats, &mut v)
             }
             Action::Type { text, .. } => self.typing(ctx, &cats, text, &mut v),
-            Action::SetValue { value, .. } => self.typing(ctx, &cats, value, &mut v),
+            Action::SetValue { value, .. } => {
+                // The entry of that name is pressed.
+                if ctx.target.is_some_and(|t| t.role == Role::PopUpButton) {
+                    let entry = ElementInfo::new(Role::MenuItem, value.as_str());
+                    self.red_label(value, &cats, Some(&entry), &mut v);
+                }
+                self.typing(ctx, &cats, value, &mut v)
+            }
             Action::Key { combo, .. } => self.key(ctx, &cats, combo, &mut v),
             Action::Drag { .. } => {
                 v.add(RiskTier::Yellow, "drag", "");

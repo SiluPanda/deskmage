@@ -1,0 +1,821 @@
+use std::sync::atomic::AtomicUsize;
+
+use super::*;
+use crate::gate::{DenyAllGate, Scripted, ScriptedGate};
+use crate::input::recording::RecordingInput;
+use crate::platform::{MouseEvent, MouseEventKind, PlatformFuture};
+
+/// How a browser, or a toolkit, has a form.
+#[derive(Clone, Copy)]
+struct Ways {
+    list: Role2,
+    /// What comes of a value for the list or a box.
+    set: Told,
+    /// Its controls take a press. Else only a click does it.
+    presses: bool,
+    /// The list, once an entry of it was pressed.
+    stays_open: bool,
+    /// How long the list takes to open. Never, if there is none.
+    opens: Option<Duration>,
+    /// Somebody has opened it before.
+    is_open: bool,
+    /// What its entries are.
+    entries: Role3,
+    /// The key to close it does nothing to it.
+    stubborn: bool,
+    /// A box that is pressed stays as it was.
+    stuck: bool,
+    /// The parts of a date take the focus. Else only a click does it.
+    focuses: bool,
+    /// The focus goes on to the next part by itself.
+    goes_on: bool,
+    /// Keys do nothing in them.
+    deaf: bool,
+}
+
+/// [`Role`] is not `Copy`.
+#[derive(Clone, Copy, PartialEq)]
+enum Role2 {
+    PopUp,
+    Combo,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Role3 {
+    MenuItem,
+    Row,
+    /// Texts, in a list that a page made by itself.
+    Text,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Told {
+    /// It was done, and nothing is.
+    Lie,
+    /// It can't be.
+    No,
+    /// It is a text, and there.
+    Text,
+}
+
+/// Chrome and Safari on a Mac.
+const MAC: Ways = Ways {
+    list: Role2::PopUp,
+    set: Told::Lie,
+    presses: true,
+    stays_open: false,
+    opens: Some(Duration::from_millis(30)),
+    is_open: false,
+    entries: Role3::MenuItem,
+    stubborn: false,
+    stuck: false,
+    focuses: true,
+    goes_on: true,
+    deaf: false,
+};
+/// Chrome and Edge on Windows.
+const WINDOWS: Ways = Ways {
+    stays_open: true,
+    entries: Role3::Row,
+    ..MAC
+};
+/// A page's own list, in Chrome and Safari on a Mac.
+const OWN: Ways = Ways {
+    list: Role2::Combo,
+    set: Told::No,
+    entries: Role3::Text,
+    stubborn: true,
+    ..MAC
+};
+/// Chrome and Firefox on Linux.
+const LINUX: Ways = Ways {
+    list: Role2::Combo,
+    set: Told::No,
+    ..MAC
+};
+/// GTK 4.
+const CLICKED: Ways = Ways {
+    list: Role2::Combo,
+    set: Told::No,
+    presses: false,
+    ..MAC
+};
+
+const LIST: u64 = 2;
+const BOX: u64 = 3;
+const YES: u64 = 4;
+const NO: u64 = 5;
+const DATE: u64 = 6;
+const PARTS: [(u64, &str, usize); 3] = [
+    (7, "Month Start", 2),
+    (8, "Day Start", 2),
+    (9, "Year Start", 4),
+];
+const NAME: u64 = 10;
+const MENU: u64 = 20;
+const ENTRIES: [&str; 6] = ["Austria", "Brazil", "Delete", "Norway", "Peru", "Ukraine"];
+/// So many are in view when it opens.
+const IN_VIEW: usize = 4;
+
+struct State {
+    country: String,
+    /// When the list is there.
+    open: Option<Instant>,
+    boxed: bool,
+    yes: bool,
+    no: bool,
+    parts: [String; 3],
+    name: String,
+    /// What was typed into the part that has the focus, since it came there.
+    typed: String,
+    focus: u64,
+    /// What was pressed or clicked.
+    pressed: Vec<u64>,
+}
+
+struct Page {
+    its: Ways,
+    state: Mutex<State>,
+    looks: AtomicUsize,
+    input: RecordingInput,
+}
+
+impl Page {
+    fn new(its: Ways) -> (Arc<Self>, Arc<Engine>) {
+        Self::with(its, Arc::new(DenyAllGate))
+    }
+
+    fn with(its: Ways, gate: Arc<dyn ConfirmationGate>) -> (Arc<Self>, Arc<Engine>) {
+        let page = Arc::new(Self {
+            its,
+            state: Mutex::new(State {
+                country: "Austria".into(),
+                open: its.is_open.then(Instant::now),
+                boxed: false,
+                yes: true,
+                no: false,
+                parts: Default::default(),
+                name: String::new(),
+                typed: String::new(),
+                focus: NAME,
+                pressed: Vec::new(),
+            }),
+            looks: AtomicUsize::new(0),
+            input: RecordingInput::default(),
+        });
+        let engine = Engine::new(EngineParts {
+            primary: page.clone(),
+            primary_source: ElementSource::Ax,
+            extra: Vec::new(),
+            input: page.clone(),
+            overlay: None,
+            audio: None,
+            capture: None,
+            tools: None,
+            grounder: None,
+            decisions: None,
+            gate,
+            firewall: Firewall::default(),
+            config: EngineConfig::default(),
+        });
+        (page, engine)
+    }
+
+    fn app() -> AppContext {
+        AppContext {
+            bundle_id: None,
+            name: "Browser".into(),
+            pid: Some(7),
+            window_title: None,
+            url: None,
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        let open = self.state.lock().unwrap().open;
+        open.is_some_and(|t| t <= Instant::now())
+    }
+
+    fn elements(&self, all: bool) -> Vec<RawElement> {
+        let open = self.is_open();
+        let s = self.state.lock().unwrap();
+        let on = |b: bool| Some(String::from(if b { "1" } else { "0" }));
+        let list = match self.its.list {
+            Role2::PopUp => Role::PopUpButton,
+            Role2::Combo => Role::ComboBox,
+        };
+        let date = Role::Other("date".into());
+        let part = Role::Other("incrementor".into());
+        let mut is = vec![
+            (1, Role::Window, "Form", None, None),
+            (LIST, list, "Country", Some(s.country.clone()), Some(0)),
+            (BOX, Role::CheckBox, "Newsletter", on(s.boxed), Some(0)),
+            (YES, Role::RadioButton, "Yes", on(s.yes), Some(0)),
+            (NO, Role::RadioButton, "No", on(s.no), Some(0)),
+            (DATE, date, "Start", None, Some(0)),
+        ];
+        for (i, (id, name, _)) in PARTS.into_iter().enumerate() {
+            let shows = match s.parts[i].as_str() {
+                "" => "0",
+                typed => typed,
+            };
+            is.push((id, part.clone(), name, Some(shows.into()), Some(5)));
+        }
+        is.push((NAME, Role::TextField, "Name", Some(s.name.clone()), Some(0)));
+        if open {
+            is.push((MENU, Role::Other("menu".into()), "", None, Some(0)));
+            let menu = is.len() as u32 - 1;
+            let many = match self.its.entries {
+                Role3::Text => ENTRIES.len(),
+                _ if all => ENTRIES.len(),
+                _ => IN_VIEW,
+            };
+            for (i, name) in ENTRIES.into_iter().enumerate().take(many) {
+                let id = MENU + 1 + i as u64;
+                let role = match self.its.entries {
+                    Role3::MenuItem => Role::MenuItem,
+                    Role3::Row => Role::Row,
+                    Role3::Text => Role::StaticText,
+                };
+                is.push((id, role, name, None, Some(menu)));
+            }
+        }
+        // The whole page has another list, which is closed.
+        if all {
+            is.push((90, Role::Group, "", None, Some(0)));
+            let group = is.len() as u32 - 1;
+            is.push((91, Role::MenuItem, "Ukraine", None, Some(group)));
+        }
+        let place = |id: u64| Rect::new(10.0, 40.0 * id as f64, 100.0, 20.0);
+        is.into_iter()
+            .map(|(id, role, label, value, parent)| RawElement {
+                handle: NativeHandle(id),
+                identity: id,
+                role,
+                label: label.into(),
+                value,
+                frame: match id {
+                    1 => Rect::new(0.0, 0.0, 4_000.0, 4_000.0),
+                    // As much as its parts.
+                    DATE => Rect::new(10.0, 270.0, 100.0, 120.0),
+                    _ => place(id),
+                },
+                enabled: true,
+                focused: s.focus == id,
+                selected: false,
+                secure: false,
+                parent,
+            })
+            .collect()
+    }
+
+    fn live(&self, h: u64) -> Option<LiveElement> {
+        let e = self.elements(true).into_iter().find(|e| e.handle.0 == h)?;
+        Some(LiveElement {
+            role: e.role,
+            label: e.label,
+            value: e.value,
+            frame: e.frame,
+            placed: true,
+            enabled: true,
+            focused: e.focused,
+            secure: false,
+            parent_label: None,
+            autocomplete: None,
+            input_type: None,
+            by_keys: false,
+            identity: h,
+            handle: e.handle,
+            app: Self::app(),
+        })
+    }
+
+    fn focus_on(&self, h: u64) {
+        let mut s = self.state.lock().unwrap();
+        if s.focus != h {
+            s.focus = h;
+            s.typed.clear();
+        }
+    }
+
+    fn does(&self, h: u64) {
+        let open = self.is_open();
+        let mut s = self.state.lock().unwrap();
+        s.pressed.push(h);
+        match h {
+            LIST if open => s.open = None,
+            LIST => s.open = self.its.opens.map(|t| Instant::now() + t),
+            BOX => s.boxed ^= !self.its.stuck,
+            YES | NO => (s.yes, s.no) = (h == YES, h == NO),
+            h if h > MENU && open => {
+                s.country = ENTRIES[(h - MENU - 1) as usize].into();
+                if !self.its.stays_open {
+                    s.open = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn at(&self, at: Point) -> u64 {
+        // What lies in another one is on top of it.
+        let all = self.elements(false).into_iter().rev();
+        let mut there = all.filter(|e| e.frame.contains(at));
+        there.next().map_or(1, |e| e.handle.0)
+    }
+
+    fn date(&self) -> String {
+        self.state.lock().unwrap().parts.join("/")
+    }
+}
+
+impl PlatformAccessibility for Page {
+    fn name(&self) -> &'static str {
+        "page"
+    }
+    fn snapshot<'a>(&'a self, scope: &'a ObserveScope) -> PlatformFuture<'a, Vec<RawSnapshot>> {
+        self.looks.fetch_add(1, Ordering::SeqCst);
+        let page = RawSnapshot {
+            source: ElementSource::Ax,
+            app: Self::app(),
+            elements: self.elements(!scope.visible_only),
+        };
+        Box::pin(async move { Ok(vec![page]) })
+    }
+    fn read_live(&self, h: NativeHandle) -> PlatformFuture<'_, LiveElement> {
+        Box::pin(async move { self.live(h.0).ok_or(PlatformError::ElementGone) })
+    }
+    fn perform(&self, h: NativeHandle, op: ElementOp) -> PlatformFuture<'_, ()> {
+        let is_part = PARTS.iter().any(|p| p.0 == h.0);
+        Box::pin(async move {
+            match op {
+                ElementOp::Focus if self.its.focuses || !is_part => self.focus_on(h.0),
+                ElementOp::Press if self.its.presses => self.does(h.0),
+                ElementOp::SetValue(v) => match self.its.set {
+                    Told::Lie => {}
+                    Told::Text if h.0 == LIST => self.state.lock().unwrap().country = v,
+                    _ => return Err(PlatformError::unsupported("a value")),
+                },
+                _ => return Err(PlatformError::unsupported("it does not do that")),
+            }
+            Ok(())
+        })
+    }
+    fn offers<'a>(&'a self, _: NativeHandle, op: &'a ElementOp) -> PlatformFuture<'a, bool> {
+        Box::pin(async move { Ok(*op != ElementOp::Press || self.its.presses) })
+    }
+    fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {
+        let on = self.state.lock().unwrap().focus;
+        Box::pin(async move { Ok(self.live(on)) })
+    }
+    fn hit_test(&self, at: Point) -> PlatformFuture<'_, Option<LiveElement>> {
+        let there = self.live(self.at(at));
+        Box::pin(async move { Ok(there) })
+    }
+    fn frontmost(&self) -> PlatformFuture<'_, AppContext> {
+        Box::pin(async { Ok(Self::app()) })
+    }
+}
+
+impl PlatformInput for Page {
+    fn post_key(&self, key: Key, down: bool, dest: KeyDest) -> PlatformResult<()> {
+        if down && key == Key::Named(NamedKey::Escape) && !self.its.stubborn {
+            self.state.lock().unwrap().open = None;
+        }
+        self.input.post_key(key, down, dest)
+    }
+    fn post_text(&self, text: &str, dest: KeyDest) -> PlatformResult<()> {
+        let mut s = self.state.lock().unwrap();
+        for c in text.chars().filter(|_| !self.its.deaf) {
+            let Some(i) = PARTS.iter().position(|p| p.0 == s.focus) else {
+                continue;
+            };
+            let long = PARTS[i].2;
+            if s.typed.len() == long {
+                s.typed.clear();
+            }
+            s.typed.push(c);
+            s.parts[i] = s.typed.clone();
+            if self.its.goes_on && s.typed.len() == long && i + 1 < PARTS.len() {
+                s.focus = PARTS[i + 1].0;
+                s.typed.clear();
+            }
+        }
+        drop(s);
+        self.input.post_text(text, dest)
+    }
+    fn post_mouse(&self, ev: MouseEvent) -> PlatformResult<()> {
+        let there = self.at(ev.at);
+        match ev.kind {
+            MouseEventKind::Down(_) => self.focus_on(there),
+            MouseEventKind::Up(_) => self.does(there),
+            _ => {}
+        }
+        self.input.post_mouse(ev)
+    }
+    fn post_scroll(&self, at: Point, dx: i32, dy: i32) -> PlatformResult<()> {
+        self.input.post_scroll(at, dx, dy)
+    }
+    fn cursor_position(&self) -> PlatformResult<Point> {
+        self.input.cursor_position()
+    }
+}
+
+async fn set(e: &Engine, mode: ExecMode, name: &str, value: &str) -> BatchStatus {
+    e.observe().await.unwrap();
+    let batch = Batch {
+        id: None,
+        mode,
+        actions: vec![Action::SetValue {
+            target: Target::label(name),
+            value: value.into(),
+        }],
+    };
+    let done = e.run_batch(batch, None, None).await;
+    assert_eq!(done.steps[0].op, "set_value");
+    done.status
+}
+
+fn error(status: &BatchStatus) -> String {
+    match status {
+        BatchStatus::Failed { error, .. } | BatchStatus::Diverged { error, .. } => {
+            error.to_string()
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Apps say that a value for a box was set, and it stays as it was.
+#[tokio::test(start_paused = true)]
+async fn a_box_is_ticked_by_a_press() {
+    use ExecMode::{Auto, Background, Drive};
+    for its in [MAC, LINUX] {
+        for mode in [Auto, Background, Drive] {
+            let (page, e) = Page::new(its);
+            for (value, on) in [("1", true), ("true", true), ("off", false), ("yes", true)] {
+                let done = set(&e, mode, "Newsletter", value).await;
+                assert_eq!(done, BatchStatus::Completed, "{value}");
+                assert_eq!(page.state.lock().unwrap().boxed, on, "{value}");
+            }
+            // It is as it is to be: not pressed.
+            assert_eq!(page.state.lock().unwrap().pressed, [BOX; 3]);
+            // One of two, by its name or by what it is to be.
+            assert_eq!(set(&e, mode, "No", "No").await, BatchStatus::Completed);
+            assert!(page.state.lock().unwrap().no);
+            assert_eq!(set(&e, mode, "Yes", "1").await, BatchStatus::Completed);
+            assert!(!page.state.lock().unwrap().no);
+            let error = error(&set(&e, mode, "Yes", "0").await);
+            assert!(error.contains("press that one"), "{error}");
+        }
+    }
+    let (_, e) = Page::new(MAC);
+    let no_value = error(&set(&e, Auto, "Newsletter", "monthly").await);
+    assert_eq!(no_value, "this is on or off: it takes 1 or 0");
+    // Only a click does it, where the pointer may be used.
+    let (page, e) = Page::new(CLICKED);
+    assert_eq!(
+        set(&e, Auto, "Newsletter", "1").await,
+        BatchStatus::Completed
+    );
+    assert!(page.state.lock().unwrap().boxed);
+    assert_ne!(
+        set(&e, Background, "Newsletter", "0").await,
+        BatchStatus::Completed
+    );
+    assert!(page.state.lock().unwrap().boxed);
+    // A press that does nothing is no success.
+    let (_, e) = Page::new(Ways { stuck: true, ..MAC });
+    let stays = error(&set(&e, Auto, "Newsletter", "1").await);
+    assert_eq!(stays, "this was pressed, and stays as it was");
+}
+
+/// The list is opened, and the entry of that name pressed. Then the list is
+/// closed again, whoever has to do that.
+#[tokio::test(start_paused = true)]
+async fn an_entry_is_chosen_from_a_list() {
+    use ExecMode::{Auto, Background, Drive};
+    let slow = Ways {
+        opens: Some(Duration::from_millis(900)),
+        ..MAC
+    };
+    let open = |its| Ways {
+        is_open: true,
+        ..its
+    };
+    let all = [
+        MAC,
+        WINDOWS,
+        LINUX,
+        CLICKED,
+        OWN,
+        slow,
+        open(MAC),
+        open(WINDOWS),
+        open(LINUX),
+        open(OWN),
+    ];
+    for (i, its) in all.into_iter().enumerate() {
+        for mode in [Auto, Background, Drive] {
+            if !its.presses && mode == Background {
+                continue;
+            }
+            // In view, further down, and in other letters.
+            for (value, entry) in [
+                ("Norway", "Norway"),
+                ("Ukraine", "Ukraine"),
+                (" bRazil ", "Brazil"),
+            ] {
+                let case = format!("{i} {mode:?} {value}");
+                let (page, e) = Page::new(its);
+                if !its.presses && entry == "Ukraine" {
+                    // Nothing is clicked that is not in view.
+                    let error = error(&set(&e, mode, "Country", value).await);
+                    assert!(error.contains("scroll to it"), "{case}: {error}");
+                    assert_eq!(page.state.lock().unwrap().pressed, [LIST], "{case}");
+                    continue;
+                }
+                let done = set(&e, mode, "Country", value).await;
+                assert_eq!(done, BatchStatus::Completed, "{case}");
+                assert_eq!(page.state.lock().unwrap().country, entry, "{case}");
+                assert!(!page.is_open(), "{case}");
+                // It shows that already.
+                let before = page.state.lock().unwrap().pressed.len();
+                let done = set(&e, mode, "Country", entry).await;
+                assert_eq!(done, BatchStatus::Completed, "{case}");
+                let after = page.state.lock().unwrap().pressed.len();
+                assert_eq!(before, after, "{case}");
+            }
+        }
+    }
+}
+
+/// A box with a list may take any text.
+#[tokio::test(start_paused = true)]
+async fn a_box_with_a_text_takes_it() {
+    let (page, e) = Page::new(Ways {
+        set: Told::Text,
+        ..LINUX
+    });
+    let done = set(&e, ExecMode::Auto, "Country", "Atlantis").await;
+    assert_eq!(done, BatchStatus::Completed);
+    let s = page.state.lock().unwrap();
+    assert_eq!((s.country.as_str(), s.pressed.len()), ("Atlantis", 0));
+}
+
+/// Whoever plans the next step is told what there is to choose from.
+#[tokio::test(start_paused = true)]
+async fn a_list_without_the_entry_names_those_that_it_has() {
+    let stubborn = Ways {
+        stubborn: true,
+        ..MAC
+    };
+    for its in [MAC, WINDOWS, LINUX, OWN, stubborn] {
+        let (page, e) = Page::new(its);
+        let none = error(&set(&e, ExecMode::Auto, "Country", "Atlantis").await);
+        assert_eq!(
+            none,
+            "no entry of the list is called \"Atlantis\"; it has \"Austria\", \"Brazil\", \
+             \"Delete\", \"Norway\", \"Peru\", \"Ukraine\""
+        );
+        assert_eq!(page.state.lock().unwrap().country, "Austria");
+        assert!(!page.is_open());
+        // The key for it could close the dialog that a list is in.
+        let keyed = !page.input.posted().is_empty();
+        assert_eq!(keyed, its.entries == Role3::MenuItem);
+        let empty = error(&set(&e, ExecMode::Auto, "Country", " ").await);
+        assert!(empty.contains("the name of one of its entries"), "{empty}");
+    }
+    let (_, e) = Page::new(Ways { opens: None, ..MAC });
+    let nothing = error(&set(&e, ExecMode::Auto, "Country", "Peru").await);
+    assert_eq!(nothing, "this opens no list to choose from");
+}
+
+/// An entry may do something, as those of a menu do. What a person is asked
+/// about when it is pressed, they are asked about when it is chosen.
+#[tokio::test(start_paused = true)]
+async fn an_entry_that_asks_first_is_not_chosen_without() {
+    let (page, e) = Page::new(MAC);
+    let done = set(&e, ExecMode::Auto, "Country", "Delete").await;
+    assert_eq!(done, BatchStatus::Denied { step: 0 });
+    assert!(page.state.lock().unwrap().pressed.is_empty());
+    let gate = Arc::new(ScriptedGate::new([Scripted::Approve]));
+    let (page, e) = Page::with(MAC, gate.clone());
+    let done = set(&e, ExecMode::Auto, "Country", "Delete").await;
+    assert_eq!(done, BatchStatus::Completed);
+    assert_eq!(page.state.lock().unwrap().country, "Delete");
+    assert_eq!(gate.requests().len(), 1);
+    // A box that may take a text: known only once the list is open.
+    let (page, e) = Page::new(LINUX);
+    let asks = error(&set(&e, ExecMode::Auto, "Country", "Delete").await);
+    assert!(asks.contains("press it, the list is open"), "{asks}");
+    assert_eq!(page.state.lock().unwrap().pressed, [LIST]);
+    assert!(page.is_open());
+}
+
+/// Browsers have a field for each part of a date. A value for the whole says
+/// that it was set, and is lost.
+#[tokio::test(start_paused = true)]
+async fn a_date_is_typed_part_by_part() {
+    use ExecMode::{Auto, Background, Drive};
+    let safari = Ways {
+        goes_on: false,
+        ..MAC
+    };
+    let clicked = Ways {
+        focuses: false,
+        ..MAC
+    };
+    for (i, its) in [MAC, safari, LINUX, clicked].into_iter().enumerate() {
+        for mode in [Auto, Background, Drive] {
+            if !its.focuses && mode == Background {
+                continue;
+            }
+            let (page, e) = Page::new(its);
+            for (value, shows) in [("2027-01-18", "01/18/2027"), ("2026-12-18", "12/18/2026")] {
+                let done = set(&e, mode, "Start", value).await;
+                assert_eq!(done, BatchStatus::Completed, "{i} {mode:?}");
+                assert_eq!(page.date(), shows, "{i} {mode:?}");
+            }
+        }
+    }
+    let (page, e) = Page::new(MAC);
+    for wrong in ["01/18/2027", "2027-02-29", "2027-01", "14:30", "soon"] {
+        let takes = error(&set(&e, Auto, "Start", wrong).await);
+        assert_eq!(takes, "this takes a date, as in 2027-01-31", "{wrong}");
+    }
+    assert_eq!(page.date(), "//");
+    // Each part by itself.
+    for (part, value, shows) in [
+        ("Year Start", "2027", "//2027"),
+        ("Month Start", "January", "01//2027"),
+        ("Month Start", "2", "02//2027"),
+        ("Day Start", "2027-02-18", "02/18/2027"),
+    ] {
+        let done = set(&e, Auto, part, value).await;
+        assert_eq!(done, BatchStatus::Completed, "{part}");
+        assert_eq!(page.date(), shows, "{part}");
+    }
+    let takes = error(&set(&e, Auto, "Month Start", "13").await);
+    assert_eq!(takes, "this takes a month, as in 01");
+    // Nothing arrives.
+    let (_, e) = Page::new(Ways { deaf: true, ..MAC });
+    let lost = error(&set(&e, Auto, "Start", "2027-01-18").await);
+    assert!(lost.contains("shows something else"), "{lost}");
+}
+
+/// A text field said that it took a value, and shows its old one.
+#[tokio::test(start_paused = true)]
+async fn a_field_that_takes_nothing_is_no_success() {
+    let (page, e) = Page::new(MAC);
+    // One that shows nothing may never do so.
+    let done = set(&e, ExecMode::Auto, "Name", "Dana").await;
+    assert_eq!(done, BatchStatus::Completed);
+    page.state.lock().unwrap().name = "Dana".into();
+    let same = set(&e, ExecMode::Auto, "Name", "dana.").await;
+    assert_eq!(same, BatchStatus::Completed);
+    let old = error(&set(&e, ExecMode::Auto, "Name", "Robin").await);
+    assert!(old.contains("shows what was there before"), "{old}");
+}
+
+/// A stop ends it, wherever it is.
+#[tokio::test(start_paused = true)]
+async fn a_stop_ends_the_wait_for_a_list() {
+    let (page, e) = Page::new(Ways { opens: None, ..MAC });
+    e.observe().await.unwrap();
+    let abort = BatchCancel::new();
+    let batch = Batch {
+        id: None,
+        mode: ExecMode::Auto,
+        actions: vec![Action::SetValue {
+            target: Target::label("Country"),
+            value: "Peru".into(),
+        }],
+    };
+    let run = e.run_batch_with(batch, None, None, abort.clone());
+    let stop = async {
+        tokio::time::sleep_until(Instant::now() + Duration::from_millis(500)).await;
+        abort.cancel(AbortCause::ClientRequest);
+    };
+    let (done, ()) = tokio::join!(run, stop);
+    assert!(matches!(done.status, BatchStatus::Aborted { .. }));
+    assert_eq!(page.state.lock().unwrap().pressed, [LIST]);
+}
+
+#[test]
+fn names_are_compared_strictly() {
+    let el = |id: u64, role: Role, label: &str, parent| RawElement {
+        handle: NativeHandle(id),
+        identity: id,
+        role,
+        label: label.into(),
+        value: None,
+        frame: Rect::new(0.0, 0.0, 10.0, 10.0),
+        enabled: true,
+        focused: false,
+        selected: false,
+        secure: false,
+        parent,
+    };
+    let looks = [RawSnapshot {
+        source: ElementSource::Ax,
+        app: AppContext::default(),
+        elements: vec![
+            el(1, Role::List, "Languages", None),
+            el(2, Role::Row, "C", Some(0)),
+            el(3, Role::StaticText, "C", Some(1)),
+            el(4, Role::Row, "C++", Some(0)),
+            el(5, Role::Row, "C#", Some(0)),
+            el(6, Role::Row, "Java", Some(0)),
+            el(7, Role::Row, "JavaScript", Some(0)),
+            el(8, Role::Row, "Bachelor’s degree", Some(0)),
+            el(9, Role::Row, "Other", Some(0)),
+            el(10, Role::Row, "Other", Some(0)),
+            // A text in a text, as Safari has it.
+            el(11, Role::StaticText, "Evening", Some(0)),
+            el(12, Role::StaticText, "Evening", Some(10)),
+        ],
+    }];
+    let all = come(&looks, &[]);
+    let id = |want: &str| called_so(&all, want).map(|x| x.map(|x| x.e.identity));
+    for (want, is) in [
+        ("C", Some(2)),
+        ("C++", Some(4)),
+        ("c#", Some(5)),
+        ("java", Some(6)),
+        ("Javascript", Some(7)),
+        ("Bachelor's degree", Some(8)),
+        ("Evening", Some(11)),
+        ("Rust", None),
+    ] {
+        assert_eq!(id(want), Ok(is), "{want}");
+    }
+    let twice = StepError::Ambiguous {
+        label: "Other".into(),
+        count: 2,
+    };
+    assert_eq!(id("Other"), Err(twice));
+    assert_eq!(names(&all)[..3], ["C", "C++", "C#"]);
+}
+
+#[test]
+fn dates_and_times_are_taken_apart() {
+    use Part::{Day, Half, Hour, Minute, Month, Year};
+    let day = vec![(Year, 2027), (Month, 1), (Day, 8)];
+    assert_eq!(written("2027-01-08"), Some(day.clone()));
+    assert_eq!(written("2027-01"), Some(day[..2].to_vec()));
+    let time = vec![(Hour, 14), (Minute, 5)];
+    assert_eq!(written(" 14:05 "), Some(time.clone()));
+    assert_eq!(written("14:05:30"), Some(time.clone()));
+    let both = [day, time].concat();
+    assert_eq!(written("2027-01-08 14:05"), Some(both.clone()));
+    assert_eq!(written("2027-01-08T14:05"), Some(both.clone()));
+    for no in [
+        "",
+        "2027",
+        "27-01-08",
+        "2027-1-8",
+        "2027-04-31",
+        "24:00",
+        "8 January 2027",
+    ] {
+        assert_eq!(written(no), None, "{no}");
+    }
+    assert!(written("2028-02-29").is_some() && written("2100-02-29").is_none());
+    let typed = |part, halves| typed_as(part, &both, halves).unwrap();
+    assert_eq!(typed(Year, false), "2027");
+    assert_eq!(typed(Day, false), "08");
+    assert_eq!(
+        (typed(Hour, false), typed(Hour, true)),
+        ("14".into(), "02".into())
+    );
+    assert_eq!(typed(Half, true), "p");
+    let noon = |h| typed_as(Hour, &[(Hour, h)], true).unwrap();
+    assert_eq!([noon(0), noon(12), noon(23)], ["12", "12", "11"]);
+    for (part, value, is) in [
+        (Month, "9", Some("09")),
+        (Month, "Sept", Some("09")),
+        (Month, "ma", None),
+        (Day, "May", None),
+        (Day, "32", None),
+        (Year, "27", None),
+        (Year, "2027-01-08", Some("2027")),
+        (Half, "p.m.", Some("p")),
+        (Half, "14", None),
+        (Hour, "14", Some("14")),
+    ] {
+        assert_eq!(typed_alone(part, value, false).as_deref(), is, "{value}");
+    }
+    for (label, part) in [
+        ("Month Earliest start date", Some(Month)),
+        ("year", Some(Year)),
+        ("Hours", Some(Hour)),
+        ("AM/PM Start", Some(Half)),
+        ("Amount", None),
+        ("Daytime phone", None),
+        ("", None),
+    ] {
+        assert_eq!(Part::called(label), part, "{label}");
+    }
+    assert!(may_be_a_date("04/21/2027") && may_be_a_date("April 21, 2027"));
+    assert!(!may_be_a_date("Dana") && !may_be_a_date("2027"));
+}

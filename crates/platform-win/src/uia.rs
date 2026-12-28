@@ -133,7 +133,7 @@ pub const NO_SCROLL: f64 = -1.0;
 
 /// The properties a snapshot caches for every element, in one round trip.
 /// No value among them: see the module's header.
-pub const WALKED: [i32; 17] = [
+pub const WALKED: [i32; 18] = [
     property::RUNTIME_ID,
     property::BOUNDING_RECTANGLE,
     property::PROCESS_ID,
@@ -141,6 +141,7 @@ pub const WALKED: [i32; 17] = [
     property::NAME,
     property::HAS_KEYBOARD_FOCUS,
     property::SELECTION_ITEM_IS_SELECTED,
+    property::TOGGLE_STATE,
     property::IS_ENABLED,
     property::IS_PASSWORD,
     property::IS_OFFSCREEN,
@@ -282,6 +283,19 @@ pub fn role_of(f: &Facts<'_>) -> Role {
         CALENDAR => Role::Other("calendar".into()),
         THUMB => Role::Other("thumb".into()),
         other => Role::Other(format!("uia_control_{other}")),
+    }
+}
+
+/// Whether a box is ticked, or a button stays down, as the value that it has
+/// on the other systems. `toggle` is its toggle state: UI Automation says
+/// "mixed" for whatever has none, too.
+pub fn ticked(control_type: i32, toggle: Option<i32>, selected: bool) -> Option<&'static str> {
+    use control::{BUTTON, CHECK_BOX, MENU_ITEM, RADIO_BUTTON};
+    match (control_type, toggle) {
+        (RADIO_BUTTON, _) => Some(if selected { "1" } else { "0" }),
+        (CHECK_BOX | BUTTON | MENU_ITEM, Some(0)) => Some("0"),
+        (CHECK_BOX | BUTTON | MENU_ITEM, Some(1)) => Some("1"),
+        _ => None,
     }
 }
 
@@ -514,6 +528,24 @@ mod tests {
         assert_eq!(role(control::WINDOW), Role::Window);
         assert_eq!(role(control::MENU_BAR), Role::Other("menu_bar".into()));
         assert_eq!(role(59999), Role::Other("uia_control_59999".into()));
+    }
+
+    #[test]
+    fn a_box_says_whether_it_is_ticked() {
+        const MIXED: i32 = 2;
+        let told = |kind, toggle| ticked(kind, Some(toggle), false);
+        assert_eq!(told(control::CHECK_BOX, 0), Some("0"));
+        assert_eq!(told(control::CHECK_BOX, 1), Some("1"));
+        assert_eq!(told(control::CHECK_BOX, MIXED), None);
+        // The one that is chosen, of several.
+        assert_eq!(told(control::RADIO_BUTTON, MIXED), Some("0"));
+        assert_eq!(ticked(control::RADIO_BUTTON, None, true), Some("1"));
+        // A button that stays down, and all the others.
+        assert_eq!(told(control::BUTTON, 1), Some("1"));
+        assert_eq!(told(control::BUTTON, MIXED), None);
+        assert_eq!(told(control::EDIT, 0), None);
+        assert_eq!(ticked(control::LIST_ITEM, None, true), None);
+        assert!(WALKED.contains(&property::TOGGLE_STATE));
     }
 
     #[test]

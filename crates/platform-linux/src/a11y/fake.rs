@@ -13,7 +13,7 @@ use zbus::{OwnedObjectPath, fdo};
 use super::roles::{States, role, state};
 use super::{
     ACCESSIBLE, ACTION, APPLICATION, COMPONENT, COORD_SCREEN, COORD_WINDOW, DOCUMENT,
-    EDITABLE_TEXT, NULL_PATH, REGISTRY, ROOT_PATH, TEXT, VALUE, shell,
+    EDITABLE_TEXT, NULL_PATH, REGISTRY, ROOT_PATH, SELECTION, TEXT, VALUE, shell,
 };
 
 /// An AT-SPI relation: its type and the objects it points to.
@@ -177,6 +177,8 @@ pub struct Desktop {
     pub no_focus: bool,
     pub changing: Option<(Key, Instant, Change)>,
     pub lost: Vec<Change>,
+    /// These say that they have changed, and never do.
+    pub deaf: Vec<Key>,
     /// How many pixels a unit is of those made with Chromium, which are
     /// asked for points in pixels.
     pub pixels: f64,
@@ -228,6 +230,7 @@ impl Desktop {
             no_focus: false,
             changing: None,
             lost: Vec::new(),
+            deaf: Vec::new(),
             pixels: 1.0,
             found: None,
             slow: 0,
@@ -320,6 +323,9 @@ impl Desktop {
     }
 
     fn change(&mut self, k: &Key, change: Change) {
+        if self.deaf.contains(k) {
+            return;
+        }
         if !self.gecko.contains(&k.0) {
             self.nodes.get_mut(k).unwrap().change(change);
         } else if self.changing.is_some() {
@@ -846,6 +852,25 @@ impl Value {
     }
 }
 
+pub struct Selection(pub Shared);
+
+#[zbus::interface(name = "org.a11y.atspi.Selection")]
+impl Selection {
+    fn get_selected_child(
+        &self,
+        index: i32,
+        #[zbus(header)] h: Header<'_>,
+    ) -> fdo::Result<((String, OwnedObjectPath),)> {
+        on(&self.0, key(&h), SELECTION, |d, k| {
+            let all = d.nodes[k].children.iter();
+            let mut chosen = all.filter(|c| d.nodes[*c].states.contains(&state::SELECTED));
+            let nothing = || (k.0.clone(), OwnedObjectPath::try_from(NULL_PATH).unwrap());
+            let one = usize::try_from(index).ok().and_then(|i| chosen.nth(i));
+            Ok((one.map_or_else(nothing, wire),))
+        })
+    }
+}
+
 pub struct Document(pub Shared);
 
 #[zbus::interface(name = "org.a11y.atspi.Document")]
@@ -909,5 +934,6 @@ pub fn serve<'a>(
         .serve_at_fallback(at, Text(desktop.clone()))
         .serve_at_fallback(at, EditableText(desktop.clone()))
         .serve_at_fallback(at, Value(desktop.clone()))
+        .serve_at_fallback(at, Selection(desktop.clone()))
         .serve_at_fallback(at, Document(desktop.clone()))
 }

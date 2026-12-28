@@ -606,6 +606,8 @@ fn step_line(a: &Action) -> Option<String> {
 fn reason<'a>(a: &Action, e: &'a StepError) -> &'a str {
     match e {
         StepError::Platform(PlatformError::NotTaken(takes)) => takes,
+        // Those that it has are on the screen while it is open.
+        StepError::Platform(PlatformError::NoSuchChoice { .. }) => "the list has no such entry",
         StepError::NoSuchApp { .. } => "no app has that name",
         StepError::Platform(PlatformError::NotFound(_)) if matches!(a, Action::OpenApp { .. }) => {
             "no app has that name"

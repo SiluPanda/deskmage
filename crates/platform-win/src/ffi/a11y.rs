@@ -101,6 +101,8 @@ struct Node {
     enabled: bool,
     focused: bool,
     selected: bool,
+    /// [`uia::ticked`].
+    ticked: Option<&'static str>,
     secure: bool,
     offscreen: bool,
     pid: i32,
@@ -146,6 +148,9 @@ fn read_cached(el: &IUIAutomationElement) -> Node {
         let secure = flag(el.CachedIsPassword());
         let framework = el.CachedFrameworkId().map(|b| text(&b)).unwrap_or_default();
         let class = el.CachedClassName().map(|b| text(&b)).unwrap_or_default();
+        let toggle = prop(property::TOGGLE_STATE).and_then(|v| i32::try_from(&v).ok());
+        let selected = prop_bool(property::SELECTION_ITEM_IS_SELECTED).unwrap_or(false);
+        let ticked = uia::ticked(control_type, toggle, selected);
         let editable = prop_bool(property::IS_VALUE_PATTERN_AVAILABLE).unwrap_or(false)
             && !prop_bool(property::VALUE_IS_READ_ONLY).unwrap_or(true);
         let role = uia::role_of(&Facts {
@@ -175,7 +180,8 @@ fn read_cached(el: &IUIAutomationElement) -> Node {
                 .unwrap_or_default(),
             enabled: el.CachedIsEnabled().map_or(true, |b| b.as_bool()),
             focused: flag(el.CachedHasKeyboardFocus()),
-            selected: prop_bool(property::SELECTION_ITEM_IS_SELECTED).unwrap_or(false),
+            selected: selected && control_type != control::RADIO_BUTTON,
+            ticked,
             secure,
             offscreen: flag(el.CachedIsOffscreen()),
             pid: pid.unwrap_or(0),
@@ -762,6 +768,7 @@ impl Uia {
                 value: match n.role {
                     _ if n.secure => None,
                     Role::TextArea => document_text(&el).filter(|v| !v.is_empty()),
+                    _ if n.ticked.is_some() => n.ticked.map(str::to_string),
                     _ => values.get(&n.identity).cloned(),
                 },
                 role: n.role,
@@ -798,6 +805,7 @@ impl Uia {
         let value = match n.role {
             _ if n.secure => None,
             Role::TextArea => document_text(fresh),
+            _ if n.ticked.is_some() => n.ticked.map(str::to_string),
             _ if n.control_type == control::DOCUMENT => None,
             _ => pattern_of::<IUIAutomationValuePattern>(fresh, pattern::VALUE)
                 // SAFETY: a getter on a live pattern; the BSTR owns its text.

@@ -715,6 +715,10 @@ async fn firefox_has_changed_a_text_before_it_is_asked_for_more() {
     after(notes, set("milk"), None).await;
     after(notes, put(""), None).await;
     assert!(began.elapsed() < TEXT_CHANGES_WITHIN);
+    // What it says that it did, and did not, is no success.
+    desk.lock().unwrap().deaf.push((APP.into(), p(42)));
+    let lost = ax.perform(notes, set("eggs")).await;
+    assert!(matches!(lost, Err(PlatformError::NotTaken(_))), "{lost:?}");
     let d = desk.lock().unwrap();
     assert!(d.lost.is_empty(), "{:?}", d.lost);
     let moved = |l: &&String| l.starts_with("SetCaretOffset");
@@ -2416,6 +2420,89 @@ fn open_list(d: &mut Desktop, k: f64) {
             item = item.without(state::SHOWING);
         }
         d.add(BROWSER, &p(n), &p(21), at(item, 61, top, 55, 24));
+    }
+}
+
+/// A closed list in a page: Chrome gives a character for what is in it as its
+/// text, Firefox no text at all. One that a page made by itself has a text,
+/// GTK 3's boxes tell by themselves, and Qt's are called by it.
+#[tokio::test]
+async fn a_closed_list_says_what_is_chosen_in_it() {
+    let mut d = Desktop::new();
+    browser(&mut d, 1.0, (0, 0), (1050, 880));
+    let mut add = |n: u32, parent: u32, node: Node| d.add(BROWSER, &p(n), &p(parent), node);
+    let of = |n: i32, name: &str| Node::new(role::COMBO_BOX, name).at(60, 300 + n, 200, 9);
+    let object = "\u{fffc}";
+    add(20, 4, of(20, "Education").text(object));
+    add(30, 4, of(30, "Degree"));
+    add(40, 4, of(40, "Nothing chosen").text(object));
+    let made = of(50, "Shift").text("Please choose");
+    add(50, 4, made.with(SELECTION));
+    add(60, 4, of(60, "Plum tree").with(SELECTION));
+    add(70, 4, of(70, "Plum"));
+    add(80, 4, of(80, "City").text(""));
+    for (list, chosen) in [
+        (20, "Pear"),
+        (30, "Plum"),
+        (40, ""),
+        (60, "Plum"),
+        (70, "Plum"),
+    ] {
+        let own = list == 60;
+        if !own {
+            add(list + 1, list, Node::new(role::MENU, "").with(SELECTION));
+        }
+        for (i, name) in ["Fig", "Pear", "Plum"].into_iter().enumerate() {
+            let mut entry = Node::new(role::MENU_ITEM, name).without(state::SHOWING);
+            if name == chosen {
+                entry = entry.state(state::SELECTED);
+            }
+            let on = if own { list } else { list + 1 };
+            add(list + 2 + i as u32, on, entry);
+        }
+    }
+    let (ax, _server) = backend(&d.shared(), None);
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    for (label, value) in [
+        ("Education", Some("Pear")),
+        ("Degree", Some("Plum")),
+        ("Nothing chosen", None),
+        ("Shift", Some("Please choose")),
+        ("Plum tree", Some("Plum")),
+        ("Plum", None),
+        ("City", Some("")),
+    ] {
+        let e = find(s, label);
+        assert_eq!(e.value.as_deref(), value, "{label}");
+        let live = ax.read_live(e.handle).await.unwrap();
+        assert_eq!(live.value.as_deref(), value, "{label}");
+    }
+}
+
+/// The fields of a date in Chromium's pages have a number and an empty text.
+/// A box for numbers that a person can write in is empty then.
+#[tokio::test]
+async fn the_parts_of_a_date_tell_their_numbers() {
+    let mut d = Desktop::new();
+    browser(&mut d, 1.0, (0, 0), (1050, 880));
+    let mut add = |n: u32, parent: u32, node: Node| d.add(BROWSER, &p(n), &p(parent), node);
+    let number = |x: i32, name: &str, value: f64| {
+        let node = Node::new(role::SPIN_BUTTON, name).at(x, 300, 40, 20);
+        Node { value, ..node }.text("").with(VALUE)
+    };
+    let date = Node::new(role::DATE_EDITOR, "Start").at(60, 300, 200, 20);
+    add(20, 4, date);
+    add(21, 20, number(60, "Month Start", 1.0));
+    add(22, 20, number(100, "Year Start", 2027.0));
+    let hours = number(300, "Hours", 0.0).state(state::EDITABLE);
+    add(23, 4, hours);
+    let (ax, _server) = backend(&d.shared(), None);
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    assert_eq!(find(s, "Start").role, Role::Other("date_field".into()));
+    for (label, value) in [("Month Start", "1"), ("Year Start", "2027"), ("Hours", "")] {
+        let e = find(s, label);
+        assert_eq!(e.role, Role::TextField, "{label}");
+        assert_eq!(e.value.as_deref(), Some(value), "{label}");
     }
 }
 

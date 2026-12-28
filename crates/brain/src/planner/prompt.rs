@@ -56,7 +56,7 @@ const REFERENCE: &str = r#"
 - `focus_or_click`: `target`. Focuses a field, clicking only if it must.
 - `press`: `target`. Activates a control without moving the pointer.
 - `focus`: `target`.
-- `set_value`: `target`, `value`. Replaces a field's whole value. Of a long text the snapshot leaves out the middle ("… 900 more characters …"), and what you do not see would be lost: never set such a field. Click where the change goes and `type` there, or use the app's find and replace.
+- `set_value`: `target`, `value`. Replaces a field's whole value. Ticks a check box ("1", or "0" to clear it), chooses from a list by the name of the entry, and fills in a date ("2027-01-31") or a time ("14:30"), so there is no need to open these. Of a long text the snapshot leaves out the middle ("… 900 more characters …"), and what you do not see would be lost: never set such a field. Click where the change goes and `type` there, or use the app's find and replace.
 - `type`: `text`; optional `clear_first`, `target` (default: the focused element). A newline in `text` presses Return.
 - `key`: `combo`, such as "Return", "Escape", "Tab", "cmd+a", "ctrl+shift+t"; optional `target`. The shortcuts of apps take `cmd` on a Mac and `ctrl` on Linux and Windows, where `cmd` is the Super or Windows key.
 - `scroll`: optional `target`, `dx`, `dy` in points (dy > 0 scrolls down).

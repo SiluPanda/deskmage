@@ -21,6 +21,8 @@
 //! Any divergence stops the batch and returns a fresh observation plus the
 //! delta from the batch's starting snapshot so the planner can re-plan.
 
+mod controls;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -288,7 +290,9 @@ impl StepError {
             StepError::Token(TokenError::UnknownIndex { .. }) => "unknown_ref",
             StepError::Token(TokenError::Invalidated { .. }) => "invalidated_ref",
             StepError::Token(TokenError::NoSnapshot) => "no_snapshot",
-            StepError::NotFound(_) | StepError::NoSuchApp { .. } => "not_found",
+            StepError::NotFound(_)
+            | StepError::NoSuchApp { .. }
+            | StepError::Platform(PlatformError::NoSuchChoice { .. }) => "not_found",
             StepError::Ambiguous { .. } => "ambiguous",
             StepError::LabelMismatch { .. } => "label_mismatch",
             StepError::Shifted(_) => "shifted",
@@ -1014,6 +1018,10 @@ struct Run {
     /// The current step did nothing yet and is to start over with the
     /// pointer.
     by_pointer: bool,
+    /// It did so, and only the pointer can do it.
+    pointed: bool,
+    /// A person said yes to the current step.
+    approved: bool,
     /// Cancelled by this batch's [`BatchCancel`] or by the kill switch.
     cancel: CancellationToken,
     abort: BatchCancel,
@@ -4802,10 +4810,22 @@ impl Engine {
         }
         let mut news = self.router.bus().subscribe();
         let end = Instant::now() + PAGE_FOCUSES_WITHIN;
+        let mut seen = 0;
         loop {
             let over = Instant::now() >= end;
             let now = self.focused(source).await.ok().flatten();
             let its = |l: &LiveElement| l.app.pid == t.app.pid;
+            // A date puts it in the first of the fields that it has.
+            if let Some(l) = now.as_ref().filter(|l| its(l) && l.identity != seen) {
+                seen = l.identity;
+                let above = self.holders(source, l).await.unwrap_or_default();
+                if above
+                    .iter()
+                    .any(|h| h.identity != 0 && h.identity == t.identity)
+                {
+                    return Ok(());
+                }
+            }
             // Of an app that is behind another nobody knows. Those with no
             // page have moved the focus when they answer.
             let behind = run.mode != ExecMode::Drive && now.as_ref().is_some_and(|l| !its(l));
@@ -5240,7 +5260,11 @@ impl Engine {
                 self.focus_in(run, index, action, t, judged).await?;
             }
         }
-        if let (Action::SetValue { .. }, Some(t)) = (action, target) {
+        if let (Action::SetValue { value, .. }, Some(t)) = (action, target) {
+            let set = self.set_control(run, index, t, value, app, judged);
+            if let controls::Set::Done(detail) = set.await? {
+                return Ok(detail);
+            }
             self.enter(run, index, action, t, judged).await?;
         }
         if let Action::Navigate { url } = action {
@@ -5375,6 +5399,7 @@ impl Engine {
                     self.keys_first(run).await?;
                     self.perform(field, ElementOp::SetValue(value.clone()))
                         .await?;
+                    self.is_set(run, field, value).await?;
                     Ok(None)
                 }
                 Action::Type {
@@ -5472,6 +5497,7 @@ impl Engine {
                 },
             );
         }
+        run.pointed = false;
         for left in (0..=RESTARTS).rev() {
             run.again = false;
             run.by_pointer = false;
@@ -5481,6 +5507,7 @@ impl Engine {
             }
             if run.by_pointer {
                 action = action.with_pointer();
+                run.pointed = true;
                 self.step_in(run, ExecMode::Drive);
             }
         }
@@ -5573,6 +5600,7 @@ impl Engine {
         run.acted_on = None;
         run.dropped_on = None;
         run.amid = None;
+        run.approved = false;
         run.keys = matches!(action, Action::Type { .. } | Action::Key { .. });
         run.fits = fits(action);
         run.doing.clear();
@@ -5850,7 +5878,13 @@ impl Engine {
             None => None,
         };
         run.keys |= typed.is_some();
-        let action = typed.as_ref().unwrap_or(action);
+        let ticks = target
+            .as_ref()
+            .and_then(|t| controls::ticks(run, action, t));
+        let (pressed, on) = ticks.unzip();
+        // The box, and how it is once it was pressed.
+        let ticked = target.clone().zip(on);
+        let action = typed.as_ref().or(pressed.as_ref()).unwrap_or(action);
         if let Some(t) = &target
             && t.in_closed_menu()
             && !presses(action)
@@ -6183,8 +6217,11 @@ impl Engine {
                 )
                 .await
             {
-                Ok(Answer::Yes) => {}
-                Ok(Answer::YesTo(now)) => target = Some(*now),
+                Ok(Answer::Yes) => run.approved = true,
+                Ok(Answer::YesTo(now)) => {
+                    run.approved = true;
+                    target = Some(*now);
+                }
                 Ok(Answer::No) => {
                     return stop_with(
                         run,
@@ -6245,7 +6282,7 @@ impl Engine {
         }
         let seq_before = self.router.bus().last_seq();
         let t_dispatch = Instant::now();
-        match self
+        let mut done = self
             .dispatch(
                 run,
                 index,
@@ -6257,8 +6294,13 @@ impl Engine {
                 focused,
                 &mut judged,
             )
-            .await
+            .await;
+        if let (Ok(_), Some((its, on))) = (&done, &ticked)
+            && let Err(e) = self.is_ticked(run, its, *on).await
         {
+            done = Err(refused(index, e));
+        }
+        match done {
             Ok(detail) => {
                 if action.is_input() {
                     run.since = seq_before;
@@ -6496,6 +6538,8 @@ impl Engine {
             },
             auto: mode == ExecMode::Auto,
             by_pointer: false,
+            pointed: false,
+            approved: false,
             cancel,
             abort,
             rx: self.router.bus().subscribe(),
@@ -6778,6 +6822,8 @@ fn fits(action: &Action) -> fn(&Role) -> Fit {
         },
         Action::SetValue { .. } => |r| match r {
             Role::Button | Role::MenuButton | Role::Link | Role::Tab => Fit::No,
+            // The caption of a date has its name.
+            Role::StaticText | Role::Heading | Role::Image | Role::Group => Fit::No,
             _ => Fit::Yes,
         },
         _ => |_| Fit::Yes,
@@ -7665,12 +7711,16 @@ mod page_backend_tests {
         }
         fn perform(&self, h: NativeHandle, op: ElementOp) -> PlatformFuture<'_, ()> {
             self.pressed.lock().unwrap().push(h.0);
+            if let ElementOp::SetValue(text) = &op {
+                let mut now = self.now.lock().unwrap();
+                let field = now.elements.iter_mut().find(|e| e.handle == h).unwrap();
+                field.value = Some(text.clone());
+            }
             if let (true, ElementOp::SetValue(text)) = (self.by_text, op) {
                 let mut now = self.now.lock().unwrap();
                 let field = now.elements.iter_mut().find(|e| e.handle == h).unwrap();
                 field.label = text.clone();
                 field.frame.w = text.len() as f64 * 8.0;
-                field.value = Some(text);
                 self.router.get().unwrap().ax_notification(
                     ElementSource::Ax,
                     crate::events::AxNotification::Moved,

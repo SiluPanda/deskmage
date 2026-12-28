@@ -94,6 +94,7 @@ pub const ACTION: &str = "org.a11y.atspi.Action";
 pub const EDITABLE_TEXT: &str = "org.a11y.atspi.EditableText";
 pub const TEXT: &str = "org.a11y.atspi.Text";
 pub const VALUE: &str = "org.a11y.atspi.Value";
+pub const SELECTION: &str = "org.a11y.atspi.Selection";
 pub const DOCUMENT: &str = "org.a11y.atspi.Document";
 pub const APPLICATION: &str = "org.a11y.atspi.Application";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
@@ -544,8 +545,20 @@ async fn read_value(conn: &Connection, obj: &ObjRef, info: &NodeInfo) -> Option<
             .into(),
         );
     }
-    if text_valued(info.role) && info.has(TEXT) {
-        return read_text(conn, b, p).await;
+    let text = match text_valued(info.role) && info.has(TEXT) {
+        true => read_text(conn, b, p).await,
+        false => None,
+    };
+    let is_nothing = |t: &String| t.chars().all(|c| c == OBJECT || c.is_whitespace());
+    if info.role == role::COMBO_BOX && text.as_ref().is_none_or(is_nothing) {
+        // One to write in may be empty.
+        let own = text.filter(|t| !t.contains(OBJECT));
+        return chosen_in(conn, obj, info).await.or(own);
+    }
+    // The parts of a date in Chromium's pages have a number and an empty text.
+    let is_part = info.role == role::SPIN_BUTTON && !info.states.has(state::EDITABLE);
+    if text.as_ref().is_some_and(|t| !(t.is_empty() && is_part)) {
+        return text;
     }
     if info.has(VALUE) {
         return property::<f64>(conn, b, p, VALUE, "CurrentValue")
@@ -554,6 +567,26 @@ async fn read_value(conn: &Connection, obj: &ObjRef, info: &NodeInfo) -> Option<
             .map(number);
     }
     None
+}
+
+/// The entry that is chosen in a list box. In the pages of Chromium and
+/// Firefox the box itself does not tell: what opens below it does, also while
+/// it is closed. `None`: it is what the box is called by, as in Qt.
+async fn chosen_in(conn: &Connection, of: &ObjRef, info: &NodeInfo) -> Option<String> {
+    let tells = match info.has(SELECTION) {
+        true => of.clone(),
+        false => children(conn, of).await.ok()?.into_iter().next()?,
+    };
+    let (b, p) = (tells.bus.as_str(), tells.path.as_str());
+    let first = call(conn, b, p, SELECTION, "GetSelectedChild", &(0i32,)).await;
+    let entry = ObjRef::from_wire(first.ok()?);
+    if entry.is_null() {
+        return None;
+    }
+    let (b, p) = (entry.bus.as_str(), entry.path.as_str());
+    let name = property::<String>(conn, b, p, ACCESSIBLE, "Name").await;
+    name.ok()
+        .filter(|n| !n.trim().is_empty() && *n != info.name)
 }
 
 /// The text of a field. Of a very long one only the beginning and the end are
@@ -1378,24 +1411,30 @@ impl<'a> Changing<'a> {
         })
     }
 
-    /// Returns once the text is another one than it was.
-    async fn done(&mut self) {
+    /// Returns once the text is another one than it was. `false`: it stays as
+    /// it was, and so did all the other texts of the app.
+    async fn done(&mut self) -> bool {
         let end = tokio::time::Instant::now() + TEXT_CHANGES_WITHIN;
+        let mut rang = false;
         loop {
             let late = tokio::time::Instant::now() >= end;
             let Some((length, text)) = text_of(self.conn, self.field).await else {
-                return;
+                return true;
             };
             let changed = length != self.length || text != self.text;
+            let unknown = rang || text.is_none();
             (self.length, self.text) = (length, text);
             if changed || late {
-                return;
+                return changed || unknown;
             }
             let look = end.min(tokio::time::Instant::now() + TEXT_LOOK);
             tokio::select! {
-                () = self.news.rung() => if self.holds_more {
-                    return;
-                },
+                () = self.news.rung() => {
+                    rang = true;
+                    if self.holds_more {
+                        return true;
+                    }
+                }
                 () = tokio::time::sleep_until(look) => {}
             }
         }
@@ -1509,8 +1548,11 @@ async fn perform(
                 }
                 let done: bool =
                     call(conn, b, p, EDITABLE_TEXT, "SetTextContents", &(v.as_str(),)).await?;
-                if let Some(changing) = changing.as_mut().filter(|_| done) {
-                    changing.done().await;
+                if let Some(changing) = changing.as_mut().filter(|_| done)
+                    && !changing.done().await
+                {
+                    let e = "the app said that it took this, and shows what was there before";
+                    return Err(PlatformError::NotTaken(e.into()));
                 }
                 return done.then_some(()).ok_or_else(|| refused("set its text"));
             }

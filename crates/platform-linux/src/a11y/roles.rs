@@ -16,6 +16,7 @@ pub mod role {
     pub const COLOR_CHOOSER: u32 = 9;
     pub const COLUMN_HEADER: u32 = 10;
     pub const COMBO_BOX: u32 = 11;
+    pub const DATE_EDITOR: u32 = 12;
     pub const DIAL: u32 = 15;
     pub const DIALOG: u32 = 16;
     pub const DIRECTORY_PANE: u32 = 17;
@@ -232,6 +233,7 @@ pub fn role_of(atspi: u32, states: States) -> Role {
         DOCUMENT_TEXT | DOCUMENT_SPREADSHEET | DOCUMENT_PRESENTATION | DOCUMENT_EMAIL => {
             Role::Other("document".into())
         }
+        DATE_EDITOR => Role::Other("date_field".into()),
         MENU_BAR => Role::Other("menu_bar".into()),
         POPUP_MENU => Role::Other("menu".into()),
         SCROLL_BAR => Role::Other("scroll_bar".into()),

@@ -62,12 +62,30 @@ pub enum PlatformError {
     /// it word for word, so nothing that an app says belongs in it.
     #[error("{0}")]
     NotTaken(String),
+    /// A list has no entry of that name. The error names those that it has.
+    #[error("no entry of the list is called {value:?}{}", it_has(.choices))]
+    NoSuchChoice { value: String, choices: Vec<String> },
     /// It has yet to read keys that were pressed before. Nothing was pressed
     /// now: try again after [`PlatformInput::caught_up`].
     #[error("the app in front does not keep up with what is typed")]
     Behind,
     #[error("backend error: {0}")]
     Backend(String),
+}
+
+fn it_has(choices: &[String]) -> String {
+    /// Of a list of all countries, not each one.
+    const NAMED: usize = 40;
+    let named: Vec<String> = choices
+        .iter()
+        .take(NAMED)
+        .map(|c| format!("{c:?}"))
+        .collect();
+    match choices.len() {
+        0 => String::new(),
+        n if n > NAMED => format!("; it has {} and {} more", named.join(", "), n - NAMED),
+        _ => format!("; it has {}", named.join(", ")),
+    }
 }
 
 impl PlatformError {

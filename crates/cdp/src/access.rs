@@ -225,15 +225,16 @@ const OVER_JS: &str = on_node!(
 "#
 );
 
-/// Prepare a value change: pick a `<select>` option outright, or focus the
-/// field and select its contents for the text that follows.
+/// Prepare a value change: pick a `<select>` option outright, or set what is
+/// written in parts or drawn (a date, a colour), or else focus the field and
+/// select its contents for the text that follows.
 const SET_VALUE_JS: &str = r#"function (v) {
   const el = this;
   if (el instanceof HTMLSelectElement) {
     const want = v.trim().toLowerCase();
     const opt = Array.from(el.options).find(o => o.value === v) ||
       Array.from(el.options).find(o => o.label.trim().toLowerCase() === want || o.text.trim().toLowerCase() === want);
-    if (!opt) return { mode: 'error', detail: 'no option ' + JSON.stringify(v) };
+    if (!opt) return { mode: 'none', has: Array.from(el.options, o => (o.label || o.text).trim()) };
     el.focus();
     el.value = opt.value;
     el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -242,6 +243,33 @@ const SET_VALUE_JS: &str = r#"function (v) {
   }
   if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
     if (el.disabled || el.readOnly) return { mode: 'error', detail: 'not editable' };
+    const parts = ['date', 'month', 'week', 'time', 'datetime-local', 'color', 'range'];
+    if (parts.includes(el.type)) {
+      const was = el.value;
+      // Past the page's own tracking of it, which would take it for no change.
+      const set = x => Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, x);
+      let to = v.trim();
+      const share = el.type === 'range' && /^([0-9.]+) *%$/.exec(to);
+      if (share) {
+        const from = +(el.min || 0);
+        to = String(from + (+(el.max || 100) - from) * share[1] / 100);
+      }
+      el.focus();
+      set(to);
+      // What is no such value is left out, or a default comes in its place.
+      const fits = el.type === 'range' ? to !== '' && !isNaN(to)
+        : el.type === 'color' ? el.value === to.toLowerCase()
+        : to === '' || el.value !== '';
+      if (!fits) {
+        set(was);
+        return { mode: 'takes', type: el.type };
+      }
+      if (el.value !== was) {
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      return { mode: 'done' };
+    }
     el.focus();
     el.select();
     return { mode: v === '' ? 'clear' : 'insert' };
@@ -994,6 +1022,25 @@ impl CdpAccessibility {
         let r = r?;
         match r["mode"].as_str() {
             Some("done") => Ok(()),
+            Some("takes") => {
+                let takes = match r["type"].as_str() {
+                    Some("date") => "a date, as in 2027-01-31",
+                    Some("month") => "a month, as in 2027-01",
+                    Some("week") => "a week, as in 2027-W05",
+                    Some("time") => "a time, as in 14:30",
+                    Some("color") => "a color, as in #1d5fd6",
+                    Some("range") => "a number",
+                    _ => "a day and a time, as in 2027-01-31 14:30",
+                };
+                Err(PlatformError::NotTaken(format!("this takes {takes}")))
+            }
+            Some("none") => {
+                let has = r["has"].as_array().into_iter().flatten();
+                Err(PlatformError::NoSuchChoice {
+                    value: value.into(),
+                    choices: has.filter_map(|c| c.as_str().map(str::to_string)).collect(),
+                })
+            }
             Some("insert") => self.insert_text(value).await,
             Some("clear") => {
                 // A trusted Backspace deletes the selected contents.
