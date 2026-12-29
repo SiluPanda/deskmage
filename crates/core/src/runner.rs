@@ -5483,9 +5483,20 @@ impl Engine {
                     let unheard = if number && self.lacks(field, &set).await {
                         true
                     } else {
+                        let since = self.router.bus().last_seq();
                         self.perform(field, set).await?;
                         self.is_set(run, field, value).await?;
-                        self.is_not_told(run, field, value).await
+                        let unheard = self.is_not_told(run, field, value).await;
+                        if unheard {
+                            // Some editors take it up a moment later. With what
+                            // is typed before that, it would be there twice.
+                            tokio::select! {
+                                biased;
+                                () = run.cancel.cancelled() => {}
+                                () = self.rest_since(since) => {}
+                            }
+                        }
+                        unheard
                     };
                     if unheard {
                         run.by_keys = self.may_type_over(run, field, value);

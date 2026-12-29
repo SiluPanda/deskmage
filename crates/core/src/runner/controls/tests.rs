@@ -45,6 +45,8 @@ struct Ways {
     chat: bool,
     /// Its editor puts back what it did not do itself.
     puts_back: bool,
+    /// Others take it up a moment later, and add it to what was typed by then.
+    takes_up: bool,
 }
 
 /// [`Role`] is not `Copy`.
@@ -93,6 +95,7 @@ const MAC: Ways = Ways {
     beside: false,
     chat: false,
     puts_back: false,
+    takes_up: false,
 };
 /// Chrome and Edge on Windows.
 const WINDOWS: Ways = Ways {
@@ -188,6 +191,8 @@ struct State {
     body: (String, bool, String),
     /// What it shows from then on.
     soon: Option<(Instant, String)>,
+    /// What it takes up then.
+    late: Option<(Instant, String)>,
     /// What was typed into the part that has the focus, since it came there.
     typed: String,
     focus: u64,
@@ -202,6 +207,10 @@ impl State {
     fn settle(&mut self) {
         if let Some((_, text)) = self.soon.take_if(|(at, _)| *at <= Instant::now()) {
             self.body.0 = text;
+        }
+        if let Some((_, text)) = self.late.take_if(|(at, _)| *at <= Instant::now()) {
+            self.body.2.insert_str(0, &text);
+            self.body.0 = self.body.2.clone();
         }
     }
 }
@@ -233,6 +242,7 @@ impl Page {
                 volume: 50.0,
                 body: Default::default(),
                 soon: None,
+                late: None,
                 typed: String::new(),
                 focus: NAME,
                 shift: false,
@@ -454,8 +464,12 @@ impl PlatformAccessibility for Page {
                         return Err(PlatformError::unsupported("only keys"));
                     }
                     // A browser takes the call, and shows the text later.
+                    let after = |ms| Instant::now() + Duration::from_millis(ms);
+                    if self.its.takes_up {
+                        s.late = Some((after(150), v.clone()));
+                    }
                     if !self.its.puts_back {
-                        s.soon = Some((Instant::now() + Duration::from_millis(80), v));
+                        s.soon = Some((after(80), v));
                     }
                 }
                 ElementOp::SetValue(v) => match self.its.set {
@@ -521,7 +535,10 @@ impl PlatformInput for Page {
             (Key::Named(NamedKey::Down), VOLUME) if !self.its.deaf => {
                 s.volume = (s.volume - step).max(0.0);
             }
-            (Key::Char('a'), BODY) => s.body.1 = true,
+            (Key::Char('a'), BODY) => {
+                s.settle();
+                s.body.1 = true;
+            }
             (Key::Named(NamedKey::Delete), BODY) if s.body.1 => s.body = Default::default(),
             (Key::Named(NamedKey::Return), BODY) if s.shift => {
                 s.body.0.push('\n');
@@ -998,15 +1015,27 @@ async fn an_editor_gets_its_text_by_keys() {
         chat: true,
         ..WINDOWS
     };
-    for (its, old) in [(WINDOWS, "Old words."), (WINDOWS, ""), (stays_empty, "")] {
+    let takes_it_up = Ways {
+        takes_up: true,
+        ..WINDOWS
+    };
+    for (its, old) in [
+        (WINDOWS, "Old words."),
+        (WINDOWS, ""),
+        (stays_empty, ""),
+        (takes_it_up, ""),
+    ] {
         for mode in [ExecMode::Auto, ExecMode::Drive, ExecMode::Background] {
             let (page, e) = Page::new(its);
             page.state.lock().unwrap().body = (old.into(), false, old.into());
             let done = set(&e, mode, "Body", "New words.").await;
+            let before = page.state.lock().unwrap().body.2.clone();
+            tokio::time::advance(Duration::from_secs(1)).await;
+            page.state.lock().unwrap().settle();
             let knows = page.state.lock().unwrap().body.2.clone();
             if mode == ExecMode::Background {
                 assert_ne!(done, BatchStatus::Completed, "{old:?}");
-                assert_eq!(knows, old);
+                assert!(before == old || its.takes_up, "{before:?}");
             } else {
                 assert_eq!(done, BatchStatus::Completed, "{old:?} {mode:?}");
                 assert_eq!(knows, "New words.", "{old:?} {mode:?}");
