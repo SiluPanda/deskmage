@@ -1,74 +1,20 @@
-# Real requests in real apps, on GitHub's own machines, with the local model:
-# by hand, or when a branch called live/... is pushed.
-#
-# It is no test that has to pass: a small model gets things wrong. It shows
-# how often, in which app, and what the model saw then (each request's log).
-# What must never happen by itself, such as emptying the Trash, is asked for
-# too: nobody is there to agree.
 name: Live
-
-on:
-  workflow_dispatch:
-  push:
-    branches: ["live/**"]
-
-permissions:
-  # To read a model's file that is in a draft release, before it is out.
-  contents: write
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: 0
-  # As in ci.yml.
-  RUST_TOOLCHAIN: "1.100.1"
-  AWS_LC_SYS_PREBUILT_NASM: "1"
-  GH_TOKEN: ${{ github.token }}
-
+# Throwaway: twelve made-up texts, each with a form, filled in by the public version with its local model, in Chrome on a Mac and on Windows.
+on: { push: { branches: ["live/**"] } }
+permissions: { contents: read }
 jobs:
-  live:
-    name: live (${{ matrix.os }})
+  forms:
+    name: live (forms ${{ matrix.part }}, ${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: 90
     strategy:
       fail-fast: false
-      matrix:
-        os: [macos-26, windows-latest]
+      matrix: { os: [macos-26, windows-latest], part: ["0 4", "4 8", "8 12"] }
     steps:
-      - name: Keep line endings as committed
-        if: runner.os == 'Windows'
-        run: git config --global core.autocrlf false
-
       - uses: actions/checkout@v4
-
-      - name: Rust ${{ env.RUST_TOOLCHAIN }}
-        shell: bash
-        run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
-          rustup default "$RUST_TOOLCHAIN"
-
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
-
-      - name: Build
-        run: cargo build --release --locked -p deskmage-cli
-
-      # A person agrees to these in System Settings. This Mac has nobody, and
-      # is thrown away afterwards: its image has the runner agreed to for
-      # Accessibility and Screen Recording, and this adds the other two.
       - name: Let the runner watch and post input events
         if: runner.os == 'macOS'
         run: |
-          csrutil status
           for service in kTCCServiceListenEvent kTCCServicePostEvent; do
             sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" "
               CREATE TEMP TABLE t AS SELECT * FROM access WHERE service = 'kTCCServiceAccessibility'
@@ -76,44 +22,22 @@ jobs:
               UPDATE t SET service = '$service';
               INSERT OR REPLACE INTO access SELECT * FROM t;"
           done
-          sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" \
-            "SELECT service, client, auth_value FROM access WHERE service LIKE '%Event'"
-
-      - name: What this machine has
-        shell: bash
-        run: target/release/deskmage doctor
-
-      - name: The model
+      - name: The public version
         shell: bash
         run: |
-          deskmage=target/release/deskmage
-          if ! "$deskmage" models pull --yes; then
-            # Its own file may not be out yet.
-            folder="$("$deskmage" models dir)/deskmage-e2b"
-            gh release download deskmage-e2b-1 --repo "$GITHUB_REPOSITORY" \
-              --pattern deskmage-e2b.gguf --dir "$folder" --clobber
-            "$deskmage" models pull --yes
+          set -eo pipefail
+          if [ "$RUNNER_OS" = Windows ]; then
+            curl -fsSLo d.zip https://github.com/SiluPanda/deskmage/releases/download/v0.3.3/deskmage-0.3.3-windows-x86_64.zip; python -m zipfile -e d.zip app
+            BIN="$(cygpath -w "$(find "$PWD/app" -name deskmage.exe | head -1)")"
+          else
+            curl -fsSL https://raw.githubusercontent.com/SiluPanda/deskmage/main/scripts/install.sh | sh; BIN="$HOME/.local/bin/deskmage"
           fi
-          "$deskmage" models verify
-          "$deskmage" doctor | sed -n '/^local models/,/^$/p'
-
-      - name: Real requests in real apps (macOS)
-        if: runner.os == 'macOS'
-        run: scripts/live-macos.sh live
-
-      - name: Real requests in real apps (Windows)
-        if: runner.os == 'Windows'
-        shell: powershell
-        run: scripts/live-windows.ps1 -Out live
-
-      - name: The results
-        if: always()
+          echo "BIN=$BIN" >> "$GITHUB_ENV"; "$BIN" --version; "$BIN" models pull --yes 2>&1 | tail -3
+      - name: The forms
         shell: bash
-        run: cat live/results.md >> "$GITHUB_STEP_SUMMARY" || true
-
+        run: |
+          set -o pipefail; cd osforms
+          SET=blind LIMIT=900 PYTHONIOENCODING=utf-8 PYTHONUTF8=1 "$(command -v python3 || command -v python)" osforms.py ${{ matrix.part }} 2>&1 | tee forms.txt
       - uses: actions/upload-artifact@v4
         if: always()
-        with:
-          name: live-${{ runner.os }}
-          path: live
-          if-no-files-found: ignore
+        with: { name: "forms-${{ matrix.os }}-${{ strategy.job-index }}", path: "osforms/out\nosforms/forms.txt" }
