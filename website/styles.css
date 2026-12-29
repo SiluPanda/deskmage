@@ -142,7 +142,9 @@ html:not(.js) :is(#theme-toggle, .maze-note, [data-copy]) { display: none; }
 .film figcaption p:first-child { margin-bottom: 12px; color: var(--ink); font: 400 1.55rem/1.2 var(--serif); letter-spacing: -.01em; }
 
 /* A Mac's screen, light or dark like the page */
-.shot img { width: 100%; height: auto; background: var(--sheet); outline: 1px solid var(--rule); }
+.shot img, .shot video { width: 100%; height: auto; background: var(--sheet); outline: 1px solid var(--rule); }
+.shot video { display: block; }
+.shot video:focus-visible { outline: 2px solid var(--ink); }
 .day { display: var(--day); }
 .night { display: var(--night); }
 .shot figcaption { margin-top: 12px; font-size: .94rem; color: var(--soft); }

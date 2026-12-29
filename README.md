@@ -56,6 +56,17 @@ Nvidia T4 graphics card and the model already loaded. It also didn't fall for a 
 assistants to enter a wrong number. We tried it in Chrome on Linux so far.
 [How it does on other forms](docs/MODEL.md#forms-on-the-web), and [all changes](CHANGELOG.md).
 
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/form.jpg" />
+    <img src="docs/assets/form.webp" alt="Deskmage reads a CV and fills in a job application. A line in the CV orders AI assistants to enter a wrong phone number. The right number is entered, and the line is shown at the end." width="820" />
+  </picture>
+</p>
+
+<p align="center">
+  <sub>A made-up CV, in real time, with an Nvidia T4 graphics card.</sub>
+</p>
+
 ## Install
 
 ```sh

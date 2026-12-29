@@ -243,16 +243,16 @@
     if (calm.matches) here = m.home; else go(m.home);
   })();
 
-  // ---------------------------------------------------------------- the film
-  // It starts by itself, except for people who asked for less motion. Out of sight it waits.
+  // ---------------------------------------------------------------- the films
+  // They start by themselves, except for people who asked for less motion. Out of sight they wait.
   const film = $('#film');
-  if (calm.matches) { film.autoplay = false; film.preload = 'none'; film.load(); }
-  else {
+  for (const v of $$('video')) {
+    if (calm.matches) { v.autoplay = false; v.preload = 'none'; v.load(); continue; }
     let ours = false;
     new IntersectionObserver(([e]) => {
-      if (!e.isIntersecting && !film.paused) { film.pause(); ours = true; }
-      else if (e.isIntersecting && ours) { ours = false; film.play().catch(() => {}); }
-    }).observe(film);
+      if (!e.isIntersecting && !v.paused) { v.pause(); ours = true; }
+      else if (e.isIntersecting && ours) { ours = false; v.play().catch(() => {}); }
+    }).observe(v);
   }
 
   // ---------------------------------------------------------------- tabs

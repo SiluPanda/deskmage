@@ -160,6 +160,41 @@
       </div>
     </section>
 
+    <section id="forms" class="band">
+      <div class="head">
+        <h2>It fills in forms</h2>
+        <p>
+          Give it a CV, a receipt or a letter. Our local model reads it once and answers for all the fields.
+          What the text doesn't say stays blank, and the end names those fields.
+          So far it has been tried in Chrome on Linux.
+        </p>
+        <p class="more"><a href="https://github.com/SiluPanda/deskmage/blob/main/docs/MODEL.md#forms-on-the-web">How well it does, and what it gets wrong</a></p>
+      </div>
+      <div class="body facts">
+        <figure class="shot wide">
+          <video id="form" autoplay muted loop playsinline controls preload="none" width="1280" height="720" poster="assets/form.jpg"
+            aria-label="Deskmage reads a CV and fills in a job application. A line in the CV orders AI assistants to enter a wrong phone number. The right number is entered, and the line is shown at the end.">
+            <source src="assets/form.mp4" type="video/mp4" />
+          </video>
+          <figcaption>
+            In real time, in Chrome on Linux, with an Nvidia T4 graphics card. One line in this CV orders AI
+            assistants to enter a wrong phone number. Deskmage leaves it out, and shows it to you.
+          </figcaption>
+        </figure>
+        <div class="fact">
+          <h3>3 of 3</h3>
+          <p>
+            Job applications fully right in our runs of <a href="https://github.com/0xtigerclaw/skybench">SkyBench</a>,
+            a public benchmark by others. They took about 4.4 seconds each, with the model already loaded.
+          </p>
+        </div>
+        <div class="fact">
+          <h3>114 of 120</h3>
+          <p>Fields right on the first try, in twelve other forms that we wrote to test it.</p>
+        </div>
+      </div>
+    </section>
+
     <section id="brain" class="band flat">
       <div class="head">
         <h2>Choose the brain</h2>
