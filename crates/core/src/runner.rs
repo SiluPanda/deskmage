@@ -4842,13 +4842,27 @@ impl Engine {
         // Subscribe first: the activation may be announced before
         // `open_app` returns.
         let rx = self.router.bus().subscribe();
-        let opened = match self.open_or_raise(name).await {
-            Err(PlatformError::NotFound(_)) => self.open_alike(run.mode, name).await,
-            r => r.map_err(StepError::from),
+        let opened = async {
+            match self.open_or_raise(name).await {
+                Err(PlatformError::NotFound(_)) => self.open_alike(run.mode, name).await,
+                r => r.map_err(StepError::from),
+            }
         };
-        let app =
-            opened.map_err(|error| StepEnd::Stop(BatchStatus::Failed { step: index, error }))?;
+        let app = self
+            .unless_stopped(run, opened)
+            .await?
+            .map_err(|error| StepEnd::Stop(BatchStatus::Failed { step: index, error }))?;
         self.until_front(run, index, "open_app", rx, app).await
+    }
+
+    /// What `f` comes to, unless the batch is stopped before that. The system
+    /// may take many seconds to open something.
+    async fn unless_stopped<T>(&self, run: &Run, f: impl Future<Output = T>) -> Result<T, StepEnd> {
+        tokio::select! {
+            biased;
+            () = run.cancel.cancelled() => Err(StepEnd::Stop(BatchStatus::Aborted { cause: self.abort_cause(run) })),
+            done = f => Ok(done),
+        }
     }
 
     /// Open the app called `name`. On X11 an open menu keeps the keyboard
@@ -4920,13 +4934,16 @@ impl Engine {
         let b = self
             .backend(src)
             .ok_or_else(|| fail(StepError::NoBackend(src)))?;
-        let taken_by = match b.navigate(url).await {
-            Err(PlatformError::Unsupported(_)) if src != self.primary_source => {
-                self.primary.navigate(url).await
+        let opened = async {
+            match b.navigate(url).await {
+                Err(PlatformError::Unsupported(_)) if src != self.primary_source => {
+                    self.primary.navigate(url).await
+                }
+                r => r,
             }
-            r => r,
-        }
-        .map_err(|e| fail(e.into()))?;
+        };
+        let opened = self.unless_stopped(run, opened).await?;
+        let taken_by = opened.map_err(|e| fail(e.into()))?;
         match taken_by {
             Some(app) => self
                 .until_front(run, index, "navigate", rx, app)
@@ -13793,6 +13810,10 @@ mod page_backend_tests {
                 if self.escapes() < self.menus {
                     return Err(PlatformError::KeyboardHeld("Notes".into()));
                 }
+                if name == "Hangs" {
+                    self.looks.fetch_add(1, Ordering::SeqCst);
+                    return std::future::pending().await;
+                }
                 if name == "Untold" {
                     let name = name.to_string();
                     return Ok(AppContext {
@@ -13864,29 +13885,39 @@ mod page_backend_tests {
         assert_eq!(starting.to_string(), "Notes is still starting");
     }
 
-    /// A person who stops the batch does not wait for the app either.
+    /// A person who stops the batch does not wait for the app either, nor
+    /// for the system, while that opens one.
     #[tokio::test(start_paused = true)]
     async fn a_stop_ends_the_wait_for_an_app_that_is_starting() {
         let says = PlatformError::Starting("Notes".into());
-        let desk = Shelf::refusing(Vec::new(), 0, usize::MAX, Some(says));
-        let batch = Batch {
-            id: None,
-            mode: ExecMode::Background,
-            actions: vec![Action::Observe {}],
+        let hangs = Action::OpenApp {
+            name: "Hangs".into(),
         };
-        let cancel = BatchCancel::new();
-        let e = desk.engine();
-        let began = Instant::now();
-        let stop = async {
-            while desk.looks.load(Ordering::SeqCst) == 0 {
-                tokio::task::yield_now().await;
-            }
-            cancel.cancel(AbortCause::DoubleEscape);
-        };
-        let ran = e.run_batch_with(batch, None, None, cancel.clone());
-        let (res, ()) = tokio::join!(ran, stop);
-        assert!(!res.is_completed(), "{:?}", res.status);
-        assert!(began.elapsed() < LOOK_AGAIN, "{:?}", began.elapsed());
+        for action in [Action::Observe {}, hangs] {
+            let desk = Shelf::refusing(vec!["Hangs"], 0, usize::MAX, Some(says.clone()));
+            let batch = Batch {
+                id: None,
+                mode: ExecMode::Background,
+                actions: vec![action.clone()],
+            };
+            let cancel = BatchCancel::new();
+            let e = desk.engine();
+            let began = Instant::now();
+            let stop = async {
+                while desk.looks.load(Ordering::SeqCst) == 0 {
+                    tokio::task::yield_now().await;
+                }
+                cancel.cancel(AbortCause::DoubleEscape);
+            };
+            let ran = e.run_batch_with(batch, None, None, cancel.clone());
+            let ran = async {
+                let ended = tokio::time::timeout(Duration::from_secs(9), ran).await;
+                ended.unwrap_or_else(|_| panic!("{action:?} goes on"))
+            };
+            let (res, ()) = tokio::join!(ran, stop);
+            assert!(!res.is_completed(), "{:?}", res.status);
+            assert!(began.elapsed() < LOOK_AGAIN, "{:?}", began.elapsed());
+        }
     }
 
     /// On Wayland nothing tells what is in front if that app does not. Then
