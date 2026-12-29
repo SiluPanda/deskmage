@@ -824,6 +824,94 @@ async fn an_editor_in_firefox_says_what_its_paragraphs_say_and_takes_only_keys()
     assert_eq!(d.log.iter().find(written), None);
 }
 
+/// In Chromium the words beside a link are elements of their own, too, for
+/// which there is no sign. So are bold ones, for which there is one.
+#[tokio::test]
+async fn an_editor_in_chromium_says_what_its_paragraphs_say() {
+    let desk = desktop();
+    let object = "\u{fffc}";
+    let text = |role, text: &str| Node::new(role, "").at(180, 400, 200, 24).text(text);
+    let field = |label: &str, own: &str| {
+        let node = Node::new(role::ENTRY, label).at(180, 400, 200, 24);
+        node.text(own).state(state::EDITABLE)
+    };
+    {
+        let mut d = desk.lock().unwrap();
+        let mut add = |n: u32, parent: u32, node: Node| d.add(APP, &p(n), &p(parent), node);
+        add(40, 2, field("Mail", &object.repeat(4)));
+        add(41, 40, text(role::PARAGRAPH, "Hi Dana,"));
+        add(51, 41, text(role::STATIC, "Hi Dana,"));
+        add(42, 40, text(role::PARAGRAPH, "\n"));
+        add(52, 42, text(role::STATIC, "\n"));
+        let read = "please read \u{fffc} and \u{fffc} soon:";
+        add(43, 40, text(role::PARAGRAPH, read));
+        add(53, 43, text(role::STATIC, "please read "));
+        add(54, 43, text(role::LINK, "the plan"));
+        add(55, 54, text(role::STATIC, "the plan"));
+        add(56, 43, text(role::STATIC, " and "));
+        add(57, 43, text(role::STATIC, "reply"));
+        add(58, 57, text(role::STATIC, "reply"));
+        add(59, 43, text(role::STATIC, " soon:"));
+        add(45, 40, text(role::LIST, &object.repeat(2)));
+        for (n, words) in [(46, "eggs"), (47, "milk")] {
+            add(n, 45, text(role::LIST_ITEM, &format!("• {words}")));
+            add(n + 20, n, text(role::STATIC, "• "));
+            add(n + 30, n, text(role::STATIC, words));
+        }
+        // Beside a line of its own the paragraphs are no lines apart.
+        add(80, 2, field("Chat", "See \u{fffc}"));
+        add(81, 80, text(role::STATIC, "See "));
+        add(82, 80, text(role::LINK, "this"));
+        add(83, 82, text(role::STATIC, "this"));
+    }
+    let (ax, _server) = backend(&desk, None);
+    let s = ax.snapshot(&visible()).await.unwrap().remove(0);
+    let mail = "Hi Dana,\n\nplease read the plan and reply soon:\n• eggs\n• milk";
+    for (label, value) in [("Mail", mail), ("Chat", "See this")] {
+        let e = find(&s, label);
+        assert_eq!(e.value.as_deref(), Some(value), "{label}");
+    }
+}
+
+/// Of an app that has stopped answering nobody asks for one paragraph after the
+/// other: each would take seconds. What is missing shows.
+#[tokio::test]
+async fn an_editor_that_stops_answering_is_asked_no_more() {
+    let desk = desktop();
+    let text = |role, text: &str| Node::new(role, "").at(180, 400, 200, 24).text(text);
+    {
+        let mut d = desk.lock().unwrap();
+        let own = "\u{fffc}".repeat(20);
+        let field = Node::new(role::ENTRY, "Mail").at(180, 400, 200, 24);
+        d.add(APP, &p(40), &p(2), field.text(&own).state(state::EDITABLE));
+        for n in 0..20 {
+            let day = text(role::PARAGRAPH, &format!("Day {n}."));
+            d.add(APP, &p(41 + n), &p(40), day);
+        }
+    }
+    let (ax, _server) = backend(&desk, None);
+    let s = ax.snapshot(&visible()).await.unwrap().remove(0);
+    let field = find(&s, "Mail");
+    assert!(
+        field
+            .value
+            .as_deref()
+            .unwrap()
+            .ends_with("Day 18.\nDay 19.")
+    );
+    for n in 3..20 {
+        let mut d = desk.lock().unwrap();
+        let day = d.nodes.get_mut(&(APP.into(), p(41 + n))).unwrap();
+        day.broken = true;
+    }
+    let live = ax.read_live(field.handle).await.unwrap();
+    let value = live.value.unwrap();
+    assert!(value.starts_with("Day 0.\nDay 1.\nDay 2.") && is_shortened(&value));
+    let d = desk.lock().unwrap();
+    let first = (String::from(APP), p(44));
+    assert!(!d.silent.is_empty() && d.silent.iter().all(|k| *k == first));
+}
+
 /// A time in a page of Firefox is a group with two or three numbers in it.
 /// Other groups with numbers are not.
 #[tokio::test]
@@ -2669,13 +2757,20 @@ fn open_list(d: &mut Desktop, k: f64) {
 
 /// A closed list in a page: Chrome gives a character for what is in it as its
 /// text, Firefox no text at all. One that a page made by itself has a text,
-/// GTK 3's boxes tell by themselves, and Qt's are called by it.
+/// GTK 3's boxes tell by themselves, and Qt's are called by it: what opens below
+/// that may have the choice from when it was last open.
 #[tokio::test]
 async fn a_closed_list_says_what_is_chosen_in_it() {
     let mut d = Desktop::new();
     browser(&mut d, 1.0, (0, 0), (1050, 880));
     let mut add = |n: u32, parent: u32, node: Node| d.add(BROWSER, &p(n), &p(parent), node);
-    let of = |n: i32, name: &str| Node::new(role::COMBO_BOX, name).at(60, 300 + n, 200, 9);
+    let of = |n: i32, name: &str| {
+        let mut list = Node::new(role::COMBO_BOX, name).at(60, 300 + n, 200, 9);
+        if !name.starts_with("Font") {
+            list.attributes.insert("tag".into(), "select".into());
+        }
+        list
+    };
     let object = "\u{fffc}";
     add(20, 4, of(20, "Education").text(object));
     add(30, 4, of(30, "Degree"));
@@ -2685,7 +2780,9 @@ async fn a_closed_list_says_what_is_chosen_in_it() {
     add(60, 4, of(60, "Plum tree").with(SELECTION));
     add(70, 4, of(70, "Plum"));
     add(80, 4, of(80, "City").text(""));
+    add(90, 4, of(90, "Font"));
     for (list, chosen) in [
+        (90, "Fig"),
         (20, "Pear"),
         (30, "Plum"),
         (40, ""),
@@ -2715,6 +2812,7 @@ async fn a_closed_list_says_what_is_chosen_in_it() {
         ("Plum tree", Some("Plum")),
         ("Plum", None),
         ("City", Some("")),
+        ("Font", None),
     ] {
         let e = find(s, label);
         assert_eq!(e.value.as_deref(), value, "{label}");

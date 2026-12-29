@@ -380,13 +380,29 @@ const WORDS_LENGTH: i32 = 2_000;
 /// The text of an object from `from` to `to`, or to its end where that comes
 /// first: asked for more than there is, Firefox answers with nothing.
 async fn text_in(conn: &Connection, bus: &str, path: &str, from: i32, to: i32) -> Option<String> {
-    let all = property::<i32>(conn, bus, path, TEXT, "CharacterCount").await;
-    let to = all.map_or(to, |all| to.min(all));
-    let text = call::<_, String>(conn, bus, path, TEXT, "GetText", &(from, to)).await;
-    text.ok()
+    ask_text(conn, bus, path, from, to).await.ok()
 }
 
-/// What stands in Firefox's text for each object that is in it: a link, a
+async fn ask_text(
+    conn: &Connection,
+    bus: &str,
+    path: &str,
+    from: i32,
+    to: i32,
+) -> PlatformResult<String> {
+    let to = match property::<i32>(conn, bus, path, TEXT, "CharacterCount").await {
+        Err(e) if is_late(&e) => return Err(e),
+        all => all.map_or(to, |all| to.min(all)),
+    };
+    call(conn, bus, path, TEXT, "GetText", &(from, to)).await
+}
+
+/// Has the app not answered? The next question would take as long.
+fn is_late(e: &PlatformError) -> bool {
+    matches!(e, PlatformError::Timeout(_))
+}
+
+/// What stands in a browser's text for each object that is in it: a link, a
 /// button, another paragraph.
 const OBJECT: char = '\u{fffc}';
 
@@ -628,6 +644,10 @@ async fn is_in_parts(conn: &Connection, obj: &ObjRef, info: &NodeInfo) -> bool {
             .is_ok_and(|n| n > 0)
 }
 
+async fn attributes(conn: &Connection, obj: &ObjRef) -> PlatformResult<HashMap<String, String>> {
+    call(conn, &obj.bus, &obj.path, ACCESSIBLE, "GetAttributes", &()).await
+}
+
 /// Is a field with these attributes a text box of the browser's own? Both
 /// browsers tell of what element it is.
 fn is_a_browsers_own(told: &HashMap<String, String>) -> bool {
@@ -641,7 +661,8 @@ const PARTS_DEPTH: usize = 6;
 
 /// `text`, which `obj` says of itself with a sign for each thing that is in
 /// it, with what these say: a link in its place, and a paragraph in lines of
-/// its own. No more than `left` of them are read, and the rest is a gap.
+/// its own. No more than `left` of them are read, and none once the app has
+/// stopped answering. The rest is a gap.
 fn with_parts<'a>(
     conn: &'a Connection,
     obj: &'a ObjRef,
@@ -653,26 +674,40 @@ fn with_parts<'a>(
         if !text.contains(OBJECT) || deep == PARTS_DEPTH {
             return text.replace(OBJECT, "");
         }
-        let held = children(conn, obj).await.unwrap_or_default();
-        let mut held = held.iter();
         let mut parts = text.split(OBJECT);
         let mut all = parts.next().unwrap_or_default().to_string();
+        let with_a_gap = |all: String| all + &" ".repeat(MAX_VALUE);
+        let held = match children(conn, obj).await {
+            Err(e) if is_late(&e) => {
+                *left = 0;
+                return with_a_gap(all);
+            }
+            held => held.unwrap_or_default(),
+        };
+        // In Firefox each of them has its sign. In Chromium the words beside
+        // them are there, too, and have none.
+        let has_words = held.len() > text.matches(OBJECT).count();
+        let mut held = held.iter();
         // What comes after a paragraph is in a new line.
         let mut ended = false;
         for part in parts {
-            if let Some(o) = held.next() {
-                if *left == 0 {
-                    all.push_str(&" ".repeat(MAX_VALUE));
-                    return all;
-                }
+            let mut next = None;
+            while next.is_none()
+                && let Some(o) = held.next()
+            {
+                let asked = match *left {
+                    0 => None,
+                    _ => part_of_text(conn, o, has_words).await.ok(),
+                };
+                let Some(found) = asked else {
+                    *left = 0;
+                    return with_a_gap(all);
+                };
                 *left -= 1;
-                let (b, p) = (o.bus.as_str(), o.path.as_str());
-                let (kind, own) = tokio::join!(
-                    call::<_, u32>(conn, b, p, ACCESSIBLE, "GetRole", &()),
-                    text_in(conn, b, p, 0, MAX_VALUE as i32),
-                );
-                let own = with_parts(conn, o, own.unwrap_or_default(), left, deep + 1).await;
-                let kind = kind.unwrap_or_default();
+                next = found.map(|(kind, own)| (o, kind, own));
+            }
+            if let Some((o, kind, own)) = next {
+                let own = with_parts(conn, o, own, left, deep + 1).await;
                 let in_line =
                     matches!(kind, role::LINK | role::STATIC) || roles::runs_in_text(kind);
                 if ended || !in_line && !all.is_empty() {
@@ -698,12 +733,43 @@ fn with_parts<'a>(
     })
 }
 
+/// The role and the text of `o`, for which there is a sign in the text around
+/// it. `None`: there is none, as it is a few of the `words` there. An error, if
+/// the app does not answer any more.
+async fn part_of_text(
+    conn: &Connection,
+    o: &ObjRef,
+    words: bool,
+) -> PlatformResult<Option<(u32, String)>> {
+    let (b, p) = (o.bus.as_str(), o.path.as_str());
+    let (kind, text) = tokio::join!(
+        call::<_, u32>(conn, b, p, ACCESSIBLE, "GetRole", &()),
+        ask_text(conn, b, p, 0, MAX_VALUE as i32),
+    );
+    // Whatever else it says, it has a sign.
+    let (kind, text) = match (kind, text) {
+        (Err(e), _) | (_, Err(e)) if is_late(&e) => return Err(e),
+        (kind, text) => (kind.unwrap_or_default(), text.unwrap_or_default()),
+    };
+    // (Bold words are static, too, and have the words in them.)
+    if words && kind == role::STATIC {
+        match property::<i32>(conn, b, p, ACCESSIBLE, "ChildCount").await {
+            Err(e) if is_late(&e) => return Err(e),
+            Ok(0) => return Ok(None),
+            _ => {}
+        }
+    }
+    Ok(Some((kind, text)))
+}
+
 /// The entry that is chosen in a list box. In the pages of Chromium and
 /// Firefox the box itself does not tell: what opens below it does, also while
-/// it is closed. `None`: it is what the box is called by, as in Qt.
+/// it is closed. `None`: it is what the box is called by, as in Qt, where that
+/// may have what was chosen when it was last open.
 async fn chosen_in(conn: &Connection, of: &ObjRef, info: &NodeInfo) -> Option<String> {
     let tells = match info.has(SELECTION) {
         true => of.clone(),
+        false if !attributes(conn, of).await.ok()?.contains_key("tag") => return None,
         false => children(conn, of).await.ok()?.into_iter().next()?,
     };
     let (b, p) = (tells.bus.as_str(), tells.path.as_str());
@@ -2326,16 +2392,7 @@ impl Inner {
             return walk_tree(conn, root.clone(), reach).await;
         }
         let news = open::Bell::of_app(conn, &root.bus).await;
-        let asked: PlatformResult<HashMap<String, String>> = call(
-            conn,
-            &root.bus,
-            &root.path,
-            ACCESSIBLE,
-            "GetAttributes",
-            &(),
-        )
-        .await;
-        if asked.is_err() {
+        if attributes(conn, root).await.is_err() {
             return walk_tree(conn, root.clone(), reach).await;
         }
         {
@@ -4119,9 +4176,7 @@ impl PlatformAccessibility for LinuxAccessibility {
             self.bus
                 .run(async move {
                     let conn = inner.conn().await?;
-                    let (b, p) = (obj.bus.as_str(), obj.path.as_str());
-                    let told = call(&conn, b, p, ACCESSIBLE, "GetAttributes", &()).await?;
-                    Ok(is_a_browsers_own(&told))
+                    Ok(is_a_browsers_own(&attributes(&conn, &obj).await?))
                 })
                 .await
         })

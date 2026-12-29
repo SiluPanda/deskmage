@@ -206,6 +206,8 @@ pub struct Desktop {
     pub log: Vec<String>,
     /// Objects whose text was read.
     pub texts_read: Vec<Key>,
+    /// Those that were asked, and did not answer.
+    pub silent: Vec<Key>,
     pub registered: Vec<String>,
     /// Bumped at each registration, for tests to wait on.
     pub registrations: tokio::sync::watch::Sender<usize>,
@@ -243,6 +245,7 @@ impl Desktop {
             next_drawn: VecDeque::new(),
             log: Vec::new(),
             texts_read: Vec::new(),
+            silent: Vec::new(),
             registered: Vec::new(),
             registrations: tokio::sync::watch::Sender::new(0),
         }
@@ -427,6 +430,7 @@ fn on<T>(
         .get(&k)
         .ok_or_else(|| fdo::Error::UnknownObject(format!("{} {}", k.0, k.1)))?;
     if node.broken {
+        d.silent.push(k.clone());
         return Err(no_reply(&k));
     }
     if !node.interfaces.contains(&iface) {
@@ -511,7 +515,10 @@ impl Accessible {
         on(&self.0, key(&h), ACCESSIBLE, |d, k| {
             d.asleep.retain(|b| *b != k.0);
             d.asked.push(k.0.clone());
-            Ok(HashMap::from([("explicit-name".into(), "true".into())]))
+            let mut told = HashMap::from([("explicit-name".into(), "true".into())]);
+            let tag = d.nodes[k].attributes.get_key_value("tag");
+            told.extend(tag.map(|(k, v)| (k.clone(), v.clone())));
+            Ok(told)
         })
     }
 
