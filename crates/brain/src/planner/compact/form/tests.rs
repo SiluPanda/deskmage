@@ -269,3 +269,30 @@ fn a_number_is_worked_out() {
         assert_eq!(of(no), None, "{no}");
     }
 }
+
+#[test]
+fn a_year_is_not_a_number_of_years() {
+    for name in ["Year", "Year you started your current job", "Birth year"] {
+        assert!(asks_for_a_year(name), "{name}");
+    }
+    for name in [
+        "Total years of full-time work",
+        "Years with us",
+        "Income per year",
+        "Kilometres a year",
+        "Number of trips in the year",
+        "Yearly fee",
+    ] {
+        assert!(!asks_for_a_year(name), "{name}");
+    }
+    // It has to be in the text, as a word of its own.
+    let of = |said: &str| {
+        wanted(
+            &Field::new(0, "Year", Takes::Year),
+            said,
+            "since 2021, no. 20199",
+        )
+    };
+    assert_eq!(of("2021"), Some("2021".into()));
+    assert_eq!(of("2019"), None);
+}

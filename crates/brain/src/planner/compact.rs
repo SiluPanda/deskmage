@@ -62,9 +62,10 @@ mod form;
 mod gone;
 mod month;
 mod plain;
+mod stretches;
 mod swap;
 mod text;
-use filling::{Filling, Next};
+use filling::{Filling, Next, Question};
 use month::{Instead, Paging};
 use plain::Change;
 use text::Reading;
@@ -1457,57 +1458,68 @@ impl CompactPlanner {
         filling.as_mut()?.next(view)
     }
 
-    /// Asks `question` and makes steps of the answer, line by line.
+    /// Asks `questions` one after the other and makes steps of the answers,
+    /// line by line.
     async fn fill_in(
         &self,
         view: &TaskView,
-        question: String,
-        grammar: String,
+        questions: Vec<Question>,
     ) -> Result<PlanReply, PlannerError> {
         let started = Instant::now();
-        let ask = PlanRequest {
-            system: form::SYSTEM.into(),
-            turns: vec![Turn::user(question)],
+        let ask = |q: Question| PlanRequest {
+            system: q.system.into(),
+            turns: q.turns,
             max_tokens: MAX_REPLY_TOKENS,
             task: None,
-            grammar: Some(grammar),
+            grammar: Some(q.grammar),
         };
-        let PlanReply {
-            mut text,
-            outcome,
-            guard,
-        } = self.inner.plan(&ask).await?;
-        let model = self.inner.model().to_string();
+        let mut questions = questions.into_iter().map(ask);
+        let Some(first) = questions.next() else {
+            return Err(PlannerError::Config("a form without a question".into()));
+        };
+        let first = self.inner.plan(&first).await?;
+        let rest: Vec<PlanRequest> = questions.collect();
+        let (inner, model) = (self.inner.clone(), self.inner.model().to_string());
         let (filling, screen) = (self.filling.clone(), view.screen.clone());
-        let steps = move |line: &str| {
+        let steps = move |of: usize, line: &str| {
             let mut filling = lock(&filling);
             let to = filling.as_mut().zip(screen.as_deref());
-            to.map_or(String::new(), |(f, s)| f.line(s, line))
+            to.map_or(String::new(), |(f, s)| f.line(s, of, line))
         };
         Ok(spawn_reply(
             started,
             http::Redact::default(),
             move |mut sink| async move {
-                let mut line = String::new();
-                while let Some(chunk) = text.recv().await {
-                    line.push_str(&chunk);
-                    while let Some(end) = line.find('\n') {
-                        let whole: String = line.drain(..=end).collect();
-                        if !sink.push(&steps(&whole)).await {
-                            let none = Usage::default();
-                            return Ok(sink.outcome(StopReason::Abandoned, none, model, None));
+                let (mut reply, mut used) = (first, Usage::default());
+                for of in 0..=rest.len() {
+                    if let Some(next) = of.checked_sub(1).and_then(|n| rest.get(n)) {
+                        reply = inner.plan(next).await?;
+                    }
+                    let mut line = String::new();
+                    while let Some(chunk) = reply.text.recv().await {
+                        line.push_str(&chunk);
+                        while let Some(end) = line.find('\n') {
+                            let whole: String = line.drain(..=end).collect();
+                            if !sink.push(&steps(of, &whole)).await {
+                                return Ok(sink.outcome(StopReason::Abandoned, used, model, None));
+                            }
                         }
                     }
+                    let said = (&mut reply.outcome).await.unwrap_or_else(|_| {
+                        Err(PlannerError::Stream("the reply task ended".into()))
+                    })?;
+                    used = Usage {
+                        input_tokens: used.input_tokens + said.usage.input_tokens,
+                        output_tokens: used.output_tokens + said.usage.output_tokens,
+                        cached_tokens: used.cached_tokens + said.usage.cached_tokens,
+                        total_tokens: used.total_tokens + said.usage.total_tokens,
+                    };
+                    // A line that broke off is no answer.
+                    if said.stop == StopReason::Done && !sink.push(&steps(of, &line)).await {
+                        return Ok(sink.outcome(StopReason::Abandoned, used, model, None));
+                    }
                 }
-                let said = outcome
-                    .await
-                    .unwrap_or_else(|_| Err(PlannerError::Stream("the reply task ended".into())))?;
-                drop(guard);
-                // A line that broke off is no answer.
-                if said.stop == StopReason::Done && !sink.push(&steps(&line)).await {
-                    return Ok(sink.outcome(StopReason::Abandoned, said.usage, model, None));
-                }
-                Ok(sink.outcome(StopReason::Done, said.usage, said.model, None))
+                Ok(sink.outcome(StopReason::Done, used, model, None))
             },
         ))
     }
@@ -1667,9 +1679,7 @@ impl Planner for CompactPlanner {
             let model = self.inner.model().to_string();
             let asked = view.request.clone();
             let filled = match self.fill(view) {
-                Some(Next::Ask { question, grammar }) => {
-                    return self.fill_in(view, question, grammar).await;
-                }
+                Some(Next::Ask(questions)) => return self.fill_in(view, questions).await,
                 Some(Next::Say(steps)) => Some(steps),
                 None => None,
             };

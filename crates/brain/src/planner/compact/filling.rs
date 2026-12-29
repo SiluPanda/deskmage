@@ -21,7 +21,9 @@ use deskmage_core::runner::StepError;
 use deskmage_core::snapshot::{Element, Role, Snapshot};
 
 use super::form::{self, Field, Takes};
-use super::{Did, TaskView, json, named, open_dialog, scroll, upward, windows};
+use super::stretches::Stretches;
+use super::{Did, TaskView, Turn, json, named, open_dialog, scroll, upward, windows};
+use crate::task::days::Day;
 
 /// Fewer fields are no form: a page to sign in, or one to search.
 const FIELDS: usize = 3;
@@ -246,12 +248,21 @@ enum Known {
 }
 
 /// What comes next.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Next {
     /// These lines, as if a model had said them.
     Say(String),
-    /// Ask this. Each line of the answer goes to [`Filling::line`].
-    Ask { question: String, grammar: String },
+    /// Ask these, one after the other. Each line of an answer goes to
+    /// [`Filling::line`].
+    Ask(Vec<Question>),
+}
+
+/// A question to the model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Question {
+    pub system: &'static str,
+    pub turns: Vec<Turn>,
+    pub grammar: String,
 }
 
 /// A form being filled in.
@@ -261,8 +272,12 @@ pub struct Filling {
     text: Option<Arc<str>>,
     /// The name of each question, and its key.
     known: Vec<(String, String, Known)>,
+    /// The headings around the text: none is about what is below another.
+    headings: Vec<String>,
     /// The fields that the model was asked about, in the order of the lines.
     asked: Vec<Field>,
+    /// Those that ask how long something took, a question for each.
+    how_long: Vec<(Field, Stretches)>,
     /// The steps since the last look, and which question each is for.
     sent: Vec<(Action, String)>,
     /// The text was opened a moment ago, and this leads back.
@@ -286,7 +301,9 @@ impl Filling {
             text: wish.text.as_deref().map(Arc::from),
             wish,
             known: Vec::new(),
+            headings: Vec::new(),
             asked: Vec::new(),
+            how_long: Vec::new(),
             sent: Vec::new(),
             opened: false,
             back: None,
@@ -387,8 +404,21 @@ impl Filling {
         out
     }
 
-    /// A line of the model's answer, as the steps that it comes to.
-    pub fn line(&mut self, screen: &Snapshot, line: &str) -> String {
+    /// A line of the model's answer to question `of`, as the steps that it
+    /// comes to.
+    pub fn line(&mut self, screen: &Snapshot, of: usize, line: &str) -> String {
+        let first = usize::from(!self.asked.is_empty());
+        if let Some(n) = of.checked_sub(first) {
+            let Some((f, stretches)) = self.how_long.get_mut(n) else {
+                return String::new();
+            };
+            let Some(long) = stretches.line(line) else {
+                return String::new();
+            };
+            let f = f.clone();
+            self.learn(&f, long.map_or(Known::Unsaid, |v| Known::Write(v, 0)));
+            return self.write(&screen.elements, &f);
+        }
         let Some((n, said)) = form::answer(line) else {
             return String::new();
         };
@@ -491,6 +521,9 @@ impl Filling {
             return Some(Next::Say(steps));
         }
         self.asked.clear();
+        self.how_long.clear();
+        let text = self.text.clone().unwrap_or_default();
+        let today = view.today.as_deref().and_then(Day::read);
         for f in &fields {
             let mut f = f.clone();
             match self.about(&key(&f)) {
@@ -498,16 +531,28 @@ impl Filling {
                 Some(Known::Choices(c)) => f.takes = Takes::One(c.clone()),
                 _ => continue,
             }
-            self.asked.push(f);
+            match Stretches::of(&f, &text, &self.headings, today) {
+                Some(s) => self.how_long.push((f, s)),
+                None => self.asked.push(f),
+            }
         }
+        let mut questions = Vec::new();
         if !self.asked.is_empty() {
-            self.scrolls = 0;
-            let text = self.text.clone().unwrap_or_default();
             let asked: Vec<&Field> = self.asked.iter().collect();
-            return Some(Next::Ask {
-                question: form::question(&text, &asked),
+            questions.push(Question {
+                system: form::SYSTEM,
+                turns: vec![Turn::user(form::question(&text, &asked))],
                 grammar: form::grammar(&asked),
             });
+        }
+        questions.extend(self.how_long.iter().map(|(f, s)| Question {
+            system: Stretches::SYSTEM,
+            turns: s.turns(f),
+            grammar: s.grammar(),
+        }));
+        if !questions.is_empty() {
+            self.scrolls = 0;
+            return Some(Next::Ask(questions));
         }
         Some(self.further(view, elements, &fields))
     }
@@ -572,6 +617,10 @@ impl Filling {
         }
         if text.chars().count() >= SAYS_LITTLE {
             self.text = Some(super::cut(text, MAX_TEXT).into());
+            let screen = view.screen.as_deref();
+            let all = screen.map_or(&[][..], |s| &s.elements);
+            let headings = all.iter().filter(|e| e.role == Role::Heading);
+            self.headings = headings.map(|e| label_key(&e.label)).collect();
         }
     }
 

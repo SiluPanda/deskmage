@@ -27,6 +27,8 @@ const MAX_HINT: usize = 300;
 pub enum Takes {
     Text,
     Number,
+    /// Which year, and not how many.
+    Year,
     /// As in 2027-01-31, 2027-01, 14:30, and the first and the last together.
     Day,
     Month,
@@ -148,6 +150,17 @@ fn asks_for_a_number(name: &str) -> bool {
     ];
     let words = format!(" {} ", label_key(name));
     ASKS.iter().any(|a| words.contains(&format!(" {a} ")))
+}
+
+/// Is that a name for a year, as in "Year of birth"? One for "Income per year"
+/// or "Kilometres a year" is not.
+fn asks_for_a_year(name: &str) -> bool {
+    let key = label_key(name);
+    let words: Vec<&str> = key.split(' ').collect();
+    let of_each = ["per", "a", "each", "every", "this", "last", "next"];
+    let year = |i: usize| words[i] == "year" && (i == 0 || !of_each.contains(&words[i - 1]));
+    let counts = ["how", "number", "total", "years", "amount"];
+    (0..words.len()).any(year) && !words.iter().any(|w| counts.contains(w))
 }
 
 /// What stands in a form, in the order of reading.
@@ -449,7 +462,9 @@ pub fn read(elements: &[Element], root: usize) -> Vec<Field> {
             reader.explain(last, &before, Some(next));
         }
         own.iter().for_each(|(_, t)| f.say(t));
-        if f.takes == Takes::Text && asks_for_a_number(&f.name) {
+        if matches!(f.takes, Takes::Text | Takes::Number) && asks_for_a_year(&f.name) {
+            f.takes = Takes::Year;
+        } else if f.takes == Takes::Text && asks_for_a_number(&f.name) {
             f.takes = Takes::Number;
         }
         fields.push(f);
@@ -479,6 +494,7 @@ impl Field {
         let takes = match &self.takes {
             Takes::Text | Takes::Entry | Takes::Secret => return line,
             Takes::Number => "a number".into(),
+            Takes::Year => "which year, YYYY".into(),
             Takes::Day => "YYYY-MM-DD".into(),
             Takes::Month => "YYYY-MM".into(),
             Takes::Time => "HH:MM".into(),
@@ -500,6 +516,7 @@ impl Field {
         match &self.takes {
             Takes::Text | Takes::Entry | Takes::Secret => "line".into(),
             Takes::Number => "sum".into(),
+            Takes::Year => "year".into(),
             Takes::Day => "day".into(),
             Takes::Month => "month".into(),
             Takes::Time => "time".into(),
@@ -519,6 +536,7 @@ line ::= [^\n]{1,300}
 n ::= [0-9]{1,9} ("." [0-9]{1,2})?
 term ::= n | "(" n " " [-+*] " " n ")"
 sum ::= term (" " [-+*] " " term){0,6} | "-"
+year ::= [0-9]{4} | "-"
 date ::= [0-9]{4} "-" [0-9]{2} "-" [0-9]{2}
 clock ::= [0-9]{2} ":" [0-9]{2}
 day ::= date | "-"
@@ -558,7 +576,7 @@ pub fn answer(line: &str) -> Option<(usize, Option<&str>)> {
 pub fn wanted(field: &Field, said: &str, text: &str) -> Option<String> {
     match field.takes {
         Takes::Number => worked_out(said),
-        Takes::Text => {
+        Takes::Text | Takes::Year => {
             let said = one_line(said, usize::MAX);
             let key = label_key(&said);
             let known = format!(" {} ", label_key(text)).contains(&format!(" {key} "));

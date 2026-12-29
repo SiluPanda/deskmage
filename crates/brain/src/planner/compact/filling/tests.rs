@@ -60,6 +60,17 @@ fn page(title: &str, lines: &str) -> Arc<Snapshot> {
 const CV: &str = "Dana Whitfield\nPortland · dana@example.com · 555 0100\nWork\n\
                   Nurse at Fernway Clinic, 2019 to now\nLanguages: English, Spanish";
 
+/// What a question says in the end.
+fn said(q: &Question) -> String {
+    match q.turns.last() {
+        Some(Turn::User(parts)) => match &parts[..] {
+            [crate::planner::Part::Text(t)] => t.clone(),
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    }
+}
+
 /// A task as it goes on: what is on the screen, and what was done.
 struct Play {
     filling: Filling,
@@ -96,8 +107,10 @@ impl Play {
     /// The question that `screen` leads to: its fields, a line for each.
     fn question(&mut self, screen: &Arc<Snapshot>) -> Vec<String> {
         match self.at(screen, None) {
-            Some(Next::Ask { question, grammar }) => {
+            Some(Next::Ask(questions)) => {
+                let grammar = &questions[0].grammar;
                 assert!(grammar.starts_with("root ::= \"1: \" "), "{grammar}");
+                let question = said(&questions[0]);
                 let (text, fields) = question.split_once("\n\nFields:\n").unwrap();
                 assert!(text.starts_with("Text:\n"), "{question}");
                 fields.lines().map(str::to_string).collect()
@@ -110,7 +123,7 @@ impl Play {
     fn answer(&mut self, answer: &str, fails: impl Fn(&str) -> Option<StepError>) -> Vec<String> {
         let screen = self.view.screen.clone().unwrap();
         let lines = answer.lines();
-        let steps: String = lines.map(|l| self.filling.line(&screen, l)).collect();
+        let steps: String = lines.map(|l| self.filling.line(&screen, 0, l)).collect();
         self.run(&steps, fails)
     }
 
@@ -391,4 +404,65 @@ async fn the_model_is_asked_once_for_all_fields_in_view() {
     // The next task of the same words starts anew.
     let (steps, ..) = plans(&top, None, vec![]).await;
     assert!(steps.contains("CV"), "{steps}");
+}
+
+/// How long something took is a question of its own, and the answer a sum
+/// that no model has to do.
+#[test]
+fn years_are_added_up_from_the_text() {
+    let mut play = Play::new("fill in the application from my CV and save it");
+    let form = page(
+        "Job Desk",
+        r#"
+        tab "CV"
+        tab "Application" !
+        static_text "Name"
+        text_field "Name"
+        static_text "Year you started your current job"
+        text_field "Year you started your current job"
+        static_text "Years of paid work"
+        static_text "Up to March 2027. Leave out volunteering."
+        text_field "Years of paid work"
+        button "Save draft"
+"#,
+    );
+    let cv = page(
+        "Job Desk",
+        r#"
+        tab "CV" !
+        tab "Application"
+        heading "Dana Whitfield"
+        heading "Work"
+        heading "Languages"
+"#,
+    );
+    let text = "Dana Whitfield\nWork\nNurse\nMarch 2019 to present\nFernway Clinic\nPaid\n\
+                Helper\nMarch 2015 to March 2019\nRed Cross\nVolunteer\n\
+                Nurse\nMarch 2011 to March 2015\nSt. Anne\nPaid\nLanguages\nEnglish";
+    assert_eq!(play.steps(&form, Some("Job Desk")), ["press CV"]);
+    assert_eq!(play.steps(&cv, Some(text)), ["press Application"]);
+    let Some(Next::Ask(questions)) = play.at(&form, None) else {
+        panic!("no question")
+    };
+    let [all, long] = &questions[..] else {
+        panic!("{questions:?}")
+    };
+    assert!(
+        said(all).ends_with("1. Name\n2. Year you started your current job: which year, YYYY"),
+        "{}",
+        said(all)
+    );
+    let want = "Parts:\n\
+                1. Nurse, Fernway Clinic, Paid (March 2019 to present)\n\
+                2. Helper, Red Cross, Volunteer (March 2015 to March 2019)\n\
+                3. Nurse, St. Anne, Paid (March 2011 to March 2015)\n\n\
+                Field: Years of paid work (Up to March 2027. Leave out volunteering.)";
+    assert_eq!(said(long), want);
+    let done = play.answer("1: Dana Whitfield\n2: 2019", |_| None);
+    let year = "Year you started your current job = 2019";
+    assert_eq!(done, ["Name = Dana Whitfield", year]);
+    let mut line = |l: &str| play.filling.line(&form, 1, l);
+    assert_eq!((line("1: Yes"), line("2: No")), Default::default());
+    let steps = line("3: Yes");
+    assert!(steps.contains("\"12\""), "{steps}");
 }
