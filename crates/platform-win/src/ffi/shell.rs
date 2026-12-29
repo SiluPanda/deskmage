@@ -211,11 +211,19 @@ fn launch_app(name: &str) -> PlatformResult<AppContext> {
         }
     };
     let window = front_window(FRONT_MS, comes)
-        .or_else(|| system::window_where(is_there).inspect(|w| _ = system::bring_to_front(*w)))
+        .or_else(|| brought(is_there))
         .or_else(|| front_window(SETTLE_MS, comes))
         .ok_or_else(no_window)?;
     let pid = system::window_pid(window).ok_or_else(no_window)?;
     Ok(system::app_context(pid, system::title(window)))
+}
+
+/// The topmost window that `is` true of, brought to the front. Whoever waits
+/// for the app sees whether it has come.
+fn brought(is: impl Fn(HWND) -> bool) -> Option<HWND> {
+    let window = system::window_where(is)?;
+    system::bring_to_front(window);
+    Some(window)
 }
 
 /// Is it the taskbar, or the like? None of these is an app that was opened.
@@ -231,9 +239,9 @@ fn is_new(window: HWND, before: HWND) -> bool {
 
 /// The window of the app from the Store with this `id`, once it is in front:
 /// the shell says nothing of the process it starts. An app that had the window
-/// in front `before` may bring another one, or keep that. A web page that is
-/// an app of its own has a browser's window: after [`FRONT_MS`], any new one is
-/// taken for the app's.
+/// in front `before` may bring another one, or keep that. Windows may leave it
+/// behind the others. A web page that is an app of its own has a browser's
+/// window: after [`FRONT_MS`], any new one is taken for the app's.
 fn store_window(id: &str, before: HWND) -> Option<HWND> {
     let its = |w: HWND| {
         let app = system::app_of(w).and_then(system::app_id);
@@ -242,7 +250,7 @@ fn store_window(id: &str, before: HWND) -> Option<HWND> {
     let had_it = its(before);
     front_window(FRONT_MS, |w| w != before && its(w)).or_else(|| match had_it {
         true => front_window(0, |w| w == before || is_new(w, before)),
-        false => front_window(SETTLE_MS, |w| is_new(w, before)),
+        false => brought(its).or_else(|| front_window(SETTLE_MS, |w| is_new(w, before))),
     })
 }
 
