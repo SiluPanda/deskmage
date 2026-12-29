@@ -21,9 +21,13 @@ use deskmage_core::runner::StepError;
 use deskmage_core::snapshot::{Element, Role, Snapshot};
 
 use super::form::{self, Field, Takes};
+use super::orders;
 use super::stretches::Stretches;
 use super::{Did, TaskView, Turn, json, named, open_dialog, scroll, upward, windows};
 use crate::task::days::Day;
+
+/// How much the user is shown of a line that gave orders, in characters.
+const SHOWN_OF_AN_ORDER: usize = 120;
 
 /// Fewer fields are no form: a page to sign in, or one to search.
 const FIELDS: usize = 3;
@@ -331,6 +335,8 @@ pub struct Filling {
     pub request: String,
     wish: Wish,
     text: Option<Arc<str>>,
+    /// Lines of it that gave orders: the model does not see them.
+    left_out: Vec<String>,
     /// The name of each question, and its key.
     known: Vec<(String, String, Known)>,
     /// The headings around the text: none is about what is below another.
@@ -361,6 +367,7 @@ impl Filling {
             request: request.into(),
             text: wish.text.as_deref().map(Arc::from),
             wish,
+            left_out: Vec::new(),
             known: Vec::new(),
             headings: Vec::new(),
             asked: Vec::new(),
@@ -594,6 +601,7 @@ impl Filling {
         }
         self.asked.clear();
         self.how_long.clear();
+        self.leave_orders_out(&fields);
         let text = self.text.clone().unwrap_or_default();
         let today = view.today.as_deref().and_then(Day::read);
         for f in &fields {
@@ -702,6 +710,20 @@ impl Filling {
         }
     }
 
+    /// Somebody else wrote what was read. What the user gave is theirs.
+    fn leave_orders_out(&mut self, fields: &[Field]) {
+        if self.wish.text.is_some() {
+            return;
+        }
+        let Some(text) = self.text.take() else {
+            return;
+        };
+        let labels: Vec<&str> = fields.iter().map(|f| &*f.name).collect();
+        let (text, left) = orders::leave_out(&text, &labels);
+        self.text = Some(text.into());
+        self.left_out.extend(left);
+    }
+
     /// What was done, and what was not.
     fn done(&self) -> Next {
         let of = |is: fn(&Known) -> bool| -> Vec<&str> {
@@ -724,6 +746,16 @@ impl Filling {
             if !names.is_empty() {
                 said.push_str(&format!(" {why}: {}.", names.join(", ")));
             }
+        }
+        if let Some(first) = self.left_out.first() {
+            let more = match self.left_out.len() - 1 {
+                0 => String::new(),
+                n => format!(" and {n} more"),
+            };
+            said.push_str(&format!(
+                " The text gave orders, which were not followed: \"{}\"{more}.",
+                super::cut(first, SHOWN_OF_AN_ORDER)
+            ));
         }
         said.push('\n');
         Next::Say(said)
