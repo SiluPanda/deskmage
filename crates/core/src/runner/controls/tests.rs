@@ -36,6 +36,9 @@ struct Ways {
     deaf: bool,
     /// They are of a date, or of a time.
     parts: Parts,
+    /// Something comes after the last of them, and the page hears of it only
+    /// once that has lost the focus.
+    ends: bool,
     /// So far one arrow key moves the slider.
     step: f64,
     /// The slider tells "50 of 100".
@@ -109,6 +112,7 @@ const MAC: Ways = Ways {
     goes_on: true,
     deaf: false,
     parts: DAY,
+    ends: false,
     step: 1.0,
     in_words: false,
     beside: false,
@@ -167,6 +171,8 @@ const TIME: Parts = [
     (9, "AM/PM Start", 1),
 ];
 const SAFARIS: Parts = [(7, "hour", 2), (8, "minutes", 2), (9, "", 1)];
+/// "2027. 01. 18.", in Firefox.
+const KOREAN_DAY: Parts = [(7, "년", 4), (8, "월", 2), (9, "일", 2)];
 /// In Korean the half of the day comes first. In Chrome, Safari, Firefox, and
 /// Chrome on Windows:
 const KOREAN: [Parts; 4] = [
@@ -207,6 +213,8 @@ struct State {
     yes: bool,
     no: bool,
     parts: [String; 3],
+    /// What the page has heard of them.
+    date: String,
     name: String,
     hours: String,
     volume: f64,
@@ -234,6 +242,12 @@ struct State {
 }
 
 impl State {
+    fn tell_date(&mut self) {
+        if self.parts.iter().all(|p| !p.is_empty()) {
+            self.date = self.parts.join("/");
+        }
+    }
+
     /// What was to come by now is there.
     fn settle(&mut self) {
         if let Some((_, text)) = self.soon.take_if(|(at, _)| *at <= Instant::now()) {
@@ -269,6 +283,7 @@ impl Page {
                 yes: true,
                 no: false,
                 parts: Default::default(),
+                date: String::new(),
                 name: String::new(),
                 hours: String::new(),
                 volume: 50.0,
@@ -441,6 +456,7 @@ impl Page {
     fn focus_on(&self, h: u64) {
         let mut s = self.state.lock().unwrap();
         if s.focus != h {
+            s.tell_date();
             s.focus = h;
             s.typed.clear();
         }
@@ -672,8 +688,11 @@ impl PlatformInput for Page {
                 }
             }
             if self.its.goes_on && s.typed.len() == long && i + 1 < parts.len() {
+                s.tell_date();
                 s.focus = parts[i + 1].0;
                 s.typed.clear();
+            } else if s.typed.len() == long && !self.its.ends {
+                s.tell_date();
             }
         }
         drop(s);
@@ -952,6 +971,41 @@ async fn a_date_is_typed_part_by_part() {
     let (_, e) = Page::new(Ways { deaf: true, ..MAC });
     let lost = error(&set(&e, Auto, "Start", "2027-01-18").await);
     assert!(lost.contains("shows something else"), "{lost}");
+}
+
+/// Firefox may tell a page of a date only once its last part has lost the
+/// focus. Whoever goes on from there has it where they left it.
+#[tokio::test(start_paused = true)]
+async fn a_page_hears_of_a_date_though_something_comes_after_it() {
+    use ExecMode::{Auto, Background, Drive};
+    for (focuses, chat, mode) in [
+        (true, true, Auto),
+        (true, true, Background),
+        (true, true, Drive),
+        (false, true, Auto),
+        // In no page, it has the focus as it is.
+        (true, false, Auto),
+    ] {
+        let (page, e) = Page::new(Ways {
+            parts: KOREAN_DAY,
+            ends: true,
+            focuses,
+            chat,
+            ..MAC
+        });
+        for (name, value, hears) in [
+            ("Start", "2027-01-18", "2027/01/18"),
+            ("Start", "2026-12-05", "2026/12/05"),
+            ("일", "31", "2026/12/31"),
+            ("월", "10", "2026/10/31"),
+        ] {
+            let done = set(&e, mode, name, value).await;
+            assert_eq!(done, BatchStatus::Completed, "{value} {mode:?}");
+            let s = page.state.lock().unwrap();
+            assert_eq!(s.date == hears, chat || name == "월", "{value} {mode:?}");
+            assert_eq!(s.focus, 9, "{value} {mode:?}");
+        }
+    }
 }
 
 /// Where the clock has twelve hours, a time has a field with AM and PM. Safari

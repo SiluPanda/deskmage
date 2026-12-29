@@ -332,12 +332,21 @@ enum Part {
 impl Part {
     /// Browsers call these fields so. Some add the name of the whole.
     fn called(label: &str) -> Option<Part> {
+        let ends = |rest: &str| !rest.starts_with(char::is_alphanumeric);
+        Self::named(label, ends)
+    }
+
+    /// Is it called so, and the name of the whole is not added? Then it is
+    /// Firefox, or Safari.
+    fn is_all_of(label: &str) -> bool {
+        Self::named(label, str::is_empty).is_some()
+    }
+
+    /// The part whose name `label` begins with, if the `rest` is right.
+    fn named(label: &str, rest: impl Fn(&str) -> bool) -> Option<Part> {
         let label = label.trim_start_matches(|c: char| !c.is_alphanumeric());
         let label = label.to_lowercase();
-        let is = |name: &str| {
-            let rest = label.strip_prefix(name);
-            rest.is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
-        };
+        let is = |name: &str| label.strip_prefix(name).is_some_and(&rest);
         let mut all = names::NAMES.iter();
         all.find(|(_, names)| names.split('|').any(is))
             .map(|(part, _)| *part)
@@ -716,9 +725,17 @@ impl Engine {
                         parts.iter().map(|(_, h)| *h).zip(typed).collect()
                     }
                 };
+                let last = typed.last().map(|(part, _)| *part);
                 for (part, typed) in typed {
                     let part = (t.source, part);
                     self.write_part(run, index, part, &typed, app, judged)
+                        .await?;
+                }
+                let mut others = parts.iter().map(|(_, part)| *part);
+                if let Some(last) = last
+                    && let Some(other) = others.find(|part| *part != last)
+                {
+                    self.leave_part(run, index, t.source, last, other, judged)
                         .await?;
                 }
                 Ok(Set::Done(None))
@@ -1407,6 +1424,34 @@ impl Engine {
                 Ok(())
             }
         }
+    }
+
+    /// Firefox tells its page of a date once the `last` part of it is full. If
+    /// something comes after that, as the full stop in Korean ("2027. 01. 18."),
+    /// most of its versions wait until it has lost the focus.
+    async fn leave_part(
+        &self,
+        run: &mut Run,
+        index: usize,
+        source: ElementSource,
+        last: NativeHandle,
+        other: NativeHandle,
+        judged: &mut Judged<'_>,
+    ) -> Result<(), StepEnd> {
+        let Some(backend) = self.backend(source) else {
+            return Ok(());
+        };
+        let waits = |l: &LiveElement| {
+            let safari = l.app.bundle_id.as_deref() == Some("com.apple.Safari");
+            l.focused && l.app.url.is_some() && !safari && Part::is_all_of(&l.label)
+        };
+        let at = backend.read_live(last).await.ok().filter(waits);
+        let to = backend.read_live(other).await.ok();
+        for l in at.clone().and(to).into_iter().chain(at) {
+            self.focus_part(run, index, &found(source, l), judged)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Put the focus in the field of a part. A click there does no more.
