@@ -27,6 +27,9 @@ struct Ways {
     entries: Role3,
     /// The key to close it does nothing to it.
     stubborn: bool,
+    /// Something else comes when it is opened, and stays: a hint, or the rows
+    /// of a table.
+    brings: Option<Role3>,
     /// A box that is pressed stays as it was.
     stuck: bool,
     /// The parts of a date take the focus. Else only a click does it.
@@ -35,6 +38,10 @@ struct Ways {
     goes_on: bool,
     /// Keys do nothing in them.
     deaf: bool,
+    /// They tell nothing as long as they are empty, as in Firefox on Windows.
+    blank: bool,
+    /// The page empties the first of them again once all are there.
+    undoes: bool,
     /// They are of a date, or of a time.
     parts: Parts,
     /// Something comes after the last of them, and the page hears of it only
@@ -69,6 +76,8 @@ struct Ways {
     draws: Duration,
     /// Or each letter of it gets a line of its own.
     tears: bool,
+    /// It is a text box of the browser's own.
+    plain: bool,
     /// How long it takes to learn that all is selected. What is to be deleted
     /// before that stays, and the next words go in front of it.
     learns: Duration,
@@ -81,6 +90,9 @@ struct Ways {
     late: bool,
     /// Another app comes to the front once this has the focus, or was pressed.
     lost: Option<u64>,
+    /// The box for a number takes only what is typed, as in Firefox on a Mac:
+    /// what comes of that.
+    typed: Option<Told>,
 }
 
 impl Ways {
@@ -130,10 +142,13 @@ const MAC: Ways = Ways {
     away: false,
     entries: Role3::MenuItem,
     stubborn: false,
+    brings: None,
     stuck: false,
     focuses: true,
     goes_on: true,
     deaf: false,
+    blank: false,
+    undoes: false,
     parts: DAY,
     ends: false,
     step: 1.0,
@@ -148,11 +163,13 @@ const MAC: Ways = Ways {
     blanks: None,
     draws: Duration::ZERO,
     tears: false,
+    plain: false,
     learns: Duration::ZERO,
     loses: (0, 0),
     devtools: false,
     late: false,
     lost: None,
+    typed: None,
 };
 /// Chrome and Edge on Windows.
 const WINDOWS: Ways = Ways {
@@ -457,6 +474,7 @@ impl Page {
         ];
         for (i, (id, name, _)) in self.its.parts.into_iter().enumerate() {
             let shows = match (s.parts[i].as_str(), name) {
+                ("", _) if self.its.blank => "",
                 ("", IN_WORDS) => "--",
                 ("a", IN_WORDS | COUNTED_IN_WORDS) => "오전",
                 ("p", IN_WORDS | COUNTED_IN_WORDS) => "오후",
@@ -499,6 +517,15 @@ impl Page {
                 };
                 is.push((id, role, name, None, Some(menu)));
             }
+        }
+        if let Some(brings) = self.its.brings.filter(|_| s.pressed.contains(&LIST)) {
+            is.push((95, Role::Group, "", None, Some(0)));
+            let within = is.len() as u32 - 1;
+            let role = match brings {
+                Role3::Row => Role::Row,
+                _ => Role::StaticText,
+            };
+            is.push((96, role, "Six countries", None, Some(within)));
         }
         // The whole page has another list, which is closed.
         if all {
@@ -695,6 +722,7 @@ impl PlatformAccessibility for Page {
             Ok(match op {
                 ElementOp::Press => self.its.presses,
                 ElementOp::SetValue(v) if one_line => !v.contains('\n'),
+                ElementOp::SetValue(_) if h.0 == HOURS => self.its.typed.is_none(),
                 ElementOp::SetValue(_) => !edits,
                 _ => true,
             })
@@ -711,6 +739,9 @@ impl PlatformAccessibility for Page {
         let has = is_list && !(self.its.late && s.asked == 1);
         let entry = has.then(|| entry_by(value)).flatten();
         Box::pin(async move { Ok(entry.map(String::from)) })
+    }
+    fn draws_at_once(&self, h: NativeHandle) -> PlatformFuture<'_, bool> {
+        Box::pin(async move { Ok(self.its.plain && h.0 == BODY) })
     }
     fn range(&self, h: NativeHandle) -> PlatformFuture<'_, Option<SliderRange>> {
         let at = self.its.beside.then(|| self.state.lock().unwrap().volume);
@@ -761,6 +792,9 @@ impl PlatformInput for Page {
                 self.tells(at);
                 s.settle();
             }
+            (Key::Named(NamedKey::Delete), HOURS) if self.its.typed == Some(Told::Text) => {
+                s.hours.clear();
+            }
             (Key::Char('a'), BODY) => {
                 s.settle();
                 let learnt = Instant::now() + self.its.learns;
@@ -802,6 +836,10 @@ impl PlatformInput for Page {
             return Ok(());
         }
         let drawn = s.drawn.is_none_or(|t| t <= Instant::now());
+        if s.focus == HOURS && self.its.typed == Some(Told::Text) {
+            let digits = text.chars().filter(char::is_ascii_digit);
+            s.hours.extend(digits);
+        }
         if s.focus == BODY && s.loses > 0 {
             s.loses -= 1;
         } else if s.focus == BODY && (drawn || !self.its.safari) {
@@ -854,6 +892,9 @@ impl PlatformInput for Page {
                 s.typed.clear();
             } else if s.typed.len() == long && !self.its.ends {
                 s.tell_date();
+                if self.its.undoes {
+                    s.parts[0].clear();
+                }
             }
         }
         drop(s);
@@ -999,6 +1040,30 @@ async fn an_entry_is_chosen_from_a_list() {
                 assert_eq!(done, BatchStatus::Completed, "{case}");
                 let after = page.state.lock().unwrap().pressed.len();
                 assert_eq!(before, after, "{case}");
+            }
+        }
+    }
+}
+
+/// What else has come with a list, and stays, is no list that is still open.
+/// Another press would open that again.
+#[tokio::test(start_paused = true)]
+async fn a_list_that_has_closed_stays_closed() {
+    for its in [MAC, WINDOWS, OWN] {
+        for brings in [Role3::Text, Role3::Row] {
+            // (Then only the rows are taken for a list.)
+            if its.entries == Role3::Text && brings == Role3::Row {
+                continue;
+            }
+            for (value, done) in [("Norway", true), ("Ukraine", true), ("Atlantis", false)] {
+                let (page, e) = Page::new(Ways {
+                    brings: Some(brings),
+                    ..its
+                });
+                let status = set(&e, ExecMode::Auto, "Country", value).await;
+                assert_eq!(status == BatchStatus::Completed, done, "{status:?}");
+                let s = page.state.lock().unwrap();
+                assert!(s.open.is_none(), "{value}: {:?}", s.pressed);
             }
         }
     }
@@ -1217,6 +1282,30 @@ async fn a_date_is_typed_part_by_part() {
     let (_, e) = Page::new(Ways { deaf: true, ..MAC });
     let lost = error(&set(&e, Auto, "Start", "2027-01-18").await);
     assert!(lost.contains("shows something else"), "{lost}");
+    let firefox = Ways { blank: true, ..MAC };
+    let (page, e) = Page::new(firefox);
+    let done = set(&e, Auto, "Start", "2027-01-18").await;
+    assert_eq!(done, BatchStatus::Completed);
+    assert_eq!(page.date(), "01/18/2027");
+    for its in [
+        Ways {
+            deaf: true,
+            ..firefox
+        },
+        Ways {
+            undoes: true,
+            ..firefox
+        },
+        Ways {
+            undoes: true,
+            ..MAC
+        },
+    ] {
+        let (_, e) = Page::new(its);
+        let lost = error(&set(&e, Auto, "Start", "2027-01-18").await);
+        let says = if its.undoes { "again" } else { "shows nothing" };
+        assert!(lost.contains(says), "{lost}");
+    }
 }
 
 /// Firefox may tell a page of a date only once its last part has lost the
@@ -1298,6 +1387,10 @@ async fn a_field_that_takes_nothing_is_no_success() {
     assert_eq!(same, BatchStatus::Completed);
     let old = error(&set(&e, ExecMode::Auto, "Name", "Robin").await);
     assert!(old.contains("shows what was there before"), "{old}");
+    // The page writes an amount in its own way, and so the same as before.
+    page.state.lock().unwrap().name = "$5.00".into();
+    let same = set(&e, ExecMode::Auto, "Name", "5").await;
+    assert_eq!(same, BatchStatus::Completed);
     // A box for a number tells that nothing is in it.
     for was in ["", "7"] {
         page.state.lock().unwrap().hours = was.into();
@@ -1313,6 +1406,27 @@ async fn a_field_that_takes_nothing_is_no_success() {
     let done = set(&e, ExecMode::Auto, "Hours a week", "12").await;
     assert_eq!(done, BatchStatus::Completed);
     assert_eq!(page.state.lock().unwrap().hours, "12");
+    // Nor is it one where it is typed.
+    for (typed, value, says) in [
+        (Told::Text, "12", "done"),
+        (Told::Text, "", "done"),
+        (Told::Text, "twelve", "shows an empty field"),
+        (Told::Lie, "12", "shows what was there before"),
+        (Told::Lie, "", "shows what was there before"),
+        (Told::Lie, "7.0", "done"),
+    ] {
+        let (page, e) = Page::new(Ways {
+            typed: Some(typed),
+            chat: true,
+            ..MAC
+        });
+        page.state.lock().unwrap().hours = "7".into();
+        let says_now = match set(&e, ExecMode::Auto, "Hours a week", value).await {
+            BatchStatus::Completed => "done".into(),
+            other => error(&other),
+        };
+        assert!(says_now.contains(says), "{value:?}: {says_now}");
+    }
 }
 
 /// Some sliders take a number, and some say so and stay where they are. The
@@ -1679,6 +1793,35 @@ async fn an_editor_gets_its_lines_in_their_order() {
             let known = page.state.lock().unwrap().body.2.clone();
             assert_eq!(known, "One.\nTwo.\n\nThree.", "{draws:?}");
         }
+    }
+}
+
+/// Nobody waits for that in a text box of the browser's own.
+#[tokio::test(start_paused = true)]
+async fn a_plain_text_box_gets_its_lines_without_a_wait() {
+    let text = "Line.\n".repeat(20) + "End.";
+    for (plain, least, most) in [(true, 0, 100), (false, 1_000, 10_000)] {
+        let (page, e) = Page::new(Ways {
+            chat: true,
+            plain,
+            ..WINDOWS
+        });
+        e.observe().await.unwrap();
+        let batch = Batch {
+            id: None,
+            mode: ExecMode::Drive,
+            actions: vec![Action::Type {
+                text: text.clone(),
+                clear_first: false,
+                target: Some(Target::label("Body")),
+            }],
+        };
+        let began = Instant::now();
+        let done = e.run_batch(batch, None, None).await;
+        let took = began.elapsed().as_millis();
+        assert!(done.is_completed(), "{:?}", done.status);
+        assert_eq!(page.state.lock().unwrap().body.2, text);
+        assert!((least..most).contains(&took), "{plain}: {took} ms");
     }
 }
 

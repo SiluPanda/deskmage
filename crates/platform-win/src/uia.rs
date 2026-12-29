@@ -241,6 +241,19 @@ pub fn holds(
         })
 }
 
+/// Is a field with `text` in it a text box of the browser's own, which shows at
+/// once what a key does to it? An editor that a page made has its text in
+/// elements that it draws by itself.
+pub fn draws_at_once(
+    kind: i32,
+    framework: &str,
+    text: &str,
+    mut inside: impl Iterator<Item = i32>,
+) -> bool {
+    let in_a_browser = kind == control::EDIT && matches!(framework, "Chrome" | "Gecko");
+    in_a_browser && !text.trim().is_empty() && inside.next().is_none()
+}
+
 /// So much of its text an edit window tells as its value, in UTF-16. Of a
 /// longer one that is the beginning, and nothing says so.
 const TOLD: usize = 4096;
@@ -629,6 +642,19 @@ mod tests {
         let gecko =
             |kind, lines, inside: &[i32]| holds(kind, "Gecko", lines, inside.iter().copied());
         assert_eq!(gecko(control::EDIT, true, &[control::GROUP]), Holds::Text);
+        for (kind, framework, text, inside, own) in [
+            (control::EDIT, "Chrome", "One.", &[][..], true),
+            (control::EDIT, "Gecko", "One.", &[], true),
+            (control::EDIT, "Chrome", "One.", &[control::TEXT], false),
+            (control::EDIT, "Gecko", "One.", &[control::GROUP], false),
+            // Nobody can tell.
+            (control::EDIT, "Chrome", "\n", &[], false),
+            (control::EDIT, "WPF", "One.", &[], false),
+            (control::GROUP, "Chrome", "One.", &[], false),
+        ] {
+            let inside = inside.iter().copied();
+            assert_eq!(draws_at_once(kind, framework, text, inside), own);
+        }
         assert_eq!(
             gecko(control::EDIT, false, &[control::GROUP]),
             Holds::Nothing

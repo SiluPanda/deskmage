@@ -1410,6 +1410,22 @@ public func od_ax_takes_value(_ handle: UInt64, _ lines: Int32) -> Int32 {
     return isUnheard(entry.element, pid: entry.pid, lines: lines != 0) ? 0 : 1
 }
 
+/// Is `handle` a text box of the browser's own? An editor that a page made has
+/// its text in elements that it draws by itself. 0 also if nobody can tell: of
+/// an empty one, or in WebKit.
+@_cdecl("od_ax_draws_at_once")
+public func od_ax_draws_at_once(_ handle: UInt64) -> Int32 {
+    guard let entry = lookup(handle) else { return 0 }
+    let (el, gecko) = (entry.element, isGecko(entry.pid))
+    guard gecko || isChromium(entry.pid), textRoles.contains(asString(copyAttr(el, "AXRole")) ?? ""),
+        asString(copyAttr(el, "AXValue"))?.contains(where: { !$0.isNewline }) ?? false
+    else { return 0 }
+    if gecko { return isInParagraphs(el) ? 0 : 1 }
+    var inside: CFIndex = 0
+    let counted = AXUIElementGetAttributeValueCount(el, "AXChildren" as CFString, &inside)
+    return counted == .success && inside == 0 ? 1 : 0
+}
+
 /// The least and the most that `handle` takes as a number go into `out`, and
 /// where it stands, if that is a number. Returns 1 if it tells them.
 @_cdecl("od_ax_range")

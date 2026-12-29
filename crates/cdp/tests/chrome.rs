@@ -414,6 +414,22 @@ zoom.onkeydown = e => {
     }
 }
 
+/// An editor that a page made may draw a new line a moment later.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_browsers_own_text_boxes_draw_at_once() {
+    const PAGE: &str = r#"<!doctype html><title>Write</title>
+<input aria-label=Name><textarea aria-label=Note></textarea>
+<div contenteditable role=textbox aria-multiline=true aria-label=Mail>Hi</div>"#;
+    let Some(s) = session(PAGE).await else { return };
+    let parts = s.cdp.snapshot(&ObserveScope::default()).await.unwrap();
+    let mut seen = Vec::new();
+    for e in parts[0].elements.iter().filter(|e| e.role.is_text_input()) {
+        let own = s.cdp.draws_at_once(e.handle).await.unwrap();
+        seen.push((e.label.as_str(), own));
+    }
+    assert_eq!(seen, [("Name", true), ("Note", true), ("Mail", false)]);
+}
+
 /// Lists, boxes and dates: a list of the browser's and one that the page made
 /// by itself, whose entries are there only while it is open.
 #[tokio::test(flavor = "multi_thread")]

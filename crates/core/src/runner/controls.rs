@@ -25,9 +25,6 @@ const STARTS_WITHIN: Duration = Duration::from_secs(5);
 /// For a look at all of an app, with what one has to scroll to.
 const LOOKS_WITHIN: Duration = Duration::from_secs(5);
 
-const OLD_VALUE: &str = "it said that it took this, and shows what was there before";
-const NOT_SHOWN: &str = "the page took this, and shows an empty field now";
-
 fn not_taken(why: &str) -> StepError {
     PlatformError::NotTaken(why.into()).into()
 }
@@ -160,6 +157,8 @@ fn shows(l: &LiveElement, entry: &str) -> bool {
 
 /// Tells one thing on the screen from another.
 type Mark = (ElementSource, u64, String);
+/// And one list.
+type ListMark = (ElementSource, u64);
 
 fn mark(source: ElementSource, e: &RawElement) -> Mark {
     let looks = match e.identity {
@@ -207,7 +206,7 @@ impl<'a> Entry<'a> {
     }
 
     /// The list that it is in.
-    fn list(&self) -> Option<(ElementSource, u64)> {
+    fn list(&self) -> Option<ListMark> {
         let list = self.above().next()?;
         (list.identity != 0).then_some((self.of.source, list.identity))
     }
@@ -235,30 +234,75 @@ fn is_a_list(entries: &[Entry<'_>]) -> bool {
     entries.iter().any(|x| x.sure() == Some(0))
 }
 
-/// A list that is open, by the entries of it that are in view.
+/// A list that is open.
 struct Opened {
     is_a_menu: bool,
+    /// The entries of it that were in view, and what they are in.
     entries: HashSet<Mark>,
-    lists: HashSet<(ElementSource, u64)>,
+    list: Option<ListMark>,
+    /// Each group of entries is a list of its own.
+    lists: HashSet<ListMark>,
 }
 
 impl Opened {
+    /// With a list something else may come, and stay: a hint, or the rows of a
+    /// table. So of `shown` its entries are those that are surest to be any,
+    /// where most of them are.
     fn by(shown: &[Entry<'_>]) -> Self {
-        let sure = shown.iter().filter(|x| x.sure() == Some(0));
+        let surest = shown.iter().filter_map(Entry::sure).min();
+        let sure = || shown.iter().filter(|x| x.sure() == surest);
+        let mut many: HashMap<_, usize> = HashMap::new();
+        for x in sure() {
+            *many.entry(x.list()).or_default() += 1;
+        }
+        // (Of as many, the first.)
+        let most = sure().rev().max_by_key(|x| many[&x.list()]);
+        let list = most.and_then(Entry::list);
         Self {
             is_a_menu: shown.iter().any(|x| x.e.role == Role::MenuItem),
-            entries: shown.iter().map(Entry::mark).collect(),
-            lists: sure.filter_map(Entry::list).collect(),
+            entries: Self::within(list, sure()),
+            list,
+            lists: match surest {
+                Some(0) => sure().filter_map(Entry::list).collect(),
+                _ => HashSet::new(),
+            },
         }
     }
 
+    /// The same, now that an `entry` of it is known.
+    fn around(self, entry: &Entry<'_>, shown: &[Entry<'_>]) -> Self {
+        let list = entry.list();
+        let entries = Self::within(list, shown.iter());
+        match list.is_some() && !entries.is_empty() {
+            true => Self {
+                entries,
+                list,
+                ..self
+            },
+            false => self,
+        }
+    }
+
+    fn within<'a>(
+        list: Option<ListMark>,
+        entries: impl Iterator<Item = &'a Entry<'a>>,
+    ) -> HashSet<Mark> {
+        let its = entries.filter(|x| x.list() == list);
+        its.map(Entry::mark).collect()
+    }
+
+    /// Is this one of its entries, wherever it is in it?
     fn has(&self, x: &Entry<'_>) -> bool {
         x.sure() == Some(0) && x.list().is_some_and(|l| self.lists.contains(&l))
     }
 
     /// Is it still there?
     fn is_in(&self, now: &[RawSnapshot]) -> bool {
-        Entry::all(now).any(|x| self.has(&x) || self.entries.contains(&x.mark()))
+        let is_new = |x: &Entry<'_>| {
+            let same = self.list.is_some() && x.list() == self.list;
+            same && !self.lists.is_empty() && x.sure() == Some(0)
+        };
+        Entry::all(now).any(|x| is_new(&x) || self.entries.contains(&x.mark()))
     }
 }
 
@@ -613,6 +657,13 @@ fn has_typed(l: &LiveElement, typed: &str) -> bool {
     }
 }
 
+/// Does the field of a part show `now` what it `was` left with? A number may
+/// get a zero in front of it.
+fn shows_the_same(now: &LiveElement, was: &LiveElement) -> bool {
+    let number = number_told(was);
+    told(now) == told(was) || number.is_some() && number_told(now) == number
+}
+
 /// The keys for `typed` in the field `l`, and others for where these do
 /// nothing. Firefox takes "a" and "p" for the halves of the day in every
 /// language. The others take the first letter of what they are called there,
@@ -733,10 +784,11 @@ impl Engine {
                     }
                 };
                 let last = typed.last().map(|(part, _)| *part);
+                let mut left = Vec::new();
                 for (part, typed) in typed {
                     let part = (t.source, part);
-                    self.write_part(run, index, part, &typed, app, judged)
-                        .await?;
+                    let shows = self.write_part(run, index, part, &typed, app, judged);
+                    left.extend(shows.await?);
                 }
                 let mut others = parts.iter().map(|(_, part)| *part);
                 if let Some(last) = last
@@ -744,6 +796,18 @@ impl Engine {
                 {
                     self.leave_part(run, index, t.source, last, other, judged)
                         .await?;
+                }
+                // The page may have its own idea of it.
+                for was in &left {
+                    let now = self.backend(t.source).map(|b| b.read_live(was.handle));
+                    let now = match now {
+                        Some(now) => now.await.ok(),
+                        None => None,
+                    };
+                    if now.is_some_and(|now| !shows_the_same(&now, was)) {
+                        let e = "this was typed into the date, and the page changed it again";
+                        return Err(fail(not_taken(e)));
+                    }
                 }
                 Ok(Set::Done(None))
             }
@@ -815,10 +879,6 @@ impl Engine {
     ) -> Result<(), StepError> {
         /// Of a longer one the middle may not be told.
         const SHORT: usize = 200;
-        let bare = |s: &str| -> String {
-            let all = s.chars().filter(|c| c.is_alphanumeric());
-            all.flat_map(char::to_lowercase).collect()
-        };
         let number = |s: &str| s.trim().parse::<f64>().ok();
         let tells = |l: &LiveElement, v: &str| match l.role.is_number_box() {
             // It tells that it is empty.
@@ -827,7 +887,7 @@ impl Engine {
             // shows it in its own way shows no other text now.
             false => {
                 let short = !v.trim().is_empty() && v.len() <= SHORT;
-                l.role.is_text_input() && short && bare(v) != bare(value)
+                l.role.is_text_input() && short && !shows_as(value, v)
             }
         };
         let before = t.live.as_ref();
@@ -1190,6 +1250,7 @@ impl Engine {
                 r => r.map_err(fail)?,
             }
         }
+        let list = list.around(&entry, &shown);
         self.close_list(run, index, t, &list, judged).await?;
         let name = &entry.e.label;
         let is = |l: &LiveElement| shows(l, name);
@@ -1436,7 +1497,8 @@ impl Engine {
         }
     }
 
-    /// Type `typed` into the field of a part of a date.
+    /// Type `typed` into the field of a part of a date, and tell how that is
+    /// then.
     async fn write_part(
         &self,
         run: &mut Run,
@@ -1445,13 +1507,13 @@ impl Engine {
         typed: &str,
         app: &AppContext,
         judged: &mut Judged<'_>,
-    ) -> Result<(), StepEnd> {
+    ) -> Result<Option<LiveElement>, StepEnd> {
         let fail = |e| refused(index, e);
         let backend = self.backend(source).ok_or(StepError::NoBackend(source));
         let live = backend.map_err(fail)?.read_live(part).await;
         let live = live.map_err(|e| fail(e.into()))?;
         if has_typed(&live, typed) {
-            return Ok(());
+            return Ok(Some(live));
         }
         let was = told(&live).to_string();
         let (keys, others) = keys_for(&live, typed);
@@ -1469,13 +1531,12 @@ impl Engine {
         };
         write(keys).await.map_err(fail)?;
         // The keys may be slower than the next request to the app. A month
-        // may be shown by its name, and some tell nothing.
-        let silent = |l: &LiveElement| told(l).is_empty() && was.is_empty();
+        // may be shown by its name.
         let named = |l: &LiveElement| {
             let half = half_told(l).is_none_or(|half| half == typed);
-            half && number_told(l).is_none() && told(l) != was
+            half && number_told(l).is_none() && !told(l).is_empty() && told(l) != was
         };
-        let has = |l: &LiveElement| has_typed(l, typed) || silent(l) || named(l);
+        let has = |l: &LiveElement| has_typed(l, typed) || named(l);
         let within = if others.is_some() {
             HALF_WITHIN
         } else {
@@ -1494,13 +1555,16 @@ impl Engine {
         }
         match now {
             Some(l) if !has(&l) => {
-                let e = "this was typed into the date, and it shows something else";
+                let e = match told(&l).is_empty() {
+                    true => "this was typed into the date, and it shows nothing",
+                    false => "this was typed into the date, and it shows something else",
+                };
                 Err(fail(not_taken(e)))
             }
-            Some(l) if has_typed(&l, typed) => Ok(()),
-            _ => {
+            Some(l) if has_typed(&l, typed) => Ok(Some(l)),
+            now => {
                 self.rest_unless_stopped(run, since).await;
-                Ok(())
+                Ok(now)
             }
         }
     }

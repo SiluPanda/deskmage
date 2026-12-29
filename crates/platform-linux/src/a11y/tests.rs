@@ -743,6 +743,15 @@ async fn the_words_of_a_page_in_firefox_are_read() {
     }
 }
 
+#[test]
+fn a_text_box_of_a_browsers_own_tells_what_element_it_is() {
+    for (tag, own) in [("textarea", true), ("INPUT", true), ("div", false)] {
+        let told = HashMap::from([(String::from("tag"), String::from(tag))]);
+        assert_eq!(is_a_browsers_own(&told), own, "{tag}");
+    }
+    assert!(!is_a_browsers_own(&HashMap::new()));
+}
+
 /// Each paragraph in an editor is one in Firefox, too, and the editor's own
 /// text has only a sign for it. What is put in there lands in one paragraph,
 /// or beside them all: such a field is typed into.

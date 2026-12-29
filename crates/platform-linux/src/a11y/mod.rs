@@ -628,6 +628,13 @@ async fn is_in_parts(conn: &Connection, obj: &ObjRef, info: &NodeInfo) -> bool {
             .is_ok_and(|n| n > 0)
 }
 
+/// Is a field with these attributes a text box of the browser's own? Both
+/// browsers tell of what element it is.
+fn is_a_browsers_own(told: &HashMap<String, String>) -> bool {
+    let tag = told.get("tag").map(|t| t.to_ascii_lowercase());
+    matches!(tag.as_deref(), Some("textarea" | "input"))
+}
+
 /// So many of them are read, and so deep.
 const MOST_PARTS: usize = 200;
 const PARTS_DEPTH: usize = 6;
@@ -4100,6 +4107,21 @@ impl PlatformAccessibility for LinuxAccessibility {
                         return Ok(false);
                     }
                     inner.told(&obj.bus, offers(&conn, &obj, &op, &a).await)
+                })
+                .await
+        })
+    }
+
+    fn draws_at_once(&self, handle: NativeHandle) -> PlatformFuture<'_, bool> {
+        Box::pin(async move {
+            let obj = self.object(handle)?;
+            let inner = self.inner.clone();
+            self.bus
+                .run(async move {
+                    let conn = inner.conn().await?;
+                    let (b, p) = (obj.bus.as_str(), obj.path.as_str());
+                    let told = call(&conn, b, p, ACCESSIBLE, "GetAttributes", &()).await?;
+                    Ok(is_a_browsers_own(&told))
                 })
                 .await
         })

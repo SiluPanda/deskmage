@@ -450,6 +450,10 @@ impl PlatformAccessibility for MacAccessibility {
         }
     }
 
+    fn draws_at_once(&self, handle: NativeHandle) -> PlatformFuture<'_, bool> {
+        Box::pin(blocking(move || Ok(ffi::ax_draws_at_once(handle.0))))
+    }
+
     fn range(&self, handle: NativeHandle) -> PlatformFuture<'_, Option<SliderRange>> {
         Box::pin(blocking(move || Ok(ffi::ax_range(handle.0))))
     }

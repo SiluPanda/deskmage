@@ -488,6 +488,13 @@ impl PlatformAccessibility for BrowserTabs {
         })
     }
 
+    fn draws_at_once(&self, handle: NativeHandle) -> PlatformFuture<'_, bool> {
+        Box::pin(async move {
+            let (_, page, raw) = self.tab_of(handle)?;
+            page.draws_at_once(raw).await
+        })
+    }
+
     fn entry_for<'a>(
         &'a self,
         handle: NativeHandle,

@@ -1905,6 +1905,19 @@ impl PlatformAccessibility for WinAccessibility {
         }
     }
 
+    fn draws_at_once(&self, handle: NativeHandle) -> PlatformFuture<'_, bool> {
+        self.worker.call(move |u| {
+            let el = u.element(handle)?;
+            let (kind, framework) = toolkit(&el);
+            let value = pattern_of::<IUIAutomationValuePattern>(&el, pattern::VALUE);
+            // SAFETY: a getter on a live pattern; the BSTR owns its text.
+            let value = value.and_then(|p| unsafe { p.CurrentValue() }.ok());
+            let value = value.map_or(String::new(), |v| text(&v));
+            let inside = u.inside(&el).map(|el| read_cached(&el).control_type);
+            Ok(uia::draws_at_once(kind, &framework, &value, inside))
+        })
+    }
+
     fn range(&self, handle: NativeHandle) -> PlatformFuture<'_, Option<SliderRange>> {
         self.worker.call(move |u| {
             let el = u.element(handle)?;

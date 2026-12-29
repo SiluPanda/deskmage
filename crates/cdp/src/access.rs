@@ -1405,6 +1405,13 @@ impl PlatformAccessibility for CdpAccessibility {
         Box::pin(self.range_of(handle.0))
     }
 
+    fn draws_at_once(&self, handle: NativeHandle) -> PlatformFuture<'_, bool> {
+        Box::pin(async move {
+            let own = "function () { return /^(input|textarea)$/i.test(this.nodeName); }";
+            Ok(self.ask(handle.0, own, Vec::new()).await? == json!(true))
+        })
+    }
+
     fn entry_for<'a>(
         &'a self,
         handle: NativeHandle,

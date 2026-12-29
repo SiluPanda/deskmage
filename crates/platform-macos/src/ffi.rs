@@ -61,6 +61,7 @@ unsafe extern "C" {
     fn od_ax_perform(handle: u64, op: i32, text: *const c_char, dx: i32, dy: i32) -> i32;
     fn od_ax_inserts(handle: u64) -> i32;
     fn od_ax_takes_value(handle: u64, lines: i32) -> i32;
+    fn od_ax_draws_at_once(handle: u64) -> i32;
     fn od_ax_range(handle: u64, out: *mut f64) -> i32;
     fn od_ax_open_app(name: *const c_char, len: *mut isize) -> *mut u8;
     fn od_ax_open_url(url: *const c_char, len: *mut isize) -> *mut u8;
@@ -377,6 +378,12 @@ pub(crate) fn ax_inserts(handle: u64) -> bool {
 pub(crate) fn ax_takes_value(handle: u64, lines: bool) -> bool {
     // SAFETY: Takes plain numbers; for an unknown handle it is a yes.
     unsafe { od_ax_takes_value(handle, lines.into()) == 1 }
+}
+
+/// Whether a text field in a page shows at once what a key does to it.
+pub(crate) fn ax_draws_at_once(handle: u64) -> bool {
+    // SAFETY: Takes a plain number; for an unknown handle it is a no.
+    unsafe { od_ax_draws_at_once(handle) == 1 }
 }
 
 /// How far a slider goes, and where it stands.

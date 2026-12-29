@@ -298,6 +298,14 @@ pub trait PlatformAccessibility: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    /// Does this text field in a page show at once what a key does to it, as
+    /// those of the browser do? An editor that the page made may draw a new
+    /// line a moment later, and what is typed before that goes astray. `false`,
+    /// also if nobody can tell.
+    fn draws_at_once(&self, _handle: NativeHandle) -> PlatformFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
+
     /// The entry that a list chooses for `value` without being opened, by its
     /// name: one in a page that is asked over DevTools, which may also have
     /// another word for it. `None`: it is no such list, or has none for that.

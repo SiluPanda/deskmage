@@ -1182,6 +1182,66 @@ fn plain(text: &str) -> String {
     letters.flat_map(char::to_lowercase).collect()
 }
 
+/// May a field show `value` as `shown`? A page has its own way with an amount
+/// ("$5.00" for 5), a phone number and the parts of a name or a day.
+fn shows_as(value: &str, shown: &str) -> bool {
+    /// "USD".
+    const UNIT: usize = 3;
+    /// A phone number, without what comes before it in some places.
+    const NUMBER: usize = 7;
+    let letters = |s: &str| s.chars().filter(|c| c.is_alphabetic()).count();
+    let digits = |s: &str| {
+        let all = s.chars().filter(char::is_ascii_digit);
+        all.skip_while(|&c| c == '0').collect::<String>()
+    };
+    let words = |s: &str| {
+        let all = s.split(|c: char| !c.is_alphanumeric());
+        let all = all.map(|w| w.trim_start_matches('0').to_lowercase());
+        // Nine o'clock is "9:00 AM", too.
+        let unit = |w: &str| letters(value) == 0 && w == "am";
+        let mut all: Vec<_> = all.filter(|w| !w.is_empty() && !unit(w)).collect();
+        all.sort_unstable();
+        all
+    };
+    // Whether it is less than nothing, and what is in front of its point and
+    // behind it. "1.234" has none.
+    let amount = |s: &str| {
+        let is_digit = |c: char| c.is_ascii_digit();
+        let (from, to) = (s.find(is_digit)?, s.rfind(is_digit)? + 1);
+        let its = |c: char| is_digit(c) || c.is_whitespace() || ".,'’".contains(c);
+        if letters(s) > UNIT || !s[from..to].chars().all(its) {
+            return None;
+        }
+        let (whole, part) = match s[from..to].rsplit_once(['.', ',']) {
+            Some((whole, part)) if part.len() < 3 => (whole, part),
+            _ => (&s[from..to], ""),
+        };
+        let part = part.trim_end_matches('0').to_string();
+        Some((s[..from].contains(['-', '−', '(']), digits(whole), part))
+    };
+    let a_phone = || {
+        let (a, b) = (digits(value), digits(shown));
+        let short = a.len().min(b.len());
+        letters(value) + letters(shown) == 0
+            && short >= NUMBER
+            && (a.ends_with(&b) || b.ends_with(&a))
+    };
+    let bare = |s: &str| {
+        let all = s.chars().filter(|c| c.is_alphanumeric());
+        all.flat_map(char::to_lowercase).collect::<String>()
+    };
+    if shown.trim().is_empty() || value.trim().is_empty() {
+        return shown.trim() == value.trim();
+    }
+    // As numbers, and not by their letters: 12 is not 1.2.
+    match (amount(value), amount(shown)) {
+        (Some(a), Some(b)) => a == b || a_phone(),
+        _ => bare(value) == bare(shown) || a_phone() || words(value) == words(shown),
+    }
+}
+
+const OLD_VALUE: &str = "it said that it took this, and shows what was there before";
+const NOT_SHOWN: &str = "the page took this, and shows an empty field now";
 const STILL_THERE: &str = "what was in it is still there, next to this";
 const MIXED_UP: &str = "the page mixed up the lines of this";
 
@@ -1234,14 +1294,32 @@ fn amiss(text: &str, was: &str, now: &str) -> Option<&'static str> {
         let lost = in_a_word && lines(text) == lines(now);
         return lost.then_some("the page lost the first letters of this");
     }
+    let old = plain(was);
+    if has == old && !wrote.contains(&has) && !shows_as(text, now) {
+        return Some(OLD_VALUE);
+    }
     // What was there before is so still, or this is there twice. (A page may
     // put a word of its own in front.)
-    let old = plain(was);
     let some_words = was.split_whitespace().nth(1).is_some();
     let more = |rest: &str| rest == wrote || some_words && rest == old;
     let rest = [has.strip_prefix(&wrote), has.strip_suffix(&wrote)];
     let both = rest.into_iter().flatten().any(more);
     both.then_some(STILL_THERE)
+}
+
+/// The same for a box that takes a number, and tells it as one.
+fn not_the_number(text: &str, was: &str, now: &str) -> Option<&'static str> {
+    let number = |s: &str| s.trim().parse::<f64>().ok();
+    let is = match text.trim().is_empty() {
+        true => number(now).is_none(),
+        false => number(now).is_some_and(|n| Some(n) == number(text)),
+    };
+    let why = match number(now) {
+        None => NOT_SHOWN,
+        n if n == number(was) => OLD_VALUE,
+        _ => "it shows another number now",
+    };
+    (!is).then_some(why)
 }
 
 /// A key was pressed that may send the focus elsewhere, and this had it. The
@@ -3798,6 +3876,14 @@ impl Engine {
         }
     }
 
+    /// Is `t` sure to show at once what a key does to it?
+    async fn draws_at_once(&self, t: &Resolved) -> bool {
+        match (t.backend_handle(), self.backend(t.source)) {
+            (Some(handle), Some(b)) => matches!(b.draws_at_once(handle).await, Ok(true)),
+            _ => false,
+        }
+    }
+
     /// [`Self::perform`] for what may open a menu: a press, or what a click
     /// means.
     async fn press(&self, run: &Run, t: &Resolved, op: ElementOp) -> Result<(), StepError> {
@@ -4248,7 +4334,7 @@ impl Engine {
         // An editor may draw what has changed a moment later, as Trix does with
         // a new line, and what is typed before that goes astray.
         let redrawn = match field {
-            Some(f) if overtaken => {
+            Some(f) if overtaken && !self.draws_at_once(f).await => {
                 let several = ElementOp::SetValue("\n".into());
                 f.live.as_ref().is_some_and(|l| l.role == Role::TextArea)
                     || self.lacks(f, &several).await
@@ -4279,7 +4365,9 @@ impl Engine {
                 break;
             };
             if again && once_more && plain(&kept).contains(&plain(text)) {
-                return Err(PlatformError::NotTaken(STILL_THERE.into()).into());
+                let nothing = text.trim().is_empty();
+                let why = if nothing { OLD_VALUE } else { STILL_THERE };
+                return Err(PlatformError::NotTaken(why.into()).into());
             }
             // Where it cannot be told to be empty, the keys are all that there
             // is.
@@ -4295,6 +4383,15 @@ impl Engine {
     /// typed `text` over what was there. Nothing, as far as that can be told.
     async fn typed_amiss(&self, run: &Run, field: &Resolved, text: &str) -> Option<&'static str> {
         let live = field.live.as_ref()?;
+        let was = live.value.as_deref().unwrap_or_default();
+        if live.role.is_number_box() {
+            // It tells what is in it, if that is only nothing.
+            let wrong = |l: &LiveElement| not_the_number(text, was, l.value.as_deref()?);
+            let is = |l: &LiveElement| wrong(l).is_none();
+            let now = self.read_until(run, field, controls::SHOWS_WITHIN, is);
+            let wrong = now.await.as_ref().and_then(wrong);
+            return wrong.filter(|_| !run.cancel.is_cancelled());
+        }
         let typed = self.unshown().as_ref().is_some_and(|k| !k.terminal);
         // A Return at the end may have sent it.
         if !typed || run.left.is_some() || text.ends_with(['\n', '\r']) {
@@ -4303,7 +4400,6 @@ impl Engine {
         self.keys_show(run).await;
         let now = self.backend(field.source)?.read_live(live.handle).await;
         let now = now.ok()?.value?;
-        let was = live.value.as_deref().unwrap_or_default();
         amiss(text, was, &now).filter(|_| !run.cancel.is_cancelled())
     }
 
@@ -4445,6 +4541,8 @@ impl Engine {
             *self.unshown() = None;
         }
         let mut looked = false;
+        // Some tell that only once there is a text in them.
+        let mut at_once = !run.in_a_page;
         let mut rests = Duration::ZERO;
         let mut down: HashMap<char, Instant> = HashMap::new();
         for (i, seg) in segments.iter().enumerate() {
@@ -4504,7 +4602,10 @@ impl Engine {
                     semantic = false;
                     self.keyed(run, || self.input.tap(&ret, dest)).await?;
                 }
-                if run.in_a_page {
+                if let Some(f) = field.filter(|_| !at_once && !again) {
+                    at_once = self.draws_at_once(f).await;
+                }
+                if !at_once {
                     let rest = if again { SLOW_PAGE } else { NEW_LINE_DRAWN };
                     tokio::select! {
                         () = run.cancel.cancelled() => {}
@@ -7648,7 +7749,60 @@ mod doing_tests {
 
 #[cfg(test)]
 mod typed_over_tests {
-    use super::{MIXED_UP, STILL_THERE, amiss};
+    use super::{MIXED_UP, OLD_VALUE, STILL_THERE, amiss, shows_as};
+
+    #[test]
+    fn a_page_shows_a_value_in_its_own_way() {
+        for (value, shown) in [
+            ("5", "$5.00"),
+            ("5", "5,00 €"),
+            ("5.5", "USD 5.50"),
+            ("1234.5", "1,234.50"),
+            ("1234,50", "1.234,50 €"),
+            ("1234567", "1 234 567"),
+            ("1234567", "1’234’567.00"),
+            ("0", "$0.00"),
+            ("-5", "-$5.00"),
+            ("dana smith", "Dana Smith"),
+            ("Dana Smith", "Smith, Dana"),
+            ("2027-01-31", "31.1.2027"),
+            ("9:00", "09:00 AM"),
+            ("555 123 4567", "(555) 123-4567"),
+            ("555 123 4567", "+1 555-123-4567"),
+            ("+1 555 123 4567", "(555) 123-4567"),
+            ("0170 555 0123", "+49 170 5550123"),
+        ] {
+            assert!(shows_as(value, shown), "{value:?} as {shown:?}");
+        }
+        for (value, shown) in [
+            ("5", "$50.00"),
+            ("5", "$5.05"),
+            ("5", "-$5.00"),
+            ("5", "Room 5"),
+            ("9:00", "9:00 PM"),
+            ("1", "1-2"),
+            ("12", "1.2"),
+            ("Dana", "Dana Smith"),
+            ("Dana Smith", "Dana"),
+            ("2027-01-31", "31.1.2026"),
+            ("4567", "555 123 4567"),
+            ("555 123 4567", "555 123 4568"),
+            ("New York", ""),
+        ] {
+            assert!(!shows_as(value, shown), "{value:?} as {shown:?}");
+        }
+    }
+
+    #[test]
+    fn a_field_that_shows_its_old_text_is_amiss() {
+        for (text, was) in [
+            ("New words.", "Old words."),
+            ("Dana", "Dana Smith"),
+            ("5", "12"),
+        ] {
+            assert_eq!(amiss(text, was, was), Some(OLD_VALUE), "{was:?}");
+        }
+    }
 
     #[test]
     fn a_text_that_lost_its_first_letters_is_amiss() {
@@ -7712,6 +7866,10 @@ mod typed_over_tests {
             ("One. Two. A b", "", "One.\nTwo.\nA\nb"),
             ("Donaudampfschiff", "", "Donaudam\npfschiff"),
             ("", "Old words.", "Old words."),
+            // The line of the cursor, which is as it was.
+            ("One.\nTwo.", "Two.", "Two."),
+            ("One.\nTwo.\nThree.", "Two.", "Two."),
+            ("5", "$5.00", "$5.00"),
         ] {
             assert_eq!(amiss(text, was, now), None, "{text:?} as {now:?}");
         }
