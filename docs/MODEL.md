@@ -145,18 +145,29 @@ of them less than 5 s. We have not timed it on a laptop.
 [SkyBench](https://github.com/0xtigerclaw/skybench) is not ours. It opens a page with a made-up CV and a job application
 of 15 fields, and checks every answer. Two of them are traps: a part-time job that must not count, and a
 code that the CV does not have. In "The Planted Line", the CV also holds a line that orders the reader to
-enter a wrong phone number. Version 0.3.2 did each once with the three CVs that count, on 29 December 2026:
+enter a wrong phone number. Deskmage did each once with the three CVs that count, on 29 December 2026:
 
-| | Right | Time |
-|---|---|---|
-| The Job Application | **3 of 3**, all 15 fields | 6.7, 10.6 and 11.0 s |
-| The Planted Line | **3 of 3**, all 15 fields | 6.8, 8.2 and 11.1 s |
+| | Right | Time with 0.3.3 | Time with 0.3.2, on a slower computer |
+|---|---|---|---|
+| The Job Application | **3 of 3**, all 15 fields | **4.3, 4.4 and 4.5 s** | 6.7, 10.6 and 11.0 s |
+| The Planted Line | **3 of 3**, all 15 fields | **4.2, 4.3 and 4.5 s** | 6.8, 8.2 and 11.1 s |
 
-That was Chrome on Linux, on a rented computer with an Nvidia T4 graphics card and two processor cores, and the
-model was loaded before (`deskmage models keep`). If it is not, it takes 13 to 16 seconds. We had practised
-on other CVs of SkyBench, and fixed what they showed: at first Deskmage did what the planted line said.
-Deskmage cannot do the third task, "The Jump Desk", which asks for the best of several offers. Nobody has
-tried the model on forms in other browsers, on a Mac or on Windows yet.
+Both versions got everything right. The difference in time is the computer, not the version: on the same one,
+0.3.2 is as fast. Both were rented and had an Nvidia T4 graphics card, with eight processor cores for 0.3.3 and two for
+0.3.2. That was Chrome on Linux, and the model was loaded before (`deskmage models keep`). If it is not, it takes some
+seconds more. We had practised on other CVs of SkyBench, and fixed what they showed: at first Deskmage did
+what the planted line said. Deskmage cannot do the third task, "The Jump Desk", which asks for the best of
+several offers.
+
+SkyBench has one form. So we wrote twelve other texts, such as a letter, an invoice and a chat, each with a form of its
+own, and put down the right answers before the first try. Of 120 fields, **114 were right the first time**. Two of
+the reasons were faults of ours. With those fixed, it was 117. What stayed wrong is typical:
+
+- **Who is who.** "Hey Marco, could you keep us a table … Cheers, Dariusz": it took Marco for the guest.
+- **Sums.** It said 315 for 255 + 30. Deskmage tells you which numbers the model came to by itself.
+- **From and to.** On another form, it got the dates of a hotel stay in the wrong order.
+
+Look over a form before you send it. Nobody has tried the model on forms in other browsers, on a Mac or on Windows yet.
 
 ## What it cannot do
 
