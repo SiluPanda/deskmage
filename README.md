@@ -47,8 +47,9 @@ Linux, on macOS 14 or later and, as a preview, on Windows, without an account.
 **New in 0.3.** On a Mac, the command bar and the approval card are made of the system's own glass,
 and everything moves as one. On Linux and Windows, the pill and the card move the same way. KDE
 Plasma 6 works, on X11 and on Wayland. **0.3.1** has steps that fill in web forms, with lists, dates
-and check boxes, in Chrome, Edge, Firefox and Safari. We tried them [without a model](#where-it-stands)
-so far. It comes for Linux on ARM, too. [All changes](CHANGELOG.md).
+and check boxes, in Chrome, Edge, Firefox and Safari. It comes for Linux on ARM, too. **0.3.2** lets
+the local model fill in a whole form from a text: "read my CV, then fill in the job application and
+press Save draft". We tried that in Chrome on Linux so far. [All changes](CHANGELOG.md).
 
 ## Install
 

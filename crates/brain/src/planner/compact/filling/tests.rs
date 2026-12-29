@@ -704,3 +704,79 @@ fn orders_in_the_text_are_not_followed() {
     own.question(&form);
     assert!(own.filling.text.clone().unwrap().contains("0999"));
 }
+
+/// A page that still glides moves the button away. It is looked for again, and
+/// a form that was not saved is never called done.
+#[test]
+fn a_button_that_moved_is_pressed_again() {
+    let form = page(
+        "Job form",
+        r#"
+        static_text "Name"
+        text_field "Name"
+        static_text "Phone"
+        text_field "Phone"
+        static_text "City"
+        text_field "City"
+        button "Save draft"
+        "#,
+    );
+    let moved = |_: &str| Some(StepError::Shifted("moved".into()));
+    let request = "fill in this form: Dana Whitfield, Portland, 555 0100. Then press Save draft";
+    let filled = || {
+        let mut play = Play::new(request);
+        play.question(&form);
+        play.answer("1: Dana Whitfield\n2: 555 0100\n3: Portland\n", |_| None);
+        play
+    };
+    let says = |play: &mut Play| match play.at(&form, None) {
+        Some(Next::Say(steps)) => steps,
+        other => panic!("{other:?}"),
+    };
+    let mut play = filled();
+    let steps = says(&mut play);
+    assert_eq!(play.run(&steps, moved), ["press Save draft"]);
+    assert_eq!(play.steps(&form, None), ["press Save draft"]);
+    assert_eq!(play.steps(&form, None), ["Done: Filled in 3 fields."]);
+
+    let mut play = filled();
+    for _ in 0..3 {
+        let steps = says(&mut play);
+        assert_eq!(play.run(&steps, moved), ["press Save draft"]);
+    }
+    let end = "Question: I filled in 3 fields, but could not press \"Save draft\". Please press it \
+               yourself.";
+    assert_eq!(play.steps(&form, None), [end]);
+}
+
+/// A tab that did not open is no text: the form itself would be read as one.
+#[test]
+fn a_text_that_did_not_open_is_not_read() {
+    let form = page(
+        "Job form",
+        r#"
+        tab "CV"
+        tab "Form" !
+        static_text "Name"
+        text_field "Name"
+        static_text "Phone"
+        text_field "Phone"
+        static_text "City"
+        text_field "City"
+        "#,
+    );
+    let moved = |_: &str| Some(StepError::Shifted("moved".into()));
+    let mut play = Play::new("read the CV, then fill in the form");
+    for _ in 0..3 {
+        let Some(Next::Say(steps)) = play.at(&form, Some(CV)) else {
+            unreachable!()
+        };
+        assert_eq!(play.run(&steps, moved), ["press CV"]);
+        assert_eq!(play.filling.text, None);
+    }
+    let end = play.steps(&form, Some(CV));
+    assert!(
+        end[0].starts_with("Question: I cannot open \"CV\"."),
+        "{end:?}"
+    );
+}

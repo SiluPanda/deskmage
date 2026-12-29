@@ -182,17 +182,13 @@ fn is_a_date(r: &Role) -> bool {
     matches!(r, Role::Other(r) if r.contains("date") || r.contains("time"))
 }
 
-fn is_a_number(r: &Role) -> bool {
-    matches!(r, Role::Other(r) if r == "incrementor")
-}
-
 fn is_a_box(r: &Role) -> bool {
     matches!(r, Role::CheckBox | Role::RadioButton)
 }
 
 fn is_a_field(r: &Role) -> bool {
     let list = *r == Role::PopUpButton;
-    r.is_text_input() || is_a_box(r) || list || is_a_number(r) || is_a_date(r)
+    r.is_text_input() || is_a_box(r) || list || r.is_number_box() || is_a_date(r)
 }
 
 impl Reader<'_> {
@@ -216,7 +212,7 @@ impl Reader<'_> {
         let e = &self.elements[i];
         let parts = self.inside(i).filter(|p| {
             let r = &self.elements[*p].role;
-            matches!(r, Role::TextField) || is_a_number(r)
+            matches!(r, Role::TextField) || r.is_number_box()
         });
         let parts: Vec<&str> = parts.map(|p| self.elements[p].label.as_str()).collect();
         let by_parts = are_a_date(parts.iter().copied());
@@ -300,7 +296,7 @@ impl Reader<'_> {
             Role::TextField | Role::TextArea => Takes::Text,
             Role::ComboBox | Role::PopUpButton => Takes::Entry,
             Role::CheckBox | Role::RadioButton => Takes::Tick,
-            r if is_a_number(r) => Takes::Number,
+            r if r.is_number_box() => Takes::Number,
             _ => return None,
         };
         let mut f = Field::new(i, &e.label, takes);

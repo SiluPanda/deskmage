@@ -33,6 +33,9 @@ const SHOWN_OF_AN_ORDER: usize = 120;
 const FIELDS: usize = 3;
 /// So often a field is tried.
 const TRIES: u32 = 2;
+/// So often a button is pressed that did not take it. A page that still glides
+/// after it was scrolled moves it away.
+const PRESSES: u32 = 3;
 /// So often it goes on down the page.
 const SCROLLS: u32 = 12;
 /// A text of fewer characters says nothing about a person.
@@ -198,6 +201,12 @@ fn is_untouched(did: &[Did]) -> bool {
     })
 }
 
+/// Whether the last step was to press something, and that failed.
+fn did_not_press(did: &[Did]) -> bool {
+    matches!(did.last(), Some(Did::Step { action, failed: Some(_), .. })
+        if matches!(**action, Action::Press { .. }))
+}
+
 fn is_a_wait(d: &Did) -> bool {
     matches!(d, Did::Step { action, .. } if matches!(**action, Action::WaitFor { .. }))
 }
@@ -351,8 +360,13 @@ pub struct Filling {
     opened: bool,
     back: Option<String>,
     scrolls: u32,
-    /// "Save" was pressed.
-    ended: bool,
+    /// "Save" was pressed, or whatever ends it here.
+    ended: Option<String>,
+    /// It did not take that.
+    unpressed: Option<String>,
+    /// How often that was pressed, and what leads to the text.
+    ends: u32,
+    opens: u32,
 }
 
 fn key(f: &Field) -> String {
@@ -376,7 +390,10 @@ impl Filling {
             opened: false,
             back: None,
             scrolls: 0,
-            ended: false,
+            ended: None,
+            unpressed: None,
+            ends: 0,
+            opens: 0,
         })
     }
 
@@ -535,6 +552,14 @@ impl Filling {
                  after a colon what goes in the form."
             ));
         };
+        if self.opens >= PRESSES {
+            return ask(&format!(
+                "I cannot open {:?}. Please open it yourself, or tell me after a colon what goes \
+                 in the form.",
+                e.label
+            ));
+        }
+        self.opens += 1;
         self.back = back_from(elements, e, &self.wish.form);
         self.opened = true;
         Self::press(e)
@@ -561,8 +586,19 @@ impl Filling {
         let screen = view.screen.as_deref()?;
         let elements = &screen.elements;
         self.look_back(&view.did);
-        if std::mem::take(&mut self.opened) || is_untouched(&view.did) {
+        let missed = did_not_press(&view.did);
+        if (std::mem::take(&mut self.opened) && !missed) || is_untouched(&view.did) {
             self.read(view);
+        }
+        if let Some(button) = self.ended.take() {
+            if missed {
+                self.unpressed = Some(button);
+            } else {
+                self.ended = Some(button);
+            }
+            if !missed || self.ends >= PRESSES {
+                return Some(self.done());
+            }
         }
         let fields = in_front(screen);
         if fields.is_empty() {
@@ -573,9 +609,6 @@ impl Filling {
         }
         if self.text.is_none() {
             return Some(self.open_the_text(elements));
-        }
-        if self.ended {
-            return Some(self.done());
         }
         for f in &fields {
             if self.about(&key(f)).is_none() {
@@ -662,7 +695,9 @@ impl Filling {
             return Next::Say(json(&scroll(elements, true)));
         }
         if let Some(e) = self.wish.end.and_then(ends) {
-            self.ended = true;
+            self.ended = Some(e.label.clone());
+            self.unpressed = None;
+            self.ends += 1;
             return Self::press(e);
         }
         self.done()
@@ -731,10 +766,15 @@ impl Filling {
             all.map(|(name, _, _)| &**name).collect()
         };
         let set = of(|k| *k == Known::Set).len();
-        let mut said = format!(
-            "Done: Filled in {set} field{}.",
-            if set == 1 { "" } else { "s" }
-        );
+        let s = if set == 1 { "" } else { "s" };
+        let mut said = match &self.unpressed {
+            None => format!("Done: Filled in {set} field{s}."),
+            // That is not what was asked for.
+            Some(button) => format!(
+                "Question: I filled in {set} field{s}, but could not press {button:?}. Please \
+                 press it yourself."
+            ),
+        };
         for (why, names) in [
             ("The text does not say", of(|k| *k == Known::Unsaid)),
             ("Left for you", of(|k| *k == Known::Yours)),
