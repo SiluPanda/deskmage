@@ -46,8 +46,9 @@ struct Ways {
     chat: bool,
     /// Its editor puts back what it did not do itself.
     puts_back: bool,
-    /// Others take it up a moment later, and add it to what was typed by then.
-    takes_up: bool,
+    /// Others take it up so much later, and add it to what was typed by then.
+    /// (Or [`WITH_THE_NEXT_LETTER`].)
+    takes_up: Option<Duration>,
     /// The page hears of what is put in there, but only one line can be.
     one_line: bool,
     /// The browser is Safari. An editor that was changed says from then on that
@@ -60,6 +61,9 @@ struct Ways {
     /// How long it takes to learn that all is selected. What is to be deleted
     /// before that stays, and the next words go in front of it.
     learns: Duration,
+    /// So many of the letters that are typed after it was emptied are lost, and
+    /// how often that is so.
+    loses: (usize, usize),
 }
 
 /// [`Role`] is not `Copy`.
@@ -87,6 +91,8 @@ enum Told {
     Text,
 }
 
+const WITH_THE_NEXT_LETTER: Duration = Duration::from_secs(3_600);
+
 /// Chrome and Safari on a Mac.
 const MAC: Ways = Ways {
     list: Role2::PopUp,
@@ -108,11 +114,12 @@ const MAC: Ways = Ways {
     beside: false,
     chat: false,
     puts_back: false,
-    takes_up: false,
+    takes_up: None,
     one_line: false,
     safari: false,
     draws: Duration::ZERO,
     learns: Duration::ZERO,
+    loses: (0, 0),
 };
 /// Chrome and Edge on Windows.
 const WINDOWS: Ways = Ways {
@@ -214,6 +221,9 @@ struct State {
     drawn: Option<Instant>,
     /// When it knows what is selected.
     learnt: Option<Instant>,
+    /// So many letters are to be lost, and it was emptied so often.
+    loses: usize,
+    emptied: usize,
     /// What was typed into the part that has the focus, since it came there.
     typed: String,
     focus: u64,
@@ -267,6 +277,8 @@ impl Page {
                 late: None,
                 drawn: None,
                 learnt: None,
+                loses: 0,
+                emptied: 0,
                 typed: String::new(),
                 focus: NAME,
                 shift: false,
@@ -512,8 +524,8 @@ impl PlatformAccessibility for Page {
                     }
                     // A browser takes the call, and shows the text later.
                     let after = |ms| Instant::now() + Duration::from_millis(ms);
-                    if self.its.takes_up {
-                        s.late = Some((after(150), v.clone()));
+                    if let Some(later) = self.its.takes_up {
+                        s.late = Some((Instant::now() + later, v.clone()));
                     }
                     if !self.its.puts_back {
                         s.soon = Some((after(80), v));
@@ -598,6 +610,9 @@ impl PlatformInput for Page {
                 s.body = Default::default();
                 let anew = Instant::now() + Duration::from_millis(80);
                 s.drawn = self.its.safari.then_some(anew);
+                let (letters, times) = self.its.loses;
+                s.loses = if s.emptied < times { letters } else { 0 };
+                s.emptied += 1;
             }
             (Key::Named(NamedKey::Return), BODY) if s.shift => {
                 s.body.0.push('\n');
@@ -618,10 +633,16 @@ impl PlatformInput for Page {
     fn post_text(&self, text: &str, dest: KeyDest) -> PlatformResult<()> {
         let mut s = self.state.lock().unwrap();
         let drawn = s.drawn.is_none_or(|t| t <= Instant::now());
-        if s.focus == BODY && (drawn || !self.its.safari) {
+        if s.focus == BODY && s.loses > 0 {
+            s.loses -= 1;
+        } else if s.focus == BODY && (drawn || !self.its.safari) {
             let at = if drawn { s.body.0.len() } else { 0 };
             s.body.0.insert_str(at, text);
             s.body.2 = s.body.0.clone();
+            if self.its.takes_up == Some(WITH_THE_NEXT_LETTER) {
+                s.late = s.late.take().map(|(_, text)| (Instant::now(), text));
+                s.settle();
+            }
         }
         for c in text.chars().filter(|_| !self.its.deaf) {
             let parts = self.its.parts;
@@ -1082,7 +1103,7 @@ async fn an_editor_gets_its_text_by_keys() {
         ..WINDOWS
     };
     let takes_it_up = Ways {
-        takes_up: true,
+        takes_up: Some(Duration::from_millis(150)),
         ..WINDOWS
     };
     for (its, old) in [
@@ -1101,7 +1122,7 @@ async fn an_editor_gets_its_text_by_keys() {
             let knows = page.state.lock().unwrap().body.2.clone();
             if mode == ExecMode::Background {
                 assert_ne!(done, BatchStatus::Completed, "{old:?}");
-                assert!(before == old || its.takes_up, "{before:?}");
+                assert!(before == old || its.takes_up.is_some(), "{before:?}");
             } else {
                 assert_eq!(done, BatchStatus::Completed, "{old:?} {mode:?}");
                 assert_eq!(knows, "New words.", "{old:?} {mode:?}");
@@ -1115,11 +1136,18 @@ async fn an_editor_gets_its_text_by_keys() {
 #[tokio::test(start_paused = true)]
 async fn an_editor_is_emptied_once_it_knows_that_all_is_selected() {
     for learns in [0, 15, 100, 400].map(Duration::from_millis) {
-        for (takes_up, old) in [(true, ""), (false, "Old words.")] {
+        let late = Some(Duration::from_millis(150));
+        for (takes_up, old, chat) in [
+            (late, "", false),
+            (late, "", true),
+            (None, "Old words.", false),
+            (None, "Old words.", true),
+        ] {
             for mode in [ExecMode::Auto, ExecMode::Drive] {
                 let (page, e) = Page::new(Ways {
                     takes_up,
                     learns,
+                    chat,
                     ..WINDOWS
                 });
                 let value = "New words.";
@@ -1146,6 +1174,66 @@ async fn an_editor_is_emptied_once_it_knows_that_all_is_selected() {
                 assert!(done.is_completed(), "{mode:?}: {:?}", done.status);
                 let known = page.state.lock().unwrap().body.2.clone();
                 assert_eq!(known, typed, "{old:?} {learns:?} {mode:?}");
+            }
+        }
+    }
+}
+
+/// The first letters may be typed before an editor is ready for them, and what
+/// was put in there before may come after all.
+#[tokio::test(start_paused = true)]
+async fn an_editor_that_lost_letters_or_has_them_twice_gets_its_text_again() {
+    let loses = |letters, times| Ways {
+        loses: (letters, times),
+        chat: true,
+        ..WINDOWS
+    };
+    let late = |after| Ways {
+        takes_up: Some(after),
+        chat: true,
+        ..WINDOWS
+    };
+    let two = "New words.\nAnd more.";
+    for (its, old, value, knows, why) in [
+        (loses(1, 1), "Old words.", "New words.", "New words.", None),
+        (loses(2, 1), "Old words.", two, two, None),
+        (
+            loses(1, 9),
+            "Old words.",
+            two,
+            &two[1..],
+            Some("lost the first"),
+        ),
+        // Whether these are lost nobody can tell: an editor may show only the
+        // last word, and a page may have sent the first line.
+        (loses(3, 1), "Old words.", "New words.", " words.", None),
+        (loses(10, 1), "Old words.", two, "\nAnd more.", None),
+        (
+            late(Duration::from_millis(700)),
+            "",
+            "New words.",
+            "New words.",
+            None,
+        ),
+        (
+            late(WITH_THE_NEXT_LETTER),
+            "",
+            "New words.",
+            "New words.",
+            None,
+        ),
+    ] {
+        for mode in [ExecMode::Auto, ExecMode::Drive] {
+            let (page, e) = Page::new(its);
+            page.state.lock().unwrap().body = (old.into(), false, old.into());
+            let done = set(&e, mode, "Body", value).await;
+            tokio::time::advance(Duration::from_secs(1)).await;
+            page.state.lock().unwrap().settle();
+            let known = page.state.lock().unwrap().body.2.clone();
+            assert_eq!(known, knows, "{old:?} {mode:?}");
+            match why {
+                None => assert_eq!(done, BatchStatus::Completed, "{knows:?}"),
+                Some(why) => assert!(error(&done).contains(why), "{done:?}"),
             }
         }
     }

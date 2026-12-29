@@ -1179,6 +1179,39 @@ fn plain(text: &str) -> String {
     letters.flat_map(char::to_lowercase).collect()
 }
 
+const STILL_THERE: &str = "what was in it is still there, next to this";
+
+/// What is wrong with what a field in a page shows `now` that `text` was typed
+/// over what `was` in it. A page may make something else of a text: a list of
+/// "1. Milk", or a card of an address. That is none of it.
+fn amiss(text: &str, was: &str, now: &str) -> Option<&'static str> {
+    let (wrote, has) = (plain(text), plain(now));
+    if has.is_empty() || wrote.is_empty() {
+        return None;
+    }
+    if let Some(lost) = wrote.strip_suffix(&has) {
+        // Its first letters came before the page was ready for them: a word is
+        // cut in two. Where a whole line is missing, it may have been sent.
+        let lines = |t: &str| t.lines().filter(|l| !l.trim().is_empty()).count();
+        let mut letters = text.char_indices().filter(|(_, c)| !c.is_whitespace());
+        let first = letters.nth(lost.chars().count());
+        let in_a_word = first.is_some_and(|(at, c)| {
+            let before = text[..at].chars().next_back();
+            c.is_alphabetic() && before.is_some_and(char::is_alphabetic)
+        });
+        let lost = in_a_word && lines(text) == lines(now);
+        return lost.then_some("the page lost the first letters of this");
+    }
+    // What was there before is so still, or this is there twice. (A page may
+    // put a word of its own in front.)
+    let old = plain(was);
+    let some_words = was.split_whitespace().nth(1).is_some();
+    let more = |rest: &str| rest == wrote || some_words && rest == old;
+    let rest = [has.strip_prefix(&wrote), has.strip_suffix(&wrote)];
+    let both = rest.into_iter().flatten().any(more);
+    both.then_some(STILL_THERE)
+}
+
 /// A key was pressed that may send the focus elsewhere, and this had it. The
 /// app does that in its own time, or not at all.
 struct Left {
@@ -4126,73 +4159,120 @@ impl Engine {
         clear: bool,
         sent: &mut bool,
     ) -> Result<(), StepError> {
-        if clear {
-            let cleared = match field {
-                Some(f) if self.inserts(run, field) => {
-                    self.keys_first(run).await?;
-                    match self.perform(f, ElementOp::SetValue(String::new())).await {
-                        Ok(()) => true,
-                        Err(StepError::Platform(PlatformError::Unsupported(_))) => false,
-                        Err(e) => return Err(e),
-                    }
-                }
-                _ => false,
+        for again in [false, true] {
+            if clear {
+                self.empty(run, source, field, dest, text, again, sent)
+                    .await?;
+                *sent = true;
+            }
+            self.type_segments(run, text, field, dest, clear, sent)
+                .await?;
+            // A page that was not ready for the keys is so the next time.
+            let amiss = match field.filter(|_| clear && run.in_a_page) {
+                Some(f) => self.typed_amiss(run, f, text).await,
+                None => None,
             };
-            if !cleared {
-                self.has_keys_for(text)?;
-                let keys = self.input.backend();
-                let combos = match field.is_some_and(is_a_terminals) {
-                    true => vec![keys.clear_command()],
-                    false => vec![keys.select_all(), KeyCombo::named(NamedKey::Delete)],
+            match amiss {
+                Some(what) if again => return Err(PlatformError::NotTaken(what.into()).into()),
+                Some(_) => {}
+                None => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// Delete what is in `field`, or wherever the focus is, before `text` is
+    /// typed there. `again`: that was typed there already, and something was
+    /// amiss.
+    #[allow(clippy::too_many_arguments)]
+    async fn empty(
+        &self,
+        run: &Run,
+        source: ElementSource,
+        field: Option<&Resolved>,
+        dest: KeyDest,
+        text: &str,
+        again: bool,
+        sent: &mut bool,
+    ) -> Result<(), StepError> {
+        if let Some(f) = field.filter(|_| self.inserts(run, field)) {
+            self.keys_first(run).await?;
+            match self.perform(f, ElementOp::SetValue(String::new())).await {
+                Err(StepError::Platform(PlatformError::Unsupported(_))) => {}
+                r => return r,
+            }
+        }
+        self.has_keys_for(text)?;
+        let keys = self.input.backend();
+        let combos = match field.is_some_and(is_a_terminals) {
+            true => vec![keys.clear_command()],
+            false => vec![keys.select_all(), KeyCombo::named(NamedKey::Delete)],
+        };
+        let live = field.and_then(|f| f.live.as_ref());
+        let overtaken = run.by_keys || live.is_some_and(|l| l.by_keys);
+        // An editor in a page learns only a moment later that all of its text
+        // is selected. What is to be deleted before that stays there.
+        let learns = run.in_a_page && live.is_some_and(|l| !controls::told(l).is_empty());
+        // An editor that was emptied may be drawn anew, and lose what is typed
+        // before that.
+        let redrawn = match field {
+            Some(f) if overtaken => {
+                let several = ElementOp::SetValue("\n".into());
+                f.live.as_ref().is_some_and(|l| l.role == Role::TextArea)
+                    || self.lacks(f, &several).await
+            }
+            _ => false,
+        };
+        for once_more in [false, true] {
+            for combo in &combos {
+                let since = self.router.bus().last_seq();
+                self.key(run, source, field, combo, || Ok(dest)).await?;
+                *sent = true;
+                let rest = match is_shortcut(combo) {
+                    _ if again => SLOW_PAGE,
+                    selects if redrawn || selects && (overtaken || once_more) => self.cfg.rest,
+                    true if learns => PAGE_LEARNS,
+                    _ => continue,
                 };
-                let live = field.and_then(|f| f.live.as_ref());
-                let overtaken = run.by_keys || live.is_some_and(|l| l.by_keys);
-                // An editor in a page learns only a moment later that all of
-                // its text is selected. What is to be deleted before that
-                // stays there.
-                let learns = overtaken
-                    || run.in_a_page && live.is_some_and(|l| !controls::told(l).is_empty());
-                // An editor that was emptied may be drawn anew, and lose what
-                // is typed before that.
-                let redrawn = match field {
-                    Some(f) if overtaken => {
-                        let several = ElementOp::SetValue("\n".into());
-                        f.live.as_ref().is_some_and(|l| l.role == Role::TextArea)
-                            || self.lacks(f, &several).await
-                    }
-                    _ => false,
-                };
-                for once_more in [false, true] {
-                    for combo in &combos {
-                        let since = self.router.bus().last_seq();
-                        self.key(run, source, field, combo, || Ok(dest)).await?;
-                        *sent = true;
-                        if redrawn || (learns || once_more) && is_shortcut(combo) {
-                            tokio::select! {
-                                biased;
-                                () = run.cancel.cancelled() => {}
-                                () = self.rest_since(since) => {}
-                            }
-                        }
-                    }
-                    let Some(f) = field.filter(|f| !is_a_terminals(f)) else {
-                        break;
-                    };
-                    if run.left.is_some() || !self.keeps_text(run, f).await {
-                        break;
-                    }
-                    // Where it cannot be told to be empty, the keys are all
-                    // that there is.
-                    let emptied = self.perform(f, ElementOp::SetValue(String::new()));
-                    if emptied.await.is_ok() {
-                        break;
-                    }
+                tokio::select! {
+                    biased;
+                    () = run.cancel.cancelled() => {}
+                    () = self.rest_as(rest, since) => {}
                 }
             }
-            *sent = true;
+            let Some(f) = field.filter(|f| run.left.is_none() && !is_a_terminals(f)) else {
+                break;
+            };
+            let Some(kept) = self.kept_text(run, f).await else {
+                break;
+            };
+            if again && once_more && plain(&kept).contains(&plain(text)) {
+                return Err(PlatformError::NotTaken(STILL_THERE.into()).into());
+            }
+            // Where it cannot be told to be empty, the keys are all that there
+            // is.
+            let emptied = self.perform(f, ElementOp::SetValue(String::new()));
+            if !again && emptied.await.is_ok() {
+                break;
+            }
         }
-        self.type_segments(run, text, field, dest, clear, sent)
-            .await
+        Ok(())
+    }
+
+    /// What is wrong with what `field`, in a page, shows now that keys have
+    /// typed `text` over what was there. Nothing, as far as that can be told.
+    async fn typed_amiss(&self, run: &Run, field: &Resolved, text: &str) -> Option<&'static str> {
+        let live = field.live.as_ref()?;
+        let typed = self.unshown().as_ref().is_some_and(|k| !k.terminal);
+        // A Return at the end may have sent it.
+        if !typed || run.left.is_some() || text.ends_with(['\n', '\r']) {
+            return None;
+        }
+        self.keys_show(run).await;
+        let now = self.backend(field.source)?.read_live(live.handle).await;
+        let now = now.ok()?.value?;
+        let was = live.value.as_deref().unwrap_or_default();
+        amiss(text, was, &now).filter(|_| !run.cancel.is_cancelled())
     }
 
     /// Does text go into `field` through accessibility or DevTools, if it
@@ -4277,24 +4357,22 @@ impl Engine {
         Err(PlatformError::NotTaken(why).into())
     }
 
-    /// Whether `field` still has text a moment after it was cleared by keys.
+    /// The text that `field` still has a moment after it was cleared by keys.
     /// Not every app selects all with the keys for it: where they are as in
     /// Emacs, Ctrl+A goes to the start of the line.
-    async fn keeps_text(&self, run: &Run, field: &Resolved) -> bool {
-        let (Some(live), Some(backend)) = (&field.live, self.backend(field.source)) else {
-            return false;
-        };
+    async fn kept_text(&self, run: &Run, field: &Resolved) -> Option<String> {
+        let (live, backend) = (field.live.as_ref()?, self.backend(field.source)?);
         let mut news = self.router.bus().subscribe();
         let end = Instant::now() + CLEARED_WITHIN;
         loop {
             let over = Instant::now() >= end;
             let now = backend.read_live(live.handle).await;
-            let text = now.ok().and_then(|l| l.value);
-            if run.cancel.is_cancelled() || text.is_none_or(|t| t.trim().is_empty()) {
-                return false;
+            let text = now.ok()?.value.filter(|t| !t.trim().is_empty())?;
+            if run.cancel.is_cancelled() {
+                return None;
             }
             if over {
-                return true;
+                return Some(text);
             }
             heard(run, &mut news, end).await;
         }
@@ -7092,6 +7170,17 @@ const NEW_LINE_DRAWN: Rest = Rest {
     most: Duration::from_millis(500),
 };
 
+/// The same for the script of a page, which hears of what is selected.
+const PAGE_LEARNS: Rest = NEW_LINE_DRAWN;
+
+/// The same after a key, where a page was not ready the first time.
+const SLOW_PAGE: Rest = Rest {
+    first: Duration::from_millis(800),
+    quiet: Duration::from_millis(500),
+    fade: Duration::from_millis(500),
+    most: Duration::from_millis(2_000),
+};
+
 /// How long an app may take to empty a field after the keys for it.
 const CLEARED_WITHIN: Duration = Duration::from_millis(300);
 
@@ -7493,6 +7582,62 @@ mod doing_tests {
         assert_eq!(doing(&press, Some(&t)), "Pressing");
         // What was not found goes by the name it was asked for by.
         assert_eq!(doing_to(&press, Some("Send")), "Pressing “Send”");
+    }
+}
+
+#[cfg(test)]
+mod typed_over_tests {
+    use super::{STILL_THERE, amiss};
+
+    #[test]
+    fn a_text_that_lost_its_first_letters_is_amiss() {
+        for (text, now) in [
+            ("One.\nTwo.", "ne.\nTwo."),
+            ("Hello there", "llo there\n"),
+            ("Привет всем", "ривет всем"),
+        ] {
+            let what = amiss(text, "Old words.", now).unwrap_or_default();
+            assert!(what.contains("the first letters"), "{now:?}: {what}");
+        }
+    }
+
+    #[test]
+    fn a_text_that_is_there_next_to_another_is_amiss() {
+        for (was, now) in [
+            ("", "New words.New words."),
+            ("Old words.", "New words.\nOld words."),
+            ("Old words.", "Old words. New words."),
+        ] {
+            assert_eq!(amiss("New words.", was, now), Some(STILL_THERE), "{now:?}");
+        }
+    }
+
+    /// Pages make something else of a text, and editors show only a part.
+    #[test]
+    fn a_page_may_make_something_else_of_a_text() {
+        for (text, was, now) in [
+            ("New words.", "Old words.", "New words.\n"),
+            ("New words.", "Old words.", "NEW\u{a0}WORDS."),
+            ("New words.", "Old words.", ""),
+            ("New words.", "Old words.", "words."),
+            ("One.\nTwo.", "", "Two."),
+            ("One.\nwo.", "", "wo."),
+            ("- Milk", "", "Milk"),
+            ("1. Milk", "", "Milk"),
+            ("# Plans", "", "Plans"),
+            ("[x] Milk", "", "Milk"),
+            ("@dana hello", "", "hello"),
+            ("https://example.com hello", "", "hello"),
+            ("https://example.com", "https://", "example.com"),
+            ("example.com", "https://", "https://example.com"),
+            ("5551234567", "+1", "+15551234567"),
+            ("0170 555 01", "", "170 555 01"),
+            ("Oslo", "Bergen", "Oslo, Norway"),
+            ("teh", "", "the"),
+            ("", "Old words.", "Old words."),
+        ] {
+            assert_eq!(amiss(text, was, now), None, "{text:?} as {now:?}");
+        }
     }
 }
 
