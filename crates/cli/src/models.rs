@@ -605,11 +605,24 @@ fn planner_spec(
     let paths = store.ready(m).map_err(|e| e.to_string())?;
     let weights = path_of(m, &paths, FileRole::Model)?;
     let program = llama_server(store, m, program)?;
-    let mut spec = ServerSpec::llama_text(program, &weights, CONTEXT).named(m.id);
+    let mut spec = ServerSpec::llama_text(program, &weights, CONTEXT)
+        .named(m.id)
+        .for_memory(memory());
     if m.file(FileRole::Adapter).is_some() {
         spec = spec.with_adapter(&path_of(m, &paths, FileRole::Adapter)?);
     }
     Ok(spec)
+}
+
+/// How much memory this computer has, in bytes. Not asked on a Mac: its
+/// graphics chip does the work there, so the model is not kept twice.
+fn memory() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    return deskmage_platform_linux::memory::total();
+    #[cfg(windows)]
+    return deskmage_platform_win::memory();
+    #[cfg(not(any(target_os = "linux", windows)))]
+    None
 }
 
 /// Loads a planning model (blocking) and keeps it loaded for the other

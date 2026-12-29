@@ -58,6 +58,9 @@ pub use ffi::overlay::WinOverlay;
 /// The daemon's named pipe, private to the user.
 #[cfg(windows)]
 pub use ffi::pipe;
+/// How much memory this computer has, in bytes.
+#[cfg(windows)]
+pub use ffi::system::memory;
 
 /// Platform name used in error messages.
 pub const PLATFORM: &str = "Windows";

@@ -135,7 +135,20 @@ a design from 2016) it took 8 to 94 s, half of them less than 35 s, and it did t
   before, one or two of them went wrong here and there, and we fixed in Deskmage what they showed.
   These Macs are small virtual machines, and a request took 32 to 350 s there.
 
-**Speed.** It needs no graphics card, and about 4.4 GB of memory while it works. One turn (reading
+**Memory.** Measured on Linux after it had filled in forms. Most of it is the model's file (3.4 GB without a
+graphics card), which the system can take back when other programs need the room:
+
+| | Memory | On the graphics card |
+|---|---|---|
+| Without a graphics card | 4.8 GB | |
+| Without one, on a computer with less than 12 GB | 3.7 GB | |
+| With one | 3.0 GB | 1.8 GB |
+
+With little memory, Deskmage does not keep a second copy of the model that the processor reads faster. Three forms
+then took 14 to 21 s in place of 10 to 18 s, with the same answers, on eight cores of an older server processor.
+The model is let go of ten minutes after the last request.
+
+**Speed.** It needs no graphics card. One turn (reading
 a file manager's window and answering with a step) took 0.6 to 2.3 s on 4 threads of the newer
 processor, and 0.4 to 1.3 s on 8. On the older one, turns in all those apps took 1.6 to 16 s, half
 of them less than 5 s. We have not timed it on a laptop.

@@ -16,7 +16,9 @@ use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
 };
-use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTimeAsFileTime};
+use windows::Win32::System::SystemInformation::{
+    GetLocalTime, GetSystemTimeAsFileTime, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+};
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetEvent,
@@ -49,6 +51,18 @@ pub fn today() -> String {
     // SAFETY: a plain query without arguments.
     let t = unsafe { GetLocalTime() };
     crate::clock::written_out(t.wYear, t.wMonth, t.wDay, t.wDayOfWeek)
+}
+
+/// How much memory this computer has, in bytes, if Windows says.
+pub fn memory() -> Option<u64> {
+    let mut m = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `m` is a valid out pointer for the call, and says its own size,
+    // as the call asks for.
+    unsafe { GlobalMemoryStatusEx(&mut m) }.ok()?;
+    (m.ullTotalPhys != 0).then_some(m.ullTotalPhys)
 }
 
 /// The process that owns a window (its top-level window's).

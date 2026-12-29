@@ -2,6 +2,14 @@
 
 All notable changes to `deskmage` are documented in this file.
 
+## [Unreleased]
+
+### Changed
+
+- **The local model takes 1 GB less on a computer with less than 12 GB of memory:**
+  3.7 GB in place of 4.8 GB, on Linux and Windows without a graphics card. It is
+  slower there, with the same answers. [What it takes](docs/MODEL.md).
+
 ## [0.3.3] — 2026-12-29
 
 There is no release 0.3.2: that was a step on the way, which was

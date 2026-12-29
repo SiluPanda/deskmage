@@ -44,6 +44,7 @@ pub mod keys;
 pub mod kwin;
 #[cfg(unix)]
 pub mod layout;
+pub mod memory;
 #[cfg(unix)]
 pub mod overlay;
 #[cfg(unix)]

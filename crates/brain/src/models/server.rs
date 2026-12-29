@@ -49,6 +49,10 @@ pub struct ServerSpec {
     pub api_path: String,
 }
 
+/// A computer sold with 8 GB has less than this, and one with 16 GB has more,
+/// whatever its graphics chip keeps for itself.
+const LITTLE_MEMORY: u64 = 12 << 30;
+
 impl ServerSpec {
     /// llama.cpp's server for a vision model and its projector, on this
     /// machine only.
@@ -83,6 +87,20 @@ impl ServerSpec {
     pub fn with_adapter(mut self, adapter: &Path) -> Self {
         self.args
             .extend(["--lora".into(), adapter.to_string_lossy().into_owned()]);
+        self
+    }
+
+    /// The same, on a computer with this many bytes of memory, if that is
+    /// known. By default the server keeps much of the model twice: as it is
+    /// in the file, and once more in the order that the processor reads
+    /// fastest. For our planner that is 1 GB. Without it, the processor reads
+    /// about a quarter slower, which is still better than a computer that
+    /// runs out of memory.
+    pub fn for_memory(mut self, bytes: Option<u64>) -> Self {
+        if bytes.is_some_and(|b| b < LITTLE_MEMORY) {
+            // As a setting, not an argument: builds that don't know it start.
+            self.env.push(("LLAMA_ARG_REPACK".into(), "0".into()));
+        }
         self
     }
 
@@ -511,6 +529,25 @@ mod tests {
             assert!(!lists_a_card(none), "{none}");
         }
         assert!(!has_card(Path::new("/no/such/llama-server")));
+    }
+
+    #[test]
+    fn only_a_computer_with_little_memory_keeps_the_model_once() {
+        let setting = |bytes| {
+            ServerSpec::llama_text("llama-server".into(), Path::new("m.gguf"), 16_384)
+                .for_memory(bytes)
+                .env
+                .into_iter()
+                .find(|(k, _)| k == "LLAMA_ARG_REPACK")
+                .map(|(_, v)| v)
+        };
+        // 8 GB, of which Linux and Windows show a little less.
+        assert_eq!(setting(Some(8_201_000_000)).as_deref(), Some("0"));
+        assert_eq!(setting(Some(LITTLE_MEMORY - 1)).as_deref(), Some("0"));
+        assert_eq!(setting(Some(LITTLE_MEMORY)), None);
+        // 16 GB, of which a graphics chip has 2.
+        assert_eq!(setting(Some(14_900_000_000)), None);
+        assert_eq!(setting(None), None);
     }
 
     #[test]
