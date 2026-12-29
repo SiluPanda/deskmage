@@ -195,6 +195,7 @@ unsafe extern "C" {
     fn od_test_keychain_ui_guard() -> i32;
     fn od_test_capture_start_race() -> i32;
     fn od_test_secure_walk() -> i32;
+    fn od_test_watch() -> i32;
     fn od_test_text_changes(old: *const c_char, new: *const c_char) -> i32;
     fn od_test_app_around(executable: *const c_char) -> i32;
     fn od_test_age(pid: i32) -> i64;
@@ -1560,6 +1561,21 @@ mod tests {
             (64, "an element that could not be read was passed over"),
             (128, "a vanished element gave the app up"),
             (256, "the fields reported were not those in the region"),
+        ];
+        for (bit, what) in expect {
+            assert_eq!(bits & bit, bit, "{what} ({bits:#b})");
+        }
+    }
+
+    #[test]
+    fn an_app_is_heard_only_once_macos_has_noted_all_that_it_is_to_tell() {
+        // SAFETY: no arguments; the hook watches this process and asks no app.
+        let bits = unsafe { od_test_watch() };
+        let expect = [
+            (1, "it was heard before the main queue had got to it"),
+            (2, "it was not heard where nothing serves the main queue"),
+            (4, "it was still heard after the watch was stopped"),
+            (8, "a watch was let in after it was stopped"),
         ];
         for (bit, what) in expect {
             assert_eq!(bits & bit, bit, "{what} ({bits:#b})");

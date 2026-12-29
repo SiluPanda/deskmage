@@ -1949,6 +1949,7 @@ private final class AXWatch: @unchecked Sendable {
     let observer: AXObserver
     let callback: ODAXCallback
     let context: UnsafeMutableRawPointer?
+    private let stopped = Locked(false)
 
     init(pid: pid_t, app: AXUIElement, observer: AXObserver, callback: @escaping ODAXCallback, context: UnsafeMutableRawPointer?) {
         self.pid = pid
@@ -1956,6 +1957,45 @@ private final class AXWatch: @unchecked Sendable {
         self.observer = observer
         self.callback = callback
         self.context = context
+    }
+
+    private var source: CFRunLoopSource { AXObserverGetRunLoopSource(observer) }
+    var isHeard: Bool { CFRunLoopContainsSource(axThread.runLoop, source, .defaultMode) }
+
+    /// Hear what the app tells from here on, and has told since it was asked
+    /// to: that waits in the observer's port.
+    ///
+    /// A browser's pages are in processes of their own. What those are to
+    /// tell macOS notes on the main queue, one notification at a time, and
+    /// reads when it is told of such a process: here, on the observer thread,
+    /// with no lock. Read while it grows, that list ends in a crash. So it is
+    /// complete before anything is heard.
+    func begin() {
+        if mainLoopRuns.with({ $0 }) {
+            DispatchQueue.main.async { self.listen() }
+        } else {
+            listen()
+        }
+    }
+
+    private func listen() {
+        // The main queue may get to this only after the watch was stopped.
+        stopped.with { stopped in
+            guard !stopped else { return }
+            // Adding a source is thread-safe; wake the loop so it is picked up.
+            CFRunLoopAddSource(axThread.runLoop, source, .defaultMode)
+            CFRunLoopWakeUp(axThread.runLoop)
+        }
+    }
+
+    /// On the observer thread, so no callback for this watch is running (but
+    /// the caller's own) or can start once this returns.
+    func stop() {
+        stopped.with { $0 = true }
+        for n in watchedNotifications {
+            AXObserverRemoveNotification(observer, app, n as CFString)
+        }
+        CFRunLoopRemoveSource(axThread.runLoop, source, .defaultMode)
     }
 }
 
@@ -2042,9 +2082,7 @@ public func od_ax_watch(_ pid: Int32, _ callback: ODAXCallback?, _ context: Unsa
         w.table[id] = watch
         return id
     }
-    // Adding a source is thread-safe; wake the loop so it is picked up.
-    CFRunLoopAddSource(axThread.runLoop, AXObserverGetRunLoopSource(observer), .defaultMode)
-    CFRunLoopWakeUp(axThread.runLoop)
+    watch.begin()
     return id
 }
 
@@ -2055,13 +2093,32 @@ public func od_ax_watch(_ pid: Int32, _ callback: ODAXCallback?, _ context: Unsa
 @_cdecl("od_ax_unwatch")
 public func od_ax_unwatch(_ id: UInt64) {
     guard let watch = watches.with({ $0.table.removeValue(forKey: id) }) else { return }
-    // On the observer thread, so no callback for this watch is running
-    // (but the caller's own) or can start once this returns.
-    let loop = Unchecked(axThread.runLoop)
-    axThread.sync {
-        for n in watchedNotifications {
-            AXObserverRemoveNotification(watch.observer, watch.app, n as CFString)
-        }
-        CFRunLoopRemoveSource(loop.value, AXObserverGetRunLoopSource(watch.observer), .defaultMode)
+    axThread.sync { watch.stop() }
+}
+
+/// For the tests of when a watch hears anything; no app is asked. A bit for
+/// each rule that holds: 1 not before the main queue has got to it; 2 at once
+/// where nothing serves that queue; 4 not once it is stopped; 8 nor when the
+/// main queue gets to it after that.
+@_cdecl("od_test_watch")
+public func od_test_watch() -> Int32 {
+    var observer: AXObserver?
+    guard AXObserverCreate(getpid(), observerCallback, &observer) == .success, let observer else { return 0 }
+    let watch = AXWatch(pid: getpid(), app: appElement(getpid()), observer: observer, callback: { _, _, _, _ in }, context: nil)
+    var bits: Int32 = 0
+    let ran = mainLoopRuns.with { runs in
+        defer { runs = true }
+        return runs
     }
+    watch.begin()
+    if !watch.isHeard { bits |= 1 }
+    mainLoopRuns.with { $0 = false }
+    watch.begin()
+    if watch.isHeard { bits |= 2 }
+    axThread.sync { watch.stop() }
+    if !watch.isHeard { bits |= 4 }
+    watch.begin()
+    if !watch.isHeard { bits |= 8 }
+    mainLoopRuns.with { $0 = ran }
+    return bits
 }

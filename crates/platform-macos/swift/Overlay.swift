@@ -637,6 +637,10 @@ public func od_overlay_set_callback(_ cb: OverlayCallback?, _ ctx: UnsafeMutable
     sink.with { $0 = (cb, UInt(bitPattern: ctx)) }
 }
 
+/// Whether the main thread does what is put on its queue: while the overlay
+/// runs, and never in a test without one.
+let mainLoopRuns = Locked(false)
+
 /// Run the overlay on the main thread until `od_overlay_quit`. `flags`:
 /// 1 menu-bar item, 2 global command-bar hotkey (⌃⌥Space), 4 regular app
 /// (Dock icon) instead of an accessory. False if not on the main thread.
@@ -648,8 +652,10 @@ public func od_overlay_run(_ flags: UInt32) -> Bool {
         app.setActivationPolicy(flags & 4 != 0 ? .regular : .accessory)
         let o = Overlay(flags: flags)
         Overlay.shared = o
+        mainLoopRuns.with { $0 = true }
         o.start()
         app.run()
+        mainLoopRuns.with { $0 = false }
         Overlay.shared = nil
     }
     return true
