@@ -354,6 +354,10 @@ fn in_front(screen: &Snapshot) -> Vec<Field> {
     });
     let forms = pages.map(|p| form::read(elements, p));
     let form = forms.max_by_key(Vec::len).filter(|f| !f.is_empty());
+    // Around a page is only what the browser itself has. On a Mac, three of
+    // Chrome's buttons there open lists, as fields do.
+    let is_a_page = |i: usize| elements[i].role == Role::WebArea && is_in_front(i);
+    let front = front.filter(|_| !(0..elements.len()).any(is_a_page));
     let form = form.or_else(|| Some(form::read(elements, front?)));
     form.filter(|f| f.len() >= FIELDS).unwrap_or_default()
 }

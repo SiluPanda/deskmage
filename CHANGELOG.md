@@ -10,6 +10,14 @@ All notable changes to `deskmage` are documented in this file.
   3.7 GB in place of 4.8 GB, on Linux and Windows without a graphics card. It is
   slower there, with the same answers. [What it takes](docs/MODEL.md).
 
+### Fixed
+
+- **Forms in Chrome on a Mac:** buttons of Chrome's own were taken for the fields
+  of the form.
+- **The first look at a browser on Windows:** a browser tells of its page only
+  once it is asked, so the first look could find none, and Deskmage opened another
+  browser. It now waits for the page, for two seconds at most.
+
 ## [0.3.3] — 2026-12-29
 
 There is no release 0.3.2: that was a step on the way, which was

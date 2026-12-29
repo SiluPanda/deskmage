@@ -259,6 +259,10 @@ pub struct ObserveScope {
     /// Also these commands of the app's closed menus, put last
     /// ([`crate::menus`]). A backend without such menus leaves it.
     pub menus: Option<MenuLook>,
+    /// While a browser in front does not tell of its page yet, answer that
+    /// it is [`PlatformError::Starting`]. A backend that cannot know leaves
+    /// it.
+    pub with_page: bool,
 }
 
 /// How far a slider goes, and where it stands, as numbers. Its value may say

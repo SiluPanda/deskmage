@@ -615,6 +615,7 @@ struct Uia {
     handles: HashMap<u64, (IUIAutomationElement, u64)>,
     /// Handles of the elements with no runtime id.
     unnamed: uia::Handles,
+    page: uia::PageToCome,
     generation: u64,
     jobs: mpsc::Sender<Job>,
     subs: Vec<Subscription>,
@@ -675,6 +676,7 @@ impl Uia {
             name,
             handles: HashMap::new(),
             unnamed: uia::Handles::default(),
+            page: uia::PageToCome::default(),
             generation: 0,
             jobs,
             subs: Vec::new(),
@@ -805,8 +807,10 @@ impl Uia {
         let mut elements: Vec<RawElement> = Vec::new();
         // Where each element is in there, by its identity.
         let mut seen: HashMap<u64, u32> = HashMap::new();
-        // The pages, and how many windows were looked at with each.
+        // The pages, and how many windows were looked at with each. Whether
+        // the first window has one with something in it, and any tabs.
         let (mut pages, mut looked) = (Vec::new(), 0);
+        let (mut filled, mut tabs) = (false, false);
         let mut stack: Vec<(IUIAutomationElement, Option<u32>, u32)> =
             windows.iter().rev().map(|w| (w.clone(), None, 0)).collect();
         while let Some((el, parent, depth)) = stack.pop() {
@@ -849,7 +853,9 @@ impl Uia {
                     }
                 }
             }
+            tabs |= looked == 1 && n.role == Role::Tab;
             if n.control_type == control::DOCUMENT && n.in_a_page {
+                filled |= looked == 1 && !kids.is_empty();
                 pages.push((looked, el.clone()));
             }
             let idx = elements.len() as u32;
@@ -886,6 +892,18 @@ impl Uia {
             }
         }
         self.next_generation();
+        let (_, _, first) = ids(&windows[0]);
+        if scope.with_page && first == front {
+            // A bubble of the browser's ("Save password?") is a window too,
+            // with the page in the one behind it.
+            let there = filled || !tabs && !pages.is_empty();
+            let class = read_cached(&windows[0]).class;
+            let now = std::time::Instant::now();
+            if self.page.look_again(first, &class, there, now) {
+                let app = system::app_context(pid, None);
+                return Err(PlatformError::Starting(app.name));
+            }
+        }
         let title = elements
             .first()
             .map(|e| e.label.clone())

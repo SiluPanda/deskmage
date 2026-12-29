@@ -239,6 +239,35 @@ fn a_form_is_filled_in_from_a_text_behind_a_tab() {
     assert_eq!(end, [want]);
 }
 
+/// On a Mac, three buttons around a page in Chrome open lists, as fields do. A
+/// page that shows only the text is no form with those three.
+#[test]
+fn what_a_browser_has_around_a_page_is_no_form() {
+    let mut play = Play::new("read the CV, then fill in the application and save it");
+    let mut cv = page(
+        "Job Desk",
+        "        tab \"CV\" !\n        tab \"Application\"\n        heading \"Dana Whitfield\"",
+    );
+    let screen = Arc::make_mut(&mut cv);
+    for label in ["View site information", "Chrome", "Tab search"] {
+        let i = u32::try_from(screen.elements.len()).unwrap();
+        screen.elements.push(Element {
+            token: ElementToken::new(7, i),
+            role: Role::PopUpButton,
+            label: label.into(),
+            parent: Some(0),
+            identity: u64::from(i),
+            ..screen.elements[2].clone()
+        });
+    }
+    assert_eq!(in_front(&cv), []);
+    let mut steps = play.steps(&cv, Some(CV));
+    if steps == ["press CV"] {
+        steps = play.steps(&cv, Some(CV));
+    }
+    assert_eq!(steps, ["press Application"]);
+}
+
 /// Steps stop at the first that fails, and those after it are still to do. A
 /// field that takes nothing twice is given up.
 #[test]

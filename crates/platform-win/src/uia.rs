@@ -7,6 +7,8 @@
 //! whose condition ([`value_query`]) leaves password fields out, so their
 //! text is never requested from the app.
 
+use std::time::{Duration, Instant};
+
 use deskmage_core::events::AxNotification;
 use deskmage_core::geometry::Rect;
 use deskmage_core::platform::{PlatformError, Taken};
@@ -546,6 +548,40 @@ pub fn looks_at_the_shells(windows: &[(String, bool)]) -> bool {
     windows.iter().any(in_front) || windows.iter().all(|(class, _)| is_the_shells(class))
 }
 
+/// How long a browser may take to tell of its page.
+const PAGE_COMES_WITHIN: Duration = Duration::from_secs(2);
+
+/// The window whose page is to come. A browser tells of its pages only once
+/// somebody asks, so whoever asks first sees its buttons and no page.
+#[derive(Debug, Default)]
+pub struct PageToCome {
+    missed: Option<(isize, Instant)>,
+}
+
+impl PageToCome {
+    /// Whether to look at `window`, which is in front, once more: one of a
+    /// browser that shows no page. Some have none (the browser's own task
+    /// manager), so it is waited for once, until there is one.
+    pub fn look_again(&mut self, window: isize, class: &str, page: bool, now: Instant) -> bool {
+        let known = self.missed.filter(|(w, _)| *w == window);
+        if page || !is_a_browsers(class) {
+            if known.is_some() {
+                self.missed = None;
+            }
+            return false;
+        }
+        let since = known.map_or(now, |(_, since)| since);
+        self.missed = Some((window, since));
+        now.duration_since(since) < PAGE_COMES_WITHIN
+    }
+}
+
+/// The class of a window that shows pages: of Chrome, Edge and the apps made
+/// with them, and of Firefox.
+fn is_a_browsers(class: &str) -> bool {
+    matches!(class, "Chrome_WidgetWin_1" | "MozillaWindowClass")
+}
+
 /// The notification for an automation event.
 pub fn event_notification(id: i32) -> AxNotification {
     use event::*;
@@ -993,6 +1029,38 @@ mod tests {
             ("CabinetWClass", false),
         ] {
             assert_eq!(is_a_folder_tree(class), is, "{class}");
+        }
+    }
+
+    /// The first look at a browser finds no page, and a later one does. A
+    /// window that never has one is waited for once, and not by every look.
+    #[test]
+    fn a_browsers_page_is_waited_for_once() {
+        let (chrome, start) = ("Chrome_WidgetWin_1", Instant::now());
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut p = PageToCome::default();
+        for (ms, window, class, page, again) in [
+            (0, 7, "Notepad", false, false),
+            (0, 7, chrome, true, false),
+            // A new browser, whose page comes.
+            (100, 8, chrome, false, true),
+            (400, 8, chrome, false, true),
+            (500, 8, chrome, true, false),
+            // It goes to another page.
+            (60_000, 8, chrome, false, true),
+            (60_300, 8, chrome, true, false),
+            // One without a page.
+            (70_000, 9, chrome, false, true),
+            (71_900, 9, chrome, false, true),
+            (72_000, 9, chrome, false, false),
+            (99_000, 9, chrome, false, false),
+            // Another window with a page changes nothing for that one.
+            (99_100, 8, chrome, true, false),
+            (99_200, 9, chrome, false, false),
+            (99_300, 10, "MozillaWindowClass", false, true),
+        ] {
+            let told = p.look_again(window, class, page, at(ms));
+            assert_eq!(told, again, "{ms} ms, window {window}");
         }
     }
 }

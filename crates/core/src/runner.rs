@@ -1632,17 +1632,20 @@ impl Engine {
     /// a page is never listed twice. An extra backend that fails is left
     /// out and the primary's view kept: the OS tree is still true.
     async fn raw_snapshot(&self) -> Result<Vec<RawSnapshot>, StepError> {
-        self.raw_snapshot_and(None).await
+        self.raw_snapshot_and(None, false).await
     }
 
-    /// The same, with these commands of the app's closed menus.
+    /// The same, with these commands of the app's closed menus, and with a
+    /// browser's page or not at all yet ([`ObserveScope::with_page`]).
     async fn raw_snapshot_and(
         &self,
         menus: Option<MenuLook>,
+        with_page: bool,
     ) -> Result<Vec<RawSnapshot>, StepError> {
         let scope = ObserveScope {
             visible_only: true,
             menus,
+            with_page,
             ..Default::default()
         };
         let mut parts = self.primary.snapshot(&scope).await?;
@@ -1791,7 +1794,7 @@ impl Engine {
 
     /// All that can be seen, and the last event before that look. An app in
     /// front that is still starting is given a moment: it tells nothing of
-    /// its window before.
+    /// its window before. So is a browser that does not tell of its page yet.
     async fn look_once_it_answers(
         &self,
         batch: Option<&CancellationToken>,
@@ -1803,9 +1806,9 @@ impl Engine {
         let end = Instant::now() + self.cfg.app_window_timeout;
         loop {
             let before = self.router.bus().last_seq();
-            match self.raw_snapshot_and(menus.clone()).await {
-                Err(StepError::Platform(PlatformError::Starting(_)))
-                    if Instant::now() < end && !cancel.is_cancelled() => {}
+            let more = Instant::now() < end && !cancel.is_cancelled();
+            match self.raw_snapshot_and(menus.clone(), more).await {
+                Err(StepError::Platform(PlatformError::Starting(_))) if more => {}
                 parts => return Ok((before, parts?)),
             }
             heard_or(cancel, &mut news, end.min(Instant::now() + LOOK_AGAIN)).await;
@@ -1826,7 +1829,8 @@ impl Engine {
             .capture
             .as_ref()
             .ok_or_else(|| PlatformError::unsupported("screen capture"))?;
-        let parts = self.raw_snapshot().await?;
+        // A page that is not told of yet may have such a field too.
+        let (_, parts) = self.look_once_it_answers(None, None).await?;
         let mut mask = SecureFieldMask::from_raw(&parts);
         if let Some(s) = self.current_snapshot() {
             mask = mask.union(&SecureFieldMask::from_snapshot(&s));
@@ -2964,7 +2968,7 @@ impl Engine {
             return Ok(None);
         }
         let look = MenuLook::Named(label.into());
-        let parts = self.raw_snapshot_and(Some(look)).await?;
+        let parts = self.raw_snapshot_and(Some(look), false).await?;
         let mut found: Vec<&RawElement> = Vec::new();
         for p in parts.iter().filter(|p| p.source == self.primary_source) {
             for (i, e) in p.elements.iter().enumerate() {
@@ -13736,6 +13740,8 @@ mod page_backend_tests {
         blank: usize,
         /// What it says to each of these looks instead.
         refuses: Option<PlatformError>,
+        /// It only refuses to be looked at without its page.
+        pageless: bool,
         looks: std::sync::atomic::AtomicUsize,
         input: Arc<RecordingInput>,
     }
@@ -13755,15 +13761,25 @@ mod page_backend_tests {
             blank: usize,
             refuses: Option<PlatformError>,
         ) -> Arc<Self> {
-            Arc::new(Shelf {
+            Arc::new(Self::with(apps, menus, blank, refuses))
+        }
+
+        fn with(
+            apps: Vec<&'static str>,
+            menus: usize,
+            blank: usize,
+            refuses: Option<PlatformError>,
+        ) -> Self {
+            Shelf {
                 apps,
                 front: Mutex::new(app("Notes", 99)),
                 menus,
                 blank,
                 refuses,
+                pageless: false,
                 looks: Default::default(),
                 input: Arc::default(),
-            })
+            }
         }
 
         fn escapes(&self) -> usize {
@@ -13798,9 +13814,10 @@ mod page_backend_tests {
         fn name(&self) -> &'static str {
             "shelf"
         }
-        fn snapshot<'a>(&'a self, _: &'a ObserveScope) -> PlatformFuture<'a, Vec<RawSnapshot>> {
+        fn snapshot<'a>(&'a self, s: &'a ObserveScope) -> PlatformFuture<'a, Vec<RawSnapshot>> {
             let n = self.looks.fetch_add(1, Ordering::SeqCst);
-            let shown = match (n < self.blank, &self.refuses) {
+            let blank = n < self.blank && (s.with_page || !self.pageless);
+            let shown = match (blank, &self.refuses) {
                 (true, Some(e)) => Err(e.clone()),
                 (true, None) if n == 0 => Err(PlatformError::Backend("it does not answer".into())),
                 (true, None) => Ok(Vec::new()),
@@ -13908,6 +13925,28 @@ mod page_backend_tests {
             }
         }
         assert_eq!(starting.to_string(), "Notes is still starting");
+    }
+
+    /// A browser tells of its page a moment after the first look, and whoever
+    /// looks finds it. One that never does is shown as it is, and no error.
+    #[tokio::test(start_paused = true)]
+    async fn a_look_waits_for_the_page_of_a_browser() {
+        let says = PlatformError::Starting("Chrome".into());
+        for (blank, looks, most) in [
+            (0, 1, Duration::ZERO),
+            (2, 3, 2 * LOOK_AGAIN),
+            (usize::MAX, 9, Duration::from_millis(800)),
+        ] {
+            let desk = Arc::new(Shelf {
+                pageless: true,
+                ..Shelf::with(Vec::new(), 0, blank, Some(says.clone()))
+            });
+            let began = Instant::now();
+            let seen = desk.engine().observe().await.unwrap();
+            assert_eq!(seen.elements[0].label, "Untitled");
+            assert_eq!(began.elapsed(), most, "{blank}");
+            assert_eq!(desk.looks.load(Ordering::SeqCst), looks);
+        }
     }
 
     /// A person who stops the batch does not wait for the app either, nor
