@@ -1581,7 +1581,10 @@ impl Engine {
 
     /// The same for an input that came after the event `since`.
     async fn rest_since(&self, since: u64) {
-        let r = self.cfg.rest;
+        self.rest_as(self.cfg.rest, since).await;
+    }
+
+    async fn rest_as(&self, r: Rest, since: u64) {
         let bus = self.router.bus();
         let mut rx = bus.subscribe();
         let start = Instant::now();
@@ -4369,6 +4372,7 @@ impl Engine {
                 if run.in_a_chat && segments[i + 1..].iter().any(|s| !s.is_empty()) {
                     ret.mods = Modifiers::from_list(&[Modifier::Shift]);
                 }
+                let since = self.router.bus().last_seq();
                 let pressed = match field {
                     Some(f) if semantic => self.backend_key(run, f.source, Some(f), &ret).await?,
                     _ => false,
@@ -4378,10 +4382,9 @@ impl Engine {
                     self.keyed(run, || self.input.tap(&ret, dest)).await?;
                 }
                 if run.in_a_page {
-                    let drawn = Instant::now() + NEW_LINE_DRAWN;
                     tokio::select! {
                         () = run.cancel.cancelled() => {}
-                        () = tokio::time::sleep_until(drawn) => {}
+                        () = self.rest_as(NEW_LINE_DRAWN, since) => {}
                     }
                 }
                 *sent = true;
@@ -7069,8 +7072,14 @@ const POPUP_GOES_WITHIN: Duration = Duration::from_millis(150);
 const TOOLTIP_LOOK: Duration = Duration::from_millis(10);
 
 /// Some editors in web pages draw a new line only with the next frame, and
-/// put what is typed before that in front of all that is there.
-const NEW_LINE_DRAWN: Duration = Duration::from_millis(50);
+/// put what is typed before that in front of all that is there. The page tells
+/// of it, and of the letters before it.
+const NEW_LINE_DRAWN: Rest = Rest {
+    first: Duration::from_millis(300),
+    quiet: Duration::from_millis(50),
+    fade: Duration::ZERO,
+    most: Duration::from_millis(500),
+};
 
 /// How long an app may take to empty a field after the keys for it.
 const CLEARED_WITHIN: Duration = Duration::from_millis(300);

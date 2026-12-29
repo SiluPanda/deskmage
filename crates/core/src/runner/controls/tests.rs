@@ -1,3 +1,4 @@
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
 
 use super::*;
@@ -53,6 +54,9 @@ struct Ways {
     /// it is empty, and one that a key has emptied loses what is typed before
     /// it is drawn anew.
     safari: bool,
+    /// How long an editor takes to draw a new line. What is typed before that
+    /// goes in front of all that is there.
+    draws: Duration,
 }
 
 /// [`Role`] is not `Copy`.
@@ -104,6 +108,7 @@ const MAC: Ways = Ways {
     takes_up: false,
     one_line: false,
     safari: false,
+    draws: Duration::ZERO,
 };
 /// Chrome and Edge on Windows.
 const WINDOWS: Ways = Ways {
@@ -230,6 +235,7 @@ struct Page {
     state: Mutex<State>,
     looks: AtomicUsize,
     input: RecordingInput,
+    router: OnceLock<Arc<EventRouter>>,
 }
 
 impl Page {
@@ -261,6 +267,7 @@ impl Page {
             }),
             looks: AtomicUsize::new(0),
             input: RecordingInput::default(),
+            router: OnceLock::new(),
         });
         let engine = Engine::new(EngineParts {
             primary: page.clone(),
@@ -277,6 +284,7 @@ impl Page {
             firewall: Firewall::default(),
             config: EngineConfig::default(),
         });
+        let _ = page.router.set(engine.router().clone());
         (page, engine)
     }
 
@@ -571,6 +579,18 @@ impl PlatformInput for Page {
             (Key::Named(NamedKey::Return), BODY) if s.shift => {
                 s.body.0.push('\n');
                 s.body.2 = s.body.0.clone();
+                let drawn = Instant::now() + self.its.draws;
+                s.drawn = Some(drawn);
+                // It tells of the letters before that.
+                let router = self.router.get().unwrap();
+                for at in [drawn - self.its.draws / 5, drawn] {
+                    let router = router.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep_until(at).await;
+                        let n = crate::events::AxNotification::ValueChanged;
+                        router.ax_notification(ElementSource::Ax, n, None, Some(7));
+                    });
+                }
             }
             // It is sent.
             (Key::Named(NamedKey::Return), BODY) => s.body = Default::default(),
@@ -581,8 +601,10 @@ impl PlatformInput for Page {
     }
     fn post_text(&self, text: &str, dest: KeyDest) -> PlatformResult<()> {
         let mut s = self.state.lock().unwrap();
-        if s.focus == BODY && s.drawn.is_none_or(|t| t <= Instant::now()) {
-            s.body.0 += text;
+        let drawn = s.drawn.is_none_or(|t| t <= Instant::now());
+        if s.focus == BODY && (drawn || !self.its.safari) {
+            let at = if drawn { s.body.0.len() } else { 0 };
+            s.body.0.insert_str(at, text);
             s.body.2 = s.body.0.clone();
         }
         for c in text.chars().filter(|_| !self.its.deaf) {
@@ -1135,6 +1157,27 @@ async fn an_editor_gets_lines_where_none_is_sent() {
             assert_eq!(known, knows, "{value:?} {mode:?}");
             let arrived = knows != "Old words.";
             assert_eq!(done == BatchStatus::Completed, arrived, "{done:?}");
+        }
+    }
+}
+
+/// A page may be busy, and draw a new line late.
+#[tokio::test(start_paused = true)]
+async fn an_editor_gets_its_lines_in_their_order() {
+    for draws in [0, 30, 100, 220].map(Duration::from_millis) {
+        for one_line in [false, true] {
+            let (page, e) = Page::new(Ways {
+                chat: true,
+                one_line,
+                draws,
+                ..WINDOWS
+            });
+            let old = String::from("Old words.");
+            page.state.lock().unwrap().body = (old.clone(), false, old);
+            let done = set(&e, ExecMode::Auto, "Body", "One.\nTwo.\n\nThree.").await;
+            assert_eq!(done, BatchStatus::Completed, "{draws:?}");
+            let known = page.state.lock().unwrap().body.2.clone();
+            assert_eq!(known, "One.\nTwo.\n\nThree.", "{draws:?}");
         }
     }
 }
