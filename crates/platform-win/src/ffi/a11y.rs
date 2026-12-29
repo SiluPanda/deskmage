@@ -344,11 +344,23 @@ fn toolkit(el: &IUIAutomationElement) -> (i32, String) {
 
 /// The address of the page that the document `el` shows. (Both Chromium and
 /// Firefox have it for the value.)
-fn address_of(el: &IUIAutomationElement) -> Option<String> {
-    let value = pattern_of::<IUIAutomationValuePattern>(el, pattern::VALUE)?;
-    // SAFETY: a getter on a live pattern; the BSTR owns its text.
-    let value = unsafe { value.CurrentValue() }.ok()?;
-    uia::web_address(&text(&value))
+fn address_of(el: &IUIAutomationElement) -> PlatformResult<Option<String>> {
+    // SAFETY: asks a live element for a pattern, and that for its value; the
+    // BSTR owns its text.
+    let value = unsafe {
+        el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_PATTERN_ID(pattern::VALUE))
+            .and_then(|p| p.CurrentValue())
+    };
+    Ok(in_time(value)?.and_then(|v| uia::web_address(&text(&v))))
+}
+
+/// What a page's app said of where it is. `None`: there is no such thing. An
+/// error, if it did not answer.
+fn in_time<T>(told: windows_core::Result<T>) -> PlatformResult<Option<T>> {
+    match told.map_err(err("which page this is")) {
+        Err(e @ PlatformError::Timeout(_)) => Err(e),
+        told => Ok(told.ok()),
+    }
 }
 
 /// Is this a field to type into?
@@ -787,7 +799,8 @@ impl Uia {
         let mut elements: Vec<RawElement> = Vec::new();
         // Where each element is in there, by its identity.
         let mut seen: HashMap<u64, u32> = HashMap::new();
-        let mut pages = Vec::new();
+        // The pages, and how many windows were looked at with each.
+        let (mut pages, mut looked) = (Vec::new(), 0);
         let mut stack: Vec<(IUIAutomationElement, Option<u32>, u32)> =
             windows.iter().rev().map(|w| (w.clone(), None, 0)).collect();
         while let Some((el, parent, depth)) = stack.pop() {
@@ -796,6 +809,7 @@ impl Uia {
             }
             let mut n = read_cached(&el);
             let kids = cached_children(&el);
+            looked += usize::from(parent.is_none());
             if may_be_a_date(&n) && holds_a_date(kids.iter().cloned()) {
                 n.role = a_date();
             }
@@ -830,7 +844,7 @@ impl Uia {
                 }
             }
             if n.control_type == control::DOCUMENT && n.in_a_page {
-                pages.push(el.clone());
+                pages.push((looked, el.clone()));
             }
             let idx = elements.len() as u32;
             if n.identity != 0 {
@@ -871,7 +885,13 @@ impl Uia {
             .map(|e| e.label.clone())
             .filter(|t| !t.is_empty());
         let mut app = system::app_context(pid, title);
-        app.url = pages.iter().take(MAX_FRAMES).find_map(address_of);
+        // The one in front comes first, and another one may lie behind it. A
+        // dialog has none.
+        let first = pages.first().map(|(window, _)| *window);
+        let pages = pages.iter().filter(|(window, _)| Some(*window) == first);
+        app.url = pages
+            .take(MAX_FRAMES)
+            .find_map(|(_, page)| address_of(page).ok().flatten());
         Ok(vec![RawSnapshot {
             source: ElementSource::Ax,
             app,
@@ -880,7 +900,7 @@ impl Uia {
     }
 
     /// A live element from one whose cache was just built.
-    fn live_from(&mut self, fresh: &IUIAutomationElement) -> LiveElement {
+    fn live_from(&mut self, fresh: &IUIAutomationElement) -> PlatformResult<LiveElement> {
         let mut n = read_cached(fresh);
         if may_be_a_date(&n) && holds_a_date(self.inside(fresh)) {
             n.role = a_date();
@@ -911,12 +931,12 @@ impl Uia {
         let handle = self.keep(n.identity, fresh);
         let mut app = system::app_context(n.pid, None);
         if n.in_a_page {
-            app.url = self.page_of(fresh);
+            app.url = self.page_of(fresh)?;
         }
         // Once Firefox has emptied the editor of a page for somebody, the
         // cursor of some stays in front of each letter that is typed.
         let by_keys = n.in_firefox && n.role.is_text_input() && self.inside(fresh).next().is_some();
-        LiveElement {
+        Ok(LiveElement {
             role: n.role,
             label: n.name,
             value,
@@ -932,30 +952,34 @@ impl Uia {
             identity: n.identity,
             handle,
             app,
-        }
+        })
     }
 
     /// The address of the page that `el` is in: of the outermost one, for
     /// something in a frame of it. `None` for what is around a page, as the
-    /// address bar is.
-    fn page_of(&self, el: &IUIAutomationElement) -> Option<String> {
+    /// address bar is. An error, if the app does not answer: that is no reason
+    /// to take it for none, as in some pages Return sends a message.
+    fn page_of(&self, el: &IUIAutomationElement) -> PlatformResult<Option<String>> {
         let mut page = None;
         let mut at = el.clone();
         for _ in 0..MAX_FRAMES {
             // SAFETY: a call on a live walker and a live element. Where no
             // document is above it, the answer is none, or the desktop.
-            let document = unsafe { self.documents.NormalizeElement(&at) }.ok();
-            let Some(document) = document.filter(|d| toolkit(d).0 == control::DOCUMENT) else {
+            let document = in_time(unsafe { self.documents.NormalizeElement(&at) })?;
+            let Some(document) = document else { break };
+            // SAFETY: a getter on a live element.
+            let kind = in_time(unsafe { document.CurrentControlType() })?;
+            if kind.is_none_or(|k| k.0 != control::DOCUMENT) {
                 break;
-            };
-            page = address_of(&document).or(page);
-            // SAFETY: the same. Only the desktop has no parent.
-            let Ok(up) = (unsafe { self.walker.GetParentElement(&document) }) else {
-                break;
-            };
+            }
+            page = address_of(&document)?.or(page);
+            // SAFETY: a call on a live walker and a live element. Only the
+            // desktop has no parent.
+            let up = in_time(unsafe { self.walker.GetParentElement(&document) })?;
+            let Some(up) = up else { break };
             at = up;
         }
-        page
+        Ok(page)
     }
 
     /// What is right in `el`, one after the other, each with its cache.
@@ -1015,7 +1039,7 @@ impl Uia {
     fn live(&mut self, el: &IUIAutomationElement) -> PlatformResult<LiveElement> {
         // SAFETY: rebuilds the cache of a live element (a stale one fails).
         let fresh = unsafe { el.BuildUpdatedCache(&self.one) }.map_err(err("read the element"))?;
-        Ok(self.live_from(&fresh))
+        self.live_from(&fresh)
     }
 
     fn press(&self, el: &IUIAutomationElement) -> PlatformResult<()> {
@@ -1293,11 +1317,17 @@ impl Uia {
         }
     }
 
-    fn focused(&mut self, scope: Option<i32>) -> Option<LiveElement> {
+    /// The element that gets the keys, if one does. An error, if its app does
+    /// not answer.
+    fn focused(&mut self, scope: Option<i32>) -> PlatformResult<Option<LiveElement>> {
         // SAFETY: a call on the live automation object.
-        let el = unsafe { self.auto.GetFocusedElementBuildCache(&self.one) }.ok()?;
-        let live = self.live_from(&el);
-        in_scope(live, scope)
+        let el = unsafe { self.auto.GetFocusedElementBuildCache(&self.one) };
+        let el = match el.map_err(err("what has the keys")) {
+            Err(e @ PlatformError::Timeout(_)) => return Err(e),
+            el => el.ok(),
+        };
+        let live = el.map(|el| self.live_from(&el)).transpose()?;
+        Ok(live.and_then(|live| in_scope(live, scope)))
     }
 
     /// The default button of the dialog in front. Only classic dialogs
@@ -1332,8 +1362,7 @@ impl Uia {
         };
         // SAFETY: a lookup by window handle; a window already gone fails.
         let el = unsafe { self.auto.ElementFromHandleBuildCache(button, &self.one) }.ok()?;
-        let live = self.live_from(&el);
-        in_scope(live, scope)
+        in_scope(self.live_from(&el).ok()?, scope)
     }
 
     /// Everything on the desktop is in some element, so a failure is not
@@ -1347,8 +1376,7 @@ impl Uia {
         // SAFETY: a call on the live automation object.
         let el = unsafe { self.auto.ElementFromPointBuildCache(pt, &self.one) }
             .map_err(err("what is at that place"))?;
-        let live = self.live_from(&el);
-        in_scope(live, scope).ok_or(PlatformError::Blind)
+        in_scope(self.live_from(&el)?, scope).ok_or(PlatformError::Blind)
     }
 
     /// `el`, then what holds it, up to its window: in the control view, as a
@@ -1947,7 +1975,7 @@ impl PlatformAccessibility for WinAccessibility {
 
     fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {
         let scope = self.scope;
-        self.worker.call(move |u| Ok(u.focused(scope)))
+        self.worker.call(move |u| u.focused(scope))
     }
 
     fn default_button(

@@ -228,13 +228,15 @@ private func descendantText(_ el: AXUIElement, role: String) -> String? {
     return nil
 }
 
-/// The text of a label, which may be in several pieces.
-private func textInside(_ label: AXUIElement) -> String? {
+/// The text of a label, which may be in several pieces. The control that it
+/// names may be in it too, and what that shows is not a part of its name.
+private func textInside(_ label: AXUIElement, besides control: AXUIElement) -> String? {
     var stack = [label]
     var pieces: [String] = []
     var visited = 0
     while let e = stack.popLast(), visited < 16 {
         visited += 1
+        if CFEqual(e, control) { continue }
         let (v, err) = copyMany(e, ["AXRole", "AXValue", "AXChildren"])
         guard err == .success else { continue }
         if asString(v[0]) == "AXStaticText", let t = asString(v[1]) {
@@ -305,7 +307,7 @@ private func readInfo(_ el: AXUIElement) -> (Info?, AXError) {
         let t = asElement(copyAttr(el, "AXTitleUIElement"))
     {
         label = nonEmpty(asString(copyAttr(t, "AXValue"))) ?? nonEmpty(asString(copyAttr(t, "AXTitle")))
-            ?? textInside(t)
+            ?? textInside(t, besides: el)
     }
     if label == nil { label = nonEmpty(asString(v[9])) ?? nonEmpty(asString(v[8])) }
     i.label = clip(label ?? "", maxLabelChars)

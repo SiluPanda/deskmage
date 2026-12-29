@@ -183,6 +183,23 @@ async fn a_text_keeps_its_looks_where_it_stays_the_same() {
     }
 }
 
+/// Firefox has a field in the label that names it, if the page has. What is in
+/// the field is not a part of its name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_field_in_its_label_is_not_called_by_what_it_shows() {
+    if skip_desktop_test() {
+        return;
+    }
+    let f = Fixture::launch(0.0, 30.0, &["--no-banner", "--text"]).unwrap();
+    let ax = MacAccessibility::scoped_to(f.pid);
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let shown = |e: &&RawElement| e.role == Role::TextField && e.value.as_deref() == Some("Dana");
+    let field = s.elements.iter().find(shown).unwrap();
+    assert_eq!(field.label, "Nickname");
+    let live = ax.read_live(field.handle).await.unwrap();
+    assert_eq!(live.label, "Nickname");
+}
+
 /// AppKit counts a change when the event is over that brought it about, and
 /// through accessibility there is none. The Command of a Command-S must not be
 /// the first: TextEdit stands still for good then.

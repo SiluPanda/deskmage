@@ -2611,6 +2611,32 @@ async fn what_is_in_a_page_says_which_one() {
     for (label, page) in [("Go", dana), ("Your mail", dana), ("Reload", None)] {
         assert_eq!(page_of(label).await.as_deref(), page, "{label}");
     }
+    // A dialog in front has no page. It is over one of these windows, and
+    // nobody knows over which, until there is but one.
+    let mut dialog = Node::new(role::DIALOG, "Open file").at(200, 200, 400, 300);
+    dialog = dialog.state(state::ACTIVE);
+    {
+        let mut d = desk.lock().unwrap();
+        d.node(BROWSER, &p(1))
+            .states
+            .retain(|s| *s != state::ACTIVE);
+        d.add(BROWSER, &p(40), ROOT_PATH, dialog);
+    }
+    for (closes, page) in [(None, None), (Some(p(30)), dana)] {
+        {
+            let there = |c: &(String, String)| Some(&c.1) != closes.as_ref();
+            let mut d = desk.lock().unwrap();
+            d.node(BROWSER, ROOT_PATH).children.retain(there);
+        }
+        let s = &ax.snapshot(&visible()).await.unwrap()[0];
+        assert_eq!(s.app.url.as_deref(), page, "{closes:?}");
+    }
+    {
+        let mut d = desk.lock().unwrap();
+        let children = &mut d.node(BROWSER, ROOT_PATH).children;
+        children.retain(|c| c.1 != p(40));
+        d.node(BROWSER, &p(1)).states.push(state::ACTIVE);
+    }
     // The next chat, in the same page.
     let robin = "https://chat.example/robin";
     address(desk.lock().unwrap().node(BROWSER, &p(4)), robin);

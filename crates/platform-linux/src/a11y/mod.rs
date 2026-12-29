@@ -2024,23 +2024,30 @@ async fn shown_page<'a>(
     Ok(shown)
 }
 
-/// The pages in `walked`: only those in the window that is in front, if one
-/// says that it is. The outer ones come first.
-fn pages_in(walked: &[Walked]) -> impl Iterator<Item = &ObjRef> {
+/// The pages in `walked`, the outer ones first: those in the window that is in
+/// front. A dialog there has none: then it is over the only window with one.
+fn pages_in(walked: &[Walked]) -> Vec<&ObjRef> {
     let window = |mut i: usize| {
         while let Some(up) = walked[i].parent.filter(|up| *up != 0) {
             i = up as usize;
         }
         i
     };
+    let is_page = |w: &Walked| w.info.role == role::DOCUMENT_WEB && w.info.has(DOCUMENT);
+    let pages = walked.iter().enumerate().filter(|(_, w)| is_page(w));
+    let pages: Vec<_> = pages.map(|(i, w)| (window(i), &w.obj)).collect();
+    let Some((first, _)) = pages.first() else {
+        return Vec::new();
+    };
     let is_active = |w: &Walked| roles::is_window(w.info.role) && w.info.states.has(state::ACTIVE);
     let front = walked.iter().position(is_active).map(window);
-    let page = move |(i, w): (usize, &'_ Walked)| {
-        let is_one = w.info.role == role::DOCUMENT_WEB && w.info.has(DOCUMENT);
-        is_one && front.is_none_or(|front| window(i) == front)
-    };
-    let pages = walked.iter().enumerate().filter(move |x| page(*x));
-    pages.map(|(_, w)| &w.obj)
+    let has_one = |at: &usize| pages.iter().any(|(window, _)| window == at);
+    let front = front.filter(has_one).or_else(|| {
+        let alone = pages.iter().all(|(window, _)| window == first);
+        alone.then_some(*first)
+    });
+    let shown = pages.iter().filter(|(window, _)| Some(*window) == front);
+    shown.map(|(_, page)| *page).take(MAX_PAGES).collect()
 }
 
 /// `obj` and what it is in, up to its window, which comes last. Empty: no
@@ -3260,7 +3267,7 @@ impl Inner {
                 .map(|w| w.info.name.clone())
         });
         let mut app = self.context(&conn, &root.bus, title).await;
-        let shown = shown_page(&conn, pages_in(&walked).take(MAX_PAGES)).await;
+        let shown = shown_page(&conn, pages_in(&walked)).await;
         app.url = shown.ok().flatten().map(|(_, url)| url);
         self.watch_app(&root.bus);
         let mut handles = lock(&self.handles);

@@ -39,7 +39,8 @@
 // --crowd <n> (a strip with n bare accessibility elements, after every
 // other control, so a depth-first walk reaches them first), --page (a web
 // page that says it is https://fixture.example/inbox; nothing is loaded
-// from the network), --text (a text, "Notes", with bold words in it).
+// from the network), --text (a text, "Notes", with bold words in it; and a
+// field, "Nickname", in the label that names it).
 
 import AppKit
 import QuartzCore
@@ -118,6 +119,36 @@ final class Crowd: NSView {
     required init?(coder: NSCoder) { nil }
 
     override func accessibilityChildren() -> [Any]? { people }
+}
+
+/// A label with the field that it names in it, as Firefox tells of those in a
+/// page. The field shows "Dana".
+final class Label: NSView {
+    private var parts: [NSAccessibilityElement] = []
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.group)
+        func part(_ role: NSAccessibility.Role, _ value: String, x: CGFloat) -> NSAccessibilityElement {
+            let e = NSAccessibilityElement()
+            e.setAccessibilityRole(role)
+            e.setAccessibilityValue(value)
+            e.setAccessibilityParent(self)
+            e.setAccessibilityFrameInParentSpace(NSRect(x: x, y: 0, width: 50, height: 16))
+            return e
+        }
+        let field = part(.textField, "Dana", x: 55)
+        let shown = part(.staticText, "Dana", x: 55)
+        shown.setAccessibilityParent(field)
+        field.setAccessibilityChildren([shown])
+        field.setAccessibilityTitleUIElement(self)
+        parts = [part(.staticText, "Nickname", x: 0), field]
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func accessibilityChildren() -> [Any]? { parts }
 }
 
 @MainActor
@@ -255,6 +286,7 @@ final class Fixture: NSObject, NSApplicationDelegate, NSTableViewDataSource, NST
         }
 
         if opts.text {
+            root.addSubview(Label(frame: NSRect(x: 380, y: 60, width: 110, height: 16)))
             let plain = NSFont.systemFont(ofSize: 11)
             let text = NSMutableAttributedString(
                 string: "Packing for the lake: passport, socks and a red hat.", attributes: [.font: plain])
