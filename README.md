@@ -46,7 +46,9 @@ Linux, on macOS 14 or later and, as a preview, on Windows, without an account.
 
 **New in 0.3.** On a Mac, the command bar and the approval card are made of the system's own glass,
 and everything moves as one. On Linux and Windows, the pill and the card move the same way. KDE
-Plasma 6 works, on X11 and on Wayland. The download is a quarter smaller. [All changes](CHANGELOG.md).
+Plasma 6 works, on X11 and on Wayland. **0.3.1** fills in web forms, with lists, dates and check
+boxes, in Chrome, Edge, Firefox and Safari. It comes for Linux on ARM, too.
+[All changes](CHANGELOG.md).
 
 ## Install
 
