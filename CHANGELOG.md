@@ -35,8 +35,9 @@ All notable changes to `deskmage` are documented in this file.
   bar while Deskmage is stopped.
 - **A text of several lines stays one message in a web chat.** In the pages of
   chats, mail and assistants that deskmage knows, a line break within a text is
-  typed as Shift+Return. Only one at the end is Return, which sends, and still
-  asks you first. Before, each line would have gone out by itself.
+  typed as Shift+Return. Only one at the end is Return, which sends. In a chat
+  with people and in mail it still asks you first. Before, each line would have
+  gone out by itself.
 - **When a saved task cannot go on, the command bar says where it stopped and
   why** in plain words, such as "stopped at step 1 (open Finder): Finder does
   not answer". When it could, it speaks of a saved task and not of a playbook.
@@ -47,7 +48,13 @@ All notable changes to `deskmage` are documented in this file.
   for,** unless deskmage worked over DevTools. So it did not ask before Return in
   a web chat or web mail, which sends, or before Return or "Continue" on a
   payment page. It does now. Buttons that say "Send", "Pay" or "Delete" always
-  asked. On a Mac, it knew the page once deskmage had read the screen.
+  asked. On a Mac, it knew the page only once deskmage had read the screen, and
+  took a browser that kept silent for a second for one without a page.
+- **An app's silence is no answer any more.** If an app does not say which page a
+  field is in, what has the cursor, or which button Return would press, deskmage
+  asks again. If it still hears nothing, the step fails.
+- **Over DevTools, a list asks before it chooses an entry such as "Delete",** as
+  the button of that name does. It chose it without a question.
 
 ### Fixed
 
@@ -66,6 +73,15 @@ All notable changes to `deskmage` are documented in this file.
   would leave its window behind the others. Before, the step said that it was
   done, and took whatever was in front for that app. If an app opens no window,
   the step fails and says so.
+- **A stop takes effect at once while an app or a page is being opened.** It
+  waited until the system was done with that, which can take many seconds.
+- **Firefox tells a page that a field was filled in.** It showed the text, but a
+  page that waits for the field to be left never heard of it. The cursor goes
+  into the field first now.
+- **In Firefox on a Mac, a field that stands inside its label is called by the
+  label alone,** and not by the label and what is typed in it.
+- **Over DevTools on a Mac, a key that a page does nothing with opens no "About
+  Google Chrome" window any more.**
 - **In Firefox on Linux, typing into a rich text box leaves what is there.** The
   new words took the place of the last paragraph. And deskmage now reads the
   text of such a box, where it saw only a placeholder for each paragraph.
