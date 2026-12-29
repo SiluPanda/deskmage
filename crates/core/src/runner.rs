@@ -1180,6 +1180,30 @@ fn plain(text: &str) -> String {
 }
 
 const STILL_THERE: &str = "what was in it is still there, next to this";
+const MIXED_UP: &str = "the page mixed up the lines of this";
+
+/// Are the lines of `text` in `now` other than they were typed? Before an
+/// editor has drawn a new line, what is typed goes in front of all that is
+/// there, or each letter gets a line of its own.
+fn mixed_up(text: &str, now: &str) -> bool {
+    // An editor that wraps a long line, and tells of that, has more in it.
+    const SHORT: usize = 5;
+    let has = plain(now);
+    if plain(text) != has {
+        let mut breaks = text.match_indices('\n').map(|(at, _)| text.split_at(at));
+        return breaks.any(|(first, then)| plain(then) + &plain(first) == has);
+    }
+    let in_a_word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    let mut typed = text.chars().peekable();
+    now.lines().any(|line| {
+        let letters = line.chars().filter(|c| !c.is_whitespace()).count();
+        let mut last = None;
+        for _ in 0..letters {
+            last = typed.find(|c| !c.is_whitespace());
+        }
+        letters < SHORT && in_a_word(last) && in_a_word(typed.peek().copied())
+    })
+}
 
 /// What is wrong with what a field in a page shows `now` that `text` was typed
 /// over what `was` in it. A page may make something else of a text: a list of
@@ -1188,6 +1212,9 @@ fn amiss(text: &str, was: &str, now: &str) -> Option<&'static str> {
     let (wrote, has) = (plain(text), plain(now));
     if has.is_empty() || wrote.is_empty() {
         return None;
+    }
+    if mixed_up(text, now) {
+        return Some(MIXED_UP);
     }
     if let Some(lost) = wrote.strip_suffix(&has) {
         // Its first letters came before the page was ready for them: a word is
@@ -4165,7 +4192,7 @@ impl Engine {
                     .await?;
                 *sent = true;
             }
-            self.type_segments(run, text, field, dest, clear, sent)
+            self.type_segments(run, text, field, dest, clear, again, sent)
                 .await?;
             // A page that was not ready for the keys is so the next time.
             let amiss = match field.filter(|_| clear && run.in_a_page) {
@@ -4213,8 +4240,8 @@ impl Engine {
         // An editor in a page learns only a moment later that all of its text
         // is selected. What is to be deleted before that stays there.
         let learns = run.in_a_page && live.is_some_and(|l| !controls::told(l).is_empty());
-        // An editor that was emptied may be drawn anew, and lose what is typed
-        // before that.
+        // An editor may draw what has changed a moment later, as Trix does with
+        // a new line, and what is typed before that goes astray.
         let redrawn = match field {
             Some(f) if overtaken => {
                 let several = ElementOp::SetValue("\n".into());
@@ -4330,8 +4357,7 @@ impl Engine {
     /// The field `t` has taken `value`. An editor that was empty shows only
     /// now that it is one, and that its page was not told. Some put back what
     /// they did not do themselves, and are as empty as before. (In Safari the
-    /// page always hears of it. What that tells of an editor may be out of
-    /// date.)
+    /// page always hears of it.)
     async fn is_not_told(&self, run: &Run, t: &Resolved, value: &str) -> bool {
         let empty = |l: &LiveElement| controls::told(l).is_empty();
         let safari = |l: &LiveElement| l.app.bundle_id.as_deref() == Some("com.apple.Safari");
@@ -4378,6 +4404,7 @@ impl Engine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn type_segments(
         &self,
         run: &Run,
@@ -4385,6 +4412,7 @@ impl Engine {
         field: Option<&Resolved>,
         dest: KeyDest,
         cleared: bool,
+        again: bool,
         sent: &mut bool,
     ) -> Result<(), StepError> {
         let text = text.replace("\r\n", "\n");
@@ -4471,9 +4499,10 @@ impl Engine {
                     self.keyed(run, || self.input.tap(&ret, dest)).await?;
                 }
                 if run.in_a_page {
+                    let rest = if again { SLOW_PAGE } else { NEW_LINE_DRAWN };
                     tokio::select! {
                         () = run.cancel.cancelled() => {}
-                        () = self.rest_as(NEW_LINE_DRAWN, since) => {}
+                        () = self.rest_as(rest, since) => {}
                     }
                 }
                 *sent = true;
@@ -7587,7 +7616,7 @@ mod doing_tests {
 
 #[cfg(test)]
 mod typed_over_tests {
-    use super::{STILL_THERE, amiss};
+    use super::{MIXED_UP, STILL_THERE, amiss};
 
     #[test]
     fn a_text_that_lost_its_first_letters_is_amiss() {
@@ -7609,6 +7638,19 @@ mod typed_over_tests {
             ("Old words.", "Old words. New words."),
         ] {
             assert_eq!(amiss("New words.", was, now), Some(STILL_THERE), "{now:?}");
+        }
+    }
+
+    /// As Trix had them, where it drew a new line late.
+    #[test]
+    fn a_text_with_its_lines_mixed_up_is_amiss() {
+        for (text, now) in [
+            ("One.\nTwo.", "Two.One."),
+            ("One.\nTwo.\nThree.", "Three.\nOne.\nTwo."),
+            ("One.\nTwo.", "One.\n\nT\nw\no\n."),
+            ("One.\nTwo.", "One.\n\nT\nwo."),
+        ] {
+            assert_eq!(amiss(text, "Old words.", now), Some(MIXED_UP), "{now:?}");
         }
     }
 
@@ -7634,6 +7676,9 @@ mod typed_over_tests {
             ("0170 555 01", "", "170 555 01"),
             ("Oslo", "Bergen", "Oslo, Norway"),
             ("teh", "", "the"),
+            ("One.\nTwo.", "", "One.\n\nTwo.\n"),
+            ("One. Two. A b", "", "One.\nTwo.\nA\nb"),
+            ("Donaudampfschiff", "", "Donaudam\npfschiff"),
             ("", "Old words.", "Old words."),
         ] {
             assert_eq!(amiss(text, was, now), None, "{text:?} as {now:?}");

@@ -545,6 +545,11 @@ private func isGecko(_ pid: pid_t) -> Bool {
     return FileManager.default.fileExists(atPath: app.appendingPathComponent("Contents/MacOS/XUL").path)
 }
 
+/// Is it in a page that WebKit shows, in Safari or in another app?
+private func isInWebKit(_ el: AXUIElement, pid: pid_t) -> Bool {
+    !isGecko(pid) && !isChromium(pid) && webArea(around: el) != nil
+}
+
 /// Which of the apps that were asked about are built on Chromium.
 private let chromiumApps = Locked<[URL: Bool]>([:])
 
@@ -1253,7 +1258,7 @@ private func setText(_ el: AXUIElement, pid: pid_t, _ text: String) -> Int32 {
     let was = gecko || area ? asString(copyAttr(el, "AXValue")) : nil
     // That Firefox does it again would not show.
     if was == text { return 0 }
-    if area, let was, rewrite(el, pid: pid, was, as: text) { return 0 }
+    if area, let was, !isInWebKit(el, pid: pid), rewrite(el, pid: pid, was, as: text) { return 0 }
     let err = AXUIElementSetAttributeValue(el, "AXValue" as CFString, text as CFString)
     if err == .success, gecko, let was { _ = hasCome(el, pid: pid, was, end: text.utf16.count) }
     return err.rawValue
@@ -1262,6 +1267,8 @@ private func setText(_ el: AXUIElement, pid: pid_t, _ text: String) -> Int32 {
 /// Make `text` of what is in a text area by changing only what differs: a new
 /// value looks the same all over, and what was bold, a link or a picture in it
 /// would be gone. False: it is not so now, and the value has to be set.
+/// (Not in WebKit's pages. There a text for what is selected is taken, and
+/// nothing comes of it.)
 private func rewrite(_ el: AXUIElement, pid: pid_t, _ was: String, as text: String) -> Bool {
     guard !was.isEmpty, settable(el, "AXSelectedTextRange"), settable(el, "AXSelectedText") else { return false }
     func select(_ range: NSRange) -> Bool {
@@ -1377,13 +1384,20 @@ public func od_test_text_changes(_ old: UnsafePointer<CChar>?, _ new: UnsafePoin
 /// Would `el` show what is put in there, and its page never hear of that? One
 /// hears only of what is typed in an editor of Chromium's, which unlike any
 /// other field there has its text inside, and in Firefox's boxes for a number.
-/// Of several `lines`, some editors in Firefox make one, and break.
+/// Of several `lines`, some editors in Firefox make one, and break. So does
+/// Draft.js in Safari, of any value that takes the place of a text: its page has
+/// that, and a person sees an empty box from then on.
 private func isUnheard(_ el: AXUIElement, pid: pid_t, lines: Bool) -> Bool {
     let role = asString(copyAttr(el, "AXRole"))
     if isGecko(pid) {
         return role == "AXIncrementor" || lines && textRoles.contains(role ?? "") && isInParagraphs(el)
     }
-    guard isChromium(pid), role == "AXTextArea" || role == "AXTextField" else { return false }
+    guard role == "AXTextArea" || role == "AXTextField" else { return false }
+    guard isChromium(pid) else {
+        let classes = copyAttr(el, "AXDOMClassList") as? [String] ?? []
+        guard classes.contains("public-DraftEditor-content") else { return false }
+        return asString(copyAttr(el, "AXValue"))?.contains { !$0.isNewline } ?? false
+    }
     var inside: CFIndex = 0
     return AXUIElementGetAttributeValueCount(el, "AXChildren" as CFString, &inside) == .success && inside > 0
 }
@@ -1420,7 +1434,7 @@ private func setValue(_ el: AXUIElement, pid: pid_t, _ text: String) -> Int32 {
     // Chromium takes a number only as a text. At any other it says that all is
     // well, and empties the box. A slider in a page of WebKit says so, and
     // stays where it is.
-    let digits = isChromium(pid) || role == "AXSlider" && !isGecko(pid) && webArea(around: el) != nil
+    let digits = isChromium(pid) || role == "AXSlider" && isInWebKit(el, pid: pid)
     let value: CFTypeRef = digits ? inDigits(text, n) as CFString : n as CFNumber
     return AXUIElementSetAttributeValue(el, "AXValue" as CFString, value).rawValue
 }

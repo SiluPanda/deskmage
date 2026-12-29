@@ -18,12 +18,15 @@ pub(super) const SHOWS_WITHIN: Duration = Duration::from_secs(1);
 const TAKES_WITHIN: Duration = Duration::from_millis(500);
 /// And for the half of the day by its number, before its letter is tried.
 const HALF_WITHIN: Duration = Duration::from_millis(300);
-/// For the effect of an arrow key on a slider, which a busy page tells late.
+/// For the effect of arrow keys on a slider, which a busy page tells late.
 const MOVES_WITHIN: Duration = Duration::from_secs(2);
+/// For that of the first of them. A page may be busy with the focus till then.
+const STARTS_WITHIN: Duration = Duration::from_secs(5);
 /// For a look at all of an app, with what one has to scroll to.
 const LOOKS_WITHIN: Duration = Duration::from_secs(5);
 
 const OLD_VALUE: &str = "it said that it took this, and shows what was there before";
+const NOT_SHOWN: &str = "the page took this, and shows an empty field now";
 
 fn not_taken(why: &str) -> StepError {
     PlatformError::NotTaken(why.into()).into()
@@ -745,7 +748,8 @@ impl Engine {
     }
 
     /// The field `t` said that it took `value`. There are some that say so
-    /// and take nothing.
+    /// and take nothing. And there are editors in pages that take it and show
+    /// nothing from then on: a person would not see what they send.
     pub(super) async fn is_set(
         &self,
         run: &Run,
@@ -769,14 +773,23 @@ impl Engine {
                 l.role.is_text_input() && short && bare(v) != bare(value)
             }
         };
-        let told = t.live.as_ref().and_then(|l| Some((l, l.value.as_deref()?)));
-        let Some((_, was)) = told.filter(|(l, v)| tells(l, v)) else {
+        let before = t.live.as_ref();
+        let Some((l, was)) = before.and_then(|l| Some((l, l.value.as_deref()?))) else {
             return Ok(());
         };
-        let is = |l: &LiveElement| l.value.as_deref() != Some(was);
+        let tells = tells(l, was);
+        let edits = l.role == Role::TextArea && l.app.url.is_some();
+        let edits = edits && !told(l).is_empty() && !value.trim().is_empty();
+        if !tells && !edits {
+            return Ok(());
+        }
+        let old = |l: &LiveElement| tells && l.value.as_deref() == Some(was);
+        let gone = |l: &LiveElement| edits && told(l).is_empty();
+        let is = |l: &LiveElement| !old(l) && !gone(l);
         let now = self.read_until(run, t, SHOWS_WITHIN, is).await;
         match now {
-            Some(l) if !is(&l) => Err(not_taken(OLD_VALUE)),
+            Some(l) if old(&l) => Err(not_taken(OLD_VALUE)),
+            Some(l) if gone(&l) => Err(not_taken(NOT_SHOWN)),
             _ => Ok(()),
         }
     }
@@ -1043,7 +1056,8 @@ impl Engine {
                 Some(goal) => tidy(at) == goal,
                 None => at != from,
             };
-            let now = self.stands(run, t, MOVES_WITHIN, is).await;
+            let within = step.map_or(STARTS_WITHIN, |_| MOVES_WITHIN);
+            let now = self.stands(run, t, within, is).await;
             if run.cancel.is_cancelled() {
                 return Err(self.stopped(run));
             }

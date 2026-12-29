@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
 
@@ -41,6 +42,8 @@ struct Ways {
     ends: bool,
     /// So far one arrow key moves the slider.
     step: f64,
+    /// So long the page does not get to the keys once that has the focus.
+    busy: Duration,
     /// The slider tells "50 of 100".
     in_words: bool,
     /// And the number beside it.
@@ -54,13 +57,18 @@ struct Ways {
     takes_up: Option<Duration>,
     /// The page hears of what is put in there, but only one line can be.
     one_line: bool,
-    /// The browser is Safari. An editor that was changed says from then on that
-    /// it is empty, and one that a key has emptied loses what is typed before
-    /// it is drawn anew.
+    /// The browser is Safari, which puts a text in as if it was typed. (This one
+    /// is strict: an editor that a key has emptied loses what is typed before it
+    /// is drawn anew.)
     safari: bool,
+    /// An editor there that had a text shows none once it was given another
+    /// one, as Draft.js does. Is that known of it?
+    blanks: Option<bool>,
     /// How long an editor takes to draw a new line. What is typed before that
     /// goes in front of all that is there.
     draws: Duration,
+    /// Or each letter of it gets a line of its own.
+    tears: bool,
     /// How long it takes to learn that all is selected. What is to be deleted
     /// before that stays, and the next words go in front of it.
     learns: Duration,
@@ -114,6 +122,7 @@ const MAC: Ways = Ways {
     parts: DAY,
     ends: false,
     step: 1.0,
+    busy: Duration::ZERO,
     in_words: false,
     beside: false,
     chat: false,
@@ -121,7 +130,9 @@ const MAC: Ways = Ways {
     takes_up: None,
     one_line: false,
     safari: false,
+    blanks: None,
     draws: Duration::ZERO,
+    tears: false,
     learns: Duration::ZERO,
     loses: (0, 0),
 };
@@ -225,8 +236,9 @@ struct State {
     soon: Option<(Instant, String)>,
     /// What it takes up then.
     late: Option<(Instant, String)>,
-    /// When it is drawn anew.
+    /// When it is drawn anew, and how many letters went in front till then.
     drawn: Option<Instant>,
+    ahead: usize,
     /// When it knows what is selected.
     learnt: Option<Instant>,
     /// So many letters are to be lost, and it was emptied so often.
@@ -235,6 +247,10 @@ struct State {
     /// What was typed into the part that has the focus, since it came there.
     typed: String,
     focus: u64,
+    /// What the arrow keys do to the slider, and when.
+    moves: VecDeque<(Instant, f64)>,
+    /// When the page gets to the next one.
+    ready: Instant,
     /// The key for it is down.
     shift: bool,
     /// What was pressed or clicked.
@@ -256,6 +272,13 @@ impl State {
         if let Some((_, text)) = self.late.take_if(|(at, _)| *at <= Instant::now()) {
             self.body.2.insert_str(0, &text);
             self.body.0 = self.body.2.clone();
+        }
+        while let Some((at, by)) = self.moves.pop_front() {
+            if at > Instant::now() {
+                self.moves.push_front((at, by));
+                break;
+            }
+            self.volume = (self.volume + by).clamp(0.0, 100.0);
         }
     }
 }
@@ -291,11 +314,14 @@ impl Page {
                 soon: None,
                 late: None,
                 drawn: None,
+                ahead: 0,
                 learnt: None,
                 loses: 0,
                 emptied: 0,
                 typed: String::new(),
                 focus: NAME,
+                moves: VecDeque::new(),
+                ready: Instant::now(),
                 shift: false,
                 pressed: Vec::new(),
             }),
@@ -378,11 +404,11 @@ impl Page {
         is.push((VOLUME, Role::Slider, "Volume", volume, Some(0)));
         is.push((COLOR, Role::Button, "Color", Some("#000".into()), Some(0)));
         is.push((DAYS, Role::List, "Days", None, Some(0)));
-        let body = Some(match self.its.safari {
-            true => "\n".into(),
-            false => s.body.0.clone(),
-        });
-        is.push((BODY, Role::TextArea, "Body", body, Some(0)));
+        let body = match (self.its.safari, s.body.0.as_str()) {
+            (true, "") => "\n".into(),
+            (_, text) => text.into(),
+        };
+        is.push((BODY, Role::TextArea, "Body", Some(body), Some(0)));
         if open && (all || !self.its.away) {
             is.push((MENU, Role::Other("menu".into()), "", None, Some(0)));
             let menu = is.len() as u32 - 1;
@@ -453,11 +479,18 @@ impl Page {
         })
     }
 
+    /// Its page hears only of what is typed.
+    fn is_typed(&self, s: &State) -> bool {
+        let known = !self.its.safari || self.its.blanks == Some(true);
+        known && !s.body.0.is_empty()
+    }
+
     fn focus_on(&self, h: u64) {
         let mut s = self.state.lock().unwrap();
         if s.focus != h {
             s.tell_date();
             s.focus = h;
+            s.ready = Instant::now() + self.its.busy;
             s.typed.clear();
         }
     }
@@ -529,13 +562,15 @@ impl PlatformAccessibility for Page {
                     let mut s = self.state.lock().unwrap();
                     let refuses = match self.its.one_line {
                         true => v.contains('\n'),
-                        false => !self.its.safari && !s.body.0.is_empty(),
+                        false => self.is_typed(&s),
                     };
                     if refuses {
                         return Err(PlatformError::unsupported("only keys"));
                     }
                     if self.its.one_line || self.its.safari {
-                        s.body = (v.clone(), false, v);
+                        let blank = self.its.blanks.is_some() && !s.body.0.is_empty();
+                        let shows = if blank { String::new() } else { v.clone() };
+                        s.body = (shows, false, v);
                         return Ok(());
                     }
                     // A browser takes the call, and shows the text later.
@@ -564,7 +599,7 @@ impl PlatformAccessibility for Page {
     fn offers<'a>(&'a self, h: NativeHandle, op: &'a ElementOp) -> PlatformFuture<'a, bool> {
         let mut s = self.state.lock().unwrap();
         s.settle();
-        let edits = h.0 == BODY && !self.its.safari && !s.body.0.is_empty();
+        let edits = h.0 == BODY && self.is_typed(&s);
         let one_line = h.0 == BODY && self.its.one_line;
         drop(s);
         Box::pin(async move {
@@ -606,11 +641,12 @@ impl PlatformInput for Page {
             (Key::Modifier(Modifier::Shift), _) => s.shift = down,
             _ if !down => {}
             (Key::Named(NamedKey::Escape), _) if !self.its.stubborn => s.open = None,
-            (Key::Named(NamedKey::Up), VOLUME) if !self.its.deaf => {
-                s.volume = (s.volume + step).min(100.0);
-            }
-            (Key::Named(NamedKey::Down), VOLUME) if !self.its.deaf => {
-                s.volume = (s.volume - step).max(0.0);
+            (Key::Named(way @ (NamedKey::Up | NamedKey::Down)), VOLUME) if !self.its.deaf => {
+                let by = if way == NamedKey::Up { step } else { -step };
+                let at = s.ready.max(Instant::now());
+                s.moves.push_back((at, by));
+                self.tells(at);
+                s.settle();
             }
             (Key::Char('a'), BODY) => {
                 s.settle();
@@ -634,7 +670,7 @@ impl PlatformInput for Page {
                 s.body.0.push('\n');
                 s.body.2 = s.body.0.clone();
                 let drawn = Instant::now() + self.its.draws;
-                s.drawn = Some(drawn);
+                (s.drawn, s.ahead) = (Some(drawn), 0);
                 // It tells of the letters before that.
                 self.tells(drawn - self.its.draws / 5);
                 self.tells(drawn);
@@ -652,8 +688,15 @@ impl PlatformInput for Page {
         if s.focus == BODY && s.loses > 0 {
             s.loses -= 1;
         } else if s.focus == BODY && (drawn || !self.its.safari) {
-            let at = if drawn { s.body.0.len() } else { 0 };
-            s.body.0.insert_str(at, text);
+            match drawn {
+                false if self.its.tears => s.body.0 += &format!("\n{text}"),
+                false => {
+                    let at = s.ahead;
+                    s.body.0.insert_str(at, text);
+                    s.ahead += text.len();
+                }
+                true => s.body.0 += text,
+            }
             s.body.2 = s.body.0.clone();
             if self.its.takes_up == Some(WITH_THE_NEXT_LETTER) {
                 s.late = s.late.take().map(|(_, text)| (Instant::now(), text));
@@ -1097,6 +1140,14 @@ async fn a_slider_is_set_to_a_number_or_a_share() {
             assert!(page.input.posted().is_empty());
         }
     }
+    // The page is busy with the focus first.
+    let (page, e) = Page::new(Ways {
+        busy: Duration::from_millis(3_400),
+        ..MAC
+    });
+    let done = set(&e, ExecMode::Auto, "Volume", "53").await;
+    assert_eq!(done, BatchStatus::Completed);
+    assert_eq!(page.state.lock().unwrap().volume, 53.0);
     let in_words = |set| Ways {
         set,
         in_words: true,
@@ -1293,23 +1344,34 @@ async fn an_editor_that_lost_letters_or_has_them_twice_gets_its_text_again() {
     }
 }
 
-/// Safari does as a person would, and the page hears of it. What it tells of
-/// some editors is out of date.
+/// Safari puts a text in as if it was typed, and the page hears of it. If there
+/// was another one, Draft.js shows nothing from then on: there it is typed.
 #[tokio::test(start_paused = true)]
-async fn an_editor_in_safari_gets_its_text_though_it_says_that_it_is_empty() {
-    let its = Ways {
+async fn an_editor_in_safari_shows_its_new_text() {
+    use ExecMode::{Auto, Background, Drive};
+    let safari = Ways {
         safari: true,
         chat: true,
         ..MAC
     };
+    let draft = Ways {
+        blanks: Some(true),
+        ..safari
+    };
     let old = String::from("Old words.");
-    for mode in [ExecMode::Auto, ExecMode::Drive] {
+    for (its, mode) in [
+        (safari, Auto),
+        (safari, Drive),
+        (draft, Auto),
+        (draft, Drive),
+    ] {
         let (page, e) = Page::new(its);
         page.state.lock().unwrap().body = (old.clone(), false, old.clone());
         let done = set(&e, mode, "Body", "New words.").await;
         assert_eq!(done, BatchStatus::Completed, "{mode:?}");
-        assert_eq!(page.state.lock().unwrap().body.2, "New words.");
-        assert!(page.input.posted().is_empty(), "{:?}", page.input.posted());
+        let body = page.state.lock().unwrap().body.clone();
+        assert_eq!((&*body.0, &*body.2), ("New words.", "New words."));
+        assert_eq!(page.input.posted().is_empty(), its.blanks.is_none());
 
         let write = Action::Type {
             text: "Other words.".into(),
@@ -1323,7 +1385,43 @@ async fn an_editor_in_safari_gets_its_text_though_it_says_that_it_is_empty() {
         };
         let done = e.run_batch(batch, None, None).await;
         assert!(done.is_completed(), "{mode:?}: {:?}", done.status);
-        assert_eq!(page.state.lock().unwrap().body.2, "Other words.");
+        let body = page.state.lock().unwrap().body.clone();
+        assert_eq!((&*body.0, &*body.2), ("Other words.", "Other words."));
+    }
+    // Nobody types in the background, and nobody knows it of every editor.
+    let other = Ways {
+        blanks: Some(false),
+        ..safari
+    };
+    // (Of a longer one nobody compares the words. Many of them are only taken
+    // away once a person has said so.)
+    let long = "Old".repeat(80);
+    for (its, mode, was, says, has) in [
+        (safari, Background, &old, None, "New words."),
+        (draft, Background, &old, Some("only keys"), &*old),
+        (
+            other,
+            Auto,
+            &old,
+            Some("shows an empty field"),
+            "New words.",
+        ),
+        (
+            other,
+            Background,
+            &long,
+            Some("an empty field"),
+            "New words.",
+        ),
+    ] {
+        let (page, e) = Page::new(its);
+        page.state.lock().unwrap().body = (was.clone(), false, was.clone());
+        let done = set(&e, mode, "Body", "New words.").await;
+        match says {
+            Some(why) => assert!(error(&done).contains(why), "{done:?}"),
+            None => assert_eq!(done, BatchStatus::Completed),
+        }
+        assert_eq!(page.state.lock().unwrap().body.2, has, "{mode:?}");
     }
 }
 
@@ -1377,6 +1475,34 @@ async fn an_editor_gets_its_lines_in_their_order() {
             assert_eq!(done, BatchStatus::Completed, "{draws:?}");
             let known = page.state.lock().unwrap().body.2.clone();
             assert_eq!(known, "One.\nTwo.\n\nThree.", "{draws:?}");
+        }
+    }
+}
+
+/// One that is so late that it mixes them up gets them again, with more time.
+#[tokio::test(start_paused = true)]
+async fn lines_that_an_editor_mixed_up_are_typed_again() {
+    for (draws, tears, done) in [
+        (700, false, true),
+        (700, true, true),
+        (5_000, false, false),
+        (5_000, true, false),
+    ] {
+        let (page, e) = Page::new(Ways {
+            chat: true,
+            draws: Duration::from_millis(draws),
+            tears,
+            ..WINDOWS
+        });
+        let old = String::from("Old words.");
+        page.state.lock().unwrap().body = (old.clone(), false, old);
+        let status = set(&e, ExecMode::Auto, "Body", "One.\nTwo.").await;
+        match done {
+            true => {
+                assert_eq!(status, BatchStatus::Completed, "{draws} {tears}");
+                assert_eq!(page.state.lock().unwrap().body.2, "One.\nTwo.");
+            }
+            false => assert!(error(&status).contains("mixed up the lines"), "{status:?}"),
         }
     }
 }
