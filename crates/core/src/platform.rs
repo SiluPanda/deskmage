@@ -339,9 +339,7 @@ pub trait PlatformAccessibility: Send + Sync {
     }
 
     /// Whether the element's app may read a field only when the focus comes
-    /// to it or leaves it, as GNOME's Calendar does with a date, and many pages
-    /// with any field: Firefox tells them only then that it was changed, and
-    /// only if the focus was there before that. Text that is
+    /// to it or leaves it, as GNOME's Calendar does with a date. Text that is
     /// put in through accessibility does not move the focus, and neither does
     /// a button that is pressed through it: the app would show the new text
     /// and go on with the old one. No, also where a click on the element would

@@ -5224,7 +5224,7 @@ impl Engine {
         t: &Resolved,
         judged: &mut Judged<'_>,
     ) -> Result<(), StepEnd> {
-        let field = t.live.as_ref().is_some_and(|l| l.role.is_text_input());
+        let field = t.live.as_ref().is_some_and(|l| l.role == Role::TextField);
         if !field || !self.reads_on_leaving(run, t).await {
             return Ok(());
         }

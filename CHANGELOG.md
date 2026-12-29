@@ -75,9 +75,6 @@ All notable changes to `deskmage` are documented in this file.
   the step fails and says so.
 - **A stop takes effect at once while an app or a page is being opened.** It
   waited until the system was done with that, which can take many seconds.
-- **Firefox tells a page that a field was filled in.** It showed the text, but a
-  page that waits for the field to be left never heard of it. The cursor goes
-  into the field first now.
 - **In Firefox on a Mac, a field that stands inside its label is called by the
   label alone,** and not by the label and what is typed in it.
 - **Over DevTools on a Mac, a key that a page does nothing with opens no "About
