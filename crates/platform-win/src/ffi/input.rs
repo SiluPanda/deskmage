@@ -163,6 +163,12 @@ fn mouse_input(dx: i32, dy: i32, data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
     }
 }
 
+/// An empty event of the mouse, which moves and presses nothing: the last
+/// input is from this process then.
+pub(super) fn touch() {
+    let _ = send(&[mouse_input(0, 0, 0, MOUSE_EVENT_FLAGS(0))]);
+}
+
 /// Send `inputs` as one uninterruptible sequence.
 fn send(inputs: &[INPUT]) -> PlatformResult<()> {
     if inputs.is_empty() {

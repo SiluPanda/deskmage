@@ -25,7 +25,8 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    SW_RESTORE, SetForegroundWindow, ShowWindow,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
@@ -167,54 +168,94 @@ pub fn title(hwnd: HWND) -> Option<String> {
     }
 }
 
+/// The topmost window on the desktop that `is` true of.
+pub fn window_where<F: Fn(HWND) -> bool>(is: F) -> Option<HWND> {
+    struct Search<F> {
+        is: F,
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn visit<F: Fn(HWND) -> bool>(
+        hwnd: HWND,
+        lparam: LPARAM,
+    ) -> windows_core::BOOL {
+        // SAFETY: `lparam` is the address of the `Search` that `window_where`
+        // keeps alive for the enumeration.
+        let search = unsafe { &mut *(lparam.0 as *mut Search<F>) };
+        // SAFETY: a plain query on a window being enumerated.
+        let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+        if visible && (search.is)(hwnd) {
+            search.found = Some(hwnd);
+        }
+        search.found.is_none().into()
+    }
+    let mut search = Search { is, found: None };
+    // SAFETY: `search` outlives the synchronous enumeration that receives
+    // its address, and `visit` takes it for what it is.
+    let _ = unsafe {
+        EnumWindows(
+            Some(visit::<F>),
+            LPARAM(&mut search as *mut Search<F> as isize),
+        )
+    };
+    search.found
+}
+
 /// Does `pid` show a top-level window?
 pub fn has_visible_window(pid: i32) -> bool {
-    struct Search {
-        pid: u32,
-        found: bool,
-    }
-    unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> windows_core::BOOL {
-        // SAFETY: `lparam` is the address of the `Search` that
-        // `has_visible_window` keeps alive for the enumeration.
-        let search = unsafe { &mut *(lparam.0 as *mut Search) };
-        let mut pid = 0u32;
-        // SAFETY: plain queries on a window being enumerated.
-        let visible = unsafe {
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            IsWindowVisible(hwnd).as_bool()
-        };
-        if visible && pid == search.pid {
-            search.found = true;
-            return false.into();
+    window_where(|w| window_pid(w) == Some(pid)).is_some()
+}
+
+/// Bring a window to the front. Windows allows that only to a program that is
+/// being worked with, or that the last input is from: if it has to, this sends
+/// an empty one before, as Microsoft's own PowerToys do.
+pub fn bring_to_front(window: HWND) -> bool {
+    // SAFETY: window calls on a handle that the system gave (a stale one
+    // fails harmlessly).
+    unsafe {
+        let root = GetAncestor(window, GA_ROOT);
+        let top = if root.is_invalid() { window } else { root };
+        if IsIconic(top).as_bool() {
+            let _ = ShowWindow(top, SW_RESTORE);
         }
-        true.into()
+        let _ = SetForegroundWindow(top);
+        if GetForegroundWindow() == top {
+            return true;
+        }
+        super::input::touch();
+        let _ = SetForegroundWindow(top);
+        GetForegroundWindow() == top
     }
-    let mut search = Search {
-        pid: pid as u32,
-        found: false,
-    };
-    // SAFETY: `search` outlives the synchronous enumeration that receives
-    // its address.
-    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&mut search as *mut Search as isize)) };
-    search.found
 }
 
 /// A process's executable file name ("notepad.exe").
 pub fn process_exe(pid: i32) -> Option<String> {
     // SAFETY: the handle is opened for a limited query and closed on every
-    // path; the buffer's length is passed in and updated with the length
-    // written.
+    // path.
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32).ok()?;
-        let mut buf = vec![0u16; 1024];
-        let mut len = buf.len() as u32;
-        let ok =
-            QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
+        let exe = exe_of(h);
         let _ = CloseHandle(h);
-        ok.ok()?;
-        let path = String::from_utf16_lossy(&buf[..len as usize]);
-        path.rsplit(['\\', '/']).next().map(str::to_string)
+        exe
     }
+}
+
+/// The same of a process that the caller has a handle of.
+pub fn exe_of(process: HANDLE) -> Option<String> {
+    let mut buf = vec![0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: a query on a handle of the caller's (a stale one just fails);
+    // the buffer's length is passed in and updated with the length written.
+    unsafe {
+        QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .ok()?;
+    let path = String::from_utf16_lossy(&buf[..len as usize]);
+    path.rsplit(['\\', '/']).next().map(str::to_string)
 }
 
 /// A process's mandatory integrity level: its token label's last RID

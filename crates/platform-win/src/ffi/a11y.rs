@@ -58,8 +58,8 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DC_HASDEFID, DM_GETDEFID, ES_READONLY, GA_ROOT, GWL_STYLE, GetAncestor, GetClassNameW,
-    GetDlgItem, GetForegroundWindow, GetWindowLongW, IsIconic, SMTO_ABORTIFHUNG, SW_RESTORE,
-    SendMessageTimeoutW, SetForegroundWindow, ShowWindow, WM_GETTEXT, WM_GETTEXTLENGTH,
+    GetDlgItem, GetForegroundWindow, GetWindowLongW, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+    WM_GETTEXT, WM_GETTEXTLENGTH,
 };
 use windows::core::{BSTR, Interface};
 use windows_core::{ComObject, HRESULT, IUnknown, Ref};
@@ -206,17 +206,18 @@ fn may_be_a_date(of: &Node) -> bool {
 }
 
 /// Is `inside` what a date or a time has: numbers with no text to write in?
+/// The half of the day is a text in Firefox, and comes first in Korean.
 fn holds_a_date(inside: impl Iterator<Item = IUIAutomationElement>) -> bool {
-    /// "Month", "/", "Day".
-    const FIRST: usize = 3;
+    /// "Month", "/", "Day", or "AM/PM", " ", "Hour", ":", "Minute".
+    const FIRST: usize = 5;
     let mut parts = Vec::new();
-    for el in inside.take(FIRST) {
+    for (i, el) in inside.take(FIRST).enumerate() {
         let n = read_cached(&el);
         if n.control_type == control::SPINNER
             && pattern_of::<IUIAutomationTextPattern>(&el, pattern::TEXT).is_none()
         {
             parts.push(n.name);
-        } else if parts.is_empty() {
+        } else if i == 0 && n.control_type != control::EDIT {
             return false;
         }
     }
@@ -1243,18 +1244,14 @@ impl Uia {
                 "raise: the element has no window",
             ));
         }
+        if system::bring_to_front(hwnd) {
+            return Ok(());
+        }
         // SAFETY: window calls on a handle UI Automation gave (a stale one
         // fails harmlessly).
         unsafe {
             let root = GetAncestor(hwnd, GA_ROOT);
             let top = if root.is_invalid() { hwnd } else { root };
-            if IsIconic(top).as_bool() {
-                let _ = ShowWindow(top, SW_RESTORE);
-            }
-            let _ = SetForegroundWindow(top);
-            if GetForegroundWindow() == top {
-                return Ok(());
-            }
             // UI Automation's focus can bring a window forward where
             // SetForegroundWindow is refused.
             if let Ok(w) = self.auto.ElementFromHandle(top) {

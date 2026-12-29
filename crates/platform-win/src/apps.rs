@@ -132,6 +132,25 @@ pub fn best_shortcut<'a>(name: &str, shortcuts: &'a [(String, PathBuf)]) -> Opti
         .map(|(_, p)| p.as_path())
 }
 
+/// May a window be of the app that is opened by `name`? It is one of the
+/// program `exe`, and has this `title`; `started` is the program that was
+/// started for the name. That may be a launcher, which is called otherwise.
+pub fn may_be_of(name: &str, started: Option<&str>, exe: &str, title: &str) -> bool {
+    /// A program with a shorter name could be in any other name.
+    const TELLS: usize = 3;
+    let bare = |s: &str| -> String {
+        let letters = s.chars().filter(|c| c.is_alphanumeric());
+        letters.flat_map(char::to_lowercase).collect()
+    };
+    let name = bare(name);
+    let program = bare(exe.rsplit_once('.').map_or(exe, |(stem, _)| stem));
+    let alike = |a: &str, b: &str| b.len() >= TELLS && a.contains(b);
+    let is_that = !exe.is_empty() && started.is_some_and(|s| s.eq_ignore_ascii_case(exe));
+    // "Document1 - Word". A page about an app begins with its name.
+    let titled = !name.is_empty() && bare(title).ends_with(&name);
+    is_that || alike(&name, &program) || alike(&program, &name) || titled
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,6 +245,45 @@ mod tests {
         all.extend(store_app("Settings", settings));
         let found = named(" settings", &all).unwrap();
         assert_eq!(store_id(found.to_str().unwrap()), Some(settings));
+    }
+
+    #[test]
+    fn a_window_is_of_an_app_by_its_program_or_by_its_title() {
+        for (name, started, exe, title) in [
+            ("Google Chrome", Some("chrome.exe"), "chrome.exe", "Inbox"),
+            ("7-Zip File Manager", Some("7zFM.exe"), "7zfm.exe", r"C:\"),
+            // What was started is another program, or is not known.
+            ("Discord", Some("Update.exe"), "Discord.exe", "Friends"),
+            ("Microsoft Teams", Some("Update.exe"), "Teams.exe", "Chat"),
+            ("Word", None, "WINWORD.EXE", "Document1 - Word"),
+            (
+                "LibreOffice Writer",
+                Some("swriter.exe"),
+                "soffice.bin",
+                "Untitled 1 \u{2014} LibreOffice Writer",
+            ),
+        ] {
+            assert!(may_be_of(name, started, exe, title), "{name}");
+        }
+        for (name, started, exe, title) in [
+            (
+                "Slack",
+                Some("slack.exe"),
+                "chrome.exe",
+                "Slack | Pricing - Google Chrome",
+            ),
+            ("Google Chrome", Some("chrome.exe"), "explorer.exe", ""),
+            (
+                "Notepad",
+                Some("notepad.exe"),
+                "WindowsTerminal.exe",
+                "deskmage",
+            ),
+            ("Tidal", None, "id.exe", "Sign in"),
+            ("Tidal", None, "", ""),
+        ] {
+            assert!(!may_be_of(name, started, exe, title), "{name}");
+        }
     }
 
     #[test]

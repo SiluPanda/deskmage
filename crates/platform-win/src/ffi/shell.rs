@@ -173,6 +173,7 @@ fn launch_app(name: &str) -> PlatformResult<AppContext> {
         PlatformError::NotFound(_) => PlatformError::NotFound(format!("no app named {name:?}")),
         e => e,
     })?;
+    let started = launched.and_then(system::exe_of);
     let pid = launched.and_then(|h| {
         // SAFETY: waits on, queries and closes the process handle
         // ShellExecuteEx returned to this caller.
@@ -192,27 +193,40 @@ fn launch_app(name: &str) -> PlatformResult<AppContext> {
     }
     // A single-instance app hands over to its copy already running and the
     // launched process ends: the app is then whatever comes forward.
-    let pid = pid
-        .filter(|p| system::has_visible_window(*p))
-        .or_else(|| comes_to_front(before))
-        .or_else(system::foreground_pid)
+    let own = pid.filter(|p| system::has_visible_window(*p));
+    let comes = |w: HWND| match own {
+        Some(_) => system::window_pid(w) == own,
+        None => is_new(w, before),
+    };
+    // Its window was in front before, or Windows leaves it behind the others.
+    let is_there = |w: HWND| {
+        let exe = system::window_pid(w).and_then(system::process_exe);
+        let its = |title: String| {
+            let exe = exe.as_deref().unwrap_or_default();
+            apps::may_be_of(name, started.as_deref(), exe, &title)
+        };
+        match own {
+            Some(_) => comes(w),
+            None => system::title(w).is_some_and(its) && !is_the_desktops(w),
+        }
+    };
+    let window = front_window(FRONT_MS, comes)
+        .or_else(|| system::window_where(is_there).inspect(|w| _ = system::bring_to_front(*w)))
+        .or_else(|| front_window(SETTLE_MS, comes))
         .ok_or_else(no_window)?;
-    let title = (system::foreground_pid() == Some(pid))
-        .then(system::foreground_title)
-        .flatten();
-    Ok(system::app_context(pid, title))
+    let pid = system::window_pid(window).ok_or_else(no_window)?;
+    Ok(system::app_context(pid, system::title(window)))
+}
+
+/// Is it the taskbar, or the like? None of these is an app that was opened.
+fn is_the_desktops(window: HWND) -> bool {
+    uia::is_the_shells(&system::class_name(window))
 }
 
 /// Is this another window than the one that was in front `before`, and none of
 /// the desktop's own?
 fn is_new(window: HWND, before: HWND) -> bool {
-    window != before && !uia::is_the_shells(&system::class_name(window))
-}
-
-/// The app whose window comes to the front in place of `before`. None when
-/// none does in [`FRONT_MS`].
-fn comes_to_front(before: HWND) -> Option<i32> {
-    front_window(FRONT_MS, |w| is_new(w, before)).and_then(system::window_pid)
+    window != before && !is_the_desktops(window)
 }
 
 /// The window of the app from the Store with this `id`, once it is in front:
