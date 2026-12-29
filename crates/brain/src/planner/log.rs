@@ -108,6 +108,10 @@ impl Planner for LoggedPlanner {
         self.inner.reads(task)
     }
 
+    fn lists(&self, task: &TaskView) -> bool {
+        self.inner.lists(task)
+    }
+
     fn ready(&self) -> bool {
         self.inner.ready()
     }

@@ -40,7 +40,7 @@
 //! screenshot is refused while a password field shows (see
 //! [`LinuxAccessibility::secure_fields`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -789,6 +789,38 @@ async fn chosen_in(conn: &Connection, of: &ObjRef, info: &NodeInfo) -> Option<St
     let name = property::<String>(conn, b, p, ACCESSIBLE, "Name").await;
     name.ok()
         .filter(|n| !n.trim().is_empty() && *n != info.name)
+}
+
+/// The names of all that can be chosen in the list box `of` of a web page, in
+/// groups or not. `None`: it does not tell, or there are very many.
+async fn entries_of(conn: &Connection, of: &ObjRef) -> Option<Vec<String>> {
+    const MOST: usize = 300;
+    if !attributes(conn, of).await.ok()?.contains_key("tag") {
+        return None;
+    }
+    let list = children(conn, of).await.ok()?.into_iter().next()?;
+    let mut left: VecDeque<ObjRef> = children(conn, &list).await.ok()?.into();
+    let mut names = Vec::new();
+    let mut asked = 0;
+    while let Some(entry) = left.pop_front() {
+        asked += 1;
+        if asked > MOST {
+            return None;
+        }
+        let within = children(conn, &entry).await.ok()?;
+        let (b, p) = (entry.bus.as_str(), entry.path.as_str());
+        let role: u32 = call(conn, b, p, ACCESSIBLE, "GetRole", &()).await.ok()?;
+        // A group has entries in it, and an entry of Firefox its text.
+        if !matches!(role, role::MENU_ITEM | role::LIST_ITEM) {
+            for e in within.into_iter().rev() {
+                left.push_front(e);
+            }
+            continue;
+        }
+        let name = property::<String>(conn, b, p, ACCESSIBLE, "Name").await;
+        names.extend(name.ok().filter(|n| !n.trim().is_empty()));
+    }
+    Some(names)
 }
 
 /// The text of a field. Of a very long one only the beginning and the end are
@@ -4229,6 +4261,19 @@ impl PlatformAccessibility for LinuxAccessibility {
                 .run(async move {
                     let conn = inner.conn().await?;
                     Ok(is_a_browsers_own(&attributes(&conn, &obj).await?))
+                })
+                .await
+        })
+    }
+
+    fn entries(&self, handle: NativeHandle) -> PlatformFuture<'_, Option<Vec<String>>> {
+        Box::pin(async move {
+            let obj = self.object(handle)?;
+            let inner = self.inner.clone();
+            self.bus
+                .run(async move {
+                    let conn = inner.conn().await?;
+                    Ok(entries_of(&conn, &obj).await)
                 })
                 .await
         })

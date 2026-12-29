@@ -308,6 +308,12 @@ pub trait PlatformAccessibility: Send + Sync {
         Box::pin(async { Ok(true) })
     }
 
+    /// The names of what can be chosen in this list, if it tells that while
+    /// it is closed.
+    fn entries(&self, _handle: NativeHandle) -> PlatformFuture<'_, Option<Vec<String>>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// How far a slider goes, and where it stands. `None`: it does not tell.
     fn range(&self, _handle: NativeHandle) -> PlatformFuture<'_, Option<SliderRange>> {
         Box::pin(async { Ok(None) })

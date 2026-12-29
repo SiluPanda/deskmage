@@ -578,3 +578,84 @@ fn a_page_that_came_late_is_read() {
     assert!(is_untouched(&[did(Some(late.clone()))]));
     assert!(!is_untouched(&[did(Some(late)), did(None)]));
 }
+
+/// A list that tells its entries while it is closed is asked about with them.
+#[test]
+fn a_list_that_tells_its_entries_needs_no_try() {
+    let form = page(
+        "Job form",
+        r#"
+        static_text "Name"
+        text_field "Name"
+        static_text "Phone"
+        text_field "Phone"
+        static_text "Level"
+        pop_up_button "Level" = "Choose one"
+        button "Save"
+        "#,
+    );
+    let mut lists = form.elements.iter().filter(|e| e.role == Role::PopUpButton);
+    let list = lists.next().unwrap().token;
+    let mut play = Play::new("fill in this form: Dana Whitfield, Nurse, Master of Arts");
+    let entries = ["Choose one", "Bachelor's degree", "Master's degree"].map(str::to_string);
+    play.view.entries = vec![(list, entries.to_vec())];
+    assert_eq!(
+        play.question(&form),
+        [
+            "1. Name",
+            "2. Phone",
+            "3. Level: Choose one / Bachelor's degree / Master's degree"
+        ]
+    );
+    let done = play.answer("1: Dana Whitfield\n2: -\n3: Master's degree\n", |_| None);
+    assert_eq!(done, ["Name = Dana Whitfield", "Level = Master's degree"]);
+}
+
+/// A page that draws itself a moment later is waited for, and then read at
+/// once. The browser's own tab, which bears a word of the request, is no way.
+#[test]
+fn a_page_that_draws_itself_late_is_waited_for() {
+    let mut play = Play::new("Read the CV, then fill in the job application");
+    let mut empty = page("Job Desk", "tab \"Job Desk\" !\nstatic_text \"Loading\"");
+    // The tab is the browser's.
+    Arc::get_mut(&mut empty).unwrap().elements[2].parent = Some(0);
+    let wait = |next: Option<Next>| match next {
+        Some(Next::Say(s)) => s.contains("wait_for"),
+        _ => false,
+    };
+    for _ in 0..2 {
+        let next = play.at(&empty, Some(""));
+        assert!(wait(next.clone()), "{next:?}");
+        let Some(Next::Say(steps)) = next else {
+            unreachable!()
+        };
+        play.run(&steps, |_| None);
+    }
+    let there = page(
+        "Job Desk",
+        "tab \"Job Desk\" !\ntab \"CV\" !\ntab \"Application\"\nstatic_text \"Dana\"",
+    );
+    assert_eq!(play.steps(&there, Some(CV)), ["press Application"]);
+    assert_eq!(play.filling.text.as_deref(), Some(CV));
+    // What comes is not the CV if nothing calls it so.
+    let mut play = Play::new("Read the CV, then fill in the job application");
+    let Some(Next::Say(steps)) = play.at(&empty, None) else {
+        unreachable!()
+    };
+    play.run(&steps, |_| None);
+    let other = page(
+        "Job Desk",
+        "tab \"CV\"\ntab \"News\" !\ntab \"Application\"",
+    );
+    assert_eq!(play.steps(&other, Some("News")), ["press Application"]);
+    assert_eq!(play.filling.text, None);
+    // Not for ever.
+    let mut play = Play::new("Read the CV, then fill in the job application");
+    let mut times = 0;
+    while let Some(Next::Say(steps)) = play.at(&empty, None) {
+        play.run(&steps, |_| None);
+        times += 1;
+        assert!(times < 10);
+    }
+    assert_eq!(times, 4);
+}

@@ -14,7 +14,7 @@
 use std::cmp::Reverse;
 use std::sync::Arc;
 
-use deskmage_core::action::Action;
+use deskmage_core::action::{Action, Condition};
 use deskmage_core::firewall::normalize::label_key;
 use deskmage_core::platform::PlatformError;
 use deskmage_core::runner::StepError;
@@ -188,8 +188,37 @@ impl Wish {
 /// Whether nothing was done yet that worked. A page that was still loading at
 /// the first look is seen at the next.
 fn is_untouched(did: &[Did]) -> bool {
-    did.iter()
-        .all(|d| matches!(d, Did::Step { failed, .. } if failed.is_some()))
+    did.iter().all(|d| match d {
+        Did::Step { failed, .. } => failed.is_some() || is_a_wait(d),
+        _ => false,
+    })
+}
+
+fn is_a_wait(d: &Did) -> bool {
+    matches!(d, Did::Step { action, .. } if matches!(**action, Action::WaitFor { .. }))
+}
+
+/// A page may draw what is in it a moment after it has loaded. `None`: that
+/// took long enough, or there is something to press or to fill in.
+fn wait_for_a_page(view: &TaskView) -> Option<Next> {
+    const TIMES: usize = 4;
+    const EACH_MS: u32 = 500;
+    let elements = &view.screen.as_deref()?.elements;
+    let page = elements.iter().position(|e| e.role == Role::WebArea)?;
+    let is_of_use = |i: usize| {
+        let role = &elements[i].role;
+        role.is_activatable() || role.is_text_input()
+    };
+    let mut inside = (page + 1..elements.len()).filter(|i| upward(elements, *i).any(|a| a == page));
+    let is_empty = !inside.any(is_of_use);
+    let waits = view.did.iter().filter(|d| is_a_wait(d)).count();
+    (is_empty && waits < TIMES && is_untouched(&view.did)).then(|| {
+        Next::Say(json(&Action::WaitFor {
+            any: vec![Condition::AxChanged(true)],
+            all: Vec::new(),
+            timeout_ms: EACH_MS,
+        }))
+    })
 }
 
 /// The one of `choices` that `said` begins with, if it names no other. ("Not
@@ -513,7 +542,9 @@ impl Filling {
         });
         let words = || {
             let mut words = self.wish.form.iter().rev();
-            words.find_map(|w| opener(elements, w))
+            let way = words.find_map(|w| opener(elements, w));
+            // It is there already.
+            way.filter(|e| !(e.role == Role::Tab && e.selected))
         };
         back.or_else(words).map(Self::press)
     }
@@ -529,7 +560,7 @@ impl Filling {
         let fields = in_front(screen);
         if fields.is_empty() {
             return match self.known.is_empty() {
-                true => self.go_back(elements),
+                true => self.go_back(elements).or_else(|| wait_for_a_page(view)),
                 false => Some(self.done()),
             };
         }
@@ -568,7 +599,13 @@ impl Filling {
         for f in &fields {
             let mut f = f.clone();
             match self.about(&key(&f)) {
-                None if !f.name.is_empty() => {}
+                None if !f.name.is_empty() => {
+                    let token = f.at.first().and_then(|i| elements.get(*i)).map(|e| e.token);
+                    let told = view.entries.iter().find(|(t, _)| Some(*t) == token);
+                    if let (Takes::Entry, Some((_, entries))) = (&f.takes, told) {
+                        f.takes = Takes::One(entries.clone());
+                    }
+                }
                 Some(Known::Choices(c)) => f.takes = Takes::One(c.clone()),
                 _ => continue,
             }
@@ -628,7 +665,7 @@ impl Filling {
         let Some(text) = view.text.as_deref().filter(|_| self.text.is_none()) else {
             return;
         };
-        let first = view.did.is_empty();
+        let first = is_untouched(&view.did);
         // Before anything was done it has to be called so.
         let here = || {
             let source = self.wish.source.as_deref()?;

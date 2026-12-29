@@ -75,17 +75,39 @@ impl<'a> Texts<'a> {
             return None;
         }
         let mut own = plain(self.said[i].label);
+        let (mut found, mut missing) = (false, Vec::new());
         for t in self.inside(i).filter(|t| self.is_text(*t)) {
             let inner = plain(self.said[t].label);
-            if !inner.is_empty()
-                && let Some(at) = own.find(&inner)
-            {
-                own.replace_range(at..at + inner.len(), " ");
+            if inner.is_empty() {
+                continue;
+            }
+            match own.find(&inner) {
+                Some(at) => {
+                    own.replace_range(at..at + inner.len(), " ");
+                    found = true;
+                }
+                None => missing.push(inner),
             }
         }
-        let own = plain(&own);
+        let mut own = plain(&own);
+        // A long name that is made of what is in it ends in the middle of a
+        // text: "Eastvale Univers".
+        let cut = missing.iter().filter_map(|t| cut_off(&own, t)).min();
+        if let Some(at) = cut.filter(|_| found) {
+            own.truncate(at);
+        }
+        let own = own.trim_end().to_string();
         own.contains(char::is_alphanumeric).then_some(own)
     }
+}
+
+/// Where the beginning of `text`, and no more of it, is the end of `name`.
+fn cut_off(name: &str, text: &str) -> Option<usize> {
+    let name = name.trim_end_matches(['…', ' ']);
+    let words = name.match_indices(' ').map(|(at, _)| at + 1);
+    std::iter::once(0)
+        .chain(words)
+        .find(|at| *at < name.len() && text.starts_with(&name[*at..]))
 }
 
 /// The most that is read of a page, in characters.
@@ -188,6 +210,42 @@ mod tests {
             ("static_text", "/", Some(0)),
         ];
         assert_eq!(own(&named), ["Home address", "Street"]);
+        let one = [
+            ("group", "Option A", None),
+            ("static_text", "Apple", Some(0)),
+        ];
+        assert_eq!(own(&one), ["Option A", "Apple"]);
+    }
+
+    /// A browser names a group by all that is in it, up to some length.
+    #[test]
+    fn a_name_that_was_cut_off_is_no_text() {
+        let page = |name: &str| {
+            let elements = [
+                ("group", name, None),
+                ("heading", "Maya Novak", Some(0)),
+                ("static_text", "Maya Novak", Some(1)),
+                ("static_text", "Larkspur College", Some(0)),
+                ("static_text", "2013", Some(0)),
+                ("static_text", "Eastvale University", Some(0)),
+                ("static_text", "Skills", Some(0)),
+            ];
+            own(&elements)
+        };
+        let want = page("");
+        assert_eq!(want.len(), 5);
+        for name in [
+            "Maya NovakLarkspur College2013Eastvale Univers",
+            "Maya Novak Larkspur College 2013 Eastvale Univers…",
+            "Maya NovakLarkspur College2013E",
+            "Maya NovakLarkspur Col",
+            "Maya NovakLarkspur College2013Eastvale University",
+        ] {
+            assert_eq!(page(name), want, "{name}");
+        }
+        // What nothing in it says stays.
+        let more = page("CV of Maya NovakLarkspur College2013Eastvale Un");
+        assert_eq!(more[0], "CV of");
     }
 
     /// A role, a label, a value, and what it is in.

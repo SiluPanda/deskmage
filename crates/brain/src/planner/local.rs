@@ -210,6 +210,10 @@ impl Planner for LocalPlanner {
         self.planner.reads(task)
     }
 
+    fn lists(&self, task: &TaskView) -> bool {
+        self.planner.lists(task)
+    }
+
     fn ready(&self) -> bool {
         self.model.ready()
     }

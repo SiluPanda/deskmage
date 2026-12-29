@@ -822,8 +822,15 @@ impl<'a> Task<'a> {
                 ),
                 screen: shown.clone(),
                 text: None,
+                entries: Vec::new(),
                 next: next.take(),
             };
+            if shown.is_some() && planner.lists(&view) {
+                view.entries = match self.unless_stopped(self.engine.entries_in_front()).await {
+                    Ok(entries) => entries,
+                    Err(cause) => return TaskOutcome::Stopped { cause },
+                };
+            }
             if shown.is_some() && planner.reads(&view) {
                 view.text = match self.unless_stopped(self.engine.read_in_front()).await {
                     Ok(text) => text.map(Arc::from),

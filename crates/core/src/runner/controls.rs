@@ -1344,6 +1344,38 @@ impl Engine {
         texts::all(&parts)
     }
 
+    /// What can be chosen in each list in front that tells so while it is
+    /// closed.
+    pub async fn entries_in_front(&self) -> Vec<(ElementToken, Vec<String>)> {
+        /// More lists than this are no form that a person fills in.
+        const MOST: usize = 50;
+        let lists: Vec<(ElementToken, ElementSource, NativeHandle)> = {
+            let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(screen) = reg.current() else {
+                return Vec::new();
+            };
+            let is_a_list = |e: &&Element| matches!(e.role, Role::ComboBox | Role::PopUpButton);
+            let lists = screen.elements.iter().filter(is_a_list);
+            lists
+                .filter_map(|e| Some((e.token, e.source, reg.handle_of(e)?)))
+                .take(MOST)
+                .collect()
+        };
+        let end = Instant::now() + LOOKS_WITHIN;
+        let mut told = Vec::new();
+        for (token, source, handle) in lists {
+            let Some(b) = self.backend(source) else {
+                continue;
+            };
+            match tokio::time::timeout_at(end, b.entries(handle)).await {
+                Ok(Ok(Some(names))) if !names.is_empty() => told.push((token, names)),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        told
+    }
+
     /// All of the app, with what one has to scroll to.
     async fn whole(&self, run: &Run, source: ElementSource, app: &AppContext) -> Vec<RawSnapshot> {
         tokio::select! {

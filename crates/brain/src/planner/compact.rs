@@ -1667,6 +1667,10 @@ impl Planner for CompactPlanner {
         reads(task)
     }
 
+    fn lists(&self, task: &TaskView) -> bool {
+        Filling::new(&task.request).is_some()
+    }
+
     fn ready(&self) -> bool {
         self.inner.ready()
     }

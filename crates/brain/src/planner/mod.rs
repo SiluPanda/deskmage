@@ -39,6 +39,7 @@ use std::time::{Duration, Instant};
 use deskmage_core::action::Action;
 use deskmage_core::runner::StepError;
 use deskmage_core::snapshot::Snapshot;
+use deskmage_core::token::ElementToken;
 use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
@@ -137,6 +138,9 @@ pub struct TaskView {
     /// All that the page or the window in front says, with what is out of
     /// view, if the planner asked for it ([`Planner::reads`]).
     pub text: Option<Arc<str>>,
+    /// What can be chosen in the closed lists in front, as far as they tell,
+    /// if the planner asked for it ([`Planner::lists`]).
+    pub entries: Vec<(ElementToken, Vec<String>)>,
     /// The next step, if that is known without a model.
     pub next: Option<Action>,
 }
@@ -279,6 +283,11 @@ pub trait Planner: Send + Sync {
     /// Whether it wants all of the text in front for this turn
     /// ([`TaskView::text`]), which takes longer than a look at the screen.
     fn reads(&self, _task: &TaskView) -> bool {
+        false
+    }
+    /// Whether it wants to know for this turn what can be chosen in the lists
+    /// in front ([`TaskView::entries`]).
+    fn lists(&self, _task: &TaskView) -> bool {
         false
     }
     /// Whether a question can be answered now, with nothing to load first.
