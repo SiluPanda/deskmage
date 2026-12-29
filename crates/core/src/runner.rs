@@ -4143,11 +4143,21 @@ impl Engine {
                     false => vec![keys.select_all(), KeyCombo::named(NamedKey::Delete)],
                 };
                 let overtaken = field.is_some_and(|f| f.live.as_ref().is_some_and(|l| l.by_keys));
+                // An editor that was emptied may be drawn anew, and lose what
+                // is typed before that.
+                let redrawn = match field {
+                    Some(f) if overtaken => {
+                        let several = ElementOp::SetValue("\n".into());
+                        f.live.as_ref().is_some_and(|l| l.role == Role::TextArea)
+                            || self.lacks(f, &several).await
+                    }
+                    _ => false,
+                };
                 for combo in combos {
                     let since = self.router.bus().last_seq();
                     self.key(run, source, field, &combo, || Ok(dest)).await?;
                     *sent = true;
-                    if overtaken && is_shortcut(&combo) {
+                    if redrawn || overtaken && is_shortcut(&combo) {
                         tokio::select! {
                             biased;
                             () = run.cancel.cancelled() => {}
@@ -4203,7 +4213,7 @@ impl Engine {
         let no_other_way = run.by_keys
             || text
                 && self.may_type_over(run, t, value)
-                && self.lacks(t, &ElementOp::SetValue(String::new())).await;
+                && self.lacks(t, &ElementOp::SetValue(value.clone())).await;
         no_other_way.then(|| Action::Type {
             text: value.trim_end_matches(['\n', '\r']).into(),
             clear_first: true,
@@ -4225,10 +4235,13 @@ impl Engine {
 
     /// The field `t` has taken `value`. An editor that was empty shows only
     /// now that it is one, and that its page was not told. Some put back what
-    /// they did not do themselves, and are as empty as before.
+    /// they did not do themselves, and are as empty as before. (In Safari the
+    /// page always hears of it. What that tells of an editor may be out of
+    /// date.)
     async fn is_not_told(&self, run: &Run, t: &Resolved, value: &str) -> bool {
         let empty = |l: &LiveElement| controls::told(l).is_empty();
-        let field = |l: &&LiveElement| l.role.is_text_input() && !l.secure;
+        let safari = |l: &LiveElement| l.app.bundle_id.as_deref() == Some("com.apple.Safari");
+        let field = |l: &&LiveElement| l.role.is_text_input() && !l.secure && !safari(l);
         if value.trim().is_empty() || !t.live.as_ref().filter(field).is_some_and(empty) {
             return false;
         }
@@ -5478,9 +5491,21 @@ impl Engine {
                         return Err(PlatformError::NotTaken(why.into()).into());
                     }
                     self.keys_first(run).await?;
-                    let number = field.live.as_ref().is_some_and(|l| l.role.is_number_box());
+                    let is = |kind: fn(&Role) -> bool| {
+                        let live = field.live.as_ref();
+                        live.is_some_and(|l| kind(&l.role))
+                    };
+                    let number = is(Role::is_number_box);
                     let set = ElementOp::SetValue(value.clone());
-                    let unheard = if number && self.lacks(field, &set).await {
+                    let lacks =
+                        (number || is(Role::is_text_input)) && self.lacks(field, &set).await;
+                    // Several lines were not typed over what is there: Return
+                    // may send the first of them. Whoever wants them typed
+                    // has to say so.
+                    if lacks && !number && would_point(run) {
+                        return Err(PlatformError::NotTaken(ONLY_TYPED.into()).into());
+                    }
+                    let unheard = if lacks && number {
                         true
                     } else {
                         let since = self.router.bus().last_seq();
@@ -5501,8 +5526,7 @@ impl Engine {
                     if unheard {
                         run.by_keys = self.may_type_over(run, field, value);
                         run.again = run.by_keys;
-                        let why = "its page hears only of what is typed: type it instead";
-                        return Err(PlatformError::NotTaken(why.into()).into());
+                        return Err(PlatformError::NotTaken(ONLY_TYPED.into()).into());
                     }
                     Ok(None)
                 }
@@ -7078,6 +7102,9 @@ const PAGE_FOCUSES_WITHIN: Duration = Duration::from_secs(1);
 /// How long a window that opens may take to put the focus in the field that
 /// text is for. After that, a person is asked, or the text is not typed.
 const FIELD_COMES_WITHIN: Duration = Duration::from_secs(2);
+
+/// Why a field took no value.
+const ONLY_TYPED: &str = "its page hears only of what is typed: type it instead";
 
 /// Is `action` text for a field, and `control`, which has the focus, none?
 /// Words typed into what is only pressed are lost, and may press it. (Digits

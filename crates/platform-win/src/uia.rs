@@ -203,23 +203,35 @@ pub fn number(n: f64) -> String {
     }
 }
 
-/// What a text field in a page of Chromium has in it, by the control types of
-/// the first few things there. Most have nothing.
+/// What a text field in a page has in it, by the control types of the first
+/// few things there. Most have nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Holds {
     Nothing,
     /// The parts of a date, which has no value of its own.
     Parts,
-    /// The text of an editor. Its page does not hear of one that is put in.
+    /// The text of an editor. In Chromium its page does not hear of one that
+    /// is put in. In Firefox it does, but some editors make one line of several,
+    /// and break.
     Text,
 }
 
 /// How many of them tell which it is. A week begins with the word for it.
 pub const TELLING: usize = 3;
 
-pub fn holds(kind: i32, framework: &str, inside: impl Iterator<Item = i32>) -> Holds {
-    if kind != control::EDIT || framework != "Chrome" {
-        return Holds::Nothing;
+/// `lines`: several are to be put in.
+pub fn holds(
+    kind: i32,
+    framework: &str,
+    lines: bool,
+    mut inside: impl Iterator<Item = i32>,
+) -> Holds {
+    match framework {
+        "Chrome" if kind == control::EDIT => {}
+        "Gecko" if kind == control::EDIT && lines && inside.next().is_some() => {
+            return Holds::Text;
+        }
+        _ => return Holds::Nothing,
     }
     inside
         .take(TELLING)
@@ -597,7 +609,7 @@ mod tests {
     /// As they are in Chrome and Edge.
     #[test]
     fn an_editor_has_its_text_inside() {
-        let edit = |inside: &[i32]| holds(control::EDIT, "Chrome", inside.iter().copied());
+        let edit = |inside: &[i32]| holds(control::EDIT, "Chrome", false, inside.iter().copied());
         assert_eq!(edit(&[]), Holds::Nothing);
         assert_eq!(edit(&[control::TEXT]), Holds::Text);
         assert_eq!(edit(&[control::LIST, control::GROUP]), Holds::Text);
@@ -607,8 +619,23 @@ mod tests {
         assert_eq!(edit(&[slash, day, slash, day, open]), Holds::Parts);
         let text = || [control::TEXT].into_iter();
         for (kind, framework) in [(control::EDIT, "Gecko"), (control::LIST, "Chrome")] {
-            assert_eq!(holds(kind, framework, text()), Holds::Nothing);
+            assert_eq!(holds(kind, framework, false, text()), Holds::Nothing);
         }
+    }
+
+    /// Draft.js makes one of them, and is broken from then on.
+    #[test]
+    fn several_lines_are_not_put_into_an_editor_in_firefox() {
+        let gecko =
+            |kind, lines, inside: &[i32]| holds(kind, "Gecko", lines, inside.iter().copied());
+        assert_eq!(gecko(control::EDIT, true, &[control::GROUP]), Holds::Text);
+        assert_eq!(
+            gecko(control::EDIT, false, &[control::GROUP]),
+            Holds::Nothing
+        );
+        // A plain field has nothing inside.
+        assert_eq!(gecko(control::EDIT, true, &[]), Holds::Nothing);
+        assert_eq!(gecko(control::LIST, true, &[control::TEXT]), Holds::Nothing);
     }
 
     #[test]

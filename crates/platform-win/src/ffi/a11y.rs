@@ -968,11 +968,12 @@ impl Uia {
         })
     }
 
-    /// What the field `el` has in it, if it is one in a page of Chromium.
-    fn holds(&self, el: &IUIAutomationElement) -> uia::Holds {
+    /// What the field `el` has in it, if it is one in a page, and that matters
+    /// for `text` to be put in.
+    fn holds(&self, el: &IUIAutomationElement, text: &str) -> uia::Holds {
         let (kind, framework) = toolkit(el);
         let inside = self.inside(el).map(|el| read_cached(&el).control_type);
-        uia::holds(kind, &framework, inside)
+        uia::holds(kind, &framework, text.contains(['\n', '\r']), inside)
     }
 
     fn set_value(&self, el: &IUIAutomationElement, text: &str) -> PlatformResult<()> {
@@ -986,7 +987,7 @@ impl Uia {
             // SAFETY: a call on a live pattern.
             return unsafe { p.SetValue(n) }.map_err(e);
         }
-        match self.holds(el) {
+        match self.holds(el, text) {
             uia::Holds::Nothing => {}
             uia::Holds::Parts => {
                 let why = "this has no value but in its parts: set each of them instead";
@@ -994,7 +995,7 @@ impl Uia {
             }
             uia::Holds::Text => {
                 return Err(PlatformError::unsupported(
-                    "set value: the page of an editor hears only of what is typed",
+                    "set value: the page of an editor hears only of what is typed: type it instead",
                 ));
             }
         }
@@ -1898,9 +1899,11 @@ impl PlatformAccessibility for WinAccessibility {
             ElementOp::InsertText(_) => self
                 .worker
                 .call(move |u| Ok(takes_text(&u.element(handle)?).is_some())),
-            ElementOp::SetValue(_) => self
-                .worker
-                .call(move |u| Ok(u.holds(&u.element(handle)?) != uia::Holds::Text)),
+            ElementOp::SetValue(v) => {
+                let v = v.clone();
+                self.worker
+                    .call(move |u| Ok(u.holds(&u.element(handle)?, &v) != uia::Holds::Text))
+            }
             _ => Box::pin(async { Ok(true) }),
         }
     }

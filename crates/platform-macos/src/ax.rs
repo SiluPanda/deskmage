@@ -440,12 +440,14 @@ impl PlatformAccessibility for MacAccessibility {
     }
 
     fn offers<'a>(&'a self, handle: NativeHandle, op: &'a ElementOp) -> PlatformFuture<'a, bool> {
-        let ask = match op {
-            ElementOp::InsertText(_) => ffi::ax_inserts,
-            ElementOp::SetValue(_) => ffi::ax_takes_value,
-            _ => return Box::pin(async { Ok(true) }),
-        };
-        Box::pin(blocking(move || Ok(ask(handle.0))))
+        match op {
+            ElementOp::InsertText(_) => Box::pin(blocking(move || Ok(ffi::ax_inserts(handle.0)))),
+            ElementOp::SetValue(v) => {
+                let lines = v.contains(['\n', '\r']);
+                Box::pin(blocking(move || Ok(ffi::ax_takes_value(handle.0, lines))))
+            }
+            _ => Box::pin(async { Ok(true) }),
+        }
     }
 
     fn range(&self, handle: NativeHandle) -> PlatformFuture<'_, Option<SliderRange>> {

@@ -60,7 +60,7 @@ unsafe extern "C" {
     fn od_ax_holders(handle: u64, len: *mut isize) -> *mut u8;
     fn od_ax_perform(handle: u64, op: i32, text: *const c_char, dx: i32, dy: i32) -> i32;
     fn od_ax_inserts(handle: u64) -> i32;
-    fn od_ax_takes_value(handle: u64) -> i32;
+    fn od_ax_takes_value(handle: u64, lines: i32) -> i32;
     fn od_ax_range(handle: u64, out: *mut f64) -> i32;
     fn od_ax_open_app(name: *const c_char, len: *mut isize) -> *mut u8;
     fn od_ax_open_url(url: *const c_char, len: *mut isize) -> *mut u8;
@@ -371,10 +371,11 @@ pub(crate) fn ax_inserts(handle: u64) -> bool {
     unsafe { od_ax_inserts(handle) == 1 }
 }
 
-/// Whether an element takes a value. One that does not is typed into.
-pub(crate) fn ax_takes_value(handle: u64) -> bool {
-    // SAFETY: Takes a plain number; for an unknown one it is a yes.
-    unsafe { od_ax_takes_value(handle) == 1 }
+/// Whether an element takes a value, or one of several `lines`. One that does
+/// not is typed into.
+pub(crate) fn ax_takes_value(handle: u64, lines: bool) -> bool {
+    // SAFETY: Takes plain numbers; for an unknown handle it is a yes.
+    unsafe { od_ax_takes_value(handle, lines.into()) == 1 }
 }
 
 /// How far a slider goes, and where it stands.

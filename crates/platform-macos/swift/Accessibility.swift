@@ -1204,7 +1204,9 @@ private func focus(_ handle: UInt64, _ entry: HandleEntry) -> Int32 {
 /// person does. Contacts shows what is put in its other fields too, but saves
 /// only the one that has the cursor, or had it.
 private func fillIn(_ handle: UInt64, _ entry: HandleEntry, _ text: String) -> Int32 {
-    if isUnheard(entry.element, pid: entry.pid) { return AXError.attributeUnsupported.rawValue }
+    if isUnheard(entry.element, pid: entry.pid, lines: text.contains(where: \.isNewline)) {
+        return AXError.attributeUnsupported.rawValue
+    }
     let (v, _) = copyMany(entry.element, ["AXRole", "AXFocused"])
     if textRoles.contains(asString(v[0]) ?? ""), asBool(v[1]) == false, settable(entry.element, "AXFocused"),
         focus(handle, entry) == AXError.invalidUIElement.rawValue
@@ -1375,20 +1377,23 @@ public func od_test_text_changes(_ old: UnsafePointer<CChar>?, _ new: UnsafePoin
 /// Would `el` show what is put in there, and its page never hear of that? One
 /// hears only of what is typed in an editor of Chromium's, which unlike any
 /// other field there has its text inside, and in Firefox's boxes for a number.
-private func isUnheard(_ el: AXUIElement, pid: pid_t) -> Bool {
+/// Of several `lines`, some editors in Firefox make one, and break.
+private func isUnheard(_ el: AXUIElement, pid: pid_t, lines: Bool) -> Bool {
     let role = asString(copyAttr(el, "AXRole"))
-    if isGecko(pid) { return role == "AXIncrementor" }
+    if isGecko(pid) {
+        return role == "AXIncrementor" || lines && textRoles.contains(role ?? "") && isInParagraphs(el)
+    }
     guard isChromium(pid), role == "AXTextArea" || role == "AXTextField" else { return false }
     var inside: CFIndex = 0
     return AXUIElementGetAttributeValueCount(el, "AXChildren" as CFString, &inside) == .success && inside > 0
 }
 
-/// Does what `handle` stands for take a value? 0 for one that needs to be
-/// typed.
+/// Does what `handle` stands for take a value, of several lines if `lines` is
+/// not 0? 0 for one that needs to be typed.
 @_cdecl("od_ax_takes_value")
-public func od_ax_takes_value(_ handle: UInt64) -> Int32 {
+public func od_ax_takes_value(_ handle: UInt64, _ lines: Int32) -> Int32 {
     guard let entry = lookup(handle) else { return 1 }
-    return isUnheard(entry.element, pid: entry.pid) ? 0 : 1
+    return isUnheard(entry.element, pid: entry.pid, lines: lines != 0) ? 0 : 1
 }
 
 /// The least and the most that `handle` takes as a number go into `out`, and

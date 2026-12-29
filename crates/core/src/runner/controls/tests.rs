@@ -47,6 +47,12 @@ struct Ways {
     puts_back: bool,
     /// Others take it up a moment later, and add it to what was typed by then.
     takes_up: bool,
+    /// The page hears of what is put in there, but only one line can be.
+    one_line: bool,
+    /// The browser is Safari. An editor that was changed says from then on that
+    /// it is empty, and one that a key has emptied loses what is typed before
+    /// it is drawn anew.
+    safari: bool,
 }
 
 /// [`Role`] is not `Copy`.
@@ -96,6 +102,8 @@ const MAC: Ways = Ways {
     chat: false,
     puts_back: false,
     takes_up: false,
+    one_line: false,
+    safari: false,
 };
 /// Chrome and Edge on Windows.
 const WINDOWS: Ways = Ways {
@@ -193,6 +201,8 @@ struct State {
     soon: Option<(Instant, String)>,
     /// What it takes up then.
     late: Option<(Instant, String)>,
+    /// When it is drawn anew.
+    drawn: Option<Instant>,
     /// What was typed into the part that has the focus, since it came there.
     typed: String,
     focus: u64,
@@ -243,6 +253,7 @@ impl Page {
                 body: Default::default(),
                 soon: None,
                 late: None,
+                drawn: None,
                 typed: String::new(),
                 focus: NAME,
                 shift: false,
@@ -271,7 +282,7 @@ impl Page {
 
     fn app(&self) -> AppContext {
         AppContext {
-            bundle_id: None,
+            bundle_id: self.its.safari.then(|| "com.apple.Safari".into()),
             name: "Browser".into(),
             pid: Some(7),
             window_title: None,
@@ -325,7 +336,10 @@ impl Page {
         is.push((VOLUME, Role::Slider, "Volume", volume, Some(0)));
         is.push((COLOR, Role::Button, "Color", Some("#000".into()), Some(0)));
         is.push((DAYS, Role::List, "Days", None, Some(0)));
-        let body = Some(s.body.0.clone());
+        let body = Some(match self.its.safari {
+            true => "\n".into(),
+            false => s.body.0.clone(),
+        });
         is.push((BODY, Role::TextArea, "Body", body, Some(0)));
         if open && (all || !self.its.away) {
             is.push((MENU, Role::Other("menu".into()), "", None, Some(0)));
@@ -390,7 +404,7 @@ impl Page {
             parent_label: None,
             autocomplete: None,
             input_type: None,
-            by_keys: false,
+            by_keys: self.its.safari && h == BODY,
             identity: h,
             handle: e.handle,
             app: self.app(),
@@ -460,8 +474,16 @@ impl PlatformAccessibility for Page {
                 ElementOp::Press if self.its.presses => self.does(h.0),
                 ElementOp::SetValue(v) if h.0 == BODY => {
                     let mut s = self.state.lock().unwrap();
-                    if !s.body.0.is_empty() {
+                    let refuses = match self.its.one_line {
+                        true => v.contains('\n'),
+                        false => !self.its.safari && !s.body.0.is_empty(),
+                    };
+                    if refuses {
                         return Err(PlatformError::unsupported("only keys"));
+                    }
+                    if self.its.one_line || self.its.safari {
+                        s.body = (v.clone(), false, v);
+                        return Ok(());
                     }
                     // A browser takes the call, and shows the text later.
                     let after = |ms| Instant::now() + Duration::from_millis(ms);
@@ -489,11 +511,13 @@ impl PlatformAccessibility for Page {
     fn offers<'a>(&'a self, h: NativeHandle, op: &'a ElementOp) -> PlatformFuture<'a, bool> {
         let mut s = self.state.lock().unwrap();
         s.settle();
-        let edits = h.0 == BODY && !s.body.0.is_empty();
+        let edits = h.0 == BODY && !self.its.safari && !s.body.0.is_empty();
+        let one_line = h.0 == BODY && self.its.one_line;
         drop(s);
         Box::pin(async move {
             Ok(match op {
                 ElementOp::Press => self.its.presses,
+                ElementOp::SetValue(v) if one_line => !v.contains('\n'),
                 ElementOp::SetValue(_) => !edits,
                 _ => true,
             })
@@ -539,7 +563,11 @@ impl PlatformInput for Page {
                 s.settle();
                 s.body.1 = true;
             }
-            (Key::Named(NamedKey::Delete), BODY) if s.body.1 => s.body = Default::default(),
+            (Key::Named(NamedKey::Delete), BODY) if s.body.1 => {
+                s.body = Default::default();
+                let anew = Instant::now() + Duration::from_millis(80);
+                s.drawn = self.its.safari.then_some(anew);
+            }
             (Key::Named(NamedKey::Return), BODY) if s.shift => {
                 s.body.0.push('\n');
                 s.body.2 = s.body.0.clone();
@@ -553,7 +581,7 @@ impl PlatformInput for Page {
     }
     fn post_text(&self, text: &str, dest: KeyDest) -> PlatformResult<()> {
         let mut s = self.state.lock().unwrap();
-        if s.focus == BODY {
+        if s.focus == BODY && s.drawn.is_none_or(|t| t <= Instant::now()) {
             s.body.0 += text;
             s.body.2 = s.body.0.clone();
         }
@@ -1044,6 +1072,40 @@ async fn an_editor_gets_its_text_by_keys() {
     }
 }
 
+/// Safari does as a person would, and the page hears of it. What it tells of
+/// some editors is out of date.
+#[tokio::test(start_paused = true)]
+async fn an_editor_in_safari_gets_its_text_though_it_says_that_it_is_empty() {
+    let its = Ways {
+        safari: true,
+        chat: true,
+        ..MAC
+    };
+    let old = String::from("Old words.");
+    for mode in [ExecMode::Auto, ExecMode::Drive] {
+        let (page, e) = Page::new(its);
+        page.state.lock().unwrap().body = (old.clone(), false, old.clone());
+        let done = set(&e, mode, "Body", "New words.").await;
+        assert_eq!(done, BatchStatus::Completed, "{mode:?}");
+        assert_eq!(page.state.lock().unwrap().body.2, "New words.");
+        assert!(page.input.posted().is_empty(), "{:?}", page.input.posted());
+
+        let write = Action::Type {
+            text: "Other words.".into(),
+            clear_first: true,
+            target: Some(Target::label("Body")),
+        };
+        let batch = Batch {
+            id: None,
+            mode,
+            actions: vec![write],
+        };
+        let done = e.run_batch(batch, None, None).await;
+        assert!(done.is_completed(), "{mode:?}: {:?}", done.status);
+        assert_eq!(page.state.lock().unwrap().body.2, "Other words.");
+    }
+}
+
 /// Return may send what is written so far. A new line is only started where it
 /// is known how.
 #[tokio::test(start_paused = true)]
@@ -1054,8 +1116,18 @@ async fn an_editor_gets_lines_where_none_is_sent() {
         (false, "Hi Dana,\nsee you", "Old words."),
         (false, "Hi Dana\n", "Hi Dana"),
     ] {
-        for mode in [ExecMode::Auto, ExecMode::Drive] {
-            let (page, e) = Page::new(Ways { chat, ..WINDOWS });
+        // (As in Chrome and as in Firefox.)
+        for (mode, one_line) in [
+            (ExecMode::Auto, false),
+            (ExecMode::Drive, false),
+            (ExecMode::Auto, true),
+            (ExecMode::Drive, true),
+        ] {
+            let (page, e) = Page::new(Ways {
+                chat,
+                one_line,
+                ..WINDOWS
+            });
             let old = String::from("Old words.");
             page.state.lock().unwrap().body = (old.clone(), false, old);
             let done = set(&e, mode, "Body", value).await;
