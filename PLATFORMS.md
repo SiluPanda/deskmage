@@ -13,6 +13,56 @@ logic) is the same everywhere. Each OS plugs in behind six traits:
 
 `--sim` (the simulated desktop) works on every OS.
 
+## Web forms
+
+`set_value` fills in the fields of a web page, each with what a person would say: `on` for
+a box, the name of an entry for a list, `2027-01-31` for a date
+([all of them](PROTOCOL.md#actions)). It goes through accessibility, so the browser needs
+no DevTools and no extension.
+
+This was tried in December 2026 on GitHub's virtual machines, by steps alone, without a
+model. Three made-up pages said afterwards what they held, and what they had heard of. Each
+field was set to one value and then to another:
+
+- **A usual form:** texts, a number, drop-down lists (one with 38 entries, and one that the
+  page draws itself), a date, a time, radio buttons and check boxes, in the modes `auto`,
+  `background` and `drive`.
+- **Rarer fields:** sliders, a month, a week, a date with its time, a list in groups, a field
+  with suggestions, a switch, rich text, and a field that writes a phone number in its own way.
+- **What many sites write in:** Quill, TipTap, Lexical, Draft.js, Slate, Trix and
+  CodeMirror 6, and two boxes that send with Return, as chats do.
+
+| | Chrome | Edge | Firefox | Safari |
+|---|---|---|---|---|
+| macOS 15 | works | works | works | works |
+| macOS 26 | untried¹ | untried¹ | works | works |
+| Windows Server 2025 | works | works | works | |
+| Ubuntu 24.04, X11 | works | untried² | works | |
+
+¹ macOS's own service for icons hung on these machines, and both browsers with it.
+² It opened no window there.
+
+Dates and times were also set in browsers that speak other languages: Korean, Chinese,
+Arabic, German and Japanese on all three systems (but for Firefox in Japanese on a Mac), and
+more on some of them.
+
+What does not work:
+
+- **A colour**, and **a list that takes several entries**. The step fails, and says what to
+  press instead.
+- **Several lines at once** in rich text, and in any text field of Chrome on Linux. The step
+  fails and says to `type` them: Return may send the first line, so nobody presses it unasked.
+  It does work in Safari (but for Draft.js), and in the chats and mail that deskmage knows,
+  where a new line is Shift+Return.
+- **In `background` mode**, a field whose page hears only of what is typed: all text fields of
+  Chrome on Linux, the rich text of Chrome, Edge and Electron apps everywhere, that of Firefox
+  on Linux, and on a Mac Firefox's boxes for a number and a text in Draft.js in Safari that is
+  to take the place of another. The step fails.
+- **A list that the page draws itself** may fail if it opens below what is in view. Scroll to
+  it first.
+
+Choosing a file to upload has not been tried.
+
 ## Linux
 
 ### What it uses
@@ -294,7 +344,7 @@ The overlay and its card lie above other windows under KWin, on X11 and on Wayla
 
 None of the following has run on a real Linux desktop yet:
 
-- Firefox beyond its first screen, and large Qt apps other than KDE's own;
+- Firefox beyond [web forms](#web-forms), and large Qt apps other than KDE's own;
 - KDE's Wayland with more than one screen;
 - XInput2 with a keyboard and mouse that are not a VNC server's;
 - whether a given PipeWire or PulseAudio install ships `module-echo-cancel`, and how
@@ -458,7 +508,7 @@ been scrolled into view and was not in the first look at the page.
 
 Still to be tried on a real machine:
 
-- Windows 10, and WPF and Firefox apps;
+- Windows 10, WPF apps, and Firefox beyond [web forms](#web-forms);
 - a click on the approval card, which counts only from a real mouse;
 - Desktop Duplication on real GPUs: mip generation, rotated displays, several adapters;
 - the screenshots, and the password fields blacked out in them;

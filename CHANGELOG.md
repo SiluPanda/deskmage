@@ -13,10 +13,13 @@ All notable changes to `deskmage` are documented in this file.
   against the same SHA-256. When a site cannot be reached, `deskmage models
   pull` says which one, and what helps.
 - **`set_value` works on more than text:** it ticks a check box, chooses from a
-  drop-down list by the name of the entry, and fills in a date or a time. It
-  does so in the pages of a browser and in apps. Before, such a step was often
-  called done, and nothing had changed. If a list has no such entry, the error
-  names those that it has. An entry such as "Delete" still asks you first.
+  drop-down list by the name of the entry, moves a slider, and fills in a date,
+  a week or a time. It does so in apps and in the pages of a browser, whatever
+  language that speaks. Before, such a step was often called done, and nothing
+  had changed. If a list has no such entry, the error names those that it has.
+  An entry such as "Delete" still asks you first. A colour, or a list that takes
+  several entries, cannot be set yet: the step fails and says so.
+  [What was tried, and where](PLATFORMS.md#web-forms).
 
 ### Changed
 
@@ -30,17 +33,48 @@ All notable changes to `deskmage` are documented in this file.
 - **On a Mac, the menu bar and the command bar show Deskmage's own mark,** a
   pointer inside an open pointer, instead of a wand. It is dimmed in the menu
   bar while Deskmage is stopped.
+- **A text of several lines stays one message in a web chat.** In the pages of
+  chats, mail and assistants that deskmage knows, a line break within a text is
+  typed as Shift+Return. Only one at the end is Return, which sends, and still
+  asks you first. Before, each line would have gone out by itself.
 - **When a saved task cannot go on, the command bar says where it stopped and
   why** in plain words, such as "stopped at step 1 (open Finder): Finder does
   not answer". When it could, it speaks of a saved task and not of a playbook.
 
+### Security
+
+- **On Linux and Windows, the safety check did not know which web page a step was
+  for,** unless deskmage worked over DevTools. So it did not ask before Return in
+  a web chat or web mail, which sends, or before Return or "Continue" on a
+  payment page. It does now. Buttons that say "Send", "Pay" or "Delete" always
+  asked. On a Mac, it knew the page once deskmage had read the screen.
+
 ### Fixed
 
+- **A rare crash on a Mac is gone.** With Safari or Firefox in front, Deskmage
+  ended without a word about once in a thousand runs. It listened to the browser
+  while macOS was still noting down what there is to tell.
+- **Text arrives in the rich text boxes of web pages,** such as a message in web
+  mail or in a chat. In Chrome and Edge on a Mac and on Windows, `set_value`
+  showed the text there, and the page never heard of it. In Safari it was the other
+  way round with one editor that many sites use (Draft.js): the page had the new
+  text, and showed an empty box. It is typed now. Several lines typed into such a
+  box also stay in their order. If the page loses the first letters, mixes up the
+  lines, or keeps the old text next to the new one, Deskmage types it once more,
+  and if that does not help, the step fails.
+- **On Windows, an app that is opened comes to the front,** also where Windows
+  would leave its window behind the others. Before, the step said that it was
+  done, and took whatever was in front for that app. If an app opens no window,
+  the step fails and says so.
+- **In Firefox on Linux, typing into a rich text box leaves what is there.** The
+  new words took the place of the last paragraph. And deskmage now reads the
+  text of such a box, where it saw only a placeholder for each paragraph.
 - **On Linux, a closed drop-down list in Chrome or Firefox says what is chosen
   in it, and on Windows check boxes say whether they are ticked.** Before, a
   planner could not see either.
-- **Numbers arrive in web pages:** in Chrome and Edge on a Mac, and in Chrome and
-  Firefox on Linux. They said that they took one, and the box stayed empty.
+- **Numbers arrive in web pages:** in Chrome, Edge and Firefox on a Mac, and in
+  Chrome and Firefox on Linux. They said that they took one, and the box stayed
+  empty, or the page did not hear of it.
 - **On Windows, Chrome and Edge close a drop-down list once an entry of it is
   chosen.** They left it open, and the next key went to it.
 - **A field that says it took a text or a number and shows its old one** fails
