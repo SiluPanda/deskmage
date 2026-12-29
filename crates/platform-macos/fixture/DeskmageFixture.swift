@@ -31,7 +31,9 @@
 // `activate`, `close-row`, `ping` (→ `pong`), and `dump`
 // (→ `state name=… password_len=… status=… rows=… volume=… sync=…
 // selected=…`, read from the controls themselves), and `bold` (→ `bold
-// Packing|red`, what is bold in the text). The app exits when stdin closes, so
+// Packing|red`, what is bold in the text), and `stall <ms>` (→ `event stalls`:
+// the next one to ask what "Continue" is in waits so long for the answer, and
+// all others with it). The app exits when stdin closes, so
 // a crashed test never leaves a fixture behind.
 //
 // Options: --x <pt> --y <pt> (top-left of the window), --no-banner,
@@ -40,7 +42,8 @@
 // other control, so a depth-first walk reaches them first), --page (a web
 // page that says it is https://fixture.example/inbox; nothing is loaded
 // from the network), --text (a text, "Notes", with bold words in it; and a
-// field, "Nickname", in the label that names it).
+// field, "Nickname", in the label that names it), --busy (what looks like the
+// page https://fixture.example/pay with the button "Continue"; see `stall`).
 
 import AppKit
 import QuartzCore
@@ -78,6 +81,7 @@ struct Options {
     var crowd = 0
     var page = false
     var text = false
+    var busy = false
 
     init(_ args: [String]) {
         var it = args.dropFirst().makeIterator()
@@ -90,6 +94,7 @@ struct Options {
             case "--crowd": crowd = max(0, Int(it.next() ?? "") ?? 0)
             case "--page": page = true
             case "--text": text = true
+            case "--busy": busy = true
             default: break
             }
         }
@@ -119,6 +124,47 @@ final class Crowd: NSView {
     required init?(coder: NSCoder) { nil }
 
     override func accessibilityChildren() -> [Any]? { people }
+}
+
+/// What a browser tells of a page with one button in it.
+final class Page: NSView {
+    /// Says what it is in, late if it was told so.
+    final class Button: NSAccessibilityElement {
+        nonisolated(unsafe) weak var page: NSView?
+        nonisolated(unsafe) var stall = 0
+
+        override func accessibilityParent() -> Any? {
+            if stall > 0 {
+                let wait = DispatchTime.now() + .milliseconds(stall)
+                stall = 0
+                _ = DispatchSemaphore(value: 0).wait(timeout: wait)
+            }
+            return page
+        }
+    }
+
+    let button = Button()
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        setAccessibilityElement(true)
+        setAccessibilityRole(NSAccessibility.Role(rawValue: "AXWebArea"))
+        setAccessibilityURL(URL(string: "https://fixture.example/pay"))
+        button.page = self
+        button.setAccessibilityRole(.button)
+        button.setAccessibilityLabel("Continue")
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func accessibilityChildren() -> [Any]? { [button] }
+    override func accessibilityHitTest(_ point: NSPoint) -> Any? { button }
+
+    /// To be called once the window is where it stays.
+    func place() {
+        guard let window else { return }
+        button.setAccessibilityFrame(window.convertToScreen(convert(bounds, to: nil)))
+    }
 }
 
 /// A label with the field that it names in it, as Firefox tells of those in a
@@ -167,6 +213,7 @@ final class Fixture: NSObject, NSApplicationDelegate, NSTableViewDataSource, NST
     let sync = NSButton(checkboxWithTitle: "Sync", target: nil, action: nil)
     let notes = NSTextView(frame: NSRect(x: 380, y: 90, width: 120, height: 80))
     let banner = NSView()
+    let busy = Page(frame: .zero)
     let stripe = CALayer()
     var rows = ["Groceries", "Trip ideas", "Q4 deck"]
     var saves = 0
@@ -283,6 +330,12 @@ final class Fixture: NSObject, NSApplicationDelegate, NSTableViewDataSource, NST
                     "input", e => webkit.messageHandlers.heard.postMessage(e.target.value))
                 </script>
                 """, baseURL: URL(string: "https://fixture.example/inbox"))
+        }
+
+        if opts.busy {
+            busy.frame = NSRect(x: 380, y: 60, width: 110, height: 20)
+            root.addSubview(busy)
+            busy.place()
         }
 
         if opts.text {
@@ -559,6 +612,9 @@ final class Fixture: NSObject, NSApplicationDelegate, NSTableViewDataSource, NST
                 words.append((text.string as NSString).substring(with: range))
             }
             emit("bold \(words.joined(separator: "|"))")
+        case "stall":
+            busy.button.stall = Int(arg) ?? 0
+            emit("event stalls")
         case "ping":
             emit("pong")
         case "dump":

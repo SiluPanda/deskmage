@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use common::{default_engine, find, percentile, visible};
 use deskmage_core::action::{Action, Batch, ExecMode, Target};
 use deskmage_core::events::{AxNotification, UiEventKind};
-use deskmage_core::geometry::Rect;
+use deskmage_core::geometry::{Point, Rect};
 use deskmage_core::menus::MenuLook;
 use deskmage_core::platform::{ElementOp, ObserveScope, PlatformAccessibility, PlatformError};
 use deskmage_core::snapshot::{
@@ -181,6 +181,50 @@ async fn a_text_keeps_its_looks_where_it_stays_the_same() {
         let now = f.expect(|l| l.starts_with("bold"), WAIT).unwrap();
         assert_eq!(now.trim_end(), bold, "{from} -> {to}");
     }
+}
+
+/// A browser is busy for a moment, or hangs. That nobody knows which page it
+/// shows is no reason to take it for none: in some, Return sends a message,
+/// and "Continue" pays.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_that_does_not_answer_is_asked_again_and_then_an_error() {
+    if skip_desktop_test() {
+        return;
+    }
+    let mut f = Fixture::launch(0.0, 30.0, &["--no-banner", "--busy"]).unwrap();
+    let ax = MacAccessibility::scoped_to(f.pid);
+    let page = Some("https://fixture.example/pay");
+    // Before anybody has looked at what the app shows.
+    let at = Point::new(f.frame.x + 435.0, f.frame.y + f.frame.h - 70.0);
+    let hit = ax.hit_test(at).await.unwrap().unwrap();
+    assert_eq!((&*hit.label, hit.app.url.as_deref()), ("Continue", page));
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let go = find(s, "Continue", Role::Button).handle;
+    for stall in [0, 1300, 2300] {
+        f.send(&format!("stall {stall}"));
+        f.expect(|l| l == "event stalls", WAIT).unwrap();
+        let live = ax.read_live(go).await.unwrap();
+        assert_eq!(live.app.url.as_deref(), page, "after {stall} ms");
+    }
+    let signal = |name: &str| {
+        let kill = std::process::Command::new("kill")
+            .args([name, &f.pid.to_string()])
+            .status();
+        assert!(kill.unwrap().success());
+    };
+    signal("-STOP");
+    let told = [
+        ax.read_live(go).await.map(Some),
+        ax.focused().await,
+        ax.default_button(None, None).await,
+    ];
+    signal("-CONT");
+    for (i, told) in told.into_iter().enumerate() {
+        let hangs = |e: &PlatformError| matches!(e, PlatformError::Timeout(who) if who.ends_with(" does not answer"));
+        assert!(told.as_ref().is_err_and(hangs), "{i}: {told:?}");
+    }
+    let live = ax.read_live(go).await.unwrap();
+    assert_eq!(live.app.url.as_deref(), page);
 }
 
 /// Firefox has a field in the label that names it, if the page has. What is in

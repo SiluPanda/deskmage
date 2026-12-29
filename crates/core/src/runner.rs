@@ -1982,15 +1982,21 @@ impl Engine {
     }
 
     /// The button that Return presses in the window that gets the keys, if
-    /// it has one that can be pressed and its app tells.
+    /// it has one that can be pressed and its app tells. An error, if the app
+    /// does not answer: it may be "Delete", and nobody would be asked.
     async fn default_button(
         &self,
         source: ElementSource,
         near: Option<NativeHandle>,
         pid: Option<i32>,
-    ) -> Option<LiveElement> {
-        let button = self.backend(source)?.default_button(near, pid).await;
-        button.ok().flatten().filter(|b| b.enabled)
+    ) -> Result<Option<LiveElement>, StepError> {
+        let Some(backend) = self.backend(source) else {
+            return Ok(None);
+        };
+        match backend.default_button(near, pid).await {
+            Err(e @ PlatformError::Timeout(_)) => Err(e.into()),
+            button => Ok(button.ok().flatten().filter(|b| b.enabled)),
+        }
     }
 
     /// Say on the pill what is being done.
@@ -3155,7 +3161,7 @@ impl Engine {
         let button = match spec.button {
             Some((src, near, pid)) => self
                 .default_button(src, near, pid)
-                .await
+                .await?
                 .map(|b| live_identity(src, &b)),
             None => None,
         };
@@ -6470,9 +6476,13 @@ impl Engine {
             && !is_terminal
             && line_field.is_none_or(|l| l.role != Role::TextArea);
         let near = line_field.map(|l| l.handle);
-        let default_button = match returns {
-            true => self.default_button(focus_source, near, app.pid).await,
-            false => None,
+        let default_button = if returns {
+            match self.default_button(focus_source, near, app.pid).await {
+                Ok(b) => b,
+                Err(e) => return stop_with(run, err_end(e), None, String::new()),
+            }
+        } else {
+            None
         };
         run.acted_on = match (&target, &focused) {
             (Some(t), _) => Some(ActedOn::resolved(t, &app)),
@@ -11063,7 +11073,7 @@ mod page_backend_tests {
         front: Mutex<AppContext>,
         focus: Mutex<std::collections::VecDeque<LiveElement>>,
         /// The window's default button.
-        button: Option<LiveElement>,
+        button: PlatformResult<Option<LiveElement>>,
         done: Mutex<Vec<(u64, ElementOp)>>,
         /// How long a key has to rest before it counts again.
         rests: Mutex<Duration>,
@@ -11109,7 +11119,7 @@ mod page_backend_tests {
             _: Option<NativeHandle>,
             _: Option<i32>,
         ) -> PlatformFuture<'_, Option<LiveElement>> {
-            Box::pin(async { Ok(self.button.clone()) })
+            Box::pin(async { self.button.clone() })
         }
         fn hit_test(&self, _: Point) -> PlatformFuture<'_, Option<LiveElement>> {
             Box::pin(async { Ok(None) })
@@ -11213,6 +11223,9 @@ mod page_backend_tests {
         }
     }
 
+    /// Instead of a default button: the app does not say which one it is.
+    const HANGS: &str = "Notes does not answer";
+
     /// An engine for a [`Refocusing`] app.
     fn refocusing(
         focus: Vec<(u64, Role)>,
@@ -11233,7 +11246,10 @@ mod page_backend_tests {
         let desk = Arc::new(Refocusing {
             front: Mutex::new(app("Notes", 7)),
             focus: Mutex::new(focus.into_iter().map(holder).collect()),
-            button,
+            button: match button {
+                Some(b) if b.label == HANGS => Err(PlatformError::Timeout(HANGS.into())),
+                button => Ok(button),
+            },
             done: Mutex::default(),
             rests: Mutex::default(),
         });
@@ -13441,6 +13457,15 @@ mod page_backend_tests {
             res.steps[0].reason.contains("Empty Trash"),
             "{:?}",
             res.steps[0]
+        );
+        assert!(posted.is_empty(), "{posted:?}");
+        // If nobody knows what it would press, it is not sent either.
+        let (res, _, posted) = press(Some(HANGS), Role::TextField).await;
+        let hangs = StepError::Platform(PlatformError::Timeout(HANGS.into()));
+        assert!(
+            matches!(&res.status, BatchStatus::Failed { error, .. } if *error == hangs),
+            "{:?}",
+            res.status
         );
         assert!(posted.is_empty(), "{posted:?}");
         // In text of several lines, it is a new line.

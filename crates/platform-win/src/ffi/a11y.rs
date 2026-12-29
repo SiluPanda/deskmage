@@ -87,6 +87,16 @@ fn err(what: &'static str) -> impl Fn(windows_core::Error) -> PlatformError {
     move |e| uia::platform_error(e.code().0, what, &e.message())
 }
 
+/// Why a message has no answer, if there was no other error before it. Of an
+/// app that hangs Windows says nothing.
+fn unanswered(what: &'static str) -> PlatformError {
+    let why = windows_core::Error::from_thread();
+    match why.code().is_ok() {
+        true => PlatformError::Timeout(format!("{what}: the app did not answer")),
+        false => err(what)(why),
+    }
+}
+
 fn gone() -> PlatformError {
     PlatformError::Backend("the UI Automation thread ended".into())
 }
@@ -410,14 +420,10 @@ fn insert(el: &IUIAutomationElement, text: &str) -> PlatformResult<()> {
             None,
         )
     };
-    if answered.0 != 0 {
-        return Ok(());
+    match answered.0 {
+        0 => Err(unanswered("insert text")),
+        _ => Ok(()),
     }
-    let why = windows_core::Error::from_thread();
-    Err(match why.code().is_ok() {
-        true => PlatformError::Timeout("insert text: the app did not answer".into()),
-        false => err("insert text")(why),
-    })
 }
 
 /// A cache request for `props` over `scope`. Properties this Windows does
@@ -1322,18 +1328,13 @@ impl Uia {
     fn focused(&mut self, scope: Option<i32>) -> PlatformResult<Option<LiveElement>> {
         // SAFETY: a call on the live automation object.
         let el = unsafe { self.auto.GetFocusedElementBuildCache(&self.one) };
-        let el = match el.map_err(err("what has the keys")) {
-            Err(e @ PlatformError::Timeout(_)) => return Err(e),
-            el => el.ok(),
-        };
-        let live = el.map(|el| self.live_from(&el)).transpose()?;
-        Ok(live.and_then(|live| in_scope(live, scope)))
+        self.found(el, "what has the keys", scope)
     }
 
     /// The default button of the dialog in front. Only classic dialogs
     /// (`#32770`) can be asked: to other windows the message means
     /// something else.
-    fn default_button(&mut self, scope: Option<i32>) -> Option<LiveElement> {
+    fn default_button(&mut self, scope: Option<i32>) -> PlatformResult<Option<LiveElement>> {
         // SAFETY: queries on windows that may be gone by now (they fail
         // then); the answer is written before the call returns, which it
         // does in time also for a window that hangs.
@@ -1342,27 +1343,53 @@ impl Uia {
             let mut class = [0u16; 16];
             let n = GetClassNameW(dialog, &mut class);
             if String::from_utf16_lossy(&class[..n.max(0) as usize]) != "#32770" {
-                return None;
+                return Ok(None);
             }
             let mut found = 0usize;
-            SendMessageTimeoutW(
+            SetLastError(WIN32_ERROR(0));
+            let answered = SendMessageTimeoutW(
                 dialog,
                 DM_GETDEFID,
                 WPARAM(0),
                 LPARAM(0),
                 SMTO_ABORTIFHUNG,
-                100,
+                TIMEOUT_MS,
                 Some(&mut found),
             );
+            if answered.0 == 0 {
+                return match unanswered("the default button") {
+                    e @ PlatformError::Timeout(_) => Err(e),
+                    _ => Ok(None),
+                };
+            }
             let (id, has) = (found & 0xffff, (found >> 16) & 0xffff);
             if has != DC_HASDEFID as usize {
-                return None;
+                return Ok(None);
             }
-            GetDlgItem(Some(dialog), id as i32).ok()?
+            match GetDlgItem(Some(dialog), id as i32) {
+                Ok(button) => button,
+                Err(_) => return Ok(None),
+            }
         };
         // SAFETY: a lookup by window handle; a window already gone fails.
-        let el = unsafe { self.auto.ElementFromHandleBuildCache(button, &self.one) }.ok()?;
-        in_scope(self.live_from(&el).ok()?, scope)
+        let el = unsafe { self.auto.ElementFromHandleBuildCache(button, &self.one) };
+        self.found(el, "the default button", scope)
+    }
+
+    /// The element that Windows found, if it is in `scope`. An error, if its
+    /// app does not answer.
+    fn found(
+        &mut self,
+        el: windows_core::Result<IUIAutomationElement>,
+        what: &'static str,
+        scope: Option<i32>,
+    ) -> PlatformResult<Option<LiveElement>> {
+        let el = match el.map_err(err(what)) {
+            Err(e @ PlatformError::Timeout(_)) => return Err(e),
+            el => el.ok(),
+        };
+        let live = el.map(|el| self.live_from(&el)).transpose()?;
+        Ok(live.and_then(|live| in_scope(live, scope)))
     }
 
     /// Everything on the desktop is in some element, so a failure is not
@@ -1984,7 +2011,7 @@ impl PlatformAccessibility for WinAccessibility {
         _pid: Option<i32>,
     ) -> PlatformFuture<'_, Option<LiveElement>> {
         let scope = self.scope;
-        self.worker.call(move |u| Ok(u.default_button(scope)))
+        self.worker.call(move |u| u.default_button(scope))
     }
 
     fn hit_test(&self, at: Point) -> PlatformFuture<'_, Option<LiveElement>> {

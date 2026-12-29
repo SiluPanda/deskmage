@@ -86,6 +86,55 @@ private let setupOnce: Void = {
     AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), answerWait)
 }()
 
+/// How many requests in a row an app may leave without an answer before it
+/// counts as hanging: it can be busy for a moment.
+private let unanswered = 4
+
+/// Whether a request made at `asked` was waited for in vain. An app that takes
+/// no requests at all says so at once, and does not hang.
+private func isSilence(_ err: AXError, since asked: DispatchTime) -> Bool {
+    err == .cannotComplete && DispatchTime.now() > asked + .milliseconds(Int(answerWait * 900))
+}
+
+/// Whether this thread needs every answer to what it asks, and whether it got
+/// them so far (see `whole`).
+private enum Answers: Int { case whatever, all, missing }
+
+private let answersKey: pthread_key_t = {
+    var key = pthread_key_t()
+    pthread_key_create(&key, nil)
+    return key
+}()
+
+private var answers: Answers {
+    get { Answers(rawValue: Int(bitPattern: pthread_getspecific(answersKey))) ?? .whatever }
+    set { pthread_setspecific(answersKey, UnsafeRawPointer(bitPattern: newValue.rawValue)) }
+}
+
+/// Make a request to an app. Where every answer is needed and one is missing,
+/// no more are made: each would wait as long.
+private func ask(_ request: () -> AXError) -> AXError {
+    let needed = answers
+    if needed == .missing { return .cannotComplete }
+    let asked = DispatchTime.now()
+    let err = request()
+    if needed == .all, isSilence(err, since: asked) { answers = .missing }
+    return err
+}
+
+/// What `read` makes of an app's answers, once it got all of them. What an app
+/// does not say in time must not pass for what is not there: in some web pages
+/// Return sends a message, and nobody would be asked. `nil`: it hangs.
+private func whole<T>(_ read: () -> T) -> T? {
+    defer { answers = .whatever }
+    for _ in 0..<unanswered {
+        answers = .all
+        let told = read()
+        if answers == .all { return told }
+    }
+    return nil
+}
+
 private func isAXError(_ v: AnyObject) -> Bool {
     CFGetTypeID(v) == AXValueGetTypeID()
         && AXValueGetType(unsafeDowncast(v, to: AXValue.self)) == .axError
@@ -93,7 +142,7 @@ private func isAXError(_ v: AnyObject) -> Bool {
 
 private func copyAttr(_ el: AXUIElement, _ name: String) -> AnyObject? {
     var v: CFTypeRef?
-    guard AXUIElementCopyAttributeValue(el, name as CFString, &v) == .success, let v else {
+    guard ask({ AXUIElementCopyAttributeValue(el, name as CFString, &v) }) == .success, let v else {
         return nil
     }
     let o = v as AnyObject
@@ -102,8 +151,10 @@ private func copyAttr(_ el: AXUIElement, _ name: String) -> AnyObject? {
 
 private func copyMany(_ el: AXUIElement, _ names: [String]) -> ([AnyObject?], AXError) {
     var values: CFArray?
-    let err = AXUIElementCopyMultipleAttributeValues(
-        el, names as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0), &values)
+    let err = ask {
+        AXUIElementCopyMultipleAttributeValues(
+            el, names as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0), &values)
+    }
     guard err == .success, let arr = values as? [AnyObject], arr.count == names.count else {
         return (Array(repeating: nil, count: names.count), err == .success ? .failure : err)
     }
@@ -446,7 +497,7 @@ public func od_test_app_around(_ executable: UnsafePointer<CChar>?) -> Int32 {
 private func workWindow(_ pid: pid_t) -> AXUIElement? {
     let app = appElement(pid)
     var v: CFTypeRef?
-    let answer = AXUIElementCopyAttributeValue(app, "AXFocusedWindow" as CFString, &v)
+    let answer = ask { AXUIElementCopyAttributeValue(app, "AXFocusedWindow" as CFString, &v) }
     if answer == .success, let window = asElement(v as AnyObject?) { return window }
     return answer == .cannotComplete ? nil : asElement(copyAttr(app, "AXMainWindow"))
 }
@@ -494,9 +545,12 @@ public func od_ax_app_info(_ pid: Int32, _ len: UnsafeMutablePointer<Int>?) -> U
     guard isAlive(pid) else {
         return odError("not_found", "no running process with pid \(pid)", len)
     }
+    // One that hangs is asked once and no more.
+    answers = .all
+    defer { answers = .whatever }
     // The page that has the keyboard, not one that merely shows: keys sent
     // while the address bar has it do not go to the page.
-    let focused = showsPages(pid) ? asElement(copyAttr(appElement(pid), "AXFocusedUIElement")) : nil
+    let focused = mayShowPages(pid) ? asElement(copyAttr(appElement(pid), "AXFocusedUIElement")) : nil
     var w = JSONWriter()
     w.beginObject()
     writeApp(&w, pid: pid, windowTitle: true, page: focused.flatMap(pageAround))
@@ -506,11 +560,11 @@ public func od_ax_app_info(_ pid: Int32, _ len: UnsafeMutablePointer<Int>?) -> U
 
 // MARK: - Web pages
 
-/// Apps whose last snapshot had a web page in it.
-private let pagePids = Locked<Set<pid_t>>([])
+/// Apps whose last snapshot had no web page in it, and left nothing out.
+private let pageless = Locked<Set<pid_t>>([])
 
-private func showsPages(_ pid: pid_t) -> Bool {
-    pagePids.with { $0.contains(pid) }
+private func mayShowPages(_ pid: pid_t) -> Bool {
+    !pageless.with { $0.contains(pid) }
 }
 
 /// The address of a page, if it is one on the web.
@@ -665,8 +719,8 @@ public func od_ax_snapshot(
         if let age = age(pid), age < startsWithin { return odError("starting", name, len) }
         return odError(axErrorCode(err), silent(name), len)
     }
-    pagePids.with { pids in
-        if found.page == nil { pids.remove(pid) } else { pids.insert(pid) }
+    pageless.with { pids in
+        if found.page == nil && !found.truncated && !found.missed { pids.insert(pid) } else { pids.remove(pid) }
     }
     var w = JSONWriter()
     w.beginObject()
@@ -694,6 +748,8 @@ private struct WalkScope {
 private struct Walk {
     var records: [(element: AXUIElement, info: Info, parent: Int?)] = []
     var truncated = false
+    /// Whether something in it was not told of.
+    var missed = false
     /// The first web page.
     var page: AXUIElement?
     /// Whether it has anything in it yet.
@@ -718,7 +774,11 @@ private func walk(_ windows: [AXUIElement], _ scope: WalkScope) -> Walk {
             out.truncated = true
             break
         }
-        guard let info = readInfo(item.element).0 else { continue }
+        let (read, err) = readInfo(item.element)
+        guard let info = read else {
+            if err == .cannotComplete { out.missed = true }
+            continue
+        }
         let visible = info.frame.width <= 0 || info.frame.height <= 0 || info.frame.intersects(item.clip)
         if visibleOnly && !visible { continue }
         let index = out.records.count
@@ -901,9 +961,8 @@ private func writeLive(
             ?? nonEmpty(asString(copyAttr(parent, "AXDescription")))
     }
     w.field("parent_label", parentLabel)
-    let shows = showsPages(pid)
     let field = textRoles.contains(info.role)
-    let page = shows || field ? webArea(around: element) : nil
+    let page = field || mayShowPages(pid) ? webArea(around: element) : nil
     // Chrome's address bar shows a text that is put in, and Return does
     // nothing then: it looks up only what is typed.
     let typed = page != nil ? !isGecko(pid) || field && isInParagraphs(element) : field && isChromium(pid)
@@ -912,27 +971,44 @@ private func writeLive(
     w.endObject()
 }
 
+/// What was found of an element, for Rust.
+private enum Live {
+    case told(String)
+    case failed(code: String, String)
+
+    static let none = Live.told("null")
+}
+
+/// Give Rust what `read` finds in `app`, or say that the app does not answer.
+private func reply(
+    from app: pid_t, _ len: UnsafeMutablePointer<Int>?, _ read: () -> Live
+) -> UnsafeMutablePointer<UInt8>? {
+    switch whole(read) {
+    case .told(let json): return odBuffer(json, len)
+    case .failed(let code, let message): return odError(code, message, len)
+    case nil: return odError("timeout", silent(appIdentity(app).name), len)
+    }
+}
+
+private func live(_ el: AXUIElement, pid: pid_t, handle known: UInt64? = nil) -> Live {
+    let (info, err) = readInfo(el)
+    guard let info else { return .failed(code: axErrorCode(err), "reading element: AXError \(err.rawValue)") }
+    let handle = known ?? register(el, pid: pid, epoch: currentEpoch(pid: pid))
+    var w = JSONWriter()
+    writeLive(&w, handle: handle, element: el, info: info, pid: pid)
+    return .told(w.out)
+}
+
+private func live(_ el: AXUIElement) -> Live {
+    var pid: pid_t = 0
+    guard AXUIElementGetPid(el, &pid) == .success else { return .failed(code: "gone", "element has no process") }
+    return live(el, pid: pid)
+}
+
 @_cdecl("od_ax_read")
 public func od_ax_read(_ handle: UInt64, _ len: UnsafeMutablePointer<Int>?) -> UnsafeMutablePointer<UInt8>? {
     guard let entry = lookup(handle) else { return odError("gone", "unknown handle \(handle)", len) }
-    let (info, err) = readInfo(entry.element)
-    guard let info else {
-        return odError(axErrorCode(err), "reading element: AXError \(err.rawValue)", len)
-    }
-    var w = JSONWriter()
-    writeLive(&w, handle: handle, element: entry.element, info: info, pid: entry.pid)
-    return odBuffer(w.out, len)
-}
-
-private func liveRecord(_ el: AXUIElement, _ len: UnsafeMutablePointer<Int>?) -> UnsafeMutablePointer<UInt8>? {
-    var pid: pid_t = 0
-    guard AXUIElementGetPid(el, &pid) == .success else { return odError("gone", "element has no process", len) }
-    let (info, err) = readInfo(el)
-    guard let info else { return odError(axErrorCode(err), "reading element: AXError \(err.rawValue)", len) }
-    let handle = register(el, pid: pid, epoch: currentEpoch(pid: pid))
-    var w = JSONWriter()
-    writeLive(&w, handle: handle, element: el, info: info, pid: pid)
-    return odBuffer(w.out, len)
+    return reply(from: entry.pid, len) { live(entry.element, pid: entry.pid, handle: handle) }
 }
 
 /// The focused element of `pid` (`pid <= 0`: of the focused application).
@@ -941,8 +1017,9 @@ private func liveRecord(_ el: AXUIElement, _ len: UnsafeMutablePointer<Int>?) ->
 public func od_ax_focused(_ pid: Int32, _ len: UnsafeMutablePointer<Int>?) -> UnsafeMutablePointer<UInt8>? {
     _ = setupOnce
     let root = pid > 0 ? appElement(pid) : AXUIElementCreateSystemWide()
-    guard let el = asElement(copyAttr(root, "AXFocusedUIElement")) else { return odBuffer("null", len) }
-    return liveRecord(el, len)
+    return reply(from: pid > 0 ? pid : frontmostPid(), len) {
+        asElement(copyAttr(root, "AXFocusedUIElement")).map { live($0) } ?? .none
+    }
 }
 
 /// The button that Return presses with the focus on the element `near`, or
@@ -954,20 +1031,24 @@ public func od_ax_default_button(
     _ near: UInt64, _ pid: Int32, _ len: UnsafeMutablePointer<Int>?
 ) -> UnsafeMutablePointer<UInt8>? {
     _ = setupOnce
-    var windows: [AXUIElement] = []
-    if near != 0 {
-        guard let element = lookup(near)?.element else { return odError("gone", "unknown handle \(near)", len) }
-        // The sheet, where it is in one: `AXWindow` is the window under it.
-        // The window itself has the focus where none of its controls does.
-        windows = ["AXTopLevelUIElement", "AXWindow"].compactMap { asElement(copyAttr(element, $0)) } + [element]
-    } else if let window = asElement(copyAttr(appElement(pid > 0 ? pid : frontmostPid()), "AXFocusedWindow")) {
-        let sheets = asElements(copyAttr(window, "AXChildren")).filter { asString(copyAttr($0, "AXRole")) == "AXSheet" }
-        windows = sheets + [window]
+    let entry = near != 0 ? lookup(near) : nil
+    if near != 0, entry == nil { return odError("gone", "unknown handle \(near)", len) }
+    let app = entry?.pid ?? (pid > 0 ? pid : frontmostPid())
+    return reply(from: app, len) {
+        var windows: [AXUIElement] = []
+        if let element = entry?.element {
+            // The sheet, where it is in one: `AXWindow` is the window under it.
+            // The window itself has the focus where none of its controls does.
+            windows = ["AXTopLevelUIElement", "AXWindow"].compactMap { asElement(copyAttr(element, $0)) } + [element]
+        } else if let window = asElement(copyAttr(appElement(app), "AXFocusedWindow")) {
+            let sheets = asElements(copyAttr(window, "AXChildren")).filter {
+                asString(copyAttr($0, "AXRole")) == "AXSheet"
+            }
+            windows = sheets + [window]
+        }
+        let button = windows.first.flatMap { asElement(copyAttr($0, "AXDefaultButton")) }
+        return button.map { live($0) } ?? .none
     }
-    guard let first = windows.first, let button = asElement(copyAttr(first, "AXDefaultButton")) else {
-        return odBuffer("null", len)
-    }
-    return liveRecord(button, len)
 }
 
 @_cdecl("od_ax_hit_test")
@@ -981,7 +1062,9 @@ public func od_ax_hit_test(_ x: Double, _ y: Double, _ len: UnsafeMutablePointer
     guard err == .success, let el else {
         return err == .noValue ? odBuffer("null", len) : odError(axErrorCode(err), "hit test: AXError \(err.rawValue)", len)
     }
-    return liveRecord(el, len)
+    var pid: pid_t = 0
+    AXUIElementGetPid(el, &pid)
+    return reply(from: pid, len) { live(el) }
 }
 
 /// The element `handle`, then what holds it, up to its window or (a menu)
@@ -1401,7 +1484,8 @@ private func isUnheard(_ el: AXUIElement, pid: pid_t, lines: Bool) -> Bool {
         return asString(copyAttr(el, "AXValue"))?.contains { !$0.isNewline } ?? false
     }
     var inside: CFIndex = 0
-    return AXUIElementGetAttributeValueCount(el, "AXChildren" as CFString, &inside) == .success && inside > 0
+    let counted = ask { AXUIElementGetAttributeValueCount(el, "AXChildren" as CFString, &inside) }
+    return counted == .success && inside > 0
 }
 
 /// Does what `handle` stands for take a value, of several lines if `lines` is
@@ -1409,7 +1493,7 @@ private func isUnheard(_ el: AXUIElement, pid: pid_t, lines: Bool) -> Bool {
 @_cdecl("od_ax_takes_value")
 public func od_ax_takes_value(_ handle: UInt64, _ lines: Int32) -> Int32 {
     guard let entry = lookup(handle) else { return 1 }
-    return isUnheard(entry.element, pid: entry.pid, lines: lines != 0) ? 0 : 1
+    return whole { isUnheard(entry.element, pid: entry.pid, lines: lines != 0) } == true ? 0 : 1
 }
 
 /// What may have come of a text that `handle` took while it was empty: 1 if it
@@ -1420,7 +1504,7 @@ public func od_ax_takes_value(_ handle: UInt64, _ lines: Int32) -> Int32 {
 @_cdecl("od_ax_taken")
 public func od_ax_taken(_ handle: UInt64) -> Int32 {
     guard let entry = lookup(handle), isChromium(entry.pid) else { return 0 }
-    switch asString(copyAttr(entry.element, "AXRole")) {
+    switch whole({ asString(copyAttr(entry.element, "AXRole")) }) {
     case "AXTextArea": return 2
     case "AXTextField": return 1
     default: return 0
@@ -1439,7 +1523,7 @@ public func od_ax_draws_at_once(_ handle: UInt64) -> Int32 {
     else { return 0 }
     if gecko { return isInParagraphs(el) ? 0 : 1 }
     var inside: CFIndex = 0
-    let counted = AXUIElementGetAttributeValueCount(el, "AXChildren" as CFString, &inside)
+    let counted = ask { AXUIElementGetAttributeValueCount(el, "AXChildren" as CFString, &inside) }
     return counted == .success && inside == 0 ? 1 : 0
 }
 
@@ -1508,7 +1592,7 @@ private func insertsAtCursor(_ el: AXUIElement, pid: pid_t) -> Bool {
 @_cdecl("od_ax_inserts")
 public func od_ax_inserts(_ handle: UInt64) -> Int32 {
     guard let entry = lookup(handle) else { return 0 }
-    return insertsAtCursor(entry.element, pid: entry.pid) ? 1 : 0
+    return whole { insertsAtCursor(entry.element, pid: entry.pid) } == true ? 1 : 0
 }
 
 /// Put `text` in at the cursor, in place of what is selected.
@@ -1644,21 +1728,10 @@ private func showsWindow(_ pid: pid_t) -> Bool {
     }
 }
 
-/// How many requests in a row an app may leave without an answer before it
-/// counts as hanging: it can be busy for a moment.
-private let unanswered = 4
-
 /// Whether `pid` hangs, so that every request to it waits until it times out.
-/// An app that takes no requests at all says so at once, and does not hang.
 private func hangs(_ pid: pid_t) -> Bool {
     let app = appElement(pid)
-    let soon = DispatchTimeInterval.milliseconds(Int(answerWait * 900))
-    return (0..<unanswered).allSatisfy { _ in
-        let asked = DispatchTime.now()
-        var v: CFTypeRef?
-        return AXUIElementCopyAttributeValue(app, "AXRole" as CFString, &v) == .cannotComplete
-            && DispatchTime.now() > asked + soon
-    }
+    return whole { copyAttr(app, "AXRole") } == nil
 }
 
 /// Launch or activate an app by name, bundle id or absolute `.app` path. One
