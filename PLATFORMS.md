@@ -60,6 +60,8 @@ What does not work:
   to take the place of another. The step fails.
 - **A list that the page draws itself** may fail if it opens below what is in view. Scroll to
   it first.
+- **Firefox** tells the paragraphs of rich text without the line breaks between them on
+  Windows and on a Mac. On a Mac, it has no name for a date that stands inside its label.
 
 Choosing a file to upload has not been tried.
 
