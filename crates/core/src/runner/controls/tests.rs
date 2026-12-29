@@ -75,6 +75,21 @@ struct Ways {
     /// So many of the letters that are typed after it was emptied are lost, and
     /// how often that is so.
     loses: (usize, usize),
+    /// It is asked over DevTools, where a list is not opened.
+    devtools: bool,
+    /// The list there has its entries only once it was asked for one.
+    late: bool,
+    /// Another app comes to the front once this has the focus, or was pressed.
+    lost: Option<u64>,
+}
+
+impl Ways {
+    fn source(&self) -> ElementSource {
+        match self.devtools {
+            true => ElementSource::Cdp,
+            false => ElementSource::Ax,
+        }
+    }
 }
 
 /// [`Role`] is not `Copy`.
@@ -135,6 +150,9 @@ const MAC: Ways = Ways {
     tears: false,
     learns: Duration::ZERO,
     loses: (0, 0),
+    devtools: false,
+    late: false,
+    lost: None,
 };
 /// Chrome and Edge on Windows.
 const WINDOWS: Ways = Ways {
@@ -215,6 +233,15 @@ const MENU: u64 = 20;
 const ENTRIES: [&str; 6] = ["Austria", "Brazil", "Delete", "Norway", "Peru", "Ukraine"];
 /// So many are in view when it opens.
 const IN_VIEW: usize = 4;
+/// The text field and the rows of the other app.
+const OTHERS: u64 = 200;
+
+/// The entry for a value: a page may have a number for it.
+fn entry_by(value: &str) -> Option<&'static str> {
+    let mut named = ENTRIES.into_iter().filter(|e| same_name(e, value));
+    let numbered = || ENTRIES.get(value.parse::<usize>().ok()?).copied();
+    named.next().or_else(numbered)
+}
 
 struct State {
     country: String,
@@ -255,6 +282,11 @@ struct State {
     shift: bool,
     /// What was pressed or clicked.
     pressed: Vec<u64>,
+    /// How often it was asked for an entry.
+    asked: usize,
+    /// The other app is in front, and got so many keys.
+    behind: bool,
+    strays: usize,
 }
 
 impl State {
@@ -324,6 +356,9 @@ impl Page {
                 ready: Instant::now(),
                 shift: false,
                 pressed: Vec::new(),
+                asked: 0,
+                behind: false,
+                strays: 0,
             }),
             looks: AtomicUsize::new(0),
             input: RecordingInput::default(),
@@ -331,7 +366,7 @@ impl Page {
         });
         let engine = Engine::new(EngineParts {
             primary: page.clone(),
-            primary_source: ElementSource::Ax,
+            primary_source: its.source(),
             extra: Vec::new(),
             input: page.clone(),
             overlay: None,
@@ -356,6 +391,44 @@ impl Page {
             window_title: None,
             url: self.its.chat.then(|| "https://web.whatsapp.com/".into()),
         }
+    }
+
+    /// What is in the other app: a field with the focus, and a list whose rows
+    /// are called as the entries are.
+    fn others(&self) -> RawSnapshot {
+        let rows = ENTRIES.into_iter().map(|name| (Role::Row, name));
+        let all = [(Role::Window, "Other"), (Role::TextField, "Search")];
+        let element = |(i, (role, label)): (usize, (Role, &str))| RawElement {
+            handle: NativeHandle(OTHERS + i as u64),
+            identity: OTHERS + i as u64,
+            focused: role == Role::TextField,
+            role,
+            label: label.into(),
+            value: None,
+            frame: Rect::new(10.0, 40.0 * i as f64, 100.0, 20.0),
+            enabled: true,
+            selected: false,
+            secure: false,
+            parent: (i > 0).then_some(0),
+        };
+        RawSnapshot {
+            source: self.its.source(),
+            app: AppContext {
+                name: "Other".into(),
+                pid: Some(8),
+                ..AppContext::default()
+            },
+            elements: all
+                .into_iter()
+                .chain(rows)
+                .enumerate()
+                .map(element)
+                .collect(),
+        }
+    }
+
+    fn is_behind(&self) -> bool {
+        self.state.lock().unwrap().behind
     }
 
     fn is_open(&self) -> bool {
@@ -459,7 +532,11 @@ impl Page {
     }
 
     fn live(&self, h: u64) -> Option<LiveElement> {
-        let e = self.elements(true).into_iter().find(|e| e.handle.0 == h)?;
+        let (all, app) = match h {
+            OTHERS.. => (self.others().elements, self.others().app),
+            _ => (self.elements(true), self.app()),
+        };
+        let e = all.into_iter().find(|e| e.handle.0 == h)?;
         Some(LiveElement {
             role: e.role,
             label: e.label,
@@ -475,7 +552,7 @@ impl Page {
             by_keys: self.its.safari && h == BODY,
             identity: h,
             handle: e.handle,
-            app: self.app(),
+            app,
         })
     }
 
@@ -488,6 +565,7 @@ impl Page {
     fn focus_on(&self, h: u64) {
         let mut s = self.state.lock().unwrap();
         if s.focus != h {
+            s.behind |= self.its.lost == Some(h);
             s.tell_date();
             s.focus = h;
             s.ready = Instant::now() + self.its.busy;
@@ -499,6 +577,7 @@ impl Page {
         let open = self.is_open();
         let mut s = self.state.lock().unwrap();
         s.pressed.push(h);
+        s.behind |= self.its.lost == Some(h);
         match h {
             LIST if open => s.open = None,
             LIST => s.open = self.its.opens.map(|t| Instant::now() + t),
@@ -542,10 +621,13 @@ impl PlatformAccessibility for Page {
     }
     fn snapshot<'a>(&'a self, scope: &'a ObserveScope) -> PlatformFuture<'a, Vec<RawSnapshot>> {
         self.looks.fetch_add(1, Ordering::SeqCst);
-        let page = RawSnapshot {
-            source: ElementSource::Ax,
-            app: self.app(),
-            elements: self.elements(!scope.visible_only),
+        let page = match self.is_behind() && scope.pid.is_none() {
+            true => self.others(),
+            false => RawSnapshot {
+                source: self.its.source(),
+                app: self.app(),
+                elements: self.elements(!scope.visible_only),
+            },
         };
         Box::pin(async move { Ok(vec![page]) })
     }
@@ -582,6 +664,13 @@ impl PlatformAccessibility for Page {
                         s.soon = Some((after(80), v));
                     }
                 }
+                ElementOp::SetValue(v) if h.0 == LIST && self.its.devtools => {
+                    let entry = entry_by(&v).ok_or_else(|| PlatformError::NoSuchChoice {
+                        value: v,
+                        choices: ENTRIES.map(String::from).into(),
+                    })?;
+                    self.state.lock().unwrap().country = entry.into();
+                }
                 ElementOp::SetValue(v) => match self.its.set {
                     Told::Lie => {}
                     Told::Text if h.0 == VOLUME => {
@@ -611,6 +700,18 @@ impl PlatformAccessibility for Page {
             })
         })
     }
+    fn entry_for<'a>(
+        &'a self,
+        h: NativeHandle,
+        value: &'a str,
+    ) -> PlatformFuture<'a, Option<String>> {
+        let is_list = h.0 == LIST && self.its.devtools;
+        let mut s = self.state.lock().unwrap();
+        s.asked += usize::from(is_list);
+        let has = is_list && !(self.its.late && s.asked == 1);
+        let entry = has.then(|| entry_by(value)).flatten();
+        Box::pin(async move { Ok(entry.map(String::from)) })
+    }
     fn range(&self, h: NativeHandle) -> PlatformFuture<'_, Option<SliderRange>> {
         let at = self.its.beside.then(|| self.state.lock().unwrap().volume);
         let volume = SliderRange {
@@ -621,7 +722,10 @@ impl PlatformAccessibility for Page {
         Box::pin(async move { Ok((h.0 == VOLUME).then_some(volume)) })
     }
     fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {
-        let on = self.state.lock().unwrap().focus;
+        let on = match self.is_behind() {
+            true => OTHERS + 1,
+            false => self.state.lock().unwrap().focus,
+        };
         Box::pin(async move { Ok(self.live(on)) })
     }
     fn hit_test(&self, at: Point) -> PlatformFuture<'_, Option<LiveElement>> {
@@ -629,13 +733,22 @@ impl PlatformAccessibility for Page {
         Box::pin(async move { Ok(there) })
     }
     fn frontmost(&self) -> PlatformFuture<'_, AppContext> {
-        Box::pin(async { Ok(self.app()) })
+        Box::pin(async {
+            Ok(match self.is_behind() {
+                true => self.others().app,
+                false => self.app(),
+            })
+        })
     }
 }
 
 impl PlatformInput for Page {
     fn post_key(&self, key: Key, down: bool, dest: KeyDest) -> PlatformResult<()> {
         let mut s = self.state.lock().unwrap();
+        if s.behind && dest == KeyDest::Hid {
+            s.strays += 1;
+            return Ok(());
+        }
         let step = self.its.step;
         match (key, s.focus) {
             (Key::Modifier(Modifier::Shift), _) => s.shift = down,
@@ -684,6 +797,10 @@ impl PlatformInput for Page {
     }
     fn post_text(&self, text: &str, dest: KeyDest) -> PlatformResult<()> {
         let mut s = self.state.lock().unwrap();
+        if s.behind && dest == KeyDest::Hid {
+            s.strays += 1;
+            return Ok(());
+        }
         let drawn = s.drawn.is_none_or(|t| t <= Instant::now());
         if s.focus == BODY && s.loses > 0 {
             s.loses -= 1;
@@ -733,6 +850,7 @@ impl PlatformInput for Page {
             if self.its.goes_on && s.typed.len() == long && i + 1 < parts.len() {
                 s.tell_date();
                 s.focus = parts[i + 1].0;
+                s.behind |= self.its.lost == Some(s.focus);
                 s.typed.clear();
             } else if s.typed.len() == long && !self.its.ends {
                 s.tell_date();
@@ -963,6 +1081,91 @@ async fn an_entry_that_asks_first_is_not_chosen_without() {
     assert!(asks.contains("press it, the list is open"), "{asks}");
     assert_eq!(page.state.lock().unwrap().pressed, [LIST]);
     assert!(page.is_open());
+}
+
+/// A list in a page that is asked over DevTools is not opened. What asks first
+/// when it is pressed asks first there, whatever the page calls it by.
+#[tokio::test(start_paused = true)]
+async fn an_entry_that_is_chosen_unseen_asks_first() {
+    let devtools = Ways {
+        devtools: true,
+        ..LINUX
+    };
+    let late = Ways {
+        late: true,
+        ..devtools
+    };
+    for (its, value, entry, asks) in [
+        (devtools, "norway", "Norway", false),
+        (devtools, "3", "Norway", false),
+        (devtools, "Delete", "Delete", true),
+        (devtools, "2", "Delete", true),
+        // It is there by the time it is chosen.
+        (late, "Norway", "Norway", false),
+        (late, "2", "Delete", true),
+    ] {
+        for mode in [ExecMode::Auto, ExecMode::Background, ExecMode::Drive] {
+            let (page, e) = Page::new(its);
+            let done = set(&e, mode, "Country", value).await;
+            let (want, shows) = match asks {
+                true => (BatchStatus::Denied { step: 0 }, "Austria"),
+                false => (BatchStatus::Completed, entry),
+            };
+            assert_eq!(done, want, "{value} {mode:?}");
+            assert_eq!(page.state.lock().unwrap().country, shows, "{value}");
+            let gate = Arc::new(ScriptedGate::new([Scripted::Approve]));
+            let (page, e) = Page::with(its, gate.clone());
+            let done = set(&e, mode, "Country", value).await;
+            assert_eq!(done, BatchStatus::Completed, "{value} {mode:?}");
+            assert_eq!(page.state.lock().unwrap().country, entry, "{value}");
+            assert_eq!(gate.requests().len(), usize::from(asks), "{value}");
+            // Whoever is asked reads its name.
+            let named = gate.requests().iter().all(|r| r.summary.contains(entry));
+            assert!(named, "{:?}", gate.requests());
+        }
+    }
+    let (page, e) = Page::new(devtools);
+    let none = error(&set(&e, ExecMode::Auto, "Country", "Atlantis").await);
+    assert!(none.contains("no entry of the list is called"), "{none}");
+    assert_eq!(page.state.lock().unwrap().country, "Austria");
+}
+
+/// Keys of the Drive mode go to the app in front, whatever they are for. Once
+/// another one is there, a date gets no more of them, and a slider neither. A
+/// list there is not the one that was opened.
+#[tokio::test(start_paused = true)]
+async fn another_app_that_comes_to_the_front_gets_nothing() {
+    let lost = |lost, its| Ways {
+        lost: Some(lost),
+        ..its
+    };
+    for (its, name, value) in [
+        (lost(7, MAC), "Start", "2027-01-18"),
+        (lost(8, MAC), "Start", "2027-01-18"),
+        (lost(9, WINDOWS), "Start", "2027-01-18"),
+        (lost(VOLUME, MAC), "Volume", "80"),
+        (lost(LIST, MAC), "Country", "Norway"),
+        (lost(LIST, WINDOWS), "Country", "Norway"),
+        (lost(LIST, OWN), "Country", "Atlantis"),
+    ] {
+        let (page, e) = Page::new(its);
+        let why = error(&set(&e, ExecMode::Drive, name, value).await);
+        let s = page.state.lock().unwrap();
+        assert_eq!(s.strays, 0, "{name} {:?}: {why}", its.lost);
+        assert!(s.pressed.iter().all(|h| *h < OTHERS), "{:?}", s.pressed);
+        assert_eq!(s.country, "Austria");
+        let says = if name == "Country" {
+            "no list"
+        } else {
+            "Other"
+        };
+        assert!(why.contains(says), "{name} {:?}: {why}", its.lost);
+    }
+    // The others go to the app itself, wherever it is.
+    let (page, e) = Page::new(lost(8, MAC));
+    let done = set(&e, ExecMode::Background, "Start", "2027-01-18").await;
+    assert_eq!(done, BatchStatus::Completed);
+    assert_eq!(page.date(), "01/18/2027");
 }
 
 /// Browsers have a field for each part of a date. A value for the whole says

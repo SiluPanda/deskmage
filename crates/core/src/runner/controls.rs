@@ -656,6 +656,10 @@ impl Engine {
             return Ok(Set::AsUsual);
         };
         let already = || Ok(Set::Done(Some("already so".into())));
+        if self.entry_unseen(t, value).await.map_err(fail)? != run.entry {
+            run.again = true;
+            return Err(fail(StepError::Shifted("the list has changed".into())));
+        }
         if is_a_box(live) {
             stays(live, value).map_err(fail)?;
             return already();
@@ -675,14 +679,14 @@ impl Engine {
                 }
                 Ok(Set::Done(None))
             }
-            // The page of a browser that is asked over DevTools does it.
-            _ if t.source != ElementSource::Ax => Ok(Set::AsUsual),
             Role::Slider => {
                 if !live.enabled {
                     return Err(fail(StepError::Disabled));
                 }
                 self.slide(run, index, t, value, app, judged).await
             }
+            // The page of a browser that is asked over DevTools does it.
+            _ if t.source != ElementSource::Ax => Ok(Set::AsUsual),
             Role::List => Err(fail(not_taken(
                 "this list is open: press one of its entries instead",
             ))),
@@ -744,6 +748,59 @@ impl Engine {
                 Ok(Set::Done(None))
             }
             _ => Ok(Set::AsUsual),
+        }
+    }
+
+    /// The entry that `t` chooses for `value` without being opened, by its
+    /// name. (Of a text field nobody has to ask.)
+    pub(super) async fn entry_unseen(
+        &self,
+        t: &Resolved,
+        value: &str,
+    ) -> Result<Option<String>, StepError> {
+        let text = |l: &LiveElement| l.role.is_text_input() && l.role != Role::ComboBox;
+        let is_text = t.live.as_ref().is_none_or(text);
+        match (t.backend_handle(), self.backend(t.source)) {
+            (Some(handle), Some(b)) if !is_text => Ok(b.entry_for(handle, value).await?),
+            _ => Ok(None),
+        }
+    }
+
+    /// Keys of the Drive mode go to the app in front: wait until that is
+    /// `app`, which they are for.
+    async fn comes_first(&self, run: &Run, index: usize, app: &AppContext) -> Result<(), StepEnd> {
+        if run.mode != ExecMode::Drive {
+            return Ok(());
+        }
+        let front = self.wait_frontmost(run, app).await?;
+        front.map(drop).map_err(|other| {
+            let e = StepError::NotFrontmost {
+                app: app.name.clone(),
+                front: other.name,
+            };
+            refused(index, e)
+        })
+    }
+
+    /// Put the focus in `t`, for `keys`. A person may click somewhere else
+    /// meanwhile.
+    async fn ready_for(
+        &self,
+        run: &mut Run,
+        index: usize,
+        keys: &Action,
+        t: &Resolved,
+        judged: &mut Judged<'_>,
+    ) -> Result<(), StepEnd> {
+        loop {
+            if let Some(l) = &t.live {
+                self.comes_first(run, index, &l.app).await?;
+            }
+            self.focus_in(run, index, keys, t, judged).await?;
+            if run.mode != ExecMode::Drive || self.has_the_mouse(judged) {
+                return Ok(());
+            }
+            self.take_the_mouse(run, index, Some(t), judged).await?;
         }
     }
 
@@ -1026,7 +1083,7 @@ impl Engine {
             combo: arrow(true),
             target: None,
         };
-        self.focus_in(run, index, &first, t, judged).await?;
+        self.ready_for(run, index, &first, t, judged).await?;
         // The first key shows how far one goes.
         let mut step = None;
         for _ in 0..ROUNDS {
@@ -1040,9 +1097,10 @@ impl Engine {
                 return Err(fail(not_taken(e)));
             }
             let (from, up) = (at, n > at);
+            self.comes_first(run, index, app).await?;
             for _ in 0..keys as usize {
                 let dest = || self.key_dest(run, app);
-                let sent = self.key(run, t.source, None, &arrow(up), dest).await;
+                let sent = self.key(run, t.source, Some(t), &arrow(up), dest).await;
                 sent.map_err(fail)?;
             }
             let goal = step.map(|step| {
@@ -1157,7 +1215,14 @@ impl Engine {
         judged: &mut Judged<'_>,
     ) -> Result<(Vec<RawSnapshot>, Vec<RawSnapshot>), StepEnd> {
         let fail = |e| refused(index, e);
-        let mut before = self.raw_snapshot().await.map_err(fail)?;
+        // Another app that comes to the front may have rows of that name.
+        let its_app = t.live.as_ref().map(|l| l.app.clone());
+        let look = async || {
+            let mut all = self.raw_snapshot().await?;
+            all.retain(|s| its_app.as_ref().is_none_or(|its| same_app(&s.app, its)));
+            Ok(all)
+        };
+        let mut before = look().await.map_err(fail)?;
         for again in [false, true] {
             let since = self.router.bus().last_seq();
             let mut news = self.router.bus().subscribe();
@@ -1170,7 +1235,7 @@ impl Engine {
                     return Err(self.stopped(run));
                 }
                 let over = Instant::now() >= end;
-                let now = self.raw_snapshot().await.map_err(fail)?;
+                let now = look().await.map_err(fail)?;
                 let is_list = |entries: &[Entry<'_>]| {
                     let has_it = !matches!(called_so(entries, value), Ok(None));
                     has_it || is_a_list(entries) || over && !entries.is_empty()
@@ -1299,7 +1364,7 @@ impl Engine {
                 return;
             }
             // The step has failed already, and says why.
-            if key {
+            if key && (run.mode != ExecMode::Drive || self.is_in_front(app).await) {
                 let escape = KeyCombo::named(NamedKey::Escape);
                 let dest = || self.key_dest(run, app);
                 let _ = self.key(run, t.source, None, &escape, dest).await;
@@ -1481,7 +1546,7 @@ impl Engine {
             combo: KeyCombo::named(NamedKey::Tab),
             target: None,
         };
-        match self.focus_in(run, index, &keys, field, judged).await {
+        match self.ready_for(run, index, &keys, field, judged).await {
             Err(StepEnd::Stop(BatchStatus::Failed {
                 error: StepError::Platform(PlatformError::Unsupported(_)),
                 ..

@@ -75,7 +75,9 @@ async fn session(html: &str) -> Option<Session> {
     Some(Session { chrome, page, cdp })
 }
 
-fn engine_for(cdp: &Arc<CdpAccessibility>) -> (Arc<Engine>, Arc<RecordingInput>) {
+fn engine_for(
+    cdp: &Arc<impl PlatformAccessibility + 'static>,
+) -> (Arc<Engine>, Arc<RecordingInput>) {
     let input = Arc::new(RecordingInput::default());
     let engine = Engine::new(EngineParts {
         primary: cdp.clone(),
@@ -329,6 +331,87 @@ async fn snapshot_reads_the_form_and_a_typed_password_never_crosses_the_wire() {
         !seen.iter().any(|m| m.contains(secret)),
         "the password crossed the wire"
     );
+}
+
+/// A list is not opened over DevTools. What a person is asked about when it is
+/// pressed, they are asked about when it is chosen there, too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_chooses_by_name_and_asks_as_a_press_does() {
+    use deskmage_cdp::tabs::BrowserTabs;
+    const PAGE: &str = r#"<!doctype html><meta charset=utf-8><title>Orders</title>
+<label>Month <select id=month></select></label>
+<label>With these <select id=bulk><option value=0>Choose…<option value=1>Archive<option value=2>Delete</select></label>
+<label>Days <select id=days size=4><option value=mo>Monday<option value=tu>Tuesday<option value=all>Delete</select></label>
+<label>Volume <input type=range id=volume max=50 step=5></label>
+<span id=its>Zoom</span>
+<div id=zoom role=slider tabindex=0 aria-labelledby=its aria-valuemin=50 aria-valuemax=200 aria-valuenow=100>-</div>
+<script>
+month.append(...Array.from({ length: 12 }, (_, i) => new Option(i + 1, i)));
+const reset = () => {
+  month.value = bulk.value = 0; days.value = 'mo'; volume.value = 25;
+  zoom.setAttribute('aria-valuenow', 100);
+};
+zoom.onkeydown = e => {
+  const by = { ArrowUp: 10, ArrowDown: -10 }[e.key] || 0;
+  zoom.setAttribute('aria-valuenow', +zoom.getAttribute('aria-valuenow') + by);
+};
+</script>"#;
+    let Some(s) = session(PAGE).await else { return };
+    let browser = Browser::connect(s.chrome.endpoint()).await.unwrap();
+    let behind = browser.new_page("about:blank").await.unwrap();
+    put_in_front(&browser, &s.page).await;
+    until_state(&s.page, true, true).await;
+    until_state(&behind, false, false).await;
+    let app = AppContext {
+        name: "Google Chrome".into(),
+        pid: Some(s.chrome.pid() as i32),
+        ..AppContext::default()
+    };
+    // A page by itself, and as the tab in front of a browser.
+    let tabs = Arc::new(BrowserTabs::new(browser, s.chrome.endpoint().clone(), app));
+    let (alone, tabbed) = (engine_for(&s.cdp).0, engine_for(&tabs).0);
+    let _watch = s.cdp.attach(alone.router().clone()).await.unwrap();
+    tabs.attach(tabbed.router().clone());
+    for engine in [alone, tabbed] {
+        s.page.evaluate("reset()").await.unwrap();
+        engine.observe().await.unwrap();
+        for (label, value, says) in [
+            // Its number for the page is one less.
+            ("Month", "10", "done"),
+            ("With these", "archive", "done"),
+            ("With these", "Delete", "denied"),
+            ("With these", "2", "denied"),
+            ("Days", "tu", "done"),
+            ("Days", "Delete", "denied"),
+            ("Days", "all", "denied"),
+            ("Volume", "33", "it is at 35"),
+            ("Volume", "80", "a number from 0 to 50"),
+            ("Volume", "60%", "done"),
+            ("Zoom", "151", "it is at 150"),
+            ("Zoom", "10", "a number from 50 to 200"),
+        ] {
+            let batch = Batch {
+                id: None,
+                mode: ExecMode::Background,
+                actions: vec![Action::SetValue {
+                    target: Target::label(label),
+                    value: value.into(),
+                }],
+            };
+            let done = engine.run_batch(batch, None, None).await;
+            let detail = done.steps[0].detail.clone();
+            let said = match done.status {
+                BatchStatus::Completed => detail.unwrap_or("done".into()),
+                BatchStatus::Denied { .. } => "denied".into(),
+                BatchStatus::Failed { error, .. } => error.to_string(),
+                other => panic!("{label}: {other:?}"),
+            };
+            assert!(said.contains(says), "{label} {value}: {said}");
+        }
+        let state = "[month.value, bulk.value, days.value, volume.value, zoom.ariaValueNow]";
+        let is = s.page.evaluate(state).await.unwrap();
+        assert_eq!(is, serde_json::json!(["9", "1", "tu", "30", "150"]));
+    }
 }
 
 /// Lists, boxes and dates: a list of the browser's and one that the page made
@@ -1412,6 +1495,15 @@ async fn keys_reach_headless_and_background_tabs_without_os_input() {
     .await;
     assert_eq!(s.page.evaluate("notes.value").await.unwrap(), "");
 
+    // A key that nobody takes does nothing. (On a Mac it went on to the
+    // browser's menu as another key, and "About Google Chrome" opened.)
+    let browser = Browser::connect(s.chrome.endpoint()).await.unwrap();
+    let tabs = browser.pages().await.unwrap().len();
+    let nobodys = ["Escape", "Up", "Left", "Home", "F5"].map(|k| key(k, Some("Notes")));
+    run(&engine, nobodys[..if MAC { 5 } else { 4 }].to_vec()).await;
+    s.page.evaluate("1").await.unwrap();
+    assert_eq!(browser.pages().await.unwrap().len(), tabs);
+
     // Left to the browser, Back goes back, and Reload reloads.
     s.page
         .evaluate("document.activeElement.blur()")
@@ -1430,7 +1522,6 @@ async fn keys_reach_headless_and_background_tabs_without_os_input() {
     // keys for wherever focus is fall back to OS input (recorded, never
     // posted here).
     s.cdp.navigate(&data_url(KEYS)).await.unwrap();
-    let browser = Browser::connect(s.chrome.endpoint()).await.unwrap();
     let front = browser.new_page("about:blank").await.unwrap();
     put_in_front(&browser, &front).await;
     until_state(&s.page, false, false).await;

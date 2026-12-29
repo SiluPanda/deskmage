@@ -28,7 +28,7 @@ use deskmage_core::geometry::Point;
 use deskmage_core::keys::KeyCombo;
 use deskmage_core::platform::{
     ElementOp, Holder, LiveElement, ObserveScope, PlatformAccessibility, PlatformError,
-    PlatformFuture, PlatformResult, StreamHandle,
+    PlatformFuture, PlatformResult, SliderRange, StreamHandle,
 };
 use deskmage_core::snapshot::{AppContext, NativeHandle, RawSnapshot};
 use futures_util::future::join_all;
@@ -478,6 +478,24 @@ impl PlatformAccessibility for BrowserTabs {
         Box::pin(async move {
             let (_, page, raw) = self.tab_of(handle)?;
             page.perform(raw, op).await
+        })
+    }
+
+    fn range(&self, handle: NativeHandle) -> PlatformFuture<'_, Option<SliderRange>> {
+        Box::pin(async move {
+            let (_, page, raw) = self.tab_of(handle)?;
+            page.range(raw).await
+        })
+    }
+
+    fn entry_for<'a>(
+        &'a self,
+        handle: NativeHandle,
+        value: &'a str,
+    ) -> PlatformFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let (_, page, raw) = self.tab_of(handle)?;
+            page.entry_for(raw, value).await
         })
     }
 

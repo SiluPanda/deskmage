@@ -1503,6 +1503,33 @@ fn typed_text_does_not_press_or_delete_unasked() {
     );
 }
 
+/// To choose from a button's menu is to press the button, and then an entry.
+#[test]
+fn an_entry_is_judged_with_the_button_that_opens_it() {
+    let calendar = app("com.apple.iCal");
+    let tier = |role: Role, label: &str, value: &str| {
+        let set = Action::SetValue {
+            target: Target::label("whatever the model said"),
+            value: value.into(),
+        };
+        let button = ElementInfo::new(role, label);
+        let line = TerminalLine::Unknown;
+        let c = ctx(&set, &calendar, Some(&button), None, &line);
+        Firewall::default().classify(&c).tier
+    };
+    use RiskTier::{Red, Yellow};
+    for (role, label, value, is) in [
+        (Role::PopUpButton, "Calendar", "Home", Yellow),
+        (Role::PopUpButton, "Calendar", "Delete", Red),
+        (Role::PopUpButton, "Delete", "All events", Red),
+        (Role::PopUpButton, "Send", "Now", Red),
+        // One may write there, and nothing is pressed.
+        (Role::ComboBox, "Send to", "Delete", Yellow),
+    ] {
+        assert_eq!(tier(role, label, value), is, "{label:?}: {value:?}");
+    }
+}
+
 #[test]
 fn return_is_judged_by_the_default_button_it_presses() {
     let finder = app("com.apple.finder");

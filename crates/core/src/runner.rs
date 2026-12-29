@@ -1026,6 +1026,9 @@ struct Run {
     by_keys: bool,
     /// A person said yes to the current step.
     approved: bool,
+    /// The entry that it chooses from a list that is not opened for it, by the
+    /// name that it was judged by ([`PlatformAccessibility::entry_for`]).
+    entry: Option<String>,
     /// Cancelled by this batch's [`BatchCancel`] or by the kill switch.
     cancel: CancellationToken,
     abort: BatchCancel,
@@ -1190,7 +1193,9 @@ fn mixed_up(text: &str, now: &str) -> bool {
     const SHORT: usize = 5;
     let has = plain(now);
     if plain(text) != has {
-        let mut breaks = text.match_indices('\n').map(|(at, _)| text.split_at(at));
+        let mut breaks = text
+            .match_indices(['\n', '\r'])
+            .map(|(at, _)| text.split_at(at));
         return breaks.any(|(first, then)| plain(then) + &plain(first) == has);
     }
     let in_a_word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
@@ -4317,7 +4322,7 @@ impl Engine {
     /// Do keys do `action`, or the end of it, which is for `t`? They go to
     /// whatever has the focus, and other text into `t` itself.
     async fn needs_keys(&self, run: &Run, action: &Action, t: &Resolved) -> bool {
-        let put_in = matches!(action, Action::Type { text, .. } if !text.contains('\n'));
+        let put_in = matches!(action, Action::Type { text, .. } if !text.contains(['\n', '\r']));
         !(put_in && self.inserts(run, Some(t)))
             || self.lacks(t, &ElementOp::InsertText(String::new())).await
     }
@@ -4415,7 +4420,9 @@ impl Engine {
         again: bool,
         sent: &mut bool,
     ) -> Result<(), StepError> {
-        let text = text.replace("\r\n", "\n");
+        // A carriage return is a line break, too. As a character it is the key
+        // Return, which sends a message.
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
         // Newlines go the way the text went: through the field's backend
         // while it takes the text, OS input once anything fell back.
         let mut semantic = self.inserts(run, field);
@@ -4441,7 +4448,6 @@ impl Engine {
         let mut rests = Duration::ZERO;
         let mut down: HashMap<char, Instant> = HashMap::new();
         for (i, seg) in segments.iter().enumerate() {
-            let seg = seg.strip_suffix('\r').unwrap_or(seg);
             if !seg.is_empty() {
                 let done = if semantic {
                     self.keys_first(run).await?;
@@ -5052,7 +5058,16 @@ impl Engine {
                 // Keys would write in another field, or press another button.
                 let takes_keys =
                     |l: &LiveElement| l.role.is_text_input() || takes_the_focus(&l.role);
-                let other = now.filter(|l| its(l) && takes_keys(l));
+                let other = match now {
+                    // In Drive mode they go to the app in front.
+                    Some(l) if !its(&l) && run.mode == ExecMode::Drive => {
+                        return Err(StepError::NotFrontmost {
+                            app: t.app.name.clone(),
+                            front: l.app.name,
+                        });
+                    }
+                    now => now.filter(|l| its(l) && takes_keys(l)),
+                };
                 return other.map_or(Ok(()), |l| Err(not_there(&l)));
             }
             let look_again = end.min(Instant::now() + LOOK_AGAIN);
@@ -6361,12 +6376,28 @@ impl Engine {
         {
             return stop_with(run, err_end(e), None, String::new());
         }
-        let t_info: Option<ElementInfo> = target.as_ref().and_then(Resolved::firewall_info);
+        let mut t_info: Option<ElementInfo> = target.as_ref().and_then(Resolved::firewall_info);
+        // A page may have another word for an entry of its list. It is judged
+        // by its name, as if the list was opened and the entry pressed.
+        run.entry = match (action, &target) {
+            (Action::SetValue { value, .. }, Some(t)) => {
+                self.entry_unseen(t, value).await.unwrap_or_default()
+            }
+            _ => None,
+        };
+        let by_name = run.entry.clone().map(|value| Action::SetValue {
+            target: action.target().cloned().unwrap_or_default(),
+            value,
+        });
+        if let Some(t) = t_info.as_mut().filter(|_| by_name.is_some()) {
+            t.role = Role::PopUpButton;
+        }
+        let as_judged = by_name.as_ref().unwrap_or(action);
         let d_info: Option<ElementInfo> = drop_target.as_ref().and_then(Resolved::firewall_info);
         let f_info: Option<ElementInfo> = focused.as_ref().map(LiveElement::firewall_info);
         let b_info: Option<ElementInfo> = default_button.as_ref().map(LiveElement::firewall_info);
         let mut verdict = self.firewall.classify(&ActionContext {
-            action,
+            action: as_judged,
             mode: run.mode,
             app: &app,
             target: t_info.as_ref(),
@@ -6406,7 +6437,7 @@ impl Engine {
                 self.overlay(run, OverlayCommand::Cursor { at, visible: true });
             }
             let live = target.as_ref().and_then(|t| t.live.as_ref());
-            let q = risk_question(action, live, &app, t_info.as_ref());
+            let q = risk_question(as_judged, live, &app, t_info.as_ref());
             match self.check_risk(run, &gate, &q, at).await {
                 Ok(check) => {
                     if check.raised {
@@ -6461,7 +6492,7 @@ impl Engine {
                 .confirm(
                     run,
                     index,
-                    action,
+                    as_judged,
                     &verdict,
                     target.as_ref(),
                     &app,
@@ -6809,6 +6840,7 @@ impl Engine {
             planned,
             highlight_id: 0,
             again: false,
+            entry: None,
             in_a_page: false,
             in_a_chat: false,
             moving: None,
@@ -13147,6 +13179,14 @@ mod page_backend_tests {
             (chat, "Hi\n\nall", ExecMode::Drive, vec![true, true]),
             (chat, "Hi\nall", ExecMode::Auto, vec![true]),
             (chat, "Hi\nall\n", ExecMode::Drive, vec![true, false]),
+            // As old Macs and Windows end them.
+            (chat, "Hi\rall", ExecMode::Auto, vec![true]),
+            (
+                chat,
+                "Hi\r\n\rall\r",
+                ExecMode::Drive,
+                vec![true, true, false],
+            ),
             // Elsewhere it is not known what Shift does there.
             (news, "Hi\nall\n", ExecMode::Drive, vec![false, false]),
         ] {
@@ -13157,7 +13197,7 @@ mod page_backend_tests {
             desk.focus.lock().unwrap().push_back(field);
             let res = e.run_batch(one(mode, typed(text)), None, None).await;
             assert!(res.is_completed(), "{text:?}: {:?}", res.status);
-            let asked = page == chat && text.ends_with('\n');
+            let asked = page == chat && text.ends_with(['\n', '\r']);
             assert_eq!(gate.requests().len(), usize::from(asked), "{text:?}");
             let mut shift = false;
             let mut returns = Vec::new();

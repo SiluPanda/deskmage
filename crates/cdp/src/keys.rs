@@ -283,6 +283,8 @@ fn mac_commands(combo: &KeyCombo, code: &str) -> &'static [&'static str] {
     }
 }
 
+/// Without a native key code: with one, Chrome on a Mac makes a key press of
+/// its own out of it, and its menu takes what the page leaves alone.
 fn event(kind: &str, k: &DomKey, modifiers: u8, text: Option<&str>, commands: &[&str]) -> Value {
     let mut e = json!({
         "type": kind,
@@ -290,7 +292,6 @@ fn event(kind: &str, k: &DomKey, modifiers: u8, text: Option<&str>, commands: &[
         "key": k.key,
         "code": k.code,
         "windowsVirtualKeyCode": k.vk,
-        "nativeVirtualKeyCode": k.vk,
     });
     if let Some(t) = text {
         e["text"] = json!(t);

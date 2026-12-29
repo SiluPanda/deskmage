@@ -42,7 +42,7 @@ use deskmage_core::geometry::{Point, Rect};
 use deskmage_core::keys::KeyCombo;
 use deskmage_core::platform::{
     ElementOp, Holder, LiveElement, ObserveScope, PlatformAccessibility, PlatformError,
-    PlatformFuture, PlatformResult, StreamHandle,
+    PlatformFuture, PlatformResult, SliderRange, StreamHandle,
 };
 use deskmage_core::snapshot::{
     AppContext, ElementSource, NativeHandle, RawElement, RawSnapshot, Role, shorten_value,
@@ -225,16 +225,56 @@ const OVER_JS: &str = on_node!(
 "#
 );
 
+/// A function of an element and a value for it. `entry()` is the one that a
+/// `<select>` has for that: the one of that name, or else the one that has it
+/// as its value in the page, which nobody sees. `name(it)` is its name.
+macro_rules! for_a_value {
+    ($body:literal) => {
+        concat!(
+            r#"function (v) {
+  const el = this;
+  const name = o => (o.label || o.text).trim();
+  const entry = () => {
+    const all = Array.from(el.options), want = v.trim(), small = want.toLowerCase();
+    const named = is => all.find(o => is(o.label.trim()) || is(o.text.trim()));
+    return named(n => n === want) || named(n => n.toLowerCase() === small) || all.find(o => o.value === v);
+  };
+"#,
+            $body,
+            "}"
+        )
+    };
+}
+
+/// The name of the entry that [`SET_VALUE_JS`] would pick.
+const ENTRY_JS: &str = for_a_value!(
+    r#"
+  const it = el instanceof HTMLSelectElement && entry();
+  return it ? name(it) : null;
+"#
+);
+
+/// How far a slider goes and where it stands: the browser's, or one that the
+/// page made by itself and tells of.
+const RANGE_JS: &str = r#"function () {
+  const el = this;
+  const number = (s, or) => s === null || s.trim() === '' || isNaN(s) ? or : +s;
+  if (el instanceof HTMLInputElement && el.type === 'range') {
+    const from = number(el.min, 0);
+    return [from, Math.max(from, number(el.max, 100)), number(el.value, null)];
+  }
+  const told = a => el.getAttribute('aria-value' + a);
+  return [number(told('min'), 0), number(told('max'), 100), number(told('now'), null)];
+}"#;
+
 /// Prepare a value change: pick a `<select>` option outright, or set what is
 /// written in parts or drawn (a date, a colour), or else focus the field and
 /// select its contents for the text that follows.
-const SET_VALUE_JS: &str = r#"function (v) {
-  const el = this;
+const SET_VALUE_JS: &str = for_a_value!(
+    r#"
   if (el instanceof HTMLSelectElement) {
-    const want = v.trim().toLowerCase();
-    const opt = Array.from(el.options).find(o => o.value === v) ||
-      Array.from(el.options).find(o => o.label.trim().toLowerCase() === want || o.text.trim().toLowerCase() === want);
-    if (!opt) return { mode: 'none', has: Array.from(el.options, o => (o.label || o.text).trim()) };
+    const opt = entry();
+    if (!opt) return { mode: 'none', has: Array.from(el.options, name) };
     el.focus();
     el.value = opt.value;
     el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -248,12 +288,7 @@ const SET_VALUE_JS: &str = r#"function (v) {
       const was = el.value;
       // Past the page's own tracking of it, which would take it for no change.
       const set = x => Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, x);
-      let to = v.trim();
-      const share = el.type === 'range' && /^([0-9.]+) *%$/.exec(to);
-      if (share) {
-        const from = +(el.min || 0);
-        to = String(from + (+(el.max || 100) - from) * share[1] / 100);
-      }
+      const to = v.trim();
       el.focus();
       set(to);
       // What is no such value is left out, or a default comes in its place.
@@ -281,7 +316,8 @@ const SET_VALUE_JS: &str = r#"function (v) {
     return { mode: v === '' ? 'clear' : 'insert' };
   }
   return { mode: 'error', detail: 'not editable' };
-}"#;
+"#
+);
 
 fn gone(message: &str) -> bool {
     [
@@ -1013,6 +1049,26 @@ impl CdpAccessibility {
             .map_err(map_err)
     }
 
+    /// Ask the page something about an element, with a function of it.
+    async fn ask(&self, backend: u64, function: &str, args: Vec<Value>) -> PlatformResult<Value> {
+        let object = self.resolve(backend).await?;
+        let r = self.call_on(&object, function, args).await;
+        self.release(object);
+        r
+    }
+
+    async fn range_of(&self, backend: u64) -> PlatformResult<Option<SliderRange>> {
+        let r = self.ask(backend, RANGE_JS, Vec::new()).await?;
+        let range = |r: &Value| {
+            Some(SliderRange {
+                from: r[0].as_f64()?,
+                to: r[1].as_f64()?,
+                at: r[2].as_f64(),
+            })
+        };
+        Ok(range(&r))
+    }
+
     async fn set_value(&self, backend: u64, value: &str) -> PlatformResult<()> {
         let object = self.resolve(backend).await?;
         let r = self
@@ -1046,7 +1102,7 @@ impl CdpAccessibility {
                 // A trusted Backspace deletes the selected contents.
                 let key = |t: &str| {
                     json!({ "type": t, "key": "Backspace", "code": "Backspace",
-                            "windowsVirtualKeyCode": 8, "nativeVirtualKeyCode": 8 })
+                            "windowsVirtualKeyCode": 8 })
                 };
                 let (a, b) = tokio::join!(
                     self.page.call("Input.dispatchKeyEvent", key("keyDown")),
@@ -1343,6 +1399,21 @@ impl PlatformAccessibility for CdpAccessibility {
 
     fn perform(&self, handle: NativeHandle, op: ElementOp) -> PlatformFuture<'_, ()> {
         Box::pin(self.op(handle.0, op))
+    }
+
+    fn range(&self, handle: NativeHandle) -> PlatformFuture<'_, Option<SliderRange>> {
+        Box::pin(self.range_of(handle.0))
+    }
+
+    fn entry_for<'a>(
+        &'a self,
+        handle: NativeHandle,
+        value: &'a str,
+    ) -> PlatformFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let name = self.ask(handle.0, ENTRY_JS, vec![json!(value)]).await?;
+            Ok(name.as_str().map(str::to_string))
+        })
     }
 
     fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {

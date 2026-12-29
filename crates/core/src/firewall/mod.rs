@@ -1309,8 +1309,11 @@ impl Firewall {
             }
             Action::Type { text, .. } => self.typing(ctx, &cats, text, &mut v),
             Action::SetValue { value, .. } => {
-                // The entry of that name is pressed.
-                if ctx.target.is_some_and(|t| t.role == Role::PopUpButton) {
+                // The button is pressed, and then the entry of that name.
+                if let Some(button) = ctx.target.filter(|t| t.role == Role::PopUpButton) {
+                    for l in button.labels() {
+                        self.red_label(l, &cats, Some(button), &mut v);
+                    }
                     let entry = ElementInfo::new(Role::MenuItem, value.as_str());
                     self.red_label(value, &cats, Some(&entry), &mut v);
                 }

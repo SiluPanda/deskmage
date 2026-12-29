@@ -298,6 +298,17 @@ pub trait PlatformAccessibility: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    /// The entry that a list chooses for `value` without being opened, by its
+    /// name: one in a page that is asked over DevTools, which may also have
+    /// another word for it. `None`: it is no such list, or has none for that.
+    fn entry_for<'a>(
+        &'a self,
+        _handle: NativeHandle,
+        _value: &'a str,
+    ) -> PlatformFuture<'a, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Whether the element's app may read a field only when the focus comes
     /// to it or leaves it, as GNOME's Calendar does with a date. Text that is
     /// put in through accessibility does not move the focus, and neither does
