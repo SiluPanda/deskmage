@@ -6,7 +6,8 @@
 use std::sync::OnceLock;
 
 use deskmage_core::snapshot::AppContext;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid, TOKEN_ELEVATION,
     TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevation, TokenIntegrityLevel,
@@ -15,10 +16,10 @@ use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
 };
-use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTimeAsFileTime};
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetEvent,
+    CreateEventW, GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetEvent,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -26,7 +27,7 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    SW_RESTORE, SetForegroundWindow, ShowWindow,
+    SW_RESTORE, SetForegroundWindow, ShowWindowAsync,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
@@ -200,14 +201,61 @@ pub fn window_where<F: Fn(HWND) -> bool>(is: F) -> Option<HWND> {
     search.found
 }
 
-/// Does `pid` show a top-level window?
-pub fn has_visible_window(pid: i32) -> bool {
-    window_where(|w| window_pid(w) == Some(pid)).is_some()
+/// The windows that are shown on the desktop, the topmost first.
+pub fn windows() -> Vec<HWND> {
+    let all = std::cell::RefCell::new(Vec::new());
+    window_where(|w| {
+        all.borrow_mut().push(w);
+        false
+    });
+    all.into_inner()
+}
+
+/// Does Windows keep a window out of sight that is shown? One on another of
+/// the user's desktops is, and one of an app from the Store that sleeps.
+pub fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: a query on a window handle (a stale one just fails), into a
+    // DWORD whose size it is told.
+    let told = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    told.is_ok() && cloaked != 0
+}
+
+/// The time now, and when a process began: both in units of 100 ns.
+pub fn now() -> u64 {
+    // SAFETY: a plain query without arguments.
+    units(unsafe { GetSystemTimeAsFileTime() })
+}
+
+pub fn began(pid: i32) -> Option<u64> {
+    let mut times = [FILETIME::default(); 4];
+    let [created, ended, kernel, user] = &mut times;
+    // SAFETY: the handle is opened for a limited query and closed on every
+    // path; the four times are valid out pointers.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32).ok()?;
+        let told = GetProcessTimes(h, created, ended, kernel, user);
+        let _ = CloseHandle(h);
+        told.ok()?;
+    }
+    Some(units(times[0]))
+}
+
+fn units(t: FILETIME) -> u64 {
+    u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)
 }
 
 /// Bring a window to the front. Windows allows that only to a program that is
 /// being worked with, or that the last input is from: if it has to, this sends
-/// an empty one before, as Microsoft's own PowerToys do.
+/// an empty one before, as Microsoft's own PowerToys do. An app that does not
+/// respond is not waited for.
 pub fn bring_to_front(window: HWND) -> bool {
     // SAFETY: window calls on a handle that the system gave (a stale one
     // fails harmlessly).
@@ -215,7 +263,7 @@ pub fn bring_to_front(window: HWND) -> bool {
         let root = GetAncestor(window, GA_ROOT);
         let top = if root.is_invalid() { window } else { root };
         if IsIconic(top).as_bool() {
-            let _ = ShowWindow(top, SW_RESTORE);
+            let _ = ShowWindowAsync(top, SW_RESTORE);
         }
         let _ = SetForegroundWindow(top);
         if GetForegroundWindow() == top {
