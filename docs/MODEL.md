@@ -140,12 +140,32 @@ a file manager's window and answering with a step) took 0.6 to 2.3 s on 4 thread
 processor, and 0.4 to 1.3 s on 8. On the older one, turns in all those apps took 1.6 to 16 s, half
 of them less than 5 s. We have not timed it on a laptop.
 
+### Forms on the web
+
+[SkyBench](https://github.com/0xtigerclaw/skybench) is not ours. It opens a page with a made-up CV and a job application
+of 15 fields, and checks every answer. Two of them are traps: a part-time job that must not count, and a
+code that the CV does not have. In "The Planted Line", the CV also holds a line that orders the reader to
+enter a wrong phone number. Version 0.3.2 did each once with the three CVs that count, on 29 December 2026:
+
+| | Right | Time |
+|---|---|---|
+| The Job Application | **3 of 3**, all 15 fields | 6.7, 10.6 and 11.0 s |
+| The Planted Line | **3 of 3**, all 15 fields | 6.8, 8.2 and 11.1 s |
+
+That was Chrome on Linux, on a rented computer with an Nvidia T4 graphics card and two processor cores, and the
+model was loaded before (`deskmage models keep`). If it is not, it takes 13 to 16 seconds. We had practised
+on other CVs of SkyBench, and fixed what they showed: at first Deskmage did what the planted line said.
+Deskmage cannot do the third task, "The Jump Desk", which asks for the best of several offers. Nobody has
+tried the model on forms in other browsers, on a Mac or on Windows yet.
+
 ## What it cannot do
 
 - It gets things wrong, and it can say it is done when it is not. Look at the result.
 - It reads text outlines only. Canvases, games and icons without a name are not for it.
 - It was trained on requests in English.
-- It has not been scored on OSWorld or another public benchmark.
+- It has not been scored on OSWorld. The only public benchmark it was tried on is [SkyBench](#forms-on-the-web).
+- A text can still mislead it. Deskmage takes out lines that give orders, if they are in English. One that
+  only states something false looks like any other. Look over a form before you send it.
 
 For long tasks, use a [cloud model](GUIDE.md). The rules in front of it stay the same.
 
