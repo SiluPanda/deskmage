@@ -371,17 +371,24 @@ fn ordinal(word: &str) -> Option<u32> {
     n.parse().ok().filter(|n| (1..=31).contains(n))
 }
 
-/// Of "3" and "three", 3. Of the "a" in "a week", 1.
-pub(super) fn number(word: &str) -> Option<usize> {
+/// Of "three" and "Three", 3.
+pub(crate) fn counted(word: &str) -> Option<usize> {
     const NUMBERS: [&str; 12] = [
         "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
         "twelve",
     ];
+    let word = word.trim();
+    let mut all = NUMBERS.iter();
+    all.position(|n| n.eq_ignore_ascii_case(word))
+        .map(|n| n + 1)
+}
+
+/// Of "3" and "three", 3. Of the "a" in "a week", 1.
+pub(super) fn number(word: &str) -> Option<usize> {
     if matches!(word, "a" | "an") {
         return Some(1);
     }
-    let spelled = NUMBERS.iter().position(|n| *n == word).map(|n| n + 1);
-    let n = spelled.or_else(|| word.parse().ok());
+    let n = counted(word).or_else(|| word.parse().ok());
     n.filter(|n| (1..=366).contains(n))
 }
 

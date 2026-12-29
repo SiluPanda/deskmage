@@ -695,6 +695,9 @@ impl Filling {
             } else {
                 self.ended = Some(button);
             }
+            if !missed {
+                self.find_emptied(&in_front(screen), true);
+            }
             let goes_on = missed || self.asks_for_another(elements, &in_front(screen));
             if !goes_on || self.ends >= PRESSES {
                 return Some(self.done());
@@ -808,8 +811,40 @@ impl Filling {
         !self.refuses
     }
 
+    /// A field that shows nothing, while others show what was written in them,
+    /// did not take it. Some apps never show it: then all are like that. What
+    /// was written last may still be on its way, unless the button was pressed
+    /// since. If that empties the others too, the page starts anew.
+    fn find_emptied(&mut self, fields: &[Field], pressed: bool) {
+        let mut empty = Vec::new();
+        let mut shown = 0;
+        for f in fields {
+            let is_text = matches!(f.takes, Takes::Text | Takes::Number | Takes::Year);
+            if is_text && self.about(&key(f)) == Some(&mut Known::Set) {
+                match f.holds {
+                    Some(_) => shown += 1,
+                    None => empty.push(f),
+                }
+            }
+        }
+        let is_last = |f: &Field| self.last.as_ref() == Some(&key(f));
+        match pressed {
+            // The others were looked at before.
+            true if empty.len() == 1 => empty.retain(|f| is_last(f)),
+            true => empty.clear(),
+            false => empty.retain(|f| !is_last(f)),
+        }
+        if shown == 0 {
+            return;
+        }
+        for f in empty {
+            self.learn(f, Known::Failed);
+        }
+    }
+
     /// All in view is seen to: what is below it, and then the end.
     fn further(&mut self, view: &TaskView, elements: &[Element], fields: &[Field]) -> Next {
+        self.find_emptied(fields, false);
         let last = fields.iter().flat_map(|f| f.at.iter().copied()).max();
         let ends = |words: &[&str]| {
             let after = elements.iter().skip(last.unwrap_or(0));

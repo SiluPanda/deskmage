@@ -2,7 +2,44 @@
 
 All notable changes to `deskmage` are documented in this file.
 
+## [0.3.3] — 2026-12-29
+
+### Added
+
+- **A number that the local model came to by itself is pointed out.** It writes a sum
+  where one is needed, and Deskmage works that out. Now and then it does the sum in its
+  head and gets it wrong. If a number has no source in the text, the end says "Worked
+  out by the model, so please check", and names the field.
+- **A form that the page does not take is not called done.** If the page sends the
+  cursor back to a field, as with words where a number goes, Deskmage asks for that
+  field once more. If that does not help either, it says which field it is. The same
+  goes for a field that stayed empty although something was written in it.
+
+### Changed
+
+- **More ways to ask for a form are understood,** such as "read the receipt, then fill
+  in the expense report".
+- **`deskmage models pull` gets the model ready for your graphics card.** The first
+  question on a new card can take a minute or more. That now happens once, right after
+  the download.
+- **A step that fails in the middle of a form no longer costs a new question** to the
+  model.
+
+### Fixed
+
+- **Dates in web forms were left blank on many pages in Chrome on Linux,** without a
+  word about it at the end. It depended on how the page was built.
+- **A date is copied from the text as it stands there, and Deskmage puts it in digits.**
+  Before, the model did, and sometimes wrote another date.
+- **In a group of check boxes, all that apply are ticked,** also after a step that
+  failed.
+- **A list or an amount is no longer left out because the text has it in another way,**
+  such as 1240 for "1,240 dollars". "Six" goes into a field for a number as 6.
+
 ## [0.3.2] — 2026-12-29
+
+This version was not published by itself. It is one of the two that were
+[measured on SkyBench](docs/MODEL.md#forms-on-the-web).
 
 ### Added
 

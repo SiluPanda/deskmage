@@ -167,7 +167,11 @@ fn asks_for_a_number(name: &str, hint: &str) -> bool {
     ];
     let words = format!(" {} ", label_key(name));
     let below = label_key(hint);
+    let units = [
+        "kg", "km", "kwh", "cm", "euros", "dollars", "pounds", "percent", "miles",
+    ];
     ASKS.iter().any(|a| words.contains(&format!(" {a} ")))
+        || units.iter().any(|u| words.contains(&format!(" in {u} ")))
         || below.starts_with("how many")
         || below.starts_with("how much")
 }
@@ -651,6 +655,16 @@ pub fn wanted(field: &Field, said: &str, text: &str, today: Option<&str>) -> Opt
         Takes::Number => worked_out(said),
         Takes::Text => {
             let said = one_line(said, usize::MAX);
+            // A field for a number looks like any other here, and it takes no
+            // "six". Nor does it take the sum that a model wrote for it.
+            let in_words = format!(" {} ", label_key(&field.name)).contains(" words ");
+            if let Some(n) = days::counted(&said).filter(|_| known(&said) && !in_words) {
+                return Some(n.to_string());
+            }
+            let sum = worked_out(&said).filter(|v| *v != said && !v.starts_with(['-', '0']));
+            if let Some(value) = sum.filter(|_| !known(&said) && has_all_numbers(text, &said)) {
+                return Some(value);
+            }
             // "penicillin and walnuts", for "to penicillin and to walnuts".
             let each = || {
                 let parts = said.split([',', ';']).flat_map(|p| p.split(" and "));

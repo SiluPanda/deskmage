@@ -858,6 +858,68 @@ fn a_number_that_only_the_model_knows_is_pointed_out() {
     }
 }
 
+/// Such a field drops what is no number, and says nothing. Neither does the
+/// page when it is saved. Then the user has to hear of it.
+#[test]
+fn a_field_that_stayed_empty_is_not_called_filled_in() {
+    let form = |values: [&str; 3]| {
+        let [name, guests, city] = values;
+        page(
+            "Table",
+            &format!(
+                r#"
+        static_text "Name"
+        text_field "Name" = "{name}"
+        static_text "Guests"
+        text_field "Guests" = "{guests}"
+        static_text "City"
+        text_field "City" = "{city}"
+        button "Save draft"
+        "#
+            ),
+        )
+    };
+    let request = "fill in this form: Dana, Portland, with Ann and Ben. Then press Save draft";
+    let press = ["press Save draft"];
+    for (then, pressed, done) in [
+        (
+            ["Dana", "Ann and Ben", "Portland"],
+            ["Dana", "Ann and Ben", "Portland"],
+            "",
+        ),
+        (["Dana", "", "Portland"], ["Dana", "", "Portland"], "Guests"),
+        // The last one can take a moment.
+        (
+            ["Dana", "Ann and Ben", ""],
+            ["Dana", "Ann and Ben", "Portland"],
+            "",
+        ),
+        (
+            ["Dana", "Ann and Ben", ""],
+            ["Dana", "Ann and Ben", ""],
+            "City",
+        ),
+        // An app that never shows it, and a page that starts anew.
+        (["", "", ""], ["", "", ""], ""),
+        (["Dana", "Ann and Ben", "Portland"], ["", "", ""], ""),
+        (["Dana", "Ann and Ben", "Portland"], ["Dana", "", ""], ""),
+    ] {
+        let mut play = Play::new(request);
+        play.question(&form(["", "", ""]));
+        play.answer("1: Dana\n2: Ann and Ben\n3: Portland\n", |_| None);
+        assert_eq!(play.steps(&form(then), None), press);
+        let want = match done {
+            "" => "Done: Filled in 3 fields.".to_string(),
+            name => format!("Done: Filled in 2 fields. Did not work: {name}."),
+        };
+        assert_eq!(
+            play.steps(&form(pressed), None),
+            [want],
+            "{then:?} {pressed:?}"
+        );
+    }
+}
+
 /// A tab that did not open is no text: the form itself would be read as one.
 #[test]
 fn a_text_that_did_not_open_is_not_read() {

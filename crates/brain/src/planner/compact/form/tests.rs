@@ -439,10 +439,40 @@ fn a_number_may_be_written_in_another_way() {
         assert_eq!(written(said), None, "{said}");
     }
     let number = |name: &str, hint: &str| asks_for_a_number(name, hint);
+    assert!(number("Used since the last reading in kWh", ""));
+    assert!(!number("Name in full", ""));
     assert!(number("Vegetarian meals", "How many"));
     assert!(number("Estimated cost in dollars", ""));
     assert!(!number(
         "Phone number",
         "Tell us how many times we may call"
     ));
+}
+
+/// On Linux a field for a number is a text field like any other. "six" and
+/// "48213 - 45107" are not for it.
+#[test]
+fn a_number_goes_in_as_digits() {
+    let text = "We'll be six, and two don't eat gluten. Now 48213 kWh, a year ago 45107. \
+                Twelve Oaks, open 9 - 5, from 2019, until 2021. Call 555 - 0125.";
+    let written = |name: &str, said: &str| {
+        let field = Field::new(0, name, Takes::Text);
+        wanted(&field, said, text, None)
+    };
+    for (said, want) in [
+        ("six", Some("6")),
+        ("Two", Some("2")),
+        // The text does not say that.
+        ("three", None),
+        ("48213 - 45107", Some("3106")),
+        ("48213 - 45000", None),
+        // These are no sums.
+        ("Twelve Oaks", Some("Twelve Oaks")),
+        ("9 - 5", Some("9 - 5")),
+        ("555 - 0125", Some("555 - 0125")),
+        ("2019 - 2021", None),
+    ] {
+        assert_eq!(written("Guests", said).as_deref(), want, "{said}");
+    }
+    assert_eq!(written("Guests in words", "six").as_deref(), Some("six"));
 }
