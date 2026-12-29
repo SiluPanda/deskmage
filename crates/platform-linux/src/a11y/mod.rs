@@ -123,6 +123,13 @@ const MAX_MENUS: usize = 8;
 /// How deep an element of a page is looked for the page.
 const PAGE_DEPTH: usize = 256;
 
+/// So many pages are asked for their address, for the one that is shown.
+const MAX_PAGES: usize = 8;
+
+/// So the paths begin of what WebKit has in a page. Its process for pages does
+/// not say what it is made with.
+const WEBKIT: &str = "/org/a11y/webkit/";
+
 /// Of how many elements it is kept.
 const MAX_KNOWN: usize = 256;
 
@@ -842,6 +849,10 @@ pub async fn children(conn: &Connection, obj: &ObjRef) -> PlatformResult<Vec<Obj
 
 /// The object's parent, if it has one.
 pub async fn parent(conn: &Connection, obj: &ObjRef) -> Option<ObjRef> {
+    ask_parent(conn, obj).await.ok().flatten()
+}
+
+async fn ask_parent(conn: &Connection, obj: &ObjRef) -> PlatformResult<Option<ObjRef>> {
     let v: OwnedVariant = call(
         conn,
         &obj.bus,
@@ -850,11 +861,10 @@ pub async fn parent(conn: &Connection, obj: &ObjRef) -> Option<ObjRef> {
         "Get",
         &(ACCESSIBLE, "Parent"),
     )
-    .await
-    .ok()?;
-    let (bus, path): (String, OwnedObjectPath) = v.try_into().ok()?;
-    let p = ObjRef::new(bus, path.as_str());
-    (!p.is_null()).then_some(p)
+    .await?;
+    let up: Option<(String, OwnedObjectPath)> = v.try_into().ok();
+    let up = up.map(|(bus, path)| ObjRef::new(bus, path.as_str()));
+    Ok(up.filter(|up| !up.is_null()))
 }
 
 /// One object of a walk, with its parent's index in the walk.
@@ -1973,21 +1983,64 @@ async fn opened_at(conn: &Connection, window: &ObjRef, at: Point, coords: u32) -
     window.clone()
 }
 
-/// The page that `obj` is in: the outermost one, for something in a frame of
-/// it. `None` for what is around a page, as the address bar is.
-async fn page_around(conn: &Connection, obj: &ObjRef) -> Option<ObjRef> {
-    let mut page = None;
+/// The pages that `obj` is in, the outermost first. There is none around the
+/// address bar, say. An error, if the app does not answer.
+async fn pages_around(conn: &Connection, obj: &ObjRef) -> PlatformResult<Vec<ObjRef>> {
+    let mut pages = Vec::new();
     let mut at = Some(obj.clone());
     for _ in 0..PAGE_DEPTH {
         let Some(it) = at else { break };
         let role = call::<_, u32>(conn, &it.bus, &it.path, ACCESSIBLE, "GetRole", &());
-        let (role, up) = tokio::join!(role, parent(conn, &it));
+        let (role, up) = match tokio::join!(role, ask_parent(conn, &it)) {
+            (Err(e), _) | (_, Err(e)) if is_late(&e) => return Err(e),
+            (role, up) => (role, up.ok().flatten()),
+        };
         at = up.filter(|up| up.path != ROOT_PATH);
         if role == Ok(role::DOCUMENT_WEB) {
-            page = Some(it);
+            pages.insert(0, it);
         }
     }
-    page
+    Ok(pages)
+}
+
+/// The first of `pages` that is on the web, or else the first that has an
+/// address, and that. An app made with Chromium may show a page of the web in
+/// one of its own.
+async fn shown_page<'a>(
+    conn: &Connection,
+    pages: impl IntoIterator<Item = &'a ObjRef>,
+) -> PlatformResult<Option<(ObjRef, String)>> {
+    let mut shown = None;
+    for page in pages {
+        let Some(url) = document_url(conn, page).await? else {
+            continue;
+        };
+        let on_the_web = ["http://", "https://"].iter().any(|s| url.starts_with(s));
+        if on_the_web {
+            return Ok(Some((page.clone(), url)));
+        }
+        shown = shown.or(Some((page.clone(), url)));
+    }
+    Ok(shown)
+}
+
+/// The pages in `walked`: only those in the window that is in front, if one
+/// says that it is. The outer ones come first.
+fn pages_in(walked: &[Walked]) -> impl Iterator<Item = &ObjRef> {
+    let window = |mut i: usize| {
+        while let Some(up) = walked[i].parent.filter(|up| *up != 0) {
+            i = up as usize;
+        }
+        i
+    };
+    let is_active = |w: &Walked| roles::is_window(w.info.role) && w.info.states.has(state::ACTIVE);
+    let front = walked.iter().position(is_active).map(window);
+    let page = move |(i, w): (usize, &'_ Walked)| {
+        let is_one = w.info.role == role::DOCUMENT_WEB && w.info.has(DOCUMENT);
+        is_one && front.is_none_or(|front| window(i) == front)
+    };
+    let pages = walked.iter().enumerate().filter(move |x| page(*x));
+    pages.map(|(_, w)| &w.obj)
 }
 
 /// `obj` and what it is in, up to its window, which comes last. Empty: no
@@ -3050,23 +3103,26 @@ impl Inner {
         true
     }
 
-    /// The address of the page that `obj` is in, as it is now.
-    async fn page_of(&self, conn: &Connection, obj: &ObjRef) -> Option<String> {
+    /// The address of the page that `obj` is in, as it is now. An error, if
+    /// the app does not say: that is no reason to take it for none, as in some
+    /// pages Return sends a message.
+    async fn page_of(&self, conn: &Connection, obj: &ObjRef) -> PlatformResult<Option<String>> {
         let known = lock(&self.pages).get(obj).cloned();
         if let Some(page) = known
-            && let Some(url) = document_url(conn, &page).await
+            && let Some(url) = document_url(conn, &page).await?
         {
-            return Some(url);
+            return Ok(Some(url));
         }
-        let page = page_around(conn, obj).await?;
-        {
-            let mut pages = lock(&self.pages);
-            if pages.len() > MAX_KNOWN {
-                pages.clear();
-            }
-            pages.insert(obj.clone(), page.clone());
+        let around = pages_around(conn, obj).await?;
+        let Some((page, url)) = shown_page(conn, &around).await? else {
+            return Ok(None);
+        };
+        let mut pages = lock(&self.pages);
+        if pages.len() > MAX_KNOWN {
+            pages.clear();
         }
-        document_url(conn, &page).await
+        pages.insert(obj.clone(), page);
+        Ok(Some(url))
     }
 
     /// `obj` as it is now. It can be acted on by the handle it comes with,
@@ -3113,8 +3169,8 @@ impl Inner {
             info.extents = self.put(own, now.or(then));
         }
         let mut app = self.context(conn, &obj.bus, None).await;
-        if a.browser() {
-            app.url = self.page_of(conn, obj).await;
+        if a.browser() || obj.path.starts_with(WEBKIT) {
+            app.url = self.told(&obj.bus, self.page_of(conn, obj).await)?;
         }
         lock(&self.handles).keep(obj, inside.map(Arc::new), off);
         Ok(live_element(obj, info, placed, app, parent_label))
@@ -3204,12 +3260,8 @@ impl Inner {
                 .map(|w| w.info.name.clone())
         });
         let mut app = self.context(&conn, &root.bus, title).await;
-        if let Some(doc) = walked
-            .iter()
-            .find(|w| w.info.role == role::DOCUMENT_WEB && w.info.has(DOCUMENT))
-        {
-            app.url = document_url(&conn, &doc.obj).await;
-        }
+        let shown = shown_page(&conn, pages_in(&walked).take(MAX_PAGES)).await;
+        app.url = shown.ok().flatten().map(|(_, url)| url);
         self.watch_app(&root.bus);
         let mut handles = lock(&self.handles);
         let elements = walked
@@ -3761,25 +3813,18 @@ fn route(router: &EventRouter, n: AxNotification, obj: &ObjRef, pid: Option<u32>
     );
 }
 
-/// A web document's address (Firefox calls it `DocURL`, Chromium `URI`).
-async fn document_url(conn: &Connection, doc: &ObjRef) -> Option<String> {
+/// A web document's address (Firefox calls it `DocURL`, the others `URI`). An
+/// error, if its app does not answer.
+async fn document_url(conn: &Connection, doc: &ObjRef) -> PlatformResult<Option<String>> {
     for key in ["DocURL", "URI"] {
-        let v: PlatformResult<String> = call(
-            conn,
-            &doc.bus,
-            &doc.path,
-            DOCUMENT,
-            "GetAttributeValue",
-            &(key,),
-        )
-        .await;
-        if let Ok(v) = v
-            && !v.is_empty()
-        {
-            return Some(v);
+        let (b, p) = (doc.bus.as_str(), doc.path.as_str());
+        match call::<_, String>(conn, b, p, DOCUMENT, "GetAttributeValue", &(key,)).await {
+            Ok(url) if !url.is_empty() => return Ok(Some(url)),
+            Err(e) if is_late(&e) => return Err(e),
+            _ => {}
         }
     }
-    None
+    Ok(None)
 }
 
 fn live_element(

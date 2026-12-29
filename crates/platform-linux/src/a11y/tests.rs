@@ -2592,6 +2592,13 @@ async fn what_is_in_a_page_says_which_one() {
     d.add(BROWSER, &p(9), &p(8), field.text("").state(state::FOCUSED));
     d.node(BROWSER, &p(4)).interfaces.push(DOCUMENT);
     address(d.node(BROWSER, &p(4)), "https://chat.example/dana");
+    // Another window is behind this one, and listed before it.
+    let behind = Node::new(role::FRAME, "Mail").at(0, 0, 1050, 880);
+    d.add(BROWSER, &p(30), ROOT_PATH, behind);
+    let mut mail = Node::new(role::DOCUMENT_WEB, "Mail").with(DOCUMENT);
+    address(&mut mail, "https://mail.example/");
+    d.add(BROWSER, &p(31), &p(30), mail.at(10, 153, 1030, 700));
+    d.node(BROWSER, ROOT_PATH).children.reverse();
     let desk = d.shared();
     let (ax, _server) = backend(&desk, None);
     let s = &ax.snapshot(&visible()).await.unwrap()[0];
@@ -2611,6 +2618,52 @@ async fn what_is_in_a_page_says_which_one() {
     let has_the_keys = ax.focused().await.unwrap().unwrap();
     assert_eq!(has_the_keys.label, "Your mail");
     assert_eq!(has_the_keys.app.url.as_deref(), Some(robin));
+}
+
+/// An app made with Chromium shows a page of the web in its own. And while a
+/// browser does not answer, nobody knows which page it is: that is no reason to
+/// take it for none.
+#[tokio::test]
+async fn a_page_in_an_app_counts_and_one_that_is_not_told_is_an_error() {
+    let mut d = Desktop::new();
+    browser(&mut d, 1.0, (0, 0), (1050, 880));
+    let address = |n: &mut Node, url: &str| n.attributes.insert("URI".into(), url.into());
+    d.node(BROWSER, &p(4)).interfaces.push(DOCUMENT);
+    address(d.node(BROWSER, &p(4)), "file:///opt/Chat/index.html");
+    let mut chat = Node::new(role::DOCUMENT_WEB, "Chat").with(DOCUMENT);
+    address(&mut chat, "https://web.whatsapp.com/");
+    d.add(BROWSER, &p(8), &p(4), chat.at(40, 500, 300, 200));
+    let field = Node::new(role::ENTRY, "Message").at(50, 510, 200, 24);
+    d.add(BROWSER, &p(9), &p(8), field.text(""));
+    let desk = d.shared();
+    let (ax, _server) = backend(&desk, None);
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let chat = Some("https://web.whatsapp.com/");
+    assert_eq!(s.app.url.as_deref(), chat);
+    let own = Some("file:///opt/Chat/index.html");
+    for (label, page) in [("Message", chat), ("Go", own), ("Reload", None)] {
+        let live = ax.read_live(find(s, label).handle).await.unwrap();
+        assert_eq!(live.app.url.as_deref(), page, "{label}");
+    }
+    for silent in [8, 4] {
+        // A look at another element, whose page is not known yet.
+        let (ax, _server) = backend(&desk, None);
+        let s = &ax.snapshot(&visible()).await.unwrap()[0];
+        let message = find(s, "Message").handle;
+        desk.lock().unwrap().node(BROWSER, &p(silent)).broken = true;
+        let live = ax.read_live(message).await;
+        assert!(
+            matches!(live, Err(PlatformError::Timeout(_))),
+            "{silent}: {live:?}"
+        );
+        desk.lock().unwrap().node(BROWSER, &p(silent)).broken = false;
+        // Nor is the page that it was in.
+        ax.read_live(message).await.unwrap();
+        desk.lock().unwrap().node(BROWSER, &p(8)).broken = true;
+        let live = ax.read_live(message).await;
+        assert!(matches!(live, Err(PlatformError::Timeout(_))), "{live:?}");
+        desk.lock().unwrap().node(BROWSER, &p(8)).broken = false;
+    }
 }
 
 /// Chromium counts in the units of apps, and in a page in pixels.
