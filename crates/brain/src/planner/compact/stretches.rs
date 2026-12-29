@@ -241,7 +241,7 @@ fn found(text: &str, headings: &[String], end: Month) -> Vec<Stretch> {
     let with_lines = |(k, mut s): (usize, Stretch)| {
         let row = rows.iter().position(|r| *r == k)?;
         let (above, below) = near[row];
-        let alone = !has_two(&lines[k]);
+        let alone = !has_two(lines[k]);
         let mut about: Vec<&str> = Vec::new();
         if alone {
             about.extend(&lines[k - above..k]);

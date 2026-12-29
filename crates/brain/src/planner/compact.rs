@@ -1458,6 +1458,11 @@ impl CompactPlanner {
         filling.as_mut()?.next(view)
     }
 
+    /// Whether the form that is being filled in still needs the model.
+    fn asks_later(&self) -> bool {
+        lock(&self.filling).as_ref().is_some_and(|f| !f.has_asked())
+    }
+
     /// Asks `questions` one after the other and makes steps of the answers,
     /// line by line.
     async fn fill_in(
@@ -1683,6 +1688,8 @@ impl Planner for CompactPlanner {
                 Some(Next::Say(steps)) => Some(steps),
                 None => None,
             };
+            // A form comes to a question, and so does an event after its time.
+            let mut asks_soon = filled.is_some() && self.asks_later();
             let wrong = self.misplaced(view).or_else(|| plain::undone(view));
             let screen = view.screen.as_deref();
             let small = screen.and_then(|s| event::close(&s.elements, &view.did));
@@ -1693,10 +1700,16 @@ impl Planner for CompactPlanner {
             if known.is_none() {
                 match self.timed(&mut view) {
                     Ok(set) => when = set,
-                    Err(steps) => known = Some(steps),
+                    Err(steps) => {
+                        known = Some(steps);
+                        asks_soon = true;
+                    }
                 }
             }
             if let Some(steps) = known {
+                if asks_soon {
+                    self.inner.warm();
+                }
                 return Ok(spawn_reply(
                     started,
                     http::Redact::default(),

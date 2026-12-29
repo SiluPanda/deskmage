@@ -11,7 +11,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use deskmage_brain::grounder::{HttpGrounder, HttpGrounderConfig, PromptStyle};
-use deskmage_brain::models::{ModelServer, PASSED_ENV, ServerError, ServerSpec};
+use deskmage_brain::models::{Keeper, ModelServer, PASSED_ENV, ServerError, ServerSpec, kept};
 use deskmage_brain::planner::local::LocalPlanner;
 use deskmage_brain::planner::{PlanOutcome, PlanRequest, Planner, PlannerError, TaskView};
 use deskmage_core::geometry::{NormPoint, Rect};
@@ -506,4 +506,50 @@ async fn a_local_model_that_does_not_load_says_why() {
         .unwrap_err()
         .to_string();
     assert!(e.contains("failed to open model file"), "{e}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_model_that_is_kept_loaded_is_not_loaded_again() {
+    let mut watch = Watch::new();
+    let dir = tempfile::tempdir().unwrap();
+    let spec = spec("plan", &watch);
+    let planner = || LocalPlanner::new("tiny", spec.clone()).with_kept_in(dir.path().into());
+    assert!(kept(&spec, dir.path()).is_none());
+    let start = || {
+        let (spec, dir) = (spec.clone(), dir.path().to_path_buf());
+        tokio::task::spawn_blocking(move || Keeper::start(&spec, &dir))
+    };
+    let keeper = start().await.unwrap().unwrap();
+    watch.arrived(1);
+    let e = start().await.unwrap().err().unwrap();
+    assert!(e.contains("another `deskmage models keep`"), "{e}");
+    // Two planners ask it, and end without ending it.
+    let first = answered(&planner(), "open the notes").await.unwrap();
+    let second = answered(&planner(), "close them").await.unwrap();
+    assert_eq!(first, second);
+    assert!(watch.arrivals.try_recv().is_err(), "nothing else started");
+    // Another model is not what is kept.
+    let mut other = spec.clone();
+    other.args.push("--other".into());
+    assert!(kept(&other, dir.path()).is_none());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for f in std::fs::read_dir(dir.path()).unwrap().flatten() {
+            let mode = f.metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{:?}", f.path());
+        }
+    }
+    // One whose server died: the planner loads its own.
+    let p = planner();
+    let e = answered(&p, "crash").await.unwrap_err();
+    assert!(matches!(e, PlannerError::Connect(_)), "{e}");
+    watch.arrived(1);
+    let third = answered(&p, "open the notes").await;
+    assert!(matches!(third, Err(PlannerError::Connect(_)) | Ok(_)));
+    drop((p, keeper));
+    // A note without its keeper is no use.
+    assert!(kept(&spec, dir.path()).is_none());
+    let fourth = answered(&planner(), "open the notes").await.unwrap();
+    assert_ne!(first, fourth);
 }

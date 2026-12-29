@@ -3,10 +3,12 @@
 //! and asked with the short prompt ([`super::compact`]).
 //!
 //! The model is loaded with the first question, or when one is expected
-//! ([`Planner::warm`]), so a task that a playbook does loads nothing, and
-//! unloaded once nothing has been asked for a while: an app that runs all
-//! day does not hold gigabytes all day.
+//! ([`Planner::warm`]), so a task that a playbook or a rule does loads
+//! nothing, and steps that need no model do not wait for it. It is unloaded
+//! once nothing has been asked for a while: an app that runs all day does
+//! not hold gigabytes all day.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -17,7 +19,7 @@ use super::compact::CompactPlanner;
 use super::compat::{CompatConfig, CompatPlanner};
 use super::log::{LoggedPlanner, PlanLog};
 use super::{PlanFuture, PlanReply, PlanRequest, Planner, PlannerError, TaskView};
-use crate::models::{ModelServer, ServerSpec};
+use crate::models::{ModelServer, ServerSpec, kept};
 
 pub const NAME: &str = "local";
 
@@ -32,10 +34,20 @@ pub const IDLE: Duration = Duration::from_secs(10 * 60);
 /// is stopped when this (and every clone, which shares it) is dropped.
 #[derive(Clone)]
 pub struct LocalPlanner {
-    model: Arc<str>,
+    model: Model,
+    /// What needs no model is done without one.
+    planner: Arc<CompactPlanner>,
+}
+
+/// The model by itself: it answers prompts.
+#[derive(Clone)]
+struct Model {
+    name: Arc<str>,
     spec: ServerSpec,
     idle: Duration,
     log: Option<Arc<PlanLog>>,
+    /// Where a note says if another process keeps the model loaded.
+    kept_in: Option<PathBuf>,
     slot: Slot,
 }
 
@@ -43,64 +55,88 @@ type Slot = Arc<Mutex<Option<Arc<Loaded>>>>;
 
 /// The model, loaded. Its server stops when the last user of this is done.
 struct Loaded {
-    planner: CompactPlanner,
+    planner: Arc<dyn Planner>,
     /// When it was last asked something.
     asked: watch::Sender<Instant>,
-    _server: std::sync::Mutex<ModelServer>,
+    /// `None`: another process keeps it.
+    _server: Option<std::sync::Mutex<ModelServer>>,
 }
 
 impl LocalPlanner {
     /// `model` (its name, for reports), run as `spec` says. Nothing is
     /// started yet.
     pub fn new(model: impl Into<Arc<str>>, spec: ServerSpec) -> Self {
-        LocalPlanner {
-            model: model.into(),
+        Self::of(Model {
+            name: model.into(),
             spec,
             idle: IDLE,
             log: None,
+            kept_in: None,
             slot: Slot::default(),
+        })
+    }
+
+    fn of(model: Model) -> Self {
+        LocalPlanner {
+            planner: Arc::new(CompactPlanner::new(Arc::new(model.clone()))),
+            model,
         }
     }
 
     /// Write down what the model is asked and answers.
-    pub fn with_log(mut self, log: Option<Arc<PlanLog>>) -> Self {
-        self.log = log;
-        self
+    pub fn with_log(self, log: Option<Arc<PlanLog>>) -> Self {
+        Self::of(Model { log, ..self.model })
+    }
+
+    /// Ask the model that another process keeps loaded, if a note in this
+    /// directory says so ([`kept`]). Only the user may write there.
+    pub fn with_kept_in(self, dir: PathBuf) -> Self {
+        Self::of(Model {
+            kept_in: Some(dir),
+            ..self.model
+        })
     }
 
     /// Unload the model this long after the last question.
-    pub fn with_idle(mut self, idle: Duration) -> Self {
-        self.idle = idle;
-        self
+    pub fn with_idle(self, idle: Duration) -> Self {
+        Self::of(Model { idle, ..self.model })
     }
+}
 
-    /// The model, loaded now if it is not.
-    async fn loaded(&self) -> Result<Arc<Loaded>, PlannerError> {
+impl Model {
+    /// The model, loaded now if it is not. `own`: by this process.
+    async fn loaded(&self, own: bool) -> Result<Arc<Loaded>, PlannerError> {
         let mut slot = self.slot.lock().await;
         if let Some(l) = &*slot {
             l.asked.send_replace(Instant::now());
             return Ok(l.clone());
         }
-        let spec = self.spec.clone();
-        let server = tokio::task::spawn_blocking(move || ModelServer::start(&spec))
-            .await
-            .map_err(|e| PlannerError::Connect(format!("the model server's start: {e}")))?
-            .map_err(|e| PlannerError::Connect(e.to_string()))?;
-        let key = Some(server.key().clone());
-        let mut cfg = CompatConfig::new(server.url(), &*self.model, key);
+        let dir = self.kept_in.as_deref().filter(|_| !own);
+        let (url, key, server) = match dir.and_then(|dir| kept(&self.spec, dir)) {
+            Some((url, key)) => (url, key, None),
+            None => {
+                let spec = self.spec.clone();
+                let server = tokio::task::spawn_blocking(move || ModelServer::start(&spec))
+                    .await
+                    .map_err(|e| PlannerError::Connect(format!("the model server's start: {e}")))?
+                    .map_err(|e| PlannerError::Connect(e.to_string()))?;
+                (server.url().into(), server.key().clone(), Some(server))
+            }
+        };
+        let mut cfg = CompatConfig::new(url, &*self.name, Some(key));
         cfg.think = Some(false);
         cfg.temperature = Some(0.0);
         cfg.grammars = true;
         cfg.add_on = self.spec.has_add_on();
-        let mut model: Arc<dyn Planner> = Arc::new(CompatPlanner::new(cfg)?);
+        let mut planner: Arc<dyn Planner> = Arc::new(CompatPlanner::new(cfg)?);
         if let Some(log) = &self.log {
-            model = Arc::new(LoggedPlanner::new(model, log.clone()));
+            planner = Arc::new(LoggedPlanner::new(planner, log.clone()));
         }
         let (asked, watched) = watch::channel(Instant::now());
         let loaded = Arc::new(Loaded {
-            planner: CompactPlanner::new(model),
+            planner,
             asked,
-            _server: std::sync::Mutex::new(server),
+            _server: server.map(std::sync::Mutex::new),
         });
         tokio::spawn(unload_when_idle(
             Arc::downgrade(&self.slot),
@@ -159,20 +195,45 @@ impl Planner for LocalPlanner {
     }
 
     fn model(&self) -> &str {
-        &self.model
+        &self.model.name
     }
 
-    /// The short prompt has no picture in it.
     fn sees(&self) -> bool {
-        false
+        self.planner.sees()
     }
 
     fn turns(&self) -> u32 {
-        super::compact::TURNS
+        self.planner.turns()
     }
 
     fn reads(&self, task: &TaskView) -> bool {
-        super::compact::reads(task)
+        self.planner.reads(task)
+    }
+
+    fn ready(&self) -> bool {
+        self.model.ready()
+    }
+
+    fn warm(&self) {
+        self.model.warm();
+    }
+
+    fn plan<'a>(&'a self, req: &'a PlanRequest) -> PlanFuture<'a> {
+        self.planner.plan(req)
+    }
+}
+
+impl Planner for Model {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    fn model(&self) -> &str {
+        &self.name
+    }
+
+    fn sees(&self) -> bool {
+        false
     }
 
     fn ready(&self) -> bool {
@@ -183,18 +244,18 @@ impl Planner for LocalPlanner {
     fn warm(&self) {
         let me = self.clone();
         // If it cannot load, the question that needs it says why.
-        tokio::spawn(async move { me.loaded().await.map(drop) });
+        tokio::spawn(async move { me.loaded(false).await.map(drop) });
     }
 
     fn plan<'a>(&'a self, req: &'a PlanRequest) -> PlanFuture<'a> {
         Box::pin(async move {
-            let mut loaded = self.loaded().await?;
+            let mut loaded = self.loaded(false).await?;
             let reply = match loaded.planner.plan(req).await {
                 // Its server is gone: it crashed, or something stopped it.
                 // Once more, from a fresh start.
                 Err(PlannerError::Connect(_)) => {
                     self.forget(&loaded).await;
-                    loaded = self.loaded().await?;
+                    loaded = self.loaded(true).await?;
                     loaded.planner.plan(req).await?
                 }
                 r => r?,

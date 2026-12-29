@@ -21,7 +21,7 @@ use deskmage_brain::models::runtime::{self, Build};
 use deskmage_brain::models::store::{
     FileState, ModelStore, Progress, PullReport, StoreError, bytes,
 };
-use deskmage_brain::models::{ModelServer, ServerSpec, find_program};
+use deskmage_brain::models::{Keeper, ModelServer, ServerSpec, find_program};
 use deskmage_brain::planner::local::{CONTEXT, LocalPlanner};
 use deskmage_core::ground::Grounder;
 use serde::Serialize;
@@ -543,6 +543,11 @@ pub fn open_local(
     id: Option<&str>,
     program: Option<&PathBuf>,
 ) -> Result<LocalPlanner, String> {
+    local_planner(store, planning(store, id)?, program)
+}
+
+/// The planning model called `id`, or without one the one that is installed.
+fn planning(store: &ModelStore, id: Option<&str>) -> Result<&'static CatalogModel, String> {
     let m = match id {
         Some(id) => model(id)?,
         None => installed_planner(store)
@@ -558,7 +563,7 @@ pub fn open_local(
             plans.join(", ")
         ));
     }
-    local_planner(store, m, program)
+    Ok(m)
 }
 
 /// The local planner with `m`, a planning model whose files are in
@@ -568,6 +573,20 @@ pub fn local_planner(
     m: &CatalogModel,
     program: Option<&PathBuf>,
 ) -> Result<LocalPlanner, String> {
+    let planner = LocalPlanner::new(m.id, planner_spec(store, m, program)?);
+    Ok(match kept_dir() {
+        Ok(dir) => planner.with_kept_in(dir),
+        // It loads the model itself.
+        Err(_) => planner,
+    })
+}
+
+/// How `m`, a planning model whose files are in `store`, is run.
+fn planner_spec(
+    store: &ModelStore,
+    m: &CatalogModel,
+    program: Option<&PathBuf>,
+) -> Result<ServerSpec, String> {
     let paths = store.ready(m).map_err(|e| e.to_string())?;
     let weights = path_of(m, &paths, FileRole::Model)?;
     let program = llama_server(store, m, program)?;
@@ -575,7 +594,43 @@ pub fn local_planner(
     if m.file(FileRole::Adapter).is_some() {
         spec = spec.with_adapter(&path_of(m, &paths, FileRole::Adapter)?);
     }
-    Ok(LocalPlanner::new(m.id, spec))
+    Ok(spec)
+}
+
+/// Loads a planning model (blocking) and keeps it loaded for the other
+/// commands, until what this returns is dropped.
+pub fn keep(
+    store: &ModelStore,
+    id: Option<&str>,
+    program: Option<&PathBuf>,
+) -> Result<(&'static CatalogModel, Keeper), String> {
+    let m = planning(store, id)?;
+    let spec = planner_spec(store, m, program)?;
+    let keeper = Keeper::start(&spec, &kept_dir()?)?;
+    Ok((m, keeper))
+}
+
+/// The directory that says where a model is kept loaded: the daemon's, which
+/// only this user can open.
+#[cfg(unix)]
+fn kept_dir() -> Result<PathBuf, String> {
+    use crate::daemon;
+    let socket = daemon::default_socket_path();
+    let dir = socket.parent().ok_or("no directory for this user")?;
+    daemon::own_uid()
+        .and_then(|me| daemon::prepare_dir(dir, me))
+        .map_err(|e| e.to_string())?;
+    Ok(dir.into())
+}
+
+/// The directory that says where a model is kept loaded: in the user's own
+/// profile.
+#[cfg(windows)]
+fn kept_dir() -> Result<PathBuf, String> {
+    let home = std::env::var_os("LOCALAPPDATA").ok_or("%LOCALAPPDATA% is not set")?;
+    let dir = PathBuf::from(home).join("deskmage");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    Ok(dir)
 }
 
 /// Where a session's grounding model comes from.

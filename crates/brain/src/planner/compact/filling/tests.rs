@@ -505,4 +505,76 @@ fn an_entry_that_the_answer_names_needs_no_question() {
     ] {
         assert_eq!(of(none), None, "{none}");
     }
+    let choices = ["Applicable", "Sure"].map(str::to_string);
+    for none in ["Not applicable", "not sure"] {
+        assert_eq!(meant(none, &choices), None, "{none}");
+    }
+}
+
+/// Counts how often it is told that a question comes soon.
+#[derive(Default)]
+struct Sleeper(std::sync::atomic::AtomicUsize);
+
+impl Planner for Sleeper {
+    fn name(&self) -> &'static str {
+        "sleeper"
+    }
+    fn model(&self) -> &str {
+        "sleeper"
+    }
+    fn warm(&self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn plan<'a>(&'a self, _: &'a PlanRequest) -> crate::planner::PlanFuture<'a> {
+        unreachable!("nothing is to be asked yet")
+    }
+}
+
+/// The way to the form needs no model, and the model gets ready meanwhile.
+#[tokio::test]
+async fn the_model_loads_while_the_form_is_opened() {
+    let cv = page(
+        "Desk",
+        "tab \"CV\" !\ntab \"Application\"\nstatic_text \"Dana\"",
+    );
+    let model = Arc::new(Sleeper::default());
+    let planner = CompactPlanner::new(model.clone());
+    let task = TaskView {
+        request: "read the CV, then fill in the application".into(),
+        screen: Some(cv),
+        ..TaskView::default()
+    };
+    let req = PlanRequest {
+        system: String::new(),
+        turns: Vec::new(),
+        max_tokens: 100,
+        task: Some(task),
+        grammar: None,
+    };
+    let out = planner.plan(&req).await.unwrap().finish().await.unwrap();
+    let said = out.reply.text;
+    assert!(
+        said.contains("press") && said.contains("Application"),
+        "{said}"
+    );
+    assert_eq!(model.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// A step that failed because the page was still loading changes nothing: what
+/// is there now is read.
+#[test]
+fn a_page_that_came_late_is_read() {
+    let press = || {
+        let target = deskmage_core::action::Target::default();
+        Box::new(Action::Press { target })
+    };
+    let did = |failed| Did::Step {
+        action: press(),
+        failed,
+        idle: false,
+    };
+    let late = StepError::Busy;
+    assert!(is_untouched(&[]));
+    assert!(is_untouched(&[did(Some(late.clone()))]));
+    assert!(!is_untouched(&[did(Some(late)), did(None)]));
 }

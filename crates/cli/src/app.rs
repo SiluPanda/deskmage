@@ -13,6 +13,7 @@ use crate::{check, decider, demo, doctor, inspect, models, parse_mode, playbook,
 use clap::{Parser, Subcommand};
 use deskmage_bench::rig::{Rig, RigExtras};
 use deskmage_bench::sim::SimConfig;
+use deskmage_brain::models::store::ModelStore;
 use deskmage_brain::planner::log::PlanLog;
 use deskmage_brain::task::TaskStop;
 use deskmage_core::decide::DecisionGate;
@@ -464,6 +465,16 @@ enum ModelsCmd {
     },
     /// Read installed models again and check them against their hashes.
     Verify { model: Option<String> },
+    /// Keep the planning model loaded until you press Ctrl-C: `deskmage task`
+    /// then starts without loading it each time.
+    Keep {
+        /// Default: the one that is installed.
+        model: Option<String>,
+        /// The llama-server to run it with (default: deskmage's own, or the
+        /// one on the PATH).
+        #[arg(long, value_name = "PROGRAM")]
+        llama_server: Option<PathBuf>,
+    },
     /// Delete a model's files.
     Remove { model: String },
     /// Print the folder models are kept in ($DESKMAGE_MODELS overrides it).
@@ -781,6 +792,22 @@ fn interrupted() -> impl std::future::Future<Output = ()> + Send + 'static {
     crate::signals::interrupted()
 }
 
+/// `deskmage models keep`: until Ctrl-C.
+fn keep_model(
+    store: &ModelStore,
+    id: Option<&str>,
+    program: Option<&PathBuf>,
+) -> Result<String, String> {
+    eprintln!("deskmage: loading the model …");
+    let (m, _keeper) = models::keep(store, id, program)?;
+    eprintln!("deskmage: {} is loaded. Ctrl-C lets go of it.", m.id);
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .map_err(|e| e.to_string())?
+        .block_on(interrupted());
+    Ok(String::new())
+}
+
 /// The program, from its arguments to its exit code.
 pub fn main() -> ExitCode {
     // Before anything is started: no signal ends the process with a model
@@ -1005,6 +1032,10 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
                     models::pull(&models::mirrored(store)?, model.as_deref(), yes)
                 }
                 ModelsCmd::Verify { model } => models::verify(&store, model.as_deref()),
+                ModelsCmd::Keep {
+                    model,
+                    llama_server,
+                } => keep_model(&store, model.as_deref(), llama_server.as_ref()),
                 ModelsCmd::Remove { model } => models::remove(&store, &model),
                 ModelsCmd::Dir => Ok(format!("{}\n", store.dir().display())),
             }?;

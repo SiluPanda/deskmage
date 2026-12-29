@@ -185,18 +185,25 @@ impl Wish {
     }
 }
 
-/// The only one of `choices` that is named in `said`.
+/// Whether nothing was done yet that worked. A page that was still loading at
+/// the first look is seen at the next.
+fn is_untouched(did: &[Did]) -> bool {
+    did.iter()
+        .all(|d| matches!(d, Did::Step { failed, .. } if failed.is_some()))
+}
+
+/// The one of `choices` that `said` begins with, if it names no other. ("Not
+/// applicable" does not mean "Applicable".)
 fn meant<'a>(said: &str, choices: &'a [String]) -> Option<&'a str> {
     let said = format!(" {} ", label_key(said));
-    let is_in = |c: &&String| {
+    let at = |c: &String| {
         let key = label_key(c);
-        !key.is_empty() && said.contains(&format!(" {key} "))
+        let at = said.find(&format!(" {key} "));
+        at.filter(|_| !key.is_empty())
     };
-    let mut named = choices.iter().filter(is_in);
-    named
-        .next()
-        .filter(|_| named.next().is_none())
-        .map(|c| &**c)
+    let mut named = choices.iter().filter_map(|c| Some((at(c)?, c)));
+    let (at, only) = named.next().filter(|_| named.next().is_none())?;
+    (at == 0).then_some(&**only)
 }
 
 /// The names of the same thing.
@@ -337,13 +344,18 @@ impl Filling {
         })
     }
 
+    /// Whether anything is known of the form's fields: the model was asked.
+    pub fn has_asked(&self) -> bool {
+        !self.known.is_empty()
+    }
+
     /// Whether all of the text in front is of use now: it can be what goes in
     /// the form.
     pub fn reads(view: &TaskView) -> bool {
         let source = Wish::read(&view.request).and_then(|w| w.source);
         let Some(source) = source else { return false };
         match view.did.last() {
-            None => true,
+            _ if is_untouched(&view.did) => true,
             Some(Did::Step { action, .. }) => match &**action {
                 Action::Press { target } => target.label.as_deref().is_some_and(|l| {
                     let key = format!(" {} ", label_key(l));
@@ -511,7 +523,7 @@ impl Filling {
         let screen = view.screen.as_deref()?;
         let elements = &screen.elements;
         self.look_back(&view.did);
-        if std::mem::take(&mut self.opened) || view.did.is_empty() {
+        if std::mem::take(&mut self.opened) || is_untouched(&view.did) {
             self.read(view);
         }
         let fields = in_front(screen);
