@@ -62,7 +62,7 @@ use crate::menus::{MenuLook, in_closed_menu};
 use crate::platform::{
     ElementOp, Holder, KeyDest, LiveElement, ObserveScope, OcrText, OverlayCommand, PillMode,
     PlatformAccessibility, PlatformAudio, PlatformCapture, PlatformError, PlatformInput,
-    PlatformOverlay, PlatformResult, ReviewCard, SliderRange, StreamHandle, TooltipHere,
+    PlatformOverlay, PlatformResult, ReviewCard, SliderRange, StreamHandle, Taken, TooltipHere,
 };
 use crate::privacy::{MaskedFrame, SecureFieldMask};
 use crate::shadow::ShadowTools;
@@ -4466,12 +4466,19 @@ impl Engine {
         if value.trim().is_empty() || !t.live.as_ref().filter(field).is_some_and(empty) {
             return false;
         }
+        let taken = match (t.backend_handle(), self.backend(t.source)) {
+            (Some(handle), Some(b)) => b.taken(handle).await.unwrap_or_default(),
+            _ => Taken::Heard,
+        };
         // Not before it has the text, which takes a browser a moment.
-        let shows = |l: &LiveElement| !empty(l);
-        let now = self.read_until(run, t, controls::SHOWS_WITHIN, shows).await;
-        // (Outside of a page, some fields never tell what is in them.)
-        now.is_some_and(|l| empty(&l) && l.app.url.is_some())
-            || self.lacks(t, &ElementOp::SetValue(String::new())).await
+        if taken != Taken::Heard {
+            let shows = |l: &LiveElement| !empty(l);
+            let now = self.read_until(run, t, controls::SHOWS_WITHIN, shows).await;
+            if taken == Taken::MayBeUndone && now.as_ref().is_some_and(empty) {
+                return true;
+            }
+        }
+        self.lacks(t, &ElementOp::SetValue(String::new())).await
     }
 
     /// Keys are to type `text`: is there one for each letter? One that is

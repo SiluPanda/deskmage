@@ -494,10 +494,13 @@ fn written(value: &str) -> Option<Vec<(Part, u32)>> {
     Some(all)
 }
 
-/// May `value` be meant for a date or a time, however it is written?
+/// May `value` be meant for a date or a time, however it is written? The number
+/// of a telephone is none.
 fn may_be_a_date(value: &str) -> bool {
     let numbers = value.split(|c: char| !c.is_ascii_digit());
-    value.len() <= 40 && numbers.filter(|n| !n.is_empty()).count() >= 2
+    let mut numbers = numbers.map(str::len).filter(|long| *long > 0);
+    let many = numbers.clone().count();
+    value.len() <= 40 && many >= 2 && numbers.all(|long| matches!(long, 1 | 2 | 4))
 }
 
 /// How a value for a box with these parts is written.
@@ -758,7 +761,13 @@ impl Engine {
                 if !is_part && !is_whole {
                     return Ok(Set::AsUsual);
                 }
-                let (parts, only) = self.parts_of(t).await.map_err(fail)?;
+                let (parts, only) = match self.parts_of(t).await {
+                    // It is hardly a date, and nobody can tell now.
+                    Err(_) if !is_part && live.role == Role::TextField => {
+                        return Ok(Set::AsUsual);
+                    }
+                    all => all.map_err(fail)?,
+                };
                 let kinds: Vec<Part> = parts.iter().map(|(p, _)| *p).collect();
                 let halves = kinds.contains(&Part::Half);
                 let typed = match only {

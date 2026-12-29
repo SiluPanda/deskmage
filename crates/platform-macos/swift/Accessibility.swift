@@ -1410,6 +1410,21 @@ public func od_ax_takes_value(_ handle: UInt64, _ lines: Int32) -> Int32 {
     return isUnheard(entry.element, pid: entry.pid, lines: lines != 0) ? 0 : 1
 }
 
+/// What may have come of a text that `handle` took while it was empty: 1 if it
+/// may show that and its page not know, 2 if it may also have put back what it
+/// did not do itself. So do editors in Chromium; one of a single line is rare,
+/// and a box of the browser's own with one line may be empty because its page
+/// has taken the text.
+@_cdecl("od_ax_taken")
+public func od_ax_taken(_ handle: UInt64) -> Int32 {
+    guard let entry = lookup(handle), isChromium(entry.pid) else { return 0 }
+    switch asString(copyAttr(entry.element, "AXRole")) {
+    case "AXTextArea": return 2
+    case "AXTextField": return 1
+    default: return 0
+    }
+}
+
 /// Is `handle` a text box of the browser's own? An editor that a page made has
 /// its text in elements that it draws by itself. 0 also if nobody can tell: of
 /// an empty one, or in WebKit.

@@ -29,7 +29,7 @@ use deskmage_core::events::{AxNotification, EventRouter};
 use deskmage_core::geometry::{Point, Rect};
 use deskmage_core::platform::{
     ElementOp, Holder, LiveElement, ObserveScope, PlatformAccessibility, PlatformError,
-    PlatformFuture, PlatformResult, SliderRange, StreamHandle,
+    PlatformFuture, PlatformResult, SliderRange, StreamHandle, Taken,
 };
 use deskmage_core::privacy::is_password_manager;
 use deskmage_core::runner::are_a_date;
@@ -1903,6 +1903,17 @@ impl PlatformAccessibility for WinAccessibility {
             }
             _ => Box::pin(async { Ok(true) }),
         }
+    }
+
+    fn taken(&self, handle: NativeHandle) -> PlatformFuture<'_, Taken> {
+        self.worker.call(move |u| {
+            let el = u.element(handle)?;
+            let (kind, framework) = toolkit(&el);
+            // SAFETY: a getter on a live element; the BSTR owns its text.
+            let aria = unsafe { el.CurrentAriaProperties() };
+            let aria = aria.map_or(String::new(), |a| text(&a));
+            Ok(uia::taken(kind, &framework, &aria))
+        })
     }
 
     fn draws_at_once(&self, handle: NativeHandle) -> PlatformFuture<'_, bool> {

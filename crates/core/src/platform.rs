@@ -272,6 +272,21 @@ pub struct SliderRange {
     pub at: Option<f64>,
 }
 
+/// What may have come of a text that an empty field took through
+/// accessibility.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Taken {
+    /// Its page has heard of it, or there is none.
+    #[default]
+    Heard,
+    /// It shows the text, and its page knows nothing of it, if it is an
+    /// editor. That can be told once there is a text in it.
+    MayBeUnheard,
+    /// Or it has put back what it did not do itself, as some editors do. (A
+    /// box of one line that is empty again has given the text to its page.)
+    MayBeUndone,
+}
+
 /// Semantic tree backend: OS accessibility, browser CDP, or the simulator.
 pub trait PlatformAccessibility: Send + Sync {
     /// Human-readable backend name ("macos-ax", "cdp", "sim").
@@ -296,6 +311,12 @@ pub trait PlatformAccessibility: Send + Sync {
     /// How far a slider goes, and where it stands. `None`: it does not tell.
     fn range(&self, _handle: NativeHandle) -> PlatformFuture<'_, Option<SliderRange>> {
         Box::pin(async { Ok(None) })
+    }
+
+    /// What may have come of a text that this field took through
+    /// [`ElementOp::SetValue`] while it was empty.
+    fn taken(&self, _handle: NativeHandle) -> PlatformFuture<'_, Taken> {
+        Box::pin(async { Ok(Taken::Heard) })
     }
 
     /// Does this text field in a page show at once what a key does to it, as

@@ -20,7 +20,7 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 
-use deskmage_core::platform::SliderRange;
+use deskmage_core::platform::{SliderRange, Taken};
 
 use zeroize::Zeroize;
 
@@ -61,6 +61,7 @@ unsafe extern "C" {
     fn od_ax_perform(handle: u64, op: i32, text: *const c_char, dx: i32, dy: i32) -> i32;
     fn od_ax_inserts(handle: u64) -> i32;
     fn od_ax_takes_value(handle: u64, lines: i32) -> i32;
+    fn od_ax_taken(handle: u64) -> i32;
     fn od_ax_draws_at_once(handle: u64) -> i32;
     fn od_ax_range(handle: u64, out: *mut f64) -> i32;
     fn od_ax_open_app(name: *const c_char, len: *mut isize) -> *mut u8;
@@ -378,6 +379,16 @@ pub(crate) fn ax_inserts(handle: u64) -> bool {
 pub(crate) fn ax_takes_value(handle: u64, lines: bool) -> bool {
     // SAFETY: Takes plain numbers; for an unknown handle it is a yes.
     unsafe { od_ax_takes_value(handle, lines.into()) == 1 }
+}
+
+/// What may have come of a text that an empty field took.
+pub(crate) fn ax_taken(handle: u64) -> Taken {
+    // SAFETY: Takes a plain number; for an unknown handle it is 0.
+    match unsafe { od_ax_taken(handle) } {
+        1 => Taken::MayBeUnheard,
+        2 => Taken::MayBeUndone,
+        _ => Taken::Heard,
+    }
 }
 
 /// Whether a text field in a page shows at once what a key does to it.

@@ -78,6 +78,12 @@ struct Ways {
     tears: bool,
     /// It is a text box of the browser's own.
     plain: bool,
+    /// The page adds what the box for a name gets to a list, and empties it.
+    adds: bool,
+    /// Or it never tells what is in it, as some do outside of a page.
+    silent: bool,
+    /// After so many looks nobody gets to see all that is there.
+    unseen: Option<usize>,
     /// How long it takes to learn that all is selected. What is to be deleted
     /// before that stays, and the next words go in front of it.
     learns: Duration,
@@ -164,6 +170,9 @@ const MAC: Ways = Ways {
     draws: Duration::ZERO,
     tears: false,
     plain: false,
+    adds: false,
+    silent: false,
+    unseen: None,
     learns: Duration::ZERO,
     loses: (0, 0),
     devtools: false,
@@ -271,6 +280,7 @@ struct State {
     /// What the page has heard of them.
     date: String,
     name: String,
+    added: Vec<String>,
     hours: String,
     volume: f64,
     /// What the editor shows, whether all of it is selected, and what its page
@@ -357,6 +367,7 @@ impl Page {
                 parts: Default::default(),
                 date: String::new(),
                 name: String::new(),
+                added: Vec::new(),
                 hours: String::new(),
                 volume: 50.0,
                 body: Default::default(),
@@ -486,7 +497,8 @@ impl Page {
             };
             is.push((id, part.clone(), name, Some(shows.into()), Some(5)));
         }
-        is.push((NAME, Role::TextField, "Name", Some(s.name.clone()), Some(0)));
+        let name = (!self.its.silent).then(|| s.name.clone());
+        is.push((NAME, Role::TextField, "Name", name, Some(0)));
         is.push((HOURS, part, "Hours a week", Some(s.hours.clone()), Some(0)));
         let volume = Some(match self.its.in_words {
             true => format!("{} of 100", s.volume),
@@ -647,7 +659,10 @@ impl PlatformAccessibility for Page {
         "page"
     }
     fn snapshot<'a>(&'a self, scope: &'a ObserveScope) -> PlatformFuture<'a, Vec<RawSnapshot>> {
-        self.looks.fetch_add(1, Ordering::SeqCst);
+        let looks = self.looks.fetch_add(1, Ordering::SeqCst);
+        if self.its.unseen.is_some_and(|most| looks >= most) {
+            return Box::pin(async { Err(PlatformError::Backend("no answer".into())) });
+        }
         let page = match self.is_behind() && scope.pid.is_none() {
             true => self.others(),
             false => RawSnapshot {
@@ -698,6 +713,12 @@ impl PlatformAccessibility for Page {
                     })?;
                     self.state.lock().unwrap().country = entry.into();
                 }
+                ElementOp::SetValue(v) if h.0 == NAME && self.its.adds => {
+                    self.state.lock().unwrap().added.push(v);
+                }
+                ElementOp::SetValue(v) if h.0 == NAME && self.its.silent => {
+                    self.state.lock().unwrap().name = v;
+                }
                 ElementOp::SetValue(v) => match self.its.set {
                     Told::Lie => {}
                     Told::Text if h.0 == VOLUME => {
@@ -739,6 +760,16 @@ impl PlatformAccessibility for Page {
         let has = is_list && !(self.its.late && s.asked == 1);
         let entry = has.then(|| entry_by(value)).flatten();
         Box::pin(async move { Ok(entry.map(String::from)) })
+    }
+    fn taken(&self, h: NativeHandle) -> PlatformFuture<'_, Taken> {
+        let chromium = !self.its.safari && !self.its.one_line && !self.its.silent;
+        Box::pin(async move {
+            Ok(match h.0 {
+                BODY if chromium => Taken::MayBeUndone,
+                NAME if chromium => Taken::MayBeUnheard,
+                _ => Taken::Heard,
+            })
+        })
     }
     fn draws_at_once(&self, h: NativeHandle) -> PlatformFuture<'_, bool> {
         Box::pin(async move { Ok(self.its.plain && h.0 == BODY) })
@@ -1553,6 +1584,72 @@ async fn an_editor_gets_its_text_by_keys() {
     }
 }
 
+/// A box for what is to be added has the text, and is empty again. If that was
+/// typed once more, it would be added twice.
+#[tokio::test(start_paused = true)]
+async fn a_box_that_is_empty_again_gets_its_text_once() {
+    use ExecMode::{Auto, Background, Drive};
+    for (its, mode) in [(MAC, Auto), (WINDOWS, Auto), (WINDOWS, Drive)]
+        .into_iter()
+        .chain([(LINUX, Auto), (MAC, Background)])
+    {
+        let (page, e) = Page::new(Ways {
+            adds: true,
+            chat: true,
+            ..its
+        });
+        let done = set(&e, mode, "Name", "Milk").await;
+        assert_eq!(done, BatchStatus::Completed, "{mode:?}");
+        assert_eq!(page.state.lock().unwrap().added, ["Milk"], "{mode:?}");
+        assert!(page.input.posted().is_empty(), "{mode:?}");
+    }
+}
+
+/// Outside of a page some fields never tell what is in them. Nobody waits for
+/// that.
+#[tokio::test(start_paused = true)]
+async fn a_field_that_never_tells_costs_no_time() {
+    let (page, e) = Page::new(Ways {
+        silent: true,
+        ..MAC
+    });
+    let began = Instant::now();
+    let done = set(&e, ExecMode::Auto, "Name", "Dana").await;
+    assert_eq!(done, BatchStatus::Completed);
+    assert_eq!(page.state.lock().unwrap().name, "Dana");
+    let took = began.elapsed().as_millis();
+    assert!(took < 100, "{took} ms");
+}
+
+/// An address may be a date, for all that its digits say. Its field is none,
+/// whether or not somebody gets to look at all that is around it. A phone number
+/// needs no such look.
+#[tokio::test(start_paused = true)]
+async fn what_is_hardly_a_date_is_written_as_it_is() {
+    let ways = |unseen| Ways {
+        silent: true,
+        unseen,
+        ..MAC
+    };
+    let mut looks = Vec::new();
+    for value in ["Dana", "12 Main St, Apt 4", "(555) 123-4567"] {
+        let (page, e) = Page::new(ways(None));
+        let done = set(&e, ExecMode::Auto, "Name", value).await;
+        assert_eq!(done, BatchStatus::Completed, "{value}");
+        looks.push(page.looks.load(Ordering::SeqCst));
+    }
+    let [few, more, phone] = looks[..] else {
+        panic!("{looks:?}")
+    };
+    assert_eq!((more, phone), (few + 1, few));
+
+    let (page, e) = Page::new(ways(Some(few)));
+    let done = set(&e, ExecMode::Auto, "Name", "12 Main St, Apt 4").await;
+    assert_eq!(done, BatchStatus::Completed);
+    assert_eq!(page.looks.load(Ordering::SeqCst), more);
+    assert_eq!(page.state.lock().unwrap().name, "12 Main St, Apt 4");
+}
+
 /// Whoever presses two keys is slower than a page that has to learn of the
 /// first. Deskmage is not.
 #[tokio::test(start_paused = true)]
@@ -2114,4 +2211,6 @@ fn dates_and_times_are_taken_apart() {
     }
     assert!(may_be_a_date("04/21/2027") && may_be_a_date("April 21, 2027"));
     assert!(!may_be_a_date("Dana") && !may_be_a_date("2027"));
+    assert!(may_be_a_date("2027-W03") && may_be_a_date("2:30 PM"));
+    assert!(!may_be_a_date("+1 (555) 123-4567") && !may_be_a_date("94107-1234"));
 }

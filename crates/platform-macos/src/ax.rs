@@ -18,7 +18,7 @@ use deskmage_core::geometry::{Point, Rect};
 use deskmage_core::menus::{MenuBar, add_commands};
 use deskmage_core::platform::{
     ElementOp, Holder, LiveElement, ObserveScope, PlatformAccessibility, PlatformError,
-    PlatformFuture, PlatformResult, SliderRange, StreamHandle, date_command,
+    PlatformFuture, PlatformResult, SliderRange, StreamHandle, Taken, date_command,
 };
 use deskmage_core::snapshot::{
     AppContext, ElementSource, NativeHandle, RawElement, RawSnapshot, Role,
@@ -448,6 +448,10 @@ impl PlatformAccessibility for MacAccessibility {
             }
             _ => Box::pin(async { Ok(true) }),
         }
+    }
+
+    fn taken(&self, handle: NativeHandle) -> PlatformFuture<'_, Taken> {
+        Box::pin(blocking(move || Ok(ffi::ax_taken(handle.0))))
     }
 
     fn draws_at_once(&self, handle: NativeHandle) -> PlatformFuture<'_, bool> {

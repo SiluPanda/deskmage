@@ -9,7 +9,7 @@
 
 use deskmage_core::events::AxNotification;
 use deskmage_core::geometry::Rect;
-use deskmage_core::platform::PlatformError;
+use deskmage_core::platform::{PlatformError, Taken};
 use deskmage_core::snapshot::{Role, shorten_value};
 
 /// Control type ids (`UIA_*ControlTypeId`).
@@ -239,6 +239,18 @@ pub fn holds(
             (Holds::Parts, _) | (_, control::SPINNER) => Holds::Parts,
             _ => Holds::Text,
         })
+}
+
+/// What may have come of a text that a field took while it was empty. Only
+/// editors in Chromium leave their page without it. `aria`: how the browser
+/// describes the field.
+pub fn taken(kind: i32, framework: &str, aria: &str) -> Taken {
+    let mut facts = aria.split(';');
+    match kind == control::EDIT && framework == "Chrome" {
+        false => Taken::Heard,
+        true if facts.any(|f| f == "multiline=true") => Taken::MayBeUndone,
+        true => Taken::MayBeUnheard,
+    }
 }
 
 /// Is a field with `text` in it a text box of the browser's own, which shows at
@@ -642,6 +654,26 @@ mod tests {
         let gecko =
             |kind, lines, inside: &[i32]| holds(kind, "Gecko", lines, inside.iter().copied());
         assert_eq!(gecko(control::EDIT, true, &[control::GROUP]), Holds::Text);
+        for (kind, framework, aria, what) in [
+            (control::EDIT, "Chrome", "", Taken::MayBeUnheard),
+            (
+                control::EDIT,
+                "Chrome",
+                "readonly=false;multiline=true",
+                Taken::MayBeUndone,
+            ),
+            (
+                control::EDIT,
+                "Chrome",
+                "multiline=false",
+                Taken::MayBeUnheard,
+            ),
+            (control::EDIT, "Gecko", "multiline=true", Taken::Heard),
+            (control::EDIT, "WPF", "", Taken::Heard),
+            (control::COMBO_BOX, "Chrome", "", Taken::Heard),
+        ] {
+            assert_eq!(taken(kind, framework, aria), what, "{framework} {aria}");
+        }
         for (kind, framework, text, inside, own) in [
             (control::EDIT, "Chrome", "One.", &[][..], true),
             (control::EDIT, "Gecko", "One.", &[], true),
