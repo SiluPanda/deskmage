@@ -171,6 +171,8 @@ it must.
 # The model that runs on this computer: 3.4 GB, asks first. Tasks then use it by themselves.
 deskmage models pull
 deskmage task "add Anna Silva to my contacts, her number is 555 0142"
+# Several tasks in a row? In another terminal, this keeps the model loaded until Ctrl-C.
+deskmage models keep
 
 # Claude plans (its key from the keychain or $ANTHROPIC_API_KEY, or `ant auth login`).
 # A local model checks each "done". Another model gives advice, only when it is stuck.
