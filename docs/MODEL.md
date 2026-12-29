@@ -180,7 +180,16 @@ the reasons were faults of ours. With those fixed, it was 117. What stayed wrong
 - **Sums.** It said 315 for 255 + 30. Deskmage tells you which numbers the model came to by itself.
 - **From and to.** On another form, it got the dates of a hotel stay in the wrong order.
 
-Look over a form before you send it. Nobody has tried the model on forms in other browsers, on a Mac or on Windows yet.
+Look over a form before you send it.
+
+All that was Chrome on Linux. We then gave the same twelve forms to 0.3.3 on Windows and on a Mac, on GitHub's computers
+without a graphics card:
+
+- **Windows:** 74 of 120 fields were right, 3 were wrong and 43 stayed empty. The empty ones are mostly of four
+  forms that it never got to: at its first look Chrome had not told of the page yet, so it opened another browser.
+- **Mac:** it could not fill in any of the twelve. It took buttons of Chrome's own for the fields.
+
+The next version is to fix both. Nobody has tried forms in other browsers yet.
 
 ## What it cannot do
 

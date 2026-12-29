@@ -53,7 +53,8 @@ and check boxes, in Chrome, Edge, Firefox and Safari. It comes for Linux on ARM,
 application and press Save draft". We ran it on [SkyBench](https://github.com/0xtigerclaw/skybench), a
 public benchmark by others. It got 3 of 3 applications fully right, in about 4.4 seconds each, with an
 Nvidia T4 graphics card and the model already loaded. It also didn't fall for a CV that orders AI
-assistants to enter a wrong number. We tried it in Chrome on Linux so far.
+assistants to enter a wrong number. That was Chrome on Linux. In Chrome on a Mac, 0.3.3 cannot fill in
+forms yet, and on Windows it may miss the page at the first try. The next version is to fix both.
 [How it does on other forms](docs/MODEL.md#forms-on-the-web), and [all changes](CHANGELOG.md).
 
 <p align="center">
