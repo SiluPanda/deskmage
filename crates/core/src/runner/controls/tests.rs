@@ -57,6 +57,9 @@ struct Ways {
     /// How long an editor takes to draw a new line. What is typed before that
     /// goes in front of all that is there.
     draws: Duration,
+    /// How long it takes to learn that all is selected. What is to be deleted
+    /// before that stays, and the next words go in front of it.
+    learns: Duration,
 }
 
 /// [`Role`] is not `Copy`.
@@ -109,6 +112,7 @@ const MAC: Ways = Ways {
     one_line: false,
     safari: false,
     draws: Duration::ZERO,
+    learns: Duration::ZERO,
 };
 /// Chrome and Edge on Windows.
 const WINDOWS: Ways = Ways {
@@ -208,6 +212,8 @@ struct State {
     late: Option<(Instant, String)>,
     /// When it is drawn anew.
     drawn: Option<Instant>,
+    /// When it knows what is selected.
+    learnt: Option<Instant>,
     /// What was typed into the part that has the focus, since it came there.
     typed: String,
     focus: u64,
@@ -260,6 +266,7 @@ impl Page {
                 soon: None,
                 late: None,
                 drawn: None,
+                learnt: None,
                 typed: String::new(),
                 focus: NAME,
                 shift: false,
@@ -456,6 +463,16 @@ impl Page {
     fn date(&self) -> String {
         self.state.lock().unwrap().parts.join("/")
     }
+
+    /// Tells of a change in it, `at` some time.
+    fn tells(&self, at: Instant) {
+        let router = self.router.get().unwrap().clone();
+        tokio::spawn(async move {
+            tokio::time::sleep_until(at).await;
+            let n = crate::events::AxNotification::ValueChanged;
+            router.ax_notification(ElementSource::Ax, n, None, Some(7));
+        });
+    }
 }
 
 impl PlatformAccessibility for Page {
@@ -569,8 +586,14 @@ impl PlatformInput for Page {
             }
             (Key::Char('a'), BODY) => {
                 s.settle();
+                let learnt = Instant::now() + self.its.learns;
+                let known = s.body.1.then_some(s.learnt).flatten();
+                s.learnt = Some(known.map_or(learnt, |at| at.min(learnt)));
                 s.body.1 = true;
+                self.tells(learnt);
             }
+            (Key::Named(NamedKey::Delete), BODY)
+                if s.learnt.is_some_and(|t| t > Instant::now()) => {}
             (Key::Named(NamedKey::Delete), BODY) if s.body.1 => {
                 s.body = Default::default();
                 let anew = Instant::now() + Duration::from_millis(80);
@@ -582,15 +605,8 @@ impl PlatformInput for Page {
                 let drawn = Instant::now() + self.its.draws;
                 s.drawn = Some(drawn);
                 // It tells of the letters before that.
-                let router = self.router.get().unwrap();
-                for at in [drawn - self.its.draws / 5, drawn] {
-                    let router = router.clone();
-                    tokio::spawn(async move {
-                        tokio::time::sleep_until(at).await;
-                        let n = crate::events::AxNotification::ValueChanged;
-                        router.ax_notification(ElementSource::Ax, n, None, Some(7));
-                    });
-                }
+                self.tells(drawn - self.its.draws / 5);
+                self.tells(drawn);
             }
             // It is sent.
             (Key::Named(NamedKey::Return), BODY) => s.body = Default::default(),
@@ -1089,6 +1105,47 @@ async fn an_editor_gets_its_text_by_keys() {
             } else {
                 assert_eq!(done, BatchStatus::Completed, "{old:?} {mode:?}");
                 assert_eq!(knows, "New words.", "{old:?} {mode:?}");
+            }
+        }
+    }
+}
+
+/// Whoever presses two keys is slower than a page that has to learn of the
+/// first. Deskmage is not.
+#[tokio::test(start_paused = true)]
+async fn an_editor_is_emptied_once_it_knows_that_all_is_selected() {
+    for learns in [0, 15, 100, 400].map(Duration::from_millis) {
+        for (takes_up, old) in [(true, ""), (false, "Old words.")] {
+            for mode in [ExecMode::Auto, ExecMode::Drive] {
+                let (page, e) = Page::new(Ways {
+                    takes_up,
+                    learns,
+                    ..WINDOWS
+                });
+                let value = "New words.";
+                page.state.lock().unwrap().body = (old.into(), false, old.into());
+                let done = set(&e, mode, "Body", value).await;
+                assert_eq!(done, BatchStatus::Completed, "{learns:?} {mode:?}");
+                let known = page.state.lock().unwrap().body.2.clone();
+                assert_eq!(known, value, "{old:?} {learns:?} {mode:?}");
+
+                // The same where it is asked for by its own name.
+                let typed = "Other words.";
+                let write = Action::Type {
+                    text: typed.into(),
+                    clear_first: true,
+                    target: Some(Target::label("Body")),
+                };
+                page.state.lock().unwrap().body.1 = false;
+                let batch = Batch {
+                    id: None,
+                    mode,
+                    actions: vec![write],
+                };
+                let done = e.run_batch(batch, None, None).await;
+                assert!(done.is_completed(), "{mode:?}: {:?}", done.status);
+                let known = page.state.lock().unwrap().body.2.clone();
+                assert_eq!(known, typed, "{old:?} {learns:?} {mode:?}");
             }
         }
     }

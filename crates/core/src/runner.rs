@@ -4145,7 +4145,13 @@ impl Engine {
                     true => vec![keys.clear_command()],
                     false => vec![keys.select_all(), KeyCombo::named(NamedKey::Delete)],
                 };
-                let overtaken = field.is_some_and(|f| f.live.as_ref().is_some_and(|l| l.by_keys));
+                let live = field.and_then(|f| f.live.as_ref());
+                let overtaken = run.by_keys || live.is_some_and(|l| l.by_keys);
+                // An editor in a page learns only a moment later that all of
+                // its text is selected. What is to be deleted before that
+                // stays there.
+                let learns = overtaken
+                    || run.in_a_page && live.is_some_and(|l| !controls::told(l).is_empty());
                 // An editor that was emptied may be drawn anew, and lose what
                 // is typed before that.
                 let redrawn = match field {
@@ -4156,26 +4162,31 @@ impl Engine {
                     }
                     _ => false,
                 };
-                for combo in combos {
-                    let since = self.router.bus().last_seq();
-                    self.key(run, source, field, &combo, || Ok(dest)).await?;
-                    *sent = true;
-                    if redrawn || overtaken && is_shortcut(&combo) {
-                        tokio::select! {
-                            biased;
-                            () = run.cancel.cancelled() => {}
-                            () = self.rest_since(since) => {}
+                for once_more in [false, true] {
+                    for combo in &combos {
+                        let since = self.router.bus().last_seq();
+                        self.key(run, source, field, combo, || Ok(dest)).await?;
+                        *sent = true;
+                        if redrawn || (learns || once_more) && is_shortcut(combo) {
+                            tokio::select! {
+                                biased;
+                                () = run.cancel.cancelled() => {}
+                                () = self.rest_since(since) => {}
+                            }
                         }
                     }
-                }
-                if let Some(f) = field
-                    && !is_a_terminals(f)
-                    && run.left.is_none()
-                    && self.keeps_text(run, f).await
-                {
+                    let Some(f) = field.filter(|f| !is_a_terminals(f)) else {
+                        break;
+                    };
+                    if run.left.is_some() || !self.keeps_text(run, f).await {
+                        break;
+                    }
                     // Where it cannot be told to be empty, the keys are all
                     // that there is.
-                    let _ = self.perform(f, ElementOp::SetValue(String::new())).await;
+                    let emptied = self.perform(f, ElementOp::SetValue(String::new()));
+                    if emptied.await.is_ok() {
+                        break;
+                    }
                 }
             }
             *sent = true;
