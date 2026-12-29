@@ -32,8 +32,9 @@
 
 use std::collections::HashSet;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use deskmage_core::action::{Action, Condition, ElementQuerySpec, MAX_LABEL_LEN, Target};
 use deskmage_core::action::{DEFAULT_DRAG_MS, MouseButton};
@@ -46,10 +47,11 @@ use deskmage_core::snapshot::{
     AppContext, Element, ElementSource, Role, Snapshot, TokenError, holds_a_text,
 };
 use deskmage_core::token::ElementToken;
+use tokio::sync::mpsc;
 
 use super::{
-    Did, PlanFuture, PlanReply, PlanRequest, Planner, PlannerError, StopReason, TaskView, Turn,
-    Usage, http, spawn_reply,
+    Cancel, Did, PlanFuture, PlanReply, PlanRequest, Planner, PlannerError, StopReason, TaskView,
+    Turn, Usage, http, spawn_reply,
 };
 use crate::instant::{looks_like_url, to_url};
 use crate::task::days::{self, Day};
@@ -67,6 +69,7 @@ mod stretches;
 mod swap;
 mod text;
 use filling::{Filling, Next, Question};
+use form::Field;
 use month::{Instead, Paging};
 use plain::Change;
 use text::Reading;
@@ -1415,6 +1418,116 @@ pub struct CompactPlanner {
     changed: Mutex<Option<(String, Change)>>,
     /// The form that is being filled in.
     filling: Arc<Mutex<Option<Filling>>>,
+    /// Held while the model answers what was asked about it.
+    hearing: Arc<tokio::sync::Mutex<()>>,
+    listening: Mutex<Option<Cancel>>,
+    /// How often the screen was looked at.
+    looks: Arc<AtomicU64>,
+}
+
+/// Hears what the model says of a form to the end, also if a step did not work
+/// and the rest of the steps is not wanted: a browser that offers a word for
+/// one field says nothing against the answers for the others.
+struct Listener {
+    inner: Arc<dyn Planner>,
+    filling: Arc<Mutex<Option<Filling>>>,
+    screen: Option<Arc<Snapshot>>,
+    looks: Arc<AtomicU64>,
+    /// The look that the steps are for.
+    at: u64,
+}
+
+/// What a [`Listener`] passes on.
+enum Heard {
+    Steps(String),
+    End(Result<Usage, PlannerError>),
+}
+
+/// If nobody looks at the screen again for so long, the task has ended, and
+/// the model may stop.
+const HEARS_ON: Duration = Duration::from_secs(2);
+
+impl Listener {
+    async fn hear(
+        &self,
+        first: PlanReply,
+        rest: Vec<PlanRequest>,
+        tell: &mpsc::Sender<Heard>,
+    ) -> Result<Usage, PlannerError> {
+        let (mut reply, mut used) = (first, Usage::default());
+        let mut unheard = None;
+        for of in 0..=rest.len() {
+            if let Some(next) = of.checked_sub(1).and_then(|n| rest.get(n)) {
+                reply = self.inner.plan(next).await?;
+            }
+            let mut line = String::new();
+            while let Some(chunk) = reply.text.recv().await {
+                line.push_str(&chunk);
+                while let Some(end) = line.find('\n') {
+                    let whole: String = line.drain(..=end).collect();
+                    self.take(of, &whole, tell, &mut unheard).await;
+                }
+                if self.is_over(unheard) {
+                    return Ok(used);
+                }
+            }
+            let said = (&mut reply.outcome)
+                .await
+                .unwrap_or_else(|_| Err(PlannerError::Stream("the reply task ended".into())))?;
+            used = Usage {
+                input_tokens: used.input_tokens + said.usage.input_tokens,
+                output_tokens: used.output_tokens + said.usage.output_tokens,
+                cached_tokens: used.cached_tokens + said.usage.cached_tokens,
+                total_tokens: used.total_tokens + said.usage.total_tokens,
+            };
+            // A line that broke off is no answer.
+            if said.stop == StopReason::Done {
+                self.take(of, &line, tell, &mut unheard).await;
+            }
+            if self.is_over(unheard) {
+                return Ok(used);
+            }
+        }
+        Ok(used)
+    }
+
+    fn looked_again(&self) -> bool {
+        self.looks.load(Ordering::SeqCst) != self.at
+    }
+
+    fn is_over(&self, unheard: Option<Instant>) -> bool {
+        unheard.is_some_and(|since| since.elapsed() > HEARS_ON) && !self.looked_again()
+    }
+
+    /// Makes steps of a line. If they are not wanted any more, it is only
+    /// taken in, and the next look finds it.
+    async fn take(
+        &self,
+        of: usize,
+        line: &str,
+        tell: &mpsc::Sender<Heard>,
+        unheard: &mut Option<Instant>,
+    ) {
+        if tell.is_closed() && unheard.is_none() {
+            *unheard = Some(Instant::now());
+        }
+        let steps = {
+            let mut filling = lock(&self.filling);
+            let Some(f) = filling.as_mut() else {
+                return;
+            };
+            match self.screen.as_deref() {
+                Some(s) if unheard.is_none() && !self.looked_again() => f.line(s, of, line),
+                _ => {
+                    f.hear(of, line);
+                    return;
+                }
+            }
+        };
+        if tell.send(Heard::Steps(steps)).await.is_err() {
+            *unheard = Some(Instant::now());
+        }
+    }
 }
 
 /// The time of an event being set in a form ([`event`]).
@@ -1426,6 +1539,32 @@ struct Timing {
     now: Option<(usize, u32)>,
     /// Which of the things that were done were for this.
     ours: Vec<Range<usize>>,
+}
+
+/// Questions of the two kinds and of the usual lengths, about nothing
+/// ([`super::local::LocalPlanner::prepare`]).
+pub(super) fn rehearsal() -> [PlanRequest; 2] {
+    let ask = |system: &str, user: String, grammar: Option<String>| PlanRequest {
+        system: system.into(),
+        turns: vec![Turn::user(user)],
+        max_tokens: 24,
+        task: None,
+        grammar,
+    };
+    let task = TaskView {
+        request: "open the notes".into(),
+        ..TaskView::default()
+    };
+    let (text, fields) = form::sample();
+    let fields: Vec<&Field> = fields.iter().collect();
+    [
+        ask(SYSTEM, user_text(&task, OS), None),
+        ask(
+            form::SYSTEM,
+            form::question(&text, &fields),
+            Some(form::grammar(&fields)),
+        ),
+    ]
 }
 
 /// So many turns may go into one form.
@@ -1445,18 +1584,34 @@ impl CompactPlanner {
             before: Mutex::default(),
             changed: Mutex::default(),
             filling: Arc::default(),
+            hearing: Arc::default(),
+            listening: Mutex::default(),
+            looks: Arc::default(),
         }
     }
 
     /// The next steps for a form that is to be filled in, or the question
     /// about it ([`filling`]).
-    fn fill(&self, view: &TaskView) -> Option<Next> {
+    async fn fill(&self, view: &TaskView) -> Option<Next> {
+        self.looks.fetch_add(1, Ordering::SeqCst);
+        loop {
+            let hears = self.hearing.try_lock().is_err();
+            match self.look_at(view, hears) {
+                Some(Next::Wait) => drop(self.hearing.lock().await),
+                next => return next,
+            }
+        }
+    }
+
+    fn look_at(&self, view: &TaskView, hears: bool) -> Option<Next> {
         let mut filling = lock(&self.filling);
         let goes_on = |f: &Filling| f.request == view.request && !view.did.is_empty();
         if !filling.as_ref().is_some_and(goes_on) {
+            // Whatever the model still says is about another one.
+            *lock(&self.listening) = None;
             *filling = Filling::new(&view.request);
         }
-        filling.as_mut()?.next(view)
+        filling.as_mut()?.next(view, hears)
     }
 
     /// Whether the form that is being filled in still needs the model.
@@ -1484,48 +1639,39 @@ impl CompactPlanner {
             return Err(PlannerError::Config("a form without a question".into()));
         };
         let first = self.inner.plan(&first).await?;
-        let rest: Vec<PlanRequest> = questions.collect();
-        let (inner, model) = (self.inner.clone(), self.inner.model().to_string());
-        let (filling, screen) = (self.filling.clone(), view.screen.clone());
-        let steps = move |of: usize, line: &str| {
-            let mut filling = lock(&filling);
-            let to = filling.as_mut().zip(screen.as_deref());
-            to.map_or(String::new(), |(f, s)| f.line(s, of, line))
+        let hearing = self.hearing.clone().lock_owned().await;
+        let listener = Listener {
+            inner: self.inner.clone(),
+            filling: self.filling.clone(),
+            screen: view.screen.clone(),
+            looks: self.looks.clone(),
+            at: self.looks.load(Ordering::SeqCst),
         };
+        let (rest, model) = (questions.collect(), self.inner.model().to_string());
+        let (tell, mut heard) = mpsc::channel(64);
+        let task = tokio::spawn(async move {
+            let _hearing = hearing;
+            let end = listener.hear(first, rest, &tell).await;
+            let _ = tell.send(Heard::End(end)).await;
+        });
+        *lock(&self.listening) = Some(Cancel { task, keep: None });
         Ok(spawn_reply(
             started,
             http::Redact::default(),
             move |mut sink| async move {
-                let (mut reply, mut used) = (first, Usage::default());
-                for of in 0..=rest.len() {
-                    if let Some(next) = of.checked_sub(1).and_then(|n| rest.get(n)) {
-                        reply = inner.plan(next).await?;
-                    }
-                    let mut line = String::new();
-                    while let Some(chunk) = reply.text.recv().await {
-                        line.push_str(&chunk);
-                        while let Some(end) = line.find('\n') {
-                            let whole: String = line.drain(..=end).collect();
-                            if !sink.push(&steps(of, &whole)).await {
-                                return Ok(sink.outcome(StopReason::Abandoned, used, model, None));
-                            }
+                while let Some(news) = heard.recv().await {
+                    let steps = match news {
+                        Heard::Steps(steps) => steps,
+                        Heard::End(used) => {
+                            return Ok(sink.outcome(StopReason::Done, used?, model, None));
                         }
-                    }
-                    let said = (&mut reply.outcome).await.unwrap_or_else(|_| {
-                        Err(PlannerError::Stream("the reply task ended".into()))
-                    })?;
-                    used = Usage {
-                        input_tokens: used.input_tokens + said.usage.input_tokens,
-                        output_tokens: used.output_tokens + said.usage.output_tokens,
-                        cached_tokens: used.cached_tokens + said.usage.cached_tokens,
-                        total_tokens: used.total_tokens + said.usage.total_tokens,
                     };
-                    // A line that broke off is no answer.
-                    if said.stop == StopReason::Done && !sink.push(&steps(of, &line)).await {
-                        return Ok(sink.outcome(StopReason::Abandoned, used, model, None));
+                    if !sink.push(&steps).await {
+                        let stop = StopReason::Abandoned;
+                        return Ok(sink.outcome(stop, Usage::default(), model, None));
                     }
                 }
-                Ok(sink.outcome(StopReason::Done, used, model, None))
+                Err(PlannerError::Stream("the reply task ended".into()))
             },
         ))
     }
@@ -1688,10 +1834,10 @@ impl Planner for CompactPlanner {
             let started = Instant::now();
             let model = self.inner.model().to_string();
             let asked = view.request.clone();
-            let filled = match self.fill(view) {
+            let filled = match self.fill(view).await {
                 Some(Next::Ask(questions)) => return self.fill_in(view, questions).await,
                 Some(Next::Say(steps)) => Some(steps),
-                None => None,
+                Some(Next::Wait) | None => None,
             };
             // A form comes to a question, and so does an event after its time.
             let mut asks_soon = filled.is_some() && self.asks_later();

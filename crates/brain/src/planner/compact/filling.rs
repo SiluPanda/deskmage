@@ -33,6 +33,9 @@ const SHOWN_OF_AN_ORDER: usize = 120;
 const FIELDS: usize = 3;
 /// So often a field is tried.
 const TRIES: u32 = 2;
+/// So often if the screen changed just then: a browser offers what was typed
+/// into such a field before, and takes that away again.
+const TRIES_AMID_CHANGES: u32 = 5;
 /// So often a button is pressed that did not take it. A page that still glides
 /// after it was scrolled moves it away.
 const PRESSES: u32 = 3;
@@ -118,9 +121,38 @@ impl Wish {
             "claim",
             "enrolment",
         ];
+        // "Fill in the expense report from the receipt" says it, whatever the
+        // form is called. But not of these: a part of a form, or none.
+        const FILL_IN: [&str; 4] = ["fill in", "fill out", "filling in", "filling out"];
+        const NO_FORMS: [&str; 24] = [
+            "name",
+            "address",
+            "email",
+            "phone",
+            "number",
+            "date",
+            "field",
+            "box",
+            "cell",
+            "column",
+            "row",
+            "table",
+            "sheet",
+            "spreadsheet",
+            "gap",
+            "background",
+            "shape",
+            "color",
+            "colour",
+            "drawing",
+            "picture",
+            "word",
+            "sentence",
+            "story",
+        ];
         const DETAILS: [&str; 6] = ["details", "information", "data", "info", "facts", "text"];
         // What a text for a form is called.
-        const TEXTS: [&str; 18] = [
+        const TEXTS: [&str; 24] = [
             "cv",
             "resume",
             "résumé",
@@ -139,12 +171,21 @@ impl Wish {
             "card",
             "invoice",
             "list",
+            "receipt",
+            "bill",
+            "email",
+            "mail",
+            "description",
+            "article",
         ];
         let what = after(request, &FILL)?;
         let form = name_at(what)?;
         let form: Vec<String> = form.split(' ').map(str::to_string).collect();
         let is_form = |w: &String| FORMS.iter().any(|f| w.starts_with(f));
-        if !form.iter().any(is_form) {
+        let fill_in = after(request, &FILL_IN).is_some_and(|rest| rest == what);
+        let other = |w: &String| NO_FORMS.contains(&w.strip_suffix('s').unwrap_or(w));
+        let surely = form.iter().any(is_form);
+        if !surely && (!fill_in || form.iter().any(other)) {
             return None;
         }
         // "… the form: Dana Whitfield, dana@example.com"
@@ -172,16 +213,22 @@ impl Wish {
             let mut rest = &request[..request.len() - what.len()];
             let mut last = None;
             while let Some(s) = after(rest, &["read", "open", "look at", "take", "use"]) {
-                let a_text = is(s, &TEXTS) && !is(s, &["page", "form", "application"]);
+                let read = after(rest, &["read"]) == Some(s);
+                let a_text = read || is(s, &TEXTS);
+                let a_text = a_text && !is(s, &["page", "form", "application"]);
                 last = a_text.then(|| name_at(s)).flatten().or(last);
                 rest = s;
             }
             last.filter(|_| given.is_none())
         };
         let has = |words: &[&str]| after(request, words).is_some();
+        let source = source.and_then(name_at).or_else(read_first);
+        if !surely && source.is_none() {
+            return None;
+        }
         Some(Wish {
             text: given.map(str::to_string),
-            source: source.and_then(name_at).or_else(read_first),
+            source,
             form,
             end: match (has(&["submit", "send it", "send in"]), has(SAVE)) {
                 (true, _) => Some(SUBMIT),
@@ -205,6 +252,13 @@ fn is_untouched(did: &[Did]) -> bool {
 fn did_not_press(did: &[Did]) -> bool {
     matches!(did.last(), Some(Did::Step { action, failed: Some(_), .. })
         if matches!(**action, Action::Press { .. }))
+}
+
+fn tries(e: &StepError) -> u32 {
+    match e {
+        StepError::Token(_) | StepError::Shifted(_) => TRIES_AMID_CHANGES,
+        _ => TRIES,
+    }
 }
 
 fn is_a_wait(d: &Did) -> bool {
@@ -314,6 +368,9 @@ enum Known {
     Set,
     /// It had something in it before.
     Full,
+    /// The model said what is no date of the text. It gets it right more
+    /// often if it is asked about nothing else.
+    Again,
     /// The text does not say it.
     Unsaid,
     /// It is not for a model.
@@ -329,6 +386,8 @@ pub enum Next {
     /// Ask these, one after the other. Each line of an answer goes to
     /// [`Filling::line`].
     Ask(Vec<Question>),
+    /// Hear the answer to the end, and look here again.
+    Wait,
 }
 
 /// A question to the model.
@@ -344,6 +403,8 @@ pub struct Filling {
     pub request: String,
     wish: Wish,
     text: Option<Arc<str>>,
+    /// As the task has it.
+    today: Option<String>,
     /// Lines of it that gave orders: the model does not see them.
     left_out: Vec<String>,
     /// The name of each question, and its key.
@@ -364,6 +425,14 @@ pub struct Filling {
     ended: Option<String>,
     /// It did not take that.
     unpressed: Option<String>,
+    /// The page did not take what is in this field: its key, and its name.
+    refused: Vec<(String, String)>,
+    /// Numbers that the model came to by itself.
+    guessed: Vec<String>,
+    /// The page still does not take it.
+    refuses: bool,
+    /// What was written in last.
+    last: Option<String>,
     /// How often that was pressed, and what leads to the text.
     ends: u32,
     opens: u32,
@@ -381,6 +450,7 @@ impl Filling {
             request: request.into(),
             text: wish.text.as_deref().map(Arc::from),
             wish,
+            today: None,
             left_out: Vec::new(),
             known: Vec::new(),
             headings: Vec::new(),
@@ -392,6 +462,10 @@ impl Filling {
             scrolls: 0,
             ended: None,
             unpressed: None,
+            refused: Vec::new(),
+            guessed: Vec::new(),
+            refuses: false,
+            last: None,
             ends: 0,
             opens: 0,
         })
@@ -452,16 +526,29 @@ impl Filling {
             let last = did.len().checked_sub(*n).map(|at| &did[at..]);
             last.is_some_and(|l| l.iter().zip(&sent).all(|(d, s)| same(d, s)))
         });
-        let last = did.len() - ran.unwrap_or(0);
-        for (d, (_, key)) in did[last..].iter().zip(&sent) {
-            let Did::Step { failed, .. } = d else {
-                continue;
-            };
+        let ran = ran.unwrap_or(0);
+        let did = &did[did.len() - ran..];
+        let mut keys: Vec<&String> = sent.iter().map(|(_, key)| key).collect();
+        // A field may take several steps, one after the other: a box each.
+        keys.dedup();
+        for key in keys {
+            let of_it = |i: &usize| sent[*i].1 == *key;
+            let all = (0..sent.len()).filter(of_it).count();
+            let its: Vec<&Did> = (0..ran).filter(of_it).map(|i| &did[i]).collect();
+            let failed = its.iter().find_map(|d| match d {
+                Did::Step { failed, .. } => failed.as_ref(),
+                _ => None,
+            });
             let Some(known) = self.about(key) else {
                 continue;
             };
             *known = match (failed, &*known) {
-                (None, _) => Known::Set,
+                // It was emptied again.
+                (None, Known::Write(v, _)) if v.is_empty() && its.len() == all => Known::Unsaid,
+                (None, _) if its.len() == all => Known::Set,
+                // It was not tried: the one before it failed.
+                (None, Known::Write(v, n)) => Known::Write(v.clone(), n.saturating_sub(1)),
+                (None, known) => known.clone(),
                 (Some(StepError::Platform(PlatformError::NoSuchChoice { choices, .. })), _) => {
                     match &*known {
                         // It was asked with those before.
@@ -473,7 +560,7 @@ impl Filling {
                         _ => Known::Choices(choices.clone()),
                     }
                 }
-                (Some(_), Known::Write(v, n)) if *n < TRIES => Known::Write(v.clone(), *n),
+                (Some(e), Known::Write(v, n)) if *n < tries(e) => Known::Write(v.clone(), *n),
                 (Some(_), _) => Known::Failed,
             };
         }
@@ -494,6 +581,7 @@ impl Filling {
         for s in steps {
             out.push_str(&json(&s));
             self.sent.push((s, id.clone()));
+            self.last = Some(id.clone());
         }
         out
     }
@@ -501,35 +589,44 @@ impl Filling {
     /// A line of the model's answer to question `of`, as the steps that it
     /// comes to.
     pub fn line(&mut self, screen: &Snapshot, of: usize, line: &str) -> String {
+        let answered = self.hear(of, line);
+        answered.map_or(String::new(), |f| self.write(&screen.elements, &f))
+    }
+
+    /// Takes in a line of the model's answer to question `of`: which field it
+    /// is for.
+    pub fn hear(&mut self, of: usize, line: &str) -> Option<Field> {
         let first = usize::from(!self.asked.is_empty());
         if let Some(n) = of.checked_sub(first) {
-            let Some((f, stretches)) = self.how_long.get_mut(n) else {
-                return String::new();
-            };
-            let Some(long) = stretches.line(line) else {
-                return String::new();
-            };
+            let (f, stretches) = self.how_long.get_mut(n)?;
+            let long = stretches.line(line)?;
             let f = f.clone();
             self.learn(&f, long.map_or(Known::Unsaid, |v| Known::Write(v, 0)));
-            return self.write(&screen.elements, &f);
+            return Some(f);
         }
-        let Some((n, said)) = form::answer(line) else {
-            return String::new();
-        };
-        let Some(f) = n.checked_sub(1).and_then(|n| self.asked.get(n)).cloned() else {
-            return String::new();
-        };
+        let (n, said) = form::answer(line)?;
+        let f = n.checked_sub(1).and_then(|n| self.asked.get(n)).cloned()?;
         let text = self.text.clone().unwrap_or_default();
-        let value = said.and_then(|said| form::wanted(&f, said, &text));
+        let value = said.and_then(|said| form::wanted(&f, said, &text, self.today.as_deref()));
         let tries = match self.about(&key(&f)) {
             Some(Known::Choices(_)) => 1,
             _ => 0,
         };
+        if let (Takes::Number, Some(sum), Some(_)) = (&f.takes, said, &value)
+            && !form::has_all_numbers(&text, sum)
+        {
+            self.guessed.push(f.name.clone());
+        }
+        let once = !matches!(self.about(&key(&f)), Some(Known::Again));
+        let a_date = matches!(f.takes, Takes::Day | Takes::Month);
         match value {
             Some(v) => self.learn(&f, Known::Write(v, tries)),
+            None if once && a_date && said.is_some() => self.learn(&f, Known::Again),
+            // What the page did not take is still in it.
+            None if !once && !a_date => self.learn(&f, Known::Write(String::new(), tries)),
             None => self.learn(&f, Known::Unsaid),
         }
-        self.write(&screen.elements, &f)
+        Some(f)
     }
 
     /// Presses `e` and nothing more.
@@ -581,12 +678,14 @@ impl Filling {
         back.or_else(words).map(Self::press)
     }
 
-    /// What to do on this screen. `None`: whatever the model thinks.
-    pub fn next(&mut self, view: &TaskView) -> Option<Next> {
+    /// What to do on this screen. `None`: whatever the model thinks. `hears`:
+    /// the model is still answering the last questions.
+    pub fn next(&mut self, view: &TaskView, hears: bool) -> Option<Next> {
         let screen = view.screen.as_deref()?;
         let elements = &screen.elements;
         self.look_back(&view.did);
         let missed = did_not_press(&view.did);
+        self.today.clone_from(&view.today);
         if (std::mem::take(&mut self.opened) && !missed) || is_untouched(&view.did) {
             self.read(view);
         }
@@ -596,9 +695,11 @@ impl Filling {
             } else {
                 self.ended = Some(button);
             }
-            if !missed || self.ends >= PRESSES {
+            let goes_on = missed || self.asks_for_another(elements, &in_front(screen));
+            if !goes_on || self.ends >= PRESSES {
                 return Some(self.done());
             }
+            self.ended = None;
         }
         let fields = in_front(screen);
         if fields.is_empty() {
@@ -632,6 +733,9 @@ impl Filling {
         if !steps.is_empty() {
             return Some(Next::Say(steps));
         }
+        if hears {
+            return Some(Next::Wait);
+        }
         self.asked.clear();
         self.how_long.clear();
         self.leave_orders_out(&fields);
@@ -639,6 +743,7 @@ impl Filling {
         let today = view.today.as_deref().and_then(Day::read);
         for f in &fields {
             let mut f = f.clone();
+            let refused = self.refused.iter().any(|(k, _)| *k == key(&f));
             match self.about(&key(&f)) {
                 None if !f.name.is_empty() => {
                     let token = f.at.first().and_then(|i| elements.get(*i)).map(|e| e.token);
@@ -648,6 +753,8 @@ impl Filling {
                     }
                 }
                 Some(Known::Choices(c)) => f.takes = Takes::One(c.clone()),
+                Some(Known::Again) if refused => f.takes = Takes::Number,
+                Some(Known::Again) => {}
                 _ => continue,
             }
             match Stretches::of(&f, &text, &self.headings, today) {
@@ -674,6 +781,31 @@ impl Filling {
             return Some(Next::Ask(questions));
         }
         Some(self.further(view, elements, &fields))
+    }
+
+    /// Whether the page did not take the form, and there is something else to
+    /// try. A browser puts the cursor in a field that it does not take, as with
+    /// words where a number goes; else it is on the button that was pressed, or
+    /// still where the last text went.
+    fn asks_for_another(&mut self, elements: &[Element], fields: &[Field]) -> bool {
+        let here = |f: &&Field| f.at.iter().any(|i| elements[*i].focused);
+        let Some(f) = fields.iter().find(here) else {
+            return false;
+        };
+        let id = key(f);
+        if self.last.as_ref() == Some(&id) || self.about(&id).is_none() {
+            return false;
+        }
+        let before = self.refused.iter().any(|(k, _)| *k == id);
+        let words = f.takes == Takes::Text && self.about(&id) == Some(&mut Known::Set);
+        if !before {
+            self.refused.push((id.clone(), f.name.clone()));
+        }
+        self.refuses = before || !words;
+        if !self.refuses {
+            self.learn(f, Known::Again);
+        }
+        !self.refuses
     }
 
     /// All in view is seen to: what is below it, and then the end.
@@ -767,15 +899,23 @@ impl Filling {
         };
         let set = of(|k| *k == Known::Set).len();
         let s = if set == 1 { "" } else { "s" };
-        let mut said = match &self.unpressed {
-            None => format!("Done: Filled in {set} field{s}."),
-            // That is not what was asked for.
-            Some(button) => format!(
+        // "Done" would not be what was asked for.
+        let mut said = match (&self.unpressed, self.refused.last()) {
+            (Some(button), _) => format!(
                 "Question: I filled in {set} field{s}, but could not press {button:?}. Please \
                  press it yourself."
             ),
+            (None, Some((_, name))) if self.refuses => format!(
+                "Question: I filled in {set} field{s}, but the page does not take it: it points \
+                 at {name:?}. Please look at that field."
+            ),
+            _ => format!("Done: Filled in {set} field{s}."),
         };
         for (why, names) in [
+            (
+                "Worked out by the model, so please check",
+                self.guessed.iter().map(String::as_str).collect(),
+            ),
             ("The text does not say", of(|k| *k == Known::Unsaid)),
             ("Left for you", of(|k| *k == Known::Yours)),
             (

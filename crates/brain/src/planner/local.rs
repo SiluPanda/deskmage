@@ -15,7 +15,7 @@ use std::time::Duration;
 use tokio::sync::{Mutex, watch};
 use tokio::time::Instant;
 
-use super::compact::CompactPlanner;
+use super::compact::{self, CompactPlanner};
 use super::compat::{CompatConfig, CompatPlanner};
 use super::log::{LoggedPlanner, PlanLog};
 use super::{PlanFuture, PlanReply, PlanRequest, Planner, PlannerError, TaskView};
@@ -100,6 +100,17 @@ impl LocalPlanner {
     /// Unload the model this long after the last question.
     pub fn with_idle(self, idle: Duration) -> Self {
         Self::of(Model { idle, ..self.model })
+    }
+
+    /// Asks the model what it may be asked later, and drops the answers. A
+    /// graphics driver makes the programs for its card when they are first
+    /// needed, and keeps them. That can take more than a minute, and the first
+    /// task should not have to wait for it.
+    pub async fn prepare(&self) -> Result<(), PlannerError> {
+        for question in compact::rehearsal() {
+            self.model.plan(&question).await?.finish().await?;
+        }
+        Ok(())
     }
 }
 

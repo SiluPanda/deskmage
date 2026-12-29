@@ -93,7 +93,7 @@ impl Play {
         self.view.screen = Some(screen.clone());
         let reads = Filling::reads(&self.view);
         self.view.text = text.filter(|_| reads).map(Arc::from);
-        self.filling.next(&self.view)
+        self.filling.next(&self.view, false)
     }
 
     /// The steps that `screen` leads to, which then have run.
@@ -328,6 +328,12 @@ fn only_some_requests_are_about_a_form() {
         ),
         ("Use the page that is open and fill in the form", None),
         (
+            "read the receipt, then fill in the expense report and press Save draft",
+            Some("receipt"),
+        ),
+        ("fill out the timesheet from my notes", Some("notes")),
+        ("read the memo and fill in the order", Some("memo")),
+        (
             "read the CV, then fill in the form with my resume",
             Some("resume"),
         ),
@@ -347,6 +353,10 @@ fn only_some_requests_are_about_a_form() {
         "complete the order",
         "write a mail about the application from my CV",
         "fill the cells with zeros",
+        "fill in the order",
+        "fill in the name from my CV",
+        "read the list and fill in the cells",
+        "fill in the table from my notes",
     ] {
         assert_eq!(wish(other), None, "{other}");
     }
@@ -749,6 +759,105 @@ fn a_button_that_moved_is_pressed_again() {
     assert_eq!(play.steps(&form, None), [end]);
 }
 
+/// Words went where the page takes a number. It does not say so to anybody, but
+/// it puts the cursor there. That is asked for once more, and a form that was
+/// not saved is never called done.
+#[test]
+fn a_field_that_the_page_does_not_take_is_asked_for_as_a_number() {
+    let form = page(
+        "Job form",
+        r#"
+        static_text "Name"
+        text_field "Name"
+        static_text "Guests"
+        text_field "Guests"
+        static_text "City"
+        text_field "City"
+        button "Save draft"
+        "#,
+    );
+    let with_cursor = |label: &str| {
+        let mut form = (*form).clone();
+        let is_it = |e: &&mut Element| e.label == label && e.role != Role::StaticText;
+        form.elements.iter_mut().find(is_it).unwrap().focused = true;
+        Arc::new(form)
+    };
+    let guests = with_cursor("Guests");
+    let saved = || {
+        let request = "fill in this form: Dana, Portland, with Ann and Ben. Then press Save draft";
+        let mut play = Play::new(request);
+        play.question(&form);
+        play.answer("1: Dana\n2: Ann and Ben\n3: Portland\n", |_| None);
+        assert_eq!(play.steps(&with_cursor("City"), None), ["press Save draft"]);
+        play
+    };
+    for taken in ["Save draft", "City"] {
+        let done = saved().steps(&with_cursor(taken), None);
+        assert_eq!(done, ["Done: Filled in 3 fields."], "{taken}");
+    }
+
+    let mut play = saved();
+    assert_eq!(play.question(&guests), ["1. Guests: a number"]);
+    assert_eq!(play.answer("1: 1 + 1", |_| None), ["Guests = 2"]);
+    assert_eq!(play.steps(&guests, None), ["press Save draft"]);
+    let done = play.steps(&with_cursor("Save draft"), None);
+    assert_eq!(done, ["Done: Filled in 3 fields."]);
+
+    // Nobody can tell how many: then nothing is left there.
+    let mut play = saved();
+    play.question(&guests);
+    assert_eq!(play.answer("1: -", |_| None), ["Guests = "]);
+    assert_eq!(play.steps(&guests, None), ["press Save draft"]);
+    let done = play.steps(&with_cursor("Save draft"), None);
+    let want = "Done: Filled in 2 fields. The text does not say: Guests.";
+    assert_eq!(done, [want]);
+
+    let mut play = saved();
+    play.question(&guests);
+    play.answer("1: 2", |_| None);
+    // Something else was written in since.
+    play.filling.last = None;
+    assert_eq!(play.steps(&guests, None), ["press Save draft"]);
+    let end = "Question: I filled in 3 fields, but the page does not take it: it points at \
+               \"Guests\". Please look at that field.";
+    assert_eq!(play.steps(&guests, None), [end]);
+}
+
+/// 420 is in no text, and nobody wrote the sum down. It can be right, so it is
+/// left there, and the user is told where to look.
+#[test]
+fn a_number_that_only_the_model_knows_is_pointed_out() {
+    let form = page(
+        "Booking",
+        r#"
+        static_text "Nights"
+        text_field "Nights"
+        static_text "Total price"
+        text_field "Total price"
+        static_text "Total with tax"
+        text_field "Total with tax"
+        button "Save draft"
+        "#,
+    );
+    let request = "fill in this form: from 23 to 26 April, 210 a night, and 9.50 tax for each. \
+                   Then press Save draft";
+    for (total, check) in [
+        (
+            "420",
+            " Worked out by the model, so please check: Total price.",
+        ),
+        ("(26 - 23) * 210", ""),
+    ] {
+        let mut play = Play::new(request);
+        play.question(&form);
+        let said = format!("1: 3\n2: {total}\n3: (210 + 9.50) * 3");
+        play.answer(&said, |_| None);
+        assert_eq!(play.steps(&form, None), ["press Save draft"]);
+        let done = play.steps(&form, None);
+        assert_eq!(done, [format!("Done: Filled in 3 fields.{check}")]);
+    }
+}
+
 /// A tab that did not open is no text: the form itself would be read as one.
 #[test]
 fn a_text_that_did_not_open_is_not_read() {
@@ -779,4 +888,197 @@ fn a_text_that_did_not_open_is_not_read() {
         end[0].starts_with("Question: I cannot open \"CV\"."),
         "{end:?}"
     );
+}
+
+/// A field that takes several steps is done once all of them are. What was
+/// behind a step that failed was not tried.
+#[test]
+fn boxes_after_one_that_failed_are_ticked_later() {
+    let form = page(
+        "Job form",
+        r#"
+        static_text "Name"
+        text_field "Name"
+        group "Languages"
+          check_box "English" = "0"
+          check_box "French" = "0"
+          check_box "Spanish" = "0"
+        static_text "City"
+        text_field "City"
+        "#,
+    );
+    let moved = |_: &str| Some(StepError::Shifted("moved".into()));
+    let mut play = Play::new("fill in this form: Dana, Portland, English, French and Spanish");
+    play.question(&form);
+    let at = |label: &'static str| move |s: &str| moved(s).filter(|_| s.starts_with(label));
+    let done = play.answer(
+        "1: Dana\n2: English, French, Spanish\n3: Portland\n",
+        at("French"),
+    );
+    assert_eq!(done, ["Name = Dana", "English = 1", "French = 1"]);
+    for _ in 0..3 {
+        let steps = match play.at(&form, None) {
+            Some(Next::Say(steps)) => steps,
+            other => panic!("{other:?}"),
+        };
+        let done = play.run(&steps, at("Spanish"));
+        assert_eq!(done, ["English = 1", "French = 1", "Spanish = 1"]);
+    }
+    let rest = play.steps(&form, None);
+    assert_eq!(
+        rest,
+        [
+            "English = 1",
+            "French = 1",
+            "Spanish = 1",
+            "City = Portland"
+        ]
+    );
+}
+
+/// "January 2021" is no day. The model is asked once more, about nothing else,
+/// and what is no date of the text then stays out.
+#[test]
+fn a_date_that_is_none_is_asked_for_once_more() {
+    let form = page(
+        "Job form",
+        r#"
+        static_text "Name"
+        text_field "Name"
+        static_text "First day"
+        date_field "First day"
+        static_text "City"
+        text_field "City"
+        "#,
+    );
+    let request = "fill in this form: Dana, here since January 2021, can start on 1 March 2027";
+    let fields = [
+        "1. Name",
+        "2. First day: the date, as the text has it",
+        "3. City",
+    ];
+    let alone = ["1. First day: the date, as the text has it"];
+    for (second, right) in [("1: 1 March 2027", true), ("1: January 2021", false)] {
+        let mut play = Play::new(request);
+        assert_eq!(play.question(&form), fields);
+        let done = play.answer("1: Dana\n2: January 2021\n3: -", |_| None);
+        assert_eq!(done, ["Name = Dana"]);
+        assert_eq!(play.question(&form), alone);
+        let done = play.answer(second, |_| None);
+        let want: &[&str] = if right {
+            &["First day = 2027-03-01"]
+        } else {
+            &[]
+        };
+        assert_eq!(done, want);
+        assert!(matches!(play.at(&form, None), Some(Next::Say(_))));
+    }
+}
+
+/// A model whose lines come one by one, each when the test lets it.
+struct Slowly {
+    lines: Vec<&'static str>,
+    go: Arc<tokio::sync::Semaphore>,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+impl Planner for Slowly {
+    fn name(&self) -> &'static str {
+        "slowly"
+    }
+
+    fn model(&self) -> &str {
+        "small"
+    }
+
+    fn plan<'a>(&'a self, _: &'a PlanRequest) -> crate::planner::PlanFuture<'a> {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (lines, go) = (self.lines.clone(), self.go.clone());
+        Box::pin(async move {
+            Ok(crate::planner::spawn_reply(
+                std::time::Instant::now(),
+                crate::planner::http::Redact::default(),
+                move |mut sink| async move {
+                    for line in lines {
+                        go.acquire().await.unwrap().forget();
+                        if !sink.push(&format!("{line}\n")).await {
+                            break;
+                        }
+                    }
+                    Ok(sink.outcome(StopReason::Done, Default::default(), "small".into(), None))
+                },
+            ))
+        })
+    }
+}
+
+/// A browser offers what was typed before, and the step after that fails. The
+/// model is heard to the end, and not asked again about the rest.
+#[tokio::test]
+async fn an_answer_outlives_a_step_that_failed() {
+    let form = page(
+        "Job form",
+        r#"
+        static_text "Name"
+        text_field "Name"
+        static_text "Phone"
+        text_field "Phone"
+        static_text "City"
+        text_field "City"
+        "#,
+    );
+    let go = Arc::new(tokio::sync::Semaphore::new(2));
+    let model = Arc::new(Slowly {
+        lines: vec!["1: Dana", "2: 555 0100", "3: Portland"],
+        go: go.clone(),
+        asked: Default::default(),
+    });
+    let planner = CompactPlanner::new(model.clone());
+    let plan = async |did: Vec<Did>| {
+        let view = TaskView {
+            request: "fill in this form: Dana, 555 0100, Portland".into(),
+            screen: Some(form.clone()),
+            did,
+            ..TaskView::default()
+        };
+        let req = PlanRequest {
+            system: String::new(),
+            turns: Vec::new(),
+            max_tokens: 4096,
+            task: Some(view),
+            grammar: None,
+        };
+        planner.plan(&req).await.unwrap()
+    };
+    let read = |l: &str| serde_json::from_str::<Action>(l).unwrap();
+    // At first anything was done, or it would be another task.
+    let looked = Did::Said("Looked".into());
+    let mut reply = plan(vec![looked.clone()]).await;
+    let name = read(&reply.text.recv().await.unwrap());
+    let phone = read(&reply.text.recv().await.unwrap());
+    drop(reply);
+    let did = |action: Action, failed: Option<StepError>| Did::Step {
+        action: Box::new(action),
+        failed,
+        idle: false,
+    };
+    let moved = StepError::Shifted("moved".into());
+    let mut done = vec![looked, did(name, None), did(phone, Some(moved))];
+    // What is known already is not waited for.
+    let out = plan(done.clone()).await.finish().await.unwrap();
+    assert!(!out.asked);
+    let steps: Vec<Action> = out.reply.text.lines().map(read).collect();
+    let [Action::SetValue { value, .. }] = &steps[..] else {
+        panic!("{steps:?}")
+    };
+    assert_eq!(value, "555 0100");
+    done.push(did(steps[0].clone(), None));
+    // The rest is.
+    let (out, ()) = tokio::join!(
+        async { plan(done.clone()).await.finish().await.unwrap() },
+        async { go.add_permits(1) }
+    );
+    assert!(!out.asked);
+    assert!(out.reply.text.contains("Portland"), "{}", out.reply.text);
+    assert_eq!(model.asked.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

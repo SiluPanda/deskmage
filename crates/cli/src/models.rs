@@ -21,7 +21,7 @@ use deskmage_brain::models::runtime::{self, Build};
 use deskmage_brain::models::store::{
     FileState, ModelStore, Progress, PullReport, StoreError, bytes,
 };
-use deskmage_brain::models::{Keeper, ModelServer, ServerSpec, find_program};
+use deskmage_brain::models::{Keeper, ModelServer, ServerSpec, find_program, has_card};
 use deskmage_brain::planner::local::{CONTEXT, LocalPlanner};
 use deskmage_core::ground::Grounder;
 use serde::Serialize;
@@ -271,8 +271,23 @@ pub fn pull(store: &ModelStore, id: Option<&str>, yes: bool) -> Result<String, S
     let first = find_llama_server(store).and_then(|p| needed_first(store, &p));
     if let Some(first) = first.filter(|_| m.runtime == Runtime::LlamaServer) {
         out.push_str(&format!("One thing first: {first}\n"));
+    } else if m.job == Job::Plan
+        && let Ok(spec) = planner_spec(store, m, None)
+        && has_card(&spec.program)
+    {
+        eprintln!(
+            "getting it ready for this computer's graphics card: that happens once, and can take \
+             a few minutes …"
+        );
+        // If it cannot start here, the first question says why.
+        let _ = prepare(LocalPlanner::new(m.id, spec));
     }
     Ok(out)
+}
+
+/// [`LocalPlanner::prepare`], until it is done.
+fn prepare(planner: LocalPlanner) -> Result<(), String> {
+    waiting(async move { planner.prepare().await.map_err(|e| e.to_string()) })
 }
 
 /// Download what is missing of `m`, and `build`, which is to run it.
@@ -606,7 +621,12 @@ pub fn keep(
 ) -> Result<(&'static CatalogModel, Keeper), String> {
     let m = planning(store, id)?;
     let spec = planner_spec(store, m, program)?;
-    let keeper = Keeper::start(&spec, &kept_dir()?)?;
+    let dir = kept_dir()?;
+    let keeper = Keeper::start(&spec, &dir)?;
+    if has_card(&spec.program) {
+        // Asked again, it is quick. What does not work, the first task says.
+        let _ = prepare(LocalPlanner::new(m.id, spec).with_kept_in(dir));
+    }
     Ok((m, keeper))
 }
 

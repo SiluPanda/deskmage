@@ -17,6 +17,7 @@ use deskmage_core::snapshot::{Element, Role};
 use deskmage_core::texts::Texts;
 
 use super::{named, one_line};
+use crate::task::days;
 
 /// The most of a name, a hint or a choice that anybody needs.
 const MAX_NAME: usize = 160;
@@ -125,14 +126,30 @@ fn tidy(label: &str) -> (String, bool) {
     }
 }
 
+/// Whether a label says anything. Chrome on Linux calls a box by what is in it,
+/// with a mark for each thing that is no text.
+fn says_a_name(label: &str) -> bool {
+    label.chars().any(char::is_alphanumeric)
+}
+
 fn same(a: &str, b: &str) -> bool {
     label_key(&tidy(a).0) == label_key(&tidy(b).0)
 }
 
 /// Is that a name for a number that has to be worked out or looked up? A
-/// phone number is not: nobody adds to it.
-fn asks_for_a_number(name: &str) -> bool {
-    const ASKS: [&str; 14] = [
+/// phone number is not: nobody adds to it. "How many" can also be said below
+/// the name.
+fn asks_for_a_number(name: &str, hint: &str) -> bool {
+    const ASKS: [&str; 23] = [
+        "nights",
+        "persons",
+        "adults",
+        "price",
+        "cost",
+        "costs",
+        "income",
+        "weight",
+        "headcount",
         "how many",
         "how much",
         "number of",
@@ -149,7 +166,10 @@ fn asks_for_a_number(name: &str) -> bool {
         "year",
     ];
     let words = format!(" {} ", label_key(name));
+    let below = label_key(hint);
     ASKS.iter().any(|a| words.contains(&format!(" {a} ")))
+        || below.starts_with("how many")
+        || below.starts_with("how much")
 }
 
 /// Is that a name for a year, as in "Year of birth"? One for "Income per year"
@@ -219,7 +239,7 @@ impl Reader<'_> {
         let whole = match e.role {
             Role::TextField => by_parts,
             // Its parts are right in it, or it has a name.
-            Role::Group => by_parts && !e.label.trim().is_empty(),
+            Role::Group => by_parts && says_a_name(&e.label),
             _ => is_a_date(&e.role),
         };
         if !whole {
@@ -255,7 +275,7 @@ impl Reader<'_> {
             .collect();
         let first = &self.elements[*fields.first()?].role;
         let alike = fields.iter().all(|f| self.elements[*f].role == *first);
-        let named = !e.label.trim().is_empty();
+        let named = says_a_name(&e.label);
         if !named || !alike || !is_a_box(first) {
             return None;
         }
@@ -460,7 +480,7 @@ pub fn read(elements: &[Element], root: usize) -> Vec<Field> {
         own.iter().for_each(|(_, t)| f.say(t));
         if matches!(f.takes, Takes::Text | Takes::Number) && asks_for_a_year(&f.name) {
             f.takes = Takes::Year;
-        } else if f.takes == Takes::Text && asks_for_a_number(&f.name) {
+        } else if f.takes == Takes::Text && asks_for_a_number(&f.name, &f.hint) {
             f.takes = Takes::Number;
         }
         fields.push(f);
@@ -491,8 +511,10 @@ impl Field {
             Takes::Text | Takes::Entry | Takes::Secret => return line,
             Takes::Number => "a number".into(),
             Takes::Year => "which year, YYYY".into(),
-            Takes::Day => "YYYY-MM-DD".into(),
-            Takes::Month => "YYYY-MM".into(),
+            // Small models copy well, and they err as they turn "1 March 2027"
+            // into digits.
+            Takes::Day => "the date, as the text has it".into(),
+            Takes::Month => "the month and the year, as the text has them".into(),
             Takes::Time => "HH:MM".into(),
             Takes::DayAndTime => "YYYY-MM-DD HH:MM".into(),
             Takes::Tick => "Yes / No".into(),
@@ -513,8 +535,7 @@ impl Field {
             Takes::Text | Takes::Entry | Takes::Secret => "line".into(),
             Takes::Number => "sum".into(),
             Takes::Year => "year".into(),
-            Takes::Day => "day".into(),
-            Takes::Month => "month".into(),
+            Takes::Day | Takes::Month => "words".into(),
             Takes::Time => "time".into(),
             Takes::DayAndTime => format!("(date \" \" clock | {blank})"),
             Takes::Tick => format!("(\"Yes\" | \"No\" | {blank})"),
@@ -529,14 +550,13 @@ impl Field {
 
 const RULES: &str = r#"
 line ::= [^\n]{1,300}
+words ::= [^\n]{1,40}
 n ::= [0-9]{1,9} ("." [0-9]{1,2})?
 term ::= n | "(" n " " [-+*] " " n ")"
 sum ::= term (" " [-+*] " " term){0,6} | "-"
 year ::= [0-9]{4} | "-"
 date ::= [0-9]{4} "-" [0-9]{2} "-" [0-9]{2}
 clock ::= [0-9]{2} ":" [0-9]{2}
-day ::= date | "-"
-month ::= [0-9]{4} "-" [0-9]{2} | "-"
 time ::= clock | "-"
 "#;
 
@@ -558,6 +578,41 @@ pub fn grammar(fields: &[&Field]) -> String {
     format!("root ::= {}{RULES}", lines.join(" \"\\n\" "))
 }
 
+/// A form about nobody, as long as most, and the text for it.
+pub fn sample() -> (String, Vec<Field>) {
+    let mut text = String::from("Letter\nJane Doe\nSpringfield\njane@example.com\n");
+    for (n, what) in ["garden", "kitchen", "cellar", "attic", "garage"]
+        .iter()
+        .cycle()
+        .take(20)
+        .enumerate()
+    {
+        text.push_str(&format!(
+            "{}. On {} May 2027 we look at the {what} and write down what is there.\n",
+            n + 1,
+            n + 1
+        ));
+    }
+    let kinds = [
+        "Name",
+        "Town",
+        "Email",
+        "First day",
+        "How many days",
+        "Room",
+    ];
+    let fields = (1..=12).zip(kinds.iter().cycle()).map(|(n, name)| {
+        let takes = match *name {
+            "First day" => Takes::Day,
+            "How many days" => Takes::Number,
+            "Room" => Takes::One(vec!["Garden".into(), "Kitchen".into()]),
+            _ => Takes::Text,
+        };
+        Field::new(n, &format!("{name} {n}"), takes)
+    });
+    (text, fields.collect())
+}
+
 /// A line of the answer: which field, and what goes there. `None` for the
 /// latter: nobody can tell.
 pub fn answer(line: &str) -> Option<(usize, Option<&str>)> {
@@ -567,19 +622,94 @@ pub fn answer(line: &str) -> Option<(usize, Option<&str>)> {
     Some((n.trim().parse().ok()?, (!blank).then_some(said)))
 }
 
+/// Whether `said` is a number that `text` has, written in another way: 1240 for
+/// "$1,240".
+fn has_number(text: &str, said: &str) -> bool {
+    let bare = |s: &str| {
+        let digits: String = s.chars().filter(|c| !matches!(c, ',' | '\'')).collect();
+        digits
+            .trim_matches(|c: char| !c.is_ascii_digit())
+            .to_string()
+    };
+    let is_one = |s: &str| s.len() > 3 && s.chars().all(|c| c.is_ascii_digit() || c == '.');
+    let said = said.trim();
+    is_one(&bare(said))
+        && said.chars().all(|c| !c.is_alphabetic())
+        && text.split_whitespace().any(|w| bare(w) == bare(said))
+}
+
 /// What to write in `field` for `said`, or `None` if `text` does not say that.
-/// A name that is in no text has been made up.
-pub fn wanted(field: &Field, said: &str, text: &str) -> Option<String> {
+/// A name or a date that is in no text has been made up. `today`: as
+/// "Tuesday, December 29, 2026".
+pub fn wanted(field: &Field, said: &str, text: &str, today: Option<&str>) -> Option<String> {
+    let all = format!(" {} ", label_key(text));
+    let known = |said: &str| {
+        let key = label_key(said);
+        !key.is_empty() && all.contains(&format!(" {key} ")) || has_number(text, said)
+    };
     match field.takes {
         Takes::Number => worked_out(said),
-        Takes::Text | Takes::Year => {
+        Takes::Text => {
             let said = one_line(said, usize::MAX);
-            let key = label_key(&said);
-            let known = format!(" {} ", label_key(text)).contains(&format!(" {key} "));
-            (known && !key.is_empty()).then_some(said)
+            // "penicillin and walnuts", for "to penicillin and to walnuts".
+            let each = || {
+                let parts = said.split([',', ';']).flat_map(|p| p.split(" and "));
+                let mut parts = parts.map(|p| p.trim()).filter(|p| !p.is_empty());
+                parts.all(|p| known(p.strip_prefix("and ").unwrap_or(p)))
+            };
+            (known(&said) || !label_key(&said).is_empty() && each()).then_some(said)
+        }
+        Takes::Year => known(said).then(|| one_line(said, usize::MAX)),
+        Takes::Day => {
+            let has = days::written(text);
+            let date = match days::written(said)[..] {
+                // Of "4/5/1988" the rest of the text may tell.
+                [] => days::written(&format!("{text} {said}"))
+                    .get(has.len())
+                    .copied(),
+                [first, ..] => Some(first),
+            };
+            // "12 November 2026", for "12 to 14 November 2026".
+            let words = || said.split_whitespace().all(known);
+            let date = date.filter(|d| has.contains(d) || words());
+            // "Next Monday" and "1 March" are days to come, but no birthdays.
+            let coming = || {
+                let name = label_key(&field.name);
+                let past = ["birth", "born"].iter().any(|w| name.contains(w));
+                let (_, days) = days::dates(said, today.filter(|_| !past)?)?;
+                let first = days.first().filter(|_| known(said))?;
+                Some((first.year, first.month as u32 + 1, first.day))
+            };
+            let (y, m, d) = date.or_else(coming)?;
+            Some(format!("{y}-{m:02}-{d:02}"))
+        }
+        Takes::Month => {
+            let has = days::written_months(text);
+            let mut said = days::written_months(said).into_iter();
+            let (y, m) = said.find(|m| has.contains(m))?;
+            Some(format!("{y}-{m:02}"))
         }
         _ => Some(said.to_string()),
     }
+}
+
+/// Whether the numbers of `sum` are all in `text`. Small ones may be there in
+/// words, or be counted. A model can also work something out in its head, and
+/// it does that badly.
+pub fn has_all_numbers(text: &str, sum: &str) -> bool {
+    let bare = |s: &str| {
+        let digits: String = s.chars().filter(|c| *c != ',').collect();
+        digits.parse::<f64>().ok()
+    };
+    let numbers = |s: &str| -> Vec<f64> {
+        let parts = s.split(|c: char| !c.is_ascii_digit() && c != '.' && c != ',');
+        let parts = parts.map(|p| p.trim_matches(['.', ',']));
+        parts.filter_map(bare).collect()
+    };
+    let there = numbers(text);
+    let small = |n: f64| n <= 12.0 && n.fract() == 0.0;
+    let known = |n: f64| small(n) || there.iter().any(|t| (t - n).abs() < 0.001);
+    numbers(sum).into_iter().all(known)
 }
 
 /// The value of a sum such as "(12 - 9) + 4 * 2". Two digits after the point

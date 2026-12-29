@@ -226,6 +226,33 @@ pub fn stop_all() {
     }
 }
 
+/// Whether `program`, a llama-server, finds a graphics card that it can use.
+/// Blocking, for a moment.
+pub fn has_card(program: &Path) -> bool {
+    let mut cmd = Command::new(program);
+    cmd.arg("--list-devices")
+        .env_clear()
+        .envs(passed_env())
+        .stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.output()
+        .is_ok_and(|out| lists_a_card(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Of "Available devices:" and a line for each, or "(none)".
+fn lists_a_card(said: &str) -> bool {
+    let mut lines = said
+        .lines()
+        .skip_while(|l| !l.starts_with("Available devices"));
+    let devices = lines.by_ref().skip(1).map(str::trim);
+    devices.filter(|l| !l.is_empty()).any(|l| l != "(none)")
+}
+
 impl ModelServer {
     /// Start the server and wait until it says it is ready. Blocking: call
     /// it before the async runtime, or from `spawn_blocking`.
@@ -468,6 +495,22 @@ mod tests {
         let mut out = Vec::new();
         lines(bytes, max, |l| out.push(l));
         out
+    }
+
+    #[test]
+    fn a_card_is_listed_or_there_is_none() {
+        let card = "Available devices:\n  Vulkan0: Tesla T4 (15606 MiB, 11550 MiB free)\n";
+        assert!(lists_a_card(card));
+        assert!(lists_a_card(&format!("load: a line before\n{card}")));
+        for none in [
+            "Available devices:\n  (none)\n",
+            "Available devices:\n",
+            "",
+            "error",
+        ] {
+            assert!(!lists_a_card(none), "{none}");
+        }
+        assert!(!has_card(Path::new("/no/such/llama-server")));
     }
 
     #[test]

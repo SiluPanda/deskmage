@@ -798,7 +798,7 @@ fn keep_model(
     id: Option<&str>,
     program: Option<&PathBuf>,
 ) -> Result<String, String> {
-    eprintln!("deskmage: loading the model …");
+    eprintln!("deskmage: loading the model … (the first time can take a few minutes)");
     let (m, _keeper) = models::keep(store, id, program)?;
     eprintln!("deskmage: {} is loaded. Ctrl-C lets go of it.", m.id);
     tokio::runtime::Builder::new_current_thread()

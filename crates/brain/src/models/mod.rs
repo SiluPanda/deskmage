@@ -20,4 +20,6 @@ pub mod store;
 mod tests;
 
 pub use kept::{Keeper, kept};
-pub use server::{ModelServer, PASSED_ENV, ServerError, ServerSpec, find_program, stop_all};
+pub use server::{
+    ModelServer, PASSED_ENV, ServerError, ServerSpec, find_program, has_card, stop_all,
+};

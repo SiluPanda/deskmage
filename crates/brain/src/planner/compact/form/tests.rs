@@ -196,13 +196,13 @@ Ada Byron, London
 Fields:
 1. Name
 2. Hours per week: a number
-3. First day: YYYY-MM-DD
+3. First day: the date, as the text has it
 4. Shift: Morning / Evening, or "late"
 5. Languages: any of English, French, Belgian, French
 6. I have a car: Yes / No"#;
     assert_eq!(question("Ada Byron, London", &asked), want);
     let rules = grammar(&asked);
-    let root = r#"root ::= "1: " line "\n" "2: " sum "\n" "3: " day "\n" "4: " (("Morning" | "Evening, or \"late\"") | "-") "\n" "5: " (("English" | "French, Belgian" | "French") (", " ("English" | "French, Belgian" | "French"))* | "-") "\n" "6: " ("Yes" | "No" | "-")"#;
+    let root = r#"root ::= "1: " line "\n" "2: " sum "\n" "3: " words "\n" "4: " (("Morning" | "Evening, or \"late\"") | "-") "\n" "5: " (("English" | "French, Belgian" | "French") (", " ("English" | "French, Belgian" | "French"))* | "-") "\n" "6: " ("Yes" | "No" | "-")"#;
     assert_eq!(rules.lines().next(), Some(root));
 
     let told = |n: usize, said: &str| -> Vec<String> {
@@ -238,7 +238,7 @@ fn an_answer_counts_only_if_the_text_says_so() {
 
     let field = |takes| Field::new(0, "x", takes);
     let text = "Ada Byron · 12 St James's Square, London\nada@example.org";
-    let written = |said: &str| wanted(&field(Takes::Text), said, text);
+    let written = |said: &str| wanted(&field(Takes::Text), said, text, None);
     assert_eq!(written("Ada  Byron").as_deref(), Some("Ada Byron"));
     assert_eq!(written("London").as_deref(), Some("London"));
     assert_eq!(
@@ -253,7 +253,7 @@ fn an_answer_counts_only_if_the_text_says_so() {
 
 #[test]
 fn a_number_is_worked_out() {
-    let of = |s: &str| wanted(&Field::new(0, "x", Takes::Number), s, "");
+    let of = |s: &str| wanted(&Field::new(0, "x", Takes::Number), s, "", None);
     for (sum, want) in [
         ("7", "7"),
         ("(12 - 9) + 4 * 2", "11"),
@@ -291,8 +291,158 @@ fn a_year_is_not_a_number_of_years() {
             &Field::new(0, "Year", Takes::Year),
             said,
             "since 2021, no. 20199",
+            None,
         )
     };
     assert_eq!(of("2021"), Some("2021".into()));
     assert_eq!(of("2019"), None);
+}
+
+/// The model copies a date, and the digits are made of it here. One that is
+/// not in the text has been made up.
+#[test]
+fn a_date_is_copied_and_then_put_in_digits() {
+    let day = |name: &str, said: &str, text: &str| {
+        let field = Field::new(0, name, Takes::Day);
+        wanted(&field, said, text, Some("Tuesday, December 29, 2026"))
+    };
+    let cv = "Work\nJanuary 2021 to present\nLiterature, 2013\nCan start on: 1 March 2027";
+    for said in [
+        "1 March 2027",
+        "2027-03-01",
+        "March 1, 2027",
+        "on 1 March 2027",
+    ] {
+        let got = day("Earliest start date", said, cv);
+        assert_eq!(got.as_deref(), Some("2027-03-01"), "{said}");
+    }
+    for made_up in [
+        "2021-01-01",
+        "2013-01-01",
+        "January 2021",
+        "2 March 2027",
+        "soon",
+    ] {
+        assert_eq!(day("Earliest start date", made_up, cv), None, "{made_up}");
+    }
+    let born = |said: &str| day("Date of birth", said, said);
+    for said in [
+        "4 May 1988",
+        "May 4th, 1988",
+        "4th of May 1988",
+        "Wednesday, 4 May 1988",
+        "04.05.1988",
+    ] {
+        assert_eq!(born(said).as_deref(), Some("1988-05-04"), "{said}");
+    }
+    assert_eq!(born("4 May"), None);
+    assert_eq!(born("31 February 1988"), None);
+    // Only another date tells which of the two is the month.
+    assert_eq!(born("4/5/1988"), None);
+    let text = "From 12/11/2026 to 14/11/2026";
+    assert_eq!(
+        day("From", "12/11/2026", text).as_deref(),
+        Some("2026-11-12")
+    );
+    let text = "From 11/12/2026 to 11/14/2026";
+    assert_eq!(
+        day("From", "11/12/2026", text).as_deref(),
+        Some("2026-11-12")
+    );
+    let text = "We stay from 12 to 14 November 2026.";
+    assert_eq!(
+        day("From", "12 November 2026", text).as_deref(),
+        Some("2026-11-12")
+    );
+    // A day to come needs no year.
+    let text = "Could you come on 14 January, or next Monday?";
+    assert_eq!(
+        day("First choice", "14 January", text).as_deref(),
+        Some("2027-01-14")
+    );
+    assert_eq!(
+        day("Second choice", "next Monday", text).as_deref(),
+        Some("2027-01-04")
+    );
+
+    let month = |said: &str| wanted(&Field::new(0, "Since", Takes::Month), said, cv, None);
+    assert_eq!(month("January 2021").as_deref(), Some("2021-01"));
+    assert_eq!(month("2021-01").as_deref(), Some("2021-01"));
+    assert_eq!(month("1 March 2027").as_deref(), Some("2027-03"));
+    assert_eq!(month("May 2020"), None);
+}
+
+/// Each thing of a list has to be in the text, the list need not be.
+#[test]
+fn a_list_is_made_of_what_the_text_has() {
+    let text = "I am allergic to penicillin and to walnuts. My sister is Leila Haddad.";
+    let written = |said: &str| wanted(&Field::new(0, "Allergies", Takes::Text), said, text, None);
+    for said in [
+        "penicillin and walnuts",
+        "penicillin, walnuts",
+        "walnuts; penicillin",
+    ] {
+        assert_eq!(written(said).as_deref(), Some(said));
+    }
+    for said in ["penicillin and peanuts", "penicillin, Leila Lovelace"] {
+        assert_eq!(written(said), None, "{said}");
+    }
+}
+
+/// What the model is asked before anything else is a question like any other.
+#[test]
+fn the_sample_is_as_long_as_most_forms() {
+    let (text, fields) = sample();
+    let fields: Vec<&Field> = fields.iter().collect();
+    assert_eq!(fields.len(), 12);
+    let asked = question(&text, &fields);
+    assert!((1500..2500).contains(&asked.len()), "{}", asked.len());
+    let rules = grammar(&fields);
+    for rule in ["\"1: \" line", "\"4: \" words", "\"5: \" sum", "\"Garden\""] {
+        assert!(rules.contains(rule), "{rules}");
+    }
+}
+
+/// The boxes around things have names of marks in Chrome on Linux. A date in
+/// one is still a field, and called by its own name.
+#[test]
+fn a_box_of_marks_has_no_name() {
+    let form = r#"
+        web_area "Flat"
+          group "MM"
+            static_text "Move-in date"
+            date_field "Move-in date"
+              text_field "Month Move-in date" = "0"
+              text_field "Day Move-in date" = "0"
+              text_field "Year Move-in date" = "0"
+          group "MM"
+            check_box "Cat" = "0"
+            check_box "Dog" = "0"
+        "#;
+    let form = page(&form.replace('M', "\u{fffc}").replace("\u{fffc}o", "Mo"));
+    let all = read(&form, 0);
+    let told: Vec<String> = all
+        .iter()
+        .map(|f| format!("{}: {:?}", f.name, f.takes))
+        .collect();
+    assert_eq!(told, ["Move-in date: Day", "Cat: Tick", "Dog: Tick"]);
+}
+
+#[test]
+fn a_number_may_be_written_in_another_way() {
+    let text = "The garage says about 1,240 dollars, or $980.50 without paint. Since 2021.";
+    let written = |said: &str| wanted(&Field::new(0, "Offer", Takes::Text), said, text, None);
+    for said in ["1240", "1,240", "$1,240", "980.50", "$980.50"] {
+        assert_eq!(written(said).as_deref(), Some(said));
+    }
+    for said in ["1250", "124", "1240 euros", "12.40"] {
+        assert_eq!(written(said), None, "{said}");
+    }
+    let number = |name: &str, hint: &str| asks_for_a_number(name, hint);
+    assert!(number("Vegetarian meals", "How many"));
+    assert!(number("Estimated cost in dollars", ""));
+    assert!(!number(
+        "Phone number",
+        "Tell us how many times we may call"
+    ));
 }

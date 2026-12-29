@@ -99,6 +99,69 @@ pub(crate) fn in_digits(text: &str, field: &str, today: Day) -> Option<String> {
     }
 }
 
+/// The dates that `text` has with their year, in its order: the year, the month
+/// and the day. "4 May 1988", "May 4th, 1988", "1988-05-04", "04.05.1988".
+/// "4/5/1988" is one only if another date there tells which is the month.
+pub(crate) fn written(text: &str) -> Vec<(u32, u32, u32)> {
+    let words: Vec<String> = text.split_whitespace().map(plain).collect();
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let parts = |w: &str, by: char| -> Option<[u32; 3]> {
+        let all: Option<Vec<u32>> = w.split(by).map(|n| n.parse().ok()).collect();
+        all?.try_into().ok()
+    };
+    // The day first, or the month, where that shows.
+    let slashed = words.iter().filter_map(|w| parts(w, '/'));
+    let first = slashed.clone().any(|[a, b, _]| a > 12 && b <= 12);
+    let second = slashed.clone().any(|[a, b, _]| a <= 12 && b > 12);
+    let in_digits = |w: &str| {
+        if let Some([y, m, d]) = parts(w, '-').or(parts(w, '/')).filter(|n| n[0] > 1900) {
+            return Some((y, m, d));
+        }
+        if let Some([d, m, y]) = parts(w, '.') {
+            return Some((y, m, d));
+        }
+        match parts(w, '/')? {
+            [d, m, y] if d == m || first && !second => Some((y, m, d)),
+            [m, d, y] if second && !first => Some((y, m, d)),
+            _ => None,
+        }
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let year = |w: Option<&&str>| w.and_then(|w| w.parse().ok()).filter(|y| *y > 1900);
+        let named = month_and_day(&words[i..]).and_then(|(n, month, day)| {
+            let at = i + n + usize::from(words.get(i + n) == Some(&"of"));
+            Some((at + 1 - i, (year(words.get(at))?, month as u32 + 1, day)))
+        });
+        let (n, date) = named.map_or((1, in_digits(words[i])), |(n, d)| (n, Some(d)));
+        i += n;
+        out.extend(date.filter(|(y, m, d)| {
+            (1..=12).contains(m) && (1..=length(*m as usize - 1, *y)).contains(d)
+        }));
+    }
+    out
+}
+
+/// The months that `text` has with their year, as "January 2021" and
+/// "2021-01" are.
+pub(crate) fn written_months(text: &str) -> Vec<(u32, u32)> {
+    let words: Vec<String> = text.split_whitespace().map(plain).collect();
+    let year = |w: &str| w.parse().ok().filter(|y: &u32| (1901..10000).contains(y));
+    let named = words.windows(2).filter_map(|w| {
+        let month = month_of(&w[0])? as u32 + 1;
+        Some((year(&w[1])?, month))
+    });
+    let in_digits = words.iter().filter_map(|w| {
+        let (a, b) = w.split_once(['-', '/'])?;
+        let (y, m) = year(a).map(|y| (y, b)).or_else(|| Some((year(b)?, a)))?;
+        let m = m.parse().ok().filter(|m| (1..=12).contains(m))?;
+        Some((y, m))
+    });
+    let days = written(text).into_iter().map(|(y, m, _)| (y, m));
+    named.chain(in_digits).chain(days).collect()
+}
+
 /// `request` with a date in place of "in a month": a small model finds no day
 /// in those words, whatever it is told beside them.
 pub fn dated(request: &str, today: &str) -> Option<String> {
