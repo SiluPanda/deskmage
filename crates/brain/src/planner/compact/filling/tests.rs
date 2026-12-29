@@ -315,6 +315,29 @@ fn only_some_requests_are_about_a_form() {
     assert_eq!((w.text.as_deref(), w.source), (Some(text), None));
     let w = wish("fill in the form with my resume").unwrap();
     assert_eq!((w.text, w.source.as_deref()), (None, Some("resume")));
+    // What to read can come first.
+    for (request, source) in [
+        (
+            "Read the CV, then fill in the job application for that person.",
+            Some("cv"),
+        ),
+        ("open my notes and fill in the claim form", Some("notes")),
+        (
+            "Use the Job Desk page. Look at the letter tab and fill in the form",
+            Some("letter tab"),
+        ),
+        ("Use the page that is open and fill in the form", None),
+        (
+            "read the CV, then fill in the form with my resume",
+            Some("resume"),
+        ),
+    ] {
+        assert_eq!(
+            wish(request).unwrap().source.as_deref(),
+            source,
+            "{request}"
+        );
+    }
     let w = wish("fill in the form with my details").unwrap();
     assert_eq!((w.text, w.source), (None, None));
     for other in [

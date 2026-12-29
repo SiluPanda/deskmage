@@ -160,10 +160,21 @@ impl Wish {
             s => (s, given),
         };
         let source = after(what, &["from"]).or(named).filter(|_| given.is_none());
+        // "Read my CV, then fill in the application."
+        let read_first = || {
+            let mut rest = &request[..request.len() - what.len()];
+            let mut last = None;
+            while let Some(s) = after(rest, &["read", "open", "look at", "take", "use"]) {
+                let a_text = is(s, &TEXTS) && !is(s, &["page", "form", "application"]);
+                last = a_text.then(|| name_at(s)).flatten().or(last);
+                rest = s;
+            }
+            last.filter(|_| given.is_none())
+        };
         let has = |words: &[&str]| after(request, words).is_some();
         Some(Wish {
             text: given.map(str::to_string),
-            source: source.and_then(name_at),
+            source: source.and_then(name_at).or_else(read_first),
             form,
             end: match (has(&["submit", "send it", "send in"]), has(SAVE)) {
                 (true, _) => Some(SUBMIT),
