@@ -1527,6 +1527,14 @@ public func od_ax_draws_at_once(_ handle: UInt64) -> Int32 {
     return counted == .success && inside == 0 ? 1 : 0
 }
 
+/// May the app of `handle` read a field only when the focus comes to it or
+/// leaves it? So do many pages in Firefox.
+@_cdecl("od_ax_reads_on_leaving")
+public func od_ax_reads_on_leaving(_ handle: UInt64) -> Int32 {
+    guard let entry = lookup(handle) else { return 0 }
+    return isGecko(entry.pid) ? 1 : 0
+}
+
 /// The least and the most that `handle` takes as a number go into `out`, and
 /// where it stands, if that is a number. Returns 1 if it tells them.
 @_cdecl("od_ax_range")

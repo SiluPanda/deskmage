@@ -63,6 +63,7 @@ unsafe extern "C" {
     fn od_ax_takes_value(handle: u64, lines: i32) -> i32;
     fn od_ax_taken(handle: u64) -> i32;
     fn od_ax_draws_at_once(handle: u64) -> i32;
+    fn od_ax_reads_on_leaving(handle: u64) -> i32;
     fn od_ax_range(handle: u64, out: *mut f64) -> i32;
     fn od_ax_open_app(name: *const c_char, len: *mut isize) -> *mut u8;
     fn od_ax_open_url(url: *const c_char, len: *mut isize) -> *mut u8;
@@ -395,6 +396,12 @@ pub(crate) fn ax_taken(handle: u64) -> Taken {
 pub(crate) fn ax_draws_at_once(handle: u64) -> bool {
     // SAFETY: Takes a plain number; for an unknown handle it is a no.
     unsafe { od_ax_draws_at_once(handle) == 1 }
+}
+
+/// Whether the app may read a field only when the focus comes or goes.
+pub(crate) fn ax_reads_on_leaving(handle: u64) -> bool {
+    // SAFETY: Takes a plain number; for an unknown handle it is a no.
+    unsafe { od_ax_reads_on_leaving(handle) == 1 }
 }
 
 /// How far a slider goes, and where it stands.

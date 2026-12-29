@@ -1984,6 +1984,13 @@ impl PlatformAccessibility for WinAccessibility {
         })
     }
 
+    fn reads_on_leaving(&self, handle: NativeHandle) -> PlatformFuture<'_, bool> {
+        self.worker.call(move |u| {
+            let (_, framework) = toolkit(&u.element(handle)?);
+            Ok(framework == "Gecko")
+        })
+    }
+
     fn range(&self, handle: NativeHandle) -> PlatformFuture<'_, Option<SliderRange>> {
         self.worker.call(move |u| {
             let el = u.element(handle)?;

@@ -80,6 +80,8 @@ struct Ways {
     plain: bool,
     /// The page adds what the box for a name gets to a list, and empties it.
     adds: bool,
+    /// It does so once the focus has left that, as in Firefox.
+    on_leaving: bool,
     /// Or it never tells what is in it, as some do outside of a page.
     silent: bool,
     /// After so many looks nobody gets to see all that is there.
@@ -171,6 +173,7 @@ const MAC: Ways = Ways {
     tears: false,
     plain: false,
     adds: false,
+    on_leaving: false,
     silent: false,
     unseen: None,
     learns: Duration::ZERO,
@@ -280,6 +283,8 @@ struct State {
     /// What the page has heard of them.
     date: String,
     name: String,
+    /// What it was when the focus came there.
+    named: String,
     added: Vec<String>,
     hours: String,
     volume: f64,
@@ -367,6 +372,7 @@ impl Page {
                 parts: Default::default(),
                 date: String::new(),
                 name: String::new(),
+                named: String::new(),
                 added: Vec::new(),
                 hours: String::new(),
                 volume: 50.0,
@@ -606,6 +612,11 @@ impl Page {
         if s.focus != h {
             s.behind |= self.its.lost == Some(h);
             s.tell_date();
+            if self.its.on_leaving && s.focus == NAME && s.named != s.name {
+                let name = s.name.clone();
+                s.added.push(name);
+            }
+            s.named = s.name.clone();
             s.focus = h;
             s.ready = Instant::now() + self.its.busy;
             s.typed.clear();
@@ -716,7 +727,9 @@ impl PlatformAccessibility for Page {
                 ElementOp::SetValue(v) if h.0 == NAME && self.its.adds => {
                     self.state.lock().unwrap().added.push(v);
                 }
-                ElementOp::SetValue(v) if h.0 == NAME && self.its.silent => {
+                ElementOp::SetValue(v)
+                    if h.0 == NAME && (self.its.silent || self.its.on_leaving) =>
+                {
                     self.state.lock().unwrap().name = v;
                 }
                 ElementOp::SetValue(v) => match self.its.set {
@@ -770,6 +783,9 @@ impl PlatformAccessibility for Page {
                 _ => Taken::Heard,
             })
         })
+    }
+    fn reads_on_leaving(&self, _: NativeHandle) -> PlatformFuture<'_, bool> {
+        Box::pin(async move { Ok(self.its.on_leaving) })
     }
     fn draws_at_once(&self, h: NativeHandle) -> PlatformFuture<'_, bool> {
         Box::pin(async move { Ok(self.its.plain && h.0 == BODY) })
@@ -1602,6 +1618,25 @@ async fn a_box_that_is_empty_again_gets_its_text_once() {
         assert_eq!(done, BatchStatus::Completed, "{mode:?}");
         assert_eq!(page.state.lock().unwrap().added, ["Milk"], "{mode:?}");
         assert!(page.input.posted().is_empty(), "{mode:?}");
+    }
+}
+
+/// Firefox says that a field is done with once the focus leaves it, if what is
+/// there came after the focus. Many pages do nothing before that.
+#[tokio::test(start_paused = true)]
+async fn a_page_hears_that_a_field_is_done_with() {
+    for mode in [ExecMode::Auto, ExecMode::Drive, ExecMode::Background] {
+        let (page, e) = Page::new(Ways {
+            on_leaving: true,
+            ..LINUX
+        });
+        page.focus_on(HOURS);
+        let done = set(&e, mode, "Name", "Dana").await;
+        assert_eq!(done, BatchStatus::Completed, "{mode:?}");
+        page.focus_on(HOURS);
+        let s = page.state.lock().unwrap();
+        assert_eq!(s.name, "Dana", "{mode:?}");
+        assert_eq!(s.added, ["Dana"], "{mode:?}");
     }
 }
 

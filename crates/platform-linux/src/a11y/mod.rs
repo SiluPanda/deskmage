@@ -4278,7 +4278,8 @@ impl PlatformAccessibility for LinuxAccessibility {
         })
     }
 
-    /// Apps made with GTK and Qt may: both tell them when the focus moves.
+    /// Apps made with GTK and Qt may: both tell them when the focus moves. So
+    /// may pages in Firefox.
     fn reads_on_leaving(&self, handle: NativeHandle) -> PlatformFuture<'_, bool> {
         Box::pin(async move {
             let obj = self.object(handle)?;
@@ -4291,7 +4292,7 @@ impl PlatformAccessibility for LinuxAccessibility {
                         // Only a click moves the focus there.
                         return Ok(!inner.only_closes(&conn, &a, &obj).await);
                     }
-                    Ok(a.gtk3 || a.qt)
+                    Ok(a.gtk3 || a.qt || a.gecko)
                 })
                 .await
         })
