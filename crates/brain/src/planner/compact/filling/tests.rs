@@ -489,3 +489,20 @@ fn years_are_added_up_from_the_text() {
     let steps = line("3: Yes");
     assert!(steps.contains("\"12\""), "{steps}");
 }
+
+/// A CV says more than a list has entries for.
+#[test]
+fn an_entry_that_the_answer_names_needs_no_question() {
+    let choices = ["High school", "Bachelor's degree", "Master's degree"].map(str::to_string);
+    let of = |said: &str| meant(said, &choices);
+    assert_eq!(of("Master's degree in Economics"), Some("Master's degree"));
+    assert_eq!(of("master's DEGREE"), Some("Master's degree"));
+    for none in [
+        "Nurse",
+        "Master",
+        "Bachelor's degree and Master's degree",
+        "",
+    ] {
+        assert_eq!(of(none), None, "{none}");
+    }
+}

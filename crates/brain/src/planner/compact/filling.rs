@@ -185,6 +185,20 @@ impl Wish {
     }
 }
 
+/// The only one of `choices` that is named in `said`.
+fn meant<'a>(said: &str, choices: &'a [String]) -> Option<&'a str> {
+    let said = format!(" {} ", label_key(said));
+    let is_in = |c: &&String| {
+        let key = label_key(c);
+        !key.is_empty() && said.contains(&format!(" {key} "))
+    };
+    let mut named = choices.iter().filter(is_in);
+    named
+        .next()
+        .filter(|_| named.next().is_none())
+        .map(|c| &**c)
+}
+
 /// The names of the same thing.
 fn also_called(name: &str) -> Vec<&str> {
     const CV: [&str; 4] = ["cv", "resume", "résumé", "curriculum vitae"];
@@ -387,6 +401,10 @@ impl Filling {
                     match &*known {
                         // It was asked with those before.
                         Known::Write(_, n) if *n >= TRIES => Known::Failed,
+                        // "Master's degree in Economics" for "Master's degree".
+                        Known::Write(v, n) if meant(v, choices).is_some() => {
+                            Known::Write(meant(v, choices).unwrap_or_default().into(), *n)
+                        }
                         _ => Known::Choices(choices.clone()),
                     }
                 }
