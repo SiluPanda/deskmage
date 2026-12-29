@@ -1195,6 +1195,7 @@ private func focus(_ handle: UInt64, _ entry: HandleEntry) -> Int32 {
 /// person does. Contacts shows what is put in its other fields too, but saves
 /// only the one that has the cursor, or had it.
 private func fillIn(_ handle: UInt64, _ entry: HandleEntry, _ text: String) -> Int32 {
+    if isUnheard(entry.element, pid: entry.pid) { return AXError.attributeUnsupported.rawValue }
     let (v, _) = copyMany(entry.element, ["AXRole", "AXFocused"])
     if textRoles.contains(asString(v[0]) ?? ""), asBool(v[1]) == false, settable(entry.element, "AXFocused"),
         focus(handle, entry) == AXError.invalidUIElement.rawValue
@@ -1362,6 +1363,35 @@ public func od_test_text_changes(_ old: UnsafePointer<CChar>?, _ new: UnsafePoin
     return was as String == now ? Int32(replaced) : -1
 }
 
+/// Is `el` an editor in a page of Chromium? It shows a text that is put in,
+/// and the page never hears of that: only of what is typed. Unlike any other
+/// field there, it has its text inside.
+private func isUnheard(_ el: AXUIElement, pid: pid_t) -> Bool {
+    guard isChromium(pid), let role = asString(copyAttr(el, "AXRole")), role == "AXTextArea" || role == "AXTextField"
+    else { return false }
+    var inside: CFIndex = 0
+    return AXUIElementGetAttributeValueCount(el, "AXChildren" as CFString, &inside) == .success && inside > 0
+}
+
+/// Does what `handle` stands for take a value? 0 for one that needs to be
+/// typed.
+@_cdecl("od_ax_takes_value")
+public func od_ax_takes_value(_ handle: UInt64) -> Int32 {
+    guard let entry = lookup(handle) else { return 1 }
+    return isUnheard(entry.element, pid: entry.pid) ? 0 : 1
+}
+
+/// The least and the most that `handle` takes as a number go into `out`.
+/// Returns 1 if it tells them.
+@_cdecl("od_ax_range")
+public func od_ax_range(_ handle: UInt64, _ out: UnsafeMutablePointer<Double>?) -> Int32 {
+    guard let out, let entry = lookup(handle) else { return 0 }
+    let (v, _) = copyMany(entry.element, ["AXMinValue", "AXMaxValue"])
+    guard let low = v[0] as? NSNumber, let high = v[1] as? NSNumber else { return 0 }
+    (out[0], out[1]) = (low.doubleValue, high.doubleValue)
+    return 1
+}
+
 private func setValue(_ el: AXUIElement, pid: pid_t, _ text: String) -> Int32 {
     guard let role = asString(copyAttr(el, "AXRole")), numberRoles.contains(role) else {
         return setText(el, pid: pid, text)
@@ -1372,8 +1402,10 @@ private func setValue(_ el: AXUIElement, pid: pid_t, _ text: String) -> Int32 {
         return now.doubleValue == n ? 0 : act(el, "AXPress")
     }
     // Chromium takes a number only as a text. At any other it says that all is
-    // well, and empties the box.
-    let value: CFTypeRef = isChromium(pid) ? inDigits(text, n) as CFString : n as CFNumber
+    // well, and empties the box. A slider in a page of WebKit says so, and
+    // stays where it is.
+    let digits = isChromium(pid) || role == "AXSlider" && !isGecko(pid) && webArea(around: el) != nil
+    let value: CFTypeRef = digits ? inDigits(text, n) as CFString : n as CFNumber
     return AXUIElementSetAttributeValue(el, "AXValue" as CFString, value).rawValue
 }
 

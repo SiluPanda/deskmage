@@ -10,7 +10,7 @@
 use super::Part;
 
 /// In small letters, with `|` between them.
-pub(super) const NAMES: [(Part, &str); 6] = [
+pub(super) const NAMES: [(Part, &str); 7] = [
     (
         Part::Year,
         "year|年|rok|år|año|ano|tahun|année|година|an|anno|any|godina|jaar|leto|năm|\
@@ -24,6 +24,14 @@ pub(super) const NAMES: [(Part, &str); 6] = [
          mesec|mesiac|miesiąc|mjesec|monat|månad|měsíc|tháng|μήνας|месяц|місяць|\
          เดือน|월|buwan|kuu|mēnesis|महीना|মাস|mėnesis|mėnuo|माह|\
          חודש|شهر|ماه|الشهر",
+    ),
+    (
+        Part::Week,
+        "week|semana|週|주|uge|uke|vecka|woche|semaine|settimana|setmana|minggu|linggo|\
+         tydzień|týden|týždeň|teden|tjedan|hét|hafta|viikko|nädal|nedēļa|savaitė|\
+         săptămână|tuần|εβδομάδα|неделя|тиждень|седмица|недеља|हफ़्ता|সপ্তাহ|\
+         สัปดาห์|周|星期|\
+         שבוע|هفته|الأسبوع",
     ),
     (
         Part::Day,

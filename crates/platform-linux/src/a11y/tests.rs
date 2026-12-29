@@ -527,6 +527,10 @@ async fn a_number_that_does_not_arrive_is_no_success() {
     let (ax, _server) = backend(&desk, None);
     let s = ax.snapshot(&visible()).await.unwrap().remove(0);
     let speed = find(&s, "Speed").handle;
+    // A share of it can be worked out.
+    assert_eq!(ax.range(speed).await.unwrap(), Some((0.0, 100.0)));
+    let button = find(&s, "Sign in").handle;
+    assert_eq!(ax.range(button).await.unwrap(), None);
     let set = async |v: &str| ax.perform(speed, ElementOp::SetValue(v.into())).await;
     let lost = set("35").await;
     assert!(matches!(lost, Err(PlatformError::NotTaken(_))), "{lost:?}");

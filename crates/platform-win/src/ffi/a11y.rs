@@ -47,13 +47,14 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationEventHandler_Impl, IUIAutomationExpandCollapsePattern,
     IUIAutomationFocusChangedEventHandler, IUIAutomationFocusChangedEventHandler_Impl,
     IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
-    IUIAutomationPropertyChangedEventHandler, IUIAutomationScrollPattern,
-    IUIAutomationSelectionItemPattern, IUIAutomationStructureChangedEventHandler,
-    IUIAutomationStructureChangedEventHandler_Impl, IUIAutomationTextPattern,
-    IUIAutomationTogglePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
-    StructureChangeType, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
-    TextUnit_Character, TreeScope, TreeScope_Children, TreeScope_Descendants, TreeScope_Element,
-    TreeScope_Subtree, UIA_EVENT_ID, UIA_PATTERN_ID, UIA_PROPERTY_ID,
+    IUIAutomationPropertyChangedEventHandler, IUIAutomationRangeValuePattern,
+    IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern,
+    IUIAutomationStructureChangedEventHandler, IUIAutomationStructureChangedEventHandler_Impl,
+    IUIAutomationTextPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker,
+    IUIAutomationValuePattern, StructureChangeType, TextPatternRangeEndpoint_End,
+    TextPatternRangeEndpoint_Start, TextUnit_Character, TreeScope, TreeScope_Children,
+    TreeScope_Descendants, TreeScope_Element, TreeScope_Subtree, UIA_EVENT_ID, UIA_PATTERN_ID,
+    UIA_PROPERTY_ID,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DC_HASDEFID, DM_GETDEFID, ES_READONLY, GA_ROOT, GWL_STYLE, GetAncestor, GetClassNameW,
@@ -236,6 +237,19 @@ fn pattern_of<T: Interface>(el: &IUIAutomationElement, id: i32) -> Option<T> {
     // SAFETY: asks a live element for a pattern interface; an element
     // without the pattern answers with an error or null, both None.
     unsafe { el.GetCurrentPatternAs::<T>(UIA_PATTERN_ID(id)).ok() }
+}
+
+/// The pattern of a slider for its number. Those of Windows' own apps have no
+/// other value.
+fn ranged(el: &IUIAutomationElement) -> Option<IUIAutomationRangeValuePattern> {
+    pattern_of(el, pattern::RANGE_VALUE)
+}
+
+/// Where the slider `el` stands.
+fn number_of(el: &IUIAutomationElement) -> Option<String> {
+    // SAFETY: a getter on a live pattern.
+    let n = unsafe { ranged(el)?.CurrentValue() }.ok()?;
+    n.is_finite().then(|| uia::number(n))
 }
 
 /// The text of a document that is written in, as Notepad's, or of a field. Of
@@ -803,7 +817,11 @@ impl Uia {
                     _ if n.secure => None,
                     Role::TextArea => document_text(&el).filter(|v| !v.is_empty()),
                     _ if n.ticked.is_some() => n.ticked.map(str::to_string),
-                    _ => values.get(&n.identity).cloned(),
+                    _ => {
+                        let told = values.get(&n.identity).cloned();
+                        let slides = told.is_none() && n.role == Role::Slider;
+                        slides.then(|| number_of(&el)).flatten().or(told)
+                    }
                 },
                 role: n.role,
                 label: n.name,
@@ -850,6 +868,8 @@ impl Uia {
                 .map(|b| field_text(fresh, &text(&b))),
         };
         let value = value.filter(|v| !v.is_empty());
+        let slides = value.is_none() && n.role == Role::Slider;
+        let value = slides.then(|| number_of(fresh)).flatten().or(value);
         // SAFETY: a walker call on a live element, its result's cache read.
         let parent_label = unsafe {
             self.walker
@@ -888,6 +908,43 @@ impl Uia {
             // SAFETY: the same; the last one has no next.
             unsafe { self.walker.GetNextSiblingElementBuildCache(at, &self.one) }.ok()
         })
+    }
+
+    /// What the field `el` has in it, if it is one in a page of Chromium.
+    fn holds(&self, el: &IUIAutomationElement) -> uia::Holds {
+        let (kind, framework) = toolkit(el);
+        let inside = self.inside(el).map(|el| read_cached(&el).control_type);
+        uia::holds(kind, &framework, inside)
+    }
+
+    fn set_value(&self, el: &IUIAutomationElement, text: &str) -> PlatformResult<()> {
+        let e = err("set value");
+        if toolkit(el).0 == control::SLIDER
+            && let Some(p) = ranged(el)
+        {
+            let n = text.trim().parse::<f64>().ok().filter(|n| n.is_finite());
+            let n = n.ok_or_else(|| PlatformError::NotTaken("this takes a number".into()))?;
+            // SAFETY: a call on a live pattern.
+            return unsafe { p.SetValue(n) }.map_err(e);
+        }
+        match self.holds(el) {
+            uia::Holds::Nothing => {}
+            uia::Holds::Parts => {
+                let why = "this has no value but in its parts: set each of them instead";
+                return Err(PlatformError::NotTaken(why.into()));
+            }
+            uia::Holds::Text => {
+                return Err(PlatformError::unsupported(
+                    "set value: the page of an editor hears only of what is typed",
+                ));
+            }
+        }
+        let p = pattern_of::<IUIAutomationValuePattern>(el, pattern::VALUE).ok_or_else(|| {
+            PlatformError::unsupported("set value: the element has no value to set")
+        })?;
+        let v = BSTR::from(keys::with_line_ends(text));
+        // SAFETY: a call on a live pattern; the BSTR outlives it.
+        unsafe { p.SetValue(&v) }.map_err(e)
     }
 
     fn live(&mut self, el: &IUIAutomationElement) -> PlatformResult<LiveElement> {
@@ -1168,14 +1225,7 @@ impl Uia {
             ElementOp::ShowMenu => self.show_menu(el),
             // SAFETY: a call on a live element.
             ElementOp::Focus => unsafe { el.SetFocus() }.map_err(err("focus")),
-            ElementOp::SetValue(v) => {
-                let p = pattern_of::<IUIAutomationValuePattern>(el, pattern::VALUE).ok_or_else(
-                    || PlatformError::unsupported("set value: the element has no value to set"),
-                )?;
-                let v = BSTR::from(keys::with_line_ends(&v));
-                // SAFETY: a call on a live pattern; the BSTR outlives it.
-                unsafe { p.SetValue(&v) }.map_err(err("set value"))
-            }
+            ElementOp::SetValue(v) => self.set_value(el, &v),
             ElementOp::InsertText(t) => insert(el, &t),
             ElementOp::ScrollBy { dx, dy } => self.scroll(el, dx, dy),
             ElementOp::Raise => self.raise(el),
@@ -1781,11 +1831,26 @@ impl PlatformAccessibility for WinAccessibility {
     }
 
     fn offers<'a>(&'a self, handle: NativeHandle, op: &'a ElementOp) -> PlatformFuture<'a, bool> {
-        if !matches!(op, ElementOp::InsertText(_)) {
-            return Box::pin(async { Ok(true) });
+        match op {
+            ElementOp::InsertText(_) => self
+                .worker
+                .call(move |u| Ok(takes_text(&u.element(handle)?).is_some())),
+            ElementOp::SetValue(_) => self
+                .worker
+                .call(move |u| Ok(u.holds(&u.element(handle)?) != uia::Holds::Text)),
+            _ => Box::pin(async { Ok(true) }),
         }
-        self.worker
-            .call(move |u| Ok(takes_text(&u.element(handle)?).is_some()))
+    }
+
+    fn range(&self, handle: NativeHandle) -> PlatformFuture<'_, Option<(f64, f64)>> {
+        self.worker.call(move |u| {
+            let el = u.element(handle)?;
+            let bounds = ranged(&el).and_then(|p| {
+                // SAFETY: getters on a live pattern.
+                unsafe { p.CurrentMinimum().ok().zip(p.CurrentMaximum().ok()) }
+            });
+            Ok(bounds.filter(|(from, to)| from < to))
+        })
     }
 
     fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {

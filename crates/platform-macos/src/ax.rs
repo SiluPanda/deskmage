@@ -440,13 +440,16 @@ impl PlatformAccessibility for MacAccessibility {
     }
 
     fn offers<'a>(&'a self, handle: NativeHandle, op: &'a ElementOp) -> PlatformFuture<'a, bool> {
-        let inserts = matches!(op, ElementOp::InsertText(_));
-        Box::pin(async move {
-            match inserts {
-                true => blocking(move || Ok(ffi::ax_inserts(handle.0))).await,
-                false => Ok(true),
-            }
-        })
+        let ask = match op {
+            ElementOp::InsertText(_) => ffi::ax_inserts,
+            ElementOp::SetValue(_) => ffi::ax_takes_value,
+            _ => return Box::pin(async { Ok(true) }),
+        };
+        Box::pin(blocking(move || Ok(ask(handle.0))))
+    }
+
+    fn range(&self, handle: NativeHandle) -> PlatformFuture<'_, Option<(f64, f64)>> {
+        Box::pin(blocking(move || Ok(ffi::ax_range(handle.0))))
     }
 
     fn perform(&self, handle: NativeHandle, op: ElementOp) -> PlatformFuture<'_, ()> {

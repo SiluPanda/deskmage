@@ -281,6 +281,11 @@ pub trait PlatformAccessibility: Send + Sync {
         Box::pin(async { Ok(true) })
     }
 
+    /// The least and the most that a slider takes. `None`: it does not tell.
+    fn range(&self, _handle: NativeHandle) -> PlatformFuture<'_, Option<(f64, f64)>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Whether the element's app may read a field only when the focus comes
     /// to it or leaves it, as GNOME's Calendar does with a date. Text that is
     /// put in through accessibility does not move the focus, and neither does

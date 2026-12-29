@@ -1379,12 +1379,17 @@ async fn set_number(conn: &Connection, obj: &ObjRef, text: &str) -> PlatformResu
     set_current(conn, obj, n).await
 }
 
-/// The number that `text` says, if the box `obj` takes that.
-async fn number_for(conn: &Connection, obj: &ObjRef, text: &str) -> PlatformResult<f64> {
+/// The least and the most that `obj` takes as a number, if it tells.
+async fn range_of(conn: &Connection, obj: &ObjRef) -> Option<(f64, f64)> {
     let (b, p) = (obj.bus.as_str(), obj.path.as_str());
     let bound = async |name| property::<f64>(conn, b, p, VALUE, name).await.ok();
     let (min, max) = (bound("MinimumValue").await, bound("MaximumValue").await);
-    let range = min.zip(max).filter(|(a, b)| a < b);
+    min.zip(max).filter(|(a, b)| a < b)
+}
+
+/// The number that `text` says, if the box `obj` takes that.
+async fn number_for(conn: &Connection, obj: &ObjRef, text: &str) -> PlatformResult<f64> {
+    let range = range_of(conn, obj).await;
     let n = text.trim().parse::<f64>().ok().filter(|n| n.is_finite());
     match (n, range) {
         (Some(n), Some((min, max))) if n < min || n > max => {}
@@ -3958,6 +3963,19 @@ impl PlatformAccessibility for LinuxAccessibility {
                         return Ok(false);
                     }
                     inner.told(&obj.bus, offers(&conn, &obj, &op, &a).await)
+                })
+                .await
+        })
+    }
+
+    fn range(&self, handle: NativeHandle) -> PlatformFuture<'_, Option<(f64, f64)>> {
+        Box::pin(async move {
+            let obj = self.object(handle)?;
+            let inner = self.inner.clone();
+            self.bus
+                .run(async move {
+                    let conn = inner.conn().await?;
+                    Ok(range_of(&conn, &obj).await)
                 })
                 .await
         })

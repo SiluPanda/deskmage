@@ -85,6 +85,7 @@ pub mod property {
 pub mod pattern {
     pub const INVOKE: i32 = 10000;
     pub const VALUE: i32 = 10002;
+    pub const RANGE_VALUE: i32 = 10003;
     pub const SCROLL: i32 = 10004;
     pub const EXPAND_COLLAPSE: i32 = 10005;
     pub const WINDOW: i32 = 10009;
@@ -181,6 +182,40 @@ pub fn kept_value(v: &str) -> String {
         false => v.to_string(),
     };
     shorten_value(lines)
+}
+
+/// A slider's number as a person writes it: no `.0` on whole numbers.
+pub fn number(n: f64) -> String {
+    match n.fract() == 0.0 && n.abs() < 1e15 {
+        true => (n as i64).to_string(),
+        false => n.to_string(),
+    }
+}
+
+/// What a text field in a page of Chromium has in it, by the control types of
+/// the first few things there. Most have nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Holds {
+    Nothing,
+    /// The parts of a date, which has no value of its own.
+    Parts,
+    /// The text of an editor. Its page does not hear of one that is put in.
+    Text,
+}
+
+/// How many of them tell which it is. A week begins with the word for it.
+pub const TELLING: usize = 3;
+
+pub fn holds(kind: i32, framework: &str, inside: impl Iterator<Item = i32>) -> Holds {
+    if kind != control::EDIT || framework != "Chrome" {
+        return Holds::Nothing;
+    }
+    inside
+        .take(TELLING)
+        .fold(Holds::Nothing, |so_far, kind| match (so_far, kind) {
+            (Holds::Parts, _) | (_, control::SPINNER) => Holds::Parts,
+            _ => Holds::Text,
+        })
 }
 
 /// So much of its text an edit window tells as its value, in UTF-16. Of a
@@ -528,6 +563,29 @@ mod tests {
         assert_eq!(role(control::WINDOW), Role::Window);
         assert_eq!(role(control::MENU_BAR), Role::Other("menu_bar".into()));
         assert_eq!(role(59999), Role::Other("uia_control_59999".into()));
+    }
+
+    /// As they are in Chrome and Edge.
+    #[test]
+    fn an_editor_has_its_text_inside() {
+        let edit = |inside: &[i32]| holds(control::EDIT, "Chrome", inside.iter().copied());
+        assert_eq!(edit(&[]), Holds::Nothing);
+        assert_eq!(edit(&[control::TEXT]), Holds::Text);
+        assert_eq!(edit(&[control::LIST, control::GROUP]), Holds::Text);
+        let [day, slash, open] = [control::SPINNER, control::TEXT, control::BUTTON];
+        assert_eq!(edit(&[day, slash, day, slash, day, open]), Holds::Parts);
+        // "Week 03, 2027"
+        assert_eq!(edit(&[slash, day, slash, day, open]), Holds::Parts);
+        let text = || [control::TEXT].into_iter();
+        for (kind, framework) in [(control::EDIT, "Gecko"), (control::LIST, "Chrome")] {
+            assert_eq!(holds(kind, framework, text()), Holds::Nothing);
+        }
+    }
+
+    #[test]
+    fn a_number_is_written_as_people_do() {
+        let all = [80.0, 0.5, -2.0, 0.0].map(number);
+        assert_eq!(all, ["80", "0.5", "-2", "0"]);
     }
 
     #[test]

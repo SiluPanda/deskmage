@@ -35,6 +35,10 @@ struct Ways {
     deaf: bool,
     /// They are of a date, or of a time.
     parts: Parts,
+    /// So far one arrow key moves the slider.
+    step: f64,
+    /// The slider tells "50 of 100".
+    in_words: bool,
 }
 
 /// [`Role`] is not `Copy`.
@@ -78,6 +82,8 @@ const MAC: Ways = Ways {
     goes_on: true,
     deaf: false,
     parts: DAY,
+    step: 1.0,
+    in_words: false,
 };
 /// Chrome and Edge on Windows.
 const WINDOWS: Ways = Ways {
@@ -139,6 +145,11 @@ const KOREAN: [Parts; 3] = [
 const IN_WORDS: &str = "오전/오후";
 const NAME: u64 = 10;
 const HOURS: u64 = 11;
+const VOLUME: u64 = 12;
+const COLOR: u64 = 13;
+const DAYS: u64 = 14;
+/// An editor in the page. Only keys tell that of its text.
+const BODY: u64 = 15;
 const MENU: u64 = 20;
 const ENTRIES: [&str; 6] = ["Austria", "Brazil", "Delete", "Norway", "Peru", "Ukraine"];
 /// So many are in view when it opens.
@@ -154,6 +165,10 @@ struct State {
     parts: [String; 3],
     name: String,
     hours: String,
+    volume: f64,
+    /// What the editor shows, whether all of it is selected, and what its page
+    /// knows of it.
+    body: (String, bool, String),
     /// What was typed into the part that has the focus, since it came there.
     typed: String,
     focus: u64,
@@ -185,6 +200,8 @@ impl Page {
                 parts: Default::default(),
                 name: String::new(),
                 hours: String::new(),
+                volume: 50.0,
+                body: Default::default(),
                 typed: String::new(),
                 focus: NAME,
                 pressed: Vec::new(),
@@ -258,6 +275,15 @@ impl Page {
         }
         is.push((NAME, Role::TextField, "Name", Some(s.name.clone()), Some(0)));
         is.push((HOURS, part, "Hours a week", Some(s.hours.clone()), Some(0)));
+        let volume = Some(match self.its.in_words {
+            true => format!("{} of 100", s.volume),
+            false => s.volume.to_string(),
+        });
+        is.push((VOLUME, Role::Slider, "Volume", volume, Some(0)));
+        is.push((COLOR, Role::Button, "Color", Some("#000".into()), Some(0)));
+        is.push((DAYS, Role::List, "Days", None, Some(0)));
+        let body = Some(s.body.0.clone());
+        is.push((BODY, Role::TextArea, "Body", body, Some(0)));
         if open && (all || !self.its.away) {
             is.push((MENU, Role::Other("menu".into()), "", None, Some(0)));
             let menu = is.len() as u32 - 1;
@@ -389,8 +415,18 @@ impl PlatformAccessibility for Page {
             match op {
                 ElementOp::Focus if self.its.focuses || !is_part => self.focus_on(h.0),
                 ElementOp::Press if self.its.presses => self.does(h.0),
+                ElementOp::SetValue(v) if h.0 == BODY => {
+                    let body = &mut self.state.lock().unwrap().body;
+                    match body.0.is_empty() {
+                        true => body.0 = v,
+                        false => return Err(PlatformError::unsupported("only keys")),
+                    }
+                }
                 ElementOp::SetValue(v) => match self.its.set {
                     Told::Lie => {}
+                    Told::Text if h.0 == VOLUME => {
+                        self.state.lock().unwrap().volume = v.parse().unwrap();
+                    }
                     Told::Text if h.0 == LIST => self.state.lock().unwrap().country = v,
                     Told::Text if h.0 == HOURS => self.state.lock().unwrap().hours = v,
                     _ => return Err(PlatformError::unsupported("a value")),
@@ -400,8 +436,18 @@ impl PlatformAccessibility for Page {
             Ok(())
         })
     }
-    fn offers<'a>(&'a self, _: NativeHandle, op: &'a ElementOp) -> PlatformFuture<'a, bool> {
-        Box::pin(async move { Ok(*op != ElementOp::Press || self.its.presses) })
+    fn offers<'a>(&'a self, h: NativeHandle, op: &'a ElementOp) -> PlatformFuture<'a, bool> {
+        let edits = h.0 == BODY && !self.state.lock().unwrap().body.0.is_empty();
+        Box::pin(async move {
+            Ok(match op {
+                ElementOp::Press => self.its.presses,
+                ElementOp::SetValue(_) => !edits,
+                _ => true,
+            })
+        })
+    }
+    fn range(&self, h: NativeHandle) -> PlatformFuture<'_, Option<(f64, f64)>> {
+        Box::pin(async move { Ok((h.0 == VOLUME).then_some((0.0, 100.0))) })
     }
     fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {
         let on = self.state.lock().unwrap().focus;
@@ -418,13 +464,30 @@ impl PlatformAccessibility for Page {
 
 impl PlatformInput for Page {
     fn post_key(&self, key: Key, down: bool, dest: KeyDest) -> PlatformResult<()> {
-        if down && key == Key::Named(NamedKey::Escape) && !self.its.stubborn {
-            self.state.lock().unwrap().open = None;
+        let mut s = self.state.lock().unwrap();
+        let step = self.its.step;
+        match (key, s.focus) {
+            _ if !down => {}
+            (Key::Named(NamedKey::Escape), _) if !self.its.stubborn => s.open = None,
+            (Key::Named(NamedKey::Up), VOLUME) if !self.its.deaf => {
+                s.volume = (s.volume + step).min(100.0);
+            }
+            (Key::Named(NamedKey::Down), VOLUME) if !self.its.deaf => {
+                s.volume = (s.volume - step).max(0.0);
+            }
+            (Key::Char('a'), BODY) => s.body.1 = true,
+            (Key::Named(NamedKey::Delete), BODY) if s.body.1 => s.body = Default::default(),
+            _ => {}
         }
+        drop(s);
         self.input.post_key(key, down, dest)
     }
     fn post_text(&self, text: &str, dest: KeyDest) -> PlatformResult<()> {
         let mut s = self.state.lock().unwrap();
+        if s.focus == BODY {
+            s.body.0 += text;
+            s.body.2 = s.body.0.clone();
+        }
         for c in text.chars().filter(|_| !self.its.deaf) {
             let parts = self.its.parts;
             let Some(i) = parts.iter().position(|p| p.0 == s.focus) else {
@@ -796,6 +859,94 @@ async fn a_field_that_takes_nothing_is_no_success() {
     assert_eq!(page.state.lock().unwrap().hours, "12");
 }
 
+/// Some sliders take a number, and some say so and stay where they are. The
+/// arrow keys move those.
+#[tokio::test(start_paused = true)]
+async fn a_slider_is_set_to_a_number_or_a_share() {
+    let steps = |set, step| Ways { set, step, ..MAC };
+    for (its, value, is) in [
+        (steps(Told::Text, 1.0), "80", 80.0),
+        (steps(Told::Text, 1.0), " 25 %", 25.0),
+        (steps(Told::Lie, 1.0), "80", 80.0),
+        (steps(Told::No, 1.0), "25%", 25.0),
+        (steps(Told::Lie, 5.0), "100%", 100.0),
+        // As near as it goes.
+        (steps(Told::Lie, 5.0), "33", 35.0),
+        (steps(Told::Lie, 5.0), "42.5", 45.0),
+        (steps(Told::No, 0.5), "51.5", 51.5),
+    ] {
+        for mode in [ExecMode::Auto, ExecMode::Background, ExecMode::Drive] {
+            let (page, e) = Page::new(its);
+            let done = set(&e, mode, "Volume", value).await;
+            assert_eq!(done, BatchStatus::Completed, "{value} {mode:?}");
+            assert_eq!(page.state.lock().unwrap().volume, is, "{value} {mode:?}");
+            // Where it has moved to, it stays.
+            page.input.log.lock().unwrap().clear();
+            let done = set(&e, mode, "Volume", &is.to_string()).await;
+            assert_eq!(done, BatchStatus::Completed);
+            assert!(page.input.posted().is_empty());
+        }
+    }
+    let in_words = |set| Ways {
+        set,
+        in_words: true,
+        ..MAC
+    };
+    let (page, e) = Page::new(in_words(Told::Text));
+    let done = set(&e, ExecMode::Auto, "Volume", "80").await;
+    assert_eq!(done, BatchStatus::Completed);
+    assert_eq!(page.state.lock().unwrap().volume, 80.0);
+    let deaf = Ways { deaf: true, ..MAC };
+    let small = Ways { step: 0.1, ..MAC };
+    for (its, value, why) in [
+        (in_words(Told::Lie), "80", "shows what was there before"),
+        (MAC, "101", "a number from 0 to 100"),
+        (MAC, "loud", "a number from 0 to 100"),
+        (deaf, "80", "the arrow keys do not move it"),
+        (small, "100", "too little to get there"),
+    ] {
+        let (page, e) = Page::new(its);
+        let no = error(&set(&e, ExecMode::Auto, "Volume", value).await);
+        assert!(no.contains(why), "{value}: {no}");
+        assert!((page.state.lock().unwrap().volume - 50.0).abs() < 1.0);
+    }
+}
+
+/// Browsers say that these took a value, too.
+#[tokio::test(start_paused = true)]
+async fn what_takes_no_value_says_what_to_do_instead() {
+    let (page, e) = Page::new(MAC);
+    for (name, value, why) in [
+        ("Color", "#1d5fd6", "press it instead"),
+        ("Days", "Tuesday", "press one of its entries instead"),
+    ] {
+        let no = error(&set(&e, ExecMode::Auto, name, value).await);
+        assert!(no.contains(why), "{name}: {no}");
+    }
+    assert!(page.state.lock().unwrap().pressed.is_empty());
+}
+
+/// An editor in a page shows a text that is put in there, and the page hears
+/// of nothing. One with nothing in it looks like any other field.
+#[tokio::test(start_paused = true)]
+async fn an_editor_gets_its_text_by_keys() {
+    for old in ["Old words.", ""] {
+        for mode in [ExecMode::Auto, ExecMode::Drive, ExecMode::Background] {
+            let (page, e) = Page::new(WINDOWS);
+            page.state.lock().unwrap().body = (old.into(), false, old.into());
+            let done = set(&e, mode, "Body", "New words.").await;
+            let knows = page.state.lock().unwrap().body.2.clone();
+            if mode == ExecMode::Background {
+                assert_ne!(done, BatchStatus::Completed, "{old:?}");
+                assert_eq!(knows, old);
+            } else {
+                assert_eq!(done, BatchStatus::Completed, "{old:?} {mode:?}");
+                assert_eq!(knows, "New words.", "{old:?} {mode:?}");
+            }
+        }
+    }
+}
+
 /// A stop ends it, wherever it is.
 #[tokio::test(start_paused = true)]
 async fn a_stop_ends_the_wait_for_a_list() {
@@ -988,6 +1139,18 @@ fn dates_and_times_are_taken_apart() {
         assert_eq!(written(no), None, "{no}");
     }
     assert!(written("2028-02-29").is_some() && written("2100-02-29").is_none());
+    assert_eq!(
+        written("2027-W03"),
+        Some(vec![(Year, 2027), (Part::Week, 3)])
+    );
+    // Of these years, only the first and the last have a week more.
+    for (year, last) in [(2026, 53), (2027, 52), (2028, 52), (2032, 53)] {
+        assert!(written(&format!("{year}-W{last}")).is_some(), "{year}");
+        assert!(written(&format!("{year}-W{}", last + 1)).is_none());
+    }
+    for no in ["2027-W3", "2027-W00", "2027-W03-1", "2027-01-08-09"] {
+        assert_eq!(written(no), None, "{no}");
+    }
     let typed = |part, halves| typed_as(part, &both, halves).unwrap();
     assert_eq!(typed(Year, false), "2027");
     assert_eq!(typed(Day, false), "08");
@@ -1020,6 +1183,8 @@ fn dates_and_times_are_taken_apart() {
         ("Jahr Frühester Beginn", Some(Year)),
         ("A.M./P.M. Hora", Some(Half)),
         ("月 入职日期", Some(Month)),
+        ("Week Week of the stay", Some(Part::Week)),
+        ("Weekend", None),
         ("\u{200f}\u{200f}دقائق", Some(Minute)),
         ("Amount", None),
         ("Daytime phone", None),

@@ -4180,21 +4180,35 @@ impl Engine {
     }
 
     /// What `action` is in a field that is only typed into, as those in
-    /// Chromium's pages on Linux are: its new value is typed over what is
-    /// there. Not in the background, and not one with a line break: the key
-    /// for that may send what is written so far.
+    /// Chromium's pages on Linux are, and its editors everywhere: its new
+    /// value is typed over what is there.
     async fn typed_over(&self, run: &Run, action: &Action, t: &Resolved) -> Option<Action> {
         let Action::SetValue { target, value } = action else {
             return None;
         };
-        let field = t.live.as_ref().is_some_and(|l| l.role.is_text_input());
-        let to_be_typed = field && would_point(run) && !value.contains('\n');
-        let no_other_way = to_be_typed && self.lacks(t, &ElementOp::SetValue(String::new())).await;
+        let no_other_way = self.may_type_over(run, t, value)
+            && self.lacks(t, &ElementOp::SetValue(String::new())).await;
         no_other_way.then(|| Action::Type {
             text: value.clone(),
             clear_first: true,
             target: Some(target.clone()),
         })
+    }
+
+    /// May `value` be typed over what is in `t`? Not in the background, and
+    /// not one with a line break: the key for that may send what is written so
+    /// far.
+    fn may_type_over(&self, run: &Run, t: &Resolved, value: &str) -> bool {
+        let field = t.live.as_ref().is_some_and(|l| l.role.is_text_input());
+        field && would_point(run) && !value.contains('\n')
+    }
+
+    /// The field `t` has taken a value. An editor that was empty shows only now
+    /// that it is one, and that its page was not told.
+    async fn is_not_told(&self, t: &Resolved) -> bool {
+        let live = t.live.as_ref().filter(|l| l.role.is_text_input());
+        let empty = |l: &LiveElement| l.value.as_deref().unwrap_or_default().trim().is_empty();
+        live.is_some_and(empty) && self.lacks(t, &ElementOp::SetValue(String::new())).await
     }
 
     /// Keys are to type `text`: is there one for each letter? One that is
@@ -5428,6 +5442,11 @@ impl Engine {
                     self.perform(field, ElementOp::SetValue(value.clone()))
                         .await?;
                     self.is_set(run, field, value).await?;
+                    if self.is_not_told(field).await {
+                        run.again = self.may_type_over(run, field, value);
+                        let why = "its page hears only of what is typed: type it instead";
+                        return Err(PlatformError::NotTaken(why.into()).into());
+                    }
                     Ok(None)
                 }
                 Action::Type {

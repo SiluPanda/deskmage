@@ -58,6 +58,8 @@ unsafe extern "C" {
     fn od_ax_holders(handle: u64, len: *mut isize) -> *mut u8;
     fn od_ax_perform(handle: u64, op: i32, text: *const c_char, dx: i32, dy: i32) -> i32;
     fn od_ax_inserts(handle: u64) -> i32;
+    fn od_ax_takes_value(handle: u64) -> i32;
+    fn od_ax_range(handle: u64, out: *mut f64) -> i32;
     fn od_ax_open_app(name: *const c_char, len: *mut isize) -> *mut u8;
     fn od_ax_open_url(url: *const c_char, len: *mut isize) -> *mut u8;
     fn od_ax_apps(len: *mut isize) -> *mut u8;
@@ -365,6 +367,20 @@ pub(crate) fn ax_perform(handle: u64, op: AxOp<'_>) -> i32 {
 pub(crate) fn ax_inserts(handle: u64) -> bool {
     // SAFETY: Takes a plain number; an unknown one is a no.
     unsafe { od_ax_inserts(handle) == 1 }
+}
+
+/// Whether an element takes a value. One that does not is typed into.
+pub(crate) fn ax_takes_value(handle: u64) -> bool {
+    // SAFETY: Takes a plain number; for an unknown one it is a yes.
+    unsafe { od_ax_takes_value(handle) == 1 }
+}
+
+/// The least and the most that a slider takes.
+pub(crate) fn ax_range(handle: u64) -> Option<(f64, f64)> {
+    let mut out = [0.0; 2];
+    // SAFETY: `out` has room for the two numbers that are written.
+    let told = unsafe { od_ax_range(handle, out.as_mut_ptr()) == 1 };
+    told.then_some((out[0], out[1]))
 }
 
 pub(crate) fn ax_open_app(name: &str) -> Option<Vec<u8>> {

@@ -1,8 +1,9 @@
 //! Controls that hold a value and are no text field: a box to tick, a list to
-//! choose from, a date that is written in parts. Apps offer to set a value
-//! there and say that they did, and nothing of it arrives. So it is done as a
-//! person does it: the box is pressed, the list opened and its entry pressed,
-//! each part of a date typed. Then it is read again.
+//! choose from, a date that is written in parts, a slider. Apps offer to set a
+//! value there and say that they did, and nothing of it arrives. So it is done
+//! as a person does it: the box is pressed, the list opened and its entry
+//! pressed, each part of a date typed, the slider moved with the arrow keys.
+//! Then it is read again.
 
 use std::collections::HashSet;
 
@@ -17,6 +18,8 @@ const SHOWS_WITHIN: Duration = Duration::from_secs(1);
 const TAKES_WITHIN: Duration = Duration::from_millis(500);
 /// For a look at all of an app, with what one has to scroll to.
 const LOOKS_WITHIN: Duration = Duration::from_secs(5);
+
+const OLD_VALUE: &str = "it said that it took this, and shows what was there before";
 
 fn not_taken(why: &str) -> StepError {
     PlatformError::NotTaken(why.into()).into()
@@ -108,6 +111,33 @@ fn stays(l: &LiveElement, value: &str) -> Result<(), StepError> {
 /// fields.
 fn takes_a_number(role: &Role) -> bool {
     matches!(role, Role::Other(r) if r == "incrementor")
+}
+
+// ---------------------------------------------------------------- sliders
+
+/// Where a slider stands, if it tells that as a number.
+fn level(l: &LiveElement) -> Option<f64> {
+    told(l).parse().ok().filter(|n: &f64| n.is_finite())
+}
+
+/// A browser has its numbers in 32 bits: its 0.1 is 0.10000000149.
+fn tidy(n: f64) -> f64 {
+    (n * 1e6).round() / 1e6
+}
+
+/// The number that `value` says: itself, or a share of all that there is in
+/// `range`, as in "25%".
+fn number_in(value: &str, range: Option<(f64, f64)>) -> Option<f64> {
+    let number = |s: &str| s.trim().parse().ok().filter(|n: &f64| n.is_finite());
+    let value = value.trim();
+    let n = match (value.strip_suffix('%'), range) {
+        (Some(share), Some((from, to))) => from + (to - from) * number(share)? / 100.0,
+        (Some(_), None) => return None,
+        (None, _) => number(value)?,
+    };
+    range
+        .is_none_or(|(from, to)| (from..=to).contains(&n))
+        .then_some(tidy(n))
 }
 
 // ------------------------------------------------------------------ lists
@@ -293,6 +323,7 @@ fn renewed(t: &Resolved, looks: &[RawSnapshot]) -> Resolved {
 enum Part {
     Year,
     Month,
+    Week,
     Day,
     Hour,
     Minute,
@@ -347,8 +378,14 @@ fn days_in(year: u32, month: u32) -> u32 {
     }
 }
 
-/// What a date or a time says: `2027-01-18`, `2027-01`, `14:30`, `2:30 PM`, or
-/// a day and a time.
+/// How many weeks `year` has: one more if it begins or ends on a Thursday.
+fn weeks_in(year: u32) -> u32 {
+    let ends_on = |y: u32| (y + y / 4 - y / 100 + y / 400) % 7;
+    52 + u32::from(ends_on(year) == 4 || ends_on(year - 1) == 3)
+}
+
+/// What a date or a time says: `2027-01-18`, `2027-01`, `2027-W03`, `14:30`,
+/// `2:30 PM`, or a day and a time.
 fn written(value: &str) -> Option<Vec<(Part, u32)>> {
     let value = value.trim().to_ascii_lowercase();
     let halves = [("a.m.", 0), ("am", 0), ("p.m.", 12), ("pm", 12)];
@@ -367,15 +404,21 @@ fn written(value: &str) -> Option<Vec<(Part, u32)>> {
     let mut all = Vec::new();
     if let Some(day) = day {
         let parts: Vec<&str> = day.split('-').collect();
-        let (year, month, day) = match parts[..] {
-            [year, month] => (year, month, None),
-            [year, month, day] => (year, month, Some(day)),
+        let (year, rest) = parts.split_first()?;
+        let year = number(year, 4, 1, 9999)?;
+        all.push((Part::Year, year));
+        match rest {
+            [week] if week.starts_with('w') => {
+                all.push((Part::Week, number(&week[1..], 2, 1, weeks_in(year))?));
+            }
+            [month, day @ ..] if day.len() < 2 => {
+                let month = number(month, 2, 1, 12)?;
+                all.push((Part::Month, month));
+                if let [day] = day {
+                    all.push((Part::Day, number(day, 2, 1, days_in(year, month))?));
+                }
+            }
             _ => return None,
-        };
-        let (year, month) = (number(year, 4, 1, 9999)?, number(month, 2, 1, 12)?);
-        all.extend([(Part::Year, year), (Part::Month, month)]);
-        if let Some(day) = day {
-            all.push((Part::Day, number(day, 2, 1, days_in(year, month))?));
         }
     }
     if let Some(time) = time {
@@ -410,6 +453,7 @@ fn example(parts: &[Part]) -> &'static str {
         (true, _, true) => "this takes a day and a time, as in 2027-01-31 14:30",
         (true, _, false) => "this takes a date, as in 2027-01-31",
         (false, true, _) => "this takes a month, as in 2027-01",
+        _ if has(Part::Week) => "this takes a week, as in 2027-W03",
         _ => "this takes a time, as in 14:30",
     }
 }
@@ -419,6 +463,7 @@ fn example_of(part: Part) -> &'static str {
     match part {
         Part::Year => "this takes a year, as in 2027",
         Part::Month => "this takes a month, as in 01",
+        Part::Week => "this takes a week, as in 03",
         Part::Day => "this takes a day, as in 31",
         Part::Hour => "this takes an hour, as in 14",
         Part::Minute => "this takes the minutes, as in 30",
@@ -461,6 +506,7 @@ fn typed_alone(part: Part, value: &str, halves: bool) -> Option<String> {
     let (from, to) = match part {
         Part::Year => (1000, 9999),
         Part::Month => (1, 12),
+        Part::Week => (1, 53),
         Part::Day => (1, 31),
         Part::Hour => (0, 23),
         _ => (0, 59),
@@ -601,7 +647,25 @@ impl Engine {
                 }
                 Ok(Set::Done(None))
             }
-            Role::TextField | Role::Other(_) if t.source == ElementSource::Ax => {
+            // The page of a browser that is asked over DevTools does it.
+            _ if t.source != ElementSource::Ax => Ok(Set::AsUsual),
+            Role::Slider => {
+                if !live.enabled {
+                    return Err(fail(StepError::Disabled));
+                }
+                self.slide(run, index, t, value, app, judged).await
+            }
+            Role::List => Err(fail(not_taken(
+                "this list is open: press one of its entries instead",
+            ))),
+            Role::Button | Role::MenuButton | Role::Link => {
+                Err(fail(not_taken("this takes no value: press it instead")))
+            }
+            // A browser may have a color as one of these.
+            Role::Other(ref r) if r == "colorwell" => {
+                Err(fail(not_taken("this takes no value: press it instead")))
+            }
+            Role::TextField | Role::Other(_) => {
                 let nameless = takes_a_number(&live.role) && live.label.is_empty();
                 let is_part = nameless || Part::called(&live.label).is_some();
                 let is_whole = match live.role {
@@ -679,9 +743,7 @@ impl Engine {
         let is = |l: &LiveElement| l.value.as_deref() != Some(was);
         let now = self.read_until(run, t, SHOWS_WITHIN, is).await;
         match now {
-            Some(l) if !is(&l) => Err(not_taken(
-                "it said that it took this, and shows what was there before",
-            )),
+            Some(l) if !is(&l) => Err(not_taken(OLD_VALUE)),
             _ => Ok(()),
         }
     }
@@ -799,6 +861,132 @@ impl Engine {
             biased;
             () = run.cancel.cancelled() => {}
             () = self.rest_since(since) => {}
+        }
+    }
+
+    // ------------------------------------------------------------- sliders
+
+    /// Move the slider `t` to a number, or to a share of its range. Some say
+    /// that they took it, and stay where they are.
+    async fn slide(
+        &self,
+        run: &mut Run,
+        index: usize,
+        t: &Resolved,
+        value: &str,
+        app: &AppContext,
+        judged: &mut Judged<'_>,
+    ) -> Result<Set, StepEnd> {
+        let fail = |e| refused(index, e);
+        let range = match (t.backend_handle(), self.backend(t.source)) {
+            (Some(handle), Some(b)) => b.range(handle).await.ok().flatten(),
+            _ => None,
+        };
+        let range = range.filter(|(from, to)| from < to);
+        let Some(n) = number_in(value, range) else {
+            return Err(fail(not_taken(&match range {
+                Some((from, to)) => format!(
+                    "this takes a number from {} to {}, or a share of that, as in 50%",
+                    tidy(from),
+                    tidy(to)
+                ),
+                None => "this takes a number".into(),
+            })));
+        };
+        let at = t.live.as_ref().and_then(level);
+        if at.map(tidy) == Some(n) {
+            return Ok(Set::Done(Some("already so".into())));
+        }
+        self.keys_first(run).await.map_err(fail)?;
+        let was = t.live.as_ref().map(told).unwrap_or_default();
+        let stays = |l: &LiveElement| told(l) == was;
+        let now = match self.perform(t, ElementOp::SetValue(n.to_string())).await {
+            Err(StepError::Platform(
+                PlatformError::Unsupported(_) | PlatformError::NotTaken(_),
+            )) if at.is_some() => t.live.clone(),
+            r => {
+                r.map_err(fail)?;
+                self.read_until(run, t, TAKES_WITHIN, |l| !stays(l)).await
+            }
+        };
+        let now = match now {
+            Some(l) if stays(&l) && at.is_some() => {
+                Some(self.push_along(run, index, t, n, app, judged).await?)
+            }
+            // Where it stands is told in words.
+            Some(l) if stays(&l) && !was.is_empty() => return Err(fail(not_taken(OLD_VALUE))),
+            // One that never tells is taken at its word.
+            now => now.as_ref().and_then(level),
+        };
+        let near = now.map(tidy).filter(|now| *now != n);
+        Ok(Set::Done(near.map(|now| format!("it is at {now}"))))
+    }
+
+    /// Move the slider `t` to `n`, or as near as it goes, with the arrow keys.
+    /// Where it is then.
+    async fn push_along(
+        &self,
+        run: &mut Run,
+        index: usize,
+        t: &Resolved,
+        n: f64,
+        app: &AppContext,
+        judged: &mut Judged<'_>,
+    ) -> Result<f64, StepEnd> {
+        /// A page has something to do for each of them.
+        const MOST_KEYS: f64 = 300.0;
+        const ROUNDS: usize = 4;
+        let fail = |e| refused(index, e);
+        let arrow = |up| KeyCombo::named(if up { NamedKey::Up } else { NamedKey::Down });
+        let first = Action::Key {
+            combo: arrow(true),
+            target: None,
+        };
+        self.focus_in(run, index, &first, t, judged).await?;
+        let mut at = t.live.as_ref().and_then(level).unwrap_or(n);
+        // The first key shows how far one goes.
+        let mut step = None;
+        for _ in 0..ROUNDS {
+            // Half a step more is no nearer.
+            let keys = step.map_or(1.0, |step: f64| ((n - at).abs() / step - 0.5).ceil());
+            if keys < 1.0 {
+                break;
+            }
+            if keys > MOST_KEYS {
+                let e = "the arrow keys move this by too little to get there";
+                return Err(fail(not_taken(e)));
+            }
+            let (from, up) = (at, n > at);
+            for _ in 0..keys as usize {
+                let dest = || self.key_dest(run, app);
+                let sent = self.key(run, t.source, None, &arrow(up), dest).await;
+                sent.map_err(fail)?;
+            }
+            let goal = step.map(|step| {
+                tidy(if up {
+                    at + keys * step
+                } else {
+                    at - keys * step
+                })
+            });
+            let is = |l: &LiveElement| match goal {
+                Some(goal) => level(l).map(tidy) == Some(goal),
+                None => level(l) != Some(from),
+            };
+            let now = self.read_until(run, t, SHOWS_WITHIN, is).await;
+            if run.cancel.is_cancelled() {
+                return Err(self.stopped(run));
+            }
+            at = now.as_ref().and_then(level).unwrap_or(from);
+            if at == from {
+                let e = "this takes no value, and the arrow keys do not move it";
+                return Err(fail(not_taken(e)));
+            }
+            step = step.or(Some((at - from).abs()));
+        }
+        match step.is_some_and(|step| (n - at).abs() > step) {
+            true => Err(fail(not_taken("the arrow keys move this somewhere else"))),
+            false => Ok(at),
         }
     }
 
