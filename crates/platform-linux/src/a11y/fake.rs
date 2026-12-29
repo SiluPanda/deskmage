@@ -497,6 +497,13 @@ impl Accessible {
         })
     }
 
+    #[zbus(property)]
+    fn child_count(&self, #[zbus(header)] h: Option<Header<'_>>) -> fdo::Result<i32> {
+        on(&self.0, prop_key(h), ACCESSIBLE, |d, k| {
+            Ok(d.nodes[k].children.len() as i32)
+        })
+    }
+
     fn get_attributes(
         &self,
         #[zbus(header)] h: Header<'_>,

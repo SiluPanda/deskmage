@@ -311,6 +311,12 @@ impl Role {
         )
     }
 
+    /// Is it a box for a number, or a part of a date, as a Mac has them? These
+    /// are no text fields there.
+    pub fn is_number_box(&self) -> bool {
+        matches!(self, Role::Other(r) if r == "incrementor")
+    }
+
     /// Roles a click "activates" (buttons, menu items, links…).
     pub fn is_activatable(&self) -> bool {
         matches!(

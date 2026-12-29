@@ -29,7 +29,7 @@ use deskmage_core::events::{AxNotification, EventRouter};
 use deskmage_core::geometry::{Point, Rect};
 use deskmage_core::platform::{
     ElementOp, Holder, LiveElement, ObserveScope, PlatformAccessibility, PlatformError,
-    PlatformFuture, PlatformResult, StreamHandle,
+    PlatformFuture, PlatformResult, SliderRange, StreamHandle,
 };
 use deskmage_core::privacy::is_password_manager;
 use deskmage_core::runner::are_a_date;
@@ -72,6 +72,8 @@ use crate::uia::{self, Facts, Matches, control, event, pattern, property};
 /// How deep a snapshot walks, and how many elements it keeps, by default.
 const MAX_DEPTH: u32 = 64;
 const MAX_ELEMENTS: usize = 5000;
+/// Of so many pages, each in a frame of the next, the address is asked.
+const MAX_FRAMES: usize = 16;
 /// Elements kept by handle before old generations are let go.
 const MAX_HANDLES: usize = 20_000;
 /// Apps whose windows send events at once (most recently focused).
@@ -110,6 +112,8 @@ struct Node {
     pid: i32,
     class: String,
     in_a_page: bool,
+    /// The same, of Firefox.
+    in_firefox: bool,
 }
 
 /// The identity, process and window of an element whose cache has them.
@@ -190,6 +194,7 @@ fn read_cached(el: &IUIAutomationElement) -> Node {
             pid: pid.unwrap_or(0),
             class,
             in_a_page: matches!(framework.as_str(), "Chrome" | "Gecko"),
+            in_firefox: framework == "Gecko",
         }
     }
 }
@@ -334,6 +339,15 @@ fn toolkit(el: &IUIAutomationElement) -> (i32, String) {
             el.CurrentFrameworkId().map_or(String::new(), |f| text(&f)),
         )
     }
+}
+
+/// The address of the page that the document `el` shows. (Both Chromium and
+/// Firefox have it for the value.)
+fn address_of(el: &IUIAutomationElement) -> Option<String> {
+    let value = pattern_of::<IUIAutomationValuePattern>(el, pattern::VALUE)?;
+    // SAFETY: a getter on a live pattern; the BSTR owns its text.
+    let value = unsafe { value.CurrentValue() }.ok()?;
+    uia::web_address(&text(&value))
 }
 
 /// Is this a field to type into?
@@ -567,6 +581,8 @@ struct Subscription {
 struct Uia {
     auto: IUIAutomation,
     walker: IUIAutomationTreeWalker,
+    /// Sees nothing but documents.
+    documents: IUIAutomationTreeWalker,
     /// The control view's subtree, [`uia::WALKED`] cached.
     walk: IUIAutomationCacheRequest,
     /// One element, [`uia::WALKED`] cached.
@@ -592,7 +608,7 @@ impl Uia {
         let e = err("UI Automation");
         // SAFETY: COM is initialised (multithreaded) on this thread, which
         // owns every object made here.
-        let (auto, view, walker) = unsafe {
+        let (auto, view, walker, documents) = unsafe {
             let auto: IUIAutomation =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(&e)?;
             if let Ok(a2) = auto.cast::<IUIAutomation2>() {
@@ -601,7 +617,12 @@ impl Uia {
             }
             let view = auto.ControlViewCondition().map_err(&e)?;
             let walker = auto.ControlViewWalker().map_err(&e)?;
-            (auto, view, walker)
+            let kind = UIA_PROPERTY_ID(property::CONTROL_TYPE);
+            let document = auto
+                .CreatePropertyCondition(kind, &VARIANT::from(control::DOCUMENT))
+                .map_err(&e)?;
+            let documents = auto.CreateTreeWalker(&document).map_err(&e)?;
+            (auto, view, walker, documents)
         };
         let walk = cache_request(&auto, &uia::WALKED, TreeScope_Subtree, Some(&view))?;
         let one = cache_request(&auto, &uia::WALKED, TreeScope_Element, None)?;
@@ -626,6 +647,7 @@ impl Uia {
         Ok(Uia {
             auto,
             walker,
+            documents,
             walk,
             one,
             values,
@@ -764,6 +786,7 @@ impl Uia {
         let mut elements: Vec<RawElement> = Vec::new();
         // Where each element is in there, by its identity.
         let mut seen: HashMap<u64, u32> = HashMap::new();
+        let mut pages = Vec::new();
         let mut stack: Vec<(IUIAutomationElement, Option<u32>, u32)> =
             windows.iter().rev().map(|w| (w.clone(), None, 0)).collect();
         while let Some((el, parent, depth)) = stack.pop() {
@@ -805,6 +828,9 @@ impl Uia {
                     }
                 }
             }
+            if n.control_type == control::DOCUMENT && n.in_a_page {
+                pages.push(el.clone());
+            }
             let idx = elements.len() as u32;
             if n.identity != 0 {
                 seen.insert(n.identity, idx);
@@ -843,9 +869,11 @@ impl Uia {
             .first()
             .map(|e| e.label.clone())
             .filter(|t| !t.is_empty());
+        let mut app = system::app_context(pid, title);
+        app.url = pages.iter().take(MAX_FRAMES).find_map(address_of);
         Ok(vec![RawSnapshot {
             source: ElementSource::Ax,
-            app: system::app_context(pid, title),
+            app,
             elements,
         }])
     }
@@ -880,6 +908,13 @@ impl Uia {
         .map(|b| text(&b))
         .filter(|s| !s.is_empty());
         let handle = self.keep(n.identity, fresh);
+        let mut app = system::app_context(n.pid, None);
+        if n.in_a_page {
+            app.url = self.page_of(fresh);
+        }
+        // Once Firefox has emptied the editor of a page for somebody, the
+        // cursor of some stays in front of each letter that is typed.
+        let by_keys = n.in_firefox && n.role.is_text_input() && self.inside(fresh).next().is_some();
         LiveElement {
             role: n.role,
             label: n.name,
@@ -892,11 +927,34 @@ impl Uia {
             parent_label,
             autocomplete: None,
             input_type: None,
-            by_keys: false,
+            by_keys,
             identity: n.identity,
             handle,
-            app: system::app_context(n.pid, None),
+            app,
         }
+    }
+
+    /// The address of the page that `el` is in: of the outermost one, for
+    /// something in a frame of it. `None` for what is around a page, as the
+    /// address bar is.
+    fn page_of(&self, el: &IUIAutomationElement) -> Option<String> {
+        let mut page = None;
+        let mut at = el.clone();
+        for _ in 0..MAX_FRAMES {
+            // SAFETY: a call on a live walker and a live element. Where no
+            // document is above it, the answer is none, or the desktop.
+            let document = unsafe { self.documents.NormalizeElement(&at) }.ok();
+            let Some(document) = document.filter(|d| toolkit(d).0 == control::DOCUMENT) else {
+                break;
+            };
+            page = address_of(&document).or(page);
+            // SAFETY: the same. Only the desktop has no parent.
+            let Ok(up) = (unsafe { self.walker.GetParentElement(&document) }) else {
+                break;
+            };
+            at = up;
+        }
+        page
     }
 
     /// What is right in `el`, one after the other, each with its cache.
@@ -919,7 +977,8 @@ impl Uia {
 
     fn set_value(&self, el: &IUIAutomationElement, text: &str) -> PlatformResult<()> {
         let e = err("set value");
-        if toolkit(el).0 == control::SLIDER
+        let (kind, framework) = toolkit(el);
+        if kind == control::SLIDER
             && let Some(p) = ranged(el)
         {
             let n = text.trim().parse::<f64>().ok().filter(|n| n.is_finite());
@@ -942,7 +1001,11 @@ impl Uia {
         let p = pattern_of::<IUIAutomationValuePattern>(el, pattern::VALUE).ok_or_else(|| {
             PlatformError::unsupported("set value: the element has no value to set")
         })?;
-        let v = BSTR::from(keys::with_line_ends(text));
+        // An editor in a page keeps the CR, and may start no line for it.
+        let v = BSTR::from(match framework.as_str() {
+            "Chrome" | "Gecko" => text.replace("\r\n", "\n"),
+            _ => keys::with_line_ends(text),
+        });
         // SAFETY: a call on a live pattern; the BSTR outlives it.
         unsafe { p.SetValue(&v) }.map_err(e)
     }
@@ -1842,14 +1905,19 @@ impl PlatformAccessibility for WinAccessibility {
         }
     }
 
-    fn range(&self, handle: NativeHandle) -> PlatformFuture<'_, Option<(f64, f64)>> {
+    fn range(&self, handle: NativeHandle) -> PlatformFuture<'_, Option<SliderRange>> {
         self.worker.call(move |u| {
             let el = u.element(handle)?;
-            let bounds = ranged(&el).and_then(|p| {
+            Ok(ranged(&el).and_then(|p| {
                 // SAFETY: getters on a live pattern.
-                unsafe { p.CurrentMinimum().ok().zip(p.CurrentMaximum().ok()) }
-            });
-            Ok(bounds.filter(|(from, to)| from < to))
+                unsafe {
+                    Some(SliderRange {
+                        from: p.CurrentMinimum().ok()?,
+                        to: p.CurrentMaximum().ok()?,
+                        at: p.CurrentValue().ok().filter(|n| n.is_finite()),
+                    })
+                }
+            }))
         })
     }
 

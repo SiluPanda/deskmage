@@ -13,9 +13,13 @@ use super::*;
 /// chosen or typed.
 const OPENS_WITHIN: Duration = Duration::from_secs(2);
 const CLOSES_WITHIN: Duration = Duration::from_millis(500);
-const SHOWS_WITHIN: Duration = Duration::from_secs(1);
+pub(super) const SHOWS_WITHIN: Duration = Duration::from_secs(1);
 /// The same for a box with a text in it, if it said that it took one.
 const TAKES_WITHIN: Duration = Duration::from_millis(500);
+/// And for the half of the day by its number, before its letter is tried.
+const HALF_WITHIN: Duration = Duration::from_millis(300);
+/// For the effect of an arrow key on a slider, which a busy page tells late.
+const MOVES_WITHIN: Duration = Duration::from_secs(2);
 /// For a look at all of an app, with what one has to scroll to.
 const LOOKS_WITHIN: Duration = Duration::from_secs(5);
 
@@ -105,12 +109,6 @@ fn stays(l: &LiveElement, value: &str) -> Result<(), StepError> {
             "this does not tell whether it is on: press it instead",
         )),
     }
-}
-
-/// Is it a box for a number, or a part of a date? On a Mac these are no text
-/// fields.
-fn takes_a_number(role: &Role) -> bool {
-    matches!(role, Role::Other(r) if r == "incrementor")
 }
 
 // ---------------------------------------------------------------- sliders
@@ -536,7 +534,7 @@ fn half_of(hour: &str) -> Option<String> {
 }
 
 /// What the field of a part shows: nothing, if it does not tell.
-fn told(l: &LiveElement) -> &str {
+pub(super) fn told(l: &LiveElement) -> &str {
     l.value.as_deref().unwrap_or_default().trim()
 }
 
@@ -552,12 +550,14 @@ fn number_told(l: &LiveElement) -> Option<i64> {
     told(l).chars().map(digit).collect::<String>().parse().ok()
 }
 
+/// The letters of `s`, as small ones.
+fn bare(s: &str) -> String {
+    let all = s.chars().filter(|c| c.is_alphanumeric());
+    all.flat_map(char::to_lowercase).collect()
+}
+
 /// The half of the day that its field shows, as it is typed: "a" or "p".
 fn half_told(l: &LiveElement) -> Option<&'static str> {
-    let bare = |s: &str| -> String {
-        let all = s.chars().filter(|c| c.is_alphanumeric());
-        all.flat_map(char::to_lowercase).collect()
-    };
     // Chrome counts them from 1. Safari counts them from 0, and has no name
     // for the field.
     if let Some(n) = number_told(l) {
@@ -571,17 +571,26 @@ fn half_told(l: &LiveElement) -> Option<&'static str> {
         "pm" => return Some("p"),
         _ => {}
     }
-    // Firefox names the field after both, as in "오전/오후".
-    let (am, pm) = l.label.split_once('/')?;
-    let is = |half: &str| {
-        let half = bare(half);
-        !half.is_empty() && (half.starts_with(&shown) || shown.starts_with(&half))
-    };
-    match (is(am), is(pm)) {
+    let which = |am: bool, pm: bool| match (am, pm) {
         (true, false) => Some("a"),
         (false, true) => Some("p"),
         _ => None,
-    }
+    };
+    // Most name the field after both, as in "오전/오후".
+    let both = |s: &'_ str| -> Option<[String; 2]> {
+        let (am, pm) = s.split_once(['/', '\\'])?;
+        Some([bare(am), bare(pm)]).filter(|b| b.iter().all(|half| !half.is_empty()))
+    };
+    let by_name = both(&l.label).and_then(|[am, pm]| {
+        let is = |half: &str| half.starts_with(&shown) || shown.starts_with(half);
+        which(is(&am), is(&pm))
+    });
+    let known = || {
+        let all = names::NAMES.iter().filter(|(p, _)| *p == Part::Half);
+        let mut all = all.flat_map(|(_, all)| all.split('|')).filter_map(both);
+        all.find_map(|[am, pm]| which(am == shown, pm == shown))
+    };
+    by_name.or_else(known)
 }
 
 /// Does the field of a part show `typed`?
@@ -592,14 +601,21 @@ fn has_typed(l: &LiveElement, typed: &str) -> bool {
     }
 }
 
-/// The keys for `typed` in the field `l`. Firefox takes "a" and "p" for the
-/// halves of the day in every language. The others, which count them, take the
-/// first letter of what they are called there, or "1" and "2".
-fn keys_for<'a>(l: &LiveElement, typed: &'a str) -> &'a str {
-    match typed {
-        "a" if number_told(l).is_some() => "1",
-        "p" if number_told(l).is_some() => "2",
-        _ => typed,
+/// The keys for `typed` in the field `l`, and others for where these do
+/// nothing. Firefox takes "a" and "p" for the halves of the day in every
+/// language. The others take the first letter of what they are called there,
+/// or "1" and "2", which are nothing to Firefox. On Windows they too show a
+/// word once there is one.
+fn keys_for<'a>(l: &LiveElement, typed: &'a str) -> (&'a str, Option<&'a str>) {
+    let counted = match typed {
+        "a" => "1",
+        "p" => "2",
+        _ => return (typed, None),
+    };
+    match (number_told(l), &*bare(told(l))) {
+        (Some(_), _) => (counted, None),
+        (None, "" | "am" | "pm") => (typed, None),
+        (None, _) => (counted, Some(typed)),
     }
 }
 
@@ -666,7 +682,7 @@ impl Engine {
                 Err(fail(not_taken("this takes no value: press it instead")))
             }
             Role::TextField | Role::Other(_) => {
-                let nameless = takes_a_number(&live.role) && live.label.is_empty();
+                let nameless = live.role.is_number_box() && live.label.is_empty();
                 let is_part = nameless || Part::called(&live.label).is_some();
                 let is_whole = match live.role {
                     Role::TextField => may_be_a_date(value),
@@ -726,7 +742,7 @@ impl Engine {
             all.flat_map(char::to_lowercase).collect()
         };
         let number = |s: &str| s.trim().parse::<f64>().ok();
-        let tells = |l: &LiveElement, v: &str| match takes_a_number(&l.role) {
+        let tells = |l: &LiveElement, v: &str| match l.role.is_number_box() {
             // It tells that it is empty.
             true => number(value).is_some_and(|n| number(v) != Some(n)),
             // One that is empty may never tell what is in it, and one that
@@ -766,7 +782,7 @@ impl Engine {
 
     /// Read `t` until it `is` what is waited for, and for no longer than
     /// `within`. `None`: it cannot be read any more.
-    async fn read_until(
+    pub(super) async fn read_until(
         &self,
         run: &Run,
         t: &Resolved,
@@ -878,11 +894,8 @@ impl Engine {
         judged: &mut Judged<'_>,
     ) -> Result<Set, StepEnd> {
         let fail = |e| refused(index, e);
-        let range = match (t.backend_handle(), self.backend(t.source)) {
-            (Some(handle), Some(b)) => b.range(handle).await.ok().flatten(),
-            _ => None,
-        };
-        let range = range.filter(|(from, to)| from < to);
+        let told_range = self.range_of(t).await;
+        let range = told_range.map(|r| (r.from, r.to)).filter(|(a, b)| a < b);
         let Some(n) = number_in(value, range) else {
             return Err(fail(not_taken(&match range {
                 Some((from, to)) => format!(
@@ -893,43 +906,84 @@ impl Engine {
                 None => "this takes a number".into(),
             })));
         };
-        let at = t.live.as_ref().and_then(level);
+        let live = || t.live.as_ref();
+        let at = told_range
+            .and_then(|r| r.at)
+            .or_else(|| live().and_then(level));
         if at.map(tidy) == Some(n) {
             return Ok(Set::Done(Some("already so".into())));
         }
         self.keys_first(run).await.map_err(fail)?;
-        let was = t.live.as_ref().map(told).unwrap_or_default();
-        let stays = |l: &LiveElement| told(l) == was;
-        let now = match self.perform(t, ElementOp::SetValue(n.to_string())).await {
+        let takes = match self.perform(t, ElementOp::SetValue(n.to_string())).await {
             Err(StepError::Platform(
                 PlatformError::Unsupported(_) | PlatformError::NotTaken(_),
-            )) if at.is_some() => t.live.clone(),
-            r => {
-                r.map_err(fail)?;
-                self.read_until(run, t, TAKES_WITHIN, |l| !stays(l)).await
-            }
+            )) if at.is_some() => false,
+            r => r.map(|()| true).map_err(fail)?,
         };
-        let now = match now {
-            Some(l) if stays(&l) && at.is_some() => {
-                Some(self.push_along(run, index, t, n, app, judged).await?)
+        let now = if let Some(was) = at {
+            let now = match takes {
+                true => self.stands(run, t, TAKES_WITHIN, |now| now != was).await,
+                false => Some(was),
+            };
+            match now {
+                Some(now) if now == was => Some(
+                    self.push_along(run, index, t, (was, n), app, judged)
+                        .await?,
+                ),
+                now => now,
             }
-            // Where it stands is told in words.
-            Some(l) if stays(&l) && !was.is_empty() => return Err(fail(not_taken(OLD_VALUE))),
-            // One that never tells is taken at its word.
-            now => now.as_ref().and_then(level),
+        } else {
+            // It tells that in words, or never. Then it is taken at its word.
+            let was = live().map(told).unwrap_or_default();
+            let stays = |l: &LiveElement| told(l) == was;
+            let now = self.read_until(run, t, TAKES_WITHIN, |l| !stays(l)).await;
+            if now.as_ref().is_some_and(stays) && !was.is_empty() {
+                return Err(fail(not_taken(OLD_VALUE)));
+            }
+            now.as_ref().and_then(level)
         };
         let near = now.map(tidy).filter(|now| *now != n);
         Ok(Set::Done(near.map(|now| format!("it is at {now}"))))
     }
 
-    /// Move the slider `t` to `n`, or as near as it goes, with the arrow keys.
-    /// Where it is then.
+    async fn range_of(&self, t: &Resolved) -> Option<SliderRange> {
+        let (handle, backend) = (t.backend_handle()?, self.backend(t.source)?);
+        backend.range(handle).await.ok().flatten()
+    }
+
+    /// Where the slider `t` stands, once it `is` where it was to go or after
+    /// `within`. `None`: that cannot be told.
+    async fn stands(
+        &self,
+        run: &Run,
+        t: &Resolved,
+        within: Duration,
+        is: impl Fn(f64) -> bool,
+    ) -> Option<f64> {
+        let (handle, backend) = (t.backend_handle()?, self.backend(t.source)?);
+        let mut news = self.router.bus().subscribe();
+        let end = Instant::now() + within;
+        loop {
+            let over = Instant::now() >= end || run.cancel.is_cancelled();
+            let now = match self.range_of(t).await.and_then(|r| r.at) {
+                None => level(&backend.read_live(handle).await.ok()?),
+                at => at,
+            };
+            if over || now.is_none_or(&is) {
+                return now;
+            }
+            heard(run, &mut news, end.min(Instant::now() + LOOK_AGAIN)).await;
+        }
+    }
+
+    /// Move the slider `t` from where it is to `n`, or as near as it goes, with
+    /// the arrow keys. Where it is then.
     async fn push_along(
         &self,
         run: &mut Run,
         index: usize,
         t: &Resolved,
-        n: f64,
+        (mut at, n): (f64, f64),
         app: &AppContext,
         judged: &mut Judged<'_>,
     ) -> Result<f64, StepEnd> {
@@ -943,7 +997,6 @@ impl Engine {
             target: None,
         };
         self.focus_in(run, index, &first, t, judged).await?;
-        let mut at = t.live.as_ref().and_then(level).unwrap_or(n);
         // The first key shows how far one goes.
         let mut step = None;
         for _ in 0..ROUNDS {
@@ -969,15 +1022,15 @@ impl Engine {
                     at - keys * step
                 })
             });
-            let is = |l: &LiveElement| match goal {
-                Some(goal) => level(l).map(tidy) == Some(goal),
-                None => level(l) != Some(from),
+            let is = |at: f64| match goal {
+                Some(goal) => tidy(at) == goal,
+                None => at != from,
             };
-            let now = self.read_until(run, t, SHOWS_WITHIN, is).await;
+            let now = self.stands(run, t, MOVES_WITHIN, is).await;
             if run.cancel.is_cancelled() {
                 return Err(self.stopped(run));
             }
-            at = now.as_ref().and_then(level).unwrap_or(from);
+            at = now.unwrap_or(from);
             if at == from {
                 let e = "this takes no value, and the arrow keys do not move it";
                 return Err(fail(not_taken(e)));
@@ -1257,7 +1310,7 @@ impl Engine {
             let part = |(i, e): (usize, &&RawElement)| {
                 // Safari has no name for the half of the day. It comes after
                 // the minutes, or, as in Korean, before the hour.
-                let nameless = e.label.is_empty() && takes_a_number(&e.role);
+                let nameless = e.label.is_empty() && e.role.is_number_box();
                 let before = fields[..i].iter().rev().find_map(named);
                 let after = fields[i..].iter().find_map(named);
                 let half = before == Some(Part::Minute) || after == Some(Part::Hour);
@@ -1305,17 +1358,20 @@ impl Engine {
             return Ok(());
         }
         let was = told(&live).to_string();
-        let keys = keys_for(&live, typed);
+        let (keys, others) = keys_for(&live, typed);
         let field = found(source, live);
         self.focus_part(run, index, &field, judged).await?;
         self.has_keys_for(keys).map_err(fail)?;
         let dest = self.key_dest(run, app).map_err(fail)?;
         let since = self.router.bus().last_seq();
-        for c in keys.chars() {
-            let key = c.to_string();
-            let sent = self.keyed(run, || self.input.type_text(&key, dest)).await;
-            sent.map_err(fail)?;
-        }
+        let write = async |keys: &str| {
+            for c in keys.chars() {
+                let key = c.to_string();
+                self.keyed(run, || self.input.type_text(&key, dest)).await?;
+            }
+            Ok(())
+        };
+        write(keys).await.map_err(fail)?;
         // The keys may be slower than the next request to the app. A month
         // may be shown by its name, and some tell nothing.
         let silent = |l: &LiveElement| told(l).is_empty() && was.is_empty();
@@ -1324,7 +1380,19 @@ impl Engine {
             half && number_told(l).is_none() && told(l) != was
         };
         let has = |l: &LiveElement| has_typed(l, typed) || silent(l) || named(l);
-        let now = self.read_until(run, &field, SHOWS_WITHIN, has).await;
+        let within = if others.is_some() {
+            HALF_WITHIN
+        } else {
+            SHOWS_WITHIN
+        };
+        let mut now = self.read_until(run, &field, within, has).await;
+        if let Some(keys) = others
+            && now.as_ref().is_some_and(|l| !has(l))
+            && !run.cancel.is_cancelled()
+        {
+            write(keys).await.map_err(fail)?;
+            now = self.read_until(run, &field, SHOWS_WITHIN, has).await;
+        }
         if run.cancel.is_cancelled() {
             return Err(self.stopped(run));
         }

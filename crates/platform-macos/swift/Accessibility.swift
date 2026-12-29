@@ -871,6 +871,14 @@ private func isInClosedMenu(_ item: AXUIElement) -> Bool {
 
 // MARK: - Live reads
 
+/// Is `el` an editor in a page of Firefox's, with its text in elements of its
+/// own? Once Firefox has emptied one for somebody, the cursor of some stays in
+/// front of each letter that is typed.
+private func isInParagraphs(_ el: AXUIElement) -> Bool {
+    let inside = asElements(copyAttr(el, "AXChildren")).prefix(4)
+    return inside.contains { asString(copyAttr($0, "AXRole")) == "AXGroup" }
+}
+
 private func writeLive(
     _ w: inout JSONWriter, handle: UInt64, element: AXUIElement, info: Info, pid: pid_t
 ) {
@@ -891,8 +899,9 @@ private func writeLive(
     let page = shows || field ? webArea(around: element) : nil
     // Chrome's address bar shows a text that is put in, and Return does
     // nothing then: it looks up only what is typed.
-    if page != nil ? !isGecko(pid) : field && isChromium(pid) { w.field("by_keys", true) }
-    writeApp(&w, pid: pid, windowTitle: false, page: shows ? page.flatMap(pageAddress) : nil)
+    let typed = page != nil ? !isGecko(pid) || field && isInParagraphs(element) : field && isChromium(pid)
+    if typed { w.field("by_keys", true) }
+    writeApp(&w, pid: pid, windowTitle: false, page: page.flatMap(pageAddress))
     w.endObject()
 }
 
@@ -1363,12 +1372,13 @@ public func od_test_text_changes(_ old: UnsafePointer<CChar>?, _ new: UnsafePoin
     return was as String == now ? Int32(replaced) : -1
 }
 
-/// Is `el` an editor in a page of Chromium? It shows a text that is put in,
-/// and the page never hears of that: only of what is typed. Unlike any other
-/// field there, it has its text inside.
+/// Would `el` show what is put in there, and its page never hear of that? One
+/// hears only of what is typed in an editor of Chromium's, which unlike any
+/// other field there has its text inside, and in Firefox's boxes for a number.
 private func isUnheard(_ el: AXUIElement, pid: pid_t) -> Bool {
-    guard isChromium(pid), let role = asString(copyAttr(el, "AXRole")), role == "AXTextArea" || role == "AXTextField"
-    else { return false }
+    let role = asString(copyAttr(el, "AXRole"))
+    if isGecko(pid) { return role == "AXIncrementor" }
+    guard isChromium(pid), role == "AXTextArea" || role == "AXTextField" else { return false }
     var inside: CFIndex = 0
     return AXUIElementGetAttributeValueCount(el, "AXChildren" as CFString, &inside) == .success && inside > 0
 }
@@ -1381,14 +1391,15 @@ public func od_ax_takes_value(_ handle: UInt64) -> Int32 {
     return isUnheard(entry.element, pid: entry.pid) ? 0 : 1
 }
 
-/// The least and the most that `handle` takes as a number go into `out`.
-/// Returns 1 if it tells them.
+/// The least and the most that `handle` takes as a number go into `out`, and
+/// where it stands, if that is a number. Returns 1 if it tells them.
 @_cdecl("od_ax_range")
 public func od_ax_range(_ handle: UInt64, _ out: UnsafeMutablePointer<Double>?) -> Int32 {
     guard let out, let entry = lookup(handle) else { return 0 }
-    let (v, _) = copyMany(entry.element, ["AXMinValue", "AXMaxValue"])
+    let (v, _) = copyMany(entry.element, ["AXMinValue", "AXMaxValue", "AXValue"])
     guard let low = v[0] as? NSNumber, let high = v[1] as? NSNumber else { return 0 }
     (out[0], out[1]) = (low.doubleValue, high.doubleValue)
+    out[2] = (v[2] as? NSNumber)?.doubleValue ?? .nan
     return 1
 }
 

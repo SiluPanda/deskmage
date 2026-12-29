@@ -20,6 +20,8 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 
+use deskmage_core::platform::SliderRange;
+
 use zeroize::Zeroize;
 
 /// Doubles per record written by `od_displays`.
@@ -375,12 +377,17 @@ pub(crate) fn ax_takes_value(handle: u64) -> bool {
     unsafe { od_ax_takes_value(handle) == 1 }
 }
 
-/// The least and the most that a slider takes.
-pub(crate) fn ax_range(handle: u64) -> Option<(f64, f64)> {
-    let mut out = [0.0; 2];
-    // SAFETY: `out` has room for the two numbers that are written.
+/// How far a slider goes, and where it stands.
+pub(crate) fn ax_range(handle: u64) -> Option<SliderRange> {
+    let mut out = [f64::NAN; 3];
+    // SAFETY: `out` has room for the three numbers that are written.
     let told = unsafe { od_ax_range(handle, out.as_mut_ptr()) == 1 };
-    told.then_some((out[0], out[1]))
+    let [from, to, at] = out;
+    told.then_some(SliderRange {
+        from,
+        to,
+        at: Some(at).filter(|at| at.is_finite()),
+    })
 }
 
 pub(crate) fn ax_open_app(name: &str) -> Option<Vec<u8>> {

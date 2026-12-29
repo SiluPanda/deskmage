@@ -39,6 +39,12 @@ struct Ways {
     step: f64,
     /// The slider tells "50 of 100".
     in_words: bool,
+    /// And the number beside it.
+    beside: bool,
+    /// The page is a chat's.
+    chat: bool,
+    /// Its editor puts back what it did not do itself.
+    puts_back: bool,
 }
 
 /// [`Role`] is not `Copy`.
@@ -84,6 +90,9 @@ const MAC: Ways = Ways {
     parts: DAY,
     step: 1.0,
     in_words: false,
+    beside: false,
+    chat: false,
+    puts_back: false,
 };
 /// Chrome and Edge on Windows.
 const WINDOWS: Ways = Ways {
@@ -131,8 +140,9 @@ const TIME: Parts = [
     (9, "AM/PM Start", 1),
 ];
 const SAFARIS: Parts = [(7, "hour", 2), (8, "minutes", 2), (9, "", 1)];
-/// In Korean the half of the day comes first. In Chrome, Safari and Firefox:
-const KOREAN: [Parts; 3] = [
+/// In Korean the half of the day comes first. In Chrome, Safari, Firefox, and
+/// Chrome on Windows:
+const KOREAN: [Parts; 4] = [
     [
         (7, "오전/오후 Start", 1),
         (8, "시간 Start", 2),
@@ -140,9 +150,16 @@ const KOREAN: [Parts; 3] = [
     ],
     [(7, "", 1), (8, "시간", 2), (9, "분", 2)],
     [(7, IN_WORDS, 1), (8, "시간", 2), (9, "분", 2)],
+    [
+        (7, COUNTED_IN_WORDS, 1),
+        (8, "시간 Begin", 2),
+        (9, "분 Begin", 2),
+    ],
 ];
-/// Firefox shows it in words. The others count it.
+/// Firefox shows it in words. The others count it, but on Windows only while
+/// there is none.
 const IN_WORDS: &str = "오전/오후";
+const COUNTED_IN_WORDS: &str = "오전/오후 Begin";
 const NAME: u64 = 10;
 const HOURS: u64 = 11;
 const VOLUME: u64 = 12;
@@ -169,11 +186,24 @@ struct State {
     /// What the editor shows, whether all of it is selected, and what its page
     /// knows of it.
     body: (String, bool, String),
+    /// What it shows from then on.
+    soon: Option<(Instant, String)>,
     /// What was typed into the part that has the focus, since it came there.
     typed: String,
     focus: u64,
+    /// The key for it is down.
+    shift: bool,
     /// What was pressed or clicked.
     pressed: Vec<u64>,
+}
+
+impl State {
+    /// What was to come by now is there.
+    fn settle(&mut self) {
+        if let Some((_, text)) = self.soon.take_if(|(at, _)| *at <= Instant::now()) {
+            self.body.0 = text;
+        }
+    }
 }
 
 struct Page {
@@ -202,8 +232,10 @@ impl Page {
                 hours: String::new(),
                 volume: 50.0,
                 body: Default::default(),
+                soon: None,
                 typed: String::new(),
                 focus: NAME,
+                shift: false,
                 pressed: Vec::new(),
             }),
             looks: AtomicUsize::new(0),
@@ -227,13 +259,13 @@ impl Page {
         (page, engine)
     }
 
-    fn app() -> AppContext {
+    fn app(&self) -> AppContext {
         AppContext {
             bundle_id: None,
             name: "Browser".into(),
             pid: Some(7),
             window_title: None,
-            url: None,
+            url: self.its.chat.then(|| "https://web.whatsapp.com/".into()),
         }
     }
 
@@ -244,7 +276,8 @@ impl Page {
 
     fn elements(&self, all: bool) -> Vec<RawElement> {
         let open = self.is_open();
-        let s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap();
+        s.settle();
         let on = |b: bool| Some(String::from(if b { "1" } else { "0" }));
         let list = match self.its.list {
             Role2::PopUp => Role::PopUpButton,
@@ -263,8 +296,8 @@ impl Page {
         for (i, (id, name, _)) in self.its.parts.into_iter().enumerate() {
             let shows = match (s.parts[i].as_str(), name) {
                 ("", IN_WORDS) => "--",
-                ("a", IN_WORDS) => "오전",
-                ("p", IN_WORDS) => "오후",
+                ("a", IN_WORDS | COUNTED_IN_WORDS) => "오전",
+                ("p", IN_WORDS | COUNTED_IN_WORDS) => "오후",
                 ("", "") => "-1",
                 ("a", "") | ("", _) => "0",
                 ("p", "") | ("a", _) => "1",
@@ -350,7 +383,7 @@ impl Page {
             by_keys: false,
             identity: h,
             handle: e.handle,
-            app: Self::app(),
+            app: self.app(),
         })
     }
 
@@ -401,7 +434,7 @@ impl PlatformAccessibility for Page {
         self.looks.fetch_add(1, Ordering::SeqCst);
         let page = RawSnapshot {
             source: ElementSource::Ax,
-            app: Self::app(),
+            app: self.app(),
             elements: self.elements(!scope.visible_only),
         };
         Box::pin(async move { Ok(vec![page]) })
@@ -416,10 +449,13 @@ impl PlatformAccessibility for Page {
                 ElementOp::Focus if self.its.focuses || !is_part => self.focus_on(h.0),
                 ElementOp::Press if self.its.presses => self.does(h.0),
                 ElementOp::SetValue(v) if h.0 == BODY => {
-                    let body = &mut self.state.lock().unwrap().body;
-                    match body.0.is_empty() {
-                        true => body.0 = v,
-                        false => return Err(PlatformError::unsupported("only keys")),
+                    let mut s = self.state.lock().unwrap();
+                    if !s.body.0.is_empty() {
+                        return Err(PlatformError::unsupported("only keys"));
+                    }
+                    // A browser takes the call, and shows the text later.
+                    if !self.its.puts_back {
+                        s.soon = Some((Instant::now() + Duration::from_millis(80), v));
                     }
                 }
                 ElementOp::SetValue(v) => match self.its.set {
@@ -437,7 +473,10 @@ impl PlatformAccessibility for Page {
         })
     }
     fn offers<'a>(&'a self, h: NativeHandle, op: &'a ElementOp) -> PlatformFuture<'a, bool> {
-        let edits = h.0 == BODY && !self.state.lock().unwrap().body.0.is_empty();
+        let mut s = self.state.lock().unwrap();
+        s.settle();
+        let edits = h.0 == BODY && !s.body.0.is_empty();
+        drop(s);
         Box::pin(async move {
             Ok(match op {
                 ElementOp::Press => self.its.presses,
@@ -446,8 +485,14 @@ impl PlatformAccessibility for Page {
             })
         })
     }
-    fn range(&self, h: NativeHandle) -> PlatformFuture<'_, Option<(f64, f64)>> {
-        Box::pin(async move { Ok((h.0 == VOLUME).then_some((0.0, 100.0))) })
+    fn range(&self, h: NativeHandle) -> PlatformFuture<'_, Option<SliderRange>> {
+        let at = self.its.beside.then(|| self.state.lock().unwrap().volume);
+        let volume = SliderRange {
+            from: 0.0,
+            to: 100.0,
+            at,
+        };
+        Box::pin(async move { Ok((h.0 == VOLUME).then_some(volume)) })
     }
     fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {
         let on = self.state.lock().unwrap().focus;
@@ -458,7 +503,7 @@ impl PlatformAccessibility for Page {
         Box::pin(async move { Ok(there) })
     }
     fn frontmost(&self) -> PlatformFuture<'_, AppContext> {
-        Box::pin(async { Ok(Self::app()) })
+        Box::pin(async { Ok(self.app()) })
     }
 }
 
@@ -467,6 +512,7 @@ impl PlatformInput for Page {
         let mut s = self.state.lock().unwrap();
         let step = self.its.step;
         match (key, s.focus) {
+            (Key::Modifier(Modifier::Shift), _) => s.shift = down,
             _ if !down => {}
             (Key::Named(NamedKey::Escape), _) if !self.its.stubborn => s.open = None,
             (Key::Named(NamedKey::Up), VOLUME) if !self.its.deaf => {
@@ -477,6 +523,12 @@ impl PlatformInput for Page {
             }
             (Key::Char('a'), BODY) => s.body.1 = true,
             (Key::Named(NamedKey::Delete), BODY) if s.body.1 => s.body = Default::default(),
+            (Key::Named(NamedKey::Return), BODY) if s.shift => {
+                s.body.0.push('\n');
+                s.body.2 = s.body.0.clone();
+            }
+            // It is sent.
+            (Key::Named(NamedKey::Return), BODY) => s.body = Default::default(),
             _ => {}
         }
         drop(s);
@@ -892,10 +944,21 @@ async fn a_slider_is_set_to_a_number_or_a_share() {
         in_words: true,
         ..MAC
     };
-    let (page, e) = Page::new(in_words(Told::Text));
-    let done = set(&e, ExecMode::Auto, "Volume", "80").await;
-    assert_eq!(done, BatchStatus::Completed);
-    assert_eq!(page.state.lock().unwrap().volume, 80.0);
+    let both = |set| Ways {
+        beside: true,
+        ..in_words(set)
+    };
+    for its in [
+        in_words(Told::Text),
+        both(Told::Text),
+        both(Told::Lie),
+        both(Told::No),
+    ] {
+        let (page, e) = Page::new(its);
+        let done = set(&e, ExecMode::Auto, "Volume", "80%").await;
+        assert_eq!(done, BatchStatus::Completed);
+        assert_eq!(page.state.lock().unwrap().volume, 80.0);
+    }
     let deaf = Ways { deaf: true, ..MAC };
     let small = Ways { step: 0.1, ..MAC };
     for (its, value, why) in [
@@ -930,9 +993,14 @@ async fn what_takes_no_value_says_what_to_do_instead() {
 /// of nothing. One with nothing in it looks like any other field.
 #[tokio::test(start_paused = true)]
 async fn an_editor_gets_its_text_by_keys() {
-    for old in ["Old words.", ""] {
+    let stays_empty = Ways {
+        puts_back: true,
+        chat: true,
+        ..WINDOWS
+    };
+    for (its, old) in [(WINDOWS, "Old words."), (WINDOWS, ""), (stays_empty, "")] {
         for mode in [ExecMode::Auto, ExecMode::Drive, ExecMode::Background] {
-            let (page, e) = Page::new(WINDOWS);
+            let (page, e) = Page::new(its);
             page.state.lock().unwrap().body = (old.into(), false, old.into());
             let done = set(&e, mode, "Body", "New words.").await;
             let knows = page.state.lock().unwrap().body.2.clone();
@@ -943,6 +1011,29 @@ async fn an_editor_gets_its_text_by_keys() {
                 assert_eq!(done, BatchStatus::Completed, "{old:?} {mode:?}");
                 assert_eq!(knows, "New words.", "{old:?} {mode:?}");
             }
+        }
+    }
+}
+
+/// Return may send what is written so far. A new line is only started where it
+/// is known how.
+#[tokio::test(start_paused = true)]
+async fn an_editor_gets_lines_where_none_is_sent() {
+    for (chat, value, knows) in [
+        (true, "Hi Dana,\n\nsee you", "Hi Dana,\n\nsee you"),
+        (true, "Hi Dana,\nsee you\n", "Hi Dana,\nsee you"),
+        (false, "Hi Dana,\nsee you", "Old words."),
+        (false, "Hi Dana\n", "Hi Dana"),
+    ] {
+        for mode in [ExecMode::Auto, ExecMode::Drive] {
+            let (page, e) = Page::new(Ways { chat, ..WINDOWS });
+            let old = String::from("Old words.");
+            page.state.lock().unwrap().body = (old.clone(), false, old);
+            let done = set(&e, mode, "Body", value).await;
+            let known = page.state.lock().unwrap().body.2.clone();
+            assert_eq!(known, knows, "{value:?} {mode:?}");
+            let arrived = knows != "Old words.";
+            assert_eq!(done == BatchStatus::Completed, arrived, "{done:?}");
         }
     }
 }
@@ -1086,13 +1177,25 @@ fn a_half_of_the_day_is_told_in_three_ways() {
         ("صباحًا/مساءً", "م", Some("p")),
         // In Malay both begin with a "p".
         ("PG / P/M", "PG", Some("a")),
-        ("PG / P/M", "PTG", None),
+        ("PG / P/M", "PTG", Some("p")),
+        // The name may be English, and the word in it not.
+        ("AM/PM Start", "下午", Some("p")),
+        ("AM/PM Start", "上午", Some("a")),
+        ("AM/PM Start", "ص", Some("a")),
+        ("AM/PM Start", "soon", None),
     ] {
         assert_eq!(half_told(&live(label, value)), half, "{label}: {value}");
     }
     assert_eq!(number_told(&live("سال", "۲۰۲۷")), Some(2027));
     assert_eq!(number_told(&live("Month", "mm")), None);
-    for (value, typed, keys) in [("0", "a", "1"), ("0", "p", "2"), ("--", "p", "p")] {
+    for (value, typed, keys) in [
+        ("0", "a", ("1", None)),
+        ("0", "p", ("2", None)),
+        ("--", "p", ("p", None)),
+        ("p. m.", "a", ("a", None)),
+        ("下午", "a", ("1", Some("a"))),
+        ("--", "05", ("05", None)),
+    ] {
         assert_eq!(keys_for(&live("AM/PM", value), typed), keys, "{value}");
     }
 }

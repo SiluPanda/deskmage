@@ -58,7 +58,7 @@ pub(super) const NAMES: [(Part, &str); 7] = [
     ),
     (
         Part::Half,
-        "am/pm|上午/下午|a.m./p.m.|de./du.|sa/ch|오전/오후|a. m./p. m.|\
+        "am/pm|pg/ptg|上午/下午|a.m./p.m.|de./du.|sa/ch|오전/오후|a. m./p. m.|\
          aamupäivä/iltapäivä|am / pm|ap/ip|doobeda/poobede|dop./pop.|dopo./odpo.|\
          dopoldne/popoldne|el/pl|f.m./e.m.|fm/em|iki pietų / po pietų|pg / p/m|\
          priekšpusdienā/pēcpusdienā|prijepodne/poslijepodne|rano/po południu|öö/ös|\

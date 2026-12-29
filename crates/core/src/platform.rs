@@ -188,7 +188,8 @@ pub struct LiveElement {
     pub input_type: Option<String>,
     /// Text has to be typed here. The pages of Safari and of Chromium on a
     /// Mac say that they took one that is put in at the cursor
-    /// ([`ElementOp::InsertText`]), and drop it.
+    /// ([`ElementOp::InsertText`]), and drop it. Some editors of pages in
+    /// Firefox lose their cursor once they are emptied for somebody.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_keys: bool,
     pub identity: u64,
@@ -260,6 +261,17 @@ pub struct ObserveScope {
     pub menus: Option<MenuLook>,
 }
 
+/// How far a slider goes, and where it stands, as numbers. Its value may say
+/// that in words: "20 mg".
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SliderRange {
+    /// The least and the most that it takes.
+    pub from: f64,
+    pub to: f64,
+    /// `None`: it does not tell.
+    pub at: Option<f64>,
+}
+
 /// Semantic tree backend: OS accessibility, browser CDP, or the simulator.
 pub trait PlatformAccessibility: Send + Sync {
     /// Human-readable backend name ("macos-ax", "cdp", "sim").
@@ -281,8 +293,8 @@ pub trait PlatformAccessibility: Send + Sync {
         Box::pin(async { Ok(true) })
     }
 
-    /// The least and the most that a slider takes. `None`: it does not tell.
-    fn range(&self, _handle: NativeHandle) -> PlatformFuture<'_, Option<(f64, f64)>> {
+    /// How far a slider goes, and where it stands. `None`: it does not tell.
+    fn range(&self, _handle: NativeHandle) -> PlatformFuture<'_, Option<SliderRange>> {
         Box::pin(async { Ok(None) })
     }
 

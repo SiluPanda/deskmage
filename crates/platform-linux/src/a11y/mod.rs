@@ -41,6 +41,7 @@
 //! [`LinuxAccessibility::secure_fields`]).
 
 use std::collections::{HashMap, HashSet};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -50,7 +51,7 @@ use deskmage_core::firewall::names_a_password;
 use deskmage_core::geometry::{Point, Rect};
 use deskmage_core::platform::{
     ElementOp, Holder, LiveElement, ObserveScope, PlatformAccessibility, PlatformError,
-    PlatformFuture, PlatformResult, StreamHandle, date_command,
+    PlatformFuture, PlatformResult, SliderRange, StreamHandle, date_command,
 };
 use deskmage_core::runner::are_a_date;
 use deskmage_core::snapshot::{
@@ -118,6 +119,12 @@ const MAX_WATCHED: usize = 8;
 const KCALC_KEY_RESTS: Duration = Duration::from_millis(130);
 /// How many menus of Qt apps are remembered: more than are ever open.
 const MAX_MENUS: usize = 8;
+
+/// How deep an element of a page is looked for the page.
+const PAGE_DEPTH: usize = 256;
+
+/// Of how many elements it is kept.
+const MAX_KNOWN: usize = 256;
 
 /// An accessible object: the app's bus name and the object's path.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -569,10 +576,17 @@ async fn read_value(conn: &Connection, obj: &ObjRef, info: &NodeInfo) -> Option<
             .into(),
         );
     }
-    let text = match text_valued(info.role) && info.has(TEXT) {
+    let mut text = match text_valued(info.role) && info.has(TEXT) {
         true => read_text(conn, b, p).await,
         false => None,
     };
+    if in_parts(info)
+        && let Some(t) = text.take_if(|t| t.contains(OBJECT))
+    {
+        let mut left = MOST_PARTS;
+        let all = with_parts(conn, obj, t, &mut left, 0).await;
+        text = Some(shorten_value(all));
+    }
     let is_nothing = |t: &String| t.chars().all(|c| c == OBJECT || c.is_whitespace());
     if info.role == role::COMBO_BOX && text.as_ref().is_none_or(is_nothing) {
         // One to write in may be empty.
@@ -591,6 +605,90 @@ async fn read_value(conn: &Connection, obj: &ObjRef, info: &NodeInfo) -> Option<
             .map(number);
     }
     None
+}
+
+/// May what is written in it be in parts, as an editor's in Firefox is? There
+/// each paragraph is an object of its own.
+fn in_parts(n: &NodeInfo) -> bool {
+    let is_a_box = matches!(
+        n.role,
+        role::SPIN_BUTTON | role::COMBO_BOX | role::AUTOCOMPLETE
+    );
+    n.states.has(state::EDITABLE) && !is_a_box
+}
+
+/// Is it? Firefox writes only in the paragraph with the cursor, which it may
+/// take for all that is there, and an editor puts back what it did not do
+/// itself.
+async fn is_in_parts(conn: &Connection, obj: &ObjRef, info: &NodeInfo) -> bool {
+    let (b, p) = (obj.bus.as_str(), obj.path.as_str());
+    in_parts(info)
+        && property::<i32>(conn, b, p, ACCESSIBLE, "ChildCount")
+            .await
+            .is_ok_and(|n| n > 0)
+}
+
+/// So many of them are read, and so deep.
+const MOST_PARTS: usize = 200;
+const PARTS_DEPTH: usize = 6;
+
+/// `text`, which `obj` says of itself with a sign for each thing that is in
+/// it, with what these say: a link in its place, and a paragraph in lines of
+/// its own. No more than `left` of them are read, and the rest is a gap.
+fn with_parts<'a>(
+    conn: &'a Connection,
+    obj: &'a ObjRef,
+    text: String,
+    left: &'a mut usize,
+    deep: usize,
+) -> Pin<Box<dyn Future<Output = String> + Send + 'a>> {
+    Box::pin(async move {
+        if !text.contains(OBJECT) || deep == PARTS_DEPTH {
+            return text.replace(OBJECT, "");
+        }
+        let held = children(conn, obj).await.unwrap_or_default();
+        let mut held = held.iter();
+        let mut parts = text.split(OBJECT);
+        let mut all = parts.next().unwrap_or_default().to_string();
+        // What comes after a paragraph is in a new line.
+        let mut ended = false;
+        for part in parts {
+            if let Some(o) = held.next() {
+                if *left == 0 {
+                    all.push_str(&" ".repeat(MAX_VALUE));
+                    return all;
+                }
+                *left -= 1;
+                let (b, p) = (o.bus.as_str(), o.path.as_str());
+                let (kind, own) = tokio::join!(
+                    call::<_, u32>(conn, b, p, ACCESSIBLE, "GetRole", &()),
+                    text_in(conn, b, p, 0, MAX_VALUE as i32),
+                );
+                let own = with_parts(conn, o, own.unwrap_or_default(), left, deep + 1).await;
+                let kind = kind.unwrap_or_default();
+                let in_line =
+                    matches!(kind, role::LINK | role::STATIC) || roles::runs_in_text(kind);
+                if ended || !in_line && !all.is_empty() {
+                    all.push('\n');
+                }
+                // A break at its end is there for the cursor.
+                let end = if in_line {
+                    None
+                } else {
+                    own.strip_suffix('\n')
+                };
+                all.push_str(end.unwrap_or(&own));
+                ended = !in_line;
+            }
+            if !part.is_empty() {
+                if std::mem::take(&mut ended) {
+                    all.push('\n');
+                }
+                all.push_str(part);
+            }
+        }
+        all
+    })
 }
 
 /// The entry that is chosen in a list box. In the pages of Chromium and
@@ -1357,6 +1455,9 @@ async fn offers(
         if !sets && a.browser() && takes_keys_only(&info) {
             return Ok(false);
         }
+        if a.gecko && is_in_parts(conn, obj, &info).await {
+            return Ok(false);
+        }
         // Chromium lets a person write into its fields, and nobody else.
         let number = sets && info.has(VALUE) && !a.browser();
         return Ok(info.has(EDITABLE_TEXT) || number || !editable);
@@ -1457,18 +1558,11 @@ struct Changing<'a> {
     length: i32,
     /// `None`: it is too long for that.
     text: Option<String>,
-    /// The text is in paragraphs, say, each of which counts as one character
-    /// of the field, whatever it holds.
-    holds_more: bool,
 }
 
 impl<'a> Changing<'a> {
     async fn of(conn: &'a Connection, field: &'a ObjRef) -> Option<Self> {
-        let (b, p) = (field.bus.as_str(), field.path.as_str());
-        let (news, held) = tokio::join!(
-            open::Bell::of_texts(conn, b),
-            property::<i32>(conn, b, p, ACCESSIBLE, "ChildCount"),
-        );
+        let news = open::Bell::of_texts(conn, &field.bus).await;
         let (length, text) = text_of(conn, field).await?;
         Some(Self {
             conn,
@@ -1476,7 +1570,6 @@ impl<'a> Changing<'a> {
             news,
             length,
             text,
-            holds_more: held.is_ok_and(|n| n > 0),
         })
     }
 
@@ -1498,12 +1591,7 @@ impl<'a> Changing<'a> {
             }
             let look = end.min(tokio::time::Instant::now() + TEXT_LOOK);
             tokio::select! {
-                () = self.news.rung() => {
-                    rang = true;
-                    if self.holds_more {
-                        return true;
-                    }
-                }
+                () = self.news.rung() => rang = true,
                 () = tokio::time::sleep_until(look) => {}
             }
         }
@@ -1598,6 +1686,13 @@ async fn perform(
                 )),
                 false => Err(refused("focus it")),
             }
+        }
+        ElementOp::SetValue(_) | ElementOp::InsertText(_)
+            if a.gecko && is_in_parts(conn, obj, &info).await =>
+        {
+            Err(PlatformError::unsupported(
+                "the page of an editor hears only of what is typed",
+            ))
         }
         ElementOp::SetValue(v) => {
             // Emptied, it waits for what is typed next.
@@ -1803,6 +1898,23 @@ async fn opened_at(conn: &Connection, window: &ObjRef, at: Point, coords: u32) -
         }
     }
     window.clone()
+}
+
+/// The page that `obj` is in: the outermost one, for something in a frame of
+/// it. `None` for what is around a page, as the address bar is.
+async fn page_around(conn: &Connection, obj: &ObjRef) -> Option<ObjRef> {
+    let mut page = None;
+    let mut at = Some(obj.clone());
+    for _ in 0..PAGE_DEPTH {
+        let Some(it) = at else { break };
+        let role = call::<_, u32>(conn, &it.bus, &it.path, ACCESSIBLE, "GetRole", &());
+        let (role, up) = tokio::join!(role, parent(conn, &it));
+        at = up.filter(|up| up.path != ROOT_PATH);
+        if role == Ok(role::DOCUMENT_WEB) {
+            page = Some(it);
+        }
+    }
+    page
 }
 
 /// `obj` and what it is in, up to its window, which comes last. Empty: no
@@ -2086,6 +2198,8 @@ struct Inner {
     opened: Mutex<Option<String>>,
     /// The menus of Qt apps that came up, the latest last.
     menus: Mutex<Vec<ObjRef>>,
+    /// The pages that elements which were read are in.
+    pages: Mutex<HashMap<ObjRef, ObjRef>>,
     max_depth: u32,
     max_elements: usize,
 }
@@ -2872,6 +2986,25 @@ impl Inner {
         true
     }
 
+    /// The address of the page that `obj` is in, as it is now.
+    async fn page_of(&self, conn: &Connection, obj: &ObjRef) -> Option<String> {
+        let known = lock(&self.pages).get(obj).cloned();
+        if let Some(page) = known
+            && let Some(url) = document_url(conn, &page).await
+        {
+            return Some(url);
+        }
+        let page = page_around(conn, obj).await?;
+        {
+            let mut pages = lock(&self.pages);
+            if pages.len() > MAX_KNOWN {
+                pages.clear();
+            }
+            pages.insert(obj.clone(), page.clone());
+        }
+        document_url(conn, &page).await
+    }
+
     /// `obj` as it is now. It can be acted on by the handle it comes with,
     /// also if no snapshot has seen it.
     async fn live(&self, conn: &Connection, obj: &ObjRef) -> PlatformResult<LiveElement> {
@@ -2915,7 +3048,10 @@ impl Inner {
             let then = lock(&self.handles).inside(obj).and_then(|i| i.place);
             info.extents = self.put(own, now.or(then));
         }
-        let app = self.context(conn, &obj.bus, None).await;
+        let mut app = self.context(conn, &obj.bus, None).await;
+        if a.browser() {
+            app.url = self.page_of(conn, obj).await;
+        }
         lock(&self.handles).keep(obj, inside.map(Arc::new), off);
         Ok(live_element(obj, info, placed, app, parent_label))
     }
@@ -3673,6 +3809,7 @@ impl LinuxAccessibility {
                 woken: Mutex::default(),
                 opened: Mutex::default(),
                 menus: Mutex::default(),
+                pages: Mutex::default(),
                 max_depth: 64,
                 max_elements: 5000,
             }),
@@ -3968,14 +4105,23 @@ impl PlatformAccessibility for LinuxAccessibility {
         })
     }
 
-    fn range(&self, handle: NativeHandle) -> PlatformFuture<'_, Option<(f64, f64)>> {
+    fn range(&self, handle: NativeHandle) -> PlatformFuture<'_, Option<SliderRange>> {
         Box::pin(async move {
             let obj = self.object(handle)?;
             let inner = self.inner.clone();
             self.bus
                 .run(async move {
                     let conn = inner.conn().await?;
-                    Ok(range_of(&conn, &obj).await)
+                    let (b, p) = (obj.bus.as_str(), obj.path.as_str());
+                    let (range, at) = tokio::join!(
+                        range_of(&conn, &obj),
+                        property::<f64>(&conn, b, p, VALUE, "CurrentValue"),
+                    );
+                    Ok(range.map(|(from, to)| SliderRange {
+                        from,
+                        to,
+                        at: at.ok().filter(|n| n.is_finite()),
+                    }))
                 })
                 .await
         })

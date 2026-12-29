@@ -46,8 +46,8 @@ use crate::events::{EventRouter, UiEvent, UiEventKind};
 use crate::firewall::loss::{self, Loss};
 use crate::firewall::normalize::label_key;
 use crate::firewall::{
-    ActionContext, ElementInfo, Firewall, RiskTier, TerminalLine, Verdict, is_calculator,
-    is_terminal, presses_return,
+    ActionContext, ElementInfo, Firewall, RiskTier, TerminalLine, Verdict, breaks_with_shift,
+    is_calculator, is_terminal, presses_return,
 };
 use crate::frame::{BusyConfig, FrameDiffConfig, FramePipeline, TileSet};
 use crate::gate::{
@@ -62,7 +62,7 @@ use crate::menus::{MenuLook, in_closed_menu};
 use crate::platform::{
     ElementOp, Holder, KeyDest, LiveElement, ObserveScope, OcrText, OverlayCommand, PillMode,
     PlatformAccessibility, PlatformAudio, PlatformCapture, PlatformError, PlatformInput,
-    PlatformOverlay, PlatformResult, ReviewCard, StreamHandle, TooltipHere,
+    PlatformOverlay, PlatformResult, ReviewCard, SliderRange, StreamHandle, TooltipHere,
 };
 use crate::privacy::{MaskedFrame, SecureFieldMask};
 use crate::shadow::ShadowTools;
@@ -1022,6 +1022,8 @@ struct Run {
     by_pointer: bool,
     /// It did so, and only the pointer can do it.
     pointed: bool,
+    /// Only keys can write in the field of the current step.
+    by_keys: bool,
     /// A person said yes to the current step.
     approved: bool,
     /// Cancelled by this batch's [`BatchCancel`] or by the kill switch.
@@ -1058,6 +1060,10 @@ struct Run {
     /// The current step did nothing yet and is to start over: the field it
     /// types into was replaced, or the focus moved.
     again: bool,
+    /// The current step types in a web page.
+    in_a_page: bool,
+    /// And in the page of a chat ([`breaks_with_shift`]).
+    in_a_chat: bool,
     /// Where the focus may still be going, after the steps before.
     moving: Option<Moving>,
     /// The key of the step before may have sent it elsewhere. Kept in a step
@@ -2970,15 +2976,16 @@ impl Engine {
         spec: &SceneSpec<'_>,
         target_live: Option<&LiveElement>,
     ) -> Result<Scene, StepError> {
-        let front = if spec.front {
-            Some(Scene::app(&self.front_if_any().await?.0))
-        } else {
-            None
+        let front = match spec.front {
+            true => Some(self.front_if_any().await?.0),
+            false => None,
         };
         let focused = match spec.focus {
             Some(src) => or_clicked(run, self.focused(src).await?).map(|l| (src, l)),
             None => None,
         };
+        let has_it = focused.as_ref().map(|(_, l)| l);
+        let front = front.map(|f| Scene::app(&on_its_page(f, has_it)));
         let drop = match spec.drop.and_then(|d| d.live.as_ref().map(|l| (d, l))) {
             Some((d, l)) => {
                 let b = self
@@ -3539,8 +3546,13 @@ impl Engine {
                     .is_some_and(|t| t.to_lowercase().contains(&s.to_lowercase()))
             }
             Condition::UrlContains(s) => {
-                let (app, _) = self.frontmost().await?;
-                app.url
+                let (app, source) = self.frontmost().await?;
+                let focused = match app.url {
+                    Some(_) => None,
+                    None => self.focused(source).await?,
+                };
+                on_its_page(app, focused.as_ref())
+                    .url
                     .as_deref()
                     .is_some_and(|u| u.to_lowercase().contains(&s.to_lowercase()))
             }
@@ -4167,7 +4179,7 @@ impl Engine {
         let typed = run.mode == ExecMode::Drive && self.input.backend().types_exactly();
         let takes = |f: &Resolved| f.live.as_ref().is_some_and(|l| !l.by_keys);
         // Keys go after the one before, wherever that has sent the focus.
-        let sure = run.left.is_none();
+        let sure = run.left.is_none() && !run.by_keys;
         !typed && sure && field.is_some_and(|f| takes(f) && !is_a_terminals(f))
     }
 
@@ -4186,29 +4198,46 @@ impl Engine {
         let Action::SetValue { target, value } = action else {
             return None;
         };
-        let no_other_way = self.may_type_over(run, t, value)
-            && self.lacks(t, &ElementOp::SetValue(String::new())).await;
+        // (A part of a date has its own way.)
+        let text = t.live.as_ref().is_some_and(|l| l.role.is_text_input());
+        let no_other_way = run.by_keys
+            || text
+                && self.may_type_over(run, t, value)
+                && self.lacks(t, &ElementOp::SetValue(String::new())).await;
         no_other_way.then(|| Action::Type {
-            text: value.clone(),
+            text: value.trim_end_matches(['\n', '\r']).into(),
             clear_first: true,
             target: Some(target.clone()),
         })
     }
 
     /// May `value` be typed over what is in `t`? Not in the background, and
-    /// not one with a line break: the key for that may send what is written so
-    /// far.
+    /// not one of several lines, unless it is known which key starts a new one
+    /// there: the usual one may send what is written so far.
     fn may_type_over(&self, run: &Run, t: &Resolved, value: &str) -> bool {
-        let field = t.live.as_ref().is_some_and(|l| l.role.is_text_input());
-        field && would_point(run) && !value.contains('\n')
+        let field = |l: &&LiveElement| l.role.is_text_input() || l.role.is_number_box();
+        let Some(l) = t.live.as_ref().filter(field) else {
+            return false;
+        };
+        let lines = value.trim_end_matches(['\n', '\r']).contains(['\n', '\r']);
+        would_point(run) && (!lines || breaks_with_shift(&l.app, Some(&l.role)))
     }
 
-    /// The field `t` has taken a value. An editor that was empty shows only now
-    /// that it is one, and that its page was not told.
-    async fn is_not_told(&self, t: &Resolved) -> bool {
-        let live = t.live.as_ref().filter(|l| l.role.is_text_input());
-        let empty = |l: &LiveElement| l.value.as_deref().unwrap_or_default().trim().is_empty();
-        live.is_some_and(empty) && self.lacks(t, &ElementOp::SetValue(String::new())).await
+    /// The field `t` has taken `value`. An editor that was empty shows only
+    /// now that it is one, and that its page was not told. Some put back what
+    /// they did not do themselves, and are as empty as before.
+    async fn is_not_told(&self, run: &Run, t: &Resolved, value: &str) -> bool {
+        let empty = |l: &LiveElement| controls::told(l).is_empty();
+        let field = |l: &&LiveElement| l.role.is_text_input() && !l.secure;
+        if value.trim().is_empty() || !t.live.as_ref().filter(field).is_some_and(empty) {
+            return false;
+        }
+        // Not before it has the text, which takes a browser a moment.
+        let shows = |l: &LiveElement| !empty(l);
+        let now = self.read_until(run, t, controls::SHOWS_WITHIN, shows).await;
+        // (Outside of a page, some fields never tell what is in them.)
+        now.is_some_and(|l| empty(&l) && l.app.url.is_some())
+            || self.lacks(t, &ElementOp::SetValue(String::new())).await
     }
 
     /// Keys are to type `text`: is there one for each letter? One that is
@@ -4323,7 +4352,10 @@ impl Engine {
                 *sent = true;
             }
             if i + 1 < segments.len() {
-                let ret = KeyCombo::named(NamedKey::Return);
+                let mut ret = KeyCombo::named(NamedKey::Return);
+                if run.in_a_chat && segments[i + 1..].iter().any(|s| !s.is_empty()) {
+                    ret.mods = Modifiers::from_list(&[Modifier::Shift]);
+                }
                 let pressed = match field {
                     Some(f) if semantic => self.backend_key(run, f.source, Some(f), &ret).await?,
                     _ => false,
@@ -4331,6 +4363,13 @@ impl Engine {
                 if !pressed {
                     semantic = false;
                     self.keyed(run, || self.input.tap(&ret, dest)).await?;
+                }
+                if run.in_a_page {
+                    let drawn = Instant::now() + NEW_LINE_DRAWN;
+                    tokio::select! {
+                        () = run.cancel.cancelled() => {}
+                        () = tokio::time::sleep_until(drawn) => {}
+                    }
                 }
                 *sent = true;
             }
@@ -5439,11 +5478,18 @@ impl Engine {
                         return Err(PlatformError::NotTaken(why.into()).into());
                     }
                     self.keys_first(run).await?;
-                    self.perform(field, ElementOp::SetValue(value.clone()))
-                        .await?;
-                    self.is_set(run, field, value).await?;
-                    if self.is_not_told(field).await {
-                        run.again = self.may_type_over(run, field, value);
+                    let number = field.live.as_ref().is_some_and(|l| l.role.is_number_box());
+                    let set = ElementOp::SetValue(value.clone());
+                    let unheard = if number && self.lacks(field, &set).await {
+                        true
+                    } else {
+                        self.perform(field, set).await?;
+                        self.is_set(run, field, value).await?;
+                        self.is_not_told(run, field, value).await
+                    };
+                    if unheard {
+                        run.by_keys = self.may_type_over(run, field, value);
+                        run.again = run.by_keys;
                         let why = "its page hears only of what is typed: type it instead";
                         return Err(PlatformError::NotTaken(why.into()).into());
                     }
@@ -5545,6 +5591,7 @@ impl Engine {
             );
         }
         run.pointed = false;
+        run.by_keys = false;
         for left in (0..=RESTARTS).rev() {
             run.again = false;
             run.by_pointer = false;
@@ -6062,6 +6109,8 @@ impl Engine {
         } else {
             None
         };
+        let app = on_its_page(app, focused.as_ref());
+        let front = on_its_page(front, focused.as_ref());
         if let Some(planned) = run.planned.as_ref().filter(|_| index == 0)
             && target.is_none()
             && matches!(action, Action::Type { .. } | Action::Key { .. })
@@ -6079,6 +6128,8 @@ impl Engine {
             .as_ref()
             .and_then(|t| t.live.as_ref())
             .or(focused.as_ref());
+        run.in_a_page = app.url.is_some();
+        run.in_a_chat = breaks_with_shift(&app, line_field.map(|l| &l.role));
         let in_an_editor =
             line_field.is_some_and(|l| crate::firewall::is_terminal_field(&l.role, &l.label));
         let is_terminal = is_terminal(&app) || in_an_editor;
@@ -6586,6 +6637,7 @@ impl Engine {
             auto: mode == ExecMode::Auto,
             by_pointer: false,
             pointed: false,
+            by_keys: false,
             approved: false,
             cancel,
             abort,
@@ -6601,6 +6653,8 @@ impl Engine {
             planned,
             highlight_id: 0,
             again: false,
+            in_a_page: false,
+            in_a_chat: false,
             moving: None,
             left: None,
             chose: false,
@@ -6979,6 +7033,10 @@ const TOOLTIP_GOES_WITHIN: Duration = Duration::from_millis(600);
 const POPUP_GOES_WITHIN: Duration = Duration::from_millis(150);
 const TOOLTIP_LOOK: Duration = Duration::from_millis(10);
 
+/// Some editors in web pages draw a new line only with the next frame, and
+/// put what is typed before that in front of all that is there.
+const NEW_LINE_DRAWN: Duration = Duration::from_millis(50);
+
 /// How long an app may take to empty a field after the keys for it.
 const CLEARED_WITHIN: Duration = Duration::from_millis(300);
 
@@ -7074,6 +7132,15 @@ async fn heard_or(
             () = tokio::time::sleep_until(until) => return,
         }
     }
+}
+
+/// `front`, on the page that has the keyboard there. Only macOS tells of that
+/// with the app in front: elsewhere, what has the focus says where it is.
+fn on_its_page(mut front: AppContext, focused: Option<&LiveElement>) -> AppContext {
+    if let Some(f) = focused.filter(|f| front.url.is_none() && same_app(&f.app, &front)) {
+        front.url.clone_from(&f.app.url);
+    }
+    front
 }
 
 /// What has the focus, or else the text field that was just clicked.
@@ -10689,6 +10756,14 @@ mod page_backend_tests {
         focus: Vec<(u64, Role)>,
         button: Option<&str>,
     ) -> (Arc<Engine>, Arc<Refocusing>, Arc<RecordingInput>) {
+        refocusing_with(focus, button, Arc::new(DenyAllGate))
+    }
+
+    fn refocusing_with(
+        focus: Vec<(u64, Role)>,
+        button: Option<&str>,
+        gate: Arc<dyn ConfirmationGate>,
+    ) -> (Arc<Engine>, Arc<Refocusing>, Arc<RecordingInput>) {
         let button = button.map(|label| LiveElement {
             label: label.into(),
             ..holder((9, Role::Button))
@@ -10712,7 +10787,7 @@ mod page_backend_tests {
             tools: None,
             grounder: None,
             decisions: None,
-            gate: Arc::new(DenyAllGate),
+            gate,
             firewall: Firewall::default(),
             config: EngineConfig::default(),
         });
@@ -12762,6 +12837,123 @@ mod page_backend_tests {
         let long = over(&text);
         assert!(long.ends_with("…\" and press Return in Mail"), "{long}");
         assert!(long.chars().count() <= 82, "{long}");
+    }
+
+    /// Only macOS says with the app in front which page has the keyboard.
+    /// Elsewhere what has the focus says it, and a chat is one there, too.
+    #[tokio::test]
+    async fn keys_are_judged_by_the_page_that_gets_them() {
+        let enter = || Action::Key {
+            combo: KeyCombo::named(NamedKey::Return),
+            target: None,
+        };
+        let typed = |text: &str| Action::Type {
+            text: text.into(),
+            clear_first: false,
+            target: None,
+        };
+        let chat = "https://web.whatsapp.com/";
+        for (page, action, asks) in [
+            (Some(chat), enter(), true),
+            (Some(chat), typed("On my way\n"), true),
+            (Some(chat), typed("On my way"), false),
+            (Some(chat), typed("On my way.\nSee you"), false),
+            (Some("https://shop.example/checkout"), enter(), true),
+            (Some("https://news.example/"), enter(), false),
+            // The address bar has it.
+            (None, enter(), false),
+        ] {
+            let case = format!("{page:?}: {action:?}");
+            let (e, desk, input) = refocusing(vec![], None);
+            let mut field = holder((3, Role::TextField));
+            field.app.url = page.map(Into::into);
+            desk.focus.lock().unwrap().push_back(field);
+            let res = e.run_batch(one(ExecMode::Drive, action), None, None).await;
+            let want = match asks {
+                true => BatchStatus::Denied { step: 0 },
+                false => BatchStatus::Completed,
+            };
+            assert_eq!(res.status, want, "{case}");
+            assert_eq!(input.posted().is_empty(), asks, "{case}");
+            let on = res.steps[0].acted_on.as_ref().unwrap().url.as_deref();
+            assert_eq!(on, page, "{case}");
+        }
+    }
+
+    /// In a chat a new line is Shift+Return: Return would send the first one.
+    /// Only at the end it is Return, which a person is asked about.
+    #[tokio::test]
+    async fn a_chat_gets_its_lines_before_anything_is_sent() {
+        use crate::gate::{Scripted, ScriptedGate};
+        let typed = |text: &str| Action::Type {
+            text: text.into(),
+            clear_first: false,
+            target: None,
+        };
+        let (news, chat) = (
+            "https://news.example/",
+            "https://app.slack.com/client/T1/C1",
+        );
+        // With Shift or without, for each. It is asked once, at the last.
+        for (page, text, mode, want) in [
+            (chat, "Hi\n\nall", ExecMode::Drive, vec![true, true]),
+            (chat, "Hi\nall", ExecMode::Auto, vec![true]),
+            (chat, "Hi\nall\n", ExecMode::Drive, vec![true, false]),
+            // Elsewhere it is not known what Shift does there.
+            (news, "Hi\nall\n", ExecMode::Drive, vec![false, false]),
+        ] {
+            let gate = Arc::new(ScriptedGate::new([Scripted::Approve]));
+            let (e, desk, input) = refocusing_with(vec![], None, gate.clone());
+            let mut field = holder((3, Role::TextArea));
+            (field.by_keys, field.app.url) = (true, Some(page.into()));
+            desk.focus.lock().unwrap().push_back(field);
+            let res = e.run_batch(one(mode, typed(text)), None, None).await;
+            assert!(res.is_completed(), "{text:?}: {:?}", res.status);
+            let asked = page == chat && text.ends_with('\n');
+            assert_eq!(gate.requests().len(), usize::from(asked), "{text:?}");
+            let mut shift = false;
+            let mut returns = Vec::new();
+            for p in input.posted() {
+                match p {
+                    Posted::Key {
+                        key: Key::Modifier(Modifier::Shift),
+                        down,
+                        ..
+                    } => {
+                        shift = down;
+                    }
+                    Posted::Key { key, down, .. }
+                        if down && key == Key::Named(NamedKey::Return) =>
+                    {
+                        returns.push(shift);
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(returns, want, "{text:?} in {page}");
+        }
+    }
+
+    /// A page can be waited for on every system.
+    #[tokio::test]
+    async fn the_page_in_front_is_known_by_what_has_the_focus() {
+        let on = |word: &str| Action::WaitFor {
+            any: vec![Condition::UrlContains(word.into())],
+            all: Vec::new(),
+            timeout_ms: 1,
+        };
+        for (page, word, there) in [
+            (Some("https://news.example/today"), "Today", true),
+            (Some("https://news.example/today"), "weather", false),
+            (None, "today", false),
+        ] {
+            let (e, desk, _) = refocusing(vec![], None);
+            let mut area = holder((3, Role::WebArea));
+            area.app.url = page.map(Into::into);
+            desk.focus.lock().unwrap().push_back(area);
+            let res = e.run_batch(one(ExecMode::Auto, on(word)), None, None).await;
+            assert_eq!(res.is_completed(), there, "{page:?}: {:?}", res.status);
+        }
     }
 
     #[tokio::test]

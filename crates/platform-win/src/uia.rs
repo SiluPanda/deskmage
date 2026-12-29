@@ -155,6 +155,17 @@ pub const WALKED: [i32; 18] = [
     property::IS_DIALOG,
 ];
 
+/// The value of a document, if that is the address of a page on the web.
+pub fn web_address(value: &str) -> Option<String> {
+    /// A longer one tells no more to anybody.
+    const LONGEST: usize = 2000;
+    let scheme = value.split_once("://")?.0;
+    let web = ["http", "https"]
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(scheme));
+    web.then(|| value.chars().take(LONGEST).collect())
+}
+
 /// The values query's condition: elements with a value pattern that are
 /// not password fields, and not documents (whose value is the whole
 /// document: of one that is written in, a part is read). As (property,
@@ -563,6 +574,24 @@ mod tests {
         assert_eq!(role(control::WINDOW), Role::Window);
         assert_eq!(role(control::MENU_BAR), Role::Other("menu_bar".into()));
         assert_eq!(role(59999), Role::Other("uia_control_59999".into()));
+    }
+
+    #[test]
+    fn a_page_on_the_web_has_an_address() {
+        for (value, is) in [
+            ("https://chat.example/dana?day=today", true),
+            ("HTTP://chat.example", true),
+            ("about:home", false),
+            ("chrome://newtab/", false),
+            ("file:///C:/letter.html", false),
+            ("", false),
+            // Of what a person writes, a document has it for the value, too.
+            ("See https://chat.example", false),
+        ] {
+            assert_eq!(web_address(value).as_deref(), is.then_some(value));
+        }
+        let long = format!("https://chat.example/{}", "a".repeat(5000));
+        assert_eq!(web_address(&long).unwrap().len(), 2000);
     }
 
     /// As they are in Chrome and Edge.

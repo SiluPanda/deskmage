@@ -369,7 +369,9 @@ async fn sliders_and_check_boxes_take_values_in_words() {
     let s = &ax.snapshot(&visible()).await.unwrap()[0];
     let volume = find(s, "Volume", Role::Slider).handle;
     let sync = find(s, "Sync", Role::CheckBox).handle;
-    assert_eq!(ax.range(volume).await.unwrap(), Some((0.0, 200.0)));
+    let range = ax.range(volume).await.unwrap().unwrap();
+    assert_eq!((range.from, range.to), (0.0, 200.0));
+    assert!(range.at.is_some());
     for (control, value, state) in [
         (volume, "40", " volume=40 "),
         (volume, "50%", " volume=100 "),

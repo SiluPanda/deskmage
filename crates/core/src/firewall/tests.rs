@@ -1070,6 +1070,19 @@ fn messaging_rules() {
         RiskTier::Yellow
     );
     let gmail = web("https://mail.google.com/mail/u/0/#inbox");
+    // In a chat's page the breaks between its lines are typed with Shift, if
+    // the focus is in a text.
+    for (app, text, tier) in [
+        (&gmail, "Hi Dana,\nsee you", RiskTier::Yellow),
+        (&gmail, "Hi Dana,\nsee you\n", RiskTier::Red),
+        (&slack, "Hi Dana,\nsee you", RiskTier::Red),
+    ] {
+        let v = type_into(app, composer(), text, TerminalLine::Unknown);
+        assert_eq!(v.tier, tier, "{text:?} in {app:?}");
+    }
+    let row = ElementInfo::new(Role::Row, "Dana");
+    let v = type_into(&gmail, row, "Hi\nDana", TerminalLine::Unknown);
+    assert_eq!(v.tier, RiskTier::Red);
     assert_eq!(
         key(
             &gmail,
@@ -1409,6 +1422,15 @@ fn the_delete_key_asks_unless_it_takes_away_text() {
     assert_eq!(on("gnome-terminal-server", None, "Delete").tier, Yellow);
     for has in [None, Some(Role::Button)] {
         assert_eq!(on("com.apple.calculator", has, "Delete").tier, Yellow);
+    }
+    // On a Mac a page's box for a number is no text field.
+    let has = || Some(ElementInfo::new(Role::Other("incrementor".into()), "Hours"));
+    for (app, tier) in [
+        (web("https://jobs.example/apply"), Yellow),
+        (app("com.apple.iCal"), Red),
+    ] {
+        let v = key(&app, has(), "Delete", TerminalLine::Unknown);
+        assert_eq!(v.tier, tier, "{app:?}");
     }
     // Ctrl+D is the same key to some, and a bookmark to others.
     for combo in ["ctrl+d", "cmd+d"] {

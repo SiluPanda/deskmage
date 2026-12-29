@@ -411,6 +411,18 @@ pub fn presses_return(action: &Action) -> bool {
     }
 }
 
+/// Is a line break with more text after it Shift+Return here? The field that
+/// has the focus, of this role, is in the page of a chat. There that starts a
+/// new line, and Return sends what is written so far.
+pub fn breaks_with_shift(app: &AppContext, field: Option<&Role>) -> bool {
+    let chat = |(host, _): (String, String)| {
+        let mut all = MESSAGING_HOSTS.iter().chain(ASSISTANT_HOSTS);
+        all.any(|h| host_is(&host, h))
+    };
+    field.is_some_and(Role::is_text_input)
+        && app.url.as_deref().and_then(url_parts).is_some_and(chat)
+}
+
 /// In an open menu a letter picks the item that is marked with it, on Linux
 /// and Windows at once, and nothing tells which one that is.
 fn picks_from_menu(focused: Option<&ElementInfo>, v: &mut Verdict) {
@@ -428,7 +440,11 @@ fn picks_from_menu(focused: Option<&ElementInfo>, v: &mut Verdict) {
 /// file, a message, an appointment. (To some editors a paragraph is plain
 /// text, also when the caret is in it.)
 pub fn takes_away_text(focused: Option<&Role>, app: &AppContext) -> bool {
-    let text = |role: &Role| role.is_text_input() || *role == Role::StaticText;
+    let in_a_page = app.url.is_some();
+    let text = |role: &Role| {
+        let number = role.is_number_box() && in_a_page;
+        role.is_text_input() || *role == Role::StaticText || number
+    };
     is_terminal(app) || is_calculator(app) || focused.is_some_and(text)
 }
 
@@ -599,6 +615,20 @@ pub const MESSAGING_HOSTS: &[&str] = &[
     "mastodon.social",
     "app.superhuman.com",
     "app.hey.com",
+];
+/// Chats with a model. Nothing there goes to a person, and Return sends it.
+pub const ASSISTANT_HOSTS: &[&str] = &[
+    "chatgpt.com",
+    "claude.ai",
+    "gemini.google.com",
+    "copilot.microsoft.com",
+    "perplexity.ai",
+    "www.perplexity.ai",
+    "grok.com",
+    "chat.deepseek.com",
+    "chat.mistral.ai",
+    "chat.qwen.ai",
+    "poe.com",
 ];
 pub const TERMINAL_APPS: &[&str] = &[
     "com.apple.Terminal",
@@ -1576,7 +1606,9 @@ impl Firewall {
             if returns {
                 self.pressed(ctx.default_button, cats, v);
             }
-            if returns && cats.messaging {
+            let last = text.ends_with(['\n', '\r']);
+            let sends = last || returns && !breaks_with_shift(ctx.app, field.map(|f| &f.role));
+            if sends && cats.messaging {
                 v.add(
                     RiskTier::Red,
                     "send_message",

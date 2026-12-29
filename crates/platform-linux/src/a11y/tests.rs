@@ -528,7 +528,8 @@ async fn a_number_that_does_not_arrive_is_no_success() {
     let s = ax.snapshot(&visible()).await.unwrap().remove(0);
     let speed = find(&s, "Speed").handle;
     // A share of it can be worked out.
-    assert_eq!(ax.range(speed).await.unwrap(), Some((0.0, 100.0)));
+    let range = ax.range(speed).await.unwrap().unwrap();
+    assert_eq!((range.from, range.to, range.at), (0.0, 100.0, Some(20.0)));
     let button = find(&s, "Sign in").handle;
     assert_eq!(ax.range(button).await.unwrap(), None);
     let set = async |v: &str| ax.perform(speed, ElementOp::SetValue(v.into())).await;
@@ -740,6 +741,78 @@ async fn the_words_of_a_page_in_firefox_are_read() {
         assert_eq!((&e.role, e.label.as_str(), e.value.as_deref()), read);
         assert_eq!(read, (&role, label, value));
     }
+}
+
+/// Each paragraph in an editor is one in Firefox, too, and the editor's own
+/// text has only a sign for it. What is put in there lands in one paragraph,
+/// or beside them all: such a field is typed into.
+#[tokio::test]
+async fn an_editor_in_firefox_says_what_its_paragraphs_say_and_takes_only_keys() {
+    let desk = desktop();
+    let object = "\u{fffc}";
+    let text = |role, text: &str| Node::new(role, "").at(180, 400, 200, 24).text(text);
+    let field = |label: &str, own: &str| {
+        let node = Node::new(role::ENTRY, label).at(180, 400, 200, 24);
+        let node = node.text(own).with(EDITABLE_TEXT);
+        node.state(state::EDITABLE)
+    };
+    {
+        let mut d = desk.lock().unwrap();
+        d.gecko.push(APP.into());
+        let mut add = |n: u32, parent: u32, node: Node| d.add(APP, &p(n), &p(parent), node);
+        add(40, 2, field("Mail", &object.repeat(4)));
+        add(41, 40, text(role::PARAGRAPH, "Hi Dana,"));
+        add(42, 40, text(role::PARAGRAPH, "\n"));
+        add(
+            43,
+            40,
+            text(role::PARAGRAPH, "please read \u{fffc} soon:\n"),
+        );
+        add(44, 43, text(role::LINK, "the plan"));
+        add(45, 40, text(role::LIST, &object.repeat(2)));
+        add(46, 45, text(role::LIST_ITEM, "eggs"));
+        add(47, 45, text(role::LIST_ITEM, "milk"));
+        add(50, 2, field("New note", object));
+        add(51, 50, text(role::PARAGRAPH, "\n"));
+        add(60, 2, field("Chat", "Hi\nall"));
+        add(70, 2, field("Diary", &object.repeat(MOST_PARTS + 1)));
+        for n in 0..=MOST_PARTS as u32 {
+            add(100 + n, 70, text(role::PARAGRAPH, "A day."));
+        }
+    }
+    let (ax, _server) = backend(&desk, None);
+    let s = ax.snapshot(&visible()).await.unwrap().remove(0);
+    for (label, value, only_keys) in [
+        (
+            "Mail",
+            "Hi Dana,\n\nplease read the plan soon:\neggs\nmilk",
+            true,
+        ),
+        ("New note", "", true),
+        ("Chat", "Hi\nall", false),
+    ] {
+        let e = find(&s, label);
+        assert_eq!(e.value.as_deref(), Some(value), "{label}");
+        let live = ax.read_live(e.handle).await.unwrap();
+        assert_eq!(live.value.as_deref(), Some(value), "{label}");
+        for op in [ElementOp::InsertText, ElementOp::SetValue] {
+            let op = op("Bye".into());
+            assert_eq!(
+                ax.offers(e.handle, &op).await.unwrap(),
+                !only_keys,
+                "{op:?}"
+            );
+            let done = ax.perform(e.handle, op).await;
+            let refused = matches!(done, Err(PlatformError::Unsupported(_)));
+            assert_eq!(refused, only_keys, "{label}: {done:?}");
+        }
+    }
+    // Of a very long one not all is read, and that shows.
+    let long = find(&s, "Diary").value.as_deref().unwrap();
+    assert!(long.starts_with("A day.\nA day.\n") && is_shortened(long));
+    let d = desk.lock().unwrap();
+    let written = |l: &&String| l.contains("Bye") && !l.contains("/60 ");
+    assert_eq!(d.log.iter().find(written), None);
 }
 
 /// A time in a page of Firefox is a group with two or three numbers in it.
@@ -2405,6 +2478,42 @@ async fn a_page_that_nobody_has_asked_for_hides_no_password_field() {
         assert!(ax.secure_fields(SCREEN, false).await.is_err());
         assert!(desk.lock().unwrap().texts_read.is_empty());
     }
+}
+
+/// What is in a page says which one, for the firewall: a Return in a chat
+/// sends. The page of an advertisement in it does not count, and the buttons
+/// around it are in none.
+#[tokio::test]
+async fn what_is_in_a_page_says_which_one() {
+    let mut d = Desktop::new();
+    browser(&mut d, 1.0, (0, 0), (1050, 880));
+    let mut advert = Node::new(role::DOCUMENT_WEB, "Advert").with(DOCUMENT);
+    let address = |n: &mut Node, url: &str| n.attributes.insert("DocURL".into(), url.into());
+    address(&mut advert, "https://adverts.example/");
+    d.add(BROWSER, &p(8), &p(4), advert.at(40, 500, 300, 200));
+    let field = Node::new(role::ENTRY, "Your mail").at(50, 510, 200, 24);
+    d.add(BROWSER, &p(9), &p(8), field.text("").state(state::FOCUSED));
+    d.node(BROWSER, &p(4)).interfaces.push(DOCUMENT);
+    address(d.node(BROWSER, &p(4)), "https://chat.example/dana");
+    let desk = d.shared();
+    let (ax, _server) = backend(&desk, None);
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    let dana = Some("https://chat.example/dana");
+    assert_eq!(s.app.url.as_deref(), dana);
+    let page_of = async |label: &str| {
+        let live = ax.read_live(find(s, label).handle).await.unwrap();
+        live.app.url
+    };
+    for (label, page) in [("Go", dana), ("Your mail", dana), ("Reload", None)] {
+        assert_eq!(page_of(label).await.as_deref(), page, "{label}");
+    }
+    // The next chat, in the same page.
+    let robin = "https://chat.example/robin";
+    address(desk.lock().unwrap().node(BROWSER, &p(4)), robin);
+    assert_eq!(page_of("Go").await.as_deref(), Some(robin));
+    let has_the_keys = ax.focused().await.unwrap().unwrap();
+    assert_eq!(has_the_keys.label, "Your mail");
+    assert_eq!(has_the_keys.app.url.as_deref(), Some(robin));
 }
 
 /// Chromium counts in the units of apps, and in a page in pixels.
