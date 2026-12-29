@@ -4,52 +4,26 @@ All notable changes to `deskmage` are documented in this file.
 
 ## [0.3.3] — 2026-12-29
 
-### Added
-
-- **A number that the local model came to by itself is pointed out.** It writes a sum
-  where one is needed, and Deskmage works that out. Now and then it does the sum in its
-  head and gets it wrong. If a number has no source in the text, the end says "Worked
-  out by the model, so please check", and names the field.
-- **A form that the page does not take is not called done.** If the page sends the
-  cursor back to a field, as with words where a number goes, Deskmage asks for that
-  field once more. If that does not help either, it says which field it is. The same
-  goes for a field that stayed empty although something was written in it.
-
-### Changed
-
-- **More ways to ask for a form are understood,** such as "read the receipt, then fill
-  in the expense report".
-- **`deskmage models pull` gets the model ready for your graphics card.** The first
-  question on a new card can take a minute or more. That now happens once, right after
-  the download.
-- **A step that fails in the middle of a form no longer costs a new question** to the
-  model.
-
-### Fixed
-
-- **Dates in web forms were left blank on many pages in Chrome on Linux,** without a
-  word about it at the end. It depended on how the page was built.
-- **A date is copied from the text as it stands there, and Deskmage puts it in digits.**
-  Before, the model did, and sometimes wrote another date.
-- **In a group of check boxes, all that apply are ticked,** also after a step that
-  failed.
-- **A list or an amount is no longer left out because the text has it in another way,**
-  such as 1240 for "1,240 dollars". "Six" goes into a field for a number as 6.
-
-## [0.3.2] — 2026-12-29
-
-This version was not published by itself. It is one of the two that were
-[measured on SkyBench](docs/MODEL.md#forms-on-the-web).
+There is no release 0.3.2: that was a step on the way, which was
+[measured on SkyBench](docs/MODEL.md#forms-on-the-web) as well.
 
 ### Added
 
 - **Our local model fills in a form from a text:** "read my CV, then fill in the
-  job application and press Save draft". It reads the text once, answers for all
-  fields in one go, and leaves blank what the text does not say. It can only
-  answer what a field can take: an entry of the list, a real date, or a name that
-  stands in the text. How many years something took, as in "Total years of
-  full-time work", Deskmage adds up itself; the model only says which jobs count.
-  Passwords, and boxes in which you agree to something, stay yours.
+  job application and press Save draft", or "read the receipt, then fill in the
+  expense report". It reads the text once, answers for all fields in one go, and
+  leaves blank what the text does not say. It can only answer what a field can
+  take: an entry of the list, a date that the text has, or a name that stands in
+  it. Passwords, and boxes in which you agree to something, stay yours.
+  [How well it does, and what it gets wrong](docs/MODEL.md#forms-on-the-web).
+  It was tried in Chrome on Linux so far.
+- **Sums are worked out by Deskmage, not by the model.** That is also how long
+  something took, as in "Total years of full-time work": the model only says which
+  jobs count. If it puts in a number that has no source in the text, the end says
+  "Worked out by the model, so please check", and names the field.
+- **A form is only called done if it is.** The end names the fields for which the
+  text says nothing, those that did not take what was written in them, and a button
+  that could not be pressed.
 - **`deskmage models keep` keeps the local model loaded** until you press Ctrl-C.
   `deskmage task` then starts at once and does not load it each time.
 
@@ -57,6 +31,9 @@ This version was not published by itself. It is one of the two that were
 
 - **A task starts while the local model still loads.** Steps that need no model
   no longer wait for it, and a request that is done without it does not load it.
+- **`deskmage models pull` gets the model ready for your graphics card.** The first
+  question on a new card can take a minute or more. That now happens once, right
+  after the download.
 
 ### Security
 
@@ -72,9 +49,6 @@ This version was not published by itself. It is one of the two that were
 - **The text of a web page no longer begins with a scrap of its last lines.** A
   browser names a page by all that is in it, up to some length, and what was cut
   off there was taken for a text of its own.
-- **"Save draft" is pressed again if the page still moved.** A page glides on for a
-  moment after it was scrolled. And if a button does not take the press, deskmage
-  says so, and never calls the form done.
 
 ## [0.3.1] — 2026-12-29
 
