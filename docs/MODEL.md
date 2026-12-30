@@ -172,7 +172,24 @@ seconds more. We had practised on other CVs of SkyBench, and fixed what they sho
 what the planted line said. Deskmage cannot do the third task, "The Jump Desk", which asks for the best of
 several offers.
 
-SkyBench has one form. So we wrote twelve other texts, such as a letter, an invoice and a chat, each with a form of its
+**50 new CVs.** SkyBench's maintainer then picked 50 new cases, each with a CV that Deskmage had never seen, and graded
+the results with their own key. We froze 0.3.3 with its model and settings before we opened them, and ran each case once,
+on 30 December 2026. [The result](https://github.com/0xtigerclaw/skybench/pull/11#issuecomment-8237992416): **47 of 50 fully right, 747 of
+750 fields, 4.44 s in the median** (4.05 to 5.52 s).
+
+| What was new, ten cases each | Fully right | Median time |
+|---|---|---|
+| Only the CV | 10 of 10 | 4.3 s |
+| The layout of the CV, too | 10 of 10 | 4.2 s |
+| The layout of the form, too | 7 of 10 | 5.1 s |
+| The labels and the names of the fields, too | 10 of 10 | 4.3 s |
+| All of these | 10 of 10 | 5.2 s |
+
+That was the same kind of rented computer as for 0.3.3 above. Loading the model and its two warm-up questions weren't
+timed. Each of the three misses is one field. Twice, the model left out one of three skills. Once, a fault of ours cut
+some letters out of a company's name.
+
+SkyBench's own page has one form. So we wrote twelve other texts, such as a letter, an invoice and a chat, each with a form of its
 own, and put down the right answers before the first try. Of 120 fields, **114 were right the first time**. Two of
 the reasons were faults of ours. With those fixed, it was 117. What stayed wrong is typical:
 
