@@ -54,7 +54,9 @@ fn fake_main(mode: &str) {
             let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
             let mut names: Vec<String> = std::env::vars().map(|(k, _)| k).collect();
             names.sort();
-            println!("env: {}", names.join(","));
+            // On the same stream as "model loaded": two streams are read side by
+            // side, and what is on the other one may come after it.
+            eprintln!("env: {}", names.join(","));
             println!("loading the model");
             eprintln!("main: model loaded");
             for conn in listener.incoming().flatten() {
