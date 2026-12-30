@@ -429,6 +429,8 @@ pub struct Filling {
     ended: Option<String>,
     /// It did not take that.
     unpressed: Option<String>,
+    /// Lists that the model was asked about with their entries: the keys.
+    offered: Vec<String>,
     /// The page did not take what is in this field: its key, and its name.
     refused: Vec<(String, String)>,
     /// Numbers that the model came to by itself.
@@ -479,6 +481,7 @@ impl Filling {
             scrolls: 0,
             ended: None,
             unpressed: None,
+            offered: Vec::new(),
             refused: Vec::new(),
             guessed: Vec::new(),
             grouped: Vec::new(),
@@ -557,6 +560,7 @@ impl Filling {
                 Did::Step { failed, .. } => failed.as_ref(),
                 _ => None,
             });
+            let offered = self.offered.contains(key);
             let Some(known) = self.about(key) else {
                 continue;
             };
@@ -570,10 +574,11 @@ impl Filling {
                 (Some(StepError::Platform(PlatformError::NoSuchChoice { choices, .. })), _) => {
                     match &*known {
                         // It was asked with those before.
-                        Known::Write(_, n) if *n >= TRIES => Known::Failed,
+                        _ if offered => Known::Failed,
                         // "Master's degree in Economics" for "Master's degree".
-                        Known::Write(v, n) if meant(v, choices).is_some() => {
-                            Known::Write(meant(v, choices).unwrap_or_default().into(), *n)
+                        // That the page had changed before does not count.
+                        Known::Write(v, _) if meant(v, choices).is_some_and(|m| m != v) => {
+                            Known::Write(meant(v, choices).unwrap_or_default().into(), 1)
                         }
                         _ => Known::Choices(choices.clone()),
                     }
@@ -771,7 +776,10 @@ impl Filling {
                         f.takes = Takes::One(entries.clone());
                     }
                 }
-                Some(Known::Choices(c)) => f.takes = Takes::One(c.clone()),
+                Some(Known::Choices(c)) => {
+                    f.takes = Takes::One(c.clone());
+                    self.offered.push(key(&f));
+                }
                 Some(Known::Again) if refused => f.takes = Takes::Number,
                 Some(Known::Again) => {}
                 _ => continue,

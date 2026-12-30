@@ -104,6 +104,18 @@ impl Play {
         }
     }
 
+    /// The same, where some of them may fail.
+    fn steps_failing(
+        &mut self,
+        screen: &Arc<Snapshot>,
+        fails: impl Fn(&str) -> Option<StepError>,
+    ) -> Vec<String> {
+        match self.at(screen, None) {
+            Some(Next::Say(steps)) => self.run(&steps, fails),
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// The question that `screen` leads to: its fields, a line for each.
     fn question(&mut self, screen: &Arc<Snapshot>) -> Vec<String> {
         match self.at(screen, None) {
@@ -237,6 +249,53 @@ fn a_form_is_filled_in_from_a_text_behind_a_tab() {
     let want = "Done: Filled in 4 fields. The text does not say: Referral code. \
                 Left for you: Password, I agree to the terms.";
     assert_eq!(end, [want]);
+}
+
+/// Chrome on a Mac has the entries of a list only once it is open. The first try
+/// tells them, also where the page had just changed before that.
+#[test]
+fn a_list_that_tells_its_entries_late_gets_one_of_them() {
+    let form = page(
+        "Return",
+        "        tab \"Text\"\n        tab \"Form\" !\n        text_field \"Name\" = \"Dana\"\n        text_field \"City\" = \"Portland\"\n        pop_up_button \"Size\"\n        button \"Save draft\"",
+    );
+    let text = page(
+        "Return",
+        "        tab \"Text\" !\n        tab \"Form\"\n        heading \"Dana Whitfield\"",
+    );
+    let none = |value: &str| {
+        let choices = ["Small", "Medium", "Large"].map(str::to_string).to_vec();
+        let value = value.to_string();
+        StepError::Platform(PlatformError::NoSuchChoice { value, choices })
+    };
+    let moved = || StepError::Shifted("moved".into());
+    for changes in 0..4 {
+        for (said, then) in [("medium size", Some("Medium")), ("44", None)] {
+            let mut play = Play::new("read the text, then fill in the form and save it");
+            assert_eq!(play.steps(&text, Some(CV)), ["press Form"]);
+            assert_eq!(play.question(&form), ["1. Size"]);
+            let mut fails = vec![none(said)];
+            fails.extend((0..changes).map(|_| moved()));
+            let first = play.answer(&format!("1: {said}"), |_| fails.last().cloned());
+            assert_eq!(first, [format!("Size = {said}")], "{changes}");
+            while fails.pop().is_some() && !fails.is_empty() {
+                let again = play.steps_failing(&form, |_| fails.last().cloned());
+                assert_eq!(again, [format!("Size = {said}")], "{changes}");
+            }
+            let entry = match then {
+                Some(entry) => {
+                    assert_eq!(play.steps(&form, None), [format!("Size = {entry}")]);
+                    continue;
+                }
+                None => "Large",
+            };
+            assert_eq!(play.question(&form), ["1. Size: Small / Medium / Large"]);
+            // An entry that it has is not in it after all: that is the end.
+            let last = play.answer(&format!("1: {entry}"), |_| Some(none(entry)));
+            assert_eq!(last, [format!("Size = {entry}")]);
+            assert_eq!(play.steps(&form, None), ["press Save draft"]);
+        }
+    }
 }
 
 /// On a Mac, three buttons around a page in Chrome open lists, as fields do. A
