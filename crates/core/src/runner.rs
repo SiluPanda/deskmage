@@ -6278,6 +6278,20 @@ impl Engine {
             None => None,
         };
         run.keys |= typed.is_some();
+        let target = match target {
+            Some(t) => match self.told_if_on(run, action, t).await {
+                None if may_restart => {
+                    run.again = true;
+                    return StepEnd::Continue;
+                }
+                None => {
+                    let gone = err_end(PlatformError::ElementGone.into());
+                    return stop_with(run, gone, None, String::new());
+                }
+                t => t,
+            },
+            None => None,
+        };
         let ticks = target
             .as_ref()
             .and_then(|t| controls::ticks(run, action, t));

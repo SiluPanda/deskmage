@@ -4,22 +4,7 @@ on: { push: { branches: ["live/**"] } }
 permissions: { contents: read }
 env: { CARGO_INCREMENTAL: 0, AWS_LC_SYS_PREBUILT_NASM: "1", RUST_TOOLCHAIN: "1.100.1" }
 jobs:
-  build:
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    strategy: { fail-fast: false, matrix: { os: [macos-26, windows-latest] } }
-    steps:
-      - uses: actions/checkout@v4
-      - shell: bash
-        run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal && rustup default "$RUST_TOOLCHAIN"
-          cargo build --release --locked -p deskmage-cli
-          mkdir app && cp target/release/deskmage$([ "$RUNNER_OS" = Windows ] && echo .exe) app/
-      - uses: actions/upload-artifact@v4
-        with: { name: "app-${{ matrix.os }}", path: app }
   forms:
-    needs: build
-    if: always()
     name: live (forms ${{ matrix.part }}, ${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
@@ -29,11 +14,16 @@ jobs:
         include:
           - { os: macos-26, part: "0 6" }
           - { os: macos-26, part: "6 12" }
-          - { os: windows-latest, part: "0 4" }
-          - { os: windows-latest, part: "4 8" }
-          - { os: windows-latest, part: "8 12" }
+          - { os: windows-latest, part: "0 6" }
+          - { os: windows-latest, part: "6 12" }
     steps:
       - uses: actions/checkout@v4
+      - name: Build
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal && rustup default "$RUST_TOOLCHAIN"
+          cargo build --release --locked -p deskmage-cli
+          mkdir app && cp target/release/deskmage$([ "$RUNNER_OS" = Windows ] && echo .exe) app/
       - name: Let the runner watch and post input events
         if: runner.os == 'macOS'
         run: |
@@ -44,8 +34,6 @@ jobs:
               UPDATE t SET service = '$service';
               INSERT OR REPLACE INTO access SELECT * FROM t;"
           done
-      - uses: actions/download-artifact@v4
-        with: { name: "app-${{ matrix.os }}", path: app }
       - name: The version with the fixes
         shell: bash
         run: |

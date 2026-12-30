@@ -1013,6 +1013,71 @@ public func od_ax_read(_ handle: UInt64, _ len: UnsafeMutablePointer<Int>?) -> U
 
 /// The focused element of `pid` (`pid <= 0`: of the focused application).
 /// Returns the JSON `null` when nothing is focused.
+/// The switch that a screen reader sets in an app. It changes more than what
+/// the app tells, such as how its windows move: it is on only while needed.
+private let tellsAll = "AXEnhancedUserInterface"
+/// The apps in which it was set, and when that was needed last.
+private let toldAll = Locked<[pid_t: DispatchTime]>([:])
+/// Those that tell no more with it.
+private let tellNoMore = Locked<Set<pid_t>>([])
+/// How long an app may take for it. Chromium waits two seconds by itself.
+private let allWithin = DispatchTimeInterval.seconds(5)
+/// It is taken back when nothing needed it for this long.
+private let allFor = DispatchTimeInterval.seconds(20)
+
+/// Have `pid` tell all it knows, for a while.
+private func askForAll(_ pid: pid_t) {
+    guard toldAll.with({ $0.updateValue(.now(), forKey: pid) }) == nil else { return }
+    let app = appElement(pid)
+    if asBool(copyAttr(app, tellsAll)) == true {
+        // Somebody else needs it, and takes it back.
+        toldAll.with { $0[pid] = nil }
+        return
+    }
+    _ = takenBackAtTheEnd
+    // An app may answer that it does not know this, and do it.
+    _ = AXUIElementSetAttributeValue(app, tellsAll as CFString, kCFBooleanTrue)
+    takeBackLater(pid)
+}
+
+private func takeBack(_ pid: pid_t) {
+    guard toldAll.with({ $0.removeValue(forKey: pid) }) != nil else { return }
+    _ = AXUIElementSetAttributeValue(appElement(pid), tellsAll as CFString, kCFBooleanFalse)
+}
+
+private func takeBackLater(_ pid: pid_t) {
+    DispatchQueue.global().asyncAfter(deadline: .now() + allFor) {
+        guard let needed = toldAll.with({ $0[pid] }) else { return }
+        if needed + allFor > .now() { takeBackLater(pid) } else { takeBack(pid) }
+    }
+}
+
+/// Set once: no app keeps it when the program ends.
+private let takenBackAtTheEnd: Void = {
+    atexit {
+        for pid in toldAll.with({ Array($0.keys) }) { takeBack(pid) }
+    }
+}()
+
+/// Read a box that did not say whether it is ticked. A page in Chromium says
+/// so only where all is asked for.
+@_cdecl("od_ax_read_box")
+public func od_ax_read_box(_ handle: UInt64, _ len: UnsafeMutablePointer<Int>?) -> UnsafeMutablePointer<UInt8>? {
+    guard let entry = lookup(handle) else { return odError("gone", "unknown handle \(handle)", len) }
+    let pid = entry.pid
+    func says() -> Bool { nonEmpty(asString(copyAttr(entry.element, "AXValue"))) != nil }
+    // The page may be told anew, with other elements in it.
+    func isGone() -> Bool { copyMany(entry.element, ["AXRole"]).1 == .invalidUIElement }
+    if isChromium(pid), !tellNoMore.with({ $0.contains(pid) }), !says() {
+        askForAll(pid)
+        if !awaits(pid, within: allWithin, { says() || isGone() }) {
+            tellNoMore.with { _ = $0.insert(pid) }
+            takeBack(pid)
+        }
+    }
+    return od_ax_read(handle, len)
+}
+
 @_cdecl("od_ax_focused")
 public func od_ax_focused(_ pid: Int32, _ len: UnsafeMutablePointer<Int>?) -> UnsafeMutablePointer<UInt8>? {
     _ = setupOnce
@@ -1214,17 +1279,45 @@ private func isIn(_ el: AXUIElement, _ outer: AXUIElement) -> (yes: Bool, throug
 /// not a sheet or a popover over it, and not a button inside it, which
 /// nobody was asked about.
 private func click(_ el: AXUIElement, pid: pid_t, right: Bool = false, clicks: Int32 = 1) -> Int32 {
-    guard let p = asPoint(copyAttr(el, "AXPosition")), let s = asSize(copyAttr(el, "AXSize")),
-        s.width > 0, s.height > 0
-    else { return AXError.actionUnsupported.rawValue }
-    let (x, y) = (p.x + s.width / 2, p.y + s.height / 2)
-    var hit: AXUIElement?
-    guard AXUIElementCopyElementAtPosition(appElement(pid), Float(x), Float(y), &hit) == .success, let hit
-    else { return covered }
-    let inside = isIn(hit, el)
-    if inside.throughControl { return occupied }
-    // A hit test may stop at what holds the element.
-    guard inside.yes || isIn(el, hit).yes else { return covered }
+    func frame() -> CGRect? {
+        guard let p = asPoint(copyAttr(el, "AXPosition")), let s = asSize(copyAttr(el, "AXSize")),
+            s.width > 0, s.height > 0
+        else { return nil }
+        return CGRect(origin: p, size: s)
+    }
+    let isPage = isChromium(pid)
+    // Chromium has what is out of view as a line at the edge of the page.
+    func isALine(_ f: CGRect) -> Bool { isPage && min(f.width, f.height) < 2 }
+    guard var at = frame() else { return AXError.actionUnsupported.rawValue }
+    if isALine(at), offers(el, "AXScrollToVisible") {
+        _ = act(el, "AXScrollToVisible")
+        _ = awaits(pid, within: fieldWait) { frame().map { !isALine($0) } ?? true }
+        guard let now = frame() else { return AXError.actionUnsupported.rawValue }
+        at = now
+    }
+    func isThere() -> Int32 {
+        var hit: AXUIElement?
+        guard
+            AXUIElementCopyElementAtPosition(appElement(pid), Float(at.midX), Float(at.midY), &hit) == .success,
+            let hit
+        else { return covered }
+        let inside = isIn(hit, el)
+        if inside.throughControl { return occupied }
+        // A hit test may stop at what holds the element. Of a line at the
+        // edge that says nothing.
+        return inside.yes || !isALine(at) && isIn(el, hit).yes ? 0 : covered
+    }
+    var there = isThere()
+    if there != 0, isPage {
+        // Chromium guesses at first, and asks the page meanwhile.
+        _ = awaits(pid, within: fieldWait) {
+            if let now = frame() { at = now }
+            there = isThere()
+            return there == 0
+        }
+    }
+    guard there == 0 else { return there }
+    let (x, y) = (at.midX, at.midY)
     for n in 1...clicks {
         for kind: Int32 in [1, 2] {  // down, up
             guard od_input_post_mouse(kind, right ? 1 : 0, x, y, n, 0, pid) == 0 else {

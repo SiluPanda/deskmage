@@ -439,6 +439,13 @@ impl PlatformAccessibility for MacAccessibility {
         })
     }
 
+    fn read_box(&self, handle: NativeHandle) -> PlatformFuture<'_, LiveElement> {
+        Box::pin(async move {
+            let el: ElementJson = blocking(move || parse(ffi::ax_read_box(handle.0))).await?;
+            el.live()
+        })
+    }
+
     fn offers<'a>(&'a self, handle: NativeHandle, op: &'a ElementOp) -> PlatformFuture<'a, bool> {
         match op {
             ElementOp::InsertText(_) => Box::pin(blocking(move || Ok(ffi::ax_inserts(handle.0)))),

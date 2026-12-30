@@ -55,5 +55,9 @@ for k in range(lo, min(hi, len(ALL))):
         else: bad.append(f"{label}: {', '.join(g) or '(blank)'} for {want}"); wrong += bool(g)
     whole += not bad; times.append(took)
     print(f"{k} {ALL[k]['name']}: {took:.1f} s", "right" if not bad else f"| {'NOT SAVED | ' if got is None else ''}" + " | ".join(bad), "" if not bad else f"[{end[:110]}]", flush=True)
+    if MAC and k == lo:  # Is the switch off again that Deskmage sets for boxes?
+        ask = 'tell application "System Events" to get value of attribute "AXEnhancedUserInterface" of process "Google Chrome"'
+        try: a = subprocess.run(["osascript", "-e", ask], capture_output=True, text=True, timeout=20); print("  switch after the end:", (a.stdout + a.stderr).strip()[:200], flush=True)
+        except subprocess.TimeoutExpired: print("  switch after the end: no answer", flush=True)
     c.terminate(); c.wait(); time.sleep(1)
 print(f"FIELDS {right} of {total} right ({wrong} wrong, {total - right - wrong} left blank or not saved), FORMS {whole} of {len(times)} all right, median {sorted(times)[len(times) // 2]:.1f} s")
