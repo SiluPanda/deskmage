@@ -1173,3 +1173,67 @@ async fn an_answer_outlives_a_step_that_failed() {
     assert!(out.reply.text.contains("Portland"), "{}", out.reply.text);
     assert_eq!(model.asked.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+/// Not every system tells that a field takes only a number. Such a field drops
+/// "1,150", and takes "1150". It is given that once, whether others come after
+/// it or it was the last.
+#[test]
+fn a_number_that_was_dropped_is_written_without_its_commas() {
+    let form = |rent: &str, city: &str| {
+        let lines = format!(
+            "        text_field \"Name\" = \"Dana\"\n        text_field \"City\" = \"{city}\"\n        \
+             text_field \"Rent\" = \"{rent}\"\n        button \"Save draft\""
+        );
+        page("Flat", &lines)
+    };
+    let request = "fill in this form: Dana, Portland, 1,150 a month. Then press Save draft";
+    for (took, end) in [
+        ("1150", "Done: Filled in 3 fields."),
+        ("", "Done: Filled in 2 fields. Did not work: Rent."),
+    ] {
+        let mut play = Play::new(request);
+        play.question(&page(
+            "Flat",
+            "        text_field \"Name\"\n        text_field \"City\"\n        text_field \"Rent\"\n        button \"Save draft\"",
+        ));
+        let steps = play.answer("1: Dana\n3: 1,150\n2: Portland\n", |_| None);
+        assert_eq!(steps, ["Name = Dana", "Rent = 1,150", "City = Portland"]);
+        let again = play.steps(&form("", "Portland"), None);
+        assert_eq!(again, ["Rent = 1150"], "{took:?}");
+        assert_eq!(
+            play.steps(&form(took, "Portland"), None),
+            ["press Save draft"]
+        );
+        assert_eq!(play.steps(&form(took, "Portland"), None), [end]);
+    }
+    let last = "1: Dana\n2: Portland\n3: 1,150\n";
+    let mut play = Play::new(request);
+    play.question(&page(
+        "Flat",
+        "        text_field \"Name\"\n        text_field \"City\"\n        text_field \"Rent\"\n        button \"Save draft\"",
+    ));
+    play.answer(last, |_| None);
+    let empty = form("", "Portland");
+    assert_eq!(play.steps(&empty, None), ["press Save draft"]);
+    assert_eq!(play.steps(&empty, None), ["Rent = 1150"]);
+    let full = form("1150", "Portland");
+    assert_eq!(play.steps(&full, None), ["press Save draft"]);
+    assert_eq!(play.steps(&full, None), ["Done: Filled in 3 fields."]);
+}
+
+#[test]
+fn only_a_number_loses_its_commas() {
+    for (value, plain) in [
+        ("1,150", Some("1150")),
+        ("12,345,678.50", Some("12345678.50")),
+        ("1150", None),
+        ("1,15", None),
+        (",150", None),
+        ("1,1500", None),
+        ("Ann, Ben", None),
+        ("1,150 euros", None),
+        ("", None),
+    ] {
+        assert_eq!(without_commas(value).as_deref(), plain, "{value}");
+    }
+}

@@ -437,9 +437,22 @@ pub struct Filling {
     refuses: bool,
     /// What was written in last.
     last: Option<String>,
+    /// Numbers that were written with commas: the question, and the number
+    /// without them.
+    grouped: Vec<(String, String)>,
     /// How often that was pressed, and what leads to the text.
     ends: u32,
     opens: u32,
+}
+
+/// "1150" for "1,150". `None`: it is no number with such commas.
+fn without_commas(value: &str) -> Option<String> {
+    let (whole, part) = value.split_once('.').unwrap_or((value, "0"));
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let (first, groups) = whole.split_once(',')?;
+    let fits = digits(first) && first.len() <= 3 && digits(part);
+    let fits = fits && groups.split(',').all(|g| g.len() == 3 && digits(g));
+    fits.then(|| value.replace(',', ""))
 }
 
 fn key(f: &Field) -> String {
@@ -468,6 +481,7 @@ impl Filling {
             unpressed: None,
             refused: Vec::new(),
             guessed: Vec::new(),
+            grouped: Vec::new(),
             refuses: false,
             last: None,
             ends: 0,
@@ -577,7 +591,9 @@ impl Filling {
             return String::new();
         };
         *tries += 1;
+        let plain = without_commas(value);
         let steps = form::steps(elements, f, value);
+        self.grouped.extend(plain.map(|p| (id.clone(), p)));
         if steps.is_empty() {
             self.learn(f, Known::Set);
         }
@@ -702,7 +718,9 @@ impl Filling {
             if !missed {
                 self.find_emptied(&in_front(screen), true);
             }
-            let goes_on = missed || self.asks_for_another(elements, &in_front(screen));
+            let fields = in_front(screen);
+            let goes_on = missed || self.is_to_write(&fields);
+            let goes_on = goes_on || self.asks_for_another(elements, &fields);
             if !goes_on || self.ends >= PRESSES {
                 return Some(self.done());
             }
@@ -731,14 +749,8 @@ impl Filling {
             }
         }
         // What is known and was not reached before needs no question.
-        let mut steps = String::new();
-        for f in &fields {
-            if matches!(self.about(&key(f)), Some(Known::Write(..))) {
-                steps.push_str(&self.write(elements, f));
-            }
-        }
-        if !steps.is_empty() {
-            return Some(Next::Say(steps));
+        if let Some(steps) = self.write_all(elements, &fields) {
+            return Some(steps);
         }
         if hears {
             return Some(Next::Wait);
@@ -788,6 +800,18 @@ impl Filling {
             return Some(Next::Ask(questions));
         }
         Some(self.further(view, elements, &fields))
+    }
+
+    /// Whether it is known what goes in one of `fields`, and not in there yet.
+    fn is_to_write(&mut self, fields: &[Field]) -> bool {
+        let mut fields = fields.iter();
+        fields.any(|f| matches!(self.about(&key(f)), Some(Known::Write(..))))
+    }
+
+    /// The steps for these. `None`: there is nothing to do.
+    fn write_all(&mut self, elements: &[Element], fields: &[Field]) -> Option<Next> {
+        let steps: String = fields.iter().map(|f| self.write(elements, f)).collect();
+        (!steps.is_empty()).then_some(Next::Say(steps))
     }
 
     /// Whether the page did not take the form, and there is something else to
@@ -842,13 +866,20 @@ impl Filling {
             return;
         }
         for f in empty {
-            self.learn(f, Known::Failed);
+            // A field for numbers, which was not told to be one.
+            let id = key(f);
+            let plain = self.grouped.iter().position(|(k, _)| *k == id);
+            let plain = plain.map(|i| self.grouped.remove(i).1);
+            self.learn(f, plain.map_or(Known::Failed, |p| Known::Write(p, 1)));
         }
     }
 
     /// All in view is seen to: what is below it, and then the end.
     fn further(&mut self, view: &TaskView, elements: &[Element], fields: &[Field]) -> Next {
         self.find_emptied(fields, false);
+        if let Some(steps) = self.write_all(elements, fields) {
+            return steps;
+        }
         let last = fields.iter().flat_map(|f| f.at.iter().copied()).max();
         let ends = |words: &[&str]| {
             let after = elements.iter().skip(last.unwrap_or(0));
