@@ -245,7 +245,7 @@ alternatives.
 | **macOS** (14 or later, Apple silicon) | Clicking and typing are tested on a real Mac. Our model is tested on GitHub's virtual ones: in Apple's own apps on macOS 15, 26 and 27 it got [11 of 11 everyday requests](docs/MODEL.md#how-well-it-works) right. |
 | **Linux** | Works with GNOME's own apps and Chrome, on X11 and on Wayland (Ubuntu 24.04 and 26.04), on virtual screens. On Wayland it needs GNOME or KDE Plasma 6 to click. On KDE, on both, Dolphin, Kate and KCalc work. |
 | **Windows** | Works with Notepad, File Explorer and a browser on Windows 11 and Windows Server 2025, on virtual screens. Windows 10 is untried. |
-| **Web forms** | Its steps fill in texts, lists, dates, times and check boxes: in Chrome, Edge, Firefox and Safari on a Mac, in Chrome, Edge and Firefox on Windows, and in Chrome and Firefox on Linux. [What was tried](PLATFORMS.md#web-forms), so far without a model. |
+| **Web forms** | Its steps fill in texts, lists, dates, times and check boxes: in Chrome, Edge, Firefox and Safari on a Mac, in Chrome, Edge and Firefox on Windows, and in Chrome and Firefox on Linux. [What was tried](PLATFORMS.md#web-forms). Our local model has filled in whole forms in Chrome only: [how well](docs/MODEL.md#forms-on-the-web). |
 
 If you try one of the untried ones, please
 [tell us how it went](https://github.com/SiluPanda/deskmage/issues).
