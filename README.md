@@ -287,3 +287,5 @@ Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
 
 This software is based in part on the work of the Independent JPEG Group: see
 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
+[![As seen on Open Source Alternatives](https://www.opensourcealternatives.to/badge-osa.svg)](https://www.opensourcealternatives.to)
