@@ -99,6 +99,8 @@ struct Ways {
     /// The box for a number takes only what is typed, as in Firefox on a Mac:
     /// what comes of that.
     typed: Option<Told>,
+    /// Whether its boxes say if they are on.
+    boxes: Boxes,
 }
 
 impl Ways {
@@ -133,6 +135,16 @@ enum Told {
     No,
     /// It is a text, and there.
     Text,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Boxes {
+    Tell,
+    /// Once that is asked for, as in Chrome on a Mac.
+    Asked,
+    /// Then the page is told anew: the box is another element.
+    Anew,
+    Never,
 }
 
 const WITH_THE_NEXT_LETTER: Duration = Duration::from_secs(3_600);
@@ -179,6 +191,7 @@ const MAC: Ways = Ways {
     late: false,
     lost: None,
     typed: None,
+    boxes: Boxes::Tell,
 };
 /// Chrome and Edge on Windows.
 const WINDOWS: Ways = Ways {
@@ -274,6 +287,8 @@ struct State {
     /// When the list is there.
     open: Option<Instant>,
     boxed: bool,
+    /// Its boxes were asked whether they are on.
+    probed: bool,
     yes: bool,
     no: bool,
     parts: [String; 3],
@@ -362,6 +377,7 @@ impl Page {
                 country: "Austria".into(),
                 open: its.is_open.then(Instant::now),
                 boxed: false,
+                probed: false,
                 yes: true,
                 no: false,
                 parts: Default::default(),
@@ -468,7 +484,12 @@ impl Page {
         let open = self.is_open();
         let mut s = self.state.lock().unwrap();
         s.settle();
-        let on = |b: bool| Some(String::from(if b { "1" } else { "0" }));
+        let tells = match self.its.boxes {
+            Boxes::Tell => true,
+            Boxes::Asked | Boxes::Anew => s.probed,
+            Boxes::Never => false,
+        };
+        let on = |b: bool| tells.then(|| String::from(if b { "1" } else { "0" }));
         let list = match self.its.list {
             Role2::PopUp => Role::PopUpButton,
             Role2::Combo => Role::ComboBox,
@@ -675,6 +696,13 @@ impl PlatformAccessibility for Page {
     }
     fn read_live(&self, h: NativeHandle) -> PlatformFuture<'_, LiveElement> {
         Box::pin(async move { self.live(h.0).ok_or(PlatformError::ElementGone) })
+    }
+    fn read_box(&self, h: NativeHandle) -> PlatformFuture<'_, LiveElement> {
+        let was = std::mem::replace(&mut self.state.lock().unwrap().probed, true);
+        if self.its.boxes == Boxes::Anew && !was {
+            return Box::pin(async { Err(PlatformError::ElementGone) });
+        }
+        self.read_live(h)
     }
     fn perform(&self, h: NativeHandle, op: ElementOp) -> PlatformFuture<'_, ()> {
         let is_part = self.its.parts.iter().any(|p| p.0 == h.0);
@@ -1014,6 +1042,59 @@ async fn a_box_is_ticked_by_a_press() {
     let (_, e) = Page::new(Ways { stuck: true, ..MAC });
     let stays = error(&set(&e, Auto, "Newsletter", "1").await);
     assert_eq!(stays, "this was pressed, and stays as it was");
+}
+
+/// Chrome on a Mac says whether a box is on only to those who ask for more
+/// than its place and its name.
+#[tokio::test(start_paused = true)]
+async fn a_box_is_asked_whether_it_is_on() {
+    use ExecMode::{Auto, Background, Drive};
+    for boxes in [Boxes::Asked, Boxes::Anew] {
+        for mode in [Auto, Background, Drive] {
+            let (page, e) = Page::new(Ways { boxes, ..MAC });
+            assert_eq!(
+                set(&e, mode, "Newsletter", "1").await,
+                BatchStatus::Completed
+            );
+            assert!(page.state.lock().unwrap().boxed);
+            // It is on already, which only the box itself can tell.
+            page.state.lock().unwrap().probed = false;
+            assert_eq!(
+                set(&e, mode, "Newsletter", "1").await,
+                BatchStatus::Completed
+            );
+            assert_eq!(page.state.lock().unwrap().pressed, [BOX]);
+            assert_eq!(set(&e, mode, "No", "1").await, BatchStatus::Completed);
+            assert!(page.state.lock().unwrap().no);
+        }
+        // A press that does nothing is no success there either.
+        let its = Ways {
+            boxes,
+            stuck: true,
+            ..MAC
+        };
+        let (_, e) = Page::new(its);
+        let stays = error(&set(&e, Auto, "Newsletter", "1").await);
+        assert_eq!(stays, "this was pressed, and stays as it was");
+    }
+    // Nothing is asked for a look, or for a press.
+    let (page, e) = Page::new(Ways {
+        boxes: Boxes::Asked,
+        ..MAC
+    });
+    let _ = set(&e, ExecMode::DryRun, "Newsletter", "1").await;
+    assert!(!page.state.lock().unwrap().probed);
+    // One that never tells may be on: a press could take that away. One of
+    // several is on after a press, whatever it was.
+    let (page, e) = Page::new(Ways {
+        boxes: Boxes::Never,
+        ..MAC
+    });
+    let error = error(&set(&e, Auto, "Newsletter", "1").await);
+    assert!(error.contains("does not tell"), "{error}");
+    assert!(page.state.lock().unwrap().pressed.is_empty());
+    assert_eq!(set(&e, Auto, "No", "1").await, BatchStatus::Completed);
+    assert_eq!(page.state.lock().unwrap().pressed, [NO]);
 }
 
 /// The list is opened, and the entry of that name pressed. Then the list is

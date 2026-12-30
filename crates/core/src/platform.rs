@@ -302,6 +302,13 @@ pub trait PlatformAccessibility: Send + Sync {
     /// Re-read one element now.
     fn read_live(&self, handle: NativeHandle) -> PlatformFuture<'_, LiveElement>;
 
+    /// The same for a box that did not say whether it is on, and has to be
+    /// known. A backend may have the app tell more for that, which takes a
+    /// moment.
+    fn read_box(&self, handle: NativeHandle) -> PlatformFuture<'_, LiveElement> {
+        self.read_live(handle)
+    }
+
     /// Perform a semantic operation on an element.
     fn perform(&self, handle: NativeHandle, op: ElementOp) -> PlatformFuture<'_, ()>;
 

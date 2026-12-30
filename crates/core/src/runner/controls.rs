@@ -83,9 +83,14 @@ pub(super) fn ticks(run: &Run, action: &Action, t: &Resolved) -> Option<(Action,
         return None;
     };
     let l = t.live.as_ref().filter(|l| is_a_box(l))?;
-    let (on, now) = (to_be_on(l, value)?, is_on(l)?);
-    // One of several that is chosen goes off when another one is pressed.
-    let presses = on != now && (on || l.role != Role::RadioButton);
+    let on = to_be_on(l, value)?;
+    let one_of_several = l.role == Role::RadioButton;
+    let presses = match is_on(l) {
+        // It goes off when another one is pressed.
+        Some(now) => on != now && (on || !one_of_several),
+        // A press chooses it, whatever it was before.
+        None => on && one_of_several,
+    };
     let press = Action::Press {
         target: target.clone(),
     };
@@ -921,6 +926,37 @@ impl Engine {
         }
     }
 
+    /// `t`, and for a box that is to be set, whether it is on, if the app can
+    /// be brought to tell. `None`: it is another one now, to be looked for.
+    pub(super) async fn told_if_on(
+        &self,
+        run: &Run,
+        action: &Action,
+        mut t: Resolved,
+    ) -> Option<Resolved> {
+        let silent = |l: &LiveElement| {
+            let is_none = l.value.as_deref().is_none_or(|v| v.trim().is_empty());
+            matches!(l.role, Role::CheckBox | Role::RadioButton) && is_none
+        };
+        if matches!(action, Action::SetValue { .. })
+            && run.mode != ExecMode::DryRun
+            && t.live.as_ref().is_some_and(silent)
+            && let (Some(handle), Some(backend)) = (t.backend_handle(), self.backend(t.source))
+        {
+            let told = tokio::select! {
+                biased;
+                () = run.cancel.cancelled() => return Some(t),
+                told = backend.read_box(handle) => told,
+            };
+            match told {
+                Ok(now) => t.live = Some(now),
+                Err(PlatformError::ElementGone) => return None,
+                Err(_) => {}
+            }
+        }
+        Some(t)
+    }
+
     /// The box `t` was pressed: wait until it is as it was to be.
     pub(super) async fn is_ticked(
         &self,
@@ -928,6 +964,9 @@ impl Engine {
         t: &Resolved,
         on: bool,
     ) -> Result<(), StepError> {
+        if t.live.as_ref().and_then(is_on).is_none() {
+            return Ok(());
+        }
         let is = |l: &LiveElement| is_on(l) == Some(on);
         let now = self.read_until(run, t, SHOWS_WITHIN, is).await;
         match now.as_ref().and_then(is_on) {
