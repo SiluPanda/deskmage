@@ -2,7 +2,7 @@
 
 All notable changes to `deskmage` are documented in this file.
 
-## [Unreleased]
+## [0.3.4] — 2026-12-29
 
 ### Changed
 
@@ -14,6 +14,12 @@ All notable changes to `deskmage` are documented in this file.
 
 - **Forms in Chrome on a Mac:** buttons of Chrome's own were taken for the fields
   of the form.
+- **Check boxes and radio buttons in Chrome on a Mac.** Chrome says whether one is on
+  only while a screen reader runs. Deskmage now asks for that as a screen reader
+  does, for as long as it needs it.
+- **A button below what is in view, in Chrome on a Mac:** the click went to the edge
+  of the window, where nothing is, and counted as done. The page is now scrolled to
+  the button first.
 - **The first look at a browser on Windows:** a browser tells of its page only
   once it is asked, so the first look could find none, and Deskmage opened another
   browser. It now waits for the page, for two seconds at most.

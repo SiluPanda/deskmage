@@ -182,14 +182,20 @@ the reasons were faults of ours. With those fixed, it was 117. What stayed wrong
 
 Look over a form before you send it.
 
-All that was Chrome on Linux. We then gave the same twelve forms to 0.3.3 on Windows and on a Mac, on GitHub's computers
-without a graphics card:
+All that was Chrome on Linux. The same twelve forms on GitHub's computers without a graphics card, in Chrome as it
+starts for everyone:
 
-- **Windows:** 74 of 120 fields were right, 3 were wrong and 43 stayed empty. The empty ones are mostly of four
-  forms that it never got to: at its first look Chrome had not told of the page yet, so it opened another browser.
-- **Mac:** it could not fill in any of the twelve. It took buttons of Chrome's own for the fields.
+| Fields right, of 120 | 0.3.3 | 0.3.4 |
+|---|---|---|
+| Windows | 74 | **113** |
+| Mac | 0 | **113** |
 
-The next version is to fix both. Nobody has tried forms in other browsers yet.
+These forms showed us what was wrong on both systems, and we fixed that. So 113 is not a first try. Of the seven
+others, four were wrong and three stayed empty, on each. On a Mac, the three are lists: Chrome tells what is in a list
+only once it is open, so the model does not know the entries.
+
+On these computers, a form took about 10 seconds on Windows, and about a minute on a Mac. We have not timed it on a Mac
+of our own. Nobody has tried forms in other browsers yet.
 
 ## What it cannot do
 

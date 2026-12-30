@@ -47,15 +47,18 @@ Linux, on macOS 14 or later and, as a preview, on Windows, without an account.
 **New in 0.3.** On a Mac, the command bar and the approval card are made of the system's own glass,
 and everything moves as one. On Linux and Windows, the pill and the card move the same way. KDE
 Plasma 6 works, on X11 and on Wayland. **0.3.1** has steps that fill in web forms, with lists, dates
-and check boxes, in Chrome, Edge, Firefox and Safari. It comes for Linux on ARM, too.
+and check boxes, in Chrome, Edge, Firefox and Safari. (Check boxes in Chrome on a Mac need 0.3.4.) It
+comes for Linux on ARM, too.
 
 **0.3.3** lets the local model fill in a whole form from a text: "read my CV, then fill in the job
 application and press Save draft". We ran it on [SkyBench](https://github.com/0xtigerclaw/skybench), a
 public benchmark by others. It got 3 of 3 applications fully right, in about 4.4 seconds each, with an
 Nvidia T4 graphics card and the model already loaded. It also didn't fall for a CV that orders AI
-assistants to enter a wrong number. That was Chrome on Linux. In Chrome on a Mac, 0.3.3 cannot fill in
-forms yet, and on Windows it may miss the page at the first try. The next version is to fix both.
-[How it does on other forms](docs/MODEL.md#forms-on-the-web), and [all changes](CHANGELOG.md).
+assistants to enter a wrong number. That was Chrome on Linux.
+
+**0.3.4** fills in forms in Chrome on a Mac and on Windows, too. In twelve forms that we wrote to test it,
+113 of 120 fields were right on each. The model also takes 1 GB less memory on a computer with less than
+12 GB. [What it gets wrong](docs/MODEL.md#forms-on-the-web), and [all changes](CHANGELOG.md).
 
 <p align="center">
   <picture>

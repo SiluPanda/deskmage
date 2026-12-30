@@ -34,13 +34,16 @@ field was set to one value and then to another:
 
 | | Chrome | Edge | Firefox | Safari |
 |---|---|---|---|---|
-| macOS 15 | works | works | works | works |
+| macOS 15 | works² | works² | works | works |
 | macOS 26 | untried¹ | untried¹ | works | works |
 | Windows Server 2025 | works | works | works | |
-| Ubuntu 24.04, X11 | works | untried² | works | |
+| Ubuntu 24.04, X11 | works | untried³ | works | |
 
 ¹ macOS's own service for icons hung on these machines, and both browsers with it.
-² It opened no window there.
+² Both were started with a setting that has them tell all about a page. Without it, `set_value` could
+not set check boxes and radio buttons before 0.3.4. Since then it does so in Chrome, as tried on
+macOS 26 with the forms for [our local model](docs/MODEL.md#forms-on-the-web). Edge is untried without it.
+³ It opened no window there.
 
 Dates and times were also set in browsers that speak other languages: Korean, Chinese,
 Arabic, German and Japanese on all three systems (but for Firefox in Japanese on a Mac), and
