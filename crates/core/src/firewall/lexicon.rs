@@ -693,27 +693,61 @@ const SUBMIT: Table = &[
 
 /// All that a button says which sends. With more words around it, it is what was
 /// sent: "投稿を見る" shows a post.
-const SEND_ALONE: Table = &[("ja", &["投稿"])];
+const SEND_ALONE: Table = &[
+    ("ja", &["投稿"]),
+    ("zh", &["发帖", "發帖", "發文", "寄出"]),
+    ("ko", &["게시"]),
+];
 
 /// All that a list or a folder is called which has the word for an action in
 /// its name: what was sent, was deleted or was bought. In a script without
 /// spaces, the word is found in there. With one more word it may be an action:
 /// "削除済みアイテムを空にする" empties the folder.
-const LISTS: Table = &[(
-    "ja",
-    &[
-        "送信済み",
-        "送信済みメール",
-        "送信済みメッセージ",
-        "送信済みアイテム",
-        "送信済みトレイ",
-        "削除済み",
-        "削除済みメール",
-        "削除済みアイテム",
-        "購入済み",
-        "購入履歴",
-    ],
-)];
+const LISTS: Table = &[
+    (
+        "ja",
+        &[
+            "送信済み",
+            "送信済みメール",
+            "送信済みメッセージ",
+            "送信済みアイテム",
+            "送信済みトレイ",
+            "削除済み",
+            "削除済みメール",
+            "削除済みアイテム",
+            "最近削除した項目",
+            "購入済み",
+            "購入履歴",
+        ],
+    ),
+    (
+        "zh",
+        &[
+            "已发送",
+            "已发送邮件",
+            "已发送消息",
+            "已發送",
+            "已傳送",
+            "已傳送郵件",
+            "已删除",
+            "已删除邮件",
+            "已删除消息",
+            "已刪除",
+            "已刪除郵件",
+            "最近删除",
+            "最近刪除",
+            "已购买",
+            "已購買",
+            "购买记录",
+            "購買記錄",
+            "购买历史",
+        ],
+    ),
+    (
+        "ko",
+        &["삭제된 항목", "최근 삭제된 항목", "구매 내역", "구매 항목"],
+    ),
+];
 
 /// All that a button says which empties the trash that its window shows: the
 /// Finder's "Empty".

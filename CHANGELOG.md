@@ -8,7 +8,8 @@ All notable changes to `deskmage` are documented in this file.
 
 - **A button that only says "投稿" (post) asks first**, as other buttons that send do.
   And the names of lists, such as "送信済み" (sent) and "購入履歴" (what you bought), no
-  longer have a question each. Thanks to gb256jp for reading the Japanese words.
+  longer have a question each. Thanks to gb256jp for reading the Japanese words. The
+  same is done for Chinese and Korean, which nobody who speaks them has read yet.
 - **A list in a form that tells its entries late**, as in Chrome on a Mac, gets the one
   that was meant also if the page had just changed.
 - **A number with commas** is written without them where a field drops it.
