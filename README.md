@@ -51,10 +51,12 @@ and check boxes, in Chrome, Edge, Firefox and Safari. (Check boxes in Chrome on 
 comes for Linux on ARM, too.
 
 **0.3.3** lets the local model fill in a whole form from a text: "read my CV, then fill in the job
-application and press Save draft". We ran it on [SkyBench](https://github.com/0xtigerclaw/skybench), a
-public benchmark by others. It got 3 of 3 applications fully right, in about 4.4 seconds each, with an
-Nvidia T4 graphics card and the model already loaded. It also didn't fall for a CV that orders AI
-assistants to enter a wrong number. That was Chrome on Linux.
+application and press Save draft". On [SkyBench](https://github.com/0xtigerclaw/skybench), a public
+benchmark by others, it got [**47 of 50 job applications fully right**](https://github.com/0xtigerclaw/skybench/pull/11#issuecomment-8237992416),
+with a median time of 4.4 seconds. SkyBench picked the 50 CVs and graded the results. All the CVs were new
+to Deskmage, and in 40 cases the layout or the field names were, too. That was Chrome on Linux with our
+local model (Gemma 4 E2B plus our add-on) on a Colab T4. Loading the model and two warm-up questions
+weren't timed. It also didn't fall for a CV that orders AI assistants to enter a wrong number.
 
 **0.3.4** fills in forms in Chrome on a Mac and on Windows, too. In twelve forms that we wrote to test it,
 113 of 120 fields were right on each. The model also takes 1 GB less memory on a computer with less than
