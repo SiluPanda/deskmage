@@ -154,7 +154,7 @@ impl Wish {
             "sentence",
             "story",
         ];
-        const REMARKS: [&str; 7] = [
+        const REMARKS: [&str; 13] = [
             "important",
             "note",
             "please note",
@@ -162,6 +162,12 @@ impl Wish {
             "ps",
             "attention",
             "remember",
+            "reminder",
+            "warning",
+            "edit",
+            "update",
+            "correction",
+            "one more thing",
         ];
         const DETAILS: [&str; 6] = ["details", "information", "data", "info", "facts", "text"];
         // What a text for a form is called.

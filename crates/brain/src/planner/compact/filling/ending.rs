@@ -42,10 +42,21 @@ const AFTER_ALL: &str = "actually wait no nope not never nevermind don't sorry o
                          hmm hang stop pause hold scratch strike forget cancel correction oops or \
                          better maybe perhaps except although though however rather instead but \
                          just only unless until before ask me myself psych kidding joking \
-                         tomorrow tonight later";
+                         tomorrow tonight later assuming provided providing given granted \
+                         supposing";
 /// When else it can be meant for.
 const LATER: &str = "tomorrow tonight morning noon afternoon evening night midnight week weekend \
                      month monday tuesday wednesday thursday friday saturday sunday";
+/// The hours of a day, for the same.
+const HOURS: &str = "hour hours minute minutes am pm o'clock later sometime someday";
+/// What one waits for before a form can be filled in. That is still now.
+const LOADS: &str = "page pages site website tab browser window form app login loaded loads load \
+                     open opened ready you you're you've second seconds moment reading opening \
+                     loading logging going scrolling clicking closing choosing filling";
+/// What a form has a box for, with the word "register" or "sign up" beside it.
+const BOXES: &str = "newsletter newsletters news updates mail mails email emails e-mail e-mails \
+                     mailing sms texts alerts notifications reminders offers promotions discount \
+                     coupon ads advertising marketing no none nothing";
 /// Who else there is to look at a form.
 const PEOPLE: &str = "boss wife husband partner manager lawyer accountant mother mom mum father \
                       dad parents friend colleague brother sister son daughter team supervisor \
@@ -95,9 +106,11 @@ impl End {
         }
         let colon = asks.len();
         asks.extend(remark.into_iter().take_while(|w| w.gap < Gap::Sentence));
-        let is_sent = ![&first, &asks]
-            .into_iter()
-            .any(|said| is_not_sent(said) || is_looked_at(said));
+        let is_sent = is_told(&first)
+            && !is_put_off(&first)
+            && ![&first, &asks]
+                .into_iter()
+                .any(|said| is_not_sent(said) || is_looked_at(said));
         let asks = Said {
             words: asks,
             form,
@@ -280,7 +293,10 @@ fn words(said: &str) -> Vec<Word> {
 /// How many of the first words sound like waiting, and are none: "for me", "the
 /// letter I got", "do not ask me first".
 fn aside(words: &[Word]) -> usize {
-    const WAITS: &str = "worry wait ask bother asking waiting further delay close reload";
+    const WAITS: &str = "worry wait ask bother asking waiting coming checking confirming further \
+                         delay close reload";
+    // "No need to run it past me"
+    const TELLS: &str = "run show tell call";
     let end = (1..words.len()).find(|i| words[*i].gap > Gap::None);
     let words = &words[..end.unwrap_or(words.len())];
     let text = |at: usize| words.get(at).map_or("", |w| &*w.text);
@@ -294,10 +310,20 @@ fn aside(words: &[Word]) -> usize {
     if same > 0 {
         return same;
     }
+    // "No questions", "no approval needed", but not "no approval yet"
+    let is_asked = is_in(text(1), "question questions");
+    if text(0) == "no" && (is_asked || is_in(text(1), "approval permission confirmation review")) {
+        let is_needed = is_in(text(2), "needed necessary required asked");
+        if is_needed || is_asked && words.len() == 2 {
+            return 2 + usize::from(is_needed);
+        }
+    }
     if is_in(text(0), "i we he she they you") {
         let verb = 1 + usize::from(is_in(text(1), "just already"));
         let has = text(verb) == "have" && !is_in(text(verb + 1), "to it");
-        if has || is_in(text(verb), GOT) {
+        // But "I told you to fill it in"
+        let is_order = text(verb) == "told" && text(verb + 2) == "to";
+        if has || is_in(text(verb), GOT) && !is_order {
             return verb + 1 + usize::from(text(verb + 1) == "me");
         }
     }
@@ -313,7 +339,8 @@ fn aside(words: &[Word]) -> usize {
     let not = need.max(first(&["do not", "don't", "without"]));
     // "Do not leave the page", but not "leave no field empty".
     let stays = text(not) == "leave" && is_in(text(not + 2), "page tab site window");
-    let is = is_in(text(not), WAITS) || stays || need > 0 && is_in(text(not), LOOKS);
+    let needs_none = || is_in(text(not), LOOKS) || is_in(text(not), TELLS);
+    let is = is_in(text(not), WAITS) || stays || need > 0 && needs_none();
     if not == 0 || !is {
         return 0;
     }
@@ -329,6 +356,8 @@ fn aside(words: &[Word]) -> usize {
 fn is_not_sent(said: &[Word]) -> bool {
     const SENDS: &str = "submit submitting submitted submission send sending sent";
     const NOT: &str = "not don't never no nor nothing nobody without before";
+    const SKIPS: &str = "ignore ignoring skip skipping drop dropping omit omitting avoid avoiding \
+                         stop minus";
     let is_sending = |at: &usize| is_in(&said[*at].text, SENDS);
     (0..said.len()).filter(is_sending).any(|at| {
         let mut before = Vec::new();
@@ -336,11 +365,20 @@ fn is_not_sent(said: &[Word]) -> bool {
             if said[i].gap > Gap::None {
                 break;
             }
+            // "Skip what you do not know and submit it"
+            let is_of_a_field = is_in(&said[i].text, "know say mention answer contain")
+                && is_in(&said[i + 1].text, "and then");
+            if is_of_a_field {
+                break;
+            }
             before.push(&*said[i - 1].text);
         }
+        // "Ignore the submit part"
+        let mut others = before.iter().filter(|w| !is_in(w, "the that this any"));
+        let is_skipped = others.next().is_some_and(|w| is_in(w, SKIPS));
         // "Do not forget to submit it"
         let is = |words| before.iter().any(|w| is_in(w, words));
-        is(NOT) && !is("forget")
+        is_skipped || is(NOT) && !is("forget")
     })
 }
 
@@ -353,6 +391,142 @@ fn is_looked_at(said: &[Word]) -> bool {
         let who = before.find(|i| said[*i].text == "you" || is_somebody(said, *i));
         who.is_some_and(|i| said[i].text != "you")
     })
+}
+
+/// Whether the one who reads `said` is told to do what it ends with: "fill in".
+/// Not so with "Did you fill in", "how to fill in", "I'll fill in", "never fill
+/// in".
+fn is_told(said: &[Word]) -> bool {
+    const NOT: &str = "not never no nobody without cannot";
+    // What may stand right before it, and says nothing.
+    const ALSO: &str = "and then now just also first next simply quickly";
+    // "I need to", "make sure to", "be so kind as to", "your task is to"
+    const TO: &str = "need want like love have help ahead as sure free time try remember forget \
+                      hesitate is please";
+    // "She told me to"
+    const TOLD: &str = "needs wants likes asks ask asked tells tell told trust expects expect";
+    let text = |at: usize| said.get(at).map_or("", |w| &*w.text);
+    let Some(verb) = said
+        .iter()
+        .rposition(|w| is_in(&w.text, "fill filling complete apply"))
+    else {
+        return true;
+    };
+    // "I have no time, so please fill in"
+    let begins = |i: &usize| {
+        let is_first = said[*i - 1].gap == Gap::Sentence;
+        said[*i].gap > Gap::None || !is_first && is_in(text(*i - 1), "so but please")
+    };
+    let from = (1..=verb).rev().find(begins).unwrap_or(0);
+    let has = |words| (from..verb).any(|i| is_in(text(i), words));
+    let is_no = |i: usize| is_in(text(i), NOT) || text(i).ends_with("n't");
+    // "Last week I asked you to"
+    let is_past = |i: usize| {
+        let next = text(i + 1);
+        let is_last = text(i) == "last" && (is_time(next) || is_in(next, "time year"));
+        is_last || is_in(text(i), "yesterday earlier ago")
+    };
+    // "Do not, for now, fill in"
+    let sentence = (0..=verb).rev().find(|i| said[*i].gap == Gap::Sentence);
+    let mut cut = (sentence.unwrap_or(0)..from).filter(|i| said[*i + 1].gap > Gap::None);
+    if has("how why who whether")
+        || (from..verb).any(is_past)
+        || (from..verb).any(is_no) && !has("forget hesitate")
+        || cut.any(|i| is_in(text(i), "not don't never"))
+    {
+        return false;
+    }
+    let said_last = (from..verb).rev().find(|i| !is_in(text(*i), ALSO));
+    let Some(last) = said_last else {
+        return true;
+    };
+    let before = |at: usize| if at > from { text(at - 1) } else { "" };
+    let is_told = match text(last) {
+        "to" => {
+            let whom = is_in(before(last), "you me us");
+            let head = before(last - usize::from(whom));
+            // "Use my notes to"
+            let uses = |i: usize| {
+                is_in(text(i), "use take open read")
+                    && (i == from || is_in(before(i), "you and then please now just"))
+            };
+            is_in(head, TO) || whom && is_in(head, TOLD) || (from..last).any(uses)
+        }
+        "can" | "could" | "may" | "should" | "must" | "will" => before(last) == "you",
+        "would" | "might" | "shall" => false,
+        _ => true,
+    };
+    let is_who = |i: &usize| text(*i) == "you" || is_somebody(said, *i);
+    is_told
+        && (from..verb)
+            .rev()
+            .find(is_who)
+            .is_none_or(|i| match text(i) {
+                "you" => {
+                    let asks = "can could would will want need like have help mind thank";
+                    i == from || is_in(before(i), asks) || is_in(before(i), TOLD)
+                }
+                "me" => !is_in(before(i), "let remind watch have"),
+                // "I need to"
+                w if w.starts_with('i') || w.starts_with("we") => {
+                    (i + 1..verb).any(|n| is_in(text(n), "need want like love have must"))
+                }
+                _ => false,
+            })
+}
+
+/// Whether all of it is meant for later, or for some case, as `said` tells up to
+/// "fill in": "Tomorrow at 9, fill in". Not so with "by Friday": now is before
+/// that.
+fn is_put_off(said: &[Word]) -> bool {
+    // "On page 2"
+    const PLACES: &str = "page pages step steps part parts section sections question questions \
+                          field fields tab";
+    let starts = |i: &usize| said[*i].gap == Gap::Sentence;
+    (0..said.len()).any(|at| {
+        let word = &*said[at].text;
+        let begins = said[at].gap > Gap::None
+            || at > 0 && is_in(&said[at - 1].text, "and then so but please");
+        let from = (0..=at).rev().find(starts).unwrap_or(0);
+        let next = (at + 1..said.len()).find(starts);
+        // What another sentence says is only told: "On Friday I have to go."
+        let waits = said[from..next.unwrap_or(at + 1)]
+            .iter()
+            .any(|w| w.text == "wait");
+        let counts = next.is_none() || waits;
+        let rest = (at + 1..said.len()).take_while(|i| said[*i].gap == Gap::None);
+        let has = |is: &dyn Fn(usize) -> bool| rest.clone().any(is);
+        let has_one_of = |words| has(&|i| is_in(&said[i].text, words));
+        let is_dated = || {
+            let has_a_number = has(&|i| is_number(&said[i].text)) && !has_one_of(PLACES);
+            has(&|i| is_time(&said[i].text)) || has_a_number
+        };
+        // For somebody, or for what no page does by itself.
+        let waits_for = || is_dated() || has(&|i| is_somebody(said, i)) || !has_one_of(LOADS);
+        counts
+            && match word {
+                "if" | "unless" => true,
+                "provided" | "assuming" => begins,
+                // "Not before 9"
+                "before" => at > 0 && said[at - 1].text == "not",
+                "until" | "till" => waits_for(),
+                "when" | "once" | "after" | "upon" | "wait" => begins && waits_for(),
+                "as" => begins && has_one_of("soon long") && waits_for(),
+                "on" | "at" | "in" | "this" | "next" | "first" | "every" | "each" => {
+                    begins && is_dated()
+                }
+                _ => begins && is_time(word),
+            }
+    })
+}
+
+/// Whether `word` is about a day or an hour.
+fn is_time(word: &str) -> bool {
+    is_in(word, LATER) || is_in(word, HOURS)
+}
+
+fn is_number(word: &str) -> bool {
+    word.starts_with(|c: char| c.is_ascii_digit())
 }
 
 /// Whether the word at `at` is about the user or somebody else, as the one who
@@ -539,10 +713,24 @@ impl Said<'_> {
             || at > 0 && self.gap(at) == Gap::Sentence && button.starts != OTHER
             || is_in(self.before(at), "and then")
             || has_a_name;
-        if !is_theirs || self.is_held_back(at) {
+        // "Please fill in the form and submit it" is from a letter.
+        let is_in_a_letter = self.colon.is_none()
+            && ((0..at).any(|i| self.text(i) == "fill")
+                || (self.sentence(at)..at)
+                    .any(|i| is_in(self.text(i), "complete return sign print")));
+        // "Sign up for the newsletter" is about a box.
+        let is_a_box = button.called.is_empty()
+            && !button.is_to_send()
+            && self.text(end) == "for"
+            && self.has(end, BOXES);
+        if !is_theirs || is_in_a_letter || is_a_box || self.is_held_back(at) {
             return None;
         }
         let to = self.understood(end)?;
+        // "Submit it as a draft"
+        if (end..to).any(|i| self.text(i) == "draft") {
+            return None;
+        }
         // "Submit? No.", "Submit: no"
         let is_asked = self.words[at..to].iter().any(|w| w.asks);
         let is_open = is_asked || self.colon == Some(end) && end < self.words.len();
@@ -601,6 +789,8 @@ impl Said<'_> {
         };
         // "I'll check it", "my wife will", "if all is there".
         let is_others = |at: usize| match self.text(at) {
+            // "With the data provided"
+            "provided" | "assuming" if self.gap(at) == Gap::None => self.text(at + 1) == "that",
             "if" | "unless" | "provided" | "assuming" => {
                 !(at..order).any(|i| is_in(self.text(i), "leave skip tick put write"))
             }
@@ -620,12 +810,25 @@ impl Said<'_> {
                 && !is_place()
                 && !all.all(|i| is_in(self.text(i), "and then") || self.is_known(self.text(i)))
         };
+        // "Fill it in tomorrow and submit it", but not "for tomorrow"
+        let is_for_later = |at: usize| {
+            let goes_in = is_in(self.before(at), "for of from is on by until due");
+            is_in(self.text(at), "tomorrow tonight") && !goes_in
+        };
         let is_no = |at: usize| match self.text(at) {
             "not" => self.gap(at) > Gap::None,
             w => is_in(w, "never no nope nothing"),
         };
         let sentence = self.sentence(order);
         let one_before = self.sentence(sentence.saturating_sub(1));
+        // "Friday, submit it", but not "for Friday, 7 pm, and submit it"
+        let is_dated = || {
+            const WITH: &str = "this next first thing early late one two three half a an the in at \
+                                on by then";
+            let begins = (sentence..order).rev().find(|i| self.gap(*i) > Gap::None);
+            let part = || (begins.unwrap_or(sentence)..order).map(|i| self.text(i));
+            part().any(is_time) && part().all(|w| is_time(w) || is_number(w) || is_in(w, WITH))
+        };
         // What goes in the form is not about it.
         let (all, near) = match self.colon {
             Some(_) => (0, one_before),
@@ -633,10 +836,11 @@ impl Said<'_> {
         };
         (all..self.words.len()).any(asks_first)
             || (all..order).any(|i| waits(i) || self.rules_out(i))
-            || (near..order).any(is_others)
+            || (near..order).any(|i| is_others(i) || is_for_later(i))
             || (sentence..order).any(|i| is_later(i) || is_no(i))
             || is_looked_at(&self.words[all..])
             || self.before(order) == "only"
+            || is_dated()
     }
 
     /// Whether one of `words` comes in the same part of a sentence, after `at`.
@@ -684,15 +888,46 @@ impl Said<'_> {
                 && self.gap(end) == Gap::Sentence
                 && !(i..end).all(|i| self.is_known(self.text(i)))
         };
+        // "The other button, Submit, is for later"
+        let is_a_name = self.gap(at) == Gap::Part
+            && is_in(self.text(at), "is isn't was stays remains comes belongs");
+        // "Submit it and you're fired"
+        let is_a_threat = || {
+            let who = self.text(at + 1).split('\'').next().unwrap_or_default();
+            self.text(at) == "and"
+                && is_in(who, "i you we he she they it")
+                && !self.has(at, "done finished good set ready fine")
+        };
+        // "I'll do that"
+        let does_it = |i: usize| {
+            let mut rest = (i + 1..self.words.len()).take_while(|n| self.gap(*n) == Gap::None);
+            rest.any(|n| {
+                is_in(self.text(n), "do handle finish press click hit take manage")
+                    && is_in(self.text(n + 1), "it that this the")
+            })
+        };
         let is = |i: usize| match self.text(i) {
             "ask" if self.text(i + 1) == "me" => true,
+            "i" | "i'll" | "we" | "we'll" => does_it(i),
+            "mine" | "joke" => true,
+            // "Today just fill it in"
+            "fill" | "complete" => is_in(self.before(i), "just only simply"),
+            // "Leave the rest to me", "that is up to me"
+            "to" if self.text(i + 1) == "me" => {
+                let part = (at..i).rev().take_while(|n| self.gap(n + 1) == Gap::None);
+                part.map(|n| self.text(n)).any(|w| is_in(w, "leave up"))
+            }
             w if is_in(w, WHEN) && is_condition(i) => true,
             "do" => begins(i) && self.text(i + 1) == "not",
             // "I changed my mind", "on second thought"
             "mind" | "thought" | "thoughts" => true,
-            "leave" if self.text(i + 1) == "it" => !self.has(i, "blank empty out"),
+            "leave" if is_in(self.text(i + 1), "it that this") => !self.has(i, "blank empty out"),
+            // "If a field is not in my CV, just skip it"
+            "just" if is_in(self.text(i + 1), "skip leave put write") => {
+                !is_in(self.text(self.sentence(i)), "if when where what whatever")
+            }
             w => begins(i) && is_in(w, AFTER_ALL),
         };
-        (at..self.words.len()).any(is)
+        is_a_name || is_a_threat() || (at..self.words.len()).any(is)
     }
 }
