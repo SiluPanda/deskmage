@@ -216,7 +216,14 @@ GitHub's Macs. 0.3.5 saved all 50.
 
 We also wrote ten forms that are longer than the window, to find out why Deskmage ended them too early. 0.3.5 got 119 of
 130 fields right on Windows, and 121 on a Mac. Most of the others are one mistake: where a form asks for a website and the
-text has none, the model enters the e-mail address.
+text has none, the model enters the e-mail address. 0.3.6 gets the same fields right as 0.3.5, in these forms and in the
+twelve above.
+
+**Sending a form, and buttons that do nothing.** We tried what is new in 0.3.6 on the same computers, and on Linux. Of 56
+forms that Deskmage was told not to send, or not yet, it sent none. 0.3.5 sent all of them. Another 670 forms were not
+saved, because we made the button do nothing, or the click get lost. Deskmage asked us to check each of them. It did not
+ask for any of the 298 that were saved. All these pages were our own. A real one can still fool it: any text that is new in
+the page counts as an answer, also an error message.
 
 On these computers, a form took about 12 seconds on Windows, and one to four minutes on a Mac, depending on how busy
 that one was. We have not timed it on a Mac of our own. Nobody has tried forms in other browsers yet.
@@ -231,6 +238,13 @@ that one was. We have not timed it on a Mac of our own. Nobody has tried forms i
   no effect yet, so untick it yourself.
 - It sends a form only on a plain order, such as "and submit it". If you put it in a way that Deskmage does not
   understand, or name a day or a condition, it leaves the button to you. The last line says what was pressed.
+- That rule goes by English words, so some sentence will still get past it. We had a language model that did not know
+  the rule write 583 requests that must not send the form. At the first try, 3 of them would have sent it, and we fixed
+  those. (0.3.5 would have sent 266.) If it matters, do not speak of sending at all, and press the button yourself.
+- The rule is for requests that Deskmage takes for a form: "fill in", "fill out" or "complete", with a word such as
+  form, application, registration, claim or survey, or with the text to fill it in from. In any other request, such as
+  "answer the RSVP, but do not submit it", the model decides on every step. "Send", "Post" and "Pay" ask you first in
+  every task, whatever you wrote. "Submit" and "Register" do not.
 - Where the button to save a form is always in view, as in a bar at the bottom, it may press it before it has seen
   the whole form. In a list of choices that is longer than the window, it now and then ticks a wrong one.
 - It has not been scored on OSWorld. The only public benchmark it was tried on is [SkyBench](#forms-on-the-web).

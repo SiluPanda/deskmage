@@ -65,6 +65,10 @@ weren't timed. It also didn't fall for a CV that orders AI assistants to enter a
 **0.3.5** fixes a fault of 0.3.4 in Chrome on a Mac: a form whose last question is a list was often not saved. It
 also fixes both causes of the three misses on SkyBench, and gets further in forms that are longer than the window. In
 the same twelve forms, 116 of 120 fields are now right on a Mac, and 114 on Windows.
+
+**0.3.6** fixes a serious fault, so please update: with the local model, 0.3.3 to 0.3.5 submitted a form even if you
+wrote "but do not submit it". When Deskmage fills in a form, it now sends it only if you plainly say so. It tells you
+which button it pressed, and asks you to check if the press did nothing.
 [What it gets wrong](docs/MODEL.md#forms-on-the-web), and [all changes](CHANGELOG.md).
 
 <p align="center">
