@@ -25,6 +25,9 @@ fn sentence(r: &Reason) -> String {
     // What the button says is in the card's title.
     let whole = match r.code.as_str() {
         "send_message" => "This sends a message.",
+        "asked_not_to_send" => "Your request says not to send something.",
+        "not_asked_to_send" => "Your request does not clearly say to send this.",
+        "may_send_a_form" => "A line break in this field can send the form.",
         "delete_data" => "This deletes something.",
         "financial" => "This has to do with a payment.",
         "security_change" => "This changes a security setting.",

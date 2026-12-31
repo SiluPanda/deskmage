@@ -120,6 +120,17 @@ fn firewall_shows_the_tier_and_why() {
         "{}",
         text(&out.stdout)
     );
+    let press = r#"{"op":"press","target":{"label":"Submit"}}"#;
+    for (request, tier) in [
+        ("answer the RSVP and submit it", "YELLOW\n"),
+        ("answer the RSVP", "RED\n"),
+        ("answer the RSVP, but don't submit it", "RED\n"),
+    ] {
+        let on = ["--label", "Submit", "--role", "AXButton"];
+        let args = [&["firewall", press, "--request", request], &on[..]].concat();
+        let out = text(&deskmage(&args, "").stdout);
+        assert!(out.starts_with(tier), "{request}: {out}");
+    }
     let json = deskmage(&["firewall", r#"{"op":"observe"}"#, "--json"], "");
     let v: Value = serde_json::from_slice(&json.stdout).unwrap();
     assert_eq!(v["tier"], "green");

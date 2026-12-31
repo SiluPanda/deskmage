@@ -2,6 +2,26 @@
 
 All notable changes to `deskmage` are documented in this file.
 
+## [Unreleased]
+
+### Changed
+
+- **Deskmage asks before it presses "Submit", "Register", "Book" and the like, unless you told
+  it to.** "Answer the RSVP and submit it" needs no question, "answer the RSVP" does. Until
+  now, only what sends a message, posts, pays or deletes something asked in every task. This
+  goes for every model, also one in the cloud, and for what you say aloud. Deskmage reads your
+  request in 18 languages. If it does not understand that you want something sent, it asks
+  once too often.
+
+### Added
+
+- **"But don't send it" holds in every request**, and not only in one to fill in a form with
+  the local model. Everything that could send something then asks first, whoever planned it: a
+  model, a rule, or a task you have saved. That includes "Apply", "Confirm" and "Share",
+  Return in a field of a web page, and a click on something that can't be read.
+  [What it can miss](docs/MODEL.md#what-it-cannot-do).
+- **`deskmage firewall --request "…"`** shows what a request changes for a step.
+
 ## [0.3.6] — 2026-12-31
 
 **Please update if you fill in forms with the local model.** 0.3.3, 0.3.4 and 0.3.5 can send a

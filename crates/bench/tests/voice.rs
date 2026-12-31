@@ -318,6 +318,49 @@ async fn act_and_observe_answer_with_the_screen_and_a_masked_screenshot() {
     assert_eq!(l.rig.sim.log().len(), before);
 }
 
+/// Whether something may be sent is up to the user's last word on it, spoken or
+/// typed. What says nothing about that changes nothing.
+#[tokio::test(start_paused = true)]
+async fn not_to_send_something_holds_until_the_user_says_to() {
+    let mut l = start(VoiceConfig::default()).await;
+    let press = json!({ "actions": [{ "op": "press", "target": { "label": "Share" } }] });
+    for (i, (said, typed, status)) in [
+        ("open my note", false, "completed"),
+        ("wait, don't share it yet", false, "denied"),
+        ("what does it say", false, "denied"),
+        ("my email is ann@example.com", false, "denied"),
+        ("okay, share it now", false, "completed"),
+        ("stop, do not share anything", true, "denied"),
+        ("yes", true, "denied"),
+        ("share it", true, "completed"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if typed {
+            l.voice.say(said);
+        } else {
+            let lead = l.quiet(300);
+            l.hear(&lead).await;
+            let words: Vec<&str> = said.split(' ').collect();
+            let words = l.words(&words);
+            l.hear(&words).await;
+            let text = said.into();
+            let transcript = LiveEvent::InputTranscript {
+                text,
+                interim: false,
+                words: vec![],
+            };
+            l.model.send(transcript).await;
+            let tail = l.quiet(800);
+            l.hear(&tail).await;
+            l.event(|e| *e == VoiceEvent::UserDone).await;
+        }
+        l.call(&format!("c{i}"), "act", press.clone()).await;
+        assert_eq!(l.result().await.response["status"], status, "{said}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_call_the_model_cancels_is_stopped_and_never_answered() {
     let mut l = start(VoiceConfig::default()).await;

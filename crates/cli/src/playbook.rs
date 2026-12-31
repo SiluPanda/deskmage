@@ -3,7 +3,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use deskmage_brain::unsent::says_not_to_send;
 use deskmage_core::action::Batch;
+use deskmage_core::firewall::Sending;
 use deskmage_core::playbook::{Args, Playbook, PlaybookStore, Recorder, Replay, replay};
 use deskmage_core::runner::{BatchCancel, BatchResult, Engine};
 
@@ -90,6 +92,9 @@ pub async fn run(
     args: &Args,
     cancel: BatchCancel,
 ) -> Result<Replay, String> {
+    // The request that it was saved from still holds.
+    let ask = || engine.ask_before_sending(Sending::ToldNotTo);
+    let _asks = says_not_to_send(&book.goal).then(ask);
     let rep = replay(engine, book, args, None, cancel)
         .await
         .map_err(|e| format!("{}: {e}", book.name))?;

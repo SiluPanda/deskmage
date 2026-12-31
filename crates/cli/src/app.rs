@@ -101,6 +101,9 @@ enum Cmd {
         /// The dialog's default button, which Return presses.
         #[arg(long, value_name = "LABEL")]
         default_button: Option<String>,
+        /// What you asked for: "fill in the form, but do not submit it".
+        #[arg(long, value_name = "TEXT")]
+        request: Option<String>,
         /// Execution mode: background, auto, drive, guide or dry-run.
         #[arg(long, default_value = "background")]
         mode: String,
@@ -955,6 +958,7 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
             input_type,
             terminal_line,
             default_button,
+            request,
             mode,
             workspace,
             json,
@@ -970,6 +974,7 @@ fn run(cmd: Cmd) -> Result<ExitCode, String> {
                 input_type,
                 terminal_line,
                 default_button,
+                request,
                 mode: parse_mode(&mode)?,
                 workspace,
             };

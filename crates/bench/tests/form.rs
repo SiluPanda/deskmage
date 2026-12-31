@@ -60,6 +60,7 @@ fn app() -> AppContext {
         name: "Browser".into(),
         pid: Some(PID),
         window_title: Some("Booking".into()),
+        url: Some("https://forms.example.com/booking".into()),
         ..AppContext::default()
     }
 }
@@ -211,9 +212,8 @@ impl PlatformAccessibility for Page {
     }
 }
 
-/// Fills in the form, and then does what `then` says: how that ended, what was
-/// pressed, and how long all of it took.
-async fn fill_in(saves: Saves, then: &str) -> (TaskOutcome, Vec<&'static str>, Duration) {
+/// A page with the form, and an engine that nobody approves anything of.
+fn open(saves: Saves) -> (Arc<Page>, Arc<Engine>) {
     let page = Arc::new(Page {
         saves,
         shown: Arc::default(),
@@ -235,6 +235,13 @@ async fn fill_in(saves: Saves, then: &str) -> (TaskOutcome, Vec<&'static str>, D
         config: EngineConfig::default(),
     });
     let _ = page.router.set(engine.router().clone());
+    (page, engine)
+}
+
+/// Fills in the form, and then does what `then` says: how that ended, what was
+/// pressed, and how long all of it took.
+async fn fill_in(saves: Saves, then: &str) -> (TaskOutcome, Vec<&'static str>, Duration) {
+    let (page, engine) = open(saves);
     let answer = "1: Dana\n2: 555 0100\n3: Portland";
     let planner = CompactPlanner::new(Arc::new(ScriptedPlanner::replies("small", [answer])));
     let config = TaskConfig {
@@ -305,5 +312,39 @@ async fn a_form_is_not_sent_if_the_request_says_not_to() {
             None => "Filled in 3 fields. Nothing was pressed to save or send it.".into(),
         };
         assert_eq!(ended, TaskOutcome::Done { summary }, "{then}");
+    }
+}
+
+/// A model that presses "Submit" all the same does not get past the user. Nor
+/// if nobody told it to.
+#[tokio::test(start_paused = true)]
+async fn a_model_that_sends_a_form_has_to_ask_unless_it_was_told_to() {
+    let press = r#"{"op": "press", "target": {"label": "Submit", "role": "button"}}"#;
+    for (request, is_sent) in [
+        ("answer the RSVP, but do not submit it", false),
+        ("answer the RSVP. I'll look at it before it goes out", false),
+        ("responde al formulario, pero no lo envíes todavía", false),
+        ("answer the RSVP", false),
+        ("answer the RSVP. Email is ann@example.com", false),
+        ("answer the RSVP and submit it", true),
+        ("rellena el formulario y envíalo", true),
+    ] {
+        let (page, engine) = open(Saves::After(Duration::ZERO));
+        let planner = ScriptedPlanner::replies("model", [press, "Done: answered"]);
+        let config = TaskConfig {
+            screenshots: None,
+            ..TaskConfig::default()
+        };
+        let secrets = Args::new();
+        let task = Task {
+            planner: Some(&planner),
+            ..Task::new(&engine, &config, &secrets)
+        };
+        let outcome = task.run(request).await.outcome;
+        let denied = TaskOutcome::Denied { turn: 1, step: 0 };
+        assert_eq!(outcome != denied, is_sent, "{request}: {outcome:?}");
+        let shown = page.shown.lock().unwrap_or_else(PoisonError::into_inner);
+        let sent = [SUBMIT].into_iter().filter(|_| is_sent);
+        assert_eq!(shown.pressed, sent.collect::<Vec<_>>(), "{request}");
     }
 }

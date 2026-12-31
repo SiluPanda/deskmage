@@ -19,7 +19,7 @@ use deskmage_core::decide::calibrate::Calibration;
 use deskmage_core::decide::testkit::FnDecider;
 use deskmage_core::decide::{DecideFuture, Decider, DecisionGate, Question};
 use deskmage_core::events::AxNotification;
-use deskmage_core::gate::{ConfirmationGate, DenyAllGate};
+use deskmage_core::gate::{ConfirmationGate, DenyAllGate, Scripted, ScriptedGate};
 use deskmage_core::platform::{KeyDest, PlatformInput};
 use deskmage_core::playbook::{Args, PlaybookStore, Recorder, ReplayOutcome, replay};
 use deskmage_core::privacy::MaskedFrame;
@@ -383,6 +383,50 @@ async fn the_same_failure_wakes_the_advisor_once_then_the_task_stops() {
     assert_eq!(advisor_model.requests().len(), 1);
     let asked = last_user_text(&advisor_model.requests()[0]);
     assert!(asked.contains("turn 2: press “Archive”: failed"), "{asked}");
+}
+
+/// Whoever plans it, a model or a task saved earlier: if the request says not to
+/// send something, what does so asks first.
+#[tokio::test(start_paused = true)]
+async fn a_request_not_to_send_something_asks_before_what_does() {
+    let (_dir, store) = store();
+    let cfg = TaskConfig {
+        record: Some(String::new()),
+        ..config()
+    };
+    let secrets = Args::new();
+    let run = async |planner: ScriptedPlanner, gate: Arc<dyn ConfirmationGate>, request: &str| {
+        let r = rig(gate);
+        r.wait_frames(2).await;
+        let task = Task {
+            planner: Some(&planner),
+            store: Some(&store),
+            ..Task::new(&r.engine, &cfg, &secrets)
+        };
+        let outcome = task.run(request).await.outcome;
+        let is_share = |l: &SimLog| matches!(l, SimLog::Pressed { label, .. } if label == "Share");
+        (outcome, r.sim.log().iter().any(is_share))
+    };
+    let model = || {
+        let shares = r#"{"op": "press", "target": {"label": "Share", "role": "button"}}"#;
+        ScriptedPlanner::replies("planner", [shares, "Done: it is open"])
+    };
+    let nobody = || Arc::new(DenyAllGate);
+    let (outcome, shared) = run(model(), nobody(), "show who can see the note").await;
+    assert!(matches!(outcome, TaskOutcome::Done { .. }), "{outcome:?}");
+    assert!(shared);
+    let held = "show who can see the note, but don't share it yet";
+    let (outcome, shared) = run(model(), nobody(), held).await;
+    assert!(matches!(outcome, TaskOutcome::Denied { .. }), "{outcome:?}");
+    assert!(!shared);
+    // Once it was approved, it is saved. It needs no model then, but asks.
+    let approves = Arc::new(ScriptedGate::new([Scripted::Approve]));
+    let (outcome, shared) = run(model(), approves, held).await;
+    assert!(matches!(outcome, TaskOutcome::Done { .. }), "{outcome:?}");
+    assert!(shared);
+    let (outcome, shared) = run(no_planner(), nobody(), held).await;
+    assert!(matches!(outcome, TaskOutcome::Denied { .. }), "{outcome:?}");
+    assert!(!shared);
 }
 
 #[tokio::test(start_paused = true)]

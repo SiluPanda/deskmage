@@ -5,8 +5,11 @@
 
 use std::path::PathBuf;
 
+use deskmage_brain::unsent::sending;
 use deskmage_core::action::{Action, ExecMode};
-use deskmage_core::firewall::{ActionContext, ElementInfo, Firewall, TerminalLine, Verdict};
+use deskmage_core::firewall::{
+    ActionContext, ElementInfo, Firewall, Sending, TerminalLine, Verdict,
+};
 use deskmage_core::shadow::ShadowTools;
 use deskmage_core::snapshot::{AppContext, Role};
 
@@ -27,6 +30,8 @@ pub struct Situation {
     pub terminal_line: Option<String>,
     /// The dialog's default button, by its label.
     pub default_button: Option<String>,
+    /// What the user asked for: whether it says not to send something.
+    pub request: Option<String>,
     pub mode: ExecMode,
     /// A `tool` action's workspace folder (default: the current folder).
     pub workspace: Option<PathBuf>,
@@ -91,6 +96,7 @@ pub fn classify(action_json: &str, s: &Situation) -> Result<Verdict, String> {
         default_button: button.as_ref(),
         access_keys: cfg!(not(target_os = "macos")),
         loses: None,
+        sending: s.request.as_deref().map_or(Sending::Told, sending),
     };
     Ok(Firewall::default().classify(&ctx))
 }

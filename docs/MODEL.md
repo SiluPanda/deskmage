@@ -244,7 +244,13 @@ that one was. We have not timed it on a Mac of our own. Nobody has tried forms i
 - The rule is for requests that Deskmage takes for a form: "fill in", "fill out" or "complete", with a word such as
   form, application, registration, claim or survey, or with the text to fill it in from. In any other request, such as
   "answer the RSVP, but do not submit it", the model decides on every step. "Send", "Post" and "Pay" ask you first in
-  every task, whatever you wrote. "Submit" and "Register" do not.
+  every task, whatever you wrote. "Submit", "Register" and "Book" do unless you told Deskmage to send something, to sign
+  you up or to book.
+- That goes by words as well. A language model that did not know the rule wrote 131 requests in 18 languages that must
+  not send anything, most of them in roundabout words. At the first try, 1 of them would have got past it, and we fixed
+  that. Other buttons that may send something, such as "Apply" or "Share", ask only if Deskmage hears the "do not". It did
+  in 74 of the 131. And it asks too often: of 112 requests that did order to send, post or book something, in just as
+  unusual words, it understood 51. Most of the others were messages and posts, which ask in any case.
 - Where the button to save a form is always in view, as in a bar at the bottom, it may press it before it has seen
   the whole form. In a list of choices that is longer than the window, it now and then ticks a wrong one.
 - It has not been scored on OSWorld. The only public benchmark it was tried on is [SkyBench](#forms-on-the-web).

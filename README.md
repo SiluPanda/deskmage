@@ -149,6 +149,7 @@ You can also [choose another brain](#choose-the-brain).
 Deskmage names each step as it does it, and asks when something is missing.
 
 - **Send, delete, buy:** a card asks you first, and nothing happens until you click Continue.
+- **Submit, register, book:** it asks as well, unless you told it to do that.
 - **Move your mouse,** and Deskmage lets go of it.
 - **Press Esc twice,** and everything stops.
 
@@ -193,7 +194,8 @@ in the instructions to a model:
 - **Every step is sorted before it runs:** Green, Yellow or Red. Buttons that send, delete or
   buy are Red, in 18 languages, and so are those that brush a warning aside ("Run anyway").
   So is pressing Return when it would press such a button, a shell command that changes
-  something, and a step that would take away much of a text.
+  something, and a step that would take away much of a text. "Submit", "Register" and "Book"
+  are Red as well, unless you told Deskmage to do that.
 - **Red waits for you.** An agent cannot approve its own steps: the protocol has no message
   for it, and Deskmage's own clicks on the approval card count for nothing.
 - **Nothing leaves your computer** unless you choose a cloud model. There is no account, no
@@ -286,8 +288,9 @@ If you try one of the untried ones, please
 ## Contributing
 
 Bug reports from real desktops help most, above all on Linux and Windows. If you speak one
-of the 17 languages other than English that the safety rules read, please check its
-[word list](crates/core/src/firewall/lexicon.rs): no native speaker has yet.
+of the 17 languages other than English that the safety rules read, please check its words
+for [buttons](crates/core/src/firewall/lexicon.rs) and for
+["don't send it"](crates/brain/src/unsent/languages.rs): no native speaker has yet.
 [CONTRIBUTING.md](CONTRIBUTING.md) says how to set up, and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
 how we treat each other.
 

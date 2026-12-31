@@ -26,7 +26,7 @@ mod controls;
 pub use controls::are_a_date;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -46,8 +46,8 @@ use crate::events::{EventRouter, UiEvent, UiEventKind};
 use crate::firewall::loss::{self, Loss};
 use crate::firewall::normalize::label_key;
 use crate::firewall::{
-    ActionContext, ElementInfo, Firewall, RiskTier, TerminalLine, Verdict, breaks_with_shift,
-    is_calculator, is_terminal, presses_return,
+    ActionContext, ElementInfo, Firewall, RiskTier, Sending, TerminalLine, Verdict,
+    breaks_with_shift, is_calculator, is_terminal, presses_return,
 };
 use crate::frame::{BusyConfig, FrameDiffConfig, FramePipeline, TileSet};
 use crate::gate::{
@@ -776,6 +776,9 @@ pub struct Engine {
     last_look: AtomicU64,
     /// Observations list the commands of closed menus that fit this request.
     menus_for: Mutex<Option<Arc<str>>>,
+    /// How many of the requests that are carried out say so or so about
+    /// sending something ([`Engine::ask_before_sending`]).
+    sending: Arc<[AtomicUsize; 3]>,
     /// What may have opened the menu on the screen, of any batch.
     opener: Mutex<Option<Opener>>,
     /// Nothing was done since the last observation.
@@ -806,6 +809,18 @@ pub struct MenusListed<'a>(&'a Engine);
 impl Drop for MenusListed<'_> {
     fn drop(&mut self) {
         *self.0.menus_for.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// While it lives, what would send something asks first
+/// ([`Engine::ask_before_sending`]).
+#[must_use]
+#[derive(Debug)]
+pub struct AsksFirst(Arc<[AtomicUsize; 3]>, Sending);
+
+impl Drop for AsksFirst {
+    fn drop(&mut self) {
+        self.0[self.1 as usize].fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -1538,6 +1553,7 @@ impl Engine {
             last_input: AtomicU64::new(0),
             last_look: AtomicU64::new(0),
             menus_for: Mutex::new(None),
+            sending: Arc::default(),
             opener: Mutex::new(None),
             looked: AtomicBool::new(false),
             typed: AtomicBool::new(false),
@@ -1695,6 +1711,22 @@ impl Engine {
     pub fn look_in_menus(&self, request: &str) -> MenusListed<'_> {
         *self.menus_for.lock().unwrap_or_else(|e| e.into_inner()) = Some(request.into());
         MenusListed(self)
+    }
+
+    /// Until the returned guard is dropped, a step that sends a form, signs
+    /// somebody up or books something asks first, whatever planned it: for a
+    /// request that says not to, or does not say to
+    /// ([`ActionContext::sending`](crate::firewall::ActionContext::sending)).
+    pub fn ask_before_sending(&self, says: Sending) -> AsksFirst {
+        self.sending[says as usize].fetch_add(1, Ordering::SeqCst);
+        AsksFirst(self.sending.clone(), says)
+    }
+
+    /// What the requests that are carried out say about it: the strictest.
+    fn sending(&self) -> Sending {
+        let is_any = |s: &Sending| self.sending[*s as usize].load(Ordering::SeqCst) > 0;
+        let strictest = [Sending::ToldNotTo, Sending::NotTold].into_iter();
+        strictest.filter(is_any).max().unwrap_or_default()
     }
 
     /// Until the returned guard is dropped, `pid` is the terminal that
@@ -4912,6 +4944,7 @@ impl Engine {
                 default_button: None,
                 access_keys: false,
                 loses: None,
+                sending: Sending::Told,
             });
             let Action::OpenApp { name: other } = &action else {
                 unreachable!("made above")
@@ -6560,6 +6593,7 @@ impl Engine {
             default_button: b_info.as_ref(),
             access_keys: self.primary.has_access_keys(),
             loses: self.loses(action, line_field, &app),
+            sending: self.sending(),
         });
         // A text that is dropped there is pasted, and a line break in it runs.
         let its_app = |r: &Option<Resolved>| Some(r.as_ref()?.live.as_ref()?.app.clone());
@@ -7936,7 +7970,6 @@ mod page_backend_tests {
     use crate::menus::{Command, Menu, MenuBar, add_commands};
     use crate::platform::{LiveElement, PlatformFuture};
     use crate::snapshot::NativeHandle;
-    use std::sync::atomic::AtomicUsize;
 
     /// A backend that serves fixed parts, answering `NotFound` for apps it
     /// does not have (as a page backend does). With `keys`, it takes key

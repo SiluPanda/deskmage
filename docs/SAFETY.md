@@ -49,6 +49,24 @@ breaks.
   the words of a note, a letter or a list, or a part that the model was not shown. The card
   says how much: "This takes away 212 of the 230 words of this text." That goes for filling in
   the field, and for choosing all of it and typing over it or deleting it.
+- **"Submit", "Register" and "Book" ask first, unless you told Deskmage to do that.**
+  "Answer the RSVP and submit it" needs no question, "answer the RSVP" does. This goes for
+  every step that a model plans, and for what you say aloud, in the same 18 languages. What a
+  letter or a flyer says that you paste into your request does not count. A task you have
+  saved and a command such as "click Submit" do what they say.
+- **"But do not send it" holds for every step.** If your request says not to send something,
+  or not yet, everything that could do so asks first, whoever planned it. Also what needs no
+  question otherwise: "Apply", "Confirm" or "Share". In a web page, that includes Return in a
+  field, which can send the form, and a click on something that can't be read. When you talk
+  to Deskmage, it holds until you say to send it.
+- **These two have limits:**
+  - They go by words, and can get you wrong. [How often](MODEL.md#what-it-cannot-do).
+  - One order counts for the whole request. After "book the flight and answer the survey",
+    the survey is sent without a question, too.
+  - A button called "Continue" or "Next" may send a form as well, and does not ask.
+  - They stop nothing by themselves. Deskmage asks, and your click decides.
+  - They read what you tell Deskmage. An agent connected over MCP sends only steps, so
+    Deskmage never learns what you told that agent.
 - **A warning is for you.** To go on in spite of one asks first: "Run anyway" when Windows
   does not know a program, "Open Anyway" on a Mac, "Keep dangerous file" or "Accept the Risk
   and Continue" in a browser.

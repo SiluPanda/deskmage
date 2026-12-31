@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use deskmage_core::action::{Action, Batch, ExecMode, MAX_BATCH_LEN, MouseButton, Target};
 use deskmage_core::decide::{Choice, DecisionGate, Question, QuestionKind};
-use deskmage_core::firewall::{is_file_manager, is_terminal, names_terminal};
+use deskmage_core::firewall::{Sending, is_file_manager, is_terminal, names_terminal};
 use deskmage_core::keys::Key;
 use deskmage_core::playbook::{
     Args, Drift, Playbook, PlaybookStore, Recorder, Replay, ReplayOutcome, replay, slug_of,
@@ -57,6 +57,7 @@ use crate::planner::{
     prompt, stream_plan,
 };
 use crate::stream::PumpError;
+use crate::unsent::{says_not_to_send, sending};
 use crate::voice::JpegOptions;
 use crate::voice::tools::batch_response;
 
@@ -508,6 +509,12 @@ impl<'a> Task<'a> {
             return TaskOutcome::Stopped { cause };
         }
         let _listed = self.engine.look_in_menus(request);
+        // Whoever plans it: a saved task, a rule, or a model.
+        let ask = |of: &str| {
+            let ask = || self.engine.ask_before_sending(Sending::ToldNotTo);
+            says_not_to_send(of).then(ask)
+        };
+        let mut _asks = ask(request);
         let mut screen = self.engine.observe().await.ok();
         let mut heal = None;
         let mut args = Args::new();
@@ -521,6 +528,8 @@ impl<'a> Task<'a> {
                 skipped: None,
                 replay: None,
             };
+            // What it was saved from may say so, too.
+            _asks = _asks.or_else(|| ask(&found.playbook.goal));
             args = found.args.clone();
             let mut missing = Vec::new();
             for m in &found.missing {
@@ -613,6 +622,9 @@ impl<'a> Task<'a> {
                 },
             };
         };
+        // The others do what somebody told them, step by step. A planner may
+        // think that it has to send something.
+        let _asks_too = self.engine.ask_before_sending(sending(request));
         self.plan(planner, request, screen, heal, args, report)
             .await
     }

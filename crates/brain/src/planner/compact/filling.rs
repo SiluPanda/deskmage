@@ -261,6 +261,11 @@ impl Wish {
     }
 }
 
+/// Does `request` say to send a form? `None`: it is about something else.
+pub(crate) fn says_to_send(request: &str) -> Option<bool> {
+    Some(Wish::read(request)?.end.sends())
+}
+
 /// Whether nothing was done yet that worked. A page that was still loading at
 /// the first look is seen at the next.
 fn is_untouched(did: &[Did]) -> bool {

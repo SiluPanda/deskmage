@@ -23,6 +23,8 @@ echo '[{"op":"press","target":{"label":"New Note"}}]' \
   | deskmage run --sim          # run a batch on the simulated desktop
 deskmage firewall '{"op":"key","combo":"Return"}' \
   --app com.apple.Terminal --terminal-line 'rm -rf ~'   # → RED
+deskmage firewall '{"op":"press","target":{"label":"Submit"}}' --label Submit --role AXButton \
+  --request "answer the RSVP"                           # → RED, and YELLOW with "and submit it"
 deskmage daemon                 # drive this desktop (macOS: ⌃⌥Space, command bar)
 deskmage daemon --sim --socket /path/to/private-dir/d.sock
 ```

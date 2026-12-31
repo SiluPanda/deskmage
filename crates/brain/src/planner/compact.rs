@@ -69,6 +69,7 @@ mod plain;
 mod stretches;
 mod swap;
 mod text;
+pub(crate) use filling::says_to_send as says_to_send_form;
 use filling::{Filling, Next, Question};
 use form::Field;
 use month::{Instead, Paging};

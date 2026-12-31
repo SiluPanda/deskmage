@@ -400,6 +400,21 @@ pub struct ActionContext<'a> {
     pub access_keys: bool,
     /// What the step takes away of the text that it goes into, if much.
     pub loses: Option<loss::Loss>,
+    /// What the request says about sending something. Unless it says to, what
+    /// sends a form, signs somebody up or books something asks first.
+    pub sending: Sending,
+}
+
+/// What a request says about sending something.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Sending {
+    /// It says to. Or there is no request: another program gave the steps.
+    #[default]
+    Told,
+    /// It does not say to, as far as one can tell.
+    NotTold,
+    /// It says not to, or not yet.
+    ToldNotTo,
 }
 
 /// Does this step press Return, by itself or in the text that it types?
@@ -525,6 +540,12 @@ pub struct AppCategories {
     /// called them ([`OWN_WORDS_APPS`]).
     pub own_words: bool,
     pub calculator: bool,
+    /// It shows a page.
+    pub page: bool,
+    /// "Reply" opens a draft here. On any other page it can post one.
+    pub mail: bool,
+    /// Of the request, not of the app ([`ActionContext::sending`]).
+    pub sending: Sending,
 }
 
 pub const MESSAGING_APPS: &[&str] = &[
@@ -613,6 +634,17 @@ pub const MESSAGING_HOSTS: &[&str] = &[
     "bsky.app",
     "www.instagram.com",
     "mastodon.social",
+    "app.superhuman.com",
+    "app.hey.com",
+];
+/// Those of them that are for mail.
+const MAIL_HOSTS: &[&str] = &[
+    "mail.google.com",
+    "outlook.live.com",
+    "outlook.office.com",
+    "outlook.office365.com",
+    "mail.yahoo.com",
+    "mail.proton.me",
     "app.superhuman.com",
     "app.hey.com",
 ];
@@ -949,6 +981,23 @@ pub fn names_terminal(name: &str) -> bool {
         || TERMINAL_APPS.iter().any(|t| t.eq_ignore_ascii_case(name))
 }
 
+/// Browsers on Windows. The system does not tell there what page they show, so
+/// it goes by the browser that it is one.
+const BROWSER_APPS: &[&str] = &[
+    "arc.exe",
+    "brave.exe",
+    "chrome.exe",
+    "chromium.exe",
+    "firefox.exe",
+    "iexplore.exe",
+    "librewolf.exe",
+    "msedge.exe",
+    "opera.exe",
+    "vivaldi.exe",
+    "waterfox.exe",
+    "zen.exe",
+];
+
 /// Is this a calculator? Its keys are what they say, whatever else is there.
 pub fn is_calculator(app: &AppContext) -> bool {
     bundle_in(app, CALCULATOR_APPS)
@@ -1087,11 +1136,15 @@ impl AppCategories {
             file_manager: is_file_manager(app),
             own_words: bundle_in(app, OWN_WORDS_APPS) || is_file_manager(app),
             calculator: is_calculator(app),
+            page: app.url.is_some() || bundle_in(app, BROWSER_APPS),
+            mail: false,
+            sending: Sending::Told,
         };
         if let Some((host, path)) = app.url.as_deref().and_then(url_parts) {
             if MESSAGING_HOSTS.iter().any(|h| host_is(&host, h)) {
                 c.messaging = true;
             }
+            c.mail = MAIL_HOSTS.iter().any(|h| host_is(&host, h));
             if FINANCE_HOST_WORDS.iter().any(|w| host.contains(w))
                 || FINANCE_PATH_WORDS.iter().any(|w| path.contains(w))
             {
@@ -1243,6 +1296,273 @@ const SUBMIT_WORDS: &[&str] = &[
     "finish", "yes", "accept",
 ];
 
+/// The rule that fires where the request says not to send something.
+const ASKED_NOT_TO_SEND: &str = "asked_not_to_send";
+/// And the one where it does not say to.
+const NOT_ASKED_TO_SEND: &str = "not_asked_to_send";
+/// On what sends a form, signs somebody up or books something. Not "next" or
+/// "continue": a form of several pages has one on each.
+const COMMIT_WORDS: &[&str] = &[
+    "submit",
+    "register",
+    "sign up",
+    "signup",
+    "sign me up",
+    "rsvp",
+    "enroll",
+    "enrol",
+    "reserve",
+    "vote",
+    "attend",
+    "participate",
+    "take part",
+    "count me in",
+    "i m in",
+    "i m going",
+    "i m interested",
+    "save my seat",
+    "save my spot",
+    "get tickets",
+    "enter now",
+    "pledge",
+    "accept invitation",
+    "accept invite",
+    "subscribe",
+    "turn in",
+    "hand in",
+    "merge",
+    "push origin",
+    "deploy",
+    "go live",
+    "create account",
+    "create an account",
+    "create my account",
+    "create your account",
+    "create pull request",
+    "create issue",
+    "book a",
+    "book an",
+    "book it",
+    "book me",
+    "book my",
+    "book now",
+    "book online",
+    "book the",
+    "book this",
+    "book your",
+    "book appointment",
+    "book room",
+    "book table",
+    "book ticket",
+    "book tickets",
+    "request a",
+    "request an",
+    "request access",
+    "request appointment",
+    "request booking",
+    "request demo",
+    "request info",
+    "request information",
+    "request invite",
+    "request now",
+    "request quote",
+    "request to",
+    "schedule a",
+    "schedule an",
+    "schedule appointment",
+    "schedule call",
+    "schedule event",
+    "schedule interview",
+    "schedule meeting",
+    "schedule my",
+    "schedule now",
+    "schedule post",
+    "sign and",
+    "and sign",
+    "sign document",
+    "sign now",
+    "sign petition",
+    "sign the petition",
+    "sign this petition",
+    "e sign",
+    "esign",
+    "file a",
+    "file claim",
+    "file my",
+    "file now",
+    "e file",
+    "efile",
+    "apply for",
+    "apply here",
+    "apply now",
+    "apply online",
+    "apply to",
+    "join now",
+    "join the waiting list",
+    "join the waitlist",
+    "join waiting list",
+    "join waitlist",
+    "confirm appointment",
+    "confirm booking",
+    "confirm order",
+    "confirm registration",
+    "confirm reservation",
+    "complete booking",
+    "complete order",
+    "complete registration",
+    "complete reservation",
+    "finish booking",
+    "finish order",
+    "finish registration",
+    "finish reservation",
+    "complete application",
+];
+/// The same, if a button says no more than that: "Book", but not "Address
+/// book".
+const COMMIT_ALONE_WORDS: &[&str] = &["book", "order"];
+/// These may be about less: the filters of a list, a date that was chosen. They
+/// count only where the request says not to send something, like all below.
+const SETTLE_WORDS: &[&str] = &[
+    "apply",
+    "confirm",
+    "finish",
+    "complete",
+    "finalize",
+    "finalise",
+    "join",
+    "share",
+    "invite",
+    "approve",
+    "lodge",
+    "transmit",
+    "dispatch",
+    "check in",
+    "commit",
+    "notify me",
+];
+const SETTLE_ALONE_WORDS: &[&str] = &[
+    "request", "schedule", "sign", "going", "push", "create", "upload",
+];
+/// The same on a page. "Done" is the last button of a survey there, but only
+/// closes a window elsewhere.
+const PAGE_COMMITS_WORDS: &[&str] = &["done"];
+/// The same on a page that is not for mail.
+const REPLY_WORDS: &[&str] = &["reply", "comment", "respond", "answer"];
+/// The same where there is no page, but a calendar, say. A page asks about its
+/// cookies in these words.
+const ANSWER_WORDS: &[&str] = &["accept", "decline", "maybe", "tentative"];
+/// A label with one of these does not: "Save and finish later", "Don't submit",
+/// "Apply filters".
+const COMMITS_NOTHING_WORDS: &[&str] = &[
+    "later",
+    "cancel",
+    "don t",
+    "dont",
+    "do not",
+    "apply changes",
+    "apply code",
+    "apply coupon",
+    "apply discount",
+    "apply filter",
+    "apply filters",
+    "apply format",
+    "apply formatting",
+    "apply promo code",
+    "apply settings",
+    "apply style",
+    "apply template",
+    "apply theme",
+    "apply to all",
+    "merge cells",
+];
+/// Of a link or a text that says more than this, one word does not tell what a
+/// click there does: "How to register for the spring meeting".
+const MAX_COMMIT_WORDS: usize = 5;
+
+/// Does this entry of a list send a form? Most are only an answer in one: "I'm
+/// going", "Join by phone". Or they are what a message is about.
+fn choice_sends(label: &str) -> bool {
+    any_phrase(label, &["submit"])
+}
+
+impl Sending {
+    /// The same, for an entry of a list that is chosen.
+    pub(crate) fn of_choice(self, label: &str) -> Self {
+        if choice_sends(label) {
+            self
+        } else {
+            Self::Told
+        }
+    }
+}
+
+/// Does a click on what has this label, and the role `of`, send something, sign
+/// somebody up, or book? A field or a list may be called "Confirm e-mail", and a
+/// check box "Sign me up for the news": those only fill in the form. If the
+/// request says nothing of it, only what surely does counts, and not a link:
+/// that opens the form.
+fn commits(label: &str, of: Option<&Role>, cats: &AppCategories) -> bool {
+    let all = cats.sending == Sending::ToldNotTo;
+    let can = of.is_none_or(|r| match r {
+        Role::Button | Role::MenuItem | Role::MenuButton => true,
+        Role::Row | Role::Cell => choice_sends(label),
+        Role::CheckBox | Role::RadioButton | Role::PopUpButton | Role::Tab | Role::Slider => false,
+        Role::Link => all && label.split_whitespace().count() <= MAX_COMMIT_WORDS,
+        r => !r.is_text_input() && label.split_whitespace().count() <= MAX_COMMIT_WORDS,
+    });
+    let alone = |f: &String| {
+        let is_in = |words: &[&str]| words.contains(&f.as_str());
+        is_in(COMMIT_ALONE_WORDS)
+            || all
+                && (is_in(SETTLE_ALONE_WORDS)
+                    || cats.page && is_in(PAGE_COMMITS_WORDS)
+                    || cats.page && !cats.mail && is_in(REPLY_WORDS)
+                    || !cats.page && is_in(ANSWER_WORDS))
+    };
+    let is_button = of.is_none_or(|r| *r == Role::Button);
+    let says = any_phrase(label, SEND_WORDS)
+        || any_phrase(label, COMMIT_WORDS)
+        || all && any_phrase(label, SETTLE_WORDS)
+        || lexicon::SEND_LABELS.matches(label)
+        || lexicon::COMMIT_LABELS.matches(label)
+        || all && lexicon::SETTLE_LABELS.matches(label)
+        || is_button
+            && (label_forms(label).iter().any(alone)
+                || lexicon::SEND_ALONE_LABELS.is(label)
+                || lexicon::COMMIT_ALONE_LABELS.is(label)
+                || all && lexicon::SETTLE_ALONE_LABELS.is(label));
+    can && says && !any_phrase(label, COMMITS_NOTHING_WORDS)
+}
+
+/// Is it a button that tells nothing of what it does, or shows one of these? It
+/// may be the paper plane that sends all. "+" and "×" say enough.
+fn is_nameless_button(t: &ElementInfo) -> bool {
+    let is_button = match &t.role {
+        Role::Button | Role::MenuButton | Role::Link | Role::Image | Role::Group => true,
+        r => matches!(r, Role::Other(_)),
+    };
+    let tells_nothing = |c: char| match c {
+        '➤' | '✈' | '✉' | '📤' | '📨' | '📩' => true,
+        // A font of icons.
+        c => ('\u{e000}'..='\u{f8ff}').contains(&c),
+    };
+    let is_empty = |l: &&str| normalize::label_key(l).chars().all(tells_nothing);
+    is_button && t.labels().iter().all(is_empty)
+}
+
+/// Could Return send a form here, where the request says not to? In a page it
+/// does from any field of one line, whatever the button is called. In a text of
+/// several lines, only `with` Ctrl or Command.
+fn sends_with_return(cats: &AppCategories, field: Option<&ElementInfo>, with: bool) -> bool {
+    let sends = |f: &ElementInfo| match f.role {
+        Role::SearchField => false,
+        Role::TextArea => with,
+        // The browser's own field for addresses is called that, too.
+        _ => f.role.is_text_input() && !lexicon::SEARCH_LABELS.matches(&f.label),
+    };
+    cats.sending == Sending::ToldNotTo && cats.page && field.is_none_or(sends)
+}
+
 /// User policy. It can only **add** Red rules; there is deliberately no way
 /// to lower a built-in tier.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1282,6 +1602,7 @@ impl Firewall {
         let mut cats = AppCategories::of(ctx.app, &self.policy);
         let field = ctx.target.or(ctx.focused);
         cats.terminal |= field.is_some_and(|f| is_terminal_field(&f.role, &f.label));
+        cats.sending = ctx.sending;
         let mut v = Verdict::default();
         match ctx.action {
             Action::Observe {} | Action::WaitFor { .. } | Action::Expect { .. } => {
@@ -1315,6 +1636,10 @@ impl Firewall {
                         self.red_label(l, &cats, Some(button), &mut v);
                     }
                     let entry = ElementInfo::new(Role::MenuItem, value.as_str());
+                    let cats = AppCategories {
+                        sending: cats.sending.of_choice(value),
+                        ..cats
+                    };
                     self.red_label(value, &cats, Some(&entry), &mut v);
                 }
                 self.typing(ctx, &cats, value, &mut v)
@@ -1390,6 +1715,17 @@ impl Firewall {
             && label.split_whitespace().count() == 1;
         let button = of.is_none_or(|t| matches!(t.role, Role::Button | Role::MenuItem));
         let a_list = lexicon::names_a_list(label);
+        let why = match cats.sending {
+            Sending::Told => None,
+            Sending::NotTold => Some(NOT_ASKED_TO_SEND),
+            Sending::ToldNotTo => Some(ASKED_NOT_TO_SEND),
+        };
+        if let Some(why) = why
+            && !a_list
+            && commits(label, of.map(|t| &t.role), cats)
+        {
+            v.add(RiskTier::Red, why, format!("{label:?}"));
+        }
         if any_phrase(label, SEND_WORDS)
             || !a_list && lexicon::SEND_LABELS.matches(label)
             || button && lexicon::SEND_ALONE_LABELS.is(label)
@@ -1462,7 +1798,11 @@ impl Firewall {
         let is_told = |t: &&ElementInfo| !t.is_unidentified() && t.role != Role::Window;
         let Some(t) = target.filter(is_told) else {
             // A coordinate click whose element could not be identified.
-            if cats.messaging || cats.finance || cats.terminal {
+            let may_send = cats.sending == Sending::ToldNotTo && cats.page;
+            if may_send {
+                v.add(RiskTier::Red, ASKED_NOT_TO_SEND, "no element at point");
+            }
+            if cats.messaging || cats.finance || cats.terminal || may_send {
                 v.add(
                     RiskTier::Red,
                     "unverified_click",
@@ -1479,6 +1819,11 @@ impl Firewall {
         };
         for l in t.labels() {
             self.red_label(l, cats, Some(t), v);
+        }
+        let told_not_to = cats.sending == Sending::ToldNotTo;
+        if told_not_to && (cats.page || cats.messaging) && is_nameless_button(t) {
+            v.add(RiskTier::Red, ASKED_NOT_TO_SEND, "a button without a name");
+            v.add(RiskTier::Red, "unverified_click", "a button without a name");
         }
         if t.role.is_text_input() {
             v.add(
@@ -1630,6 +1975,10 @@ impl Firewall {
             if returns && cats.finance {
                 v.add(RiskTier::Red, "financial", "submit on a payment page");
             }
+            if returns && sends_with_return(cats, field, false) {
+                v.add(RiskTier::Red, ASKED_NOT_TO_SEND, "Return in a page");
+                v.add(RiskTier::Red, "may_send_a_form", "a line break in the text");
+            }
         }
         v.add(
             RiskTier::Yellow,
@@ -1728,6 +2077,14 @@ impl Firewall {
                 }
                 if cats.finance {
                     v.add(RiskTier::Red, "financial", "submit on a payment page");
+                }
+                if sends_with_return(cats, focused, !m.is_empty()) {
+                    v.add(
+                        RiskTier::Red,
+                        ASKED_NOT_TO_SEND,
+                        format!("{combo} in a page"),
+                    );
+                    v.add(RiskTier::Red, "may_send_a_form", combo.to_string());
                 }
                 v.add(RiskTier::Yellow, "key", combo.to_string());
             }

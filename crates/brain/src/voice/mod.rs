@@ -40,9 +40,9 @@ use std::time::Duration;
 use deskmage_core::action::{Action, Batch, ExecMode};
 use deskmage_core::audio::{ItemPush, Playback, PlaybackWriter, playback};
 use deskmage_core::endpoint::{Pause, Vad, WordTiming, looks_incomplete};
-use deskmage_core::firewall::{is_token_sep, redact_secrets};
+use deskmage_core::firewall::{Sending, is_token_sep, redact_secrets};
 use deskmage_core::platform::{AudioConfig, AudioStream, PlatformAudio, PlatformError};
-use deskmage_core::runner::{BatchCancel, BatchResult, BatchStatus, Engine};
+use deskmage_core::runner::{AsksFirst, BatchCancel, BatchResult, BatchStatus, Engine};
 use deskmage_core::snapshot::Snapshot;
 use deskmage_core::sovereignty::AbortCause;
 use serde::Serialize;
@@ -57,6 +57,7 @@ use crate::live::{
 };
 use crate::planner::compact::OS;
 use crate::planner::prompt::live_instructions;
+use crate::unsent::{says_to_send, sending};
 
 pub use mic::Hush;
 use mic::{Mic, SharedPause, Signal};
@@ -373,6 +374,11 @@ impl VoiceSession {
             signals: sig_tx,
         };
         let engine = parts.engine.clone();
+        let last = LastWord {
+            says: Sending::NotTold,
+            has_acted: false,
+        };
+        let asks = engine.ask_before_sending(last.says);
         let session = Session {
             engine: parts.engine,
             audio: parts.audio,
@@ -401,6 +407,8 @@ impl VoiceSession {
             jobs: HashMap::new(),
             calls: HashMap::new(),
             work,
+            last,
+            asks,
         };
         let mut worker = worker;
         let task = tokio::spawn(async move {
@@ -863,6 +871,36 @@ struct Session {
     /// Model call ids → their jobs.
     calls: HashMap<String, u64>,
     work: mpsc::UnboundedSender<Work>,
+    last: LastWord,
+    asks: AsksFirst,
+}
+
+/// The user's last word on sending something.
+struct LastWord {
+    says: Sending,
+    /// Something was done since.
+    has_acted: bool,
+}
+
+impl LastWord {
+    /// Whether it changes with what the user says now, which may not be all of
+    /// it if it is not `settled`. A "don't" holds until a plain order. An order
+    /// holds until something was done and the user goes on: that may be about
+    /// something else.
+    fn hear(&mut self, said: &str, settled: bool) -> bool {
+        let says = sending(said);
+        let is_plain = || self.says < Sending::ToldNotTo || says_to_send(said);
+        let counts = match says {
+            Sending::Told => settled && is_plain(),
+            Sending::NotTold => settled && self.says == Sending::Told && self.has_acted,
+            Sending::ToldNotTo => true,
+        };
+        if !counts {
+            return false;
+        }
+        self.has_acted = false;
+        says != std::mem::replace(&mut self.says, says)
+    }
 }
 
 impl Session {
@@ -880,6 +918,7 @@ impl Session {
                 Some(s) = signals.recv() => self.on_signal(s).await,
                 c = cmds.recv() => match c {
                     Some(Cmd::Text(t)) => {
+                        self.heed(&t, true);
                         let _ = self.tx.send(ClientMsg::Text(t)).await;
                     }
                     Some(Cmd::Close) | None => break "closed".to_string(),
@@ -944,6 +983,13 @@ impl Session {
                 self.cut_reply(flush.dropped).await;
                 self.emit(VoiceEvent::Hushed);
             }
+        }
+    }
+
+    /// Nothing is sent without asking unless the user says to.
+    fn heed(&mut self, said: &str, settled: bool) {
+        if self.last.hear(said, settled) {
+            self.asks = self.engine.ask_before_sending(self.last.says);
         }
     }
 
@@ -1129,6 +1175,7 @@ impl Session {
                     text: redact_secrets(&said).0,
                     settled: self.utter.guess.trim().is_empty(),
                 });
+                self.heed(&said, self.utter.guess.trim().is_empty());
                 self.maybe_instant().await;
             }
             LiveEvent::ToolCall(call) => self.on_call(call).await,
@@ -1297,6 +1344,7 @@ impl Session {
         let Some(job) = self.jobs.remove(&d.job) else {
             return;
         };
+        self.last.has_acted |= d.result.as_ref().is_some_and(BatchResult::is_completed);
         let attachments =
             |shot: Option<Vec<u8>>, screen: Option<&Arc<Snapshot>>| -> Vec<Attachment> {
                 shot.map(|j| {

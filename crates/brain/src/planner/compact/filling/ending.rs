@@ -135,6 +135,13 @@ impl End {
         self.buttons.iter().find_map(|b| b.find(elements, fields))
     }
 
+    /// Whether it says to press what sends the form: not "Next".
+    pub fn sends(&self) -> bool {
+        const GOES_ON: &str = "next continue back previous";
+        let goes_on = |b: &Button| b.name.split(' ').any(|w| is_in(w, GOES_ON));
+        self.buttons.iter().any(|b| !b.saves() && !goes_on(b))
+    }
+
     /// Whether it says to save the form, and to press nothing else.
     pub fn only_saves(&self) -> bool {
         !self.buttons.is_empty() && self.buttons.iter().all(Button::saves)

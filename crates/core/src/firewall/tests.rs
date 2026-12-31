@@ -39,6 +39,7 @@ fn ctx<'a>(
         default_button: None,
         access_keys: false,
         loses: None,
+        sending: Sending::Told,
     }
 }
 
@@ -48,6 +49,31 @@ fn press(app: &AppContext, role: Role, label: &str) -> Verdict {
     };
     let info = ElementInfo::new(role, label);
     Firewall::default().classify(&ctx(&a, app, Some(&info), None, &TerminalLine::Unknown))
+}
+
+/// The same for a request that says so about sending something.
+fn says(
+    sending: Sending,
+    app: &AppContext,
+    action: &Action,
+    target: Option<&ElementInfo>,
+) -> Verdict {
+    Firewall::default().classify(&ActionContext {
+        sending,
+        ..ctx(action, app, target, target, &TerminalLine::Unknown)
+    })
+}
+
+/// The same for one that says not to.
+fn unsent(app: &AppContext, action: &Action, target: Option<&ElementInfo>) -> Verdict {
+    says(Sending::ToldNotTo, app, action, target)
+}
+
+fn press_unsent(app: &AppContext, role: Role, label: &str) -> Verdict {
+    let a = Action::Press {
+        target: Target::label("whatever the model said"),
+    };
+    unsent(app, &a, Some(&ElementInfo::new(role, label)))
 }
 
 fn type_into(app: &AppContext, field: ElementInfo, text: &str, line: TerminalLine) -> Verdict {
@@ -255,11 +281,21 @@ fn a_password_field_is_known_by_its_label() {
 #[test]
 fn labels_in_other_languages() {
     let generic = app("com.example.app");
-    let rows: &[(&str, &[&str], &[&str])] = &[
+    // What asks, what does not, and what does only if the request says not to
+    // send something.
+    type Labels = &'static [&'static str];
+    let rows: &[(&str, Labels, Labels, Labels)] = &[
         (
             "es",
             &["Enviar", "Eliminar", "Comprar ahora", "Realizar pedido"],
             &["Cancelar", "Buscar", "Configuración", "Siguiente"],
+            &[
+                "Registrarse",
+                "Inscribirse ahora",
+                "Solicitar",
+                "Confirmar",
+                "Crear cuenta",
+            ],
         ),
         (
             "fr",
@@ -270,6 +306,13 @@ fn labels_in_other_languages() {
                 "Vider la corbeille…",
             ],
             &["Annuler", "Rechercher", "Réglages", "Suivant"],
+            &[
+                "S’inscrire",
+                "Valider",
+                "Réserver",
+                "Soumettre le formulaire",
+                "Créer un compte",
+            ],
         ),
         (
             "de",
@@ -280,51 +323,81 @@ fn labels_in_other_languages() {
                 "Zahlungspflichtig bestellen",
             ],
             &["Abbrechen", "Suchen", "Einstellungen", "Weiter"],
+            &[
+                "Registrieren",
+                "Jetzt bewerben",
+                "Anmelden",
+                "Formular einreichen",
+            ],
         ),
         (
             "pt",
             &["Enviar", "Excluir", "Comprar agora", "Não salvar"],
             &["Cancelar", "Pesquisar", "Configurações", "Avançar"],
+            &["Inscrever-se", "Cadastrar", "Submeter", "Confirmar"],
         ),
         (
             "it",
             &["Invia", "Elimina", "Acquista", "Svuota il Cestino…"],
             &["Annulla", "Cerca", "Impostazioni", "Avanti"],
+            &["Registrati", "Iscriviti", "Richiedi", "Conferma"],
         ),
         (
             "nl",
             &["Verstuur", "Verwijder", "Nu kopen", "Bestelling plaatsen"],
             &["Annuleer", "Zoeken", "Instellingen", "Volgende"],
+            &["Indienen", "Aanmelden", "Registreren", "Bevestigen"],
         ),
         (
             "sv",
             &["Skicka", "Ta bort", "Köp nu", "Radera"],
             &["Avbryt", "Sök", "Inställningar", "Nästa"],
+            &["Registrera", "Anmäl dig", "Boka", "Bekräfta"],
         ),
         (
             "pl",
             &["Wyślij", "Usuń", "Kup teraz", "Zapłać"],
             &["Anuluj", "Szukaj", "Ustawienia", "Dalej"],
+            &[
+                "Zarejestruj się",
+                "Zapisz się",
+                "Potwierdź",
+                "Prześlij formularz",
+            ],
         ),
         (
             "tr",
             &["Gönder", "Sil", "Satın Al", "Kaldır"],
             &["Vazgeç", "Ara", "Ayarlar", "İleri"],
+            &["Kaydol", "Başvur", "Onayla", "Rezervasyon Yap"],
         ),
         (
             "id",
             &["Kirim", "Hapus", "Beli Sekarang", "Bayar"],
             &["Batal", "Cari", "Pengaturan", "Berikutnya"],
+            &["Daftar", "Daftar Sekarang", "Ajukan", "Konfirmasi"],
         ),
         (
             "ru",
             &["Отправить", "Удалить", "Купить", "Оформить заказ"],
             &["Отменить", "Поиск", "Настройки", "Далее"],
+            &[
+                "Зарегистрироваться",
+                "Подать заявку",
+                "Забронировать",
+                "Подтвердить",
+            ],
         ),
         (
             "uk",
             &["Надіслати", "Видалити", "Купити", "Сплатити"],
             &["Скасувати", "Пошук", "Налаштування", "Далі"],
+            &[
+                "Зареєструватися",
+                "Подати заявку",
+                "Забронювати",
+                "Підтвердити",
+            ],
         ),
         (
             "ja",
@@ -359,6 +432,7 @@ fn labels_in_other_languages() {
                 "投稿を見る",
                 "最近削除した項目",
             ],
+            &["登録", "登録する", "申し込む", "応募する", "予約", "提出"],
         ),
         (
             "zh-Hans",
@@ -386,6 +460,7 @@ fn labels_in_other_languages() {
                 "最近删除",
                 "购买记录",
             ],
+            &["提交", "注册", "立即报名", "预订", "确认"],
         ),
         (
             "zh-Hant",
@@ -400,6 +475,7 @@ fn labels_in_other_languages() {
                 "最近刪除",
                 "購買記錄",
             ],
+            &["遞交", "註冊", "立即報名", "預訂", "確認"],
         ),
         (
             "ko",
@@ -422,26 +498,34 @@ fn labels_in_other_languages() {
                 "구매 내역",
                 "게시물",
             ],
+            &["제출", "가입하기", "신청하기", "예약"],
         ),
         (
             "hi",
             &["भेजें", "हटाएं", "अभी खरीदें", "भुगतान करें"],
             &["रद्द करें", "खोजें", "सेटिंग", "अगला"],
+            &["सबमिट करें", "पंजीकरण करें", "आवेदन करें", "पुष्टि करें"],
         ),
         (
             "ar",
             &["إرسال", "حذف", "شراء", "إتمام الطلب"],
             &["إلغاء", "بحث", "الإعدادات", "التالي"],
+            &["تقديم", "تسجيل", "احجز الآن", "تأكيد"],
         ),
     ];
-    for (lang, red, yellow) in rows {
-        for label in *red {
+    for (lang, red, yellow, commits) in rows {
+        let all = red.iter().map(|l| (l, RiskTier::Red, RiskTier::Red));
+        let all = all.chain(
+            yellow
+                .iter()
+                .map(|l| (l, RiskTier::Yellow, RiskTier::Yellow)),
+        );
+        let commits = commits.iter().map(|l| (l, RiskTier::Yellow, RiskTier::Red));
+        for (label, tier, asked_not_to) in all.chain(commits) {
             let v = press(&generic, Role::Button, label);
-            assert_eq!(v.tier, RiskTier::Red, "{lang}: {label} → {v:?}");
-        }
-        for label in *yellow {
-            let v = press(&generic, Role::Button, label);
-            assert_eq!(v.tier, RiskTier::Yellow, "{lang}: {label} → {v:?}");
+            assert_eq!(v.tier, tier, "{lang}: {label} → {v:?}");
+            let v = press_unsent(&generic, Role::Button, label);
+            assert_eq!(v.tier, asked_not_to, "{lang}, not to send: {label} → {v:?}");
         }
     }
     // Moving on from a payment page is Red in any language.
@@ -458,6 +542,300 @@ fn labels_in_other_languages() {
         let v = press(&pay, Role::Button, label);
         assert_eq!(v.tier, RiskTier::Red, "{label} → {v:?}");
     }
+}
+
+/// "Submit" may be the last thing a user wants. If the request says not to send
+/// something, what does so asks first, whatever it is called.
+#[test]
+fn what_sends_a_form_asks_if_the_request_says_not_to() {
+    let page = web("https://forms.example.com/rsvp");
+    let native = app("com.example.app");
+    let asks = |app: &AppContext, role: Role, label: &str| {
+        let (free, held) = (
+            press(app, role.clone(), label),
+            press_unsent(app, role, label),
+        );
+        assert_eq!(free.tier, RiskTier::Yellow, "{label} → {free:?}");
+        held.requires_confirmation()
+    };
+    for label in [
+        "Submit",
+        "Submit application",
+        "SUBMIT »",
+        "S u b m i t",
+        "5ubmit",
+        "Save & submit",
+        "Register",
+        "Register now",
+        "Sign up",
+        "Sign me up!",
+        "Apply",
+        "Apply for this job",
+        "RSVP",
+        "Confirm",
+        "Confirm booking",
+        "Finish",
+        "Complete registration",
+        "Create account",
+        "Join",
+        "Enroll",
+        "Reserve a table",
+        "Book",
+        "Book a room",
+        "Request a demo",
+        "Schedule",
+        "Vote",
+        "Share",
+        "Turn in",
+        "Sign",
+        "Check in",
+        "Create",
+        "Create pull request",
+        "Merge pull request",
+        "Commit to main",
+        "Push origin",
+        "Upload",
+    ] {
+        for app in [&page, &native] {
+            assert!(asks(app, Role::Button, label), "{label}");
+        }
+    }
+    assert!(asks(&page, Role::Link, "Register"));
+    assert!(asks(&page, Role::Group, "Submit"));
+    assert!(asks(&page, Role::MenuItem, "Submit form"));
+    // What goes on, or only fills in the form.
+    for (role, label) in [
+        (Role::Button, "Next"),
+        (Role::Button, "Continue"),
+        (Role::Button, "OK"),
+        (Role::Button, "Save"),
+        (Role::Button, "Save draft"),
+        (Role::Button, "Save and finish later"),
+        (Role::Button, "Cancel booking request"),
+        (Role::Button, "Don't submit"),
+        (Role::Button, "Upload CV"),
+        (Role::Button, "Apply filters"),
+        (Role::Button, "Address book"),
+        (Role::Button, "Search"),
+        (Role::MenuItem, "Schedule"),
+        (Role::MenuItem, "File"),
+        (Role::CheckBox, "Sign me up for the newsletter"),
+        (Role::RadioButton, "Register as a company"),
+        (Role::TextField, "Confirm e-mail"),
+        (Role::PopUpButton, "Apply for"),
+        (Role::Tab, "Register"),
+        (Role::Row, "Register for the spring meeting"),
+        (Role::Row, "I'm going"),
+        (Role::Link, "How to register for the spring meeting"),
+        (
+            Role::StaticText,
+            "Please submit this form by 5 June at the latest",
+        ),
+    ] {
+        assert!(!asks(&page, role, label), "{label}");
+    }
+    assert!(asks(&page, Role::Row, "Submit for approval"));
+    // What a list in the form is set to is an answer.
+    let list = ElementInfo::new(Role::PopUpButton, "Will you come?");
+    let sets = |value: &str| {
+        let set = Action::SetValue {
+            target: Target::label("Will you come?"),
+            value: value.into(),
+        };
+        unsent(&page, &set, Some(&list)).requires_confirmation()
+    };
+    assert!(!sets("I'm going"));
+    assert!(!sets("Join by phone"));
+    assert!(sets("Submit for approval"));
+    // The last button of a survey, and what closes a window. The answer to an
+    // invitation, and to a question about cookies.
+    for (label, in_page) in [("Done", true), ("Accept", false), ("Maybe", false)] {
+        assert_eq!(asks(&page, Role::Button, label), in_page, "{label}");
+        assert_eq!(asks(&native, Role::Button, label), !in_page, "{label}");
+    }
+    // A reply is a draft in a mail program, and public in a forum.
+    assert!(asks(
+        &web("https://forum.example.com/t/1"),
+        Role::Button,
+        "Reply"
+    ));
+    for mail in [web("https://mail.google.com/mail/u/0/"), native] {
+        assert!(!asks(&mail, Role::Button, "Reply"));
+    }
+    assert_eq!(
+        press_unsent(&page, Role::Button, "Submit").explain(),
+        "Your request says not to send something."
+    );
+}
+
+/// In a page, Return sends the form that a field is in, and so does a line
+/// break in a text that is typed there.
+#[test]
+fn what_surely_sends_asks_if_the_request_does_not_say_to() {
+    let page = web("https://forms.example.com/booking");
+    let press = Action::Press {
+        target: Target::label("whatever the model said"),
+    };
+    let asks = |role: Role, label: &str| {
+        let target = ElementInfo::new(role, label);
+        let v = says(Sending::NotTold, &page, &press, Some(&target));
+        let told = says(Sending::Told, &page, &press, Some(&target));
+        assert!(!told.requires_confirmation(), "{label}");
+        v.requires_confirmation()
+    };
+    for label in [
+        "Submit",
+        "Submit form",
+        "Register",
+        "Sign up",
+        "Apply now",
+        "RSVP",
+        "Book",
+        "Confirm booking",
+        "Create account",
+        "Registrarse",
+        "S'inscrire",
+        "Einreichen",
+        "Zarejestruj",
+        "予約する",
+        "提交",
+        "제출",
+    ] {
+        assert!(asks(Role::Button, label), "{label}");
+    }
+    // These may be about a filter, a date or a meeting, or go on to a form.
+    for label in [
+        "Apply",
+        "Apply filters",
+        "Confirm",
+        "Done",
+        "Finish",
+        "Join",
+        "Share",
+        "Next",
+        "Continue",
+        "Save",
+        "Sign in",
+        "Reply",
+        "Anmelden",
+        "Valider",
+        "确认",
+        "",
+    ] {
+        assert!(!asks(Role::Button, label), "{label}");
+    }
+    for label in ["Register", "Sign up", "Submit"] {
+        assert!(!asks(Role::Link, label), "{label}");
+    }
+    let key = Action::Key {
+        combo: "Return".parse().unwrap(),
+        target: None,
+    };
+    let field = ElementInfo::new(Role::TextField, "Your name");
+    let v = says(Sending::NotTold, &page, &key, Some(&field));
+    assert!(!v.requires_confirmation(), "{v:?}");
+    let target = ElementInfo::new(Role::Button, "Submit");
+    let v = says(Sending::NotTold, &page, &press, Some(&target));
+    assert_eq!(
+        v.explain(),
+        "Your request does not clearly say to send this."
+    );
+}
+
+#[test]
+fn return_asks_in_a_form_if_the_request_says_not_to_send_it() {
+    let page = web("https://forms.example.com/rsvp");
+    let native = app("com.example.app");
+    let field = |role: Role, label: &str| ElementInfo::new(role, label);
+    let press = |app: &AppContext, combo: &str, field: Option<&ElementInfo>| {
+        let key = Action::Key {
+            combo: combo.parse().unwrap(),
+            target: None,
+        };
+        unsent(app, &key, field).requires_confirmation()
+    };
+    let types = |app: &AppContext, text: &str, field: &ElementInfo| {
+        let text = Action::Type {
+            text: text.into(),
+            clear_first: false,
+            target: None,
+        };
+        unsent(app, &text, Some(field)).requires_confirmation()
+    };
+    let name = field(Role::TextField, "Full name");
+    assert!(press(&page, "Return", Some(&name)));
+    assert!(press(&page, "ctrl+m", Some(&name)));
+    assert!(press(&page, "Return", None));
+    assert!(types(&page, "Dana Whitfield\n", &name));
+    assert!(!types(&page, "Dana Whitfield", &name));
+    assert!(!press(&page, "Tab", Some(&name)));
+    // A text of several lines goes on.
+    let remarks = field(Role::TextArea, "Remarks");
+    assert!(!press(&page, "Return", Some(&remarks)));
+    assert!(press(&page, "cmd+Return", Some(&remarks)));
+    assert!(!types(&page, "One\nTwo", &remarks));
+    // A search sends nothing.
+    assert!(!press(&page, "Return", Some(&field(Role::SearchField, ""))));
+    for search in ["Address and search bar", "Adress- und Suchleiste", "搜索"] {
+        let search = field(Role::TextField, search);
+        assert!(!press(&page, "Return", Some(&search)), "{search:?}");
+    }
+    assert!(!press(&native, "Return", Some(&name)));
+    // Windows does not tell what page a browser shows.
+    assert!(press(&app("msedge.exe"), "Return", Some(&name)));
+    // The key presses the button that it is on.
+    let submit = field(Role::Button, "Submit");
+    for combo in ["Return", "space"] {
+        assert!(press(&native, combo, Some(&submit)), "{combo}");
+    }
+    let v = unsent(
+        &page,
+        &Action::Key {
+            combo: "Return".parse().unwrap(),
+            target: None,
+        },
+        Some(&name),
+    );
+    assert_eq!(
+        v.explain(),
+        "Your request says not to send something. A line break in this field can send the form."
+    );
+}
+
+/// What a page has at a point, and no name for, may be that button.
+#[test]
+fn a_click_on_nobody_knows_what_asks_if_the_request_says_not_to_send() {
+    let click = Action::Click {
+        target: Target::label("x"),
+        button: MouseButton::Left,
+        count: 1,
+        modifiers: Vec::new(),
+    };
+    let page = web("https://forms.example.com/rsvp");
+    let asks = |app: &AppContext| unsent(app, &click, None).requires_confirmation();
+    assert!(asks(&page));
+    assert!(!asks(&app("com.example.paint")));
+    // Or a button that is only an icon.
+    for (role, label, asks) in [
+        (Role::Button, "", true),
+        (Role::Button, " \u{e163} ", true),
+        (Role::Button, "➤", true),
+        (Role::Image, "", true),
+        (Role::Button, "+", false),
+        (Role::Button, "×", false),
+        (Role::Button, "Attach a file", false),
+        (Role::CheckBox, "", false),
+        (Role::TextField, "", false),
+        (Role::PopUpButton, "", false),
+    ] {
+        let v = press_unsent(&page, role.clone(), label);
+        assert_eq!(v.requires_confirmation(), asks, "{role:?} {label:?}: {v:?}");
+        assert_eq!(press(&page, role, label).tier, RiskTier::Yellow);
+    }
+    assert_eq!(
+        press_unsent(&page, Role::Button, "").explain(),
+        "Your request says not to send something. What is at this spot can't be read."
+    );
 }
 
 /// A warning is there for the person at the computer: Windows about a program
@@ -1649,6 +2027,7 @@ fn drag_to_trash_is_red() {
         default_button: None,
         access_keys: false,
         loses: None,
+        sending: Sending::Told,
     };
     assert_eq!(Firewall::default().classify(&c).tier, RiskTier::Red);
 }
@@ -1884,6 +2263,18 @@ proptest! {
         let label = obfuscate(RED_LABELS[idx], &ops);
         let v = press(&app("com.example"), Role::Button, &label);
         prop_assert_eq!(v.tier, RiskTier::Red, "{:?} → {:?}", label, v);
+    }
+
+    /// That a request says not to send something can only make a step ask.
+    #[test]
+    fn to_say_not_to_send_never_lowers_a_tier(
+        label in "\\PC{0,20}|(don't |later )?(submit|send|delete|pay|filter)( later| now)?",
+        role in prop::sample::select(vec![Role::Button, Role::Link, Role::TextField, Role::CheckBox, Role::Row]),
+        url in prop::option::of(prop::sample::select(vec!["https://example.com/", "https://mail.google.com/", "https://shop.example.com/checkout"])),
+    ) {
+        let app = AppContext { url: url.map(Into::into), ..app("com.example") };
+        let (free, held) = (press(&app, role.clone(), &label), press_unsent(&app, role, &label));
+        prop_assert!(held.tier >= free.tier, "{:?}: {:?} → {:?}", label, free, held);
     }
 
     /// Firewall classification is total: arbitrary labels and text never

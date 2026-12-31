@@ -41,6 +41,8 @@
 //!   drifted) a planner streams micro-batches turn by turn, its "done" is
 //!   checked by the decision gate, the advisor is asked when it is stuck,
 //!   and a clean run heals or becomes a playbook.
+//! * [`unsent`] reads whether a request says not to send something. The
+//!   engine then asks before it does, whichever tier carries it out.
 //! * [`voice`] is the voice session: microphone and speaker, barge-in that
 //!   flushes speech on the capture thread and stops the agent's batch,
 //!   the live model's `act` and `observe` calls run through the engine,
@@ -64,5 +66,6 @@ pub mod planner;
 pub mod skills;
 pub mod stream;
 pub mod task;
+pub mod unsent;
 pub mod voice;
 pub(crate) mod wire;

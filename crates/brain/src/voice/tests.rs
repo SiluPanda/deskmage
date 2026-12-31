@@ -1,13 +1,14 @@
 use std::collections::BTreeSet;
 
 use deskmage_core::action::{Action, OPS, Target};
+use deskmage_core::firewall::Sending;
 use deskmage_core::runner::{BatchResult, BatchStatus, StepOutcome, StepReport};
 use deskmage_core::sovereignty::AbortCause;
 use serde_json::{Value, json};
 
 use super::mic::SharedPause;
 use super::tools::{self, ACT, OBSERVE};
-use super::{Spoken, Utterance, pause_for, scheduling};
+use super::{LastWord, Spoken, Utterance, pause_for, scheduling};
 use crate::instant::{Grammar, KeyStyle, Tier0};
 use crate::live::Scheduling;
 use crate::planner::prompt::EXAMPLES;
@@ -208,6 +209,39 @@ fn what_the_user_stopped_goes_in_without_a_reply() {
         ),
     ] {
         assert_eq!(scheduling(&status, stopped), want, "{status:?} {stopped:?}");
+    }
+}
+
+/// "Don't" holds until it is taken back, and an order until it is carried out.
+#[test]
+fn the_last_word_on_sending_something_counts() {
+    use Sending::{NotTold, Told, ToldNotTo};
+    let mut last = LastWord {
+        says: NotTold,
+        has_acted: false,
+    };
+    // What is said, whether that is all of it, what counts then, and whether
+    // something is done after it.
+    for (said, settled, says, acts) in [
+        ("fill in the RSVP", true, NotTold, true),
+        ("and now submit it", false, NotTold, false),
+        ("and now submit it", true, Told, false),
+        // Something else to do with it.
+        ("take the second one", true, Told, true),
+        // Not all of it was heard yet.
+        ("open the contact", false, Told, false),
+        ("open the contact form and fill it in", true, NotTold, true),
+        ("register me", true, Told, true),
+        ("no wait, don't", false, ToldNotTo, true),
+        ("what does it say", true, ToldNotTo, true),
+        ("my email is ann@example.com", true, ToldNotTo, true),
+        ("okay, submit it", true, Told, true),
+        ("thanks", true, NotTold, false),
+    ] {
+        let before = last.says;
+        assert_eq!(last.hear(said, settled), before != says, "{said}");
+        assert_eq!(last.says, says, "{said}");
+        last.has_acted |= acts;
     }
 }
 

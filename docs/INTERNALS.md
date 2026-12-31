@@ -42,7 +42,9 @@ What each part does, and how fast. [PLAN.md](../PLAN.md) has the design, [BENCHM
 
 - The Green / Yellow / Red risk firewall, including shell-command analysis for
   terminals. An optional decision model double-checks Yellow steps and can only make
-  them Red.
+  them Red. What the request says of sending something counts as well
+  ([`unsent`](../crates/brain/src/unsent/mod.rs) reads that). If it says not to, every step
+  that could is Red. If it does not say to, "Submit", "Register" and the like are.
 - The last look before a click: the system itself is asked what is at that place now. Another
   control, a tooltip or another app's window there stops the click. Scrolling and dragging
   are checked the same way.

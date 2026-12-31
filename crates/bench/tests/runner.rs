@@ -13,7 +13,7 @@ use deskmage_bench::sim::{
 use deskmage_core::action::{
     Action, Batch, Condition, ElementQuerySpec, ExecMode, MouseButton, PointSpec, Target,
 };
-use deskmage_core::firewall::RiskTier;
+use deskmage_core::firewall::{RiskTier, Sending};
 use deskmage_core::frame::BusyConfig;
 use deskmage_core::gate::{
     ApprovalProof, ConfirmationGate, ConfirmationRequest, DenyAllGate, HumanDecision, Scripted,
@@ -649,6 +649,40 @@ async fn red_actions_need_a_matching_human_approval() {
         }
     }
     assert_eq!(saw, (true, true));
+}
+
+/// "Share" needs no approval, but does while a request is carried out that says
+/// not to send something. There may be several at a time, and the strictest
+/// counts.
+#[tokio::test(start_paused = true)]
+async fn what_sends_something_asks_as_long_as_a_request_says_not_to() {
+    let share = || {
+        let target = Target::label_role("Share", "button");
+        batch(ExecMode::Background, vec![Action::Press { target }])
+    };
+    let gate = Arc::new(ScriptedGate::new([Scripted::Deny, Scripted::Deny]));
+    let r = rig_with_gate(gate.clone());
+    let ask = |says| r.engine.ask_before_sending(says);
+    let _not_told = ask(Sending::NotTold);
+    let (one, another) = (ask(Sending::ToldNotTo), ask(Sending::ToldNotTo));
+    let _told = ask(Sending::Told);
+    let denied = BatchStatus::Denied { step: 0 };
+    let res = r.engine.run_batch(share(), None, None).await;
+    assert_eq!(res.status, denied);
+    drop(one);
+    let res = r.engine.run_batch(share(), None, None).await;
+    assert_eq!(res.status, denied);
+    assert!(pressed(&r).is_empty());
+    drop(another);
+    let res = r.engine.run_batch(share(), None, None).await;
+    assert!(res.is_completed(), "{:?}", res.status);
+    assert_eq!(pressed(&r), ["Share"]);
+    let asked: Vec<_> = gate
+        .requests()
+        .iter()
+        .map(|q| q.verdict.explain())
+        .collect();
+    assert_eq!(asked, ["Your request says not to send something."; 2]);
 }
 
 /// Hands each confirmation request to the test.

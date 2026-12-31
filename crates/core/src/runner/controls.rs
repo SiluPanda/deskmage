@@ -1472,6 +1472,7 @@ impl Engine {
             default_button: None,
             access_keys: false,
             loses: None,
+            sending: self.sending().of_choice(&info.label),
         });
         if verdict.requires_confirmation() && !run.approved {
             return Err(not_taken(
