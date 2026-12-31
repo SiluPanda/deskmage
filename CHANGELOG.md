@@ -19,6 +19,8 @@ All notable changes to `deskmage` are documented in this file.
 - **Check boxes:** where a text has a list, such as the skills in a CV, our local model left
   out one of three now and then. That one is now ticked, too, unless your request names it.
   [SkyBench](docs/MODEL.md#forms-on-the-web) showed us both.
+- **Long forms** ended too early where all questions are in one long list: Deskmage turned
+  the mouse wheel below the window.
 
 ## [0.3.4] — 2026-12-29
 
