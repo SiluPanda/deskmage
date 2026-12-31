@@ -187,7 +187,7 @@ on 30 December 2026. [The result](https://github.com/0xtigerclaw/skybench/pull/1
 
 That was the same kind of rented computer as for 0.3.3 above. Loading the model and its two warm-up questions weren't
 timed. Each of the three misses is one field. Twice, the model left out one of three skills. Once, a fault of ours cut
-some letters out of a company's name.
+some letters out of a company's name. 0.3.5 fixes both. We have not run the 50 cases again, as they are not new to it.
 
 SkyBench's own page has one form. So we wrote twelve other texts, such as a letter, an invoice and a chat, each with a form of its
 own, and put down the right answers before the first try. Of 120 fields, **114 were right the first time**. Two of
@@ -202,23 +202,34 @@ Look over a form before you send it.
 All that was Chrome on Linux. The same twelve forms on GitHub's computers without a graphics card, in Chrome as it
 starts for everyone:
 
-| Fields right, of 120 | 0.3.3 | 0.3.4 |
-|---|---|---|
-| Windows | 74 | **113** |
-| Mac | 0 | **113** |
+| Fields right, of 120 | 0.3.3 | 0.3.4 | 0.3.5 |
+|---|---|---|---|
+| Windows | 74 | 113 | **114** |
+| Mac | 0 | 113 | **116** |
 
-These forms showed us what was wrong on both systems, and we fixed that. So 113 is not a first try. Of the seven
-others, four were wrong and three stayed empty, on each. On a Mac, the three are lists: Chrome tells what is in a list
-only once it is open, so the model does not know the entries.
+These forms showed us what was wrong on both systems, and we fixed that. So only 0.3.3's numbers are a first try.
+With 0.3.5, four fields are wrong on each. These are the model's own mistakes: two sums, the wrong name, and "Ghent,
+Belgium" where only the city was asked for. On Windows, a number and a date stay empty as well.
 
-On these computers, a form took about 10 seconds on Windows, and about a minute on a Mac. We have not timed it on a Mac
-of our own. Nobody has tried forms in other browsers yet.
+With 0.3.4, a form on a Mac was often not saved if its last question was a list: 18 of 51 times in a test on two of
+GitHub's Macs. 0.3.5 saved all 50.
+
+We also wrote ten forms that are longer than the window, to find out why Deskmage ended them too early. 0.3.5 got 119 of
+130 fields right on Windows, and 121 on a Mac. Most of the others are one mistake: where a form asks for a website and the
+text has none, the model enters the e-mail address.
+
+On these computers, a form took about 12 seconds on Windows, and one to four minutes on a Mac, depending on how busy
+that one was. We have not timed it on a Mac of our own. Nobody has tried forms in other browsers yet.
 
 ## What it cannot do
 
 - It gets things wrong, and it can say it is done when it is not. Look at the result.
 - It reads text outlines only. Canvases, games and icons without a name are not for it.
 - It was trained on requests in English.
+- In a form, it gets the text and the questions, but not the rest of your request. "But do not tick Welding" has
+  no effect yet, so untick it yourself.
+- Where the button to save a form is always in view, as in a bar at the bottom, it may press it before it has seen
+  the whole form. In a list of choices that is longer than the window, it now and then ticks a wrong one.
 - It has not been scored on OSWorld. The only public benchmark it was tried on is [SkyBench](#forms-on-the-web).
 - A text can still mislead it. Deskmage takes out lines that give orders, if they are in English. One that
   only states something false looks like any other. Look over a form before you send it.

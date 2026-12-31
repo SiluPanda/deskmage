@@ -2,10 +2,15 @@
 
 All notable changes to `deskmage` are documented in this file.
 
-## [Unreleased]
+## [0.3.5] — 2026-12-30
 
 ### Fixed
 
+- **Forms in Chrome on a Mac were often not saved** if the last question was a list.
+  Chrome takes a bit more than half a second to close a list there. Deskmage waited for half
+  a second, and then pressed it again, which opened it anew. The click on the button after
+  that only closed it. In a test on two of GitHub's Macs, 0.3.4 did not save 18 of 51 such
+  forms. This version saved all 50.
 - **A button that only says "投稿" (post) asks first**, as other buttons that send do.
   And the names of lists, such as "送信済み" (sent) and "購入履歴" (what you bought), no
   longer have a question each. Thanks to gb256jp for reading the Japanese words. The

@@ -60,7 +60,12 @@ weren't timed. It also didn't fall for a CV that orders AI assistants to enter a
 
 **0.3.4** fills in forms in Chrome on a Mac and on Windows, too. In twelve forms that we wrote to test it,
 113 of 120 fields were right on each. The model also takes 1 GB less memory on a computer with less than
-12 GB. [What it gets wrong](docs/MODEL.md#forms-on-the-web), and [all changes](CHANGELOG.md).
+12 GB.
+
+**0.3.5** fixes a fault of 0.3.4 in Chrome on a Mac: a form whose last question is a list was often not saved. It
+also fixes both causes of the three misses on SkyBench, and gets further in forms that are longer than the window. In
+the same twelve forms, 116 of 120 fields are now right on a Mac, and 114 on Windows.
+[What it gets wrong](docs/MODEL.md#forms-on-the-web), and [all changes](CHANGELOG.md).
 
 <p align="center">
   <picture>
