@@ -233,7 +233,7 @@ fn a_form_is_filled_in_from_a_text_behind_a_tab() {
     let asked = play.question(&top);
     assert_eq!(
         asked,
-        ["1. Highest level of education: High school / Bachelor's degree"]
+        ["1. Highest level of education: - / High school / Bachelor's degree"]
     );
     let done = play.answer("1: Bachelor's degree", |_| None);
     assert_eq!(done, ["Highest level of education = Bachelor's degree"]);
@@ -249,6 +249,132 @@ fn a_form_is_filled_in_from_a_text_behind_a_tab() {
     let want = "Done: Filled in 4 fields. The text does not say: Referral code. \
                 Left for you: Password, I agree to the terms.";
     assert_eq!(end, [want]);
+}
+
+/// A question at the lower edge of the window: the rest of its boxes are asked
+/// about once they are in view, and what is ticked stays so.
+#[test]
+fn boxes_that_come_into_view_are_asked_about_too() {
+    let boxes = "        group \"Languages\"\n          check_box \"English\" = \"0\"\n";
+    let top = page("Job Desk", &format!("{TOP}{boxes}"));
+    let one_is_on = BOTTOM.replace("\"English\" = \"0\"", "\"English\" = \"1\"");
+    let bottom = page("Job Desk", &one_is_on);
+    let cv = page(
+        "Job Desk",
+        "        tab \"CV\" !\n        tab \"Application\"",
+    );
+    for (said, ticked) in [("English, Spanish", &["Spanish = 1"][..]), ("-", &[])] {
+        let mut play = Play::new("fill in the application from my CV and save it");
+        assert_eq!(play.steps(&top, Some("Job Desk")), ["press CV"]);
+        assert_eq!(play.steps(&cv, Some(CV)), ["press Application"]);
+        let asked = play.question(&top);
+        assert_eq!(asked[3..], ["4. Languages: any of English"]);
+        let done = play.answer("1: Dana\n2: -\n3: -\n4: English", |_| None);
+        assert_eq!(done, ["First name = Dana", "English = 1"]);
+        assert_eq!(play.steps(&top, None), ["scroll"]);
+        let languages = "2. Languages: any of English, French, Spanish";
+        assert_eq!(play.question(&bottom), ["1. Referral code", languages]);
+        let done = play.answer(&format!("1: -\n2: {said}"), |_| None);
+        assert_eq!(done, ticked, "{said}");
+        assert_eq!(play.steps(&bottom, None), ["press Save draft"]);
+        let want = "Done: Filled in 2 fields. The text does not say: Email, Highest level of \
+                    education, Referral code. Left for you: Password, I agree to the terms.";
+        assert_eq!(play.steps(&bottom, None), [want]);
+    }
+}
+
+/// With the right box out of view the model took a wrong one. So a question
+/// that the lower edge cuts off waits, if all of it is in view after that.
+#[test]
+fn a_question_that_the_edge_cuts_off_waits() {
+    const FIRST: [&str; 3] = ["1. First name", "2. Email", "3. Highest level of education"];
+    let cv = page(
+        "Job Desk",
+        "        tab \"CV\" !\n        tab \"Application\"",
+    );
+    // The page is 1000 high, and goes on by 700. Where the question starts, and
+    // how high it is.
+    let top = |from: f64, high: f64, more: &str| {
+        let boxes = "        group \"Languages\"\n          check_box \"English\" = \"0\"\n";
+        let mut top = page("Job Desk", &format!("{TOP}{boxes}{more}"));
+        let elements = &mut Arc::get_mut(&mut top).unwrap().elements;
+        for around in &mut elements[..2] {
+            around.frame = Rect::new(0.0, 0.0, 800.0, 1000.0);
+        }
+        let group = elements.iter_mut().find(|e| e.label == "Languages");
+        group.unwrap().frame = Rect::new(10.0, from, 700.0, high);
+        top
+    };
+    let start = |top: &Arc<Snapshot>| {
+        let mut play = Play::new("fill in the application from my CV and save it");
+        assert_eq!(play.steps(top, Some("Job Desk")), ["press CV"]);
+        assert_eq!(play.steps(&cv, Some(CV)), ["press Application"]);
+        play
+    };
+    // The button can be in a bar that is always in view.
+    for more in ["", "        button \"Save draft\"\n"] {
+        let top = top(900.0, 150.0, more);
+        let mut play = start(&top);
+        assert_eq!(play.question(&top), FIRST, "{more}");
+        play.answer("1: Dana\n2: -\n3: -", |_| None);
+        assert_eq!(play.steps(&top, None), ["scroll"]);
+        let languages = "2. Languages: any of English, French, Spanish";
+        let bottom = page("Job Desk", BOTTOM);
+        assert_eq!(play.question(&bottom), ["1. Referral code", languages]);
+    }
+    let part = "4. Languages: any of English";
+    // All of it is in view. Then: its beginning would not be any more, or its
+    // end would not be yet.
+    for (from, high) in [(900.0, 100.0), (600.0, 500.0), (900.0, 900.0)] {
+        let top = top(from, high, "");
+        assert_eq!(start(&top).question(&top)[3..], [part], "{from} {high}");
+    }
+    // The page does not go on.
+    let top = top(900.0, 150.0, "");
+    let mut play = start(&top);
+    assert_eq!(play.question(&top), FIRST);
+    play.answer("1: Dana\n2: -\n3: -", |_| None);
+    assert_eq!(play.steps(&top, None), ["scroll"]);
+    if let Some(Did::Step { idle, .. }) = play.view.did.last_mut() {
+        *idle = true;
+    }
+    assert_eq!(play.question(&top), ["1. Languages: - or any of English"]);
+}
+
+/// Fewer than three fields are no form, as on a page to sign in. But one long
+/// question can fill the window further down, or there is only the button.
+#[test]
+fn a_form_goes_on_where_few_of_its_fields_are_in_view() {
+    let cv = page(
+        "Job Desk",
+        "        tab \"CV\" !\n        tab \"Application\"",
+    );
+    let top = page("Job Desk", TOP);
+    let long = "        group \"Languages\"\n          check_box \"English\" = \"0\"\n";
+    let button = "        static_text \"Thank you\"\n        button \"Save draft\"\n";
+    let start = || {
+        let mut play = Play::new("fill in the application from my CV and save it");
+        assert_eq!(play.steps(&top, Some("Job Desk")), ["press CV"]);
+        assert_eq!(play.steps(&cv, Some(CV)), ["press Application"]);
+        play.question(&top);
+        play.answer("1: Dana\n2: -\n3: -", |_| None);
+        assert_eq!(play.steps(&top, None), ["scroll"]);
+        play
+    };
+    let mut play = start();
+    let one = page("Job Desk", long);
+    assert_eq!(play.question(&one), ["1. Languages: - or any of English"]);
+    assert_eq!(play.answer("1: English", |_| None), ["English = 1"]);
+    assert_eq!(play.steps(&one, None), ["scroll"]);
+    let end = page("Job Desk", button);
+    assert_eq!(play.steps(&end, None), ["press Save draft"]);
+    let want = "Done: Filled in 2 fields. The text does not say: Email, Highest level of \
+                education. Left for you: Password.";
+    assert_eq!(play.steps(&end, None), [want]);
+    // It is another page.
+    let other = page("Newsletter", &format!("{long}{button}"));
+    let end = start().steps(&other, None);
+    assert!(end[0].starts_with("Done: Filled in 1 field."), "{end:?}");
 }
 
 /// The model left one out of three: that is ticked as well, unless the user has
@@ -321,7 +447,10 @@ fn a_list_that_tells_its_entries_late_gets_one_of_them() {
                 }
                 None => "Large",
             };
-            assert_eq!(play.question(&form), ["1. Size: Small / Medium / Large"]);
+            assert_eq!(
+                play.question(&form),
+                ["1. Size: - / Small / Medium / Large"]
+            );
             // An entry that it has is not in it after all: that is the end.
             let last = play.answer(&format!("1: {entry}"), |_| Some(none(entry)));
             assert_eq!(last, [format!("Size = {entry}")]);
@@ -351,7 +480,7 @@ fn what_a_browser_has_around_a_page_is_no_form() {
             ..screen.elements[2].clone()
         });
     }
-    assert_eq!(in_front(&cv), []);
+    assert_eq!(in_front(&cv, FIELDS), []);
     let mut steps = play.steps(&cv, Some(CV));
     if steps == ["press CV"] {
         steps = play.steps(&cv, Some(CV));

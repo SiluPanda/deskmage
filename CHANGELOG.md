@@ -20,7 +20,14 @@ All notable changes to `deskmage` are documented in this file.
   out one of three now and then. That one is now ticked, too, unless your request names it.
   [SkyBench](docs/MODEL.md#forms-on-the-web) showed us both.
 - **Long forms** ended too early where all questions are in one long list: Deskmage turned
-  the mouse wheel below the window.
+  the mouse wheel below the window. Those where fewer than three questions fit in the
+  window ended too early as well.
+- **A question that the window cuts off** at its lower edge was asked about with only the
+  choices in view. The others were never ticked, and now and then a wrong one was. Such a
+  question now waits until all of it is in view.
+- **A question that is asked alone**, such as the last one of a long form, got an answer
+  nearly every time, also where the text has none. Our local model can now leave it open,
+  and does so nearly half the time.
 
 ## [0.3.4] — 2026-12-29
 

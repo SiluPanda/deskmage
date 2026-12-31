@@ -201,6 +201,15 @@ Fields:
 5. Languages: any of English, French, Belgian, French
 6. I have a car: Yes / No"#;
     assert_eq!(question("Ada Byron, London", &asked), want);
+    // With nothing else to answer, no answer is one of the choices.
+    let alone = [3, 4, 5].map(|i| question("Ada", &[&all[i]]));
+    let alone = alone.map(|q| q.rsplit_once('\n').unwrap_or_default().1.to_string());
+    let want = [
+        "1. Shift: - / Morning / Evening, or \"late\"",
+        "1. Languages: - or any of English, French, Belgian, French",
+        "1. I have a car: - / Yes / No",
+    ];
+    assert_eq!(alone, want);
     let rules = grammar(&asked);
     let root = r#"root ::= "1: " line "\n" "2: " sum "\n" "3: " words "\n" "4: " (("Morning" | "Evening, or \"late\"") | "-") "\n" "5: " (("English" | "French, Belgian" | "French") (", " ("English" | "French, Belgian" | "French"))* | "-") "\n" "6: " ("Yes" | "No" | "-")"#;
     assert_eq!(rules.lines().next(), Some(root));

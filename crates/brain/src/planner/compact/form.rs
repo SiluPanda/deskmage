@@ -50,6 +50,8 @@ pub enum Takes {
 pub struct Field {
     /// The elements that answer it: one, or a box for each choice.
     pub at: Vec<usize>,
+    /// What is around all of those boxes.
+    pub group: Option<usize>,
     pub name: String,
     /// What the form says about it besides.
     pub hint: String,
@@ -61,10 +63,19 @@ pub struct Field {
 }
 
 impl Field {
+    /// What its boxes are called, if it has some.
+    pub fn boxes(&self) -> &[String] {
+        match &self.takes {
+            Takes::One(of) | Takes::Any(of) => of,
+            _ => &[],
+        }
+    }
+
     fn new(at: usize, label: &str, takes: Takes) -> Field {
         let (name, must) = tidy(label);
         Field {
             at: vec![at],
+            group: None,
             name,
             hint: String::new(),
             must,
@@ -295,6 +306,7 @@ impl Reader<'_> {
         let mut field = Field::new(i, &name, Takes::Tick);
         texts.for_each(|t| field.say(&t));
         self.boxes(&mut field, fields);
+        field.group = Some(i);
         Some(field)
     }
 
@@ -505,8 +517,10 @@ pub const SYSTEM: &str = "You fill in forms for a person. You get a text and the
      (12 - 9) + 4 * 2.";
 
 impl Field {
-    /// The question on a line, as number `n`.
-    fn told(&self, n: usize) -> String {
+    /// The question on a line, as number `n`. `alone`: there is no other. Small
+    /// models then choose something nearly always, also if the text does not
+    /// say it, unless that is one of the choices.
+    fn told(&self, n: usize, alone: bool) -> String {
         let mut line = format!("{n}. {}", self.name);
         if !self.hint.is_empty() {
             line.push_str(&format!(" ({})", self.hint));
@@ -525,7 +539,11 @@ impl Field {
             Takes::One(of) => of.join(" / "),
             Takes::Any(of) => format!("any of {}", of.join(", ")),
         };
-        format!("{line}: {takes}")
+        match &self.takes {
+            Takes::Tick | Takes::One(_) if alone => format!("{line}: {BLANK} / {takes}"),
+            Takes::Any(_) if alone => format!("{line}: {BLANK} or {takes}"),
+            _ => format!("{line}: {takes}"),
+        }
     }
 
     /// The rule for its answers, in the notation of llama.cpp.
@@ -570,7 +588,9 @@ fn literal(s: &str) -> String {
 
 /// The question about `fields`, for a text that says what goes in them.
 pub fn question(text: &str, fields: &[&Field]) -> String {
-    let fields: Vec<String> = (1..).zip(fields).map(|(n, f)| f.told(n)).collect();
+    let alone = fields.len() == 1;
+    let fields = (1..).zip(fields).map(|(n, f)| f.told(n, alone));
+    let fields: Vec<String> = fields.collect();
     format!("Text:\n{text}\n\nFields:\n{}", fields.join("\n"))
 }
 
