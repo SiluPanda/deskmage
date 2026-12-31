@@ -14,6 +14,9 @@ use crate::texts;
 /// chosen or typed.
 const OPENS_WITHIN: Duration = Duration::from_secs(2);
 const CLOSES_WITHIN: Duration = Duration::from_millis(500);
+/// A menu closes by itself, but on a Mac that takes more than half a second.
+/// Pressed again by then, it would open anew and take the next click.
+const MENU_CLOSES_WITHIN: Duration = Duration::from_secs(2);
 pub(super) const SHOWS_WITHIN: Duration = Duration::from_secs(1);
 /// The same for a box with a text in it, if it said that it took one.
 const TAKES_WITHIN: Duration = Duration::from_millis(500);
@@ -1481,7 +1484,11 @@ impl Engine {
     /// The list is closed, or about to be: `None`. Else what is on the screen.
     async fn still_open(&self, run: &Run, list: &Opened) -> Option<Vec<RawSnapshot>> {
         let mut news = self.router.bus().subscribe();
-        let end = Instant::now() + CLOSES_WITHIN;
+        let within = match list.is_a_menu {
+            true => MENU_CLOSES_WITHIN,
+            false => CLOSES_WITHIN,
+        };
+        let end = Instant::now() + within;
         loop {
             let over = Instant::now() >= end;
             let now = self.raw_snapshot().await.ok();

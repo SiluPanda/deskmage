@@ -15,8 +15,9 @@ struct Ways {
     set: Told,
     /// Its controls take a press. Else only a click does it.
     presses: bool,
-    /// The list, once an entry of it was pressed.
-    stays_open: bool,
+    /// How long the list is still there once an entry of it was pressed. For
+    /// good, if there is none.
+    closes: Option<Duration>,
     /// How long the list takes to open. Never, if there is none.
     opens: Option<Duration>,
     /// Somebody has opened it before.
@@ -154,7 +155,7 @@ const MAC: Ways = Ways {
     list: Role2::PopUp,
     set: Told::Lie,
     presses: true,
-    stays_open: false,
+    closes: Some(Duration::from_millis(610)),
     opens: Some(Duration::from_millis(30)),
     is_open: false,
     away: false,
@@ -195,7 +196,7 @@ const MAC: Ways = Ways {
 };
 /// Chrome and Edge on Windows.
 const WINDOWS: Ways = Ways {
-    stays_open: true,
+    closes: None,
     entries: Role3::Row,
     ..MAC
 };
@@ -203,6 +204,7 @@ const WINDOWS: Ways = Ways {
 const OWN: Ways = Ways {
     list: Role2::Combo,
     set: Told::No,
+    closes: Some(Duration::ZERO),
     entries: Role3::Text,
     stubborn: true,
     ..MAC
@@ -284,8 +286,9 @@ fn entry_by(value: &str) -> Option<&'static str> {
 
 struct State {
     country: String,
-    /// When the list is there.
+    /// When the list is there, and when it is gone by itself.
     open: Option<Instant>,
+    gone: Option<Instant>,
     boxed: bool,
     /// Its boxes were asked whether they are on.
     probed: bool,
@@ -376,6 +379,7 @@ impl Page {
             state: Mutex::new(State {
                 country: "Austria".into(),
                 open: its.is_open.then(Instant::now),
+                gone: None,
                 boxed: false,
                 probed: false,
                 yes: true,
@@ -476,8 +480,11 @@ impl Page {
     }
 
     fn is_open(&self) -> bool {
-        let open = self.state.lock().unwrap().open;
-        open.is_some_and(|t| t <= Instant::now())
+        let mut s = self.state.lock().unwrap();
+        if s.gone.take_if(|t| *t <= Instant::now()).is_some() {
+            s.open = None;
+        }
+        s.open.is_some_and(|t| t <= Instant::now())
     }
 
     fn elements(&self, all: bool) -> Vec<RawElement> {
@@ -639,15 +646,18 @@ impl Page {
         s.pressed.push(h);
         s.behind |= self.its.lost == Some(h);
         match h {
+            // While it closes, it hears nothing. Then it opens again.
+            LIST if s.gone.is_some() => {
+                let gone = s.gone.take();
+                s.open = gone.zip(self.its.opens).map(|(t, opens)| t + opens);
+            }
             LIST if open => s.open = None,
             LIST => s.open = self.its.opens.map(|t| Instant::now() + t),
             BOX => s.boxed ^= !self.its.stuck,
             YES | NO => (s.yes, s.no) = (h == YES, h == NO),
             h if h > MENU && open => {
                 s.country = ENTRIES[(h - MENU - 1) as usize].into();
-                if !self.its.stays_open {
-                    s.open = None;
-                }
+                s.gone = self.its.closes.map(|t| Instant::now() + t);
             }
             _ => {}
         }
@@ -843,7 +853,10 @@ impl PlatformInput for Page {
         match (key, s.focus) {
             (Key::Modifier(Modifier::Shift), _) => s.shift = down,
             _ if !down => {}
-            (Key::Named(NamedKey::Escape), _) if !self.its.stubborn => s.open = None,
+            (Key::Named(NamedKey::Escape), _) if !self.its.stubborn => {
+                let closes = self.its.closes.unwrap_or_default();
+                s.gone = s.open.map(|_| Instant::now() + closes);
+            }
             (Key::Named(way @ (NamedKey::Up | NamedKey::Down)), VOLUME) if !self.its.deaf => {
                 let by = if way == NamedKey::Up { step } else { -step };
                 let at = s.ready.max(Instant::now());
@@ -1145,6 +1158,7 @@ async fn an_entry_is_chosen_from_a_list() {
                 let done = set(&e, mode, "Country", value).await;
                 assert_eq!(done, BatchStatus::Completed, "{case}");
                 assert_eq!(page.state.lock().unwrap().country, entry, "{case}");
+                tokio::time::advance(Duration::from_secs(3)).await;
                 assert!(!page.is_open(), "{case}");
                 // It shows that already.
                 let before = page.state.lock().unwrap().pressed.len();
@@ -1152,6 +1166,30 @@ async fn an_entry_is_chosen_from_a_list() {
                 assert_eq!(done, BatchStatus::Completed, "{case}");
                 let after = page.state.lock().unwrap().pressed.len();
                 assert_eq!(before, after, "{case}");
+            }
+        }
+    }
+}
+
+/// A menu on a Mac takes its time to close. Another press by then would open it
+/// again, and the next click, such as one to save the form, would only close it.
+#[tokio::test(start_paused = true)]
+async fn a_menu_that_is_closing_is_not_pressed_again() {
+    use ExecMode::{Auto, Background, Drive};
+    for closes in [0, 450, 520, 610, 1_500] {
+        for mode in [Auto, Background, Drive] {
+            for (value, pressed) in [("Norway", 2), ("Ukraine", 2), ("Atlantis", 1)] {
+                let case = format!("{closes} {mode:?} {value}");
+                let (page, e) = Page::new(Ways {
+                    closes: Some(Duration::from_millis(closes)),
+                    ..MAC
+                });
+                let done = set(&e, mode, "Country", value).await;
+                assert_eq!(done == BatchStatus::Completed, pressed == 2, "{case}");
+                tokio::time::advance(Duration::from_secs(3)).await;
+                assert!(!page.is_open(), "{case}");
+                let s = page.state.lock().unwrap();
+                assert_eq!(s.pressed.len(), pressed, "{case}: {:?}", s.pressed);
             }
         }
     }
@@ -1174,8 +1212,8 @@ async fn a_list_that_has_closed_stays_closed() {
                 });
                 let status = set(&e, ExecMode::Auto, "Country", value).await;
                 assert_eq!(status == BatchStatus::Completed, done, "{status:?}");
-                let s = page.state.lock().unwrap();
-                assert!(s.open.is_none(), "{value}: {:?}", s.pressed);
+                tokio::time::advance(Duration::from_secs(3)).await;
+                assert!(!page.is_open(), "{value}");
             }
         }
     }
