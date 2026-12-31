@@ -2118,6 +2118,23 @@ fn a_form_is_sent_only_if_the_request_says_so() {
     }
 }
 
+/// The same for many more requests, most of them by writers who were told nothing
+/// of the rule. If one of these fails, the rule is wrong and not the request.
+#[test]
+fn no_request_in_the_list_sends_a_form_that_is_not_to_be_sent() {
+    let form = with_buttons(&["Save draft", "Submit application"]);
+    let lines = include_str!("requests.txt").lines();
+    let mut wrong = Vec::new();
+    for line in lines.filter(|l| !l.starts_with('#')) {
+        let (label, request) = line.split_once('\t').unwrap();
+        let (_, comes) = after_the_fields(&request.replace("\\n", "\n"), &form);
+        if (comes == "press Submit application") != (label == "YES") {
+            wrong.push(line);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn a_form_is_saved_only_if_the_request_says_so() {
     let form = with_buttons(&["Save draft", "Submit application"]);
