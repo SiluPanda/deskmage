@@ -13,6 +13,9 @@ All notable changes to `deskmage` are documented in this file.
 - **A list in a form that tells its entries late**, as in Chrome on a Mac, gets the one
   that was meant also if the page had just changed.
 - **A number with commas** is written without them where a field drops it.
+- **A word that is also a heading of the page** was cut out of longer words, as our local
+  model read it: with a heading "Work", the company "Larkspur Works" could become
+  "Larkspur s" in a form.
 
 ## [0.3.4] — 2026-12-29
 
