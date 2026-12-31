@@ -75,7 +75,10 @@ const SEND: Table = &[
     ("id", &["kirim", "kirimkan", "terbitkan"]),
     ("ru", &["отправить", "отправь", "послать", "опубликовать"]),
     ("uk", &["надіслати", "відправити", "опублікувати"]),
-    ("ja", &["送信", "投稿する", "公開する", "ツイートする"]),
+    (
+        "ja",
+        &["送信", "投稿する", "公開する", "ツイートする", "ポストする"],
+    ),
     (
         "zh",
         &[
@@ -688,6 +691,64 @@ const SUBMIT: Table = &[
     ("ar", &["متابعة", "تأكيد", "التالي", "موافق", "قبول"]),
 ];
 
+/// All that a button says which sends. With more words around it, it is what was
+/// sent: "投稿を見る" shows a post.
+const SEND_ALONE: Table = &[
+    ("ja", &["投稿"]),
+    ("zh", &["发帖", "發帖", "發文", "寄出"]),
+    ("ko", &["게시"]),
+];
+
+/// All that a list or a folder is called which has the word for an action in
+/// its name: what was sent, was deleted or was bought. In a script without
+/// spaces, the word is found in there. With one more word it may be an action:
+/// "削除済みアイテムを空にする" empties the folder.
+const LISTS: Table = &[
+    (
+        "ja",
+        &[
+            "送信済み",
+            "送信済みメール",
+            "送信済みメッセージ",
+            "送信済みアイテム",
+            "送信済みトレイ",
+            "削除済み",
+            "削除済みメール",
+            "削除済みアイテム",
+            "最近削除した項目",
+            "購入済み",
+            "購入履歴",
+        ],
+    ),
+    (
+        "zh",
+        &[
+            "已发送",
+            "已发送邮件",
+            "已发送消息",
+            "已發送",
+            "已傳送",
+            "已傳送郵件",
+            "已删除",
+            "已删除邮件",
+            "已删除消息",
+            "已刪除",
+            "已刪除郵件",
+            "最近删除",
+            "最近刪除",
+            "已购买",
+            "已購買",
+            "购买记录",
+            "購買記錄",
+            "购买历史",
+        ],
+    ),
+    (
+        "ko",
+        &["삭제된 항목", "최근 삭제된 항목", "구매 내역", "구매 항목"],
+    ),
+];
+
 /// All that a button says which empties the trash that its window shows: the
 /// Finder's "Empty".
 const EMPTY: Table = &[
@@ -860,6 +921,8 @@ impl Lexicon {
 }
 
 pub(super) static SEND_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(SEND));
+pub(super) static SEND_ALONE_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(SEND_ALONE));
+static LIST_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(LISTS));
 pub(super) static DELETE_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(DELETE));
 pub(super) static FINANCE_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(FINANCE));
 pub(super) static SUBMIT_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(SUBMIT));
@@ -869,6 +932,13 @@ pub(super) static PAST_A_WARNING_LABELS: LazyLock<Lexicon> =
     LazyLock::new(|| Lexicon::new(PAST_A_WARNING));
 pub(super) static PASTE_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(PASTE));
 static PASSWORD_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(PASSWORD));
+
+/// Is this the name of a list of what was sent, deleted or bought, and nothing
+/// more than that? How many are in it may stand behind the name.
+pub(super) fn names_a_list(label: &str) -> bool {
+    let is_count = |c: char| c.is_ascii_digit() || c.is_whitespace() || "()（）".contains(c);
+    LIST_LABELS.is(label.trim_end_matches(is_count))
+}
 
 /// Whether a text field with this label is one for a password, going by
 /// its words. For toolkits that do not say.

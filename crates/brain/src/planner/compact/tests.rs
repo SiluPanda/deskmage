@@ -1505,6 +1505,44 @@ fn scrolling_moves_the_largest_area_by_most_of_a_page() {
     assert_eq!(actions(&s, "scroll down")[0]["target"]["ref"], "s7:0");
 }
 
+/// Google Forms has its questions in a list. As the largest thing on the page
+/// it was to scroll, and its middle was below the window.
+#[test]
+fn a_page_scrolls_and_not_the_long_list_on_it() {
+    let at = |i, role: &str, parent: Option<u32>, frame: (f64, f64, f64, f64)| Element {
+        frame: Rect::new(frame.0, frame.1, frame.2, frame.3),
+        parent,
+        ..element(i, role, "")
+    };
+    let window = || at(0, "window", None, (0.0, 0.0, 1400.0, 1000.0));
+    let page = |high| at(1, "web_area", Some(0), (0.0, 100.0, 1400.0, high));
+    let scrolls = |e: Vec<Element>| {
+        let all = actions(&screen("Chrome", e), "scroll down");
+        let what = all[0]["target"]["ref"].as_str().unwrap().to_string();
+        (what, all[0]["dy"].as_i64().unwrap())
+    };
+    for role in ["list", "table"] {
+        // As the page opens, and half way down it.
+        for y in [150.0, -700.0] {
+            let long = at(2, role, Some(1), (30.0, y, 1300.0, 2300.0));
+            assert_eq!(
+                scrolls(vec![window(), page(900.0), long]),
+                ("s7:1".into(), 630)
+            );
+        }
+    }
+    // Safari has a page as long as all that is on it, in what scrolls.
+    let area = at(1, "scroll_area", Some(0), (0.0, 100.0, 1400.0, 900.0));
+    let long = at(2, "web_area", Some(1), (0.0, 100.0, 1400.0, 5000.0));
+    assert_eq!(scrolls(vec![window(), area, long]), ("s7:1".into(), 630));
+    // No further than what is in view of it, or some of it is never seen.
+    let longer = page(1500.0);
+    assert_eq!(scrolls(vec![window(), longer]), ("s7:1".into(), 630));
+    // Nothing is known of where the window is.
+    let nowhere = at(0, "window", None, (0.0, 0.0, 0.0, 0.0));
+    assert_eq!(scrolls(vec![nowhere, page(900.0)]), ("s7:1".into(), 630));
+}
+
 #[test]
 fn a_wait_ends_when_what_said_loading_is_gone() {
     let wait = |e: Vec<Element>| actions(&screen("Safari", e), "wait")[0]["any"].clone();

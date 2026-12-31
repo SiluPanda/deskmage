@@ -104,6 +104,18 @@ impl Play {
         }
     }
 
+    /// The same, where some of them may fail.
+    fn steps_failing(
+        &mut self,
+        screen: &Arc<Snapshot>,
+        fails: impl Fn(&str) -> Option<StepError>,
+    ) -> Vec<String> {
+        match self.at(screen, None) {
+            Some(Next::Say(steps)) => self.run(&steps, fails),
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// The question that `screen` leads to: its fields, a line for each.
     fn question(&mut self, screen: &Arc<Snapshot>) -> Vec<String> {
         match self.at(screen, None) {
@@ -221,7 +233,7 @@ fn a_form_is_filled_in_from_a_text_behind_a_tab() {
     let asked = play.question(&top);
     assert_eq!(
         asked,
-        ["1. Highest level of education: High school / Bachelor's degree"]
+        ["1. Highest level of education: - / High school / Bachelor's degree"]
     );
     let done = play.answer("1: Bachelor's degree", |_| None);
     assert_eq!(done, ["Highest level of education = Bachelor's degree"]);
@@ -237,6 +249,214 @@ fn a_form_is_filled_in_from_a_text_behind_a_tab() {
     let want = "Done: Filled in 4 fields. The text does not say: Referral code. \
                 Left for you: Password, I agree to the terms.";
     assert_eq!(end, [want]);
+}
+
+/// A question at the lower edge of the window: the rest of its boxes are asked
+/// about once they are in view, and what is ticked stays so.
+#[test]
+fn boxes_that_come_into_view_are_asked_about_too() {
+    let boxes = "        group \"Languages\"\n          check_box \"English\" = \"0\"\n";
+    let top = page("Job Desk", &format!("{TOP}{boxes}"));
+    let one_is_on = BOTTOM.replace("\"English\" = \"0\"", "\"English\" = \"1\"");
+    let bottom = page("Job Desk", &one_is_on);
+    let cv = page(
+        "Job Desk",
+        "        tab \"CV\" !\n        tab \"Application\"",
+    );
+    for (said, ticked) in [("English, Spanish", &["Spanish = 1"][..]), ("-", &[])] {
+        let mut play = Play::new("fill in the application from my CV and save it");
+        assert_eq!(play.steps(&top, Some("Job Desk")), ["press CV"]);
+        assert_eq!(play.steps(&cv, Some(CV)), ["press Application"]);
+        let asked = play.question(&top);
+        assert_eq!(asked[3..], ["4. Languages: any of English"]);
+        let done = play.answer("1: Dana\n2: -\n3: -\n4: English", |_| None);
+        assert_eq!(done, ["First name = Dana", "English = 1"]);
+        assert_eq!(play.steps(&top, None), ["scroll"]);
+        let languages = "2. Languages: any of English, French, Spanish";
+        assert_eq!(play.question(&bottom), ["1. Referral code", languages]);
+        let done = play.answer(&format!("1: -\n2: {said}"), |_| None);
+        assert_eq!(done, ticked, "{said}");
+        assert_eq!(play.steps(&bottom, None), ["press Save draft"]);
+        let want = "Done: Filled in 2 fields. The text does not say: Email, Highest level of \
+                    education, Referral code. Left for you: Password, I agree to the terms.";
+        assert_eq!(play.steps(&bottom, None), [want]);
+    }
+}
+
+/// With the right box out of view the model took a wrong one. So a question
+/// that the lower edge cuts off waits, if all of it is in view after that.
+#[test]
+fn a_question_that_the_edge_cuts_off_waits() {
+    const FIRST: [&str; 3] = ["1. First name", "2. Email", "3. Highest level of education"];
+    let cv = page(
+        "Job Desk",
+        "        tab \"CV\" !\n        tab \"Application\"",
+    );
+    // The page is 1000 high, and goes on by 700. Where the question starts, and
+    // how high it is.
+    let top = |from: f64, high: f64, more: &str| {
+        let boxes = "        group \"Languages\"\n          check_box \"English\" = \"0\"\n";
+        let mut top = page("Job Desk", &format!("{TOP}{boxes}{more}"));
+        let elements = &mut Arc::get_mut(&mut top).unwrap().elements;
+        for around in &mut elements[..2] {
+            around.frame = Rect::new(0.0, 0.0, 800.0, 1000.0);
+        }
+        let group = elements.iter_mut().find(|e| e.label == "Languages");
+        group.unwrap().frame = Rect::new(10.0, from, 700.0, high);
+        top
+    };
+    let start = |top: &Arc<Snapshot>| {
+        let mut play = Play::new("fill in the application from my CV and save it");
+        assert_eq!(play.steps(top, Some("Job Desk")), ["press CV"]);
+        assert_eq!(play.steps(&cv, Some(CV)), ["press Application"]);
+        play
+    };
+    // The button can be in a bar that is always in view.
+    for more in ["", "        button \"Save draft\"\n"] {
+        let top = top(900.0, 150.0, more);
+        let mut play = start(&top);
+        assert_eq!(play.question(&top), FIRST, "{more}");
+        play.answer("1: Dana\n2: -\n3: -", |_| None);
+        assert_eq!(play.steps(&top, None), ["scroll"]);
+        let languages = "2. Languages: any of English, French, Spanish";
+        let bottom = page("Job Desk", BOTTOM);
+        assert_eq!(play.question(&bottom), ["1. Referral code", languages]);
+    }
+    let part = "4. Languages: any of English";
+    // All of it is in view. Then: its beginning would not be any more, or its
+    // end would not be yet.
+    for (from, high) in [(900.0, 100.0), (600.0, 500.0), (900.0, 900.0)] {
+        let top = top(from, high, "");
+        assert_eq!(start(&top).question(&top)[3..], [part], "{from} {high}");
+    }
+    // The page does not go on.
+    let top = top(900.0, 150.0, "");
+    let mut play = start(&top);
+    assert_eq!(play.question(&top), FIRST);
+    play.answer("1: Dana\n2: -\n3: -", |_| None);
+    assert_eq!(play.steps(&top, None), ["scroll"]);
+    if let Some(Did::Step { idle, .. }) = play.view.did.last_mut() {
+        *idle = true;
+    }
+    assert_eq!(play.question(&top), ["1. Languages: - or any of English"]);
+}
+
+/// Fewer than three fields are no form, as on a page to sign in. But one long
+/// question can fill the window further down, or there is only the button.
+#[test]
+fn a_form_goes_on_where_few_of_its_fields_are_in_view() {
+    let cv = page(
+        "Job Desk",
+        "        tab \"CV\" !\n        tab \"Application\"",
+    );
+    let top = page("Job Desk", TOP);
+    let long = "        group \"Languages\"\n          check_box \"English\" = \"0\"\n";
+    let button = "        static_text \"Thank you\"\n        button \"Save draft\"\n";
+    let start = || {
+        let mut play = Play::new("fill in the application from my CV and save it");
+        assert_eq!(play.steps(&top, Some("Job Desk")), ["press CV"]);
+        assert_eq!(play.steps(&cv, Some(CV)), ["press Application"]);
+        play.question(&top);
+        play.answer("1: Dana\n2: -\n3: -", |_| None);
+        assert_eq!(play.steps(&top, None), ["scroll"]);
+        play
+    };
+    let mut play = start();
+    let one = page("Job Desk", long);
+    assert_eq!(play.question(&one), ["1. Languages: - or any of English"]);
+    assert_eq!(play.answer("1: English", |_| None), ["English = 1"]);
+    assert_eq!(play.steps(&one, None), ["scroll"]);
+    let end = page("Job Desk", button);
+    assert_eq!(play.steps(&end, None), ["press Save draft"]);
+    let want = "Done: Filled in 2 fields. The text does not say: Email, Highest level of \
+                education. Left for you: Password.";
+    assert_eq!(play.steps(&end, None), [want]);
+    // It is another page.
+    let other = page("Newsletter", &format!("{long}{button}"));
+    let end = start().steps(&other, None);
+    assert!(end[0].starts_with("Done: Filled in 1 field."), "{end:?}");
+}
+
+/// The model left one out of three: that is ticked as well, unless the user has
+/// said something about it.
+#[test]
+fn what_the_model_leaves_out_is_ticked_unless_the_user_said_so() {
+    let bottom = page("Job Desk", BOTTOM);
+    let cv = page(
+        "Job Desk",
+        "        tab \"CV\" !\n        tab \"Application\"",
+    );
+    let text = CV.replace("English, Spanish", "English, French, Spanish");
+    let all = &["English = 1", "French = 1", "Spanish = 1"][..];
+    for (request, ticked) in [
+        ("fill in the application from my CV", all),
+        (
+            "fill in the application from my CV, but do not tick Spanish",
+            &all[..2],
+        ),
+    ] {
+        let mut play = Play::new(request);
+        assert_eq!(play.steps(&bottom, Some("Job Desk")), ["press CV"]);
+        assert_eq!(play.steps(&cv, Some(&text)), ["press Application"]);
+        play.question(&bottom);
+        let done = play.answer("1: -\n2: English, French", |_| None);
+        assert_eq!(done, ticked, "{request}");
+    }
+    // What goes in the form is no such word of the user.
+    let mut play = Play::new("fill in the form: Languages: English, French, Spanish");
+    play.question(&bottom);
+    let done = play.answer("1: -\n2: English, French", |_| None);
+    assert_eq!(done, all);
+}
+
+/// Chrome on a Mac has the entries of a list only once it is open. The first try
+/// tells them, also where the page had just changed before that.
+#[test]
+fn a_list_that_tells_its_entries_late_gets_one_of_them() {
+    let form = page(
+        "Return",
+        "        tab \"Text\"\n        tab \"Form\" !\n        text_field \"Name\" = \"Dana\"\n        text_field \"City\" = \"Portland\"\n        pop_up_button \"Size\"\n        button \"Save draft\"",
+    );
+    let text = page(
+        "Return",
+        "        tab \"Text\" !\n        tab \"Form\"\n        heading \"Dana Whitfield\"",
+    );
+    let none = |value: &str| {
+        let choices = ["Small", "Medium", "Large"].map(str::to_string).to_vec();
+        let value = value.to_string();
+        StepError::Platform(PlatformError::NoSuchChoice { value, choices })
+    };
+    let moved = || StepError::Shifted("moved".into());
+    for changes in 0..4 {
+        for (said, then) in [("medium size", Some("Medium")), ("44", None)] {
+            let mut play = Play::new("read the text, then fill in the form and save it");
+            assert_eq!(play.steps(&text, Some(CV)), ["press Form"]);
+            assert_eq!(play.question(&form), ["1. Size"]);
+            let mut fails = vec![none(said)];
+            fails.extend((0..changes).map(|_| moved()));
+            let first = play.answer(&format!("1: {said}"), |_| fails.last().cloned());
+            assert_eq!(first, [format!("Size = {said}")], "{changes}");
+            while fails.pop().is_some() && !fails.is_empty() {
+                let again = play.steps_failing(&form, |_| fails.last().cloned());
+                assert_eq!(again, [format!("Size = {said}")], "{changes}");
+            }
+            let entry = match then {
+                Some(entry) => {
+                    assert_eq!(play.steps(&form, None), [format!("Size = {entry}")]);
+                    continue;
+                }
+                None => "Large",
+            };
+            assert_eq!(
+                play.question(&form),
+                ["1. Size: - / Small / Medium / Large"]
+            );
+            // An entry that it has is not in it after all: that is the end.
+            let last = play.answer(&format!("1: {entry}"), |_| Some(none(entry)));
+            assert_eq!(last, [format!("Size = {entry}")]);
+            assert_eq!(play.steps(&form, None), ["press Save draft"]);
+        }
+    }
 }
 
 /// On a Mac, three buttons around a page in Chrome open lists, as fields do. A
@@ -260,7 +480,7 @@ fn what_a_browser_has_around_a_page_is_no_form() {
             ..screen.elements[2].clone()
         });
     }
-    assert_eq!(in_front(&cv), []);
+    assert_eq!(in_front(&cv, FIELDS), []);
     let mut steps = play.steps(&cv, Some(CV));
     if steps == ["press CV"] {
         steps = play.steps(&cv, Some(CV));
@@ -1172,4 +1392,68 @@ async fn an_answer_outlives_a_step_that_failed() {
     assert!(!out.asked);
     assert!(out.reply.text.contains("Portland"), "{}", out.reply.text);
     assert_eq!(model.asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// Not every system tells that a field takes only a number. Such a field drops
+/// "1,150", and takes "1150". It is given that once, whether others come after
+/// it or it was the last.
+#[test]
+fn a_number_that_was_dropped_is_written_without_its_commas() {
+    let form = |rent: &str, city: &str| {
+        let lines = format!(
+            "        text_field \"Name\" = \"Dana\"\n        text_field \"City\" = \"{city}\"\n        \
+             text_field \"Rent\" = \"{rent}\"\n        button \"Save draft\""
+        );
+        page("Flat", &lines)
+    };
+    let request = "fill in this form: Dana, Portland, 1,150 a month. Then press Save draft";
+    for (took, end) in [
+        ("1150", "Done: Filled in 3 fields."),
+        ("", "Done: Filled in 2 fields. Did not work: Rent."),
+    ] {
+        let mut play = Play::new(request);
+        play.question(&page(
+            "Flat",
+            "        text_field \"Name\"\n        text_field \"City\"\n        text_field \"Rent\"\n        button \"Save draft\"",
+        ));
+        let steps = play.answer("1: Dana\n3: 1,150\n2: Portland\n", |_| None);
+        assert_eq!(steps, ["Name = Dana", "Rent = 1,150", "City = Portland"]);
+        let again = play.steps(&form("", "Portland"), None);
+        assert_eq!(again, ["Rent = 1150"], "{took:?}");
+        assert_eq!(
+            play.steps(&form(took, "Portland"), None),
+            ["press Save draft"]
+        );
+        assert_eq!(play.steps(&form(took, "Portland"), None), [end]);
+    }
+    let last = "1: Dana\n2: Portland\n3: 1,150\n";
+    let mut play = Play::new(request);
+    play.question(&page(
+        "Flat",
+        "        text_field \"Name\"\n        text_field \"City\"\n        text_field \"Rent\"\n        button \"Save draft\"",
+    ));
+    play.answer(last, |_| None);
+    let empty = form("", "Portland");
+    assert_eq!(play.steps(&empty, None), ["press Save draft"]);
+    assert_eq!(play.steps(&empty, None), ["Rent = 1150"]);
+    let full = form("1150", "Portland");
+    assert_eq!(play.steps(&full, None), ["press Save draft"]);
+    assert_eq!(play.steps(&full, None), ["Done: Filled in 3 fields."]);
+}
+
+#[test]
+fn only_a_number_loses_its_commas() {
+    for (value, plain) in [
+        ("1,150", Some("1150")),
+        ("12,345,678.50", Some("12345678.50")),
+        ("1150", None),
+        ("1,15", None),
+        (",150", None),
+        ("1,1500", None),
+        ("Ann, Ben", None),
+        ("1,150 euros", None),
+        ("", None),
+    ] {
+        assert_eq!(without_commas(value).as_deref(), plain, "{value}");
+    }
 }

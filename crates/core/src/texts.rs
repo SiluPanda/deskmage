@@ -4,6 +4,7 @@
 //! its words, and a group is named by what is in it. [`Texts::own`] is what an
 //! element says besides all that.
 
+use std::cmp::Reverse;
 use std::ops::Range;
 
 use crate::firewall::normalize::is_invisible;
@@ -74,36 +75,123 @@ impl<'a> Texts<'a> {
         if !self.is_text(i) {
             return None;
         }
-        let mut own = plain(self.said[i].label);
-        let (mut found, mut missing) = (false, Vec::new());
-        for t in self.inside(i).filter(|t| self.is_text(*t)) {
-            let inner = plain(self.said[t].label);
-            if inner.is_empty() {
-                continue;
-            }
-            match own.find(&inner) {
-                Some(at) => {
-                    own.replace_range(at..at + inner.len(), " ");
-                    found = true;
-                }
-                None => missing.push(inner),
+        let name = plain(self.said[i].label);
+        let texts = self.inside(i).filter(|t| self.is_text(*t));
+        let texts = texts.map(|t| (t, plain(self.said[t].label)));
+        let mut texts: Vec<(usize, String)> = texts.filter(|(_, t)| !t.is_empty()).collect();
+        // The longest first. A short one can be a part of others, as "Work" is
+        // of "Social Work".
+        texts.sort_by_key(|(_, t)| Reverse(t.len()));
+        let mut found = Found::new(&name, &texts);
+        let mut missing = Vec::new();
+        for (n, (t, text)) in texts.iter().enumerate() {
+            // A heading has a text of the same words in it: one text, not two.
+            let is_in = |f: usize| self.inside(texts[f].0).contains(t) && texts[f].1.contains(text);
+            if !found.at.iter().any(|(_, f)| is_in(*f)) && !found.find(n) {
+                missing.push(text);
             }
         }
-        let mut own = plain(&own);
-        // A long name that is made of what is in it ends in the middle of a
-        // text: "Eastvale Univers".
-        let cut = missing.iter().filter_map(|t| cut_off(&own, t)).min();
-        if let Some(at) = cut.filter(|_| found) {
-            own.truncate(at);
+        let mut own = found.rest();
+        if let Some(last) = own.last_mut().filter(|_| !found.at.is_empty()) {
+            let cut = missing.iter().filter_map(|t| cut_off(last, t)).min();
+            *last = &last[..cut.unwrap_or(last.len())];
         }
-        let own = own.trim_end().to_string();
+        let own = plain(&own.join(" "));
         own.contains(char::is_alphanumeric).then_some(own)
     }
 }
 
+/// Where the texts in an element are in its name.
+struct Found<'a> {
+    name: &'a str,
+    texts: &'a [(usize, String)],
+    /// Each place, and which text is there.
+    at: Vec<(Range<usize>, usize)>,
+    /// A long name that is made of what is in it ends in the middle of a text,
+    /// as in "Eastvale Univers". This is where that one begins.
+    cut: usize,
+}
+
+impl<'a> Found<'a> {
+    fn new(name: &'a str, texts: &'a [(usize, String)]) -> Self {
+        let mut found = Found {
+            name,
+            texts,
+            at: Vec::new(),
+            cut: name.len(),
+        };
+        let mut places = name.char_indices().map(|(at, _)| at);
+        let is_cut = |at: &usize| {
+            let end = end_of(&name[*at..]);
+            let begins_so = |t: &str| t.starts_with(end) && !name.contains(t);
+            texts.iter().any(|(_, t)| begins_so(t)) && found.begins(*at)
+        };
+        found.cut = places.find(is_cut).unwrap_or(name.len());
+        found
+    }
+
+    /// Looks for text `n` where no other is, nor a longer one that was cut off.
+    /// Half a word is not it: "Work" is not in "Works".
+    fn find(&mut self, n: usize) -> bool {
+        let text = &*self.texts[n].1;
+        let is_free = |at: &usize| {
+            let (at, end) = (*at, at + text.len());
+            let mut others = self.at.iter();
+            others.all(|(o, _)| end <= o.start || o.end <= at)
+                && (end <= self.cut || self.name.len() - self.cut <= text.len())
+                && self.begins(at)
+                && self.ends(end)
+        };
+        let mut places = self.name.match_indices(text).map(|(at, _)| at);
+        let Some(at) = places.find(is_free) else {
+            return false;
+        };
+        self.at.push((at..at + text.len(), n));
+        true
+    }
+
+    /// Whether a text can begin at `at`. It can be right beside another one.
+    fn begins(&self, at: usize) -> bool {
+        let before = &self.name[..at];
+        !self.is_in_a_word(at) || self.texts.iter().any(|(_, t)| before.ends_with(&**t))
+    }
+
+    fn ends(&self, at: usize) -> bool {
+        let after = end_of(&self.name[at..]);
+        let begins = |t: &str| after.starts_with(t) || t.starts_with(after);
+        !self.is_in_a_word(at) || self.texts.iter().any(|(_, t)| begins(t))
+    }
+
+    /// Whether a word goes on at `at`. After a small letter, a capital or a digit
+    /// mostly begins another text, as in "College2013" and "CollegeWork".
+    fn is_in_a_word(&self, at: usize) -> bool {
+        let (before, after) = self.name.split_at(at);
+        let (Some(a), Some(b)) = (before.chars().next_back(), after.chars().next()) else {
+            return false;
+        };
+        let is_another = a.is_lowercase() && b.is_uppercase();
+        a.is_alphabetic() && b.is_alphabetic() && !is_another || a.is_numeric() && b.is_numeric()
+    }
+
+    /// The name without them. The last is what comes after all of them.
+    fn rest(&mut self) -> Vec<&'a str> {
+        self.at.sort_by_key(|(f, _)| f.start);
+        let ends = self.at.iter().map(|(f, _)| f.end);
+        let starts = self.at.iter().map(|(f, _)| f.start);
+        let starts = starts.chain([self.name.len()]);
+        let between = std::iter::once(0).chain(ends).zip(starts);
+        between.map(|(a, b)| &self.name[a..b]).collect()
+    }
+}
+
+/// `name` without the mark of one that was cut off.
+fn end_of(name: &str) -> &str {
+    name.trim_end_matches(['…', ' '])
+}
+
 /// Where the beginning of `text`, and no more of it, is the end of `name`.
 fn cut_off(name: &str, text: &str) -> Option<usize> {
-    let name = name.trim_end_matches(['…', ' ']);
+    let name = end_of(name);
     let words = name.match_indices(' ').map(|(at, _)| at + 1);
     std::iter::once(0)
         .chain(words)
@@ -246,6 +334,104 @@ mod tests {
         // What nothing in it says stays.
         let more = page("CV of Maya NovakLarkspur College2013Eastvale Un");
         assert_eq!(more[0], "CV of");
+    }
+
+    /// A heading has a text of the same words in it: one text, and not two.
+    #[test]
+    fn no_text_is_taken_out_of_another() {
+        let page = |name: &str| {
+            own(&[
+                ("group", name, None),
+                ("heading", "Dana Whitfield", Some(0)),
+                ("static_text", "Dana Whitfield", Some(1)),
+                ("heading", "Work", Some(0)),
+                ("static_text", "Work", Some(3)),
+                ("static_text", "Larkspur Works", Some(0)),
+                ("static_text", "2013 to 2016", Some(0)),
+                ("static_text", "full-time", Some(0)),
+                ("heading", "Education", Some(0)),
+                ("static_text", "Education", Some(8)),
+                ("static_text", "2013", Some(0)),
+                ("static_text", "Social Work and Care", Some(0)),
+                ("static_text", "Physical Education", Some(0)),
+            ])
+        };
+        let want = page("");
+        assert_eq!(want.len(), 9);
+        for name in [
+            "Dana Whitfield Work Larkspur Works 2013 to 2016 full-time Education 2013 \
+             Social Work and Care Physical Education",
+            "Dana WhitfieldWorkLarkspur Works2013 to 2016full-timeEducation2013\
+             Social Work and CarePhysical Education",
+            // Cut off, also where another text could be.
+            "Dana WhitfieldWorkLarkspur Works2013 to 2016full-timeEducation2013Social Work and",
+            "Dana WhitfieldWorkLarkspur Works2013 to 2016full-timeEducation2013Social Work",
+            "Dana WhitfieldWorkLarkspur Works2013 to 2016full-ti",
+            "Dana WhitfieldWorkLarkspur Works2013",
+            "Dana WhitfieldWorkLarkspur Work…",
+        ] {
+            assert_eq!(page(name), want, "{name}");
+        }
+        // Half a word is not what the text says.
+        let named = |name| own(&[("group", name, None), ("static_text", "Work", Some(0))]);
+        for name in ["Larkspur Works", "Ironwork", "Homeworker"] {
+            assert_eq!(named(name), [name, "Work"]);
+        }
+        let kanji = [
+            ("group", "大阪市の仕事", None),
+            ("static_text", "市", Some(0)),
+        ];
+        assert_eq!(own(&kanji), ["大阪市の仕事", "市"]);
+        assert_eq!(named("Work at Larkspur"), ["at Larkspur", "Work"]);
+        // A name may have its parts in another order.
+        let turned = [
+            ("group", "Tick all that you speak. Languages", None),
+            ("static_text", "Languages", Some(0)),
+            ("static_text", "Tick all that you speak.", Some(0)),
+        ];
+        assert_eq!(own(&turned), ["Languages", "Tick all that you speak."]);
+    }
+
+    /// A paragraph is named by its own words, up to a length. What a link in it
+    /// says is not in the name: "and" is found there, but in another place.
+    #[test]
+    fn a_short_text_is_not_taken_out_of_a_long_one() {
+        let page = |name: &str| {
+            own(&[
+                ("group", name, None),
+                ("link", "bread and rolls", Some(0)),
+                ("static_text", "bread", Some(1)),
+                ("static_text", "and", Some(1)),
+                ("static_text", "rolls", Some(1)),
+                ("static_text", "The shop sells", Some(0)),
+                ("static_text", ", cakes and coffee, and is open", Some(0)),
+                ("link", "all year", Some(0)),
+                (
+                    "static_text",
+                    "except on Mondays and holidays in May.",
+                    Some(0),
+                ),
+            ])
+        };
+        let want = page("");
+        // The link has three of them.
+        assert_eq!(want.len(), 7);
+        for name in [
+            "The shop sells , cakes and coffee, and is open except on Mondays and holidays in May.",
+            // Cut off after a word, and in one.
+            "The shop sells , cakes and coffee, and is open except on Mondays and holidays",
+            "The shop sells , cakes and coffee, and is open except on Mondays and holi",
+            "The shop sells , cakes and cof",
+        ] {
+            assert_eq!(page(name), want, "{name}");
+        }
+        // In capitals, a word is a word as well.
+        let shops = [
+            ("group", "WORKSHOPS IN MAY", None),
+            ("static_text", "WORK", Some(0)),
+            ("static_text", "IN MAY", Some(0)),
+        ];
+        assert_eq!(own(&shops), ["WORKSHOPS", "WORK", "IN MAY"]);
     }
 
     /// A role, a label, a value, and what it is in.

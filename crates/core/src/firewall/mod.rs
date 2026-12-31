@@ -1388,13 +1388,23 @@ impl Firewall {
         let key = cats.calculator
             && of.is_some_and(|t| t.role == Role::Button)
             && label.split_whitespace().count() == 1;
-        if any_phrase(label, SEND_WORDS) || lexicon::SEND_LABELS.matches(label) {
+        let button = of.is_none_or(|t| matches!(t.role, Role::Button | Role::MenuItem));
+        let a_list = lexicon::names_a_list(label);
+        if any_phrase(label, SEND_WORDS)
+            || !a_list && lexicon::SEND_LABELS.matches(label)
+            || button && lexicon::SEND_ALONE_LABELS.is(label)
+        {
             v.add(RiskTier::Red, "send_message", format!("{label:?}"));
         }
-        if !key && (any_phrase(label, DELETE_WORDS) || lexicon::DELETE_LABELS.matches(label)) {
+        if !key
+            && (any_phrase(label, DELETE_WORDS) || !a_list && lexicon::DELETE_LABELS.matches(label))
+        {
             v.add(RiskTier::Red, "delete_data", format!("{label:?}"));
         }
-        if !own && (any_phrase(label, FINANCE_WORDS) || lexicon::FINANCE_LABELS.matches(label)) {
+        if !own
+            && (any_phrase(label, FINANCE_WORDS)
+                || !a_list && lexicon::FINANCE_LABELS.matches(label))
+        {
             v.add(RiskTier::Red, "financial", format!("{label:?}"));
         }
         if any_phrase(label, ALWAYS_RED_SECURITY_WORDS) {
@@ -1404,13 +1414,12 @@ impl Firewall {
         {
             v.add(RiskTier::Red, "terminal_paste", "");
         }
-        // What a mail or a song is called is no warning.
-        let button = of.is_none_or(|t| matches!(t.role, Role::Button | Role::MenuItem));
         // The Finder's button over what is in the Trash. If its own warning is
         // turned off, all of that is gone at once.
         if button && cats.file_manager && lexicon::EMPTY_LABELS.is(label) {
             v.add(RiskTier::Red, "delete_data", format!("{label:?}"));
         }
+        // What a mail or a song is called is no warning.
         if button
             && (any_phrase(label, PAST_A_WARNING_WORDS)
                 || lexicon::PAST_A_WARNING_LABELS.matches(label))

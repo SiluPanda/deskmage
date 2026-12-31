@@ -23,7 +23,7 @@ use deskmage_core::snapshot::{Element, Role, Snapshot};
 use super::form::{self, Field, Takes};
 use super::orders;
 use super::stretches::Stretches;
-use super::{Did, TaskView, Turn, json, named, open_dialog, scroll, upward, windows};
+use super::{Did, TaskView, Turn, json, named, open_dialog, scroll, scrolled, upward, windows};
 use crate::task::days::Day;
 
 /// How much the user is shown of a line that gave orders, in characters.
@@ -338,15 +338,20 @@ fn opener<'a>(elements: &'a [Element], name: &str) -> Option<&'a Element> {
     }
 }
 
-/// The form in front, and its fields.
-fn in_front(screen: &Snapshot) -> Vec<Field> {
+/// What the window in front is called.
+fn title(screen: &Snapshot) -> &str {
+    let app = screen.apps.first();
+    app.and_then(|(_, a)| a.window_title.as_deref())
+        .unwrap_or_default()
+}
+
+/// The form in front, and its fields. `least`: fewer are none.
+fn in_front(screen: &Snapshot, least: usize) -> Vec<Field> {
     let elements = &screen.elements;
-    let title = screen
-        .apps
-        .first()
-        .and_then(|(_, a)| a.window_title.as_deref());
-    let (_, front) = windows(elements, title.unwrap_or_default());
-    let front = open_dialog(elements, front).or(front);
+    let (_, front) = windows(elements, title(screen));
+    let dialog = open_dialog(elements, front);
+    let least = if dialog.is_some() { FIELDS } else { least };
+    let front = dialog.or(front);
     let is_in_front = |i: usize| front.is_none_or(|f| upward(elements, i).any(|a| a == f));
     let pages = (0..elements.len()).filter(|i| {
         elements[*i].role == Role::WebArea
@@ -359,7 +364,38 @@ fn in_front(screen: &Snapshot) -> Vec<Field> {
     let is_a_page = |i: usize| elements[i].role == Role::WebArea && is_in_front(i);
     let front = front.filter(|_| !(0..elements.len()).any(is_a_page));
     let form = form.or_else(|| Some(form::read(elements, front?)));
-    form.filter(|f| f.len() >= FIELDS).unwrap_or_default()
+    form.filter(|f| f.len() >= least).unwrap_or_default()
+}
+
+/// Whether the lower edge of the page cuts `f` off, and all of it is in view
+/// once that was scrolled on.
+fn is_cut_off(elements: &[Element], f: &Field) -> bool {
+    let Some(((page, seen, by), group)) = scrolled(elements).zip(f.group) else {
+        return false;
+    };
+    if !upward(elements, group).any(|a| elements[a].token == page.token) {
+        return false;
+    }
+    let group = elements[group].frame;
+    let below = group.max_y() - seen.max_y();
+    below > 0.0 && below <= by && group.y - seen.y >= by
+}
+
+/// The first button after `fields`, or else on the page, that is called one of
+/// `words`.
+fn button_after<'a>(
+    elements: &'a [Element],
+    fields: &[Field],
+    words: &[&str],
+) -> Option<&'a Element> {
+    let last = fields.iter().flat_map(|f| f.at.iter().copied()).max();
+    let page = || elements.iter().position(|e| e.role == Role::WebArea);
+    let after = elements.iter().skip(last.or_else(page).unwrap_or(0));
+    let mut buttons = after.filter(|e| e.role == Role::Button);
+    buttons.find(|e| {
+        let key = format!("{} ", label_key(&e.label));
+        words.iter().any(|w| key.starts_with(&format!("{w} ")))
+    })
 }
 
 /// What is known of a question.
@@ -425,10 +461,17 @@ pub struct Filling {
     opened: bool,
     back: Option<String>,
     scrolls: u32,
+    /// What the window was called when the form was scrolled on.
+    page: Option<String>,
     /// "Save" was pressed, or whatever ends it here.
     ended: Option<String>,
     /// It did not take that.
     unpressed: Option<String>,
+    /// Lists that the model was asked about with their entries: the keys.
+    offered: Vec<String>,
+    /// The boxes that it was asked about, each time: the key of the question,
+    /// and what they are called.
+    boxes: Vec<(String, Vec<String>)>,
     /// The page did not take what is in this field: its key, and its name.
     refused: Vec<(String, String)>,
     /// Numbers that the model came to by itself.
@@ -437,9 +480,22 @@ pub struct Filling {
     refuses: bool,
     /// What was written in last.
     last: Option<String>,
+    /// Numbers that were written with commas: the question, and the number
+    /// without them.
+    grouped: Vec<(String, String)>,
     /// How often that was pressed, and what leads to the text.
     ends: u32,
     opens: u32,
+}
+
+/// "1150" for "1,150". `None`: it is no number with such commas.
+fn without_commas(value: &str) -> Option<String> {
+    let (whole, part) = value.split_once('.').unwrap_or((value, "0"));
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let (first, groups) = whole.split_once(',')?;
+    let fits = digits(first) && first.len() <= 3 && digits(part);
+    let fits = fits && groups.split(',').all(|g| g.len() == 3 && digits(g));
+    fits.then(|| value.replace(',', ""))
 }
 
 fn key(f: &Field) -> String {
@@ -464,10 +520,14 @@ impl Filling {
             opened: false,
             back: None,
             scrolls: 0,
+            page: None,
             ended: None,
             unpressed: None,
+            offered: Vec::new(),
+            boxes: Vec::new(),
             refused: Vec::new(),
             guessed: Vec::new(),
+            grouped: Vec::new(),
             refuses: false,
             last: None,
             ends: 0,
@@ -499,6 +559,37 @@ impl Filling {
             },
             _ => false,
         }
+    }
+
+    /// What the user wants, without what goes in the form.
+    fn asks(&self) -> &str {
+        let given = self.wish.text.as_deref();
+        let before = given.and_then(|text| self.request.split(text).next());
+        before.unwrap_or(&self.request)
+    }
+
+    /// Whether some boxes of `f` were out of view when the model was asked
+    /// about it.
+    fn has_more_boxes(&self, f: &Field) -> bool {
+        let key = key(f);
+        let times = self.boxes.iter().filter(|(k, _)| *k == key);
+        let times: Vec<&Vec<String>> = times.map(|(_, boxes)| boxes).collect();
+        let is_new = |b: &String| !times.iter().any(|boxes| boxes.contains(b));
+        // A page can also call them something else each time.
+        times.len() < SCROLLS as usize && f.boxes().iter().any(is_new)
+    }
+
+    /// Whether `screen` is further down the page with the form. There may be
+    /// one long question in view, or none.
+    fn is_further_down(&self, screen: &Snapshot) -> bool {
+        let page = self.page.as_deref().filter(|p| !p.is_empty());
+        page == Some(title(screen))
+    }
+
+    /// The form in front, if there is one.
+    fn form(&self, screen: &Snapshot) -> Vec<Field> {
+        let further = self.is_further_down(screen);
+        in_front(screen, if further { 1 } else { FIELDS })
     }
 
     fn about(&mut self, key: &str) -> Option<&mut Known> {
@@ -543,6 +634,7 @@ impl Filling {
                 Did::Step { failed, .. } => failed.as_ref(),
                 _ => None,
             });
+            let offered = self.offered.contains(key);
             let Some(known) = self.about(key) else {
                 continue;
             };
@@ -556,10 +648,11 @@ impl Filling {
                 (Some(StepError::Platform(PlatformError::NoSuchChoice { choices, .. })), _) => {
                     match &*known {
                         // It was asked with those before.
-                        Known::Write(_, n) if *n >= TRIES => Known::Failed,
+                        _ if offered => Known::Failed,
                         // "Master's degree in Economics" for "Master's degree".
-                        Known::Write(v, n) if meant(v, choices).is_some() => {
-                            Known::Write(meant(v, choices).unwrap_or_default().into(), *n)
+                        // That the page had changed before does not count.
+                        Known::Write(v, _) if meant(v, choices).is_some_and(|m| m != v) => {
+                            Known::Write(meant(v, choices).unwrap_or_default().into(), 1)
                         }
                         _ => Known::Choices(choices.clone()),
                     }
@@ -577,7 +670,9 @@ impl Filling {
             return String::new();
         };
         *tries += 1;
+        let plain = without_commas(value);
         let steps = form::steps(elements, f, value);
+        self.grouped.extend(plain.map(|p| (id.clone(), p)));
         if steps.is_empty() {
             self.learn(f, Known::Set);
         }
@@ -612,6 +707,8 @@ impl Filling {
         let f = n.checked_sub(1).and_then(|n| self.asked.get(n)).cloned()?;
         let text = self.text.clone().unwrap_or_default();
         let value = said.and_then(|said| form::wanted(&f, said, &text, self.today.as_deref()));
+        let all = |v: String| form::all_of_its_list(&f, &v, &text, self.asks()).unwrap_or(v);
+        let value = value.map(all);
         let tries = match self.about(&key(&f)) {
             Some(Known::Choices(_)) => 1,
             _ => 0,
@@ -628,6 +725,8 @@ impl Filling {
             None if once && a_date && said.is_some() => self.learn(&f, Known::Again),
             // What the page did not take is still in it.
             None if !once && !a_date => self.learn(&f, Known::Write(String::new(), tries)),
+            // None of the boxes that came into view later.
+            None if self.about(&key(&f)) == Some(&mut Known::Set) => {}
             None => self.learn(&f, Known::Unsaid),
         }
         Some(f)
@@ -700,16 +799,18 @@ impl Filling {
                 self.ended = Some(button);
             }
             if !missed {
-                self.find_emptied(&in_front(screen), true);
+                self.find_emptied(&self.form(screen), true);
             }
-            let goes_on = missed || self.asks_for_another(elements, &in_front(screen));
+            let fields = self.form(screen);
+            let goes_on = missed || self.is_to_write(&fields);
+            let goes_on = goes_on || self.asks_for_another(elements, &fields);
             if !goes_on || self.ends >= PRESSES {
                 return Some(self.done());
             }
             self.ended = None;
         }
-        let fields = in_front(screen);
-        if fields.is_empty() {
+        let fields = self.form(screen);
+        if fields.is_empty() && !self.is_further_down(screen) {
             return match self.known.is_empty() {
                 true => self.go_back(elements).or_else(|| wait_for_a_page(view)),
                 false => Some(self.done()),
@@ -731,14 +832,8 @@ impl Filling {
             }
         }
         // What is known and was not reached before needs no question.
-        let mut steps = String::new();
-        for f in &fields {
-            if matches!(self.about(&key(f)), Some(Known::Write(..))) {
-                steps.push_str(&self.write(elements, f));
-            }
-        }
-        if !steps.is_empty() {
-            return Some(Next::Say(steps));
+        if let Some(steps) = self.write_all(elements, &fields) {
+            return Some(steps);
         }
         if hears {
             return Some(Next::Wait);
@@ -748,9 +843,15 @@ impl Filling {
         self.leave_orders_out(&fields);
         let text = self.text.clone().unwrap_or_default();
         let today = view.today.as_deref().and_then(Day::read);
+        let goes_on = self.goes_on(view, elements, &fields);
         for f in &fields {
+            // With "Welding" out of view, the small model took "Photography".
+            if goes_on && is_cut_off(elements, f) {
+                continue;
+            }
             let mut f = f.clone();
             let refused = self.refused.iter().any(|(k, _)| *k == key(&f));
+            let (boxes, more) = (f.boxes().to_vec(), self.has_more_boxes(&f));
             match self.about(&key(&f)) {
                 None if !f.name.is_empty() => {
                     let token = f.at.first().and_then(|i| elements.get(*i)).map(|e| e.token);
@@ -759,10 +860,17 @@ impl Filling {
                         f.takes = Takes::One(entries.clone());
                     }
                 }
-                Some(Known::Choices(c)) => f.takes = Takes::One(c.clone()),
+                Some(Known::Choices(c)) => {
+                    f.takes = Takes::One(c.clone());
+                    self.offered.push(key(&f));
+                }
                 Some(Known::Again) if refused => f.takes = Takes::Number,
                 Some(Known::Again) => {}
+                Some(Known::Set | Known::Unsaid) if more => {}
                 _ => continue,
+            }
+            if !boxes.is_empty() {
+                self.boxes.push((key(&f), boxes));
             }
             match Stretches::of(&f, &text, &self.headings, today) {
                 Some(s) => self.how_long.push((f, s)),
@@ -788,6 +896,18 @@ impl Filling {
             return Some(Next::Ask(questions));
         }
         Some(self.further(view, elements, &fields))
+    }
+
+    /// Whether it is known what goes in one of `fields`, and not in there yet.
+    fn is_to_write(&mut self, fields: &[Field]) -> bool {
+        let mut fields = fields.iter();
+        fields.any(|f| matches!(self.about(&key(f)), Some(Known::Write(..))))
+    }
+
+    /// The steps for these. `None`: there is nothing to do.
+    fn write_all(&mut self, elements: &[Element], fields: &[Field]) -> Option<Next> {
+        let steps: String = fields.iter().map(|f| self.write(elements, f)).collect();
+        (!steps.is_empty()).then_some(Next::Say(steps))
     }
 
     /// Whether the page did not take the form, and there is something else to
@@ -842,29 +962,37 @@ impl Filling {
             return;
         }
         for f in empty {
-            self.learn(f, Known::Failed);
+            // A field for numbers, which was not told to be one.
+            let id = key(f);
+            let plain = self.grouped.iter().position(|(k, _)| *k == id);
+            let plain = plain.map(|i| self.grouped.remove(i).1);
+            self.learn(f, plain.map_or(Known::Failed, |p| Known::Write(p, 1)));
         }
+    }
+
+    /// Whether there may be more of the form below what is in view.
+    fn goes_on(&self, view: &TaskView, elements: &[Element], fields: &[Field]) -> bool {
+        let has = |words| button_after(elements, fields, words).is_some();
+        // A bar with the button in it can be in view all the time.
+        let is_cut = fields.iter().any(|f| is_cut_off(elements, f));
+        let is_last = (has(SAVE) || has(SUBMIT)) && !is_cut;
+        let stuck = matches!(view.did.last(), Some(Did::Step { action, idle: true, .. })
+            if matches!(**action, Action::Scroll { .. }));
+        !is_last && !stuck && self.scrolls < SCROLLS
     }
 
     /// All in view is seen to: what is below it, and then the end.
     fn further(&mut self, view: &TaskView, elements: &[Element], fields: &[Field]) -> Next {
         self.find_emptied(fields, false);
-        let last = fields.iter().flat_map(|f| f.at.iter().copied()).max();
-        let ends = |words: &[&str]| {
-            let after = elements.iter().skip(last.unwrap_or(0));
-            let mut buttons = after.filter(|e| e.role == Role::Button);
-            buttons.find(|e| {
-                let key = format!("{} ", label_key(&e.label));
-                words.iter().any(|w| key.starts_with(&format!("{w} ")))
-            })
-        };
-        let is_last = ends(SAVE).or_else(|| ends(SUBMIT)).is_some();
-        let stuck = matches!(view.did.last(), Some(Did::Step { action, idle: true, .. })
-            if matches!(**action, Action::Scroll { .. }));
-        if !is_last && !stuck && self.scrolls < SCROLLS {
+        if let Some(steps) = self.write_all(elements, fields) {
+            return steps;
+        }
+        if self.goes_on(view, elements, fields) {
             self.scrolls += 1;
+            self.page = view.screen.as_deref().map(|s| title(s).to_string());
             return Next::Say(json(&scroll(elements, true)));
         }
+        let ends = |words| button_after(elements, fields, words);
         if let Some(e) = self.wish.end.and_then(ends) {
             self.ended = Some(e.label.clone());
             self.unpressed = None;
@@ -903,7 +1031,7 @@ impl Filling {
                 || view
                     .screen
                     .as_deref()
-                    .is_some_and(|s| !in_front(s).is_empty()))
+                    .is_some_and(|s| !in_front(s, FIELDS).is_empty()))
         {
             return;
         }

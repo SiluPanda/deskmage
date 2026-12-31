@@ -40,6 +40,7 @@ use deskmage_core::action::{Action, Condition, ElementQuerySpec, MAX_LABEL_LEN, 
 use deskmage_core::action::{DEFAULT_DRAG_MS, MouseButton};
 use deskmage_core::firewall::is_terminal;
 use deskmage_core::firewall::normalize::is_invisible;
+use deskmage_core::geometry::Rect;
 use deskmage_core::keys::KeyCombo;
 use deskmage_core::platform::PlatformError;
 use deskmage_core::runner::StepError;
@@ -1344,28 +1345,48 @@ fn json(a: &Action) -> String {
     s
 }
 
-/// Most of a page, in the largest thing on the screen that scrolls.
-fn scroll(elements: &[Element], down: bool) -> Action {
-    let area = |e: &&Element| e.frame.w * e.frame.h;
-    let largest = |want: fn(&Role) -> bool| {
-        elements
-            .iter()
-            .filter(|e| want(&e.role) && e.frame.w > 0.0 && e.frame.h > 0.0)
-            .max_by(|a, b| area(a).total_cmp(&area(b)))
+/// What the screen shows of `elements[i]`: the rest is scrolled out of what is
+/// around it.
+fn in_view(elements: &[Element], i: usize) -> Option<Rect> {
+    let holds = |r: &Role| {
+        matches!(
+            r,
+            Role::ScrollArea | Role::WebArea | Role::Window | Role::Dialog
+        )
     };
-    let e = largest(|r| {
+    let around = upward(elements, i).skip(1).map(|a| &elements[a]);
+    let mut around = around.filter(|e| holds(&e.role) && !e.frame.is_empty());
+    around.try_fold(elements[i].frame, |f, e| f.intersection(&e.frame))
+}
+
+/// The largest thing on the screen that scrolls, what is in view of it, and how
+/// far it goes at once: most of that. The wheel turns in its middle. That of a
+/// long list can be far below the window.
+fn scrolled(elements: &[Element]) -> Option<(&Element, Rect, f64)> {
+    let largest = |want: fn(&Role) -> bool| {
+        let all = (0..elements.len()).filter(|i| want(&elements[*i].role));
+        let all = all.filter_map(|i| Some((&elements[i], in_view(elements, i)?)));
+        all.filter(|(e, seen)| seen.contains(e.frame.center()))
+            .max_by(|(_, a), (_, b)| a.area().total_cmp(&b.area()))
+    };
+    let (e, seen) = largest(|r| {
         matches!(
             r,
             Role::ScrollArea | Role::WebArea | Role::List | Role::Table
         )
     })
-    .or_else(|| largest(|r| matches!(r, Role::Window | Role::Dialog)));
+    .or_else(|| largest(|r| matches!(r, Role::Window | Role::Dialog)))?;
+    Some((e, seen, (seen.h * 0.7).clamp(80.0, 2000.0)))
+}
+
+fn scroll(elements: &[Element], down: bool) -> Action {
+    let page = scrolled(elements);
     #[allow(clippy::cast_possible_truncation)]
-    let page = e.map_or(400, |e| (e.frame.h * 0.7).clamp(80.0, 2000.0) as i32);
+    let by = page.map_or(400, |(_, _, by)| by as i32);
     Action::Scroll {
-        target: e.map(|e| Target::token(e.token)),
+        target: page.map(|(e, ..)| Target::token(e.token)),
         dx: 0,
-        dy: if down { page } else { -page },
+        dy: if down { by } else { -by },
     }
 }
 
