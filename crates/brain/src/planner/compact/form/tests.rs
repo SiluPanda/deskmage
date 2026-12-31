@@ -389,6 +389,99 @@ fn a_list_is_made_of_what_the_text_has() {
     }
 }
 
+/// Asked about little else, the small model left out one of three.
+#[test]
+fn what_a_list_has_besides_is_ticked_too() {
+    let of = [
+        "Baking",
+        "C",
+        "C#",
+        "Excel",
+        "First aid",
+        "Health and safety",
+        "Welding",
+    ];
+    let told = |(name, hint): (&str, &str), said: &str, text: &str, asks: &str| {
+        let takes = Takes::Any(of.map(str::to_string).to_vec());
+        let mut field = Field::new(0, name, takes);
+        field.say(hint);
+        all_of_its_list(&field, said, text, asks).unwrap_or_else(|| said.to_string())
+    };
+    const ASKS: &str = "fill in the application from my CV and save it";
+    let skills = |said: &str, text: &str| {
+        let question = ("Skills", "Tick those on your CV.");
+        told(question, said, text, ASKS)
+    };
+
+    let all = "Baking, First aid, Welding";
+    for text in [
+        "Skills\nBaking, First aid, Welding\nOther details\nOpen to relocating: Yes",
+        "Skills: Welding, baking and first aid.",
+        "- Skills: Welding; Baking; First aid",
+        "Languages: Dutch, English. Skills: Baking, First aid, and Welding. Phone: 555 0100",
+        "Baking · Carpentry · First aid · Welding",
+        "Skills|Baking|First aid|Welding",
+    ] {
+        for said in ["First aid, Welding", "Baking, Welding", all] {
+            assert_eq!(skills(said, text), all, "{said}, of {text}");
+        }
+    }
+    let safe = "Health and safety, Welding, Excel";
+    assert_eq!(
+        skills("Excel, Welding", safe),
+        "Excel, Health and safety, Welding"
+    );
+    assert_eq!(
+        skills("C#, Excel", "Excel, C#, Welding"),
+        "C#, Excel, Welding"
+    );
+
+    for (said, text) in [
+        // It may be a list to choose from.
+        ("Baking", "Baking, Excel, Welding"),
+        ("Baking, Excel", "Baking, Excel, First aid, Welding"),
+        // The text says what is chosen, or what is not.
+        (
+            "Baking, Welding",
+            "Courses: Baking, Excel, Welding. We take baking and welding.",
+        ),
+        (
+            "Baking, Welding",
+            "Courses: Baking, Excel, Welding. All but Excel, please.",
+        ),
+        ("Baking, Welding", "Baking, no Excel, Welding"),
+        ("Baking, Welding", "Baking, Excel (long ago), Welding"),
+        // These are no lists, or not one.
+        (
+            "Baking, Welding",
+            "I like baking, Excel, first aid and welding.",
+        ),
+        ("Baking, Welding", "Baking, First aid\nWelding, Excel"),
+        ("Baking, Welding", "Baking\nExcel\nWelding"),
+        ("C#, Excel", "C#, Excel, C++"),
+    ] {
+        assert_eq!(skills(said, text), said, "{text}");
+    }
+    // It may want fewer than the text has.
+    for (name, hint) in [
+        ("Skills", "Choose up to two."),
+        ("Your top 2 skills", ""),
+        ("Skills (max. 2)", ""),
+    ] {
+        let (two, text) = ("Baking, Welding", "Baking, Excel, Welding");
+        assert_eq!(told((name, hint), two, text, ASKS), two, "{name} {hint}");
+    }
+    // The user has said what to tick, and the small model was not told.
+    for asks in [
+        "fill in the application from my CV, but do not tick Excel",
+        "fill in the application from my CV, and tick only welding",
+        "fill in the application from my CV, with two of the skills",
+    ] {
+        let (two, text) = ("Baking, Welding", "Baking, Excel, Welding");
+        assert_eq!(told(("Skills", ""), two, text, asks), two, "{asks}");
+    }
+}
+
 /// What the model is asked before anything else is a question like any other.
 #[test]
 fn the_sample_is_as_long_as_most_forms() {

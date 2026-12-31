@@ -251,6 +251,38 @@ fn a_form_is_filled_in_from_a_text_behind_a_tab() {
     assert_eq!(end, [want]);
 }
 
+/// The model left one out of three: that is ticked as well, unless the user has
+/// said something about it.
+#[test]
+fn what_the_model_leaves_out_is_ticked_unless_the_user_said_so() {
+    let bottom = page("Job Desk", BOTTOM);
+    let cv = page(
+        "Job Desk",
+        "        tab \"CV\" !\n        tab \"Application\"",
+    );
+    let text = CV.replace("English, Spanish", "English, French, Spanish");
+    let all = &["English = 1", "French = 1", "Spanish = 1"][..];
+    for (request, ticked) in [
+        ("fill in the application from my CV", all),
+        (
+            "fill in the application from my CV, but do not tick Spanish",
+            &all[..2],
+        ),
+    ] {
+        let mut play = Play::new(request);
+        assert_eq!(play.steps(&bottom, Some("Job Desk")), ["press CV"]);
+        assert_eq!(play.steps(&cv, Some(&text)), ["press Application"]);
+        play.question(&bottom);
+        let done = play.answer("1: -\n2: English, French", |_| None);
+        assert_eq!(done, ticked, "{request}");
+    }
+    // What goes in the form is no such word of the user.
+    let mut play = Play::new("fill in the form: Languages: English, French, Spanish");
+    play.question(&bottom);
+    let done = play.answer("1: -\n2: English, French", |_| None);
+    assert_eq!(done, all);
+}
+
 /// Chrome on a Mac has the entries of a list only once it is open. The first try
 /// tells them, also where the page had just changed before that.
 #[test]

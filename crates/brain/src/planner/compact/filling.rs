@@ -518,6 +518,13 @@ impl Filling {
         }
     }
 
+    /// What the user wants, without what goes in the form.
+    fn asks(&self) -> &str {
+        let given = self.wish.text.as_deref();
+        let before = given.and_then(|text| self.request.split(text).next());
+        before.unwrap_or(&self.request)
+    }
+
     fn about(&mut self, key: &str) -> Option<&mut Known> {
         let mut all = self.known.iter_mut();
         all.find(|(_, k, _)| k == key).map(|(_, _, known)| known)
@@ -633,6 +640,8 @@ impl Filling {
         let f = n.checked_sub(1).and_then(|n| self.asked.get(n)).cloned()?;
         let text = self.text.clone().unwrap_or_default();
         let value = said.and_then(|said| form::wanted(&f, said, &text, self.today.as_deref()));
+        let all = |v: String| form::all_of_its_list(&f, &v, &text, self.asks()).unwrap_or(v);
+        let value = value.map(all);
         let tries = match self.about(&key(&f)) {
             Some(Known::Choices(_)) => 1,
             _ => 0,

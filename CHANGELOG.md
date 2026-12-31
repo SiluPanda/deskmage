@@ -16,6 +16,9 @@ All notable changes to `deskmage` are documented in this file.
 - **A word that is also a heading of the page** was cut out of longer words, as our local
   model read it: with a heading "Work", the company "Larkspur Works" could become
   "Larkspur s" in a form.
+- **Check boxes:** where a text has a list, such as the skills in a CV, our local model left
+  out one of three now and then. That one is now ticked, too, unless your request names it.
+  [SkyBench](docs/MODEL.md#forms-on-the-web) showed us both.
 
 ## [0.3.4] — 2026-12-29
 

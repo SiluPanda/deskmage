@@ -707,6 +707,80 @@ pub fn wanted(field: &Field, said: &str, text: &str, today: Option<&str>) -> Opt
     }
 }
 
+/// `said`, and what it leaves out of the list that it is from, as in "Skills:
+/// Baking, Excel, Welding". Asked about little else, the small model leaves out
+/// one of three now and then. `None`: it is all there, or it may be meant so.
+/// `asks`: what the user wants, which the small model does not know.
+pub fn all_of_its_list(field: &Field, said: &str, text: &str, asks: &str) -> Option<String> {
+    let Takes::Any(of) = &field.takes else {
+        return None;
+    };
+    // "But do not tick Welding."
+    let asks = format!(" {} ", label_key(asks));
+    let mut names = of.iter().chain([&field.name]).map(|n| label_key(n));
+    if names.any(|n| asks.contains(&format!(" {n} "))) {
+        return None;
+    }
+    // "Choose up to two."
+    let asks = format!("{} {}", field.name, field.hint);
+    let mut words = asks.split(|c: char| !c.is_alphanumeric());
+    if words.any(|w| days::counted(w).is_some() || w.parse::<u32>().is_ok()) {
+        return None;
+    }
+    // What the text says again may be what is chosen of the list, or what is
+    // not: "all but Excel".
+    let words = label_key(text);
+    let words: Vec<&str> = words.split(' ').collect();
+    let is_said_once = |n: &usize| {
+        let name = label_key(&of[*n]);
+        let name: Vec<&str> = name.split(' ').collect();
+        words.windows(name.len()).filter(|w| *w == name).count() == 1
+    };
+    let chosen = chosen(of, said);
+    let left_out = lists(of, text).find_map(|list| {
+        let is_from_it = !chosen.is_empty() && chosen.iter().all(|n| list.contains(n));
+        let more: Vec<usize> = list.into_iter().filter(|n| !chosen.contains(n)).collect();
+        // With half of it or less, it may be a list to choose from.
+        let is_most = (1..chosen.len()).contains(&more.len());
+        (is_from_it && is_most).then_some(more)
+    })?;
+    if !chosen.iter().any(is_said_once) || !left_out.iter().all(is_said_once) {
+        return None;
+    }
+    let all = of.iter().enumerate();
+    let all = all.filter(|(n, _)| chosen.contains(n) || left_out.contains(n));
+    let all: Vec<&str> = all.map(|(_, name)| &**name).collect();
+    Some(all.join(", "))
+}
+
+/// Which of the choices are in each list of `text`. A list is on one line, with
+/// or without a name before it. What is below each other may be a table, and
+/// not all of it meant.
+fn lists<'a>(of: &'a [String], text: &'a str) -> impl Iterator<Item = Vec<usize>> + 'a {
+    let one = |s: &str| {
+        let s = s.trim().to_lowercase();
+        of.iter().position(|c| c.to_lowercase() == s)
+    };
+    let choices = move |s: &str| -> Vec<usize> {
+        let s = s.trim();
+        let s = s.strip_prefix("and ").unwrap_or(s);
+        let two = || {
+            let (a, b) = s.split_once(" and ").or_else(|| s.split_once(" & "))?;
+            Some(vec![one(a)?, one(b)?])
+        };
+        let one = one(s).map(|n| vec![n]);
+        one.or_else(two).unwrap_or_default()
+    };
+    let sentences = text.lines().flat_map(|l| l.split(". "));
+    sentences.map(move |s| {
+        let list = s.rsplit_once(':').map_or(s, |(_, list)| list);
+        let list = list.trim_start_matches(['-', '*', '•', ' ']);
+        let list = list.trim_end_matches(['.', ' ']);
+        let parts = list.split([',', ';', '·', '•', '|', '、', '，']);
+        parts.flat_map(choices).collect()
+    })
+}
+
 /// Whether the numbers of `sum` are all in `text`. Small ones may be there in
 /// words, or be counted. A model can also work something out in its head, and
 /// it does that badly.
