@@ -15,6 +15,7 @@ use deskmage_core::snapshot::{Element, Role};
 
 use super::{Field, after};
 use crate::task::order_to_save;
+use crate::unsent::letter;
 
 /// What the button that saves a form starts with.
 const SAVE: &[&str] = &["save"];
@@ -93,6 +94,12 @@ impl End {
     /// `what` is all that `request` says after "fill in". It ends with what goes
     /// in the form, if that is `given`. The form is called `form`.
     pub fn read(request: &str, what: &str, given: &str, form: &[String]) -> End {
+        // "… from this letter. Dear Ms Lee, please register for the course"
+        let given = if given.is_empty() {
+            letter(what)
+        } else {
+            given
+        };
         let asks = what.strip_suffix(given).unwrap_or(what);
         let first = words(&request[..request.len() - what.len()]);
         let (mut asks, mut remark) = (words(asks), words(given));
@@ -713,13 +720,18 @@ impl Said<'_> {
         if button.saves() {
             return Some(end);
         }
-        // Theirs comes last, and not just as "please submit it by Friday".
-        // "Press officer" is a job.
+        // Theirs comes last, and not just as "please submit it by Friday". And
+        // a "press officer" is a job.
         let has_a_name = !button.called.is_empty() && button.starts != OTHER;
-        let is_theirs = self.colon.is_some()
-            || at > 0 && self.gap(at) == Gap::Sentence && button.starts != OTHER
-            || is_in(self.before(at), "and then")
-            || has_a_name;
+        let goes_in = self.colon.is_none();
+        let is_theirs = match self.before(at) {
+            _ if has_a_name => true,
+            "then" => true,
+            // "Come along and register", "Sign up now!" is what a flyer says.
+            "and" => !goes_in || button.is_to_send() || self.gap(at - 1) > Gap::None,
+            _ if button.is_to_send() => !goes_in || at > 0 && self.gap(at) == Gap::Sentence,
+            _ => !goes_in && self.gap(at) < Gap::Sentence,
+        };
         // "Please fill in the form and submit it" is from a letter.
         let is_in_a_letter = self.colon.is_none()
             && ((0..at).any(|i| self.text(i) == "fill")

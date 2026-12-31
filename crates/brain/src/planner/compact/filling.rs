@@ -26,6 +26,7 @@ use super::stretches::Stretches;
 use super::{Did, TaskView, Turn, json, named, open_dialog, scroll, scrolled, upward, windows};
 use crate::task::days::Day;
 use crate::task::{has_saved, not_saved, save_button};
+use crate::unsent::letter;
 
 mod ending;
 mod pressed;
@@ -197,7 +198,9 @@ impl Wish {
             "description",
             "article",
         ];
-        let what = after(request, &FILL)?;
+        // "Answer this mail. Dear Ann, please fill in the form"
+        let is_said = |what: &&str| what.len() > letter(request).len();
+        let what = after(request, &FILL).filter(is_said)?;
         let form = name_at(what)?;
         let form: Vec<String> = form.split(' ').map(str::to_string).collect();
         let is_form = |w: &String| FORMS.iter().any(|f| w.starts_with(f));
