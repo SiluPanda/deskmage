@@ -1626,8 +1626,7 @@ impl CompactPlanner {
 
     fn look_at(&self, view: &TaskView, hears: bool) -> Option<Next> {
         let mut filling = lock(&self.filling);
-        let goes_on = |f: &Filling| f.request == view.request && !view.did.is_empty();
-        if !filling.as_ref().is_some_and(goes_on) {
+        if !filling.as_ref().is_some_and(|f| f.is_of(view)) {
             // Whatever the model still says is about another one.
             *lock(&self.listening) = None;
             *filling = Filling::new(&view.request);
@@ -1805,11 +1804,6 @@ impl CompactPlanner {
     }
 }
 
-/// Whether all of the text in front is of use for `task`.
-pub(super) fn reads(task: &TaskView) -> bool {
-    Filling::reads(task)
-}
-
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -1832,7 +1826,9 @@ impl Planner for CompactPlanner {
     }
 
     fn reads(&self, task: &TaskView) -> bool {
-        reads(task)
+        let its = lock(&self.filling).clone().filter(|f| f.is_of(task));
+        let filling = its.or_else(|| Filling::new(&task.request));
+        filling.is_some_and(|f| f.reads(task))
     }
 
     fn lists(&self, task: &TaskView) -> bool {

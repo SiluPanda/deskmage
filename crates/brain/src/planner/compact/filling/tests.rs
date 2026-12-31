@@ -57,6 +57,25 @@ fn page(title: &str, lines: &str) -> Arc<Snapshot> {
     })
 }
 
+/// `page` with one more thing on it, in the element `inside`.
+fn and(page: &Snapshot, inside: usize, role: &str, label: &str) -> Arc<Snapshot> {
+    let mut page = page.clone();
+    let i = page.elements.len();
+    let mut e = page.elements[inside].clone();
+    e.token = ElementToken::new(7, u32::try_from(i).unwrap());
+    e.identity = i as u64;
+    e.parent = Some(u32::try_from(inside).unwrap());
+    e.role = Role::from_name(role);
+    e.label = label.into();
+    page.elements.push(e);
+    Arc::new(page)
+}
+
+/// `page` once it took the form.
+fn saved(page: &Snapshot) -> Arc<Snapshot> {
+    and(page, 1, "static_text", "Draft saved")
+}
+
 const CV: &str = "Dana Whitfield\nPortland · dana@example.com · 555 0100\nWork\n\
                   Nurse at Fernway Clinic, 2019 to now\nLanguages: English, Spanish";
 
@@ -91,7 +110,7 @@ impl Play {
     /// What comes next with `screen` in front, which says `text`.
     fn at(&mut self, screen: &Arc<Snapshot>, text: Option<&str>) -> Option<Next> {
         self.view.screen = Some(screen.clone());
-        let reads = Filling::reads(&self.view);
+        let reads = self.filling.clone().reads(&self.view);
         self.view.text = text.filter(|_| reads).map(Arc::from);
         self.filling.next(&self.view, false)
     }
@@ -152,6 +171,7 @@ impl Play {
                 Action::SetValue { target, value } => format!("{} = {value}", label(target)),
                 Action::Press { target } => format!("press {}", label(target)),
                 Action::Scroll { .. } => "scroll".into(),
+                Action::WaitFor { .. } => "wait".into(),
                 other => format!("{other:?}"),
             });
             let failed = fails(told.last().unwrap());
@@ -245,7 +265,7 @@ fn a_form_is_filled_in_from_a_text_behind_a_tab() {
     let done = play.answer("1: FERN-2027\n2: English, Spanish", |_| None);
     assert_eq!(done, ["English = 1", "Spanish = 1"]);
     assert_eq!(play.steps(&bottom, None), ["press Save draft"]);
-    let end = play.steps(&bottom, None);
+    let end = play.steps(&saved(&bottom), None);
     let want = "Done: Filled in 4 fields. The text does not say: Referral code. \
                 Left for you: Password, I agree to the terms.";
     assert_eq!(end, [want]);
@@ -279,7 +299,7 @@ fn boxes_that_come_into_view_are_asked_about_too() {
         assert_eq!(play.steps(&bottom, None), ["press Save draft"]);
         let want = "Done: Filled in 2 fields. The text does not say: Email, Highest level of \
                     education, Referral code. Left for you: Password, I agree to the terms.";
-        assert_eq!(play.steps(&bottom, None), [want]);
+        assert_eq!(play.steps(&saved(&bottom), None), [want]);
     }
 }
 
@@ -370,7 +390,7 @@ fn a_form_goes_on_where_few_of_its_fields_are_in_view() {
     assert_eq!(play.steps(&end, None), ["press Save draft"]);
     let want = "Done: Filled in 2 fields. The text does not say: Email, Highest level of \
                 education. Left for you: Password.";
-    assert_eq!(play.steps(&end, None), [want]);
+    assert_eq!(play.steps(&saved(&end), None), [want]);
     // It is another page.
     let other = page("Newsletter", &format!("{long}{button}"));
     let end = start().steps(&other, None);
@@ -996,7 +1016,10 @@ fn a_button_that_moved_is_pressed_again() {
     let steps = says(&mut play);
     assert_eq!(play.run(&steps, moved), ["press Save draft"]);
     assert_eq!(play.steps(&form, None), ["press Save draft"]);
-    assert_eq!(play.steps(&form, None), ["Done: Filled in 3 fields."]);
+    assert_eq!(
+        play.steps(&saved(&form), None),
+        ["Done: Filled in 3 fields."]
+    );
 
     let mut play = filled();
     for _ in 0..3 {
@@ -1032,7 +1055,7 @@ fn a_field_that_the_page_does_not_take_is_asked_for_as_a_number() {
         Arc::new(form)
     };
     let guests = with_cursor("Guests");
-    let saved = || {
+    let pressed = || {
         let request = "fill in this form: Dana, Portland, with Ann and Ben. Then press Save draft";
         let mut play = Play::new(request);
         play.question(&form);
@@ -1041,27 +1064,27 @@ fn a_field_that_the_page_does_not_take_is_asked_for_as_a_number() {
         play
     };
     for taken in ["Save draft", "City"] {
-        let done = saved().steps(&with_cursor(taken), None);
+        let done = pressed().steps(&saved(&with_cursor(taken)), None);
         assert_eq!(done, ["Done: Filled in 3 fields."], "{taken}");
     }
 
-    let mut play = saved();
+    let mut play = pressed();
     assert_eq!(play.question(&guests), ["1. Guests: a number"]);
     assert_eq!(play.answer("1: 1 + 1", |_| None), ["Guests = 2"]);
     assert_eq!(play.steps(&guests, None), ["press Save draft"]);
-    let done = play.steps(&with_cursor("Save draft"), None);
+    let done = play.steps(&saved(&with_cursor("Save draft")), None);
     assert_eq!(done, ["Done: Filled in 3 fields."]);
 
     // Nobody can tell how many: then nothing is left there.
-    let mut play = saved();
+    let mut play = pressed();
     play.question(&guests);
     assert_eq!(play.answer("1: -", |_| None), ["Guests = "]);
     assert_eq!(play.steps(&guests, None), ["press Save draft"]);
-    let done = play.steps(&with_cursor("Save draft"), None);
+    let done = play.steps(&saved(&with_cursor("Save draft")), None);
     let want = "Done: Filled in 2 fields. The text does not say: Guests.";
     assert_eq!(done, [want]);
 
-    let mut play = saved();
+    let mut play = pressed();
     play.question(&guests);
     play.answer("1: 2", |_| None);
     // Something else was written in since.
@@ -1102,13 +1125,13 @@ fn a_number_that_only_the_model_knows_is_pointed_out() {
         let said = format!("1: 3\n2: {total}\n3: (210 + 9.50) * 3");
         play.answer(&said, |_| None);
         assert_eq!(play.steps(&form, None), ["press Save draft"]);
-        let done = play.steps(&form, None);
+        let done = play.steps(&saved(&form), None);
         assert_eq!(done, [format!("Done: Filled in 3 fields.{check}")]);
     }
 }
 
 /// Such a field drops what is no number, and says nothing. Neither does the
-/// page when it is saved. Then the user has to hear of it.
+/// page, which is saved all the same. Then the user has to hear of it.
 #[test]
 fn a_field_that_stayed_empty_is_not_called_filled_in() {
     let form = |values: [&str; 3]| {
@@ -1161,11 +1184,8 @@ fn a_field_that_stayed_empty_is_not_called_filled_in() {
             "" => "Done: Filled in 3 fields.".to_string(),
             name => format!("Done: Filled in 2 fields. Did not work: {name}."),
         };
-        assert_eq!(
-            play.steps(&form(pressed), None),
-            [want],
-            "{then:?} {pressed:?}"
-        );
+        let end = play.steps(&saved(&form(pressed)), None);
+        assert_eq!(end, [want], "{then:?} {pressed:?}");
     }
 }
 
@@ -1424,7 +1444,7 @@ fn a_number_that_was_dropped_is_written_without_its_commas() {
             play.steps(&form(took, "Portland"), None),
             ["press Save draft"]
         );
-        assert_eq!(play.steps(&form(took, "Portland"), None), [end]);
+        assert_eq!(play.steps(&saved(&form(took, "Portland")), None), [end]);
     }
     let last = "1: Dana\n2: Portland\n3: 1,150\n";
     let mut play = Play::new(request);
@@ -1438,7 +1458,8 @@ fn a_number_that_was_dropped_is_written_without_its_commas() {
     assert_eq!(play.steps(&empty, None), ["Rent = 1150"]);
     let full = form("1150", "Portland");
     assert_eq!(play.steps(&full, None), ["press Save draft"]);
-    assert_eq!(play.steps(&full, None), ["Done: Filled in 3 fields."]);
+    let done = play.steps(&saved(&full), None);
+    assert_eq!(done, ["Done: Filled in 3 fields."]);
 }
 
 #[test]
@@ -1455,5 +1476,261 @@ fn only_a_number_loses_its_commas() {
         ("", None),
     ] {
         assert_eq!(without_commas(value).as_deref(), plain, "{value}");
+    }
+}
+
+/// A form up to the press on `button`, with `shown` in front.
+fn pressed(button: &str, shown: &Arc<Snapshot>) -> Play {
+    pressed_in(button, shown, None)
+}
+
+/// The same, where all of the page says `text`.
+fn pressed_in(button: &str, shown: &Arc<Snapshot>, text: Option<&str>) -> Play {
+    let request = format!("fill in this form: Dana, Portland, 555 0100. Then press {button}");
+    let mut play = Play::new(&request);
+    let empty = [" = \"Dana\"", " = \"555 0100\"", " = \"Portland\""];
+    let empty = empty
+        .iter()
+        .fold(FILLED.to_string(), |s, value| s.replace(value, ""));
+    play.question(&page("Job form", &empty));
+    play.answer("1: Dana\n2: 555 0100\n3: Portland\n", |_| None);
+    assert_eq!(play.steps(shown, text), [format!("press {button}")]);
+    play
+}
+
+const FILLED: &str = r#"
+        static_text "Name"
+        text_field "Name" = "Dana"
+        static_text "Phone"
+        text_field "Phone" = "555 0100"
+        static_text "City"
+        text_field "City" = "Portland"
+        static_text "There are changes that are not saved"
+        button "Save draft"
+        button "Submit"
+"#;
+
+/// Nothing changed in that time.
+fn ran_out(_: &str) -> Option<StepError> {
+    Some(StepError::Timeout {
+        op: "wait_for",
+        ms: 3000,
+    })
+}
+
+fn unconfirmed(button: &str, saved: &str) -> String {
+    format!(
+        "Unconfirmed: I filled in 3 fields and pressed \"{button}\", but nothing on the screen \
+         shows that it was {saved}. Please check."
+    )
+}
+
+/// A click beside an open list only closes it, and some buttons do nothing.
+/// That is not called done, and it is not pressed again: it may have been sent
+/// all the same.
+#[test]
+fn a_press_that_shows_nothing_is_not_called_done() {
+    let form = page("Job form", FILLED);
+    for (button, end) in [("Save draft", "saved"), ("Submit", "sent")] {
+        let mut play = pressed(button, &form);
+        // Its server has to answer first.
+        assert_eq!(play.steps_failing(&form, ran_out), ["wait"]);
+        let want = [unconfirmed(button, end)];
+        assert_eq!(play.steps(&form, None), want);
+        // Also if it is asked once more.
+        assert_eq!(play.steps(&form, None), want);
+    }
+    // What is left for the user is said as always.
+    let button = "        button \"Save draft\"";
+    let agree = format!("        check_box \"I agree to the terms\" = \"0\"\n{button}");
+    let more = page("Job form", &FILLED.replace(button, &agree));
+    let mut play = pressed("Save draft", &more);
+    assert_eq!(play.steps_failing(&more, ran_out), ["wait"]);
+    let left = "Left for you: I agree to the terms.";
+    let want = format!("{} {left}", unconfirmed("Save draft", "saved"));
+    assert_eq!(play.steps(&more, None), [want]);
+}
+
+/// What a click does also where it goes astray: it moves the cursor, a tooltip
+/// comes where the pointer is, and what was open closes. Pages have lists of
+/// their own that do not say that they are one.
+#[test]
+fn what_any_click_does_is_no_sign_that_a_form_was_taken() {
+    let form = page("Job form", FILLED);
+    let button = |e: &&mut Element| e.label == "Save draft";
+    let mut chosen = (*form).clone();
+    let elements = &mut chosen.elements;
+    elements.iter_mut().find(button).unwrap().focused = true;
+    let mut lower = (*form).clone();
+    for e in &mut lower.elements {
+        e.frame.y += 40.0;
+    }
+    let at = form.elements.len();
+    let menu = and(&form, 1, "menu", "");
+    let menu = and(&menu, at, "menu_item", "Nurse");
+    // Some pages make their own, of plain texts. What was chosen has the same
+    // name as an entry.
+    let own = and(&form, 1, "static_text", "Nurse");
+    let list = and(&own, 1, "list", "Job");
+    let list = and(&list, at + 1, "static_text", "Nurse");
+    let list = and(&list, at + 1, "static_text", "Baker");
+    let plain = and(&form, 1, "group", "");
+    let plain = and(&plain, at, "static_text", "Nurse");
+    let plain = and(&plain, at, "static_text", "Baker");
+    let tip = and(&form, 1, "tooltip", "");
+    let tip = and(&tip, at, "static_text", "Keeps your draft");
+    for (what, before, after) in [
+        ("the cursor", &form, Arc::new(chosen)),
+        ("where it is", &form, Arc::new(lower)),
+        ("a menu", &menu, form.clone()),
+        ("a list", &list, own),
+        ("a list that does not say so", &plain, form.clone()),
+        ("a tooltip comes", &form, tip.clone()),
+        ("a tooltip goes", &tip, form.clone()),
+    ] {
+        let mut play = pressed("Save draft", before);
+        assert_eq!(play.steps_failing(&after, ran_out), ["wait"], "{what}");
+        let want = [unconfirmed("Save draft", "saved")];
+        assert_eq!(play.steps(&after, None), want, "{what}");
+    }
+}
+
+/// Anything else shows that it did something: then nothing is waited for.
+#[test]
+fn a_page_that_changes_took_the_form() {
+    let form = page("Job form", FILLED);
+    let with = |a: &str, b: &str| page("Job form", &FILLED.replace(a, b));
+    let mut off = (*form).clone();
+    let button = |e: &&mut Element| e.label == "Save draft";
+    off.elements.iter_mut().find(button).unwrap().enabled = false;
+    let done = ["Done: Filled in 3 fields."];
+    let changed = [
+        ("a new text", saved(&form)),
+        ("a new name", with("Save draft", "Saving…")),
+        ("a button that is off", Arc::new(off)),
+        ("a window's title", page("Job form (saved)", FILLED)),
+        ("a page that starts anew", with(" = \"555 0100\"", "")),
+        ("another page", page("Job form", "        heading \"Jobs\"")),
+        (
+            "a form that closes",
+            with("        button \"Save draft\"\n", ""),
+        ),
+    ];
+    for (what, now) in &changed {
+        let mut play = pressed("Save draft", &form);
+        assert_eq!(play.steps(now, None), done, "{what}");
+    }
+    // Or it takes a moment.
+    for (what, now) in &changed {
+        let mut play = pressed("Save draft", &form);
+        assert_eq!(play.steps(&form, None), ["wait"]);
+        assert_eq!(play.steps(now, None), done, "{what}");
+    }
+}
+
+/// Some pages tell of changes all the time, and none can be seen.
+#[test]
+fn a_page_that_never_rests_is_not_waited_for_without_end() {
+    let form = page("Job form", FILLED);
+    let mut play = pressed("Save draft", &form);
+    let steps = std::iter::repeat_with(|| play.steps(&form, None));
+    let waits = steps.take(50).take_while(|s| *s == ["wait"]).count();
+    assert!((2..=20).contains(&waits), "{waits}");
+}
+
+/// Below a long form, or above it, a message is out of view. Then its words
+/// have to say that the form was taken, and not have been there before.
+#[test]
+fn a_message_out_of_view_counts_if_it_says_that_a_form_was_taken() {
+    let form = page("Job form", FILLED);
+    let done = "Done: Filled in 3 fields.";
+    let before = "Job form\nLast saved: yesterday\nName: Dana\nThank you for your time.\n\
+                  Success stories\nRegistered in England";
+    let ends = |play: &mut Play, says: &str| {
+        let text = format!("{before}\n{says}");
+        play.steps(&form, Some(&text)).remove(0)
+    };
+    for says in [
+        "Draft saved",
+        "Last saved: just now",
+        "Thank you for your message. It has been sent.",
+        "Success! We received your application.",
+        "Your table is booked.",
+    ] {
+        let mut play = pressed_in("Save draft", &form, Some(before));
+        assert_eq!(ends(&mut play, says), done, "{says}");
+        // Or it takes a moment.
+        let mut play = pressed_in("Save draft", &form, Some(before));
+        assert_eq!(ends(&mut play, ""), "wait");
+        assert_eq!(ends(&mut play, says), done, "{says}");
+    }
+    let terms = "We keep what is saved here for as long as the law asks us to, and never give it \
+                 to anybody else without your word.";
+    for says in [
+        "",
+        "Your draft could not be saved.",
+        "It wasn’t sent.",
+        "2 fields are missing",
+        terms,
+    ] {
+        let mut play = pressed_in("Save draft", &form, Some(before));
+        assert_eq!(ends(&mut play, says), "wait", "{says}");
+    }
+    // Nobody knows whether it was there before.
+    let mut play = pressed("Save draft", &form);
+    assert_eq!(ends(&mut play, "Draft saved"), "wait");
+}
+
+/// To read all of a page takes longer than a look at what is in view. So that
+/// is done only just before the last press, to know what the page says anyway,
+/// and after it where nothing in view shows what came of it.
+#[tokio::test]
+async fn all_of_the_page_is_read_only_around_the_last_press() {
+    let request = "fill in this form: Dana, Portland, 555 0100. Then press Save draft";
+    let empty = page("Job form", &FILLED.replace(" = \"Dana\"", ""));
+    let form = page("Job form", FILLED);
+    let looks = [
+        (&empty, false, "Dana"),
+        (&form, true, "\"press\""),
+        (&form, true, "\"wait_for\""),
+        (&saved(&form), false, "Done: Filled in 1 field.\n"),
+    ];
+    // It may all be filled in to begin with.
+    let full = [
+        (&form, true, "\"press\""),
+        (&saved(&form), false, "Done: Filled in 0 fields.\n"),
+    ];
+    // Nothing is to be pressed.
+    let stays = [(&form, false, "Done: Filled in 0 fields.\n")];
+    let asks = "fill in this form: Dana, Portland, 555 0100";
+    for (request, looks) in [(request, &looks[..]), (request, &full), (asks, &stays)] {
+        let model = Arc::new(ScriptedPlanner::replies("small", ["1: Dana".to_string()]));
+        let planner = CompactPlanner::new(model);
+        let mut did = Vec::new();
+        for (n, (screen, reads, says)) in looks.iter().enumerate() {
+            let view = TaskView {
+                request: request.into(),
+                screen: Some((*screen).clone()),
+                did: did.clone(),
+                ..TaskView::default()
+            };
+            assert_eq!(planner.reads(&view), *reads, "{request}: look {n}");
+            let req = PlanRequest {
+                system: String::new(),
+                turns: Vec::new(),
+                max_tokens: 4096,
+                task: Some(view),
+                grammar: None,
+            };
+            let out = planner.plan(&req).await.unwrap().finish().await.unwrap();
+            let text = out.reply.text;
+            assert!(text.contains(says), "{request}: look {n}: {text}");
+            let steps = text.lines().filter_map(|l| serde_json::from_str(l).ok());
+            did.extend(steps.map(|action: Action| Did::Step {
+                action: Box::new(action),
+                failed: None,
+                idle: false,
+            }));
+        }
     }
 }

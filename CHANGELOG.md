@@ -2,6 +2,15 @@
 
 All notable changes to `deskmage` are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- **"Done" was said even where the button that saves or sends a form did nothing.** Deskmage
+  now compares the screen with what it was before the press. If nothing new shows up in three
+  seconds, and nothing further up or down the page says that the form was taken, it asks you
+  to check. It does not press the button again: the form may have been sent all the same.
+
 ## [0.3.5] — 2026-12-30
 
 ### Fixed

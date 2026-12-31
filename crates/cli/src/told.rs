@@ -14,14 +14,18 @@ use deskmage_core::snapshot::TokenError;
 
 use crate::demo::Style;
 
-/// The model's own last line, where it says it is done.
+/// The model's own last line, where it says it is done, or that the user
+/// should look whether it is.
 pub fn own_words(report: &TaskReport) -> Option<&str> {
-    match &report.outcome {
-        TaskOutcome::Done { summary } if !replayed(report) => {
-            Some(summary.trim()).filter(|s| !s.is_empty())
-        }
-        _ => None,
-    }
+    let summary = match &report.outcome {
+        TaskOutcome::Done { summary } if !replayed(report) => summary,
+        TaskOutcome::Unconfirmed {
+            summary,
+            p_done: None,
+        } => summary,
+        _ => return None,
+    };
+    Some(summary.trim()).filter(|s| !s.is_empty())
 }
 
 /// What to say while the planner is at work. `loading`: it has its model to
@@ -102,10 +106,13 @@ pub fn ending(report: &TaskReport, no_planner: Option<&str>) -> String {
             (Some(p), None) if replayed(report) => format!("done by the saved task “{}”", p.name),
             _ => "done".into(),
         },
-        TaskOutcome::Unconfirmed { summary, .. } => format!(
-            "please check. The model says “{}”, but the screen does not show it.",
-            summary.trim()
-        ),
+        TaskOutcome::Unconfirmed { summary, .. } => match own_words(report) {
+            Some(said) => said.to_string(),
+            None => format!(
+                "please check. The model says “{}”, but the screen does not show it.",
+                summary.trim()
+            ),
+        },
         TaskOutcome::NeedsUser { question } => question.trim().to_string(),
         TaskOutcome::Unseen { opened } => {
             format!("{opened} is open, but what it shows cannot be read")
@@ -450,6 +457,20 @@ mod tests {
         assert_eq!(
             end(TaskOutcome::Done { summary }, None),
             "Done. (0 steps, 8.2 s)\n"
+        );
+        let unconfirmed = |summary: &str, p_done| TaskOutcome::Unconfirmed {
+            summary: summary.into(),
+            p_done,
+        };
+        assert_eq!(
+            end(unconfirmed("Anna is in your contacts.", Some(0.1)), None),
+            "Please check. The model says “Anna is in your contacts.”, but the screen does not \
+             show it. (0 steps, 8.2 s)\n"
+        );
+        // It saw that by itself, and says what to look at.
+        assert_eq!(
+            end(unconfirmed("Please check that it was saved.", None), None),
+            "Please check that it was saved. (0 steps, 8.2 s)\n"
         );
         let opened = "Firefox".into();
         assert_eq!(

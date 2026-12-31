@@ -223,7 +223,8 @@ that one was. We have not timed it on a Mac of our own. Nobody has tried forms i
 
 ## What it cannot do
 
-- It gets things wrong, and it can say it is done when it is not. Look at the result.
+- It gets things wrong, and it can say it is done when it is not. Look at the result. Only for the button that saves
+  or sends a form does it check by itself whether anything came of the press, and tells you if not.
 - It reads text outlines only. Canvases, games and icons without a name are not for it.
 - It was trained on requests in English.
 - In a form, it gets the text and the questions, but not the rest of your request. "But do not tick Welding" has

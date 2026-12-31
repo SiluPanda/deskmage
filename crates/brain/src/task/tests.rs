@@ -18,6 +18,12 @@ fn a_reply_in_words_is_a_question_or_a_done() {
         classify("question: which of the two accounts?"),
         Some(Said::Question("which of the two accounts?".into()))
     );
+    assert_eq!(
+        classify("Unconfirmed: I pressed \"Save\". Was it saved?"),
+        Some(Said::Unconfirmed(
+            "I pressed \"Save\". Was it saved?".into()
+        ))
+    );
     // Without the prefixes: a question mark asks.
     assert_eq!(
         classify("Which calendar should it go in?"),
@@ -37,6 +43,22 @@ fn a_reply_in_words_is_a_question_or_a_done() {
         "```\n[]\n```",
     ] {
         assert_eq!(classify(nothing), None, "{nothing:?}");
+    }
+}
+
+/// Without a check there is no number of one.
+#[test]
+fn what_is_not_seen_is_told_as_such() {
+    for (p_done, want) in [
+        (None, r#"{"outcome":"unconfirmed","summary":"Look."}"#),
+        (
+            Some(0.1),
+            r#"{"outcome":"unconfirmed","summary":"Look.","p_done":0.1}"#,
+        ),
+    ] {
+        let summary = "Look.".into();
+        let outcome = TaskOutcome::Unconfirmed { summary, p_done };
+        assert_eq!(serde_json::to_string(&outcome).unwrap(), want);
     }
 }
 
@@ -63,6 +85,7 @@ fn an_answer_goes_with_the_request_and_the_question() {
         "tell Sam I'm late (You asked: \"Which Sam: - Lee - Ortiz?\" My answer: Lee)"
     );
     assert!(is_verdict("Done: it is open") && is_verdict(" question: which one?"));
+    assert!(is_verdict("Unconfirmed: nothing changed"));
     assert!(!is_verdict("Done with the first step") && !is_verdict("Opening it."));
 }
 

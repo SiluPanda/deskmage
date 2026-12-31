@@ -39,10 +39,14 @@ pub fn is_layer(role: &Role) -> bool {
     }
 }
 
-/// A tooltip, or a part of one: it goes as soon as the pointer does.
+/// It goes as soon as the pointer does.
+pub fn is_tooltip(role: &Role) -> bool {
+    matches!(role, Role::Other(n) if n == "tooltip" || n == "helptag")
+}
+
+/// A tooltip, or a part of one.
 pub fn in_tooltip(hit: &[Holder]) -> bool {
-    let tip = |r: &Role| matches!(r, Role::Other(n) if n == "tooltip" || n == "helptag");
-    hit.iter().any(|h| tip(&h.role))
+    hit.iter().any(|h| is_tooltip(&h.role))
 }
 
 fn is(a: &Holder, b: &Holder) -> bool {

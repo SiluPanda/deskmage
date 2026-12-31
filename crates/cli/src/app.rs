@@ -1769,6 +1769,7 @@ fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
             eprintln!("deskmage: {question}");
         }
         TaskOutcome::Done { summary } if !summary.is_empty() => eprintln!("deskmage: {summary}"),
+        TaskOutcome::Unconfirmed { .. } => eprintln!("deskmage: {}", ending(&report, None)),
         TaskOutcome::GaveUp { .. } => {
             if let Some(why) = no_planner {
                 eprintln!("deskmage: {why}");

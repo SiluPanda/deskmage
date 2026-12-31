@@ -198,11 +198,16 @@ pub enum TaskOutcome {
     Done {
         summary: String,
     },
-    /// The planner says it is done; the check does not see it, and the
-    /// advice budget is spent. The user should look.
+    /// It is done, as far as the planner knows, and the screen does not show
+    /// it. The user should look.
     Unconfirmed {
+        /// What the planner says it did. If it saw by itself that nothing
+        /// shows it, that is in here, and what to look at.
         summary: String,
-        p_done: f64,
+        /// How sure the check was that it is done, if that is what does not
+        /// see it. (The advice budget is spent then.)
+        #[serde(skip_serializing_if = "Option::is_none")]
+        p_done: Option<f64>,
     },
     /// The planner needs the user: a choice, or something only they know.
     NeedsUser {
@@ -982,6 +987,12 @@ impl<'a> Task<'a> {
                 };
                 match words {
                     Said::Question(q) => return TaskOutcome::NeedsUser { question: q },
+                    Said::Unconfirmed(summary) => {
+                        return TaskOutcome::Unconfirmed {
+                            summary,
+                            p_done: None,
+                        };
+                    }
                     Said::Done(summary) => {
                         if !saving && let Some(step) = not_saved(request, &did, shown.as_deref()) {
                             saving = true;
@@ -1486,7 +1497,7 @@ impl<'a> Task<'a> {
             Escalate::BudgetSpent(_) => {
                 return Judged::End(TaskOutcome::Unconfirmed {
                     summary: summary.to_string(),
-                    p_done: p,
+                    p_done: Some(p),
                 });
             }
         }
@@ -1742,6 +1753,7 @@ fn told(stuck: &Stuck, advice: &str) -> String {
 enum Said {
     Done(String),
     Question(String),
+    Unconfirmed(String),
 }
 
 /// The reply's last line of prose.
@@ -1778,6 +1790,9 @@ fn classify(text: &str) -> Option<Said> {
     if let Some(d) = strip_prefix_ci(line, "done:") {
         return Some(Said::Done(d.to_string()));
     }
+    if let Some(u) = strip_prefix_ci(line, "unconfirmed:") {
+        return Some(Said::Unconfirmed(u.to_string()));
+    }
     Some(if line.ends_with('?') {
         Said::Question(line.to_string())
     } else {
@@ -1785,11 +1800,12 @@ fn classify(text: &str) -> Option<Said> {
     })
 }
 
-/// Whether a line of a plan's prose is its verdict (`Done:`, `Question:`):
-/// the task's outcome tells the user that, better than a note would.
+/// Whether a line of a plan's prose is its verdict (`Done:`, `Question:`,
+/// `Unconfirmed:`): the task's outcome tells the user that, better than a note
+/// would.
 pub fn is_verdict(line: &str) -> bool {
     let line = line.trim();
-    ["done:", "question:"]
+    ["done:", "question:", "unconfirmed:"]
         .iter()
         .any(|p| strip_prefix_ci(line, p).is_some())
 }
