@@ -1609,6 +1609,7 @@ fn what_any_click_does_is_no_sign_that_a_form_was_taken() {
         ("a menu", &menu, form.clone()),
         ("a list", &list, own),
         ("a list that does not say so", &plain, form.clone()),
+        ("a menu comes", &form, menu.clone()),
         ("a tooltip comes", &form, tip.clone()),
         ("a tooltip goes", &tip, form.clone()),
     ] {
@@ -1616,6 +1617,128 @@ fn what_any_click_does_is_no_sign_that_a_form_was_taken() {
         assert_eq!(play.steps_failing(&after, ran_out), ["wait"], "{what}");
         let want = [unconfirmed("Save draft", "saved")];
         assert_eq!(play.steps(&after, None), want, "{what}");
+    }
+}
+
+/// The click can hit an entry of an open list, or a box. And some fields write
+/// what is in them in their own way once the cursor is elsewhere.
+#[test]
+fn another_value_in_a_field_is_no_sign_that_a_form_was_taken() {
+    let form = |time: &str, news: &str, phone: &str| {
+        let guests = if phone.contains('-') { "6.00" } else { "6" };
+        let lines = format!(
+            "        text_field \"Phone\" = \"{phone}\"\n        \
+             incrementor \"Guests\" = \"{guests}\"\n        \
+             pop_up_button \"Time\" = \"{time}\"\n        \
+             check_box \"News\" = \"{news}\"\n        \
+             button \"Save draft\""
+        );
+        page("Job form", &lines)
+    };
+    let before = form("19:30", "0", "555 0100");
+    let mut view = Play::new("fill in this form: 555 0100").view;
+    view.screen = Some(before.clone());
+    let button = before.elements.last().unwrap();
+    let shows = |now: &Snapshot| Pressed::new(button, &view).unwrap().shows_in(now);
+    let in_the_list = and(&before, 4, "row", "19:30");
+    for (what, now) in [
+        ("nothing", before.clone()),
+        ("an entry", form("20:00", "0", "555 0100")),
+        ("a part of the list", in_the_list),
+        ("a box", form("19:30", "1", "555 0100")),
+        ("two numbers", form("19:30", "0", "555-0100")),
+    ] {
+        assert!(!shows(&now), "{what}");
+    }
+    let another = and(&before, 1, "text_field", "Reference");
+    for (what, now) in [
+        ("a form that starts anew", form("19:30", "0", "")),
+        ("another field", another),
+        ("a text", saved(&before)),
+    ] {
+        assert!(shows(&now), "{what}");
+    }
+}
+
+/// `page` with `parts` around it, in the window: each in the one before.
+fn around(page: &Snapshot, parts: &[(&str, &str)]) -> Arc<Snapshot> {
+    let mut all = Arc::new(page.clone());
+    let mut inside = 0;
+    for (role, label) in parts {
+        let at = all.elements.len();
+        all = and(&all, inside, role, label);
+        inside = at;
+    }
+    all
+}
+
+/// The first three passed for a sign in real browsers. After a lost click on a
+/// Mac, that was always so: its menu bar cannot be read while a list is open.
+#[test]
+fn what_is_around_a_page_is_no_sign_that_a_form_was_taken() {
+    let form = page("Job form", FILLED);
+    let tool = |label| around(&form, &[("toolbar", ""), ("button", label)]);
+    let tab = |label| around(&form, &[("tab_group", ""), ("tab", label)]);
+    let bar = [("menu_bar", ""), ("menu", "File"), ("menu_item", "Save…")];
+    let mut bar = (*around(&form, &bar)).clone();
+    bar.elements[form.elements.len()].parent = None;
+    let list = and(&form, 1, "menu", "");
+    let list = and(&list, form.elements.len(), "menu_item", "19:30");
+    let mut sound = (*form).clone();
+    let title = "Job form - Audio playing";
+    sound.elements[0].label = title.into();
+    sound.apps[0].1.window_title = Some(title.into());
+    for (what, before, after) in [
+        ("a menu bar that is back", list, Arc::new(bar)),
+        ("a button", tool("Sign in to Chrome?"), tool("You")),
+        (
+            "a tab",
+            tab("Job form - Memory usage - 26.0 MB"),
+            tab("Job form - Memory usage - 24.0 MB"),
+        ),
+        ("a window's title", form.clone(), Arc::new(sound)),
+    ] {
+        let mut play = pressed("Save draft", &before);
+        assert_eq!(play.steps_failing(&after, ran_out), ["wait"], "{what}");
+        let want = [unconfirmed("Save draft", "saved")];
+        assert_eq!(play.steps(&after, None), want, "{what}");
+        // What the page itself shows counts all the same.
+        let mut play = pressed("Save draft", &before);
+        assert_eq!(play.steps(&saved(&after), None), [SAVED], "{what}");
+    }
+    // A message can also come in a dialog of the browser's, or a new window.
+    for (role, says) in [("dialog", "localhost says"), ("window", "Thank you")] {
+        let mut play = pressed("Save draft", &form);
+        let now = around(&form, &[(role, says), ("button", "OK")]);
+        assert_eq!(play.steps(&now, None), [SAVED], "{role}");
+    }
+}
+
+/// Without a page, all of the window counts, but for its menu bar: there,
+/// "Paste" is on only where one can type.
+#[test]
+fn a_window_that_changes_took_the_form() {
+    let native = |form: Arc<Snapshot>| {
+        let mut form = (*form).clone();
+        form.elements[1].role = Role::Group;
+        Arc::new(form)
+    };
+    let form = native(page("Job form", FILLED));
+    let bar = around(&form, &[("menu_bar", ""), ("menu_item", "Paste")]);
+    let mut off = (*bar).clone();
+    off.elements.last_mut().unwrap().enabled = false;
+    let mut play = pressed("Save draft", &bar);
+    assert_eq!(play.steps_failing(&Arc::new(off), ran_out), ["wait"]);
+    for (what, now) in [
+        ("a new text", saved(&bar)),
+        (
+            "a button",
+            around(&bar, &[("toolbar", ""), ("button", "Undo")]),
+        ),
+        ("a title", native(page("Job form (saved)", FILLED))),
+    ] {
+        let mut play = pressed("Save draft", &bar);
+        assert_eq!(play.steps(&now, None), [SAVED], "{what}");
     }
 }
 
@@ -1632,7 +1755,7 @@ fn a_page_that_changes_took_the_form() {
         ("a new text", saved(&form)),
         ("a new name", with("Save draft", "Saving…")),
         ("a button that is off", Arc::new(off)),
-        ("a window's title", page("Job form (saved)", FILLED)),
+        ("a page's title", page("Job form (saved)", FILLED)),
         ("a page that starts anew", with(" = \"555 0100\"", "")),
         ("another page", page("Job form", "        heading \"Jobs\"")),
         (

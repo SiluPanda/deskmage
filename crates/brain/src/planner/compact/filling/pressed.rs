@@ -1,11 +1,15 @@
 //! What came of the press on the button that ends a form.
 //!
 //! A click beside an open list only closes the list, and some buttons do
-//! nothing. The form is not saved then, and "done" would be wrong. So the
-//! screen is compared with what it was before, and where that shows nothing, all
-//! of the page's text: it can say so where one has to scroll to. A page may also
+//! nothing. The form is not saved then, and "done" would be wrong. So the page
+//! is compared with what it was before, and where what is in view shows nothing,
+//! all of its text: it can say so where one has to scroll to. A page may also
 //! take a moment. If there is nothing in the end, the user has to look. The
 //! button is not pressed again: the form may have been sent all the same.
+//!
+//! What is around a page has news of its own: Chrome tells how much memory a tab
+//! takes, anew every two minutes. And a Mac's menu bar cannot be read while a
+//! list is open, so it seems to come up when the list closes.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -17,6 +21,7 @@ use deskmage_core::snapshot::{Element, ElementSource, Role, Snapshot};
 use deskmage_core::under::is_tooltip;
 
 use super::super::{Did, TaskView, upward};
+use super::form::{is_a_box, is_a_field};
 use super::{is_a_wait, title};
 
 /// So long a page may take to show something: its server has to answer first.
@@ -56,19 +61,40 @@ impl Pressed {
     /// Whether something is to be seen in `now` that was not there before, or
     /// the button is gone. What else is gone is no sign that the form was taken:
     /// a click that goes astray closes an open list, too. Nor is a cursor that
-    /// has moved, or a tooltip where the pointer is.
+    /// has moved, a menu or a tooltip that came up, or another value in a field:
+    /// the click can hit an entry of that list, and some fields write a number
+    /// in their own way once the cursor leaves them.
     pub fn shows_in(&self, now: &Snapshot) -> bool {
         let (was, is) = (&self.before.elements, &now.elements);
         let button = was.get(self.at).map(shown);
         let buttons = |all: &[Element]| all.iter().filter(|e| Some(shown(e)) == button).count();
         let new = missing(is, was);
-        let in_a_tooltip = |i: usize| {
-            let mut around = upward(is, i).filter(|a| new.contains(a));
-            around.any(|a| is_tooltip(&is[a].role))
+        let of_a_page = self.at < was.len() && is_in(was, self.at, |r| *r == Role::WebArea);
+        let is_another_value = |i: usize| {
+            let field = upward(is, i).map(|a| &is[a]).find(|e| is_a_field(&e.role));
+            field.is_some_and(|f| {
+                // An empty one is a form that starts anew.
+                let holds = f.value.as_deref().is_some_and(|v| !v.is_empty());
+                (holds || is_a_box(&f.role))
+                    && was.iter().any(|e| e.role == f.role && e.label == f.label)
+            })
         };
-        title(&self.before) != title(now)
-            || buttons(is) < buttons(was)
-            || new.iter().any(|i| !in_a_tooltip(*i))
+        let is_sign = |i: usize| {
+            let mut came_up = upward(is, i).filter(|a| new.contains(a));
+            let counts = match of_a_page {
+                true => is_in(is, i, |r| matches!(r, Role::WebArea | Role::Dialog)),
+                false => !is_in(is, i, |r| is_menu(r, &["menu_bar"])),
+            };
+            let passes = |r: &Role| is_tooltip(r) || is_menu(r, &["menu", "menu_bar"]);
+            counts && !is_another_value(i) && !came_up.any(|a| passes(&is[a].role))
+        };
+        let by_its_window = match of_a_page {
+            // The page has its title, too. That of a browser's window can also
+            // say that a tab plays a sound.
+            true => open_windows(is) > open_windows(was),
+            false => title(&self.before) != title(now),
+        };
+        by_its_window || buttons(is) < buttons(was) || new.iter().any(|i| is_sign(*i))
     }
 
     /// Whether all of the page's text says that it took the form, in a line
@@ -98,6 +124,24 @@ impl Pressed {
             timeout_ms: u32::try_from(left).unwrap_or(u32::MAX),
         })
     }
+}
+
+/// Whether the element at `i`, or one around it, is what `of` says.
+fn is_in(elements: &[Element], i: usize, of: impl Fn(&Role) -> bool) -> bool {
+    upward(elements, i).any(|a| of(&elements[a].role))
+}
+
+fn is_menu(role: &Role, names: &[&str]) -> bool {
+    matches!(role, Role::Other(name) if names.contains(&&**name))
+}
+
+/// How many windows and dialogs are open. A page's own do not count.
+fn open_windows(elements: &[Element]) -> usize {
+    let is_one = |i: &usize| {
+        matches!(elements[*i].role, Role::Window | Role::Dialog)
+            && !is_in(elements, *i, |r| *r == Role::WebArea)
+    };
+    (0..elements.len()).filter(is_one).count()
 }
 
 /// What someone sees of an element, apart from where it is and whether the

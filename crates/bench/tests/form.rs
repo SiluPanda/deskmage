@@ -70,6 +70,7 @@ impl Page {
         let shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
         let mut elements = Vec::new();
         let mut put = |id: u64, role: Role, label: &str, value: Option<&str>, parent| {
+            let at = u32::try_from(elements.len()).unwrap_or(0);
             elements.push(RawElement {
                 handle: NativeHandle(id),
                 identity: id,
@@ -83,32 +84,36 @@ impl Page {
                 secure: false,
                 parent,
             });
+            Some(at)
         };
-        put(1, Role::Window, "Booking", None, None);
-        put(2, Role::WebArea, "Booking", None, Some(0));
+        let window = put(1, Role::Window, "Booking", None, None);
+        let page = put(2, Role::WebArea, "Booking", None, window);
         for ((id, name), value) in (10..).zip(FIELDS).zip(&shown.values) {
-            put(id + 10, Role::StaticText, name, None, Some(1));
+            put(id + 10, Role::StaticText, name, None, page);
             let value = Some(&**value).filter(|v| !v.is_empty());
-            put(id, Role::TextField, name, value, Some(1));
+            put(id, Role::TextField, name, value, page);
         }
-        put(3, Role::Button, SAVE, None, Some(1));
-        put(8, Role::Button, SUBMIT, None, Some(1));
+        put(3, Role::Button, SAVE, None, page);
+        put(8, Role::Button, SUBMIT, None, page);
+        // A browser has news of its own. And on a Mac, its menu bar cannot be
+        // read while a list is open.
+        let tab = format!("Booking - Memory usage - {} MB", 26 + shown.pressed.len());
+        put(9, Role::Tab, &tab, None, window);
         if shown.menu {
-            put(4, Role::Other("menu".into()), "", None, Some(1));
-            put(5, Role::MenuItem, "Portland", None, Some(10));
+            let menu = put(4, Role::Other("menu".into()), "", None, page);
+            put(5, Role::MenuItem, "Portland", None, menu);
+        } else {
+            let bar = put(30, Role::Other("menu_bar".into()), "", None, None);
+            let file = put(31, Role::Other("menu".into()), "File", None, bar);
+            put(32, Role::MenuItem, "Save Page As…", None, file);
         }
         if shown.saved && (all || !matches!(self.saves, Saves::OutOfView(_))) {
-            put(6, Role::StaticText, "Draft saved", None, Some(1));
+            put(6, Role::StaticText, "Draft saved", None, page);
         }
         // Far below there is always something that sounds like it.
         if all {
-            put(
-                7,
-                Role::StaticText,
-                "Thank you for your visit",
-                None,
-                Some(1),
-            );
+            let thanks = "Thank you for your visit";
+            put(7, Role::StaticText, thanks, None, page);
         }
         elements
     }

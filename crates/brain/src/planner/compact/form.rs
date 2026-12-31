@@ -217,11 +217,11 @@ fn is_a_date(r: &Role) -> bool {
     matches!(r, Role::Other(r) if r.contains("date") || r.contains("time"))
 }
 
-fn is_a_box(r: &Role) -> bool {
+pub fn is_a_box(r: &Role) -> bool {
     matches!(r, Role::CheckBox | Role::RadioButton)
 }
 
-fn is_a_field(r: &Role) -> bool {
+pub fn is_a_field(r: &Role) -> bool {
     let list = *r == Role::PopUpButton;
     r.is_text_input() || is_a_box(r) || list || r.is_number_box() || is_a_date(r)
 }
