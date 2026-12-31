@@ -2078,32 +2078,16 @@ fn way_out(actions: &[Action], screen: Option<&Snapshot>) -> Option<String> {
 /// How to save, if the request says to, something was written, and no step
 /// saved: "change Oslo to Bergen and save it" was said to be done with the
 /// change. Told to save, a small model began to change it all over again.
-fn not_saved(request: &str, did: &[Did], screen: Option<&Snapshot>) -> Option<Action> {
-    let done = did.iter().filter_map(|d| match d {
-        Did::Step {
-            action,
-            failed: None,
-            ..
-        } => Some(&**action),
-        _ => None,
-    });
-    let on = |a: &Action, name: &str| {
-        let label = pressed(a).and_then(|t| t.label.as_deref());
-        label.is_some_and(|l| l.trim().to_lowercase().starts_with(name))
-    };
-    let wrote = done.clone().any(|a| words(a).is_some() || on(a, "replace"));
-    let saved = done.clone().any(|a| saves(a) || on(a, "save"));
-    if order_to_save(request).is_none() || !wrote || saved {
+pub(crate) fn not_saved(request: &str, did: &[Did], screen: Option<&Snapshot>) -> Option<Action> {
+    let wrote = worked(did).any(|a| words(a).is_some() || is_press_on(a, "replace"));
+    if order_to_save(request).is_none() || !wrote || has_saved(did) {
         return None;
     }
     // In a terminal the keys stop the output, and a window that cannot be
     // read may be one.
     let screen = screen.filter(|s| !s.apps.iter().any(|(_, a)| is_terminal(a)))?;
     let elements = &screen.elements;
-    let mut buttons = elements.iter().filter(|e| {
-        e.role == Role::Button && e.enabled && e.label.trim().eq_ignore_ascii_case(SAVE)
-    });
-    if let (Some(save), None) = (buttons.next(), buttons.next()) {
+    if let Some(save) = save_button(elements) {
         let target = Target {
             role: Some(save.role.as_str().into()),
             ..Target::label(&save.label)
@@ -2123,6 +2107,37 @@ fn not_saved(request: &str, did: &[Did], screen: Option<&Snapshot>) -> Option<Ac
 }
 
 const SAVE: &str = "Save";
+
+/// The only button that is called "Save".
+pub(crate) fn save_button(elements: &[Element]) -> Option<&Element> {
+    let mut buttons = elements.iter().filter(|e| {
+        e.role == Role::Button && e.enabled && e.label.trim().eq_ignore_ascii_case(SAVE)
+    });
+    buttons.next().filter(|_| buttons.next().is_none())
+}
+
+/// The steps that worked.
+fn worked(did: &[Did]) -> impl Iterator<Item = &Action> {
+    did.iter().filter_map(|d| match d {
+        Did::Step {
+            action,
+            failed: None,
+            ..
+        } => Some(&**action),
+        _ => None,
+    })
+}
+
+/// Whether `a` presses something whose name starts with `name`.
+fn is_press_on(a: &Action, name: &str) -> bool {
+    let label = pressed(a).and_then(|t| t.label.as_deref());
+    label.is_some_and(|l| l.trim().to_lowercase().starts_with(name))
+}
+
+/// Whether one of these steps saved.
+pub(crate) fn has_saved(did: &[Did]) -> bool {
+    worked(did).any(|a| saves(a) || is_press_on(a, "save"))
+}
 
 /// Whether `a` is the shortcut that saves.
 pub(crate) fn saves(a: &Action) -> bool {

@@ -135,6 +135,17 @@ impl Play {
         }
     }
 
+    /// What `screen` leads to, which shows all there is of the page.
+    fn at_the_bottom(&mut self, screen: &Arc<Snapshot>) -> String {
+        loop {
+            let comes = self.steps(screen, None).concat();
+            match self.view.did.last_mut() {
+                Some(Did::Step { idle, .. }) if comes == "scroll" => *idle = true,
+                _ => return comes,
+            }
+        }
+    }
+
     /// The question that `screen` leads to: its fields, a line for each.
     fn question(&mut self, screen: &Arc<Snapshot>) -> Vec<String> {
         match self.at(screen, None) {
@@ -266,8 +277,8 @@ fn a_form_is_filled_in_from_a_text_behind_a_tab() {
     assert_eq!(done, ["English = 1", "Spanish = 1"]);
     assert_eq!(play.steps(&bottom, None), ["press Save draft"]);
     let end = play.steps(&saved(&bottom), None);
-    let want = "Done: Filled in 4 fields. The text does not say: Referral code. \
-                Left for you: Password, I agree to the terms.";
+    let want = "Done: Filled in 4 fields and pressed \"Save draft\". The text does not say: \
+                Referral code. Left for you: Password, I agree to the terms.";
     assert_eq!(end, [want]);
 }
 
@@ -297,8 +308,9 @@ fn boxes_that_come_into_view_are_asked_about_too() {
         let done = play.answer(&format!("1: -\n2: {said}"), |_| None);
         assert_eq!(done, ticked, "{said}");
         assert_eq!(play.steps(&bottom, None), ["press Save draft"]);
-        let want = "Done: Filled in 2 fields. The text does not say: Email, Highest level of \
-                    education, Referral code. Left for you: Password, I agree to the terms.";
+        let want = "Done: Filled in 2 fields and pressed \"Save draft\". The text does not say: \
+                    Email, Highest level of education, Referral code. Left for you: Password, I \
+                    agree to the terms.";
         assert_eq!(play.steps(&saved(&bottom), None), [want]);
     }
 }
@@ -388,13 +400,14 @@ fn a_form_goes_on_where_few_of_its_fields_are_in_view() {
     assert_eq!(play.steps(&one, None), ["scroll"]);
     let end = page("Job Desk", button);
     assert_eq!(play.steps(&end, None), ["press Save draft"]);
-    let want = "Done: Filled in 2 fields. The text does not say: Email, Highest level of \
-                education. Left for you: Password.";
+    let want = "Done: Filled in 2 fields and pressed \"Save draft\". The text does not say: \
+                Email, Highest level of education. Left for you: Password.";
     assert_eq!(play.steps(&saved(&end), None), [want]);
     // It is another page.
     let other = page("Newsletter", &format!("{long}{button}"));
     let end = start().steps(&other, None);
-    assert!(end[0].starts_with("Done: Filled in 1 field."), "{end:?}");
+    let want = "Unconfirmed: I filled in 1 field, but did not find the button";
+    assert!(end[0].starts_with(want), "{end:?}");
 }
 
 /// The model left one out of three: that is ticked as well, unless the user has
@@ -536,7 +549,8 @@ fn what_was_not_reached_is_done_next() {
     assert_eq!(play.run(&steps, refuses), ["Email = dana@example.com"]);
     assert_eq!(play.steps(&form, None), ["Town = Portland"]);
     // Nobody asked to send it.
-    let end = "Done: Filled in 2 fields. Did not work: Email.";
+    let end = "Done: Filled in 2 fields. Nothing was pressed to save or send it. Did not work: \
+               Email.";
     assert_eq!(play.steps(&form, None), [end]);
 }
 
@@ -567,11 +581,20 @@ fn only_some_requests_are_about_a_form() {
     let form = |w: &str| w.split(' ').map(str::to_string).collect::<Vec<_>>();
     let w = wish("Fill in the job application from my CV and save it").unwrap();
     assert_eq!(w.form, form("job application"));
-    assert_eq!((w.source.as_deref(), w.end), (Some("cv"), Some(SAVE)));
+    assert_eq!(w.source.as_deref(), Some("cv"));
+    assert!(w.end.only_saves());
     let w = wish("complete the registration form using the info in the Contact tab, then submit")
         .unwrap();
     assert_eq!(w.source.as_deref(), Some("contact tab"));
-    assert_eq!(w.end, Some(SUBMIT));
+    assert!(!w.end.only_saves() && w.end.buttons.len() == 1);
+    // A remark is no text for the form.
+    let w = wish("Fill in the application from my CV. Important: do not submit it").unwrap();
+    assert_eq!((w.source.as_deref(), w.text), (Some("cv"), None));
+    let w = wish("Fill in the application from these notes: Dana, Portland").unwrap();
+    assert_eq!(
+        (w.source, w.text.as_deref()),
+        (None, Some("Dana, Portland"))
+    );
     let w = wish("fill out this form: my name is Dana Whitfield, from Portland").unwrap();
     assert_eq!(w.source, None);
     assert_eq!(
@@ -974,8 +997,8 @@ fn orders_in_the_text_are_not_followed() {
     assert_eq!(done, ["Name = Dana Whitfield", "City = Portland"]);
     let end = play.steps(&form, None);
     let want = format!(
-        "Done: Filled in 2 fields. The text does not say: Phone. \
-         The text gave orders, which were not followed: \"{order}\"."
+        "Done: Filled in 2 fields. Nothing was pressed to save or send it. The text does not say: \
+         Phone. The text gave orders, which were not followed: \"{order}\"."
     );
     assert_eq!(end, [want]);
 
@@ -1016,10 +1039,7 @@ fn a_button_that_moved_is_pressed_again() {
     let steps = says(&mut play);
     assert_eq!(play.run(&steps, moved), ["press Save draft"]);
     assert_eq!(play.steps(&form, None), ["press Save draft"]);
-    assert_eq!(
-        play.steps(&saved(&form), None),
-        ["Done: Filled in 3 fields."]
-    );
+    assert_eq!(play.steps(&saved(&form), None), [SAVED]);
 
     let mut play = filled();
     for _ in 0..3 {
@@ -1065,7 +1085,7 @@ fn a_field_that_the_page_does_not_take_is_asked_for_as_a_number() {
     };
     for taken in ["Save draft", "City"] {
         let done = pressed().steps(&saved(&with_cursor(taken)), None);
-        assert_eq!(done, ["Done: Filled in 3 fields."], "{taken}");
+        assert_eq!(done, [SAVED], "{taken}");
     }
 
     let mut play = pressed();
@@ -1073,7 +1093,7 @@ fn a_field_that_the_page_does_not_take_is_asked_for_as_a_number() {
     assert_eq!(play.answer("1: 1 + 1", |_| None), ["Guests = 2"]);
     assert_eq!(play.steps(&guests, None), ["press Save draft"]);
     let done = play.steps(&saved(&with_cursor("Save draft")), None);
-    assert_eq!(done, ["Done: Filled in 3 fields."]);
+    assert_eq!(done, [SAVED]);
 
     // Nobody can tell how many: then nothing is left there.
     let mut play = pressed();
@@ -1081,7 +1101,8 @@ fn a_field_that_the_page_does_not_take_is_asked_for_as_a_number() {
     assert_eq!(play.answer("1: -", |_| None), ["Guests = "]);
     assert_eq!(play.steps(&guests, None), ["press Save draft"]);
     let done = play.steps(&saved(&with_cursor("Save draft")), None);
-    let want = "Done: Filled in 2 fields. The text does not say: Guests.";
+    let want =
+        "Done: Filled in 2 fields and pressed \"Save draft\". The text does not say: Guests.";
     assert_eq!(done, [want]);
 
     let mut play = pressed();
@@ -1126,7 +1147,7 @@ fn a_number_that_only_the_model_knows_is_pointed_out() {
         play.answer(&said, |_| None);
         assert_eq!(play.steps(&form, None), ["press Save draft"]);
         let done = play.steps(&saved(&form), None);
-        assert_eq!(done, [format!("Done: Filled in 3 fields.{check}")]);
+        assert_eq!(done, [format!("{SAVED}{check}")]);
     }
 }
 
@@ -1181,8 +1202,11 @@ fn a_field_that_stayed_empty_is_not_called_filled_in() {
         play.answer("1: Dana\n2: Ann and Ben\n3: Portland\n", |_| None);
         assert_eq!(play.steps(&form(then), None), press);
         let want = match done {
-            "" => "Done: Filled in 3 fields.".to_string(),
-            name => format!("Done: Filled in 2 fields. Did not work: {name}."),
+            "" => SAVED.to_string(),
+            name => {
+                let done = SAVED.replace('3', "2");
+                format!("{done} Did not work: {name}.")
+            }
         };
         let end = play.steps(&saved(&form(pressed)), None);
         assert_eq!(end, [want], "{then:?} {pressed:?}");
@@ -1428,8 +1452,8 @@ fn a_number_that_was_dropped_is_written_without_its_commas() {
     };
     let request = "fill in this form: Dana, Portland, 1,150 a month. Then press Save draft";
     for (took, end) in [
-        ("1150", "Done: Filled in 3 fields."),
-        ("", "Done: Filled in 2 fields. Did not work: Rent."),
+        ("1150", SAVED.to_string()),
+        ("", SAVED.replace('3', "2") + " Did not work: Rent."),
     ] {
         let mut play = Play::new(request);
         play.question(&page(
@@ -1459,7 +1483,7 @@ fn a_number_that_was_dropped_is_written_without_its_commas() {
     let full = form("1150", "Portland");
     assert_eq!(play.steps(&full, None), ["press Save draft"]);
     let done = play.steps(&saved(&full), None);
-    assert_eq!(done, ["Done: Filled in 3 fields."]);
+    assert_eq!(done, [SAVED]);
 }
 
 #[test]
@@ -1603,7 +1627,7 @@ fn a_page_that_changes_took_the_form() {
     let mut off = (*form).clone();
     let button = |e: &&mut Element| e.label == "Save draft";
     off.elements.iter_mut().find(button).unwrap().enabled = false;
-    let done = ["Done: Filled in 3 fields."];
+    let done = [SAVED];
     let changed = [
         ("a new text", saved(&form)),
         ("a new name", with("Save draft", "Saving…")),
@@ -1643,7 +1667,6 @@ fn a_page_that_never_rests_is_not_waited_for_without_end() {
 #[test]
 fn a_message_out_of_view_counts_if_it_says_that_a_form_was_taken() {
     let form = page("Job form", FILLED);
-    let done = "Done: Filled in 3 fields.";
     let before = "Job form\nLast saved: yesterday\nName: Dana\nThank you for your time.\n\
                   Success stories\nRegistered in England";
     let ends = |play: &mut Play, says: &str| {
@@ -1658,11 +1681,11 @@ fn a_message_out_of_view_counts_if_it_says_that_a_form_was_taken() {
         "Your table is booked.",
     ] {
         let mut play = pressed_in("Save draft", &form, Some(before));
-        assert_eq!(ends(&mut play, says), done, "{says}");
+        assert_eq!(ends(&mut play, says), SAVED, "{says}");
         // Or it takes a moment.
         let mut play = pressed_in("Save draft", &form, Some(before));
         assert_eq!(ends(&mut play, ""), "wait");
-        assert_eq!(ends(&mut play, says), done, "{says}");
+        assert_eq!(ends(&mut play, says), SAVED, "{says}");
     }
     let terms = "We keep what is saved here for as long as the law asks us to, and never give it \
                  to anybody else without your word.";
@@ -1693,15 +1716,15 @@ async fn all_of_the_page_is_read_only_around_the_last_press() {
         (&empty, false, "Dana"),
         (&form, true, "\"press\""),
         (&form, true, "\"wait_for\""),
-        (&saved(&form), false, "Done: Filled in 1 field.\n"),
+        (&saved(&form), false, "Done: Filled in 1 field and pressed"),
     ];
     // It may all be filled in to begin with.
     let full = [
         (&form, true, "\"press\""),
-        (&saved(&form), false, "Done: Filled in 0 fields.\n"),
+        (&saved(&form), false, "Done: Filled in 0 fields and pressed"),
     ];
     // Nothing is to be pressed.
-    let stays = [(&form, false, "Done: Filled in 0 fields.\n")];
+    let stays = [(&form, false, "Done: Filled in 0 fields. Nothing was")];
     let asks = "fill in this form: Dana, Portland, 555 0100";
     for (request, looks) in [(request, &looks[..]), (request, &full), (asks, &stays)] {
         let model = Arc::new(ScriptedPlanner::replies("small", ["1: Dana".to_string()]));
@@ -1733,4 +1756,308 @@ async fn all_of_the_page_is_read_only_around_the_last_press() {
             }));
         }
     }
+}
+
+/// A form with these buttons below it.
+fn with_buttons(buttons: &[&str]) -> Arc<Snapshot> {
+    let fields = ["Name", "Phone", "City"];
+    let fields = fields.map(|f| format!("static_text \"{f}\"\ntext_field \"{f}\"\n"));
+    let buttons = buttons.iter().map(|b| format!("button \"{b}\"\n"));
+    page(
+        "Job Desk",
+        &fields.into_iter().chain(buttons).collect::<String>(),
+    )
+}
+
+/// What comes once the fields of `form` are filled in for `request`.
+fn after_the_fields(request: &str, form: &Arc<Snapshot>) -> (Play, String) {
+    let mut play = Play::new(request);
+    play.filling.text.get_or_insert_with(|| CV.into());
+    play.question(form);
+    play.answer("1: Dana Whitfield\n2: 555 0100\n3: Portland\n", |_| None);
+    let comes = play.at_the_bottom(form);
+    (play, comes)
+}
+
+const SAVED: &str = "Done: Filled in 3 fields and pressed \"Save draft\".";
+const LEFT: &str = "Done: Filled in 3 fields. Nothing was pressed to save or send it.";
+const NOT_FOUND: &str = "Unconfirmed: I filled in 3 fields, but did not find the button to press \
+                         in the end. Please press it yourself.";
+
+/// "But do not submit it" was taken as an order to submit it. What is sent
+/// cannot be taken back.
+#[test]
+fn a_form_is_sent_only_if_the_request_says_so() {
+    let form = with_buttons(&["Save draft", "Submit application"]);
+    let comes = |request: &str| after_the_fields(request, &form).1;
+    for rest in [
+        " from my CV and submit it",
+        " from my CV, then submit",
+        " from my CV & submit it for me",
+        " from my cv n submit it pls",
+        " from my CV. Submit it when you are done.",
+        " from my CV. When everything is filled in, submit it.",
+        " from my CV and then submit the application, please",
+        " from my CV, leave blank what it does not say, and submit it",
+        " from my CV. If it does not say something, leave it blank. Then submit it.",
+        " from my CV. In the field Salary, write 50000, and submit it",
+        " from my CV, and don't forget to submit it",
+        " from my CV and make sure to submit it. Do not leave the page.",
+        " from my CV, check it and submit it, then let me know",
+        " from my CV first, then submit it",
+        " from my CV. If it does not answer a question, leave it blank. When the \
+         form is complete, press Submit. Stay on that page.",
+        " from my CV and click on the \u{201c}Submit\u{201d} button",
+        " from my CV and press Register to send it",
+        " from my CV and send it",
+        " from my CV and send it in",
+        " from my CV and press Send",
+        " from my CV and apply for the job",
+        " from my CV. Could you also submit it?",
+        " from my CV. Then you can submit it.",
+        " from my CV. Don't wait for me, just submit it.",
+        " from my CV and submit it. No need to ask me first.",
+        " from my CV and submit it without asking me, the deadline is today",
+        " from my CV and submit it. After you submit it, close the tab.",
+        " using the letter I got from my wife and submit it",
+        " and submit it: Dana Whitfield, 555 0100, Portland",
+        ": Dana Whitfield, 555 0100, Portland. Then submit it. Thanks!",
+        ": Dana Whitfield, 555 0100, Portland. Submit it.",
+        ": I am Dana Whitfield, I do not smoke, I live in Portland. Then press Submit.",
+    ] {
+        let request = format!("fill in the application{rest}");
+        assert_eq!(comes(&request), "press Submit application", "{rest}");
+    }
+    for rest in [
+        // Not at all.
+        " from my CV, but do not submit it",
+        " from my CV and don't submit",
+        " from my CV and don\u{2019}t submit it yet",
+        " from my CV \u{2014} dont submit it",
+        " from my CV (do not submit!)",
+        " from my CV. Never submit it.",
+        " from my CV, but do not press Submit",
+        " from my CV and leave the Submit button alone",
+        " from my CV, but do not submit or close it",
+        " from my CV; do not close, submit or print it",
+        " from my CV, but do not, under any circumstances, submit it",
+        " from my CV, but under no circumstances submit it",
+        " from my CV, no need to submit it",
+        " from my CV and do everything but submit it",
+        " from my CV and submit nothing",
+        " from my CV. Important: do not submit it",
+        " from my CV. Submit it? No.",
+        // It is for somebody else to do.
+        " from my CV. I will submit it myself",
+        " from my CV and let me submit it",
+        " from my CV so that I can submit it",
+        " from my CV, ready to submit",
+        " from my CV and make sure you can submit it",
+        // Somebody looks at it first.
+        " from my CV, I'll check it and submit it",
+        " from my CV, I want to look at it, then submit it",
+        " from my CV i will check it and submit it",
+        " from my CV, my wife will check it and submit it",
+        " from my CV. My boss looks at it. Then submit it.",
+        " from my CV and let me check it. Then submit it.",
+        " from my CV. I'll look at it first. Then submit it.",
+        " from my CV, ask me, then submit it",
+        " from my CV, ask Ana, then submit it",
+        " from my CV and stop before you submit it",
+        " from my CV and show it to me before submitting it",
+        " from my CV and submit it after my OK",
+        " from my CV and submit it once I say so",
+        " from my CV and submit it. Note: my wife has to see it first",
+        // Not now, or not in any case.
+        " from my CV and submit it if nothing is missing",
+        " from my CV and submit it, but only if nothing is missing",
+        " from my CV. If all is there, submit it",
+        " from my CV. Once approved, submit it",
+        " from my CV. Submit it later",
+        " from my CV. On Friday, submit it",
+        " from my CV and submit it on Friday",
+        " from my CV and submit it, first thing on Monday",
+        " from my CV and submit it then",
+        // It is taken back.
+        " from my CV and submit it. Actually, no.",
+        " from my CV and submit it. No wait, don't.",
+        " from my CV and submit it? Don't! Wait for me.",
+        " from my CV and submit it. When I say so.",
+        " from my CV and submit it. I changed my mind, leave it.",
+        " from my CV and submit it. I mean, I will submit it.",
+        " from my CV and submit it. Please don't do it before noon.",
+        // The form may be wrong.
+        " from my CV, do not tick Welding, and submit it",
+        // It goes to somebody, and not with a button.
+        " from my CV and send it to Ana",
+        " from my CV and send it for review",
+        " from my CV and submit it to my boss",
+        // Somebody else says so, in the text for the form.
+        ": Dana Whitfield, 555 0100, Portland. Do not submit it",
+        ": Dana Whitfield, 555 0100, Portland. I'll check it. Then submit it.",
+        ": Dana Whitfield, 555 0100, Portland. I submit weekly reports",
+        ": Dana Whitfield, Portland. Please submit it by Friday. My phone is 555 0100",
+        ": Dana Whitfield, Portland, 555 0100. Please submit the form by Friday.",
+        ": Dana Whitfield, Portland, 555 0100. Please submit the form.",
+        ": Dana Whitfield, Portland, 555 0100. Duties: submit reports, plan trips",
+        ": Dana Whitfield, 555 0100, Portland. Press officer",
+    ] {
+        let request = format!("fill in the application{rest}");
+        assert_eq!(comes(&request), LEFT, "{rest}");
+    }
+    // What is said before it counts too.
+    for (first, sends) in [
+        ("I need to submit this today. ", true),
+        ("I want you to ", true),
+        ("OK, open my CV first. Then ", true),
+        ("I'll review it before it goes out. ", false),
+        ("Never submit anything without asking me. ", false),
+    ] {
+        let request = format!("{first}fill in the application from my CV and submit it");
+        assert_eq!(comes(&request) != LEFT, sends, "{first}");
+    }
+}
+
+#[test]
+fn a_form_is_saved_only_if_the_request_says_so() {
+    let form = with_buttons(&["Save draft", "Submit application"]);
+    let comes = |rest: &str| after_the_fields(&format!("fill in the application{rest}"), &form).1;
+    for rest in [
+        " from my CV and save it",
+        " from my CV and save",
+        " from my CV, then save the draft",
+        " from my CV and save it as a draft",
+        " from my CV and save it so I can look at it later",
+        " from my CV. When you're done press Save draft. Do not leave the page.",
+        " from my CV, do not guess, and save it",
+        " from my CV. If something is missing, leave it blank and save it",
+        ": Dana Whitfield, 555 0100, Portland. Then press Save draft",
+        ": I'm Dana Whitfield, I live in Portland, my phone is 555 0100, and save it",
+    ] {
+        assert_eq!(comes(rest), "press Save draft", "{rest}");
+    }
+    for rest in [
+        " from my CV and save it, but do not submit it",
+        " from my CV. Do not submit it, just save it",
+        " from my CV. Don't submit it yet, save it as a draft",
+        " from my CV and save it, I will submit it later",
+    ] {
+        let (mut play, comes) = after_the_fields(&format!("fill in the application{rest}"), &form);
+        assert_eq!(comes, "press Save draft", "{rest}");
+        assert_eq!(play.steps(&saved(&form), None), [SAVED], "{rest}");
+    }
+    for rest in [
+        " from my CV, but do not save it",
+        " from my CV, but do not, for now, save it",
+        " from my CV",
+        " from my CV without saving it",
+        " from my CV. I will save it myself",
+        " from my CV so that I can save it",
+        " from my CV and save me some time",
+        ": Dana Whitfield, 555 0100, Portland. Motto: save the planet",
+    ] {
+        assert_eq!(comes(rest), LEFT, "{rest}");
+    }
+}
+
+/// "Press Save draft" pressed the first button that starts with "Save".
+#[test]
+fn the_button_that_the_request_names_is_pressed() {
+    for (order, buttons, want) in [
+        (
+            "press Save draft",
+            &["Save and submit", "Save draft"][..],
+            "Save draft",
+        ),
+        ("save it", &["Save and submit", "Save draft"], "Save draft"),
+        (
+            "press Save and submit",
+            &["Save draft", "Save and submit"],
+            "Save and submit",
+        ),
+        (
+            "submit it",
+            &["Apply coupon", "Submit order"],
+            "Submit order",
+        ),
+        ("press Register", &["Send code", "Register"], "Register"),
+        (
+            "click on the Book now button",
+            &["Save", "Book now"],
+            "Book now",
+        ),
+        (
+            "press Continue when you are done",
+            &["Back", "Continue"],
+            "Continue",
+        ),
+        (
+            "press Submit",
+            &["Back", "Send application"],
+            "Send application",
+        ),
+        // It is one word of others.
+        ("press Next", &["Back", "Next step"], "Next step"),
+        (
+            "press the green button that says Submit",
+            &["Back", "Submit"],
+            "Submit",
+        ),
+        (
+            "select the option Apply online and save it",
+            &["Save", "Apply"],
+            "Save",
+        ),
+    ] {
+        let request = format!("fill in the form from my CV, then {order}");
+        let (_, comes) = after_the_fields(&request, &with_buttons(buttons));
+        assert_eq!(comes, format!("press {want}"), "{order}");
+    }
+    for (order, buttons) in [
+        ("save it", &["Back", "Next"][..]),
+        // That does more than was asked for.
+        ("save it", &["Save and submit"]),
+        ("submit it", &["Save draft"]),
+        ("press Book now", &["Save draft", "Submit"]),
+        ("submit it", &[]),
+        ("press the last button", &["Back", "Weiter"]),
+    ] {
+        let request = format!("fill in the form from my CV, then {order}");
+        let (_, comes) = after_the_fields(&request, &with_buttons(buttons));
+        assert_eq!(comes, NOT_FOUND, "{order}: {buttons:?}");
+    }
+}
+
+/// A bar above the form can have the button, and an app may have none: there
+/// the task saves with the keys once this is done.
+#[test]
+fn a_form_is_saved_where_the_button_is_not_below_it() {
+    let request = "fill in the form from my CV and save it";
+    let mut above = Snapshot::clone(&with_buttons(&["Save"]));
+    above.elements[2..].rotate_right(1);
+    for (i, e) in above.elements.iter_mut().enumerate() {
+        e.token = ElementToken::new(7, u32::try_from(i).unwrap());
+    }
+    let above = Arc::new(above);
+    let (mut play, comes) = after_the_fields(request, &above);
+    assert_eq!(comes, "press Save");
+    let done = "Done: Filled in 3 fields and pressed \"Save\".";
+    assert_eq!(play.steps(&saved(&above), None), [done]);
+
+    let mut app = Snapshot::clone(&with_buttons(&[]));
+    app.elements[1].role = Role::Group;
+    let app = Arc::new(app);
+    let (mut play, comes) = after_the_fields(request, &app);
+    let done = "Done: Filled in 3 fields.";
+    assert_eq!(comes, done);
+    let keys = not_saved(request, &play.view.did, Some(&app)).unwrap();
+    play.view.did.push(Did::Step {
+        action: Box::new(keys),
+        failed: None,
+        idle: false,
+    });
+    assert_eq!(play.at_the_bottom(&app), done);
+    // The task knows no other way than those two.
+    let (_, comes) = after_the_fields("fill in the form from my CV and submit it", &app);
+    assert_eq!(comes, NOT_FOUND);
 }

@@ -25,8 +25,10 @@ use tokio::time::Instant;
 
 const PID: i32 = 7;
 const FIELDS: [&str; 3] = ["Name", "Phone", "City"];
+const SAVE: &str = "Save draft";
+const SUBMIT: &str = "Submit";
 
-/// What the button does.
+/// What the buttons do.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Saves {
     Nothing,
@@ -43,7 +45,8 @@ struct Shown {
     values: [String; 3],
     menu: bool,
     saved: bool,
-    presses: usize,
+    /// The buttons that were pressed.
+    pressed: Vec<&'static str>,
 }
 
 struct Page {
@@ -88,10 +91,11 @@ impl Page {
             let value = Some(&**value).filter(|v| !v.is_empty());
             put(id, Role::TextField, name, value, Some(1));
         }
-        put(3, Role::Button, "Save draft", None, Some(1));
+        put(3, Role::Button, SAVE, None, Some(1));
+        put(8, Role::Button, SUBMIT, None, Some(1));
         if shown.menu {
             put(4, Role::Other("menu".into()), "", None, Some(1));
-            put(5, Role::MenuItem, "Portland", None, Some(9));
+            put(5, Role::MenuItem, "Portland", None, Some(10));
         }
         if shown.saved && (all || !matches!(self.saves, Saves::OutOfView(_))) {
             put(6, Role::StaticText, "Draft saved", None, Some(1));
@@ -115,9 +119,9 @@ impl Page {
         }
     }
 
-    fn press(&self) {
+    fn press(&self, button: &'static str) {
         let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
-        shown.presses += 1;
+        shown.pressed.push(button);
         shown.menu = false;
         drop(shown);
         self.tell(AxNotification::FocusedElementChanged);
@@ -174,7 +178,8 @@ impl PlatformAccessibility for Page {
     fn perform(&self, handle: NativeHandle, op: ElementOp) -> PlatformFuture<'_, ()> {
         Box::pin(async move {
             match op {
-                ElementOp::Press if handle == NativeHandle(3) => self.press(),
+                ElementOp::Press if handle == NativeHandle(3) => self.press(SAVE),
+                ElementOp::Press if handle == NativeHandle(8) => self.press(SUBMIT),
                 ElementOp::SetValue(text) => {
                     let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
                     let i = usize::try_from(handle.0).unwrap_or(0).checked_sub(10);
@@ -201,9 +206,9 @@ impl PlatformAccessibility for Page {
     }
 }
 
-/// Fills in the form and saves it: how that ended, how often the button was
+/// Fills in the form, and then does what `then` says: how that ended, what was
 /// pressed, and how long all of it took.
-async fn fill_in(saves: Saves) -> (TaskOutcome, usize, Duration) {
+async fn fill_in(saves: Saves, then: &str) -> (TaskOutcome, Vec<&'static str>, Duration) {
     let page = Arc::new(Page {
         saves,
         shown: Arc::default(),
@@ -237,11 +242,11 @@ async fn fill_in(saves: Saves) -> (TaskOutcome, usize, Duration) {
         ..Task::new(&engine, &config, &secrets)
     };
     let start = Instant::now();
-    let request = "fill in this form: Dana, Portland, 555 0100. Then press Save draft";
-    let report = task.run(request).await;
+    let request = format!("fill in this form: Dana, Portland, 555 0100. {then}");
+    let report = task.run(&request).await;
     let shown = page.shown.lock().unwrap_or_else(PoisonError::into_inner);
     assert_eq!(shown.values, ["Dana", "555 0100", "Portland"]);
-    (report.outcome, shown.presses, start.elapsed())
+    (report.outcome, shown.pressed.clone(), start.elapsed())
 }
 
 /// "Done" is said only if the page shows that the button did something, be it
@@ -251,7 +256,7 @@ async fn fill_in(saves: Saves) -> (TaskOutcome, usize, Duration) {
 async fn a_form_is_done_only_if_the_page_shows_that_it_was_saved() {
     let ms = Duration::from_millis;
     let done = TaskOutcome::Done {
-        summary: "Filled in 3 fields.".into(),
+        summary: "Filled in 3 fields and pressed \"Save draft\".".into(),
     };
     let look = TaskOutcome::Unconfirmed {
         summary: "I filled in 3 fields and pressed \"Save draft\", but nothing on the screen \
@@ -259,7 +264,8 @@ async fn a_form_is_done_only_if_the_page_shows_that_it_was_saved() {
             .into(),
         p_done: None,
     };
-    let (_, _, at_once) = fill_in(Saves::After(ms(0))).await;
+    let then = "Then press Save draft";
+    let (_, _, at_once) = fill_in(Saves::After(ms(0)), then).await;
     for (saves, end, waits) in [
         (Saves::After(ms(0)), &done, ms(0)),
         (Saves::OutOfView(ms(0)), &done, ms(0)),
@@ -268,11 +274,31 @@ async fn a_form_is_done_only_if_the_page_shows_that_it_was_saved() {
         (Saves::Nothing, &look, ms(3000)),
         (Saves::ClosesAList, &look, ms(3000)),
     ] {
-        let (ended, presses, took) = fill_in(saves).await;
+        let (ended, pressed, took) = fill_in(saves, then).await;
         assert_eq!(ended, *end, "{saves:?}");
-        assert_eq!(presses, 1, "{saves:?}");
+        assert_eq!(pressed, [SAVE], "{saves:?}");
         // As long as the page takes, and hardly longer.
         let about = waits..=at_once + waits + ms(200);
         assert!(about.contains(&took), "{saves:?}: {took:?}, not {about:?}");
+    }
+}
+
+/// A form is sent only if the request says so, and not because it has the word
+/// in it. The user is told what was pressed, or that nothing was.
+#[tokio::test(start_paused = true)]
+async fn a_form_is_not_sent_if_the_request_says_not_to() {
+    for (then, pressed) in [
+        ("Do not submit it.", None),
+        ("I'll check it. Then submit it.", None),
+        ("Then save it, but do not submit it.", Some(SAVE)),
+        ("Then submit it.", Some(SUBMIT)),
+    ] {
+        let (ended, all, _) = fill_in(Saves::After(Duration::ZERO), then).await;
+        assert_eq!(all, Vec::from_iter(pressed), "{then}");
+        let summary = match pressed {
+            Some(button) => format!("Filled in 3 fields and pressed \"{button}\"."),
+            None => "Filled in 3 fields. Nothing was pressed to save or send it.".into(),
+        };
+        assert_eq!(ended, TaskOutcome::Done { summary }, "{then}");
     }
 }

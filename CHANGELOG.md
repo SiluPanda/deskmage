@@ -6,6 +6,19 @@ All notable changes to `deskmage` are documented in this file.
 
 ### Fixed
 
+- **"But do not submit it" made Deskmage submit the form.** With the local model, 0.3.3, 0.3.4
+  and 0.3.5 took the word "submit" anywhere in a request to fill in a form for an order to
+  press that button, also in "I will submit it myself". Now the form is sent only if you say
+  so in plain words, and mean right now: not if you want to look at it first, name a day or a
+  condition, or take it back later in the request. Where Deskmage is not sure, it leaves the
+  button to you.
+- **The button that you name is the one that is pressed.** "Press Save draft" pressed "Save and
+  submit" if that came first. Buttons with other names, such as "Book now" or "Continue",
+  were not pressed at all.
+- **The last line tells which button was pressed, or that none was.** If you named one and it
+  is not there, Deskmage says that, too.
+- **A remark after a colon**, as in "from my CV. Important: do not submit it", was taken for the
+  text to fill in the form from. The CV was not even opened.
 - **"Done" was said even where the button that saves or sends a form did nothing.** Deskmage
   now compares the screen with what it was before the press. If nothing new shows up in three
   seconds, and nothing further up or down the page says that the form was taken, it asks you

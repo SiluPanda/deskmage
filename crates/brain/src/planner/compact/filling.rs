@@ -25,9 +25,12 @@ use super::orders;
 use super::stretches::Stretches;
 use super::{Did, TaskView, Turn, json, named, open_dialog, scroll, scrolled, upward, windows};
 use crate::task::days::Day;
+use crate::task::{has_saved, not_saved, save_button};
 
+mod ending;
 mod pressed;
 
+use ending::End;
 use pressed::Pressed;
 
 /// How much the user is shown of a line that gave orders, in characters.
@@ -42,7 +45,7 @@ const TRIES: u32 = 2;
 const TRIES_AMID_CHANGES: u32 = 5;
 /// So often a button is pressed that did not take it. A page that still glides
 /// after it was scrolled moves it away.
-const PRESSES: u32 = 3;
+const PRESSES: usize = 3;
 /// So often it goes on down the page.
 const SCROLLS: u32 = 12;
 /// A text of fewer characters says nothing about a person.
@@ -58,12 +61,9 @@ struct Wish {
     source: Option<String>,
     /// What the form is called, as in "the job application".
     form: Vec<String>,
-    /// What to press in the end: "save", "submit".
-    end: Option<&'static [&'static str]>,
+    /// What to press in the end.
+    end: End,
 }
-
-const SAVE: &[&str] = &["save"];
-const SUBMIT: &[&str] = &["submit", "send", "apply", "register", "sign up"];
 
 /// The rest of `s` after the first of `starts`, which are whole words.
 fn after<'a>(s: &'a str, starts: &[&str]) -> Option<&'a str> {
@@ -154,6 +154,15 @@ impl Wish {
             "sentence",
             "story",
         ];
+        const REMARKS: [&str; 7] = [
+            "important",
+            "note",
+            "please note",
+            "nb",
+            "ps",
+            "attention",
+            "remember",
+        ];
         const DETAILS: [&str; 6] = ["details", "information", "data", "info", "facts", "text"];
         // What a text for a form is called.
         const TEXTS: [&str; 24] = [
@@ -192,16 +201,24 @@ impl Wish {
         if !surely && (!fill_in || form.iter().any(other)) {
             return None;
         }
-        // "… the form: Dana Whitfield, dana@example.com"
-        let given = what.split_once(':').map(|(_, t)| t.trim());
-        let given = given.filter(|t| !t.is_empty());
-        // "with the details in my CV", but "with the name Dana Whitfield" says
-        // it all.
-        let with = after(what, &["with", "using"]);
         let is = |s: &str, words: &[&str]| {
             let name = name_at(s).unwrap_or_default();
             name.split(' ').any(|w| words.contains(&w))
         };
+        // "… the form: Dana Whitfield, dana@example.com", but not "… from my
+        // CV. Important: do not submit it".
+        let is_remark = |before: &str| {
+            let last = before.rsplit(['.', '!', '?', ',', ';', '(', '\n']).next();
+            let source = after(before, &["from", "with", "using"]);
+            source.is_some_and(|s| is(s, &TEXTS))
+                && last.is_some_and(|l| REMARKS.contains(&&*label_key(l)))
+        };
+        let colon = what.split_once(':').filter(|(s, _)| !is_remark(s));
+        let after_colon = colon.map_or("", |(_, t)| t);
+        let given = Some(after_colon.trim()).filter(|t| !t.is_empty());
+        // "with the details in my CV", but "with the name Dana Whitfield" says
+        // it all.
+        let with = after(what, &["with", "using"]);
         let details = with.filter(|s| is(s, &DETAILS));
         let with = match details {
             Some(s) => after(s, &["in", "from", "on", "of"]),
@@ -225,7 +242,6 @@ impl Wish {
             }
             last.filter(|_| given.is_none())
         };
-        let has = |words: &[&str]| after(request, words).is_some();
         let source = source.and_then(name_at).or_else(read_first);
         if !surely && source.is_none() {
             return None;
@@ -233,12 +249,8 @@ impl Wish {
         Some(Wish {
             text: given.map(str::to_string),
             source,
+            end: End::read(request, what, after_colon, &form),
             form,
-            end: match (has(&["submit", "send it", "send in"]), has(SAVE)) {
-                (true, _) => Some(SUBMIT),
-                (false, true) => Some(SAVE),
-                _ => None,
-            },
         })
     }
 }
@@ -385,23 +397,6 @@ fn is_cut_off(elements: &[Element], f: &Field) -> bool {
     below > 0.0 && below <= by && group.y - seen.y >= by
 }
 
-/// The first button after `fields`, or else on the page, that is called one of
-/// `words`.
-fn button_after<'a>(
-    elements: &'a [Element],
-    fields: &[Field],
-    words: &[&str],
-) -> Option<&'a Element> {
-    let last = fields.iter().flat_map(|f| f.at.iter().copied()).max();
-    let page = || elements.iter().position(|e| e.role == Role::WebArea);
-    let after = elements.iter().skip(last.or_else(page).unwrap_or(0));
-    let mut buttons = after.filter(|e| e.role == Role::Button);
-    buttons.find(|e| {
-        let key = format!("{} ", label_key(&e.label));
-        words.iter().any(|w| key.starts_with(&format!("{w} ")))
-    })
-}
-
 /// What is known of a question.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Known {
@@ -490,9 +485,10 @@ pub struct Filling {
     /// Numbers that were written with commas: the question, and the number
     /// without them.
     grouped: Vec<(String, String)>,
-    /// How often that was pressed, and what leads to the text.
-    ends: u32,
-    opens: u32,
+    /// The buttons that were pressed to end it, and how often what leads to the
+    /// text was.
+    ends: Vec<String>,
+    opens: usize,
 }
 
 /// "1150" for "1,150". `None`: it is no number with such commas.
@@ -538,7 +534,7 @@ impl Filling {
             grouped: Vec::new(),
             refuses: false,
             last: None,
-            ends: 0,
+            ends: Vec::new(),
             opens: 0,
         })
     }
@@ -832,19 +828,19 @@ impl Filling {
             let fields = self.form(screen);
             let goes_on = missed || self.is_to_write(&fields);
             let goes_on = goes_on || self.asks_for_another(elements, &fields);
-            if !goes_on || self.ends >= PRESSES {
+            if !goes_on || self.ends.len() >= PRESSES {
                 // Where it points at a field, that is what came of it.
                 let waits = self.unseen && !self.refuses;
                 let wait = waits.then(|| pressed.wait(&view.did)).flatten();
                 self.ended = (!missed).then_some(pressed);
-                return Some(wait.map_or_else(|| self.done(), |w| Next::Say(json(&w))));
+                return Some(wait.map_or_else(|| self.done(view), |w| Next::Say(json(&w))));
             }
         }
         let fields = self.form(screen);
         if fields.is_empty() && !self.is_further_down(screen) {
             return match self.known.is_empty() {
                 true => self.go_back(elements).or_else(|| wait_for_a_page(view)),
-                false => Some(self.done()),
+                false => Some(self.done(view)),
             };
         }
         if self.text.is_none() {
@@ -1003,10 +999,11 @@ impl Filling {
 
     /// Whether there may be more of the form below what is in view.
     fn goes_on(&self, view: &TaskView, elements: &[Element], fields: &[Field]) -> bool {
-        let has = |words| button_after(elements, fields, words).is_some();
+        let ends =
+            ending::is_in_view(elements, fields) || self.wish.end.find(elements, fields).is_some();
         // A bar with the button in it can be in view all the time.
         let is_cut = fields.iter().any(|f| is_cut_off(elements, f));
-        let is_last = (has(SAVE) || has(SUBMIT)) && !is_cut;
+        let is_last = ends && !is_cut;
         let stuck = matches!(view.did.last(), Some(Did::Step { action, idle: true, .. })
             if matches!(**action, Action::Scroll { .. }));
         !is_last && !stuck && self.scrolls < SCROLLS
@@ -1023,14 +1020,16 @@ impl Filling {
             self.page = view.screen.as_deref().map(|s| title(s).to_string());
             return Next::Say(json(&scroll(elements, true)));
         }
-        let ends = |words| button_after(elements, fields, words);
-        if let Some(e) = self.wish.end.and_then(ends) {
+        let end = &self.wish.end;
+        // It can also be in a bar above the form.
+        let above = || save_button(elements).filter(|_| end.only_saves());
+        if let Some(e) = end.find(elements, fields).or_else(above) {
             self.ended = Pressed::new(e, view);
             self.unpressed = None;
-            self.ends += 1;
+            self.ends.push(e.label.clone());
             return Self::press(e);
         }
-        self.done()
+        self.done(view)
     }
 
     /// Takes the text in front as the one for the form, if it can be that.
@@ -1089,8 +1088,15 @@ impl Filling {
         self.left_out.extend(left);
     }
 
+    /// Whether the task saves what was written with the keys once this says that
+    /// it is done, or just did.
+    fn is_saved_with_keys(&self, view: &TaskView) -> bool {
+        let saves = || not_saved(&view.request, &view.did, view.screen.as_deref()).is_some();
+        self.wish.end.only_saves() && (has_saved(&view.did) || saves())
+    }
+
     /// What was done, and what was not.
-    fn done(&self) -> Next {
+    fn done(&self, view: &TaskView) -> Next {
         let of = |is: fn(&Known) -> bool| -> Vec<&str> {
             let all = self.known.iter().filter(|(_, _, k)| is(k));
             all.map(|(name, _, _)| &**name).collect()
@@ -1098,6 +1104,9 @@ impl Filling {
         let set = of(|k| *k == Known::Set).len();
         let s = if set == 1 { "" } else { "s" };
         let unseen = self.ended.as_ref().filter(|_| self.unseen);
+        let end = &self.wish.end;
+        let by_keys = self.is_saved_with_keys(view);
+        let not_found = !end.buttons.is_empty() && self.ends.is_empty() && !by_keys;
         // "Done" would not be what was asked for.
         let mut said = match (&self.unpressed, self.refused.last(), unseen) {
             (Some(button), ..) => format!(
@@ -1113,13 +1122,24 @@ impl Filling {
             (None, _, Some(Pressed { button, .. })) => format!(
                 "Unconfirmed: I filled in {set} field{s} and pressed {button:?}, but nothing on \
                  the screen shows that it was {}. Please check.",
-                if self.wish.end == Some(SAVE) {
+                if ending::saves(button) {
                     "saved"
                 } else {
                     "sent"
                 }
             ),
-            _ => format!("Done: Filled in {set} field{s}."),
+            _ if not_found => format!(
+                "Unconfirmed: I filled in {set} field{s}, but did not find the button to press in \
+                 the end. Please press it yourself."
+            ),
+            _ => match self.ends.last() {
+                Some(button) => format!("Done: Filled in {set} field{s} and pressed {button:?}."),
+                None if by_keys => format!("Done: Filled in {set} field{s}."),
+                // The request may say to in words that are not understood.
+                None => format!(
+                    "Done: Filled in {set} field{s}. Nothing was pressed to save or send it."
+                ),
+            },
         };
         for (why, names) in [
             (

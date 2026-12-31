@@ -229,6 +229,8 @@ that one was. We have not timed it on a Mac of our own. Nobody has tried forms i
 - It was trained on requests in English.
 - In a form, it gets the text and the questions, but not the rest of your request. "But do not tick Welding" has
   no effect yet, so untick it yourself.
+- It sends a form only on a plain order, such as "and submit it". If you put it in a way that Deskmage does not
+  understand, or name a day or a condition, it leaves the button to you. The last line says what was pressed.
 - Where the button to save a form is always in view, as in a bar at the bottom, it may press it before it has seen
   the whole form. In a list of choices that is longer than the window, it now and then ticks a wrong one.
 - It has not been scored on OSWorld. The only public benchmark it was tried on is [SkyBench](#forms-on-the-web).
