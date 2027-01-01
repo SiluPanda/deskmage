@@ -32,12 +32,20 @@ impl Desk {
         };
         let shows = self.shows.lock().unwrap().clone();
         let is_other = !shows.is_empty();
-        let shows = shows.into_iter().map(|(r, l)| (r, l, Some(1)));
         let mut other = vec![
             (Role::Window, "Shop", None),
             (area.clone(), "Shop", Some(0)),
         ];
-        other.extend(shows);
+        for (role, label) in shows {
+            // A choice is in the group before it, and a text in the button.
+            let around = match role {
+                Role::RadioButton | Role::CheckBox => Role::Group,
+                Role::StaticText => Role::Button,
+                _ => Role::WebArea,
+            };
+            let around = other.iter().rposition(|(r, ..)| *r == around);
+            other.push((role, label, Some(around.unwrap_or(1) as u32)));
+        }
         let jobs = vec![
             (Role::Window, "Jobs", None),
             (area, "Jobs", Some(0)),
@@ -76,7 +84,10 @@ impl Desk {
     }
 
     fn live(&self, id: u64) -> Option<LiveElement> {
-        let e = self.all().into_iter().find(|e| e.identity == id)?;
+        let all = self.all();
+        let e = all.iter().find(|e| e.identity == id)?.clone();
+        let around = e.parent.and_then(|p| all.get(p as usize));
+        let around = around.filter(|p| matches!(p.role, Role::Group | Role::Button));
         Some(LiveElement {
             role: e.role,
             label: e.label,
@@ -86,7 +97,7 @@ impl Desk {
             enabled: true,
             focused: e.focused,
             secure: false,
-            parent_label: None,
+            parent_label: around.map(|p| p.label.clone()),
             autocomplete: None,
             input_type: None,
             by_keys: false,
@@ -442,6 +453,32 @@ async fn what_ends_a_form_asks_first_whatever_it_is_called() {
     // That is a search for somebody.
     let find = shop(&["Name", "City", "Postcode"], "Search");
     assert!(!asked(find, not, vec![key("Return")]).await);
+}
+
+/// A choice is no end of a form, whatever its group is called.
+#[tokio::test(start_paused = true)]
+async fn what_is_chosen_in_a_form_does_not_end_it() {
+    for (on, role, asks) in [
+        ("Mirrorless", "radio_button", false),
+        ("Film", "check_box", false),
+        ("Dispatch now!", "static_text", true),
+    ] {
+        let form = Desk {
+            shows: std::sync::Mutex::new(vec![
+                (Role::TextField, "Full name"),
+                (Role::TextField, "Email"),
+                (Role::TextField, "City"),
+                (Role::Group, "Equipment type"),
+                (Role::RadioButton, "Mirrorless"),
+                (Role::CheckBox, "Film"),
+                (Role::Button, "Dispatch request"),
+                (Role::StaticText, "Dispatch now!"),
+            ]),
+            ..desk(true, Some(3), None)
+        };
+        let got = asked(form, Sending::NotTold, vec![press(on, role)]).await;
+        assert_eq!(got, asks, "{on}");
+    }
 }
 
 /// The end of a long form shows none of the fields that were filled in before.

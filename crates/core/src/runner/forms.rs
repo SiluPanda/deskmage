@@ -65,6 +65,13 @@ fn sends_from(field: &LiveElement, action: &Action) -> bool {
     }
 }
 
+/// What the button is called that `l` may be the text of. What can be chosen or
+/// written into is in none: there it is the name of a question.
+fn button_around(l: &LiveElement) -> Option<&str> {
+    let is_a_part = !l.role.is_activatable() && !is_written_into(&l.role);
+    l.parent_label.as_deref().filter(|_| is_a_part)
+}
+
 /// Where `l` is on the screen: the same thing, or what looks just like it.
 fn place_of(elements: &[Element], source: ElementSource, l: &LiveElement) -> Option<usize> {
     let same = |e: &Element| l.identity != 0 && e.identity == l.identity;
@@ -202,8 +209,7 @@ impl Engine {
         };
         let may = match on.role {
             Role::Button => may_send(&on.label),
-            // The text in a button.
-            _ if clicks => on.parent_label.as_deref().is_some_and(may_send),
+            _ if clicks => button_around(on).is_some_and(may_send),
             _ => sends_from(on, step.action),
         };
         if !may {
@@ -225,6 +231,11 @@ impl Engine {
         {
             return false;
         }
+        // What is around it can be a part of the form as well.
+        let in_one = |at| around(elements, at).any(|a| elements[a].role == Role::Button);
+        if clicks && on.role != Role::Button && !at.is_none_or(in_one) {
+            return false;
+        }
         let filled = self.filled.lock().unwrap_or_else(|e| e.into_inner());
         filled.is_about_somebody(site_of(on)) || at.is_some_and(|i| is_about_somebody(elements, i))
     }
@@ -243,8 +254,8 @@ impl Engine {
         let on_it = |l: &&LiveElement| clicks || l.role == Role::Button;
         let pressed = step.default_button.or(step.on.filter(on_it));
         let says = |l: &&LiveElement| {
-            let its = [Some(&l.label), l.parent_label.as_ref()];
-            its.into_iter().flatten().any(|name| sends(name))
+            let its = [Some(&*l.label), button_around(l)];
+            its.into_iter().flatten().any(sends)
         };
         let on = match pressed {
             Some(_) => pressed.filter(says)?,
