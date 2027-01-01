@@ -19,6 +19,9 @@ All notable changes to `deskmage` are documented in this file.
   Now it also hears that the time can be set in one go. The same goes for the parts of a date.
 - **Full hours.** In Chrome on Windows and Linux, setting an empty time to 19:00 left the minutes
   empty, and the step counted as done.
+- **A whole time in the field for a part of it** now sets all of it. "7:30 PM" in the field for AM
+  and PM set only PM, and the step counted as done. The model tried that again until it gave up,
+  too.
 
 ## [0.3.7] — 2026-12-31
 

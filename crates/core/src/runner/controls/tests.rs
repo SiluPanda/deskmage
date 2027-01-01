@@ -1562,7 +1562,7 @@ async fn a_time_goes_with_its_half_of_the_day() {
             (hour, "0", "12/15/a"),
             (hour, "4 PM", "04/15/p"),
             (hour, "4 AM", "04/15/a"),
-            (hour, "13:45", "01/15/p"),
+            (hour, "13:45", "01/45/p"),
         ] {
             let done = set(&e, ExecMode::Auto, name, value).await;
             assert_eq!(done, BatchStatus::Completed, "{parts:?}: {value}");
@@ -1616,6 +1616,31 @@ async fn a_part_says_what_sets_all_of_the_date() {
         let done = set(&e, ExecMode::Auto, "Start", "19:00").await;
         assert_eq!(done, BatchStatus::Completed);
         assert_eq!(page.date(), "07/00/p");
+    }
+}
+
+/// The local model gave all of a time to the field for AM and PM. That took PM,
+/// said that it was done, and got the same again until the model gave up.
+#[tokio::test(start_paused = true)]
+async fn a_part_that_gets_all_of_the_date_sets_all_of_it() {
+    for its in [MAC, WINDOWS, LINUX] {
+        for (parts, part, value, shows) in [
+            (TIME, "AM/PM Start", "7:30 PM", "07/30/p"),
+            (TIME, "AM/PM Start", "7 PM", "07/00/p"),
+            (TIME, "AM/PM Start", "PM", "//p"),
+            (TIME, "Minutes Start", "19:30", "07/30/p"),
+            (TIME, "Minutes Start", "30", "/30/"),
+            (TIME, "Hours Start", "19:30", "07/30/p"),
+            // This is an hour, and no more.
+            (TIME, "Hours Start", "7 PM", "07//p"),
+            (DAY, "Day Start", "2027-02-18", "02/18/2027"),
+            (DAY, "Month Start", "2027-02", "02//2027"),
+        ] {
+            let (page, e) = Page::new(Ways { parts, ..its });
+            let done = set(&e, ExecMode::Auto, part, value).await;
+            assert_eq!(done, BatchStatus::Completed, "{part}: {value}");
+            assert_eq!(page.date(), shows, "{part}: {value}");
+        }
     }
 }
 

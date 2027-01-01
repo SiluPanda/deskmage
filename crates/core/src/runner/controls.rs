@@ -857,17 +857,25 @@ impl Engine {
                 };
                 let kinds: Vec<Part> = parts.iter().map(|(p, _)| *p).collect();
                 let halves = kinds.contains(&Part::Half);
-                let typed = match only {
+                let typed: Vec<(NativeHandle, String)> = match only {
                     _ if parts.is_empty() => return Ok(Set::AsUsual),
                     Some((i, whole)) => {
-                        let typed = typed_alone(kinds[i], value, halves);
-                        let typed = typed.ok_or_else(|| not_for(kinds[i], &whole, &kinds));
-                        let mut all = vec![(parts[i].1, typed.map_err(fail)?)];
-                        // 16 is 4, and in the afternoon.
-                        let half = kinds.iter().position(|p| *p == Part::Half);
-                        let half = half.filter(|_| kinds[i] == Part::Hour);
-                        all.extend(half.and_then(|h| Some((parts[h].1, half_of(value)?))));
-                        all
+                        let part = kinds[i];
+                        let typed = typed_alone(part, value, halves);
+                        let typed = typed.ok_or_else(|| fail(not_for(part, &whole, &kinds)))?;
+                        // "7:30 PM" for one of them is for all that it has.
+                        // Only an hour may be "4 PM" by itself.
+                        let all = written(value).unwrap_or_default();
+                        let alone = part == Part::Hour && !value.contains(':');
+                        let of = |p: Part| match p {
+                            p if p == part => Some(typed.clone()),
+                            // 16 is 4, and in the afternoon.
+                            Part::Half if alone => half_of(value),
+                            _ if alone => None,
+                            p => typed_as(p, &all, halves),
+                        };
+                        let its = |(p, h): &(Part, NativeHandle)| Some((*h, of(*p)?));
+                        parts.iter().filter_map(its).collect()
                     }
                     None => {
                         let value = written(value).unwrap_or_default();
