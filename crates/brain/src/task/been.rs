@@ -5,13 +5,22 @@
 //! done, but not that it was where it had started. So the planner is told when
 //! it was here before, and what it pressed then. It is only told: the second
 //! file of a folder is opened from the same place as the first.
+//!
+//! Some take the same turn all the same. So what was pressed twice on a screen
+//! that is there once more, and exactly as it was, is not on it the third time:
+//! the planner has to choose something else.
 
-use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
-use deskmage_core::snapshot::Snapshot;
+use deskmage_core::action::Action;
+use deskmage_core::firewall::sends;
+use deskmage_core::snapshot::{Element, Role, Snapshot};
 
 use crate::planner::Did;
-use crate::planner::compact::{page, picture, step_line};
+use crate::planner::compact::{page, picture, short, step_line, upward};
 
 /// The share of their parts that two screens have in common if they are the
 /// same one, in percent. In a long list, a note that is open instead of
@@ -23,6 +32,8 @@ const FEW: usize = 3;
 const TOLD: usize = 4;
 /// So many places are remembered, the last ones.
 const KEPT: usize = 40;
+/// So often is something pressed on one and the same screen.
+const OFTEN: usize = 2;
 /// The steps that may lead to another place.
 const LEADS: [&str; 5] = ["press ", "double ", "menu ", "open ", "go "];
 
@@ -35,6 +46,92 @@ const NAMELESS: &str = " \"\"";
 pub(crate) struct Been {
     screens: Places<Shows>,
     pages: Places<String>,
+    pressed: Pressed,
+}
+
+/// A part of a screen, and what was done to it.
+type Done = (u64, String);
+
+/// What was done to the parts of each screen.
+#[derive(Default)]
+struct Pressed {
+    on: Vec<(HashSet<u64>, Vec<Done>)>,
+    here: Option<usize>,
+    /// The parts of the screen that was last looked at, by their numbers.
+    parts: Vec<u64>,
+}
+
+impl Pressed {
+    fn look(&mut self, shows: &HashSet<u64>, elements: &[Element]) {
+        self.parts = parts(elements);
+        self.here = (shows.len() >= FEW).then(|| {
+            let known = self.on.iter().position(|(s, _)| s == shows);
+            known.unwrap_or_else(|| {
+                if self.on.len() == KEPT {
+                    self.on.remove(0);
+                }
+                self.on.push((shows.clone(), Vec::new()));
+                self.on.len() - 1
+            })
+        });
+    }
+
+    fn ran(&mut self, steps: &[Did]) {
+        let part = |(n, how)| Some((*self.parts.get(n)?, how));
+        if let Some(i) = self.here {
+            let did: HashSet<Done> = steps.iter().filter_map(done_to).filter_map(part).collect();
+            self.on[i].1.extend(did);
+        }
+    }
+
+    /// The numbers of what the same was done to here so often that it leads
+    /// nowhere.
+    fn for_nothing(&self) -> Vec<usize> {
+        let here = self.here.map_or(&[][..], |i| &self.on[i].1);
+        let often = |did| here.iter().filter(|d| *d == did).count() >= OFTEN;
+        let gone: HashSet<u64> = here.iter().filter(|d| often(*d)).map(|d| d.0).collect();
+        let all = self.parts.iter().enumerate();
+        all.filter(|(_, p)| gone.contains(p))
+            .map(|(i, _)| i)
+            .collect()
+    }
+}
+
+/// What tells each part of a screen from the others: what it is, its name, and
+/// how many such parts are before it. Not its number: around a page, things
+/// come and go, and what is on it has another number then.
+fn parts(elements: &[Element]) -> Vec<u64> {
+    let mut seen: HashMap<(&Role, &str), usize> = HashMap::new();
+    let mut parts = Vec::with_capacity(elements.len());
+    for Element { role, label, .. } in elements {
+        let before = seen.entry((role, label)).or_default();
+        *before += 1;
+        let mut h = DefaultHasher::new();
+        (role, label, *before).hash(&mut h);
+        parts.push(h.finish());
+    }
+    parts
+}
+
+/// The number on its screen of what a step was done to, and what was done: it
+/// was pressed, its menu was opened.
+fn done_to(d: &Did) -> Option<(usize, String)> {
+    let Did::Step {
+        action,
+        failed: None,
+        ..
+    } = d
+    else {
+        return None;
+    };
+    match &**action {
+        Action::Press { target }
+        | Action::Click { target, .. }
+        | Action::FocusOrClick { target } => {
+            Some((target.element?.index as usize, step_line(action)?))
+        }
+        _ => None,
+    }
 }
 
 /// What is on a screen.
@@ -124,7 +221,9 @@ impl Been {
     /// Takes note of what is on the screen now. If it was there before, this
     /// is what the planner is told.
     pub fn look(&mut self, screen: &Snapshot) -> Option<String> {
-        self.see(Shows(picture(screen)), page(screen))
+        let shows = Shows(picture(screen));
+        self.pressed.look(&shows.0, &screen.elements);
+        self.see(shows, page(screen))
     }
 
     fn see(&mut self, shows: Shows, page: Option<String>) -> Option<String> {
@@ -134,6 +233,41 @@ impl Been {
         }
         let from_the_page = page.and_then(|p| told(self.pages.look(p)));
         told(self.screens.look(shows)).or(from_the_page)
+    }
+
+    /// The screen that was last looked at, without what was pressed on it
+    /// again and again for nothing. A button that sends stays: without it, a
+    /// form looks as if it had been sent. And so does the note in a list that
+    /// is open: without it, there seems to be no such note. `hint` may tell to
+    /// do something else to it, such as a double click.
+    pub fn without_what_led_nowhere(
+        &self,
+        screen: &Arc<Snapshot>,
+        hint: Option<&str>,
+    ) -> Arc<Snapshot> {
+        let all = &screen.elements;
+        let gone = |i: &usize| {
+            let e = all.get(*i)?;
+            let stays = e.label.is_empty()
+                || e.selected
+                || e.role.is_text_input()
+                || sends(&e.label)
+                || hint.is_some_and(|h| h.contains(&short(&e.label)));
+            (!stays).then_some(*i)
+        };
+        let gone: HashSet<usize> = self.pressed.for_nothing().iter().filter_map(gone).collect();
+        if gone.is_empty() {
+            return screen.clone();
+        }
+        let mut left = Snapshot::clone(screen);
+        for (i, e) in left.elements.iter_mut().enumerate() {
+            // The text of a button may be a part of its own in it.
+            let of_it = |a: usize| gone.contains(&a) && all[a].label == all[i].label;
+            if upward(all, i).any(of_it) {
+                silence(e);
+            }
+        }
+        Arc::new(left)
     }
 
     /// Takes note of what was done on the screen that was last looked at.
@@ -156,13 +290,27 @@ impl Been {
             self.screens.by.clone_from(&by);
             self.pages.by = by;
         }
+        self.pressed.ran(steps);
     }
+}
+
+/// Makes a part of the screen say nothing. Such a part is not shown, and the
+/// others keep their numbers.
+fn silence(e: &mut Element) {
+    e.label.clear();
+    e.value = None;
+    e.enabled = false;
+    e.focused = false;
+    e.selected = false;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deskmage_core::action::{Action, Target};
+    use deskmage_core::action::Target;
+    use deskmage_core::geometry::Rect;
+    use deskmage_core::snapshot::{AppContext, ElementSource};
+    use deskmage_core::token::ElementToken;
 
     fn shows(name: &str) -> Shows {
         use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
@@ -232,6 +380,157 @@ mod tests {
             assert_eq!(been.see(Shows(shop.0.clone()), None), None);
             been.ran(&[press("+")]);
         }
+    }
+
+    /// A screen with these parts, each in the one before it that is less far in.
+    fn screen(parts: &[(usize, Role, &str)]) -> Arc<Snapshot> {
+        let mut elements: Vec<Element> = Vec::new();
+        for (i, (depth, role, label)) in parts.iter().enumerate() {
+            elements.push(Element {
+                token: ElementToken::new(1, i as u32),
+                source: ElementSource::Ax,
+                role: role.clone(),
+                label: (*label).into(),
+                value: None,
+                frame: Rect::new(0.0, 20.0 * i as f64, 100.0, 18.0),
+                enabled: true,
+                focused: false,
+                selected: false,
+                secure: false,
+                parent: (0..i)
+                    .rev()
+                    .find(|a| parts[*a].0 < *depth)
+                    .map(|a| a as u32),
+                identity: i as u64 + 1,
+            });
+        }
+        Arc::new(Snapshot {
+            generation: 1,
+            apps: vec![(ElementSource::Ax, AppContext::default())],
+            elements,
+        })
+    }
+
+    fn press_on(screen: &Snapshot, label: &str, idle: bool) -> Did {
+        let e = screen.elements.iter().find(|e| e.label == label);
+        Did::Step {
+            action: Box::new(Action::Press {
+                target: Target {
+                    element: e.map(|e| e.token),
+                    ..Target::label(label)
+                },
+            }),
+            failed: None,
+            idle,
+        }
+    }
+
+    fn names(screen: &Snapshot) -> String {
+        let all: Vec<&str> = screen.elements.iter().map(|e| &*e.label).collect();
+        all.join("|")
+    }
+
+    #[test]
+    fn what_led_nowhere_twice_is_not_shown_again() {
+        let shelf = screen(&[
+            (0, Role::Window, "Scores"),
+            (1, Role::Link, "Moonlight"),
+            (2, Role::StaticText, "Moonlight"),
+            (1, Role::Button, "Import"),
+            (1, Role::Button, "Settings"),
+        ]);
+        let score = screen(&[
+            (0, Role::Window, "Scores"),
+            (1, Role::Button, "Previous"),
+            (1, Role::Button, "Loop"),
+            (1, Role::StaticText, "Adagio"),
+        ]);
+        let mut been = Been::default();
+        for _ in 0..2 {
+            been.look(&shelf);
+            assert!(Arc::ptr_eq(
+                &been.without_what_led_nowhere(&shelf, None),
+                &shelf
+            ));
+            been.ran(&[press_on(&shelf, "Moonlight", false)]);
+            been.look(&score);
+            assert!(Arc::ptr_eq(
+                &been.without_what_led_nowhere(&score, None),
+                &score
+            ));
+            been.ran(&[press_on(&score, "Previous", false)]);
+        }
+        been.look(&shelf);
+        let left = been.without_what_led_nowhere(&shelf, None);
+        assert_eq!(names(&left), "Scores|||Import|Settings");
+        been.ran(&[press_on(&shelf, "Import", true)]);
+        // That was the first time. And the score is still open from there.
+        been.look(&score);
+        let left = been.without_what_led_nowhere(&score, None);
+        assert_eq!(names(&left), "Scores||Loop|Adagio");
+        // Something in front of it is no part of the page, but it moves all
+        // that comes after it, and the numbers are others.
+        let page = [
+            (0, Role::Window, "Scores"),
+            (1, Role::WebArea, "Scores"),
+            (2, Role::Button, "Play"),
+            (2, Role::StaticText, "Moonlight"),
+            (2, Role::Button, "Play"),
+            (2, Role::StaticText, "Waldstein"),
+        ];
+        let mut moved = page.to_vec();
+        moved.insert(1, (1, Role::StaticText, "Your download is complete"));
+        let (page, moved) = (screen(&page), screen(&moved));
+        been.look(&page);
+        been.ran(&[press_on(&page, "Play", false)]);
+        been.look(&moved);
+        been.ran(&[press_on(&moved, "Play", false)]);
+        for (at, left) in [
+            (&page, "Scores|Scores||Moonlight|Play|Waldstein"),
+            (
+                &moved,
+                "Scores|Your download is complete|Scores||Moonlight|Play|Waldstein",
+            ),
+        ] {
+            been.look(at);
+            assert_eq!(names(&been.without_what_led_nowhere(at, None)), left);
+        }
+        // Where anything is different, it may lead elsewhere.
+        let mut other = Snapshot::clone(&shelf);
+        other.elements[4].label = "Options".into();
+        let other = Arc::new(other);
+        been.look(&other);
+        assert!(Arc::ptr_eq(
+            &been.without_what_led_nowhere(&other, None),
+            &other
+        ));
+    }
+
+    #[test]
+    fn a_button_that_sends_and_a_field_stay() {
+        let form = screen(&[
+            (0, Role::Window, "Contact"),
+            (1, Role::TextField, "Name"),
+            (1, Role::Button, "Check"),
+            (1, Role::Button, "Send message"),
+        ]);
+        let mut been = Been::default();
+        for _ in 0..3 {
+            been.look(&form);
+            been.ran(&[
+                press_on(&form, "Name", true),
+                press_on(&form, "Check", true),
+                press_on(&form, "Send message", true),
+            ]);
+        }
+        been.look(&form);
+        let left = been.without_what_led_nowhere(&form, None);
+        assert_eq!(names(&left), "Contact|Name||Send message");
+        let hint = Some("Double-click “Check”.");
+        assert!(Arc::ptr_eq(
+            &been.without_what_led_nowhere(&form, hint),
+            &form
+        ));
     }
 
     #[test]

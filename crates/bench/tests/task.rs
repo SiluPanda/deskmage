@@ -832,6 +832,44 @@ async fn a_small_model_works_from_a_short_prompt_and_one_step_per_line() {
     );
 }
 
+/// What a small model pressed twice on a screen that is there once more is
+/// not on it the third time, so it does not go to and fro until the end.
+#[tokio::test(start_paused = true)]
+async fn a_small_model_that_goes_to_and_fro_has_to_try_something_else() {
+    let r = ready().await;
+    let small = Arc::new(ScriptedPlanner::new("small", |req| {
+        let text = last_user_text(req);
+        let (groceries, trip) = ("row \"Groceries\"", "row \"Trip ideas\"");
+        let is_open = text.contains("\"Notes — Groceries\"");
+        let (name, row) = if is_open {
+            ("Trip ideas", trip)
+        } else {
+            ("Groceries", groceries)
+        };
+        Ok(match number_of(&text, row) {
+            Some(n) => format!("press {n} \"{name}\""),
+            None => "done There is nothing else to open.".into(),
+        })
+    }));
+    let planner = CompactPlanner::new(small.clone());
+    let cfg = config();
+    let secrets = Args::new();
+    let task = Task {
+        planner: Some(&planner),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    let report = task.run("find the recipe").await;
+    let prompts: Vec<String> = small.requests().iter().map(last_user_text).collect();
+    assert!(report.is_done(), "{report:#?}\n{}", prompts.join("\n\n"));
+    assert_eq!(prompts.len(), 5, "{}", prompts.join("\n\n"));
+    // It is at the note that was open first, for the third time.
+    for (row, there) in [("row \"Trip ideas\"", false), ("row \"Groceries\"", true)] {
+        assert!(number_of(&prompts[2], row).is_some(), "{}", prompts[2]);
+        let now = number_of(&prompts[4], row).is_some();
+        assert_eq!(now, there, "{}", prompts[4]);
+    }
+}
+
 /// A small model does what it did before when it sees what it saw before.
 /// So it is told that nothing changed, and what to try where that is plain.
 #[tokio::test(start_paused = true)]

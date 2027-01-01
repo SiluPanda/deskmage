@@ -842,20 +842,25 @@ impl<'a> Task<'a> {
                 did.drain(..did.len() - MAX_DID);
             }
             let request_now = in_dates(request, today.as_deref(), shown.as_deref());
+            let own_hint = hint
+                .take()
+                .or_else(|| way_there(request, &did, shown.as_deref()));
+            let left = shown
+                .as_ref()
+                .map(|s| been.without_what_led_nowhere(s, own_hint.as_deref()));
             let mut view = TaskView {
                 request: request_now.clone(),
                 today: today.clone(),
                 apps: self.engine.open_apps().await,
                 did: did.clone(),
                 hint: both(
-                    hint.take()
-                        .or_else(|| way_there(request, &did, shown.as_deref())),
+                    own_hint,
                     both(
                         the_days(&request_now, today.as_deref(), shown.as_deref()),
                         again,
                     ),
                 ),
-                screen: shown.clone(),
+                screen: left,
                 text: None,
                 entries: Vec::new(),
                 next: next.take(),

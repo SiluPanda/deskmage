@@ -91,6 +91,15 @@ fn elements_of(all: &Value) -> Option<Vec<Element>> {
 /// A step the history tells of, with an error that gives `why`, and the
 /// apps that an error may name.
 fn did(line: &str, why: Option<&str>, installed: &[String]) -> Did {
+    did_on(None, line, why, installed)
+}
+
+fn did_on(
+    screen: Option<Arc<Snapshot>>,
+    line: &str,
+    why: Option<&str>,
+    installed: &[String],
+) -> Did {
     let idle = why == Some("nothing changed");
     let failed = why.filter(|_| !idle).map(|w| match w {
         "it is not there" => StepError::NotFound("x".into()),
@@ -109,7 +118,7 @@ fn did(line: &str, why: Option<&str>, installed: &[String]) -> Did {
     if line == "done" {
         return Did::NotDone;
     }
-    let mut t = Translator::new(None, &[]);
+    let mut t = Translator::new(screen, &[]);
     match parse_step(line).map(|s| t.action(s)) {
         Some(Ok(action)) => Did::Step {
             action: Box::new(action),
@@ -278,23 +287,32 @@ fn a_place_that_is_there_again_is_told_as_in_training() {
         let mut been = Been::default();
         for (n, look) in c["looks"].as_array().unwrap().iter().enumerate() {
             let s = |v: &Value| v.as_str().map(str::to_string);
-            let told = elements_of(&look["elements"]).and_then(|elements| {
+            let screen = elements_of(&look["elements"]).map(|elements| {
                 let app = AppContext {
                     name: s(&look["app"]).unwrap(),
                     window_title: s(&look["title"]),
                     url: s(&look["url"]),
                     ..AppContext::default()
                 };
-                been.look(&Snapshot {
+                Arc::new(Snapshot {
                     generation: 7,
                     apps: vec![(ElementSource::Ax, app)],
                     elements,
                 })
             });
+            let told = screen.as_ref().and_then(|s| been.look(s));
             assert_eq!(told, s(&look["told"]), "{}, {n}", c["name"]);
+            let gone: Vec<usize> = screen.as_ref().map_or_else(Vec::new, |screen| {
+                let left = been.without_what_led_nowhere(screen, None);
+                let both = screen.elements.iter().zip(&left.elements).enumerate();
+                both.filter(|(_, (was, is))| was.label != is.label)
+                    .map(|(i, _)| i)
+                    .collect()
+            });
+            assert_eq!(json!(gone), look["gone"], "{}, {n}", c["name"]);
             let steps = look["did"].as_array().unwrap().iter();
             let steps: Vec<Did> = steps
-                .map(|d| did(d[0].as_str().unwrap(), d[1].as_str(), &[]))
+                .map(|d| did_on(screen.clone(), d[0].as_str().unwrap(), d[1].as_str(), &[]))
                 .collect();
             been.ran(&steps);
         }
