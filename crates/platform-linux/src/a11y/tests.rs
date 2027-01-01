@@ -2593,6 +2593,61 @@ async fn a_page_that_is_still_coming_is_told_of_when_it_is_asked_about() {
     tokio::join!(look(1.0), look(1.5), look(2.0));
 }
 
+/// Chrome hears in its own time where things are in a page after that has
+/// scrolled, and not at all while the page is loading. Who looks sees it
+/// where it is, at the first look already, and when only one button is read.
+#[tokio::test]
+async fn what_has_scrolled_in_a_page_is_seen_where_it_is() {
+    // Before it is asked, while the page is read, and right after that.
+    for (k, hears) in [(1.0, 0), (1.0, 1), (1.0, 4), (1.0, 7), (1.5, 2), (2.0, 7)] {
+        let mut d = Desktop::new();
+        browser(&mut d, k, (100, 50), (1050, 880));
+        let desk = d.shared();
+        let px = |v: i32| (f64::from(v) * k).round() as i32;
+        let scroll = |to: i32, hears: u32| {
+            let mut d = desk.lock().unwrap();
+            let place = (px(140), px(to), px(80), px(30));
+            d.moves = vec![((BROWSER.into(), p(5)), place)];
+            d.hears = hears;
+        };
+        let (ax, _server) = backend(&desk, None);
+        let mut go = None;
+        for (look, to) in [(1, 250), (2, 600), (3, 300)] {
+            // The first time nobody knew what to ask.
+            scroll(to, if look == 1 { hears.min(2) } else { hears });
+            let s = &ax.snapshot(&visible()).await.unwrap()[0];
+            let e = s.elements.iter().find(|e| e.label == "Go").unwrap();
+            assert_eq!(e.frame.y, f64::from(px(to)), "look {look}, {k}, {hears}");
+            go = Some(e.handle);
+        }
+        scroll(400, hears);
+        let mut read = Vec::new();
+        for _ in 0..5 {
+            read.push(ax.read_live(go.unwrap()).await.unwrap().frame.y);
+            tokio::time::sleep_until(tokio::time::Instant::now() + places::LAST).await;
+        }
+        assert_eq!(
+            read.last(),
+            Some(&f64::from(px(400))),
+            "{k}, {hears}: {read:?}"
+        );
+    }
+}
+
+/// A page in which something always moves is read only so often.
+#[tokio::test]
+async fn a_page_that_never_rests_is_seen_all_the_same() {
+    let mut d = Desktop::new();
+    browser(&mut d, 1.0, (100, 50), (1050, 880));
+    d.restless = Some(((BROWSER.into(), p(5)), 0));
+    let desk = d.shared();
+    let (ax, _server) = backend(&desk, None);
+    let s = &ax.snapshot(&visible()).await.unwrap()[0];
+    assert!(s.elements.iter().any(|e| e.label == "Go"));
+    let times = desk.lock().unwrap().restless.as_ref().unwrap().1;
+    assert_eq!(times, 2 * places::WALKS - 1);
+}
+
 /// A password field in a page of Chrome is masked, though nobody has looked
 /// at that before. Where Chrome was told to keep its pages to itself, all of
 /// its window is.

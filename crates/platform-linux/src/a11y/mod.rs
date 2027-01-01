@@ -49,6 +49,7 @@ use std::time::{Duration, Instant};
 use deskmage_core::events::{AxNotification, EventRouter};
 use deskmage_core::firewall::names_a_password;
 use deskmage_core::geometry::{Point, Rect};
+use deskmage_core::places::{self, Pages, Shown, Told};
 use deskmage_core::platform::{
     ElementOp, Holder, LiveElement, ObserveScope, PlatformAccessibility, PlatformError,
     PlatformFuture, PlatformResult, SliderRange, StreamHandle, date_command,
@@ -1383,6 +1384,33 @@ const PAGE_LOOK: Duration = Duration::from_millis(100);
 /// page. Most come all the way before, and are told of as a whole.
 const PAGE_ASKED: Duration = Duration::from_secs(1);
 
+/// Has each of `pages` look where everything in it is ([`places`]).
+async fn ask(conn: &Connection, pages: &Pages<ObjRef>, coords: u32) {
+    for _ in 0..places::ASKS {
+        for (page, at) in pages.pages() {
+            let at = (at.x.round() as i32, at.y.round() as i32, coords);
+            let (bus, path) = (page.bus.as_str(), page.path.as_str());
+            let found: PlatformResult<(String, OwnedObjectPath)> =
+                call(conn, bus, path, COMPONENT, "GetAccessibleAtPoint", &at).await;
+            if found.is_err_and(|e| is_late(&e)) {
+                return;
+            }
+        }
+    }
+}
+
+/// Is any of what is in `pages` elsewhere than when it was read?
+async fn has_moved(conn: &Connection, pages: &Pages<ObjRef>, coords: u32) -> bool {
+    for (obj, was) in pages.marks() {
+        match extents(conn, obj, coords).await {
+            Ok(Some(now)) if Pages::<ObjRef>::has_moved(was, &now) => return true,
+            Err(e) if is_late(&e) => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// The active window (a top-level with the ACTIVE state) of `apps`. Where
 /// several say they are, it is the one of the process `front`; if that one
 /// does not say so (a sandboxed app has another pid here), the first.
@@ -2371,6 +2399,8 @@ struct Inner {
     field: Mutex<Option<ObjRef>>,
     /// The pages in apps made with Chromium that were waited for.
     untold: Mutex<untold::Waited>,
+    /// The pages that they show, by their names on the bus.
+    shown: Mutex<Shown<String, ObjRef>>,
     /// The app that was opened from here last (its desktop file's id).
     opened: Mutex<Option<String>>,
     /// The menus of Qt apps that came up, the latest last.
@@ -2481,9 +2511,8 @@ impl Inner {
         }
     }
 
-    /// A walk of the app `a` from its `root`. One made with Chromium that
-    /// does not tell of its page is asked to, and is given a moment for that
-    /// ([`untold`]).
+    /// A walk of the app `a` from its `root`. In the pages of one made with
+    /// Chromium, everything is where it is now ([`places`]).
     async fn walk_app(
         &self,
         conn: &Connection,
@@ -2491,8 +2520,53 @@ impl Inner {
         root: &ObjRef,
         reach: Reach<'_>,
     ) -> PlatformResult<Walk> {
+        if !a.chromium {
+            return walk_tree(conn, root.clone(), reach).await;
+        }
+        let coords = reach.reads.coords();
+        let mut walks = 0;
+        loop {
+            self.ask_pages(conn, &root.bus, coords, Duration::ZERO)
+                .await;
+            let seen = self.walk_told(conn, root, reach).await?;
+            walks += 1;
+            let told = seen.nodes.iter().map(|n| Told {
+                element: n.obj.clone(),
+                parent: n.parent,
+                page: n.info.role == role::DOCUMENT_WEB,
+                place: n.info.extents,
+            });
+            let Some(pages) = Pages::of(told) else {
+                return Ok(seen);
+            };
+            if lock(&self.shown).are(root.bus.clone(), &pages) {
+                ask(conn, &pages, coords).await;
+            }
+            if walks == places::WALKS || !has_moved(conn, &pages, coords).await {
+                return Ok(seen);
+            }
+        }
+    }
+
+    /// Has the pages that the app on `bus` was last seen to show look where
+    /// everything in them is, unless they did that within `fresh`.
+    async fn ask_pages(&self, conn: &Connection, bus: &str, coords: u32, fresh: Duration) {
+        let pages = lock(&self.shown).to_ask(&bus.to_string(), fresh);
+        if let Some(pages) = pages {
+            ask(conn, &pages, coords).await;
+        }
+    }
+
+    /// A walk of an app made with Chromium. If it does not tell of its page,
+    /// it is asked to, and is given a moment for that ([`untold`]).
+    async fn walk_told(
+        &self,
+        conn: &Connection,
+        root: &ObjRef,
+        reach: Reach<'_>,
+    ) -> PlatformResult<Walk> {
         let seen = walk_tree(conn, root.clone(), reach).await?;
-        if !a.chromium || self.page_to_come(&root.bus, &seen).is_none() {
+        if self.page_to_come(&root.bus, &seen).is_none() {
             return Ok(seen);
         }
         let news = open::Bell::of_app(conn, &root.bus).await;
@@ -3186,6 +3260,10 @@ impl Inner {
     async fn live(&self, conn: &Connection, obj: &ObjRef) -> PlatformResult<LiveElement> {
         let a = self.app(conn, &obj.bus).await;
         let reads = self.reads(&a)?;
+        if a.chromium {
+            self.ask_pages(conn, &obj.bus, reads.coords(), places::LAST)
+                .await;
+        }
         let (info, parent_label) = tokio::join!(read_node(conn, obj, reads), async {
             let p = parent(conn, obj).await?;
             property::<String>(conn, &p.bus, &p.path, ACCESSIBLE, "Name")
@@ -3976,6 +4054,7 @@ impl LinuxAccessibility {
                 focus: Mutex::new(None),
                 field: Mutex::new(None),
                 untold: Mutex::default(),
+                shown: Mutex::default(),
                 opened: Mutex::default(),
                 menus: Mutex::default(),
                 pages: Mutex::default(),

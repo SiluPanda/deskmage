@@ -194,6 +194,15 @@ pub struct Desktop {
     /// Those whose page has not come all the way: it is empty until somebody
     /// asks what is at a point in it.
     pub coming: Vec<String>,
+    /// What is elsewhere in a page of one of them by now. The app hears that
+    /// once somebody has asked what is at a point in the page, and gives so
+    /// many more answers before it does.
+    pub moves: Vec<(Key, (i32, i32, i32, i32))>,
+    pub hears: u32,
+    pub looks: bool,
+    /// This moves on each time that somebody asks where it is, and how often
+    /// that was.
+    pub restless: Option<(Key, u32)>,
     /// The apps that were asked for attributes, each time.
     pub asked: Vec<String>,
     /// Those too early in their start to say so.
@@ -242,6 +251,10 @@ impl Desktop {
             asleep: Vec::new(),
             late: 0,
             coming: Vec::new(),
+            moves: Vec::new(),
+            hears: 0,
+            looks: false,
+            restless: None,
             asked: Vec::new(),
             starting: Vec::new(),
             takes_back: 0,
@@ -362,6 +375,21 @@ impl Desktop {
     fn in_windows(&self, bus: &str) -> bool {
         let its = |apps: &[String]| apps.iter().any(|b| b == bus);
         its(&self.gtk4) || self.wayland && its(&self.qt)
+    }
+
+    /// An answer is given. Has the app heard from its page before that?
+    fn hear(&mut self) {
+        if !self.looks {
+            return;
+        }
+        if self.hears > 0 {
+            self.hears -= 1;
+            return;
+        }
+        self.looks = false;
+        for (what, place) in std::mem::take(&mut self.moves) {
+            self.nodes.get_mut(&what).unwrap().extents = place;
+        }
     }
 
     /// What Chromium says is at a point in `from`. In a page it answers with
@@ -605,6 +633,11 @@ impl Component {
         #[zbus(header)] h: Header<'_>,
     ) -> fdo::Result<((i32, i32, i32, i32),)> {
         on(&self.0, key(&h), COMPONENT, |d, k| {
+            d.hear();
+            if let Some((_, times)) = d.restless.as_mut().filter(|(r, _)| r == k) {
+                *times += 1;
+                d.nodes.get_mut(k).unwrap().extents.1 += 3;
+            }
             let (x, y, w, h) = d.nodes[k].extents;
             let (left, top) = d.nodes[k].corner;
             match (d.in_windows(&k.0), coord_type) {
@@ -637,8 +670,10 @@ impl Component {
                     let mut up = std::iter::successors(Some(k), |k| d.nodes[*k].parent.as_ref());
                     up.any(|k| d.nodes[k].role == role::DOCUMENT_WEB)
                 };
-                if hit.as_ref().is_some_and(in_page) {
+                if in_page(k) || hit.as_ref().is_some_and(in_page) {
                     d.coming.retain(|b| *b != k.0);
+                    d.looks = !d.moves.is_empty();
+                    d.hear();
                 }
                 return Ok((hit.as_ref().map_or_else(nothing, wire),));
             }

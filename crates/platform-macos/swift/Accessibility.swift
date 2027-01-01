@@ -680,6 +680,71 @@ private final class Changes {
     }
 }
 
+// MARK: - Where things are in a page
+
+/// The pages that an app made with Chromium shows. A page tells the app where
+/// things are in it, and takes its time with that: while it scrolls it does so
+/// about three times a second, and as long as it is still loading only along
+/// with the next change in it. Until then the app says that everything is
+/// where it was before. Asked what is at a point in the page, it has the page
+/// look there, and hears along with that where everything is now, some
+/// milliseconds later. (`deskmage_core::places` is the same for the other
+/// systems.)
+private struct Pages {
+    /// The middle of what shows of each.
+    var middles: [CGPoint]
+    /// Some of what is in them, and where that was.
+    var marks: [(element: AXUIElement, frame: CGRect)]
+    var asked = DispatchTime.now()
+}
+
+/// The pages of each app, as they were last seen.
+private let shownPages = Locked<[pid_t: Pages]>([:])
+/// How many times at most an app is read for one look, if something in its
+/// pages moves meanwhile. In some pages something always does.
+private let pageWalks = 3
+/// For so long after a page was asked it is good enough for a single element
+/// where the app says that it is.
+private let placesLast = DispatchTimeInterval.milliseconds(20)
+
+/// Have the pages of `pid` that are `at` these points look where everything in
+/// them is. By its second answer the app has most often heard from the page.
+private func askPages(of pid: pid_t, at points: [CGPoint]) {
+    let app = appElement(pid)
+    for _ in 0..<2 {
+        for at in points.prefix(4) {
+            var hit: AXUIElement?
+            let err = AXUIElementCopyElementAtPosition(app, Float(at.x), Float(at.y), &hit)
+            if err == .cannotComplete { return }
+        }
+    }
+}
+
+/// The same for those that it was last seen to show, unless they were asked
+/// within `fresh`.
+private func askPages(of pid: pid_t, unlessWithin fresh: DispatchTimeInterval = .never) {
+    guard isChromium(pid) else { return }
+    let points = shownPages.with { all -> [CGPoint] in
+        guard let pages = all[pid] else { return [] }
+        if fresh != .never, pages.asked + fresh > .now() { return [] }
+        all[pid]?.asked = .now()
+        return pages.middles
+    }
+    askPages(of: pid, at: points)
+}
+
+/// Is any of what is in `pages` elsewhere than when it was read?
+private func hasMoved(_ pages: Pages) -> Bool {
+    for (element, was) in pages.marks {
+        let (v, err) = copyMany(element, ["AXPosition", "AXSize"])
+        if err == .cannotComplete { return false }
+        guard err == .success, let p = asPoint(v[0]), let s = asSize(v[1]) else { continue }
+        let by = [p.x - was.minX, p.y - was.minY, s.width - was.width, s.height - was.height]
+        if by.contains(where: { abs($0) > 0.5 }) { return true }
+    }
+    return false
+}
+
 // MARK: - Snapshot
 
 /// Walk `pid`'s windows (`pid <= 0`: the frontmost app).
@@ -708,6 +773,7 @@ public func od_ax_snapshot(
         if err != .success && err != .noValue && err != .attributeUnsupported { return (nil, err) }
         return (walk(asElements(windows as AnyObject?), scope), err)
     }
+    askPages(of: pid)
     var (found, err) = look()
     if let first = found, !first.records.isEmpty, pagesComeLate(pid) {
         let now = DispatchTime.now()
@@ -732,6 +798,19 @@ public func od_ax_snapshot(
             }
         }
         if found?.pageIsThere == true, isChromium(pid) { pageMissed.with { $0[pid] = nil } }
+    }
+    var walks = 1
+    while isChromium(pid), let pages = found?.pages {
+        let known = shownPages.with { all in
+            let known = all[pid]?.middles == pages.middles
+            all[pid] = pages
+            return known
+        }
+        if !known { askPages(of: pid, at: pages.middles) }
+        guard walks < pageWalks, hasMoved(pages) else { break }
+        askPages(of: pid)
+        (found, err) = look()
+        walks += 1
     }
     guard let found else {
         guard err == .cannotComplete else {
@@ -777,6 +856,17 @@ private struct Walk {
     var inPage: CGPoint?
     /// Whether it has anything in it yet, or another one in its window.
     var pageIsThere = false
+    /// The middle of what shows of each page that is in no other one, and
+    /// which of the records are in them.
+    var middles: [CGPoint] = []
+    var inside: [Int] = []
+
+    /// The pages, if they show anything.
+    var pages: Pages? {
+        guard !middles.isEmpty, let last = inside.indices.last else { return nil }
+        let some = Set((0..<5).map { $0 * last / 4 }).sorted().map { records[inside[$0]] }
+        return Pages(middles: middles, marks: some.map { ($0.element, $0.info.frame) })
+    }
 }
 
 private func walk(_ windows: [AXUIElement], _ scope: WalkScope) -> Walk {
@@ -786,9 +876,10 @@ private func walk(_ windows: [AXUIElement], _ scope: WalkScope) -> Walk {
         let parent: Int?
         let depth: Int
         let clip: CGRect
+        let inPage: Bool
     }
     var stack = windows.enumerated().reversed().map {
-        Pending(element: $1, window: $0, parent: nil, depth: 0, clip: scope.screens)
+        Pending(element: $1, window: $0, parent: nil, depth: 0, clip: scope.screens, inPage: false)
     }
     var out = Walk()
     // The window that the first page is in: the one in front comes first.
@@ -824,7 +915,10 @@ private func walk(_ windows: [AXUIElement], _ scope: WalkScope) -> Walk {
                 out.inPage = shown.isEmpty ? nil : CGPoint(x: shown.midX, y: shown.midY)
             }
             if item.window == pageWindow, !info.children.isEmpty { out.pageIsThere = true }
+            let shown = info.frame.intersection(item.clip)
+            if !item.inPage, !shown.isEmpty { out.middles.append(CGPoint(x: shown.midX, y: shown.midY)) }
         }
+        if item.inPage, !info.frame.isEmpty { out.inside.append(index) }
         guard item.depth < scope.depth else { continue }
         var kids = info.children
         if visibleOnly, info.role == "AXTable" || info.role == "AXOutline" {
@@ -837,9 +931,12 @@ private func walk(_ windows: [AXUIElement], _ scope: WalkScope) -> Walk {
         if info.role == "AXScrollArea" || info.role == "AXWindow", info.frame.width > 0, info.frame.height > 0 {
             childClip = childClip.intersection(info.frame)
         }
+        let inPage = item.inPage || info.role == "AXWebArea"
         for k in kids.reversed() {
             stack.append(
-                Pending(element: k, window: item.window, parent: index, depth: item.depth + 1, clip: childClip))
+                Pending(
+                    element: k, window: item.window, parent: index, depth: item.depth + 1, clip: childClip,
+                    inPage: inPage))
         }
     }
     // Rows, cells and icon buttons without their own label take the text
@@ -1050,6 +1147,7 @@ private func live(_ el: AXUIElement) -> Live {
 @_cdecl("od_ax_read")
 public func od_ax_read(_ handle: UInt64, _ len: UnsafeMutablePointer<Int>?) -> UnsafeMutablePointer<UInt8>? {
     guard let entry = lookup(handle) else { return odError("gone", "unknown handle \(handle)", len) }
+    askPages(of: entry.pid, unlessWithin: placesLast)
     return reply(from: entry.pid, len) { live(entry.element, pid: entry.pid, handle: handle) }
 }
 
@@ -2132,6 +2230,11 @@ public func od_ax_secure_rects(
     let walk = SecureWalk<AXUIElement>(region: region, cap: secureWalkCap, read: secureWalkRead)
     var rects: [CGRect] = []
     for (pid, windows) in apps where !isWindowServer(pid) {
+        if isChromium(pid) {
+            // Or a field is told to be where it was before its page moved.
+            let known = shownPages.with { $0[pid]?.middles } ?? []
+            askPages(of: pid, at: known + windows.map { CGPoint(x: $0.midX, y: $0.midY) })
+        }
         if let found = walk.fields(in: windowList(appElement(pid))) {
             rects += found
         } else {

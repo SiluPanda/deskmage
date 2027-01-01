@@ -23,6 +23,8 @@
 //! * [`audio`] — real-time-safe playback and capture rings (instant
 //!   barge-in flush), PCM16 and resampling;
 //! * [`runner`] — the micro-batch runner;
+//! * [`places`] — where things are in a browser's page, which tells of that in
+//!   its own time;
 //! * [`menus`] — which commands of closed menus a planner is told of;
 //! * [`shadow`] — workspace-confined file and data tools, judged by the
 //!   firewall on what the file system says;
@@ -51,6 +53,7 @@ pub mod menus;
 pub mod offers;
 #[cfg(feature = "overlay")]
 pub mod overlay;
+pub mod places;
 pub mod platform;
 pub mod playbook;
 pub mod privacy;

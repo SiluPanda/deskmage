@@ -18,15 +18,17 @@
 
 #![allow(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use deskmage_core::events::{AxNotification, EventRouter};
 use deskmage_core::geometry::{Point, Rect};
+use deskmage_core::places::{self, Pages, Shown, Told};
 use deskmage_core::platform::{
     ElementOp, Holder, LiveElement, ObserveScope, PlatformAccessibility, PlatformError,
     PlatformFuture, PlatformResult, SliderRange, StreamHandle, Taken,
@@ -617,6 +619,8 @@ struct Uia {
     /// Handles of the elements with no runtime id.
     unnamed: uia::Handles,
     page: uia::PageToCome,
+    /// The pages of each app made with Chromium, by its process.
+    shown: Shown<i32, NativeHandle>,
     generation: u64,
     jobs: mpsc::Sender<Job>,
     subs: Vec<Subscription>,
@@ -678,6 +682,7 @@ impl Uia {
             handles: HashMap::new(),
             unnamed: uia::Handles::default(),
             page: uia::PageToCome::default(),
+            shown: Shown::default(),
             generation: 0,
             jobs,
             subs: Vec::new(),
@@ -784,6 +789,94 @@ impl Uia {
             (None, None) => system::foreground_pid()
                 .ok_or_else(|| PlatformError::NotFound("no window is active".into()))?,
         };
+        // In the pages of an app made with Chromium, everything is where it
+        // is now ([`places`]).
+        let mut walks = 0;
+        loop {
+            self.ask_pages(pid, Duration::ZERO);
+            let (seen, pages) = self.look(pid, scope)?;
+            walks += 1;
+            let Some(pages) = pages else {
+                return Ok(vec![seen]);
+            };
+            if self.shown.are(pid, &pages) {
+                self.ask(&pages);
+            }
+            if walks == places::WALKS || !self.has_moved(&pages) {
+                return Ok(vec![seen]);
+            }
+        }
+    }
+
+    /// Has the pages that the app `pid` was last seen to show look where
+    /// everything in them is, unless they did that within `fresh`.
+    fn ask_pages(&mut self, pid: i32, fresh: Duration) {
+        if let Some(pages) = self.shown.to_ask(&pid, fresh) {
+            self.ask(&pages);
+        }
+    }
+
+    /// Has each of `pages` look where everything in it is ([`places`]).
+    fn ask(&self, pages: &Pages<NativeHandle>) {
+        for _ in 0..places::ASKS {
+            for (page, at) in pages.pages() {
+                let page = self.element(*page);
+                if page.is_ok_and(|page| !self.look_in(&page, *at)) {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Has `page` look at what is `at` there in it. `false`: its app does not
+    /// answer.
+    fn look_in(&self, page: &IUIAutomationElement, at: Point) -> bool {
+        let pt = POINT {
+            x: at.x.round() as i32,
+            y: at.y.round() as i32,
+        };
+        let text = pattern_of::<IUIAutomationTextPattern>(page, pattern::TEXT);
+        // The page itself is asked, which something else may cover, and then
+        // what shows at that place.
+        // SAFETY: calls on a live element's pattern and on the live
+        // automation object.
+        let (itself, shows) = unsafe {
+            let itself = text.map(|text| text.RangeFromPoint(pt).map(drop));
+            (itself, self.auto.ElementFromPoint(pt).map(drop))
+        };
+        let late = |asked| matches!(err("a page")(asked), PlatformError::Timeout(_));
+        !itself
+            .into_iter()
+            .chain([shows])
+            .filter_map(Result::err)
+            .any(late)
+    }
+
+    /// Is any of what is in `pages` elsewhere than when it was read?
+    fn has_moved(&self, pages: &Pages<NativeHandle>) -> bool {
+        for (mark, was) in pages.marks() {
+            let Ok(el) = self.element(*mark) else {
+                continue;
+            };
+            // SAFETY: a getter on a live element.
+            match in_time(unsafe { el.CurrentBoundingRectangle() }) {
+                Ok(Some(now)) if Pages::<NativeHandle>::has_moved(was, &rect_of(now)) => {
+                    return true;
+                }
+                Err(_) => return false,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// The windows of the app `pid`, and the pages in them if it is made with
+    /// Chromium.
+    fn look(
+        &mut self,
+        pid: i32,
+        scope: &ObserveScope,
+    ) -> PlatformResult<(RawSnapshot, Option<Pages<NativeHandle>>)> {
         let mut windows = self.windows_of(pid, &self.walk.clone())?;
         // SAFETY: takes no arguments; the answer is only compared.
         let front = unsafe { GetForegroundWindow() }.0 as isize;
@@ -812,6 +905,8 @@ impl Uia {
         // the first window has one with something in it, and any tabs.
         let (mut pages, mut looked) = (Vec::new(), 0);
         let (mut filled, mut tabs) = (false, false);
+        // Those of Chromium.
+        let mut asked = HashSet::new();
         let mut stack: Vec<(IUIAutomationElement, Option<u32>, u32)> =
             windows.iter().rev().map(|w| (w.clone(), None, 0)).collect();
         while let Some((el, parent, depth)) = stack.pop() {
@@ -858,6 +953,9 @@ impl Uia {
             if n.control_type == control::DOCUMENT && n.in_a_page {
                 filled |= looked == 1 && !kids.is_empty();
                 pages.push((looked, el.clone()));
+                if !n.in_firefox {
+                    asked.insert(elements.len());
+                }
             }
             let idx = elements.len() as u32;
             if n.identity != 0 {
@@ -922,11 +1020,19 @@ impl Uia {
         app.url = pages
             .take(MAX_FRAMES)
             .find_map(|(_, page)| address_of(page).ok().flatten());
-        Ok(vec![RawSnapshot {
+        let told = elements.iter().enumerate().map(|(i, e)| Told {
+            element: e.handle,
+            parent: e.parent,
+            page: asked.contains(&i),
+            place: Some(e.frame),
+        });
+        let asked = Pages::of(told);
+        let seen = RawSnapshot {
             source: ElementSource::Ax,
             app,
             elements,
-        }])
+        };
+        Ok((seen, asked))
     }
 
     /// A live element from one whose cache was just built.
@@ -1069,6 +1175,9 @@ impl Uia {
     }
 
     fn live(&mut self, el: &IUIAutomationElement) -> PlatformResult<LiveElement> {
+        if let Some(pid) = ids(el).1 {
+            self.ask_pages(pid, places::LAST);
+        }
         // SAFETY: rebuilds the cache of a live element (a stale one fails).
         let fresh = unsafe { el.BuildUpdatedCache(&self.one) }.map_err(err("read the element"))?;
         self.live_from(&fresh)
@@ -1524,23 +1633,59 @@ impl Uia {
                     out.push(n.frame);
                     continue;
                 }
-                match w.FindAllBuildCache(TreeScope_Descendants, &secure, &self.one) {
-                    Ok(found) => {
-                        for j in 0..found.Length().unwrap_or(0) {
-                            if let Ok(f) = found.GetElement(j) {
-                                let f = read_cached(&f);
-                                if !f.offscreen && f.frame.intersects(&region) {
-                                    out.push(f.frame);
-                                }
-                            }
-                        }
+                match self.secure_fields(&w, &secure) {
+                    Some(fields) => {
+                        let show = fields
+                            .iter()
+                            .filter(|f| !f.offscreen && f.frame.intersects(&region));
+                        out.extend(show.map(|f| f.frame));
                     }
                     // Unreadable: masked whole, never shown unchecked.
-                    Err(_) => out.push(n.frame),
+                    None => out.push(n.frame),
                 }
             }
         }
         Ok(out)
+    }
+
+    /// The password fields in the window `w`, told apart by `secure`: in a
+    /// page of Chromium's where each was, and where it is now ([`places`]).
+    /// `None`, if they cannot be read.
+    fn secure_fields(
+        &self,
+        w: &IUIAutomationElement,
+        secure: &IUIAutomationCondition,
+    ) -> Option<Vec<Node>> {
+        let read = || {
+            // SAFETY: a search in a live element, and calls on what it found.
+            let found = unsafe {
+                let found = w.FindAllBuildCache(TreeScope_Descendants, secure, &self.one);
+                let found = found.ok()?;
+                let n = found.Length().unwrap_or(0);
+                (0..n).filter_map(move |i| found.GetElement(i).ok())
+            };
+            Some(found.map(|el| (read_cached(&el), el)).collect::<Vec<_>>())
+        };
+        let before = read()?;
+        let in_a_page = before.iter().filter(|(n, _)| n.in_a_page && !n.in_firefox);
+        let in_a_page: Vec<_> = in_a_page.take(4).collect();
+        for _ in 0..places::ASKS {
+            for (_, field) in &in_a_page {
+                // SAFETY: a call on a live walker and a live element. Where no
+                // document is above it, the answer is none, or the desktop.
+                let page = unsafe { self.documents.NormalizeElementBuildCache(field, &self.one) };
+                if let Ok(page) = page
+                    && !self.look_in(&page, read_cached(&page).frame.center())
+                {
+                    return None;
+                }
+            }
+        }
+        let now = match in_a_page.is_empty() {
+            true => Vec::new(),
+            false => read()?,
+        };
+        Some(before.into_iter().chain(now).map(|(n, _)| n).collect())
     }
 
     fn subscribe(

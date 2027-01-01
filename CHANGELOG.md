@@ -117,6 +117,11 @@ All notable changes to `deskmage` are documented in this file.
   all the way. If a picture in it never came, or the page was very long, Deskmage saw the browser's
   buttons and no page. Now it waits for up to five seconds (three on Windows), and asks Chrome what
   is in the page, which makes it tell. This goes for Edge and apps made with Electron, too.
+- **What a page shows after it scrolled.** Chrome takes its time to tell where things on a page are,
+  and tells nothing of that while the page is still loading. So after a scroll the model could see
+  the same part of the page again, a click could go to where a button was before, and in a
+  screenshot the black bar could miss the password field. Now Deskmage asks Chrome before it looks.
+  This goes for Edge and apps made with Electron, too.
 - **"Loading…" is waited for.** A page can answer a press with "Loading…", "Please wait" or a wheel,
   and the model took that for all there is. Now Deskmage looks again until it is gone, for up to
   eight seconds. On Linux and Windows it did not know such a wheel at all.
