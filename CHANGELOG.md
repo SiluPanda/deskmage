@@ -66,6 +66,10 @@ All notable changes to `deskmage` are documented in this file.
 - **Days in other languages, and the way the form has them.** "12 de noviembre", "am 2. Februar",
   "mañana" and "next Friday" go into a date field. "3/12" is read in the order of that field, the
   day of a purchase is one that has been, and a text field that asks for DD/MM/YYYY gets just that.
+- **The model is told which date a day is in more places.** With "Friday" in your request it reads
+  "Friday is January 1, 2027", but only in a calendar or beside a text field with "date" in its
+  name. Now also where a page has its own way to choose a day, and in other languages. "24/11" gets
+  its date as well, and "I bought it on 15 September" no longer gets one of next year.
 - **Scrolling in Chrome on Linux skips nothing.** One click of the wheel goes more than twice as
   far there as in other apps. In a small window "scroll down" went on by more than a screenful, and
   the model never saw what was in between. The same goes for other browsers and apps that are made

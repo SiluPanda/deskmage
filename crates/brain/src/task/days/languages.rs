@@ -302,6 +302,37 @@ pub(super) const PAST: &[&str] = &[
     "había", "erano", "stato", "stata", "foi", "estava", "był", "była", "było", "byłem",
 ];
 
+/// Words of something that has been, if they stand close to a day.
+pub(super) const HAS_BEEN: &[&str] = &[
+    "gekauft",
+    "passiert",
+    "verloren",
+    "besucht",
+    "bemerkt",
+    "gekocht",
+    "bezocht",
+    "compré",
+    "compró",
+    "perdí",
+    "perdió",
+    "visité",
+    "ocurrió",
+    "acheté",
+    "achetée",
+    "perdu",
+    "comprato",
+    "perso",
+    "visitato",
+    "comprei",
+    "perdi",
+    "visitei",
+    "aconteceu",
+    "kupiłem",
+    "kupiłam",
+    "zgubiłem",
+    "zgubiłam",
+];
+
 /// Whether `word` stands before a day, and not before a name.
 pub(super) fn leads(word: &str) -> bool {
     BEFORE.contains(&word)

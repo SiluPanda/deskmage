@@ -39,6 +39,30 @@ pub(crate) const MONTHS: [&str; 12] = [
 ];
 /// Words that tell of something that has been. Its Friday is no coming one.
 const PAST: &[&str] = &["did", "was", "were", "had"];
+/// Words of something that has been, if they stand close to a day: "I bought it
+/// on 15 September". Not "delivered" or "taken": "have it delivered on Friday".
+const HAS_BEEN: &[&str] = &[
+    "bought",
+    "purchased",
+    "happened",
+    "occurred",
+    "lost",
+    "visited",
+    "attended",
+    "noticed",
+    "saw",
+    "arrived",
+    "received",
+    "stayed",
+    "broke",
+    "went",
+];
+/// Words that begin something else: "I lost a filling and need to come in on
+/// Friday".
+const ELSE: &[&str] = &[
+    "and", "so", "but", "need", "want", "would", "like", "please", "can", "could", "book", "und",
+    "y", "et", "e", "i", "en",
+];
 /// Words before a weekday that make it another one than the coming, if any.
 const OTHERS: &[&str] = &[
     "last", "past", "previous", "every", "each", "since", "good", "black", "cyber", "easter",
@@ -82,10 +106,34 @@ pub fn named(request: &str, today: &str, fields: &[&str]) -> Option<String> {
     (!out.is_empty()).then(|| out.join(" "))
 }
 
+/// Whether `word` of a field's name, as a key, says that a day goes there. Not
+/// the German "Tag": it is also what one puts on a note.
+pub(crate) fn asks_for_a_day(word: &str) -> bool {
+    const WORDS: [&str; 12] = [
+        "date", "dates", "day", "fecha", "data", "dato", "dia", "jour", "giorno", "dag", "dzien",
+        "termin",
+    ];
+    WORDS.contains(&word) || word.ends_with("datum")
+}
+
+/// Whether an app or a page with `word` in its name, as a key, is a calendar.
+pub(crate) fn is_a_calendar(word: &str) -> bool {
+    const WORDS: [&str; 6] = [
+        "calendar",
+        "kalender",
+        "calendario",
+        "calendrier",
+        "agenda",
+        "kalendarz",
+    ];
+    WORDS.contains(&word)
+}
+
 /// The days that `request` names, after today.
 pub(crate) fn dates(request: &str, today: &str) -> Option<(Day, Vec<Day>)> {
     let today = Day::read(today)?;
-    let mut days: Vec<Day> = all(request, today).iter().map(|d| d.day).collect();
+    let to_come = all(request, today).into_iter().filter(|d| !d.gone);
+    let mut days: Vec<Day> = to_come.map(|d| d.day).collect();
     days.dedup();
     (!days.is_empty()).then_some((today, days))
 }
@@ -195,24 +243,48 @@ pub fn dated(request: &str, today: &str) -> Option<String> {
 
 /// The days that `request` names.
 fn all(request: &str, today: Day) -> Vec<Named> {
-    let words: Vec<String> = request.split_whitespace().map(plain).collect();
+    let said: Vec<&str> = request.split_whitespace().collect();
+    let words: Vec<String> = said.iter().map(|w| plain(w)).collect();
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    let tells = |w: &&&str| PAST.contains(w) || languages::PAST.contains(w);
-    if words.iter().find(tells).is_some() {
-        return Vec::new();
-    }
+    let tells = |w: &&str| PAST.contains(w) || languages::PAST.contains(w);
+    let of_the_past = words.iter().any(tells);
     let mut found: Vec<Named> = Vec::new();
     let mut i = 0;
     while i < words.len() {
         let day = day_at(&words, i, today);
-        i += day.as_ref().map_or(1, |d| d.words);
-        found.extend(day);
+        let next = i + day.as_ref().map_or(1, |d| d.words);
+        let has_been = day.is_some() && has_been(&said, &words, i..next);
+        found.extend(day.and_then(|d| match has_been {
+            _ if d.gone => Some(d),
+            true => {
+                let day = one(&words[i..next].join(" "), today, None, true)?;
+                Some(Named {
+                    day,
+                    gone: true,
+                    ..d
+                })
+            }
+            false => (!of_the_past).then_some(d),
+        }));
+        i = next;
     }
     // "Taco Tuesday on Thursday" is about Thursday.
     if found.iter().any(|d| d.surely) {
         found.retain(|d| d.surely);
     }
     found
+}
+
+/// Whether what is told of the day at `at` has been: "ich habe es am 2. März
+/// gekauft".
+fn has_been(said: &[&str], words: &[&str], at: std::ops::Range<usize>) -> bool {
+    let tells = |w: &str| HAS_BEEN.contains(&w) || languages::HAS_BEEN.contains(&w);
+    let ends = |i: usize| said[i].ends_with([',', '.', ';', ':', '!', '?']);
+    let before = (0..at.start).rev().take(6);
+    let before = before.take_while(|i| !ends(*i) && !ELSE.contains(&words[*i]));
+    let after = (at.end..words.len()).take(3);
+    let after = after.take_while(|i| !ends(*i - 1) && !ELSE.contains(&words[*i]));
+    before.chain(after).any(|i| tells(words[i]))
 }
 
 /// A day that a request names.
@@ -225,6 +297,8 @@ struct Named {
     day: Day,
     /// Whether they can only be meant so.
     surely: bool,
+    /// It has been.
+    gone: bool,
 }
 
 /// The day that the words from `i` on name.
@@ -238,8 +312,22 @@ fn day_at(words: &[&str], i: usize, today: Day) -> Option<Named> {
         said: as_said(&w[..n]),
         day,
         surely: true,
+        gone: false,
+    };
+    let gone = |n: usize, day: Day| Named {
+        gone: true,
+        ..found(n, day)
     };
 
+    if w.starts_with(&["the", "day", "before", "yesterday"]) {
+        return Some(gone(4, today.before(2)));
+    }
+    if matches!(
+        word(0),
+        "yesterday" | "gestern" | "ayer" | "ieri" | "ontem" | "wczoraj"
+    ) {
+        return Some(gone(1, today.before(1)));
+    }
     if w.starts_with(&["the", "day", "after", "tomorrow"]) {
         return Some(found(4, today.after(2)));
     }
@@ -260,6 +348,14 @@ fn day_at(words: &[&str], i: usize, today: Day) -> Option<Named> {
 
     if let Some((n, days @ 1..)) = languages::near(w, before) {
         return Some(found(n, today.after(days.unsigned_abs() as usize)));
+    }
+
+    // "24/11" can only be one. "3/12" is a day of March or of December.
+    let leads = BEFORE.contains(&before) || languages::leads(before);
+    if (i == 0 || leads || asks_for_a_day(before) || before == "is")
+        && let Some((month, day)) = month_and_day_in_digits(word(0), before, word(1))
+    {
+        return Some(found(1, today.first(|d| (d.month, d.day) == (month, day))?));
     }
 
     let the = usize::from(word(0) == "the");
@@ -325,6 +421,24 @@ fn day_at(words: &[&str], i: usize, today: Day) -> Option<Named> {
         surely: next || i == 0 || BEFORE.contains(&before),
         ..found(n, day)
     })
+}
+
+/// The month and the day of "24/11" and "2/25", if they can only be that, and of
+/// a German "am 20.10.", between the words `before` and `after`.
+fn month_and_day_in_digits(word: &str, before: &str, after: &str) -> Option<(usize, u32)> {
+    let dotted = matches!(before, "am" | "den" | "zum" | "vom") && after != "uhr";
+    let by = if dotted { ['/', '.'] } else { ['/', '/'] };
+    let (a, b) = word.split_once(by)?;
+    let (a, b): (u32, u32) = (a.parse().ok()?, b.parse().ok()?);
+    let (month, day) = match word.contains('.') {
+        true => (b, a),
+        false if a == b || a > 12 => (b, a),
+        false if b > 12 => (a, b),
+        false => return None,
+    };
+    let real = (1..=12).contains(&month) && day >= 1 && word != "24/7";
+    let real = real && day <= length(month as usize - 1, 2028);
+    real.then_some((month as usize - 1, day))
 }
 
 /// The day that `said` names, in whatever language and without a year: "3rd of
@@ -749,6 +863,63 @@ mod tests {
     use super::*;
 
     const TODAY: &str = "Saturday, December 26, 2026";
+
+    /// What has been is told as it was, and digits only where they can be one
+    /// day.
+    #[test]
+    fn a_day_that_has_been_is_the_last_one() {
+        for (request, told) in [
+            (
+                "return the kettle, I bought it on 15 September",
+                "15 September is Tuesday, September 15, 2026.",
+            ),
+            (
+                "My phone was lost on 20 October in the lounge",
+                "20 October is Tuesday, October 20, 2026.",
+            ),
+            (
+                "Ich habe sie am 2. März gekauft.",
+                "2 märz is Monday, March 2, 2026.",
+            ),
+            (
+                "the driver came at half past seven yesterday",
+                "Yesterday is Friday, December 25, 2026.",
+            ),
+            (
+                "I lost a filling and need to come in on Friday",
+                "Friday is January 1, 2027.",
+            ),
+            (
+                "a trim on 24/11 at 7:30 pm",
+                "24/11 is Wednesday, November 24, 2027.",
+            ),
+            (
+                "the date is 2/25, two people",
+                "2/25 is Thursday, February 25, 2027.",
+            ),
+            (
+                "ein Tisch am 20.10. für 4",
+                "20.10 is Wednesday, October 20, 2027.",
+            ),
+        ] {
+            assert_eq!(
+                named(request, "Saturday, December 26, 2026", &[]).as_deref(),
+                Some(told),
+                "{request}"
+            );
+        }
+        for request in [
+            "a table on 3/12",
+            "they are open 24/7",
+            "support for 24/7 use",
+            "von 9 bis 10.10 Uhr",
+            "ein Anruf am 9.30 Uhr",
+            "I was there on Friday",
+        ] {
+            let told = named(request, "Saturday, December 26, 2026", &[]);
+            assert_eq!(told, None, "{request}");
+        }
+    }
 
     /// The days of other languages, in a request.
     #[test]

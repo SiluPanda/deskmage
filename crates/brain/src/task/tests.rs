@@ -509,6 +509,19 @@ fn a_day_is_told_where_one_is_chosen() {
         // Not every system says what day it is.
         assert_eq!(the_days(lunch, None, Some(&s)), None);
     }
+    // In other languages, and with whatever a page has for it.
+    let german = "eine Massage am Freitag um 15 Uhr";
+    for (role, name) in [
+        (Role::TextField, "Wunschdatum"),
+        (Role::Other("date_field".into()), "Anreise"),
+        (Role::PopUpButton, "Fecha de visita"),
+        (Role::Button, "Choose a date"),
+    ] {
+        let mut s = screen("Firefox", "Studio", "");
+        s.elements.push(element(role, name));
+        let told = the_days(german, TODAY, Some(&s));
+        assert_eq!(told.as_deref(), Some("Freitag is Friday, January 1, 2027."));
+    }
     // The field tells how it writes a date.
     let mut form = screen("Calendar", "New Event", "Start Date");
     form.elements[0].value = Some("12/26/26".into());

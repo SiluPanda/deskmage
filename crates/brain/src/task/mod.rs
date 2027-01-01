@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 
 use deskmage_core::action::{Action, Batch, ExecMode, MAX_BATCH_LEN, MouseButton, Target};
 use deskmage_core::decide::{Choice, DecisionGate, Question, QuestionKind};
+use deskmage_core::firewall::normalize::label_key;
 use deskmage_core::firewall::{Sending, is_file_manager, is_terminal, names_terminal};
 use deskmage_core::keys::Key;
 use deskmage_core::playbook::{
@@ -2357,23 +2358,27 @@ fn in_dates(request: &str, today: Option<&str>, screen: Option<&Snapshot>) -> St
     dated.unwrap_or_else(|| request.to_string())
 }
 
-/// What the text fields hold, while a calendar or a field for a date is on
-/// the screen. Elsewhere, a day can be part of what is to be written as it is
-/// ("a note: call the plumber on Monday").
+/// What the text fields hold, while a calendar or something to choose a date
+/// with is on the screen. Elsewhere, a day can be part of what is to be written
+/// as it is ("a note: call the plumber on Monday").
 fn where_a_day_is_chosen(screen: &Snapshot) -> Option<Vec<&str>> {
-    let has = |name: &str, word: &str| {
-        let mut words = name.split(|c: char| !c.is_alphanumeric());
-        words.any(|w| w.eq_ignore_ascii_case(word))
-    };
+    let has = |name: &str, is: fn(&str) -> bool| label_key(name).split(' ').any(is);
     let calendar = screen.apps.iter().any(|(_, a)| {
         let title = a.window_title.as_deref().unwrap_or_default();
-        has(&a.name, "calendar") || has(title, "calendar")
+        has(&a.name, days::is_a_calendar) || has(title, days::is_a_calendar)
     });
-    let fields = || screen.elements.iter().filter(|e| e.role == Role::TextField);
-    if !calendar && !fields().any(|e| has(&e.label, "date")) {
+    let asks = |e: &Element| match &e.role {
+        Role::Other(role) if role.contains("date") => true,
+        Role::Button | Role::MenuButton | Role::PopUpButton | Role::ComboBox => {
+            has(&e.label, days::asks_for_a_day)
+        }
+        role => role.is_text_input() && has(&e.label, days::asks_for_a_day),
+    };
+    if !calendar && !screen.elements.iter().any(asks) {
         return None;
     }
-    Some(fields().filter_map(|e| e.value.as_deref()).collect())
+    let fields = screen.elements.iter().filter(|e| e.role == Role::TextField);
+    Some(fields.filter_map(|e| e.value.as_deref()).collect())
 }
 
 /// Two hints as one.
