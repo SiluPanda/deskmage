@@ -26,6 +26,9 @@ const KEPT: usize = 40;
 /// The steps that may lead to another place.
 const LEADS: [&str; 5] = ["press ", "double ", "menu ", "open ", "go "];
 
+/// How a step ends that was done to something without a name.
+const NAMELESS: &str = " \"\"";
+
 /// Where a task has been. A page that was scrolled shows something else, and
 /// some apps have one title for all that they show. So both tell a place.
 #[derive(Default)]
@@ -140,7 +143,8 @@ impl Been {
                 action,
                 failed: None,
                 idle: false,
-            } => step_line(action).filter(|l| LEADS.iter().any(|v| l.starts_with(v))),
+            } => step_line(action)
+                .filter(|l| LEADS.iter().any(|v| l.starts_with(v)) && !l.ends_with(NAMELESS)),
             _ => None,
         };
         let mut by: Vec<String> = Vec::new();
