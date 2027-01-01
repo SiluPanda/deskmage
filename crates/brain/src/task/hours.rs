@@ -108,6 +108,120 @@ pub(crate) fn shown(text: &str) -> Option<Time> {
     whole.then_some(time)
 }
 
+/// A time in a list, or one that is looked for there, in each way that it can be
+/// read: "7:00" may be in the morning or in the evening.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Slot {
+    /// From when, and until when, if it says so.
+    ways: Vec<(Time, Option<Time>)>,
+    /// It is written as on a clock of 24 hours.
+    is_of_24: bool,
+    is_all: bool,
+}
+
+/// The time that `text` begins with: "19:00", "7 PM", "9:00 – 12:00 (two left)".
+pub(crate) fn slot(text: &str) -> Option<Slot> {
+    /// What may stand before a time, and after it.
+    const BEFORE: [&str; 7] = ["at", "@", "from", "about", "around", "um", "ab"];
+    const AFTER: [&str; 5] = ["uhr", "h", "hrs", "hours", "sharp"];
+    let apart = text.replace(['-', '–', '—'], " - ");
+    let words: Vec<String> = apart.split_whitespace().map(plain).collect();
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let words = match words.split_first() {
+        Some((first, rest)) if BEFORE.contains(first) => rest,
+        _ => &words[..],
+    };
+    let (mut n, mut a) = time_at(words)?;
+    let to = words.get(n).filter(|w| UNTIL.contains(w));
+    let mut b = None;
+    if let Some((m, t)) = to.and_then(|_| time_at(&words[n + 1..])) {
+        n += 1 + m;
+        a.half = a.half.or(t.half.filter(|_| a.hour % 12 <= t.hour % 12));
+        b = Some(t);
+    }
+    let tells = |t: &Written| t.half.is_some() || t.minute.is_some();
+    if !tells(&a) && !b.is_some_and(|b| tells(&b)) {
+        return None;
+    }
+    let both = [Some(a), b];
+    let both = || both.iter().flatten();
+    let is_of_24 = both().any(|t| t.half.is_none() && (t.zero || t.hour == 0 || t.hour > 12));
+    let is_open = !is_of_24 && both().all(|t| t.half.is_none());
+    let read = |later: bool| {
+        let of = |t: &Written| {
+            let half = if later { Half::Pm } else { Half::Am };
+            let half = t.half.or((is_open && t.hour < 12).then_some(half));
+            let minute = t.minute.unwrap_or(0);
+            match half {
+                Some(_) => settled(*t, half),
+                None => Time {
+                    hour: t.hour,
+                    minute,
+                },
+            }
+        };
+        let (start, end) = (of(&a), b.as_ref().map(of));
+        let end = end.map(
+            |e| match e.later(12 * 60).filter(|e| is_open && *e > start) {
+                _ if e > start => e,
+                // "11:00 – 1:00"
+                Some(afternoon) => afternoon,
+                // "10 PM – 2 AM"
+                None => Time {
+                    hour: e.hour + 24,
+                    ..e
+                },
+            },
+        );
+        (start, end)
+    };
+    let mut ways = vec![read(false), read(true)];
+    ways.dedup();
+    let rest = &words[n..];
+    Some(Slot {
+        ways,
+        is_of_24,
+        is_all: rest.iter().all(|w| AFTER.contains(w)),
+    })
+}
+
+/// The times that the entries of a list begin with. If one of them is as on a
+/// clock of 24 hours, all are.
+pub(crate) fn slots<'a>(entries: impl Iterator<Item = &'a str>) -> Vec<Option<Slot>> {
+    let mut all: Vec<Option<Slot>> = entries.map(slot).collect();
+    if all.iter().flatten().any(|s| s.is_of_24) {
+        all.iter_mut().flatten().for_each(|s| s.ways.truncate(1));
+    }
+    all
+}
+
+impl Slot {
+    /// Whether the text says no more than that.
+    pub fn is_all(&self) -> bool {
+        self.is_all
+    }
+
+    /// Whether both can be the same.
+    pub fn is(&self, other: &Slot) -> bool {
+        let same = |a: &(Time, Option<Time>), b: &(Time, Option<Time>)| {
+            a.0 == b.0 && a.1.zip(b.1).is_none_or(|(a, b)| a == b)
+        };
+        self.ways
+            .iter()
+            .any(|a| other.ways.iter().any(|b| same(a, b)))
+    }
+
+    /// Whether `other` begins while this lasts.
+    pub fn holds(&self, other: &Slot) -> bool {
+        let lasts = |(start, end): &(Time, Option<Time>), t: Time| {
+            *start <= t && end.is_some_and(|end| t < end)
+        };
+        self.ways
+            .iter()
+            .any(|a| other.ways.iter().any(|b| lasts(a, b.0)))
+    }
+}
+
 /// What a small model says of an event that it made for `request`, with its
 /// time if that was set (`when`), and without one that nobody named: "Haircut
 /// is in the calendar on December 29 at 02:00." It takes the first hour that

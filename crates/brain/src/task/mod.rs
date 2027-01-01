@@ -64,7 +64,7 @@ use crate::voice::JpegOptions;
 use crate::voice::tools::batch_response;
 
 pub(crate) mod days;
-mod empty;
+pub(crate) mod empty;
 pub(crate) mod hours;
 #[cfg(test)]
 mod tests;

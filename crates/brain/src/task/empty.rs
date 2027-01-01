@@ -117,7 +117,7 @@ fn still_empty(fields: &[String]) -> String {
 }
 
 /// Does a list show this while nothing is chosen, as in "Please choose" or "--"?
-fn asks_to_choose(shown: &str) -> bool {
+pub(crate) fn asks_to_choose(shown: &str) -> bool {
     const PLEASE: [&str; 6] = [
         "please",
         "bitte",

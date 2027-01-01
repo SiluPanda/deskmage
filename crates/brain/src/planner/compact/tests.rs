@@ -250,6 +250,22 @@ fn steps_mean_what_they_meant_in_training() {
     }
 }
 
+#[test]
+fn a_list_tells_what_it_has_as_in_training() {
+    let shared = shared();
+    let cases = shared["lists"].as_array().unwrap();
+    assert!(cases.len() >= 8);
+    for c in cases {
+        let choices: Vec<String> = serde_json::from_value(c[1].clone()).unwrap();
+        let wanted = c[0].as_str().unwrap();
+        assert_eq!(
+            choice::none_so(wanted, &choices),
+            c[2].as_str().unwrap(),
+            "{wanted}"
+        );
+    }
+}
+
 // -------------------------------------------------------------- the reply
 
 #[test]
@@ -1096,6 +1112,107 @@ async fn the_small_window_for_an_event_is_closed() {
     // One that someone else opened is not touched.
     for did in [&[][..], &[r#"set 1 "Title" = "The vet""#]] {
         assert_eq!(asked.says(&open, did).await, "Question: What?\n");
+    }
+}
+
+/// Told that the list has no "19:00", the model wrote it once more. The list had
+/// "7:00 PM".
+#[tokio::test]
+async fn a_list_is_set_to_what_means_the_same_without_the_model() {
+    let page = |lists: &[&str]| {
+        let mut e = vec![element(0, "window", "Book a table")];
+        e.push(element(1, "static_text", "Time"));
+        let lists = lists.iter().enumerate();
+        e.extend(lists.map(|(i, l)| element(2 + i, "pop_up_button", l)));
+        screen("Safari", e)
+    };
+    let inner = Arc::new(ScriptedPlanner::replies(
+        "small",
+        (0..9).map(|_| "ask What?".to_string()),
+    ));
+    let planner = CompactPlanner::new(inner.clone());
+    let asks = async |screen: Arc<Snapshot>, label: &str, value: &str, choices: &[&str]| {
+        let failed = PlatformError::NoSuchChoice {
+            value: value.into(),
+            choices: choices.iter().map(|c| (*c).into()).collect(),
+        };
+        let set = Action::SetValue {
+            target: Target {
+                element: Some(ElementToken::new(6, 3)),
+                label: (!label.is_empty()).then(|| label.into()),
+                ..Target::default()
+            },
+            value: value.into(),
+        };
+        let req = PlanRequest {
+            system: String::new(),
+            turns: Vec::new(),
+            max_tokens: 4096,
+            task: Some(TaskView {
+                request: "book a table at 19:00".into(),
+                screen: Some(screen),
+                did: vec![Did::Step {
+                    action: Box::new(set),
+                    failed: Some(StepError::Platform(failed)),
+                    idle: false,
+                }],
+                ..TaskView::default()
+            }),
+            grammar: None,
+        };
+        let reply = planner.plan(&req).await.unwrap().finish().await.unwrap();
+        let prompts = inner.requests();
+        let told = prompts
+            .last()
+            .map_or(String::new(), |r| format!("{:?}", r.turns));
+        (reply.reply.text, prompts.len(), told)
+    };
+    let times = &["Choose a time", "6:30 PM", "7:00 PM", "7:30 PM"];
+    let set = |i: u32, label: Option<&str>, value: &str| {
+        let mut target = json!({"ref": format!("s7:{i}")});
+        if let Some(label) = label {
+            target["label"] = label.into();
+        }
+        let step = json!({"op": "set_value", "target": target, "value": value});
+        (step, 0)
+    };
+    let does = async |screen, label: &str, value: &str, choices: &[&str]| {
+        let (text, asked, _) = asks(screen, label, value, choices).await;
+        let plan = parse_plan(&text).unwrap();
+        assert_eq!(plan.len(), 1, "{text}");
+        (serde_json::to_value(&plan[0]).unwrap(), asked)
+    };
+    let moved = page(&["Time", "Guests"]);
+    let here = page(&["Guests", "Time", "Time"]);
+    let nameless = page(&["", ""]);
+    let time = Some("Time");
+    assert_eq!(
+        does(moved.clone(), "Time", "19:00", times).await,
+        set(2, time, "7:00 PM")
+    );
+    assert_eq!(
+        does(here, "Time", "19:00", times).await,
+        set(3, time, "7:00 PM")
+    );
+    assert_eq!(
+        does(nameless, "", "19:00", times).await,
+        set(3, None, "7:00 PM")
+    );
+
+    // Nothing there is at that time: the model is told what there is.
+    let (said, asked, told) = asks(moved.clone(), "Time", "20:00", times).await;
+    assert_eq!((&*said, asked), ("Question: What?\n", 1));
+    let why = r#"the list has no such entry; it has "6:30 PM", "7:00 PM", "7:30 PM""#;
+    let line = format!(r#"set "Time" = "20:00" -> failed: {why}"#);
+    assert!(
+        told.contains(&format!("{line:?}").trim_matches('"').to_string()),
+        "{told}"
+    );
+    // And where the list is gone, or may be either of two.
+    for lists in [&["Guests", "Date"][..], &["Time", "Guests", "Time"]] {
+        let before = inner.requests().len();
+        asks(page(lists), "Time", "19:00", times).await;
+        assert_eq!(inner.requests().len(), before + 1, "{lists:?}");
     }
 }
 

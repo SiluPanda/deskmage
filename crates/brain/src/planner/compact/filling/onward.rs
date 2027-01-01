@@ -59,9 +59,12 @@ const NEXT: [&str; 38] = [
     "次へ",
 ];
 /// What leads there as well, where there is another step.
-const ON: [&str; 33] = [
+const ON: [&str; 36] = [
     "continue",
     "go on",
+    "move on",
+    "carry on",
+    "keep going",
     "proceed",
     "save and continue",
     "save and next",
@@ -95,8 +98,10 @@ const ON: [&str; 33] = [
     "devam",
 ];
 /// The same with where it leads: "Continue to payment".
-const ON_TO: [&str; 12] = [
+const ON_TO: [&str; 14] = [
     "continue to",
+    "go on to",
+    "move on to",
     "proceed to",
     "go to step",
     "weiter zu",

@@ -60,6 +60,7 @@ use crate::task::days::{self, Day};
 use crate::task::hours::{self, Time, When};
 use crate::task::place_among_files;
 
+mod choice;
 mod event;
 mod filling;
 pub(crate) mod form;
@@ -627,8 +628,9 @@ fn reason<'a>(a: &Action, e: &'a StepError) -> Cow<'a, str> {
             let all = format!("set {} = {}", quote(&short(whole)), quote(example));
             return format!("{takes}; {all} sets all of it").into();
         }
-        // Those that it has are on the screen while it is open.
-        StepError::Platform(PlatformError::NoSuchChoice { .. }) => "the list has no such entry",
+        StepError::Platform(PlatformError::NoSuchChoice { value, choices }) => {
+            return choice::none_so(value, choices).into();
+        }
         StepError::NoSuchApp { .. } => "no app has that name",
         StepError::Platform(PlatformError::NotFound(_)) if matches!(a, Action::OpenApp { .. }) => {
             "no app has that name"
@@ -1885,6 +1887,7 @@ impl Planner for CompactPlanner {
             let screen = view.screen.as_deref();
             let small = screen.and_then(|s| event::close(&s.elements, &view.did));
             let known = filled.or_else(|| view.next.as_ref().or(small.as_ref()).map(json));
+            let known = known.or_else(|| choice::instead(view));
             let known = known.or_else(|| self.turn_on(view));
             let mut known = known.or_else(|| self.change(view));
             let (mut view, mut when) = (view.clone(), None);

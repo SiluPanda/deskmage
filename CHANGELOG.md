@@ -93,6 +93,13 @@ All notable changes to `deskmage` are documented in this file.
 - **A question goes by its own name, not by a note in it.** Some pages name a question only for
   screen readers, and show just a note above "Yes" and "No", such as "Required for rehearsals".
   That note counted as the question, and it was left blank. Now the model reads both.
+- **A list is set although it calls the entry something else.** Asked to book for 19:00, the model
+  set the time to "19:00", and the list had "7:00 PM". It was told only that there is no such entry,
+  and tried the same again until it gave up. Now Deskmage chooses the entry that means the same, if
+  there is just one: "Flyer" for "flyers", "Premium" for "the premium plan", "11-50" for 30 people.
+  If there is none, the model hears what the list has. "Not applicable" is never taken for
+  "Applicable".
+- **"Go on" between two pages of a form** no longer asks for your OK, as "Next" and "Continue" do not.
 
 ## [0.3.7] — 2026-12-31
 

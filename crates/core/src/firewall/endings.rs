@@ -81,6 +81,9 @@ const ON: &str = "\
     avanti continua prosegui avançar seguinte próximo volgende verder doorgaan następny dalej \
     kontynuuj nästa fortsätt næste neste fortsett далее продолжить 下一步 继续 次へ 続ける 다음 계속";
 
+/// The same in more than one word.
+const GOES_ON: [&str; 4] = ["go on", "move on", "carry on", "keep going"];
+
 /// And what only keeps something in an app.
 const KEEPS: &str = "\
     update create new insert ok done set enable disable generate export import run start stop test \
@@ -158,7 +161,12 @@ pub fn may_end(label: &str) -> bool {
 /// "Update": the next step, and what an address book has.
 pub fn may_send(label: &str) -> bool {
     static WORDS: Keys = LazyLock::new(|| [keys(ON), keys(KEEPS)].into_iter().flatten().collect());
-    let is_of_an_app = has(label, &WORDS) || any_phrase(label, COMMITS_NOTHING_WORDS);
+    let key = label_key(label);
+    // "Go on to step 2", but not "Go on the waiting list"
+    let goes_on = |on: &&str| key == **on || key.starts_with(&format!("{on} to "));
+    let is_of_an_app = has(label, &WORDS)
+        || GOES_ON.iter().any(goes_on)
+        || any_phrase(label, COMMITS_NOTHING_WORDS);
     may_end(label) && (says(label, &ENDS) || !is_of_an_app)
 }
 
@@ -191,6 +199,7 @@ mod tests {
             "Antrag einreichen",
             "Check in",
             "Add me to the list",
+            "Go on the waiting list",
         ] {
             assert!(may_end(label) && may_send(label), "{label}");
         }
@@ -214,6 +223,8 @@ mod tests {
         for label in [
             "Continue",
             "Weiter",
+            "Go on",
+            "Move on to payment",
             "Create",
             "Update profile",
             "Generate report",
