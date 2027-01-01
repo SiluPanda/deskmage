@@ -30,9 +30,13 @@ use crate::unsent::letter;
 
 mod ending;
 mod pressed;
+mod told;
 
 use ending::End;
 use pressed::Pressed;
+
+const WHAT_GOES_IN: &str = "What goes in this form? Tell me after a colon, or say where it is, as in: \
+                            fill in this form from my CV.";
 
 /// How much the user is shown of a line that gave orders, in characters.
 const SHOWN_OF_AN_ORDER: usize = 120;
@@ -52,6 +56,34 @@ const SCROLLS: u32 = 12;
 /// A text of fewer characters says nothing about a person.
 const SAYS_LITTLE: usize = 20;
 const MAX_TEXT: usize = 12_000;
+
+/// What a text for a form is called.
+const TEXTS: [&str; 24] = [
+    "cv",
+    "resume",
+    "résumé",
+    "curriculum",
+    "profile",
+    "document",
+    "file",
+    "tab",
+    "page",
+    "note",
+    "notes",
+    "letter",
+    "message",
+    "pdf",
+    "contact",
+    "card",
+    "invoice",
+    "list",
+    "receipt",
+    "bill",
+    "email",
+    "mail",
+    "description",
+    "article",
+];
 
 /// What the user wants of a form.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -171,33 +203,6 @@ impl Wish {
             "one more thing",
         ];
         const DETAILS: [&str; 6] = ["details", "information", "data", "info", "facts", "text"];
-        // What a text for a form is called.
-        const TEXTS: [&str; 24] = [
-            "cv",
-            "resume",
-            "résumé",
-            "curriculum",
-            "profile",
-            "document",
-            "file",
-            "tab",
-            "page",
-            "note",
-            "notes",
-            "letter",
-            "message",
-            "pdf",
-            "contact",
-            "card",
-            "invoice",
-            "list",
-            "receipt",
-            "bill",
-            "email",
-            "mail",
-            "description",
-            "article",
-        ];
         // "Answer this mail. Dear Ann, please fill in the form"
         let is_said = |what: &&str| what.len() > letter(request).len();
         let what = after(request, &FILL).filter(is_said)?;
@@ -233,8 +238,10 @@ impl Wish {
             Some(s) => after(s, &["in", "from", "on", "of"]),
             None => with,
         };
+        // "With my notes", but not "with a note that we come by train".
+        let is_a_text = |s: &str| is(s, &TEXTS) && !told::has_to_be_written(s);
         let (named, given) = match with {
-            Some(s) if given.is_none() && details.is_none() && !is(s, &TEXTS) => (None, Some(s)),
+            Some(s) if given.is_none() && details.is_none() && !is_a_text(s) => (None, Some(s)),
             s => (s, given),
         };
         let source = after(what, &["from"]).or(named).filter(|_| given.is_none());
@@ -255,6 +262,25 @@ impl Wish {
         if !surely && source.is_none() {
             return None;
         }
+        // Here only what a text says goes in a form. A model that goes step by
+        // step finds the words for "ask them for a quote".
+        if after_colon.is_empty() && source.is_none() && told::has_to_be_written(request) {
+            return None;
+        }
+        // "… for Anna Berg, 2 people, with a window seat": not only that seat.
+        let least = if after_colon.is_empty() {
+            1
+        } else {
+            told::ENOUGH
+        };
+        let given = given.map(|given| {
+            let before = request.split(given).next().unwrap_or_default();
+            if told::facts(before) < least {
+                given
+            } else {
+                request
+            }
+        });
         Some(Wish {
             text: given.map(str::to_string),
             source,
@@ -505,6 +531,10 @@ pub struct Filling {
     opens: usize,
 }
 
+fn ask(question: &str) -> Next {
+    Next::Say(format!("Question: {question}\n"))
+}
+
 /// "1150" for "1,150". `None`: it is no number with such commas.
 fn without_commas(value: &str) -> Option<String> {
     let (whole, part) = value.split_once('.').unwrap_or((value, "0"));
@@ -605,6 +635,8 @@ impl Filling {
     fn asks(&self) -> &str {
         let given = self.wish.text.as_deref();
         let before = given.and_then(|text| self.request.split(text).next());
+        // It can say all in one.
+        let before = before.filter(|b| !b.is_empty());
         before.unwrap_or(&self.request)
     }
 
@@ -777,14 +809,19 @@ impl Filling {
         Next::Say(json(&Action::Press { target: named(e) }))
     }
 
+    /// What to ask where the text says nothing of any field, and none of them had
+    /// anything in it. There is nothing to send or to save then.
+    fn says_nothing(&self) -> Option<Next> {
+        let mut known = self.known.iter().map(|(_, _, k)| k);
+        let nothing = known.clone().any(|k| *k == Known::Unsaid)
+            && known.all(|k| matches!(k, Known::Unsaid | Known::Yours));
+        nothing.then(|| ask(WHAT_GOES_IN))
+    }
+
     /// The way to the text, from the form.
     fn open_the_text(&mut self, elements: &[Element]) -> Next {
-        let ask = |s: &str| Next::Say(format!("Question: {s}\n"));
         let Some(source) = self.wish.source.clone() else {
-            return ask(
-                "What goes in this form? Tell me after a colon, or say where it is, \
-                 as in: fill in this form from my CV.",
-            );
+            return ask(WHAT_GOES_IN);
         };
         let Some(e) = opener(elements, &source) else {
             return ask(&format!(
@@ -803,6 +840,22 @@ impl Filling {
         self.back = back_from(elements, e, &self.wish.form);
         self.opened = true;
         Self::press(e)
+    }
+
+    /// Whether the request says itself what goes in the form, and that is taken
+    /// now. In "for Anna Berg from Hamburg, 2 people" nothing else has it, unless
+    /// there is a "Hamburg" to open here.
+    fn takes_the_request(&mut self, elements: &[Element]) -> bool {
+        let source = self.wish.source.as_deref().unwrap_or_default();
+        let is_a_text = source.split(' ').any(|w| TEXTS.contains(&w));
+        let is_here = !source.is_empty() && opener(elements, source).is_some();
+        if is_a_text || is_here || told::facts(&self.request) < told::ENOUGH {
+            return false;
+        }
+        self.wish.source = None;
+        self.wish.text = Some(self.request.clone());
+        self.text = Some(Arc::from(&*self.request));
+        true
     }
 
     /// The way to the form. `None`: a model may find it.
@@ -857,7 +910,7 @@ impl Filling {
                 false => Some(self.done(view)),
             };
         }
-        if self.text.is_none() {
+        if self.text.is_none() && !self.takes_the_request(elements) {
             return Some(self.open_the_text(elements));
         }
         for f in &fields {
@@ -1033,6 +1086,9 @@ impl Filling {
             self.scrolls += 1;
             self.page = view.screen.as_deref().map(|s| title(s).to_string());
             return Next::Say(json(&scroll(elements, true)));
+        }
+        if let Some(question) = self.says_nothing() {
+            return question;
         }
         let end = &self.wish.end;
         // It can also be in a bar above the form.

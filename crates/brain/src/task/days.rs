@@ -371,6 +371,16 @@ fn ordinal(word: &str) -> Option<u32> {
     n.parse().ok().filter(|n| (1..=31).contains(n))
 }
 
+/// Does `word` name a day, which is not today?
+pub(crate) fn names_a_day(word: &str) -> bool {
+    let other = ["tomorrow", "tonight"];
+    weekday_of(word).is_some() || other.iter().any(|d| d.eq_ignore_ascii_case(word))
+}
+
+pub(crate) fn names_a_month(word: &str) -> bool {
+    MONTHS.iter().any(|m| m.eq_ignore_ascii_case(word))
+}
+
 /// Of "three" and "Three", 3.
 pub(crate) fn counted(word: &str) -> Option<usize> {
     const NUMBERS: [&str; 12] = [

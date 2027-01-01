@@ -28,6 +28,11 @@ All notable changes to `deskmage` are documented in this file.
   once a field is filled in, and the fields below it move. The steps after that failed with "the
   screen changed". Now they go on if the field is still the only one of its name. A button that
   has moved is looked at again first, as before.
+- **"Fill in the booking form for Anna Berg, 2 people on Friday"** no longer gets the question
+  "What goes in this form?". The request says it. If it leaves words to find, as in "ask them for
+  a quote", the model goes through the form step by step.
+- **An empty form is not sent.** If a text said nothing about any field of a form, and you had
+  asked to send it, "Submit" was pressed all the same. Now Deskmage asks what goes in the form.
 - **A scroll is over when the page has moved.** In a browser, Deskmage sometimes looked before
   that, and planned its next steps on the old view. And a scroll failed if the page had changed a
   little since the last look.

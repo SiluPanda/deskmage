@@ -575,6 +575,74 @@ fn it_says_what_is_missing() {
     );
 }
 
+/// "… for Dana Whitfield, dana@example.com" was asked what goes in the form.
+#[test]
+fn a_request_that_says_it_all_is_the_text() {
+    let form = page("Job Desk", TOP);
+    let text = |request: &str| {
+        let mut play = Play::new(request);
+        match play.at(&form, None) {
+            Some(Next::Ask(questions)) => {
+                let question = said(&questions[0]);
+                let (text, _) = question.split_once("\n\nFields:\n").unwrap();
+                text.strip_prefix("Text:\n").unwrap().to_string()
+            }
+            Some(Next::Say(said)) => said.trim_end().to_string(),
+            other => panic!("{other:?}"),
+        }
+    };
+    for all in [
+        "Could you fill in the job application for Dana Whitfield, dana@example.com?",
+        "fill in the application for Dana Whitfield from Portland, born on 4 May 1988",
+        "I'm Dana Whitfield, dana@example.com. Fill in the application with the town Portland",
+        "fill in the application for Dana Whitfield on 4 May with the town Portland",
+        "I'm Dana Whitfield, dana@example.com. Fill in the application: I live in Portland",
+    ] {
+        assert_eq!(text(all), all);
+    }
+    for (request, given) in [
+        (
+            "fill in the application for Dana Whitfield: Dana, Portland",
+            "Dana, Portland",
+        ),
+        (
+            "fill in the application with the town Portland",
+            "the town Portland",
+        ),
+        // It names a text, and that is not here.
+        (
+            "fill in the application for Dana Whitfield, 3 pages, from my resume",
+            "press CV",
+        ),
+    ] {
+        let said = text(request);
+        let is = said == given || given == "press CV" && said.contains("\"CV\"");
+        assert!(is, "{request}: {said}");
+    }
+    let says = text("fill in the application for Dana Whitfield");
+    assert!(says.starts_with("Question: What goes in"), "{says}");
+}
+
+/// Nothing was filled in then, and "Submit" was pressed all the same.
+#[test]
+fn a_form_that_the_text_says_nothing_of_is_not_sent() {
+    let form = with_buttons(&["Save draft", "Submit application"]);
+    for (answer, comes) in [
+        ("1: -\n2: -\n3: -\n", "Question: What goes in this form?"),
+        (
+            "1: Dana Whitfield\n2: -\n3: -\n",
+            "press Submit application",
+        ),
+    ] {
+        let request = "fill in the application for Dana Whitfield, 2 pages, and submit it";
+        let mut play = Play::new(request);
+        play.question(&form);
+        play.answer(answer, |_| None);
+        let said = play.at_the_bottom(&form);
+        assert!(said.starts_with(comes), "{said}");
+    }
+}
+
 #[test]
 fn only_some_requests_are_about_a_form() {
     let wish = |r: &str| Wish::read(r);
@@ -639,6 +707,9 @@ fn only_some_requests_are_about_a_form() {
     let w = wish("fill in the form with my details").unwrap();
     assert_eq!((w.text, w.source), (None, None));
     for other in [
+        // The words for these are not in the request.
+        "fill in the contact form and ask them for a quote for 30 chairs",
+        "fill out the form with a message asking whether they have a room",
         "fill in my name",
         "open the application",
         "save the form",
@@ -1895,7 +1966,7 @@ fn with_buttons(buttons: &[&str]) -> Arc<Snapshot> {
 /// What comes once the fields of `form` are filled in for `request`.
 fn after_the_fields(request: &str, form: &Arc<Snapshot>) -> (Play, String) {
     let mut play = Play::new(request);
-    play.filling.text.get_or_insert_with(|| CV.into());
+    play.filling.text = Some(CV.into());
     play.question(form);
     play.answer("1: Dana Whitfield\n2: 555 0100\n3: Portland\n", |_| None);
     let comes = play.at_the_bottom(form);
@@ -2127,8 +2198,13 @@ fn no_request_in_the_list_sends_a_form_that_is_not_to_be_sent() {
     let mut wrong = Vec::new();
     for line in lines.filter(|l| !l.starts_with('#')) {
         let (label, request) = line.split_once('\t').unwrap();
-        let (_, comes) = after_the_fields(&request.replace("\\n", "\n"), &form);
-        if (comes == "press Submit application") != (label == "YES") {
+        let request = request.replace("\\n", "\n");
+        // Some are done step by step: there the firewall has a rule for it.
+        let sends = match Wish::read(&request) {
+            Some(_) => after_the_fields(&request, &form).1 == "press Submit application",
+            None => crate::unsent::says_to_send(&request),
+        };
+        if sends != (label == "YES") {
             wrong.push(line);
         }
     }
