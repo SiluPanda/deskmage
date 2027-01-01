@@ -28,6 +28,13 @@ All notable changes to `deskmage` are documented in this file.
   once a field is filled in, and the fields below it move. The steps after that failed with "the
   screen changed". Now they go on if the field is still the only one of its name. A button that
   has moved is looked at again first, as before.
+- **Screens that change while the model thinks.** A clock goes on, or a page goes on loading and all
+  below a banner goes down. The next step failed with "the screen changed", and the model often gave
+  up on the right button. Now the step goes on if the button and what is beside it are the same. In a
+  web page it may also have moved, if everything else with a name there is the same. What needs your
+  OK is looked at again first, as before.
+- **Parts of a page that only hold others** no longer have a name on Linux. In Chrome they were
+  called by the signs that stand for what is in them.
 - **The browser's list of earlier entries no longer gets in the way.** Chrome shows what was
   entered in such a field before, in a small window below it. When that came up on Linux, the
   next step failed with "the screen changed".
@@ -132,7 +139,8 @@ All notable changes to `deskmage` are documented in this file.
   eight seconds. On Linux and Windows it did not know such a wheel at all.
 - **Return in a search that makes suggestions.** Wikipedia and others put a new field where the
   search was, as soon as something is written in it. Return then failed with "the screen changed".
-  Now it goes to the new field, if that has the same name and what was written.
+  Now it goes to the new field, if that has the same name and what was written. The step waits up to
+  a second for it.
 - **A press on an entry of a list in a page.** The entry can be as wide as the page with a short link
   in it, and a press on its middle did nothing. Now the link is pressed, if it is the only one in
   there. The model is no longer told to double-click it, either.

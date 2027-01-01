@@ -23,6 +23,8 @@ struct Page {
     /// It stands still for so long half way.
     halts: Mutex<Duration>,
     change: Option<Change>,
+    /// A look has what begins above that.
+    sight: Mutex<f64>,
     /// The browser says that something changed.
     tells: bool,
     router: OnceLock<Arc<EventRouter>>,
@@ -69,6 +71,7 @@ impl Page {
             scrolls,
             halts: Mutex::default(),
             change,
+            sight: Mutex::new(600.0),
             tells,
             router: OnceLock::new(),
             done: Mutex::default(),
@@ -82,6 +85,13 @@ impl Page {
             url: Some("https://courses.example.com".into()),
             ..AppContext::default()
         }
+    }
+
+    /// The browser says so.
+    fn has_changed(&self) {
+        let n = AxNotification::LayoutChanged;
+        let router = self.router.get().unwrap();
+        router.ax_notification(ElementSource::Ax, n, None, Some(7));
     }
 
     /// Its bar at the top stays where it is.
@@ -105,10 +115,13 @@ impl PlatformAccessibility for Page {
         "page"
     }
     fn snapshot<'a>(&'a self, _: &'a ObserveScope) -> PlatformFuture<'a, Vec<RawSnapshot>> {
+        let mut elements = self.now();
+        let sight = *self.sight.lock().unwrap();
+        elements.retain(|e| e.frame.y < sight);
         let all = RawSnapshot {
             source: ElementSource::Ax,
             app: self.app(),
-            elements: self.now(),
+            elements,
         };
         Box::pin(async { Ok(vec![all]) })
     }
@@ -147,9 +160,7 @@ impl PlatformAccessibility for Page {
         if let Some(change) = self.change.filter(|_| h.0 == 4) {
             change(&mut all);
             if self.tells {
-                let n = AxNotification::LayoutChanged;
-                let router = self.router.get().unwrap();
-                router.ax_notification(ElementSource::Ax, n, None, Some(7));
+                self.has_changed();
             }
         }
         Box::pin(async { Ok(()) })
@@ -170,6 +181,10 @@ type Step = (&'static str, fn(Target) -> Action);
 
 /// Does the steps: how that went, and how long it took.
 async fn run(page: &Arc<Page>, steps: &[Step]) -> (BatchStatus, Duration) {
+    plan_and_run(&engine(page), page, steps, None).await
+}
+
+fn engine(page: &Arc<Page>) -> Arc<Engine> {
     let e = Engine::new(EngineParts {
         primary: page.clone(),
         primary_source: ElementSource::Ax,
@@ -186,12 +201,29 @@ async fn run(page: &Arc<Page>, steps: &[Step]) -> (BatchStatus, Duration) {
         config: EngineConfig::default(),
     });
     let _ = page.router.set(e.router().clone());
+    e
+}
+
+/// A look, and the steps that somebody plans on it. `meanwhile`: what becomes
+/// of the page while that takes its time.
+async fn plan_and_run(
+    e: &Arc<Engine>,
+    page: &Arc<Page>,
+    steps: &[Step],
+    meanwhile: Option<Change>,
+) -> (BatchStatus, Duration) {
     let screen = e.observe().await.unwrap();
     let token = |name: &str| {
         let mut all = screen.elements.iter().rev();
         Target::token(all.find(|e| e.label == name).unwrap().token)
     };
     let actions = steps.iter().map(|(name, step)| step(token(name))).collect();
+    if let Some(change) = meanwhile {
+        change(&mut page.all.lock().unwrap());
+        if page.tells {
+            page.has_changed();
+        }
+    }
     let batch = Batch {
         id: None,
         mode: ExecMode::Background,
@@ -296,6 +328,109 @@ async fn a_field_that_a_page_moves_or_makes_anew_is_still_filled_in() {
             assert_eq!(done.len(), 1 + usize::from(goes), "{i}: {done:?}");
         }
     }
+}
+
+/// What becomes of the page while a model thinks, the step that it plans, and
+/// whether that is done.
+type Case = (Change, &'static str, fn(Target) -> Action, bool);
+
+/// Something new at the top, and the rest goes down: some of it out of sight.
+fn an_ad(all: &mut Vec<RawElement>) {
+    for e in &mut all[3..] {
+        e.frame.y += 90.0;
+    }
+    all.insert(3, part(30, Role::Link, "Buy a boat", 60.0));
+}
+
+/// A page goes on loading, or shows an ad, while a model thinks: what is below
+/// goes down. The first step is done then, wherever its button is. Not if that
+/// may do something else by now, and not without a new look if somebody has to
+/// approve it.
+#[tokio::test(start_paused = true)]
+async fn the_first_step_goes_on_where_a_page_moved_by_itself() {
+    let a_clock: Change = |all| all[10].label = "12:31".into();
+    // The list has the same buttons, for other courses.
+    let other_rows: Change = |all| {
+        an_ad(all);
+        all[5].label = "Please tell us your street".into();
+    };
+    let another: Change = |all| {
+        an_ad(all);
+        (all[8].handle, all[8].identity) = (NativeHandle(31), 31);
+    };
+    let other_name: Change = |all| all[7].label = "Pay now".into();
+    let other_order: Change = |all| {
+        an_ad(all);
+        all.swap(4, 5);
+    };
+    let gone: Change = |all| {
+        an_ad(all);
+        all.remove(8);
+    };
+    let asks: Change = |all| {
+        an_ad(all);
+        all.push(part(32, Role::Dialog, "Leave this page?", 100.0));
+    };
+    let cases: [Case; 12] = [
+        (an_ad, "Next", press, true),
+        (an_ad, "Home", press, true),
+        (an_ad, "Email", set, true),
+        (an_ad, "Newsletter", press, true),
+        // That is in the window of the browser, and so is a button that moved.
+        (a_clock, "Next", press, true),
+        (an_ad, "Reload", press, false),
+        (other_rows, "Next", press, false),
+        (another, "Next", press, false),
+        (other_name, "Next", press, false),
+        (other_order, "Next", press, false),
+        (gone, "Next", press, false),
+        (asks, "Next", press, false),
+    ];
+    for (i, (change, name, step, goes)) in cases.into_iter().enumerate() {
+        for (tells, sight) in [(true, 600.0), (true, 200.0), (false, 600.0)] {
+            let page = Page::new((ms(0), ms(1), 0.0), None, tells);
+            *page.sight.lock().unwrap() = sight;
+            for (id, role, text) in [
+                (40, Role::Button, "Reload"),
+                (41, Role::StaticText, "12:30"),
+            ] {
+                let beside = part(id, role, text, 180.0);
+                let parent = Some(0);
+                page.all
+                    .lock()
+                    .unwrap()
+                    .push(RawElement { parent, ..beside });
+            }
+            let e = engine(&page);
+            let (status, _) = plan_and_run(&e, &page, &[(name, step)], Some(change)).await;
+            let done = page.done.lock().unwrap().clone();
+            let case = format!("{i}, {tells}, {sight}: {status:?}");
+            assert_eq!(status == BatchStatus::Completed, goes, "{case}");
+            assert_eq!(done.len(), usize::from(goes), "{case} {done:?}");
+        }
+    }
+    // What was pressed just now may be why the page changes, only later.
+    let page = Page::new((ms(0), ms(1), 0.0), None, true);
+    let e = engine(&page);
+    for (name, change, goes) in [
+        ("Next", None, true),
+        ("Next", Some(an_ad as Change), false),
+        ("Newsletter", Some(an_ad as Change), true),
+        ("Next", Some(an_ad as Change), true),
+    ] {
+        let (status, _) = plan_and_run(&e, &page, &[(name, press)], change).await;
+        assert_eq!(status == BatchStatus::Completed, goes, "{name}: {status:?}");
+    }
+    // Nobody is asked about a step that was planned on another screen.
+    let page = Page::new((ms(0), ms(1), 0.0), None, true);
+    page.all.lock().unwrap()[7].label = "Delete account".into();
+    let e = engine(&page);
+    for (change, asked) in [(None, true), (Some(an_ad as Change), false)] {
+        let (status, _) = plan_and_run(&e, &page, &[("Delete account", press)], change).await;
+        let denied = matches!(status, BatchStatus::Denied { .. });
+        assert_eq!(denied, asked, "{status:?}");
+    }
+    assert!(page.done.lock().unwrap().is_empty());
 }
 
 /// What is scrolled may have grown, have another name or be somewhere else.

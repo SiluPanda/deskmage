@@ -1171,6 +1171,46 @@ impl SnapshotRegistry {
         Some((e, look.seen[n].1.handle))
     }
 
+    /// Was the element of `token`, which is not where it was, only pushed there
+    /// with the rest of its web page? That goes on loading while nobody touches
+    /// it, or shows a banner. By a fresh look (`parts`), all that has a name in
+    /// the page is the same object with the same role and name then, in the same
+    /// order, and no window, dialog or menu came up. What the look does not have
+    /// may be out of sight by now, or gone: that is returned, and is still to be
+    /// found out.
+    pub fn pushed_along(
+        &self,
+        token: ElementToken,
+        parts: &[RawSnapshot],
+    ) -> Option<Vec<(Element, NativeHandle)>> {
+        self.known(token)?;
+        let snap = self.current.as_deref()?;
+        let all = &snap.elements;
+        let page_of = |i: usize| {
+            let up = |k: usize| all[k].parent.map(|p| p as usize).filter(|p| *p < k);
+            std::iter::successors(up(i), |k| up(*k)).find(|k| all[*k].role == Role::WebArea)
+        };
+        let page = Some(page_of(token.index as usize)?);
+        if self.came_up(snap, parts) {
+            return None;
+        }
+        let look = Look::of(snap, parts, false);
+        let offered = in_offers(all);
+        let (mut last, mut unseen) = (None, Vec::new());
+        for (i, e) in all.iter().enumerate() {
+            let named = !e.label.trim().is_empty() && !offered[i] && !is_placeholder(all, i);
+            if !named || page_of(i) != page {
+                continue;
+            }
+            match look.is[i] {
+                Some(n) if last.is_some_and(|before| before >= n) => return None,
+                Some(n) => last = Some(n),
+                None => unseen.push((e.clone(), self.handle_of(e)?)),
+            }
+        }
+        Some(unseen)
+    }
+
     /// An element as the current snapshot has it, if its token is void by
     /// now, and the error that says so. Not one of another page.
     pub fn voided(&self, token: ElementToken) -> Option<(Element, TokenError)> {

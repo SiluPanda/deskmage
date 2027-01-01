@@ -142,6 +142,13 @@ person must approve, nor for one that uses the element of the step before it aga
 end the batch with `invalidated_ref`. A calculator's keys are what they say, whatever changes
 beside them, and may come twice in a row.
 
+The first step of a batch may go on, too, where the screen changed of its own accord since it was
+observed. Either its element and all beside it are what they were, as above: a clock somewhere else
+does not stop it. Or a web page went on loading, or showed a banner, and pushed it aside: then the
+element may be anywhere, if all that has a name in that page is still the same one, and in the same
+order as far as it is in sight. This is not so for a step that a person must approve, nor for the
+element that the last step of any batch used: what that did may show only now.
+
 It never clicks remembered coordinates. Each `observe` starts a new generation, so
 while a batch runs (this session's or another's) `observe` is refused with `busy`: a
 new generation would make the refs the batch is acting on stale. A batch observes

@@ -67,7 +67,8 @@ impl Engine {
     /// or another object, once an earlier step of the plan has filled in something
     /// else: it is the only one of its role and name, as it was before, and
     /// nothing came up over the page. For a button all this is not enough: it
-    /// may do something else by now.
+    /// may do something else by now. The first step of a plan is another matter
+    /// ([`Self::as_it_was`]).
     pub(super) async fn still_there(
         &self,
         run: &mut Run,
@@ -81,7 +82,10 @@ impl Engine {
             .filter(|_| void || matches!(e, StepError::Shifted(_)))?;
         let (source, live) = match action {
             Action::Scroll { .. } => self.same_object(token).await?,
-            a if fills_in_or_presses(a) => self.only_one_called(run, token).await?,
+            a if fills_in_or_presses(a) => match self.only_one_called(run, token).await {
+                Some(one) => one,
+                None => self.as_it_was(run, token).await?,
+            },
             _ => return None,
         };
         if !is_what_it_says(t, &live) {
@@ -150,6 +154,45 @@ impl Engine {
         let [one] = now[..] else { return None };
         let live = self.backend(el.source)?.read_live(one.handle).await.ok()?;
         is_it(el.source, &live.role, &live.label).then_some((el.source, live))
+    }
+
+    /// What `token` stood for, if no step has come between the look and this one
+    /// and the screen changed of its own accord, but not about that. Either
+    /// something else did, such as a clock ([`SnapshotRegistry::untouched`]), or
+    /// a web page has pushed it aside ([`SnapshotRegistry::pushed_along`]). What
+    /// the last step used may itself be why the screen changes, only later.
+    async fn as_it_was(
+        &self,
+        run: &Run,
+        token: ElementToken,
+    ) -> Option<(ElementSource, LiveElement)> {
+        let (screen, el, handle) = self.was(token)?;
+        let used = *self.used.lock().unwrap_or_else(|e| e.into_inner());
+        let again = used == Some((el.source, el.identity)) && !screen.is_key(&el);
+        if run.inputs > 0 || again || el.label.trim().is_empty() {
+            return None;
+        }
+        let parts = self.raw_snapshot().await.ok()?;
+        let (handle, unseen) = {
+            let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            match reg.untouched(token, &parts) {
+                Some((_, handle)) => (handle, Vec::new()),
+                None => (handle, reg.pushed_along(token, &parts)?),
+            }
+        };
+        let app = self.backend(el.source)?;
+        let same = |e: &Element, l: &LiveElement| {
+            let same = l.identity == e.identity && l.role == e.role;
+            same && label_key(&l.label) == label_key(&e.label)
+        };
+        for (e, handle) in &unseen {
+            let now = app.read_live(*handle).await.ok()?;
+            if !same(e, &now) {
+                return None;
+            }
+        }
+        let live = app.read_live(handle).await.ok().filter(|l| same(&el, l))?;
+        Some((el.source, live))
     }
 
     /// Some of what is in `t`, from the top to the bottom, and where it is now.

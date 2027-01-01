@@ -804,6 +804,8 @@ pub struct Engine {
     filled: Mutex<forms::Filled>,
     /// What may have opened the menu on the screen, of any batch.
     opener: Mutex<Option<Opener>>,
+    /// What the last step that did something was for, of any batch.
+    used: Mutex<Option<(ElementSource, u64)>>,
     /// Nothing was done since the last observation.
     looked: AtomicBool,
     /// Text was put in a field since the last observation.
@@ -1596,6 +1598,7 @@ impl Engine {
             sending: Arc::default(),
             filled: Mutex::default(),
             opener: Mutex::new(None),
+            used: Mutex::default(),
             looked: AtomicBool::new(false),
             typed: AtomicBool::new(false),
             unread: Mutex::new(None),
@@ -2223,17 +2226,22 @@ impl Engine {
     /// filled in. And a page may put a new field where the old one was, as soon
     /// as something is written in it: a search that makes suggestions. It has
     /// the same name then, and what the step before `wrote`. `None` as well for
-    /// a ref that still holds.
+    /// a ref that still holds, unless what it stood for is `gone`.
     async fn has_the_keys(
         &self,
         token: ElementToken,
         label_assert: Option<&str>,
         role_assert: Option<&str>,
         wrote: Option<&str>,
+        gone: bool,
     ) -> Option<(Resolved, StepError)> {
         let (el, void) = {
             let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-            reg.voided(token)?
+            match reg.voided(token) {
+                Some((el, void)) => (el, void.into()),
+                None if gone => (reg.known(token)?.0, no_longer_there()),
+                None => return None,
+            }
         };
         let live = self.focused(el.source).await.ok()??;
         let name = |label: &str, value: Option<&str>| {
@@ -2262,8 +2270,43 @@ impl Engine {
                 described: None,
                 blind: false,
             };
-            (r, void.into())
+            (r, void)
         })
+    }
+
+    /// [`Self::has_the_keys`] for a field that is gone since a step `wrote` in
+    /// it: a page takes a moment to put another one in its place, and the focus
+    /// there.
+    async fn gets_the_keys(
+        &self,
+        run: &Run,
+        token: ElementToken,
+        label_assert: Option<&str>,
+        role_assert: Option<&str>,
+        wrote: &str,
+    ) -> Option<(Resolved, StepError)> {
+        let mut news = self.router.bus().subscribe();
+        let until = Instant::now() + PAGE_FOCUSES_WITHIN;
+        let (el, handle) = {
+            let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            reg.known(token)?
+        };
+        let there = self.backend(el.source)?.read_live(handle).await;
+        if !matches!(
+            there,
+            Err(PlatformError::ElementGone | PlatformError::NotFound(_))
+        ) {
+            return None;
+        }
+        loop {
+            let now = Instant::now();
+            let keys = self.has_the_keys(token, label_assert, role_assert, Some(wrote), true);
+            let keys = keys.await;
+            if keys.is_some() || now >= until || run.cancel.is_cancelled() {
+                return keys;
+            }
+            heard(run, &mut news, until.min(now + LOOK_AGAIN)).await;
+        }
     }
 
     /// Has what deskmage typed since the snapshot changed only places on the
@@ -2302,9 +2345,7 @@ impl Engine {
             .backend(el.source)
             .ok_or(StepError::NoBackend(el.source))?;
         let live = backend.read_live(handle).await.map_err(|e| match e {
-            PlatformError::ElementGone | PlatformError::NotFound(_) => {
-                StepError::Shifted("element no longer exists".into())
-            }
+            PlatformError::ElementGone | PlatformError::NotFound(_) => no_longer_there(),
             e => StepError::Platform(e),
         })?;
         if live.role != el.role {
@@ -2965,11 +3006,15 @@ impl Engine {
             let (label, role) = (t.label.as_deref(), t.role.as_deref());
             let wrote = run.wrote.as_ref().filter(|(field, _)| *field == tok);
             let wrote = wrote.map(|(_, text)| text.as_str());
-            if run.keys
-                && let Some((r, void)) = self.has_the_keys(tok, label, role, wrote).await
-            {
-                run.amid = Some(void);
-                return Ok((r, AimHow::Snapped));
+            if run.keys {
+                let mut keys = self.has_the_keys(tok, label, role, wrote, false).await;
+                if let (None, Some(text)) = (&keys, wrote) {
+                    keys = self.gets_the_keys(run, tok, label, role, text).await;
+                }
+                if let Some((r, void)) = keys {
+                    run.amid = Some(void);
+                    return Ok((r, AimHow::Snapped));
+                }
             }
             let (mut el, mut handle, void) = self.element_amid(tok).await?;
             if let Some(void) = void {
@@ -5760,7 +5805,12 @@ impl Engine {
             return self.open_app(run, index, name).await.map(Some);
         }
         if let (Action::Type { .. } | Action::Key { .. }, Some(t)) = (action, target) {
-            self.focus_in(run, index, action, t, judged).await?;
+            let there = self.focus_in(run, index, action, t, judged).await;
+            // A page may put another field in its place just now.
+            let gone = StepError::Platform(PlatformError::ElementGone);
+            let is_gone = |end: &StepEnd| matches!(end, StepEnd::Stop(BatchStatus::Failed { error, .. }) if *error == gone);
+            run.again = run.wrote.is_some() && there.as_ref().is_err_and(is_gone);
+            there?;
             // A click of a person just now may have put it elsewhere.
             while drive && !self.has_the_mouse(judged) {
                 self.take_the_mouse(run, index, target, judged).await?;
@@ -6925,6 +6975,7 @@ impl Engine {
                     run.used = target
                         .as_ref()
                         .and_then(|t| Some((t.source, t.live.as_ref()?.identity)));
+                    *self.used.lock().unwrap_or_else(|e| e.into_inner()) = run.used;
                     run.wrote = match action {
                         Action::SetValue { target, value } => {
                             target.element.map(|field| (field, value.clone()))
@@ -7673,6 +7724,11 @@ fn leaves_the_focus(action: &Action) -> bool {
         } | Action::SetValue { .. }
             | Action::Scroll { .. }
     )
+}
+
+/// What a step is for went away since the look that the step was planned on.
+fn no_longer_there() -> StepError {
+    StepError::Shifted("element no longer exists".into())
 }
 
 /// Wait until an app tells of a change, and no longer than `until`.
@@ -8426,7 +8482,8 @@ mod page_backend_tests {
     /// pressed before that is `early`. Or it is a box to type a file's new
     /// name in (`by_text`), which goes by its text and is as wide as that. Or
     /// it is a search, and something else has its place and the focus once a
-    /// text is in it (`suggests`): what that is, is called and shows.
+    /// text is in it (`suggests`): what that is, is called and shows, and when
+    /// it `comes`.
     struct Lively {
         now: Mutex<RawSnapshot>,
         router: std::sync::OnceLock<Arc<crate::events::EventRouter>>,
@@ -8438,13 +8495,41 @@ mod page_backend_tests {
         opens: Option<Arc<AtomicBool>>,
         by_text: bool,
         suggests: Option<(Role, &'static str, &'static str)>,
+        comes: Comes,
+        due: Mutex<Option<Instant>>,
         /// The element that has the focus.
         focus: Mutex<Option<u64>>,
         pressed: Mutex<Vec<u64>>,
         early: Mutex<Vec<u64>>,
     }
 
+    /// When a page puts another field in place of its search.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Comes {
+        AtOnce,
+        /// The old one is gone so long before the new one is there.
+        After(u64),
+        /// As soon as somebody puts the focus in the old one.
+        WhenFocused,
+    }
+
     impl Lively {
+        /// Another field takes the place of the search, and the focus.
+        fn suggest(&self) {
+            let (role, label, shows) = self.suggests.clone().unwrap();
+            self.now.lock().unwrap().elements[1] = RawElement {
+                value: Some(shows.into()),
+                ..el(12, role, label, Some(0))
+            };
+            *self.focus.lock().unwrap() = Some(12);
+            self.tell(crate::events::AxNotification::Created);
+        }
+
+        fn tell(&self, n: crate::events::AxNotification) {
+            let router = self.router.get().unwrap();
+            router.ax_notification(ElementSource::Ax, n, None, Some(7));
+        }
+
         fn of(role: Role) -> Self {
             Self {
                 now: Mutex::new(RawSnapshot {
@@ -8465,6 +8550,8 @@ mod page_backend_tests {
                 opens: None,
                 by_text: false,
                 suggests: None,
+                comes: Comes::AtOnce,
+                due: Mutex::default(),
                 focus: Mutex::default(),
                 pressed: Mutex::default(),
                 early: Mutex::default(),
@@ -8540,20 +8627,25 @@ mod page_backend_tests {
                 let field = now.elements.iter_mut().find(|e| e.handle == h).unwrap();
                 field.value = Some(text.clone());
             }
-            if let (Some((role, label, shows)), ElementOp::SetValue(_)) = (&self.suggests, &op) {
-                let mut now = self.now.lock().unwrap();
-                now.elements[1] = RawElement {
-                    value: Some((*shows).into()),
-                    ..el(12, role.clone(), label, Some(0))
-                };
-                *self.focus.lock().unwrap() = Some(12);
-                self.router.get().unwrap().ax_notification(
-                    ElementSource::Ax,
-                    crate::events::AxNotification::Created,
-                    None,
-                    Some(7),
-                );
-                return Box::pin(async { Ok(()) });
+            match (self.comes, &op) {
+                _ if self.suggests.is_none() => {}
+                (Comes::AtOnce, ElementOp::SetValue(_)) => {
+                    self.suggest();
+                    return Box::pin(async { Ok(()) });
+                }
+                (Comes::After(ms), ElementOp::SetValue(_)) => {
+                    let gone = el(13, Role::Group, "", Some(0));
+                    self.now.lock().unwrap().elements[1] = gone;
+                    *self.focus.lock().unwrap() = None;
+                    let then = Instant::now() + Duration::from_millis(ms);
+                    *self.due.lock().unwrap() = Some(then);
+                    return Box::pin(async { Ok(()) });
+                }
+                (Comes::WhenFocused, ElementOp::Focus) => {
+                    self.suggest();
+                    return Box::pin(async { Err(PlatformError::ElementGone) });
+                }
+                _ => return Box::pin(async { Ok(()) }),
             }
             if let (true, ElementOp::SetValue(text)) = (self.by_text, op) {
                 let mut now = self.now.lock().unwrap();
@@ -8605,6 +8697,11 @@ mod page_backend_tests {
             Box::pin(async { Ok(()) })
         }
         fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {
+            // It says nothing of that.
+            let is_due = |then: &mut Instant| *then <= Instant::now();
+            if self.due.lock().unwrap().take_if(is_due).is_some() {
+                self.suggest();
+            }
             let on = *self.focus.lock().unwrap();
             Box::pin(async move {
                 match on {
@@ -8868,26 +8965,47 @@ mod page_backend_tests {
     /// A page that makes suggestions puts another field where its search was, as
     /// soon as there is something in it. The Return after that is for the new
     /// one, if it is called the same and has what was written.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn return_goes_to_the_field_that_took_the_place_of_a_search() {
         let search = "Search Wikipedia";
-        for (takes, sent) in [
-            ((Role::ComboBox, search, "alan turing"), true),
-            ((Role::TextField, search, "alan turing"), true),
+        let it = (Role::ComboBox, search, "alan turing");
+        for (comes, takes, sent) in [
+            (Comes::AtOnce, it.clone(), true),
+            (
+                Comes::AtOnce,
+                (Role::TextField, search, "alan turing"),
+                true,
+            ),
+            // Neither is there for a moment, or the old one goes when it is its
+            // turn.
+            (Comes::After(300), it.clone(), true),
+            (Comes::WhenFocused, it.clone(), true),
+            (Comes::After(5_000), it, false),
             // Something else is there now, or something else is in it.
-            ((Role::ComboBox, "Filter", "alan turing"), false),
-            ((Role::ComboBox, "", "alan turing"), false),
-            ((Role::ComboBox, search, "alan"), false),
-            ((Role::Button, search, "alan turing"), false),
+            (
+                Comes::AtOnce,
+                (Role::ComboBox, "Filter", "alan turing"),
+                false,
+            ),
+            (Comes::AtOnce, (Role::ComboBox, "", "alan turing"), false),
+            (Comes::AtOnce, (Role::ComboBox, search, "alan"), false),
+            (Comes::AtOnce, (Role::Button, search, "alan turing"), false),
+            (
+                Comes::After(300),
+                (Role::ComboBox, "Filter", "alan turing"),
+                false,
+            ),
+            (Comes::WhenFocused, (Role::ComboBox, search, "alan"), false),
         ] {
-            let case = format!("{takes:?}");
+            let case = format!("{comes:?} {takes:?}");
             let like_it = takes.0 == Role::TextField;
             let desk = Arc::new(Lively {
                 suggests: Some(takes),
+                comes,
                 ..Lively::of(Role::TextField)
             });
             desk.now.lock().unwrap().elements[1].label = search.into();
-            *desk.focus.lock().unwrap() = Some(2);
+            *desk.focus.lock().unwrap() = (comes != Comes::WhenFocused).then_some(2);
             let input = Arc::new(RecordingInput::default());
             let e = desk.engine_with(input.clone());
             let s = e.observe().await.unwrap();
@@ -8907,10 +9025,12 @@ mod page_backend_tests {
                     enter(field.clone()),
                 ],
             };
+            let began = Instant::now();
             let res = e.run_batch(batch, None, None).await;
             let case = format!("{case}: {:?}", res.status);
             assert_eq!(res.is_completed(), sent, "{case}");
             assert_eq!(!input.posted().is_empty(), sent, "{case}");
+            assert!(began.elapsed() < Duration::from_secs(3), "{case}");
             // Nothing was written in the next plan. That only goes on if the
             // field is what it was.
             let posted = input.posted().len();

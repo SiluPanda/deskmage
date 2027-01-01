@@ -186,7 +186,8 @@ pub fn label_key(s: &str) -> String {
     }
     base_chars(s)
         .into_iter()
-        .filter(|c| !c.is_whitespace())
+        // That stands for something in a text: a link, a picture.
+        .filter(|c| !c.is_whitespace() && *c != '\u{fffc}')
         .map(|c| match c {
             // The dashes, and the minus sign: people write "-".
             '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
@@ -297,6 +298,7 @@ mod tests {
         assert_eq!(label_key("\u{2212}"), label_key("-"));
         assert_ne!(label_key("+"), label_key("\u{2212}"));
         assert_eq!(label_key("\u{200B}"), "");
+        assert_eq!(label_key("\u{FFFC} \u{FFFC}"), "");
         // With words in it, the words are the label.
         assert_eq!(label_key("+ New"), "new");
         assert_eq!(normalize_label("+"), "");

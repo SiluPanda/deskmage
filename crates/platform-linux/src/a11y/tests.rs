@@ -876,6 +876,28 @@ async fn an_editor_in_chromium_says_what_its_paragraphs_say() {
     }
 }
 
+/// A part of a page goes by its own words in Chromium. One that only holds other
+/// things has a sign for each, and those are no name.
+#[tokio::test]
+async fn what_only_holds_others_has_no_name_in_chromium() {
+    let desk = desktop();
+    let text = |role, text: &str| Node::new(role, "").at(180, 400, 200, 24).text(text);
+    {
+        let mut d = desk.lock().unwrap();
+        let mut add = |n: u32, own: &str| d.add(APP, &p(n), &p(2), text(role::SECTION, own));
+        add(40, "\u{fffc}\u{fffc} \u{fffc}\n");
+        add(41, "Pick one \u{fffc}");
+    }
+    let (ax, _server) = backend(&desk, None);
+    let s = ax.snapshot(&visible()).await.unwrap().remove(0);
+    for (n, name) in [(40, ""), (41, "Pick one \u{fffc}")] {
+        let id = ObjRef::new(APP, p(n)).identity();
+        let e = s.elements.iter().find(|e| e.identity == id).unwrap();
+        assert_eq!(e.label, name);
+        assert_eq!(ax.read_live(e.handle).await.unwrap().label, name);
+    }
+}
+
 /// Of an app that has stopped answering nobody asks for one paragraph after the
 /// other: each would take seconds. What is missing shows.
 #[tokio::test]

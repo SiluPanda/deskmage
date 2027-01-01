@@ -334,7 +334,8 @@ pub async fn read_node(conn: &Connection, obj: &ObjRef, reads: Reads) -> Platfor
         let own = names_from_text(info.role) && info.has(TEXT);
         if own && !reads.gecko {
             let text = text_in(conn, b, p, 0, NAME_LENGTH).await?;
-            return Some(text.trim().to_string()).filter(|t| !t.is_empty());
+            let said = |t: &String| t.contains(|c: char| c != OBJECT && !c.is_whitespace());
+            return Some(text.trim().to_string()).filter(said);
         }
         labelled_by(conn, obj).await
     };

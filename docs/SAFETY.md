@@ -77,13 +77,16 @@ breaks.
 **Acting on the right thing**
 
 - **Targets must still be what the agent saw.** An element token from an old snapshot,
-  or an element that moved or changed, is rejected. There are two exceptions. Text that
+  or an element that moved or changed, is rejected. There are three exceptions. Text that
   deskmage filled in itself may push things aside: what moved then still counts if
   everything with a name is the same, and in the same order. And a step may change another
   part of the screen than the next step of the same plan is about, like a press on a day in
   a calendar before one on "Add Event". The next step then goes on if its element and all
-  beside it are what they were, and no window or menu came up. A Red step never does: you
-  are asked about it only on the screen it was planned on.
+  beside it are what they were, and no window or menu came up. The same goes for a screen
+  that changes by itself while a model thinks, and a web page that goes on loading then may
+  push things aside as well: what moved still counts if everything with a name in that page
+  is the same. A Red step never goes on: you are asked about it only on the screen it was
+  planned on.
 - **Text goes to the field it was judged for.** If the focus moves just before the keys,
   the step is judged again. Words are never typed into a button, where a space would press
   it. The first keys of a plan go to the field and the app that had the keyboard when the
