@@ -118,23 +118,37 @@ fn still_empty(fields: &[String]) -> String {
 
 /// Does a list show this while nothing is chosen, as in "Please choose" or "--"?
 fn asks_to_choose(shown: &str) -> bool {
-    const ASKS: [&str; 24] = [
+    const PLEASE: [&str; 6] = [
+        "please",
+        "bitte",
+        "por favor",
+        "veuillez",
+        "per favore",
+        "prosze",
+    ];
+    const ASKS: [&str; 37] = [
         "choose",
         "select",
-        "please choose",
-        "please select",
+        "pick a",
+        "pick an",
+        "pick one",
         "wählen",
+        "wähle",
         "auswählen",
-        "bitte wählen",
-        "bitte auswählen",
+        "auswahl",
         "choisir",
         "choisissez",
+        "choisis",
         "sélectionner",
         "sélectionnez",
         "elegir",
         "elija",
+        "elige",
         "seleccionar",
         "seleccione",
+        "selecciona",
+        "escoja",
+        "escoge",
         "escolher",
         "escolha",
         "selecionar",
@@ -143,13 +157,29 @@ fn asks_to_choose(shown: &str) -> bool {
         "scegli",
         "selezionare",
         "seleziona",
+        "maak een keuze",
+        "kies een",
+        "selecteer",
+        "selecteren",
+        "wybierz",
+        "wybrać",
+        "none selected",
     ];
+    // The Dutch word alone: it is also German for gravel.
+    const ALONE: [&str; 1] = ["kies"];
     let shown = label_key(shown);
+    let after = |ask: &str| {
+        let rest = shown.strip_prefix(&label_key(ask))?;
+        (rest.is_empty() || rest.starts_with(' ')).then(|| rest.trim_start())
+    };
+    let bare = PLEASE.iter().find_map(|p| after(p)).unwrap_or(&shown);
     let asks = |ask: &str| {
-        let rest = shown.strip_prefix(&label_key(ask));
+        let rest = bare.strip_prefix(&label_key(ask));
         rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
     };
-    !shown.contains(char::is_alphanumeric) || ASKS.iter().any(|ask| asks(ask))
+    !shown.contains(char::is_alphanumeric)
+        || ALONE.contains(&bare)
+        || ASKS.iter().any(|ask| asks(ask))
 }
 
 impl Known {

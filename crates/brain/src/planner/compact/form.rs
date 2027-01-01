@@ -143,7 +143,7 @@ fn tidy(label: &str) -> (String, bool) {
 
 /// Whether a form says here that something can stay empty.
 fn is_optional(said: &str) -> bool {
-    const WORDS: [&str; 10] = [
+    const WORDS: [&str; 14] = [
         "optional",
         "freiwillig",
         "optionnel",
@@ -154,6 +154,10 @@ fn is_optional(said: &str) -> bool {
         "facultativo",
         "facoltativo",
         "facoltativa",
+        "optioneel",
+        "facultatief",
+        "opcjonalnie",
+        "opcjonalne",
     ];
     label_key(said).split(' ').any(|w| WORDS.contains(&w))
 }
