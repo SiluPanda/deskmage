@@ -381,6 +381,129 @@ fn a_date_is_copied_and_then_put_in_digits() {
     assert_eq!(month("May 2020"), None);
 }
 
+/// People write a day as they speak, and without the year. The field tells what
+/// comes first in "3/12", whether it has been, and how it is written there.
+#[test]
+fn a_day_is_read_as_it_is_said() {
+    use crate::task::days::{Notation, Order};
+    let of = |name: &str, hint: &str, order: Option<Order>, said: &str| {
+        let mut field = Field::new(0, name, Takes::Day);
+        field.say(hint);
+        field.order = order;
+        let text = format!("Dana Whitfield, {said}, 2 people");
+        wanted(&field, said, &text, Some("Tuesday, December 29, 2026"))
+    };
+    let (us, uk) = (Some(Order::MonthDayYear), Some(Order::DayMonthYear));
+    for (name, hint, order, said, want) in [
+        ("Date", "", None, "15 September", "2027-09-15"),
+        ("Date", "", None, "the 12th", "2027-01-12"),
+        ("Date", "", None, "28/06", "2027-06-28"),
+        ("Date", "", us, "3/12", "2027-03-12"),
+        ("Date", "", uk, "3/12", "2027-12-03"),
+        ("Fecha", "", None, "el 18 de febrero", "2027-02-18"),
+        ("Fecha", "", None, "mañana", "2026-12-30"),
+        ("Fecha", "", None, "el próximo viernes", "2027-01-01"),
+        ("Datum", "", None, "am 2. Februar", "2027-02-02"),
+        ("Date", "", None, "1er avril", "2027-04-01"),
+        ("Data", "", None, "1 de julho", "2027-07-01"),
+        // It has been.
+        ("Date of Purchase", "", None, "12 September", "2026-09-12"),
+        ("Kaufdatum", "", None, "am 2. Februar", "2026-02-02"),
+        (
+            "Date",
+            "When did you lose it?",
+            None,
+            "last Friday",
+            "2026-12-25",
+        ),
+        // A field for text says how.
+        ("Date", "DD/MM/YYYY", None, "15 September", "15/09/2027"),
+        ("Date (MM/DD/YYYY)", "", None, "15 September", "09/15/2027"),
+        ("Datum", "TT.MM.JJJJ", None, "am 2. Februar", "02.02.2027"),
+        ("Date", "MM/DD/YYYY", None, "3/12", "03/12/2027"),
+        ("Born on", "DD/MM/YYYY", None, "4/5/1988", "04/05/1988"),
+        ("Date of birth", "", us, "4/5/1988", "1988-04-05"),
+        ("Date of birth", "", uk, "4 May 1988", "1988-05-04"),
+    ] {
+        let got = of(name, hint, order, said);
+        assert_eq!(got.as_deref(), Some(want), "{name}, {hint}: {said}");
+    }
+    for (name, said) in [
+        ("Date of birth", "4 May"),
+        ("Fecha de nacimiento", "4 de mayo"),
+        // Nobody knows which is the month.
+        ("Date", "3/12"),
+        ("Date", "2 people"),
+    ] {
+        assert_eq!(of(name, "", None, said), None, "{name}: {said}");
+    }
+    // Where a page says it, and of what.
+    let form = page(
+        r#"
+        web_area "Book"
+          static_text "Arrival"
+          text_field "Arrival" = ""
+            static_text "TT.MM.JJJJ"
+          static_text "Departure"
+          static_text "Format: DD/MM/YYYY"
+          text_field "Departure" = ""
+          static_text "First call"
+          static_text "DD/MM/YYYY HH:MM"
+          text_field "First call" = ""
+          date_field "Visit"
+            text_field "Month Visit" = "0"
+            text_field "Day Visit" = "0"
+            text_field "Year Visit" = "0"
+          button "Book"
+        "#,
+    );
+    let all = read(&form, 0);
+    let shape = |f: &Field| f.shape.map(|s: Notation| s.digits(2027, 2, 1));
+    let got: Vec<_> = all
+        .iter()
+        .map(|f| (&*f.name, f.takes.clone(), shape(f), f.order))
+        .collect();
+    let want = [
+        ("Arrival", Takes::Day, Some("01.02.2027".into()), None),
+        ("Departure", Takes::Day, Some("01/02/2027".into()), None),
+        // A day alone would not do there.
+        ("First call", Takes::Text, None, uk),
+        ("Visit", Takes::Day, None, us),
+    ];
+    assert_eq!(got, want);
+}
+
+/// What only marks a field is no part of its name.
+#[test]
+fn a_form_says_what_it_needs_in_many_words() {
+    for (label, name, must, optional) in [
+        ("Phone *", "Phone", true, false),
+        ("* Phone", "Phone", true, false),
+        ("Phone (required)", "Phone", true, false),
+        ("Phone - required", "Phone", true, false),
+        ("Phone [Required]:", "Phone", true, false),
+        ("Telefon (Pflichtfeld)", "Telefon", true, false),
+        ("Téléphone (obligatoire)", "Téléphone", true, false),
+        ("Telefone (obrigatório)", "Telefone", true, false),
+        ("Telefoon (verplicht)", "Telefoon", true, false),
+        ("Phone (optional)", "Phone", false, true),
+        ("Telefon (freiwillig)", "Telefon", false, true),
+        ("Telefone (opcional)", "Telefone", false, true),
+        // That is what they are about.
+        ("Service required", "Service required", false, false),
+        ("Phone (home)", "Phone (home)", false, false),
+        ("Notes, if any", "Notes, if any", false, false),
+    ] {
+        let f = Field::new(0, label, Takes::Text);
+        assert_eq!((&*f.name, f.must, f.optional), (name, must, optional));
+    }
+    let mut f = Field::new(0, "Phone", Takes::Text);
+    f.say("This field is required");
+    assert_eq!((&*f.hint, f.must), ("", true));
+    f.say("With the area code. Required for texts.");
+    assert_eq!(f.hint, "With the area code. Required for texts.");
+}
+
 /// Each thing of a list has to be in the text, the list need not be.
 #[test]
 fn a_list_is_made_of_what_the_text_has() {

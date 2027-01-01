@@ -36,13 +36,15 @@ mod told;
 
 use ending::End;
 use onward::{Came, Onward};
-use pressed::Pressed;
+use pressed::{Pressed, refuses};
 
 const WHAT_GOES_IN: &str = "What goes in this form? Tell me after a colon, or say where it is, as in: \
                             fill in this form from my CV.";
 
 /// How much the user is shown of a line that gave orders, in characters.
 const SHOWN_OF_AN_ORDER: usize = 120;
+/// And how many lines of what a page says is wrong.
+const SHOWN_OF_A_PAGE: usize = 3;
 
 /// Fewer fields are no form: a page to sign in, or one to search.
 const FIELDS: usize = 3;
@@ -496,6 +498,14 @@ pub enum Next {
     Wait,
 }
 
+/// What a page says that did not take the form, or may not have.
+#[derive(Clone, Debug, Default)]
+struct Says {
+    lines: Vec<String>,
+    /// It says what is wrong.
+    refuses: bool,
+}
+
 /// A question to the model.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Question {
@@ -536,6 +546,12 @@ pub struct Filling {
     unpressed: Option<String>,
     /// It took that, and nothing shows that anything came of it.
     unseen: bool,
+    /// Something does, but the form is still there.
+    says: Option<Says>,
+    /// The fields that the form needs and that were empty when they were last in
+    /// view: the keys. And the names of those that nobody said anything of.
+    needs: Vec<String>,
+    lacks: Vec<String>,
     /// Lists that the model was asked about with their entries: the keys.
     offered: Vec<String>,
     /// The boxes that it was asked about, each time: the key of the question,
@@ -611,6 +627,9 @@ impl Filling {
             ended: None,
             unpressed: None,
             unseen: false,
+            says: None,
+            needs: Vec::new(),
+            lacks: Vec::new(),
             offered: Vec::new(),
             boxes: Vec::new(),
             refused: Vec::new(),
@@ -649,7 +668,9 @@ impl Filling {
             return true;
         }
         match self.ended.as_ref().zip(view.screen.as_deref()) {
-            Some((pressed, now)) if !did_not_press(&view.did) => !pressed.shows_in(now),
+            Some((pressed, now)) if !did_not_press(&view.did) => {
+                !pressed.shows_in(now) || !pressed.is_said_in(&now.elements)
+            }
             _ => {
                 self.next(view, false);
                 self.ended.is_some()
@@ -998,17 +1019,24 @@ impl Filling {
         }
         if let Some(mut pressed) = self.ended.take() {
             self.unseen = !missed && !pressed.shows_in(screen) && !pressed.is_told(view);
+            let fields = self.form(screen);
+            self.says = None;
             if missed {
                 self.unpressed = Some(pressed.button.clone());
             } else {
-                self.find_emptied(&self.form(screen), true);
+                self.find_emptied(&fields, true);
+                let is_said = self.unseen || pressed.is_said(view);
+                self.says = (!is_said)
+                    .then(|| self.still_there(&pressed, screen, &fields))
+                    .flatten();
             }
-            let fields = self.form(screen);
             let goes_on = missed || self.is_to_write(&fields);
             let goes_on = goes_on || self.asks_for_another(elements, &fields);
             if !goes_on || self.ends.len() >= PRESSES {
-                // Where it points at a field, that is what came of it.
-                let waits = self.unseen && !self.refuses;
+                // Where it points at a field or says what is wrong, that is what
+                // came of it.
+                let may_come = self.says.as_ref().is_some_and(|s| !s.refuses);
+                let waits = (self.unseen || may_come) && !self.refuses;
                 let wait = waits.then(|| pressed.wait(&view.did)).flatten();
                 self.ended = (!missed).then_some(pressed);
                 return Some(wait.map_or_else(|| self.done(view), |w| Next::Say(json(&w))));
@@ -1028,6 +1056,11 @@ impl Filling {
             return Some(self.open_the_text(elements));
         }
         for f in &fields {
+            let id = key(f);
+            self.needs.retain(|k| *k != id);
+            if f.must && f.is_empty() {
+                self.needs.push(id);
+            }
             if self.about(&key(f)).is_none() {
                 let set = f.holds.is_some() && f.takes != Takes::Entry;
                 match () {
@@ -1149,6 +1182,10 @@ impl Filling {
                 // Else it says at which field the page points.
                 if !self.refuses {
                     self.held = Some(onward.button().to_string());
+                    let lines = onward.news(elements).into_iter();
+                    let lines: Vec<String> = lines.filter(|t| refuses(t)).collect();
+                    let refuses = !lines.is_empty();
+                    self.says = refuses.then_some(Says { lines, refuses });
                 }
                 Some(self.done(view))
             }
@@ -1164,6 +1201,7 @@ impl Filling {
                 *key = format!("{step}\n{key}");
             }
         }
+        self.needs.clear();
         self.offered.clear();
         self.boxes.clear();
         self.refused.clear();
@@ -1206,6 +1244,56 @@ impl Filling {
             self.learn(f, Known::Again);
         }
         !self.refuses
+    }
+
+    /// What the page says, if the form is still there with what was written in
+    /// it. An empty one is a form that starts anew.
+    fn still_there(
+        &mut self,
+        pressed: &Pressed,
+        screen: &Snapshot,
+        fields: &[Field],
+    ) -> Option<Says> {
+        let elements = &screen.elements;
+        let news = pressed.news(elements);
+        let lines: Vec<String> = news.iter().filter(|t| refuses(t)).cloned().collect();
+        let (mut holds, mut is_emptied, mut is_known) = (false, false, false);
+        for f in fields {
+            let known = self.about(&key(f));
+            let is_set = matches!(known, Some(Known::Set));
+            is_known |= known.is_some();
+            // A list always shows something.
+            if f.takes != Takes::Entry && (is_set || known == Some(&mut Known::Full)) {
+                holds |= !f.is_empty();
+                is_emptied |= is_set && f.is_empty() && f.at.len() == 1;
+            }
+        }
+        // The browser may have gone to the top of the page, where it says so.
+        let is_here = is_known || fields.is_empty() && pressed.is_the_same_page(screen);
+        if is_here && !lines.is_empty() {
+            return Some(Says {
+                lines,
+                refuses: true,
+            });
+        }
+        // What was saved stays as it is.
+        let stays = holds && !is_emptied && !ending::saves(&pressed.button);
+        let stays = stays && pressed.is_still_there(elements);
+        stays.then(|| Says {
+            lines: news.into_iter().take(1).collect(),
+            refuses: false,
+        })
+    }
+
+    /// The question for what the form needs and nobody said. Without that, the
+    /// page would not take it.
+    fn asks_for_what_it_needs(&mut self, view: &TaskView) -> Option<Next> {
+        let lacks = self
+            .known
+            .iter()
+            .filter(|(_, key, known)| self.needs.contains(key) && matches!(known, Known::Unsaid));
+        self.lacks = lacks.map(|(name, ..)| name.clone()).collect();
+        (!self.lacks.is_empty()).then(|| self.done(view))
     }
 
     /// A field that shows nothing, while others show what was written in them,
@@ -1294,6 +1382,12 @@ impl Filling {
             return Next::Say(json(&scroll(elements, true)));
         }
         if let Some(question) = self.says_nothing() {
+            return question;
+        }
+        let presses = self.wish.end.find(elements, fields).is_some()
+            || self.other_end(elements, fields).is_some()
+            || self.leads_on(elements, fields).is_some();
+        if let Some(question) = presses.then(|| self.asks_for_what_it_needs(view)).flatten() {
             return question;
         }
         let end = &self.wish.end;
@@ -1390,64 +1484,100 @@ impl Filling {
         self.wish.end.only_saves() && (has_saved(&view.did) || saves())
     }
 
+    /// What came of it. "Done" is said only where that was asked for, and shows.
+    fn outcome(&self, view: &TaskView, set: usize) -> String {
+        let s = if set == 1 { "" } else { "s" };
+        let filled = format!("I filled in {set} field{s}");
+        if !self.lacks.is_empty() {
+            let lacks = self.lacks.join(", ");
+            return format!("Question: {filled}. The form also needs: {lacks}. What goes there?");
+        }
+        let says = self.says.as_ref();
+        let quoted = says.map_or(String::new(), |says| {
+            let lines = says.lines.iter().take(SHOWN_OF_A_PAGE);
+            let lines = lines.map(|l| super::cut(l.trim_end_matches('.'), SHOWN_OF_AN_ORDER));
+            lines
+                .map(|l| format!("\"{l}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        });
+        let is_refused = says.is_some_and(|says| says.refuses);
+        let asks = match is_refused {
+            true => format!("It says: {quoted}. What should I change?"),
+            false => "Please look at it.".into(),
+        };
+        if let Some(button) = &self.held {
+            return format!(
+                "Question: {filled}, but the form does not go on after {button:?}. {asks}"
+            );
+        }
+        if let Some(button) = &self.unpressed {
+            return format!(
+                "Question: {filled}, but could not press {button:?}. Please press it yourself."
+            );
+        }
+        let pressed = self.ended.as_ref().map(|p| &*p.button);
+        if let Some(button) = pressed.filter(|_| is_refused) {
+            return format!(
+                "Question: {filled} and pressed {button:?}, but the page does not take it. {asks}"
+            );
+        }
+        if let Some((_, name)) = self.refused.last().filter(|_| self.refuses) {
+            return format!(
+                "Question: {filled}, but the page does not take it: it points at {name:?}. Please \
+                 look at that field."
+            );
+        }
+        // No question: whatever is answered begins the task anew, and sends the
+        // form once more.
+        if let Some(button) = pressed.filter(|_| self.unseen || says.is_some()) {
+            let was = match ending::saves(button) {
+                true => "saved",
+                false => "sent",
+            };
+            let but = match () {
+                () if self.unseen => "nothing on the screen shows that".into(),
+                () if quoted.is_empty() => "the form is still there, and nothing shows that".into(),
+                () => format!(
+                    "the form is still there, and the page says: {quoted}. Nothing shows that"
+                ),
+            };
+            return format!(
+                "Unconfirmed: {filled} and pressed {button:?}, but {but} it was {was}. Please check."
+            );
+        }
+        let by_keys = self.is_saved_with_keys(view);
+        if !self.wish.end.buttons.is_empty() && self.ends.is_empty() && !by_keys {
+            return format!(
+                "Unconfirmed: {filled}, but did not find the button to press in the end. Please \
+                 press it yourself."
+            );
+        }
+        match self.ends.last() {
+            Some(button) => format!("Done: Filled in {set} field{s} and pressed {button:?}."),
+            None if by_keys => format!("Done: Filled in {set} field{s}."),
+            // The request may say to in words that are not understood.
+            None => {
+                format!("Done: Filled in {set} field{s}. Nothing was pressed to save or send it.")
+            }
+        }
+    }
+
     /// What was done, and what was not.
     fn done(&self, view: &TaskView) -> Next {
         let of = |is: fn(&Known) -> bool| -> Vec<&str> {
             let all = self.known.iter().filter(|(_, _, k)| is(k));
             all.map(|(name, _, _)| &**name).collect()
         };
-        let set = of(|k| *k == Known::Set).len();
-        let s = if set == 1 { "" } else { "s" };
-        let unseen = self.ended.as_ref().filter(|_| self.unseen);
-        let end = &self.wish.end;
-        let by_keys = self.is_saved_with_keys(view);
-        let not_found = !end.buttons.is_empty() && self.ends.is_empty() && !by_keys;
-        // "Done" would not be what was asked for.
-        let mut said = match (&self.unpressed, self.refused.last(), unseen) {
-            (Some(button), ..) => format!(
-                "Question: I filled in {set} field{s}, but could not press {button:?}. Please \
-                 press it yourself."
-            ),
-            (None, Some((_, name)), _) if self.refuses => format!(
-                "Question: I filled in {set} field{s}, but the page does not take it: it points \
-                 at {name:?}. Please look at that field."
-            ),
-            // No question: whatever is answered begins the task anew, and
-            // sends the form once more.
-            (None, _, Some(Pressed { button, .. })) => format!(
-                "Unconfirmed: I filled in {set} field{s} and pressed {button:?}, but nothing on \
-                 the screen shows that it was {}. Please check.",
-                if ending::saves(button) {
-                    "saved"
-                } else {
-                    "sent"
-                }
-            ),
-            _ if not_found => format!(
-                "Unconfirmed: I filled in {set} field{s}, but did not find the button to press in \
-                 the end. Please press it yourself."
-            ),
-            _ => match self.ends.last() {
-                Some(button) => format!("Done: Filled in {set} field{s} and pressed {button:?}."),
-                None if by_keys => format!("Done: Filled in {set} field{s}."),
-                // The request may say to in words that are not understood.
-                None => format!(
-                    "Done: Filled in {set} field{s}. Nothing was pressed to save or send it."
-                ),
-            },
-        };
-        if let Some(button) = &self.held {
-            said = format!(
-                "Question: I filled in {set} field{s}, but the form does not go on after \
-                 {button:?}. Please look at it."
-            );
-        }
+        let mut said = self.outcome(view, of(|k| *k == Known::Set).len());
+        let mut unsaid = of(|k| *k == Known::Unsaid);
+        unsaid.retain(|name| !self.lacks.iter().any(|l| l == name));
         for (why, names) in [
             (
                 "Worked out by the model, so please check",
                 self.guessed.iter().map(String::as_str).collect(),
             ),
-            ("The text does not say", of(|k| *k == Known::Unsaid)),
+            ("The text does not say", unsaid),
             ("Left for you", of(|k| *k == Known::Yours)),
             (
                 "Did not work",

@@ -19,6 +19,8 @@ fn asks(name: &str, hint: &str) -> Field {
         optional: false,
         takes: Takes::Number,
         holds: None,
+        shape: None,
+        order: None,
     }
 }
 

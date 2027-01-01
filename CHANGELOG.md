@@ -56,6 +56,16 @@ All notable changes to `deskmage` are documented in this file.
   the terms" no longer sound like "not yet".
 - **An empty form is not sent.** If a text said nothing about any field of a form, and you had
   asked to send it, "Submit" was pressed all the same. Now Deskmage asks what goes in the form.
+- **A form that the page does not take is no longer called done.** After "Send", a page can say
+  "Please enter your phone number" and keep the form. "Fill in this form: …" counted that as an
+  answer and said "Done". Now it asks what to change, with what the page says. Where the form is
+  still there and the page says nothing that is understood, it says so and asks you to check.
+- **What a form needs is asked for before it is sent.** If a field is marked with "*", "required" or
+  the like in eight languages, and your text says nothing about it, Deskmage asks for that instead
+  of pressing "Send".
+- **Days in other languages, and the way the form has them.** "12 de noviembre", "am 2. Februar",
+  "mañana" and "next Friday" go into a date field. "3/12" is read in the order of that field, the
+  day of a purchase is one that has been, and a text field that asks for DD/MM/YYYY gets just that.
 - **Scrolling in Chrome on Linux skips nothing.** One click of the wheel goes more than twice as
   far there as in other apps. In a small window "scroll down" went on by more than a screenful, and
   the model never saw what was in between. The same goes for other browsers and apps that are made

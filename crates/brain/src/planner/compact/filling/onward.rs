@@ -15,7 +15,7 @@ use super::super::{Did, TaskView, upward};
 use super::Field;
 use super::beside::is_theirs;
 use super::ending;
-use super::pressed::Pressed;
+use super::pressed::{Pressed, refuses};
 
 /// What leads to the next step, and to nothing else.
 const NEXT: [&str; 38] = [
@@ -301,6 +301,11 @@ impl Onward {
         &self.pressed.button
     }
 
+    /// What the page says since.
+    pub fn news(&self, elements: &[Element]) -> Vec<String> {
+        self.pressed.news(elements)
+    }
+
     /// Whether it was the end of the form after all: the page says that it took
     /// it, in `view`.
     pub fn has_ended_it(&self, view: &TaskView) -> bool {
@@ -329,7 +334,9 @@ impl Onward {
                 anew: is_later || left * 2 <= self.fields.len(),
             };
         }
-        match self.pressed.wait(did) {
+        // "Please enter your name."
+        let is_refused = self.news(elements).iter().any(|t| refuses(t));
+        match self.pressed.wait(did).filter(|_| !is_refused) {
             Some(wait) => Came::Wait(Box::new(wait)),
             None => Came::Nothing,
         }

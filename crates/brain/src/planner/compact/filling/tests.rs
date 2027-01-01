@@ -1846,6 +1846,161 @@ fn a_page_that_changes_took_the_form() {
     }
 }
 
+/// A page can also show something and not take the form. The user is asked with
+/// what the page says: that is not sent, so there is nothing to send twice.
+#[test]
+fn what_a_page_says_is_wrong_is_told() {
+    let form = page("Job form", FILLED);
+    let text = |says: &str| and(&form, 1, "static_text", says);
+    let asks = |says: &str| {
+        format!(
+            "Question: I filled in 3 fields and pressed \"Submit\", but the page does not take it. \
+             It says: {says}. What should I change?"
+        )
+    };
+    for says in [
+        "Please enter a postcode",
+        "Postcode is required",
+        "This field is required",
+        "There is a problem",
+        "Enter a valid phone number",
+        "Thank you, but we need your postcode",
+        "Bitte füllen Sie dieses Feld aus",
+        "Ce champ est obligatoire",
+        "Rellena este campo",
+        "Campo obrigatório",
+    ] {
+        let mut play = pressed("Submit", &form);
+        // It says so at once: nothing is waited for.
+        let want = [asks(&format!("\"{says}\""))];
+        assert_eq!(play.steps(&text(&format!("{says}.")), None), want);
+    }
+    // All that is wrong, without what is said twice.
+    let two = and(&text("Postcode is required"), 1, "group", "Choose a day");
+    let two = and(&two, form.elements.len() + 1, "static_text", "Choose a day");
+    let mut play = pressed("Submit", &form);
+    let want = [asks("\"Postcode is required\", \"Choose a day\"")];
+    assert_eq!(play.steps(&two, None), want);
+    // At the top of the page, far from the form.
+    let top = page("Job form", "        heading \"There is a problem\"");
+    let mut play = pressed("Submit", &form);
+    let want = [asks("\"There is a problem\"")];
+    assert_eq!(play.steps(&top, None), want);
+    // What was there before is no news, and another page may ask for more.
+    let legend = text("* required");
+    let mut play = pressed("Submit", &legend);
+    let thanks = and(&legend, 1, "static_text", "Thank you, Dana!");
+    let sent = "Done: Filled in 3 fields and pressed \"Submit\".";
+    assert_eq!(play.steps(&thanks, None), [sent]);
+    let next = page("Payment", "        static_text \"Enter your card\"");
+    let mut play = pressed("Submit", &form);
+    assert_eq!(play.steps(&next, None), [sent]);
+}
+
+/// Where the form is still there with all that was written in it, and the page
+/// says what nobody here understands, that is told as well.
+#[test]
+fn a_form_that_stays_is_not_called_sent() {
+    let form = page("Job form", FILLED);
+    let news = and(&form, 1, "static_text", "Hasta luego!");
+    let mut play = pressed("Submit", &form);
+    // More may come.
+    assert_eq!(play.steps_failing(&news, ran_out), ["wait"]);
+    let want = "Unconfirmed: I filled in 3 fields and pressed \"Submit\", but the form is still \
+                there, and the page says: \"Hasta luego!\". Nothing shows that it was sent. \
+                Please check.";
+    assert_eq!(play.steps(&news, None), [want]);
+    let sent = "Done: Filled in 3 fields and pressed \"Submit\".";
+    let empty = [" = \"Dana\"", " = \"555 0100\"", " = \"Portland\""];
+    let anew = empty
+        .iter()
+        .fold(FILLED.to_string(), |s, value| s.replace(value, ""));
+    let only_text = "        static_text \"Hasta luego!\"";
+    for (what, now) in [
+        ("it starts anew", page("Job form", &anew)),
+        ("it is gone", page("Job form", only_text)),
+        (
+            "it says so",
+            and(&news, 1, "static_text", "We'll be in touch."),
+        ),
+        (
+            "in another language",
+            and(&news, 1, "static_text", "Votre demande a été envoyée."),
+        ),
+    ] {
+        let mut play = pressed("Submit", &form);
+        assert_eq!(play.steps(&now, None), [sent], "{what}");
+    }
+    // To save leaves it as it is.
+    let mut play = pressed("Save draft", &form);
+    assert_eq!(play.steps(&news, None), [SAVED]);
+}
+
+/// What the form says it needs is asked for before the press: the page would
+/// not take it.
+#[test]
+fn what_a_form_needs_is_asked_for_before_it_is_sent() {
+    let form = |phone: &str, room: &str| {
+        let lines = format!(
+            "        text_field \"Name *\" = \"Dana\"\n        \
+             text_field \"{phone}\"\n        \
+             pop_up_button \"Room *\" = \"{room}\"\n        \
+             text_field \"Notes\"\n        \
+             button \"Send request\""
+        );
+        page("Book a room", &lines)
+    };
+    let comes = |request: &str, phone: &str, room: &str| {
+        let mut play = Play::new(request);
+        let shown = form(phone, room);
+        play.question(&shown);
+        play.answer("1: -\n2: -\n3: -\n", |_| None);
+        // It had the name already.
+        play.at_the_bottom(&shown)
+    };
+    let send = "fill in this form and send it: Dana, two guests";
+    let fill = "fill in this form: Dana, two guests";
+    let pressed = "press Send request";
+    let asks = |needs: &str, rest: &str| {
+        format!(
+            "Question: I filled in 0 fields. The form also needs: {needs}. What goes there? The \
+             text does not say: {rest}."
+        )
+    };
+    for (request, phone, room, want) in [
+        (
+            send,
+            "Phone *",
+            "Choose a room",
+            asks("Phone, Room", "Notes"),
+        ),
+        // It shows an entry already.
+        (send, "Phone *", "Any", asks("Phone", "Room, Notes")),
+        (
+            send,
+            "Phone (required)",
+            "Any",
+            asks("Phone", "Room, Notes"),
+        ),
+        (
+            send,
+            "Teléfono (obligatorio)",
+            "Any",
+            asks("Teléfono", "Room, Notes"),
+        ),
+        (send, "Phone", "Any", pressed.into()),
+        (send, "Phone (optional)", "Any", pressed.into()),
+    ] {
+        assert_eq!(comes(request, phone, room), want, "{phone} {room}");
+    }
+    // Nothing is to be pressed, so nothing is in the way.
+    let left = comes(fill, "Phone *", "Any");
+    assert!(
+        left.starts_with("Done: Filled in 0 fields. Nothing was pressed"),
+        "{left}"
+    );
+}
+
 /// Some pages tell of changes all the time, and none can be seen.
 #[test]
 fn a_page_that_never_rests_is_not_waited_for_without_end() {

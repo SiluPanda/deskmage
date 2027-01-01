@@ -4,6 +4,8 @@
 //! Friday has, or that a "March 14" said in December is one of next year.
 //! It takes no model to count days.
 
+mod languages;
+
 use std::fmt;
 
 /// How many days of one request are told at most.
@@ -130,8 +132,11 @@ pub(crate) fn written(text: &str) -> Vec<(u32, u32, u32)> {
     let mut i = 0;
     while i < words.len() {
         let year = |w: Option<&&str>| w.and_then(|w| w.parse().ok()).filter(|y| *y > 1900);
-        let named = month_and_day(&words[i..]).and_then(|(n, month, day)| {
-            let at = i + n + usize::from(words.get(i + n) == Some(&"of"));
+        let before = i.checked_sub(1).map_or("", |i| words[i]);
+        let named = month_and_day(&words[i..], languages::leads(before)).and_then(|d| {
+            let (n, month, day) = d;
+            let of = |w: &&str| matches!(*w, "of" | "de" | "del");
+            let at = i + n + usize::from(words.get(i + n).is_some_and(of));
             Some((at + 1 - i, (year(words.get(at))?, month as u32 + 1, day)))
         });
         let (n, date) = named.map_or((1, in_digits(words[i])), |(n, d)| (n, Some(d)));
@@ -192,7 +197,8 @@ pub fn dated(request: &str, today: &str) -> Option<String> {
 fn all(request: &str, today: Day) -> Vec<Named> {
     let words: Vec<String> = request.split_whitespace().map(plain).collect();
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    if words.iter().any(|w| PAST.contains(w)) {
+    let tells = |w: &&&str| PAST.contains(w) || languages::PAST.contains(w);
+    if words.iter().find(tells).is_some() {
         return Vec::new();
     }
     let mut found: Vec<Named> = Vec::new();
@@ -252,10 +258,15 @@ fn day_at(words: &[&str], i: usize, today: Day) -> Option<Named> {
         return Some(found(4, day));
     }
 
+    if let Some((n, days @ 1..)) = languages::near(w, before) {
+        return Some(found(n, today.after(days.unsigned_abs() as usize)));
+    }
+
     let the = usize::from(word(0) == "the");
-    if let Some((n, month, day)) = month_and_day(&w[the..]) {
+    if let Some((n, month, day)) = month_and_day(&w[the..], languages::leads(before)) {
         let n = the + n;
-        if word(n).parse().is_ok_and(|year: u32| year > 1900) {
+        let of = usize::from(matches!(word(n), "de" | "del"));
+        if word(n + of).parse().is_ok_and(|year: u32| year > 1900) {
             return None;
         }
         let day = today.first(|d| (d.month, d.day) == (month, day))?;
@@ -267,6 +278,16 @@ fn day_at(words: &[&str], i: usize, today: Day) -> Option<Named> {
         && (w.len() == 2 || AFTER.contains(&word(2)))
     {
         return Some(found(2, today.first(|d| d.day == day)?));
+    }
+
+    if let Some(d) = languages::weekday(w, before) {
+        let rest = w.get(d.words..).unwrap_or_default();
+        let rest = &rest[usize::from(rest.first() == Some(&"den"))..];
+        let is_one = i == 0 || d.words > 1 || languages::leads(before);
+        let dated = month_and_day(rest, true).is_some();
+        let other = d.gone || dated || !is_one || !languages::is_coming(before);
+        let coming = today.after(1).first(|day| day.weekday == d.weekday)?;
+        return (!other).then(|| found(d.words, coming));
     }
 
     let (lead, next) = match w {
@@ -281,9 +302,10 @@ fn day_at(words: &[&str], i: usize, today: Day) -> Option<Named> {
     // "Friday, January 8" and "Friday the 1st" say it themselves.
     let dated = match rest {
         ["the", date @ ..] => {
-            month_and_day(date).is_some() || date.first().is_some_and(|d| ordinal(d).is_some())
+            let is_one = |d: &&str| ordinal(d).is_some();
+            month_and_day(date, false).is_some() || date.first().is_some_and(is_one)
         }
-        date => month_and_day(date).is_some(),
+        date => month_and_day(date, false).is_some(),
     };
     if dated || rest.first() == Some(&"last") || lead == 0 && OTHERS.contains(&before) {
         return None;
@@ -303,6 +325,97 @@ fn day_at(words: &[&str], i: usize, today: Day) -> Option<Named> {
         surely: next || i == 0 || BEFORE.contains(&before),
         ..found(n, day)
     })
+}
+
+/// The day that `said` names, in whatever language and without a year: "3rd of
+/// May", "mañana", "nächsten Freitag", "28/06". `order`: which number is first
+/// where it is asked for, as "3/12" can be a day of March or of December.
+/// `past`: it has been, as the day of a purchase has.
+pub(crate) fn one(said: &str, today: Day, order: Option<Order>, past: bool) -> Option<Day> {
+    let words: Vec<String> = said.split_whitespace().map(plain).collect();
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let words: Vec<&str> = words.into_iter().filter(|w| !w.is_empty()).collect();
+    let on = |is: &dyn Fn(&Day) -> bool| match past {
+        true => today.last(is),
+        false => today.first(is),
+    };
+    let places =
+        || (0..words.len()).map(|i| (&words[i..], i.checked_sub(1).map_or("", |b| words[b])));
+    let dated = places().find_map(|(w, _)| {
+        let (_, month, day) = month_and_day(w, true)?;
+        on(&|d| (d.month, d.day) == (month, day))
+    });
+    let in_digits = || {
+        words.iter().find_map(|w| {
+            let (a, b) = w.split_once(['/', '.', '-'])?;
+            let (a, b): (u32, u32) = (a.parse().ok()?, b.parse().ok()?);
+            let day_first = match order {
+                _ if a == b || a > 12 => true,
+                _ if b > 12 => false,
+                order => order? == Order::DayMonthYear,
+            };
+            let (day, month) = if day_first { (a, b) } else { (b, a) };
+            on(&|d| (d.month + 1, d.day) == (month as usize, day))
+        })
+    };
+    let near = || {
+        places().find_map(|(w, before)| {
+            let (_, days) = languages::near(w, before)?;
+            let far = days.unsigned_abs() as usize;
+            Some(if days < 0 {
+                today.before(far)
+            } else {
+                today.after(far)
+            })
+        })
+    };
+    let weekday = || {
+        places().find_map(|(w, before)| {
+            let abroad = languages::weekday(w, before);
+            let gone = abroad.as_ref().is_some_and(|d| d.gone) || before == "last";
+            let weekday = abroad.map(|d| d.weekday).or_else(|| weekday_of(w[0]))?;
+            let is = |d: &Day| d.weekday == weekday;
+            match gone || past {
+                true => today.before(1).last(is),
+                false => today.after(1).first(is),
+            }
+        })
+    };
+    let of_the_month = || {
+        let day = words.iter().find_map(|w| ordinal(w))?;
+        on(&|d| d.day == day)
+    };
+    // "Next Friday" is not always the coming one.
+    let coming = || all(said, today).first().filter(|_| !past).map(|d| d.day);
+    dated
+        .or_else(in_digits)
+        .or_else(coming)
+        .or_else(near)
+        .or_else(weekday)
+        .or_else(of_the_month)
+}
+
+/// The year, the month and the day of "4/5/1988", which another date or the
+/// field has to explain: `order` is which number is first there.
+pub(crate) fn in_order(said: &str, order: Order) -> Option<(u32, u32, u32)> {
+    let words = said.split_whitespace();
+    let mut dates = words.filter_map(|w| {
+        let parts = w.trim_matches(|c: char| !c.is_ascii_digit());
+        let parts: Option<Vec<u32>> = parts
+            .split(['/', '.', '-'])
+            .map(|p| p.parse().ok())
+            .collect();
+        let (day, month, year) = match (order, &parts?[..]) {
+            (Order::MonthDayYear, [m, d, y]) => (*d, *m, *y),
+            (Order::DayMonthYear, [d, m, y]) => (*d, *m, *y),
+            (Order::YearMonthDay, [y, m, d]) => (*d, *m, *y),
+            _ => return None,
+        };
+        let real = (1900..=2100).contains(&year) && (1..=12).contains(&month);
+        let real = real && (1..=length(month as usize - 1, year)).contains(&day);
+        real.then_some((year, month, day))
+    });
+    dates.next()
 }
 
 /// A word in small letters, without what stands around it: `Friday's,` is
@@ -347,18 +460,19 @@ pub(crate) fn month_of(word: &str) -> Option<usize> {
     MONTHS.iter().position(|m| begins(m))
 }
 
-/// "January 5", "5 January" or "5th of January" at the start of `w`: how
-/// many words that are, the month and the day.
-fn month_and_day(w: &[&str]) -> Option<(usize, usize, u32)> {
+/// "January 5", "5 January", "5th of January" or "5 de enero" at the start of
+/// `w`: how many words that are, the month and the day. `is_a_day`: "5 Mei" is
+/// the 5th of May there, and not five for somebody who is called Mei.
+fn month_and_day(w: &[&str], is_a_day: bool) -> Option<(usize, usize, u32)> {
     let day = |w: &str| {
-        ordinal(w)
-            .or(w.parse().ok())
-            .filter(|d| (1..=31).contains(d))
+        let day = ordinal(w).or_else(|| languages::ordinal(w));
+        day.or(w.parse().ok()).filter(|d| (1..=31).contains(d))
     };
+    let of = |m: &str| month_of(m).or_else(|| languages::month_of(m, is_a_day));
     let (n, month, day) = match w {
         [m, d, ..] if month_of(m).is_some() => (2, month_of(m), day(d)),
-        [d, "of", m, ..] => (3, month_of(m), day(d)),
-        [d, m, ..] => (2, month_of(m), day(d)),
+        [d, "of" | "de" | "di" | "do", m, ..] => (3, of(m), day(d)),
+        [d, m, ..] => (2, of(m), day(d)),
         _ => return None,
     };
     Some((n, month?, day?))
@@ -455,6 +569,35 @@ impl Day {
         }
     }
 
+    fn previous(self) -> Day {
+        let weekday = (self.weekday + 6) % 7;
+        if self.day > 1 {
+            return Day {
+                day: self.day - 1,
+                weekday,
+                ..self
+            };
+        }
+        let month = (self.month + 11) % 12;
+        let year = self.year - u32::from(month == 11);
+        Day {
+            year,
+            month,
+            day: length(month, year),
+            weekday,
+        }
+    }
+
+    fn before(self, days: usize) -> Day {
+        (0..days).fold(self, |d, _| d.previous())
+    }
+
+    /// The last day up to this one for which `is` holds.
+    fn last(self, is: impl Fn(&Day) -> bool) -> Option<Day> {
+        let days = std::iter::successors(Some(self), |d| (d.year > 1).then(|| d.previous()));
+        days.take(REACH).find(is)
+    }
+
     fn after(self, days: usize) -> Day {
         (0..days).fold(self, |d, _| d.next())
     }
@@ -486,8 +629,8 @@ impl Day {
 
 /// How a field writes a date.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Notation {
-    order: Order,
+pub(crate) struct Notation {
+    pub order: Order,
     between: char,
     /// "2026", not "26".
     long_year: bool,
@@ -495,8 +638,9 @@ struct Notation {
     padded: bool,
 }
 
+/// Which number of a date is the first, and which the next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Order {
+pub(crate) enum Order {
     MonthDayYear,
     DayMonthYear,
     YearMonthDay,
@@ -531,17 +675,54 @@ impl Notation {
         fitting.all(|n| n.order == first.order).then_some(first)
     }
 
+    /// The one that a form asks for, as in "DD/MM/YYYY", "TT.MM.JJJJ" and
+    /// "JJ/MM/AAAA". The month is an M in all of these, and the year has four
+    /// letters or is at the end.
+    pub fn asked(said: &str) -> Option<Notation> {
+        let said = [" / ", " . ", " - "]
+            .iter()
+            .fold(said.to_lowercase(), |s, b| s.replace(b, b.trim()));
+        let mut words = said.split(|c: char| !c.is_alphabetic() && !"/.-".contains(c));
+        words.find_map(|w| {
+            let between = w.chars().find(|c| !c.is_alphabetic())?;
+            let parts = w.trim_matches(between).split(between);
+            let letters = parts.map(|p| {
+                let first = p.chars().next()?;
+                let alike = p.chars().all(|c| c == first) && p.len() <= 4;
+                alike.then_some((first, p.len()))
+            });
+            let letters: Vec<(char, usize)> = letters.collect::<Option<_>>()?;
+            let (order, day, year) = match letters[..] {
+                [(_, year @ 4), ('m', _), (_, day)] => (Order::YearMonthDay, day, year),
+                [('m', _), (_, day), (_, year)] => (Order::MonthDayYear, day, year),
+                [(_, day), ('m', _), (_, year)] => (Order::DayMonthYear, day, year),
+                _ => return None,
+            };
+            Some(Notation {
+                order,
+                between,
+                long_year: year == 4,
+                padded: day == 2,
+            })
+        })
+    }
+
     fn write(self, day: Day) -> String {
+        // The first month is 0.
+        self.digits(day.year, day.month as u32 + 1, day.day)
+    }
+
+    /// A date as this writes it.
+    pub fn digits(self, year: u32, month: u32, day: u32) -> String {
         let two = |n: u32| match self.padded {
             true => format!("{n:02}"),
             false => n.to_string(),
         };
         let year = match self.long_year {
-            true => day.year.to_string(),
-            false => format!("{:02}", day.year % 100),
+            true => year.to_string(),
+            false => format!("{:02}", year % 100),
         };
-        // The first month is 0.
-        let (month, date) = (two(day.month as u32 + 1), two(day.day));
+        let (month, date) = (two(month), two(day));
         let parts = match self.order {
             Order::MonthDayYear => [month, date, year],
             Order::DayMonthYear => [date, month, year],
@@ -568,6 +749,148 @@ mod tests {
     use super::*;
 
     const TODAY: &str = "Saturday, December 26, 2026";
+
+    /// The days of other languages, in a request.
+    #[test]
+    fn a_day_has_a_date_in_other_languages_too() {
+        for (request, told) in [
+            (
+                "fecha para el 12 de noviembre, urgente sí",
+                "12 de noviembre is Friday, November 12, 2027.",
+            ),
+            (
+                "Buche einen Slot am 2. Februar um 10 Uhr",
+                "2 Februar is Tuesday, February 2, 2027.",
+            ),
+            (
+                "un Studio le 1er avril à 14h",
+                "1er avril is Thursday, April 1, 2027.",
+            ),
+            (
+                "para o dia 1 de julho",
+                "1 de julho is Thursday, July 1, 2027.",
+            ),
+            (
+                "Prenota per il 29 dicembre",
+                "29 dicembre is Tuesday, December 29, 2026.",
+            ),
+            ("datę 17 lipca", "17 lipca is Saturday, July 17, 2027."),
+            ("op 4 mei met 2 personen", "4 mei is Tuesday, May 4, 2027."),
+            (
+                "Sie braucht es bis morgen.",
+                "Morgen is Sunday, December 27, 2026.",
+            ),
+            (
+                "resérvame mesa para mañana por la mañana",
+                "Mañana is Sunday, December 27, 2026.",
+            ),
+            (
+                "pour après-demain",
+                "Après-demain is Monday, December 28, 2026.",
+            ),
+            (
+                "¿podría ser el próximo viernes?",
+                "Viernes is Friday, January 1, 2027.",
+            ),
+            (
+                "una cita el lunes próximo",
+                "Lunes próximo is Monday, December 28, 2026.",
+            ),
+            (
+                "eine Massage am Freitag, den 8. Januar",
+                "8 Januar is Friday, January 8, 2027.",
+            ),
+            (
+                "rendez-vous vendredi prochain",
+                "Vendredi prochain is Friday, January 1, 2027.",
+            ),
+        ] {
+            assert_eq!(
+                named(request, TODAY, &[]).as_deref(),
+                Some(told),
+                "{request}"
+            );
+        }
+        for none in [
+            "Guten Morgen! Trag mich bitte ein",
+            "por la mañana, si puede ser",
+            "a table for 4 Mei Lin",
+            "a ticket for 2 Marco Rossi",
+            "jeden Freitag Yoga",
+            "el viernes pasado",
+            "Mesa para Ana Domingo",
+            "er war am 2. Februar da",
+            "el 12 de noviembre de 2027",
+            "hoy a las 10",
+        ] {
+            assert_eq!(named(none, TODAY, &[]), None, "{none}");
+        }
+    }
+
+    /// Where a form asks for a day, every way to say one is good.
+    #[test]
+    fn the_answer_of_a_form_is_a_day() {
+        use Order::{DayMonthYear, MonthDayYear};
+        let today = Day::read(TODAY).unwrap();
+        for (said, order, past, is) in [
+            ("3rd of May", None, false, "2027-5-3"),
+            ("the 12th", None, false, "2027-1-12"),
+            ("2 Mei", None, false, "2027-5-2"),
+            ("28/06", None, false, "2027-6-28"),
+            ("18.10.", None, false, "2027-10-18"),
+            ("2/15", None, false, "2027-2-15"),
+            ("3/12", Some(MonthDayYear), false, "2027-3-12"),
+            ("3/12", Some(DayMonthYear), false, "2027-12-3"),
+            ("3/12", None, false, ""),
+            ("3/12", Some(DayMonthYear), true, "2026-12-3"),
+            ("1/1", None, false, "2027-1-1"),
+            ("nächsten Freitag", None, false, "2027-1-1"),
+            ("next Friday", None, false, "2027-1-1"),
+            ("next Sunday", None, false, "2027-1-3"),
+            ("Friday", None, true, "2026-12-25"),
+            ("last Friday", None, false, "2026-12-25"),
+            ("el viernes pasado", None, false, "2026-12-25"),
+            ("tomorrow", None, false, "2026-12-27"),
+            ("hoy", None, false, "2026-12-26"),
+            ("heute", None, false, "2026-12-26"),
+            ("yesterday", None, false, "2026-12-25"),
+            ("gestern", None, true, "2026-12-25"),
+            ("12 September", None, true, "2026-9-12"),
+            ("2. Februar", None, true, "2026-2-2"),
+            ("12 September", None, false, "2027-9-12"),
+            ("in two weeks", None, false, "2027-1-9"),
+            ("half past seven", None, false, ""),
+            ("Anna Berg", None, false, ""),
+        ] {
+            let day = one(said, today, order, past);
+            let day = day.map(|d| format!("{}-{}-{}", d.year, d.month + 1, d.day));
+            assert_eq!(day.as_deref().unwrap_or_default(), is, "{said} {past}");
+        }
+    }
+
+    #[test]
+    fn a_form_says_how_it_wants_a_date() {
+        let day = Day::read(TODAY).unwrap();
+        for (said, is) in [
+            ("DD/MM/YYYY", "26/12/2026"),
+            ("Preferred date (MM/DD/YYYY)", "12/26/2026"),
+            ("TT.MM.JJJJ", "26.12.2026"),
+            ("Format : JJ/MM/AAAA", "26/12/2026"),
+            ("gg / mm / aaaa", "26/12/2026"),
+            ("dd-mm-jj", "26-12-26"),
+            ("YYYY-MM-DD", "2026-12-26"),
+            ("d/m/yyyy", "26/12/2026"),
+            ("and/or", ""),
+            ("www.mm.example", ""),
+            ("When? (optional)", ""),
+        ] {
+            let written = Notation::asked(said).map(|n| n.write(day));
+            assert_eq!(written.as_deref().unwrap_or_default(), is, "{said}");
+        }
+        let soon = Day::read("Sunday, January 3, 2027").unwrap();
+        let short = Notation::asked("D.M.YY").unwrap();
+        assert_eq!(short.write(soon), "3.1.27");
+    }
 
     #[test]
     fn a_day_in_a_request_has_a_date() {

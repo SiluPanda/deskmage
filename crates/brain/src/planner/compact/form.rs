@@ -17,7 +17,7 @@ use deskmage_core::snapshot::{Element, Role};
 use deskmage_core::texts::Texts;
 
 use super::{named, one_line};
-use crate::task::days;
+use crate::task::days::{self, Day, Notation, Order};
 
 /// The most of a name, a hint or a choice that anybody needs.
 const MAX_NAME: usize = 160;
@@ -62,6 +62,10 @@ pub struct Field {
     pub takes: Takes,
     /// What it holds. A list always shows an entry, chosen or not.
     pub holds: Option<String>,
+    /// How it wants a date to be written, if it is a field for text.
+    pub shape: Option<Notation>,
+    /// Which number of a date comes first in one that is made for dates.
+    pub order: Option<Order>,
 }
 
 impl Field {
@@ -84,12 +88,26 @@ impl Field {
             optional: is_optional(label),
             takes,
             holds: None,
+            shape: Notation::asked(label),
+            order: None,
         }
     }
 
     /// Adds to what is said about it.
     fn say(&mut self, more: &str) {
         self.optional |= is_optional(more);
+        self.shape = self.shape.or_else(|| Notation::asked(more));
+        // "Required", and nothing else.
+        let only_marks = || {
+            let said = label_key(more);
+            let of_no_use = ["this", "field", "is", "a"];
+            let mut words = said.split(' ').filter(|w| !of_no_use.contains(w));
+            words.next().is_some_and(says_needed) && words.next().is_none()
+        };
+        if self.takes != Takes::Tick && only_marks() {
+            self.must = true;
+            return;
+        }
         let known = label_key(&self.hint).contains(&label_key(more));
         if known || same(more, &self.name) {
             return;
@@ -117,6 +135,164 @@ impl Field {
         let words = format!(" {} ", label_key(&self.name));
         self.takes == Takes::Tick && PROMISES.iter().any(|p| words.contains(&format!(" {p} ")))
     }
+
+    /// Whether nothing is in it. A list then often shows what to do with it.
+    pub fn is_empty(&self) -> bool {
+        // As keys: without accents.
+        const CHOOSE: [&str; 30] = [
+            "choose",
+            "select",
+            "pick",
+            "please",
+            "bitte",
+            "auswahlen",
+            "wahlen",
+            "wahle",
+            "choisir",
+            "choisissez",
+            "selectionner",
+            "selectionnez",
+            "veuillez",
+            "elige",
+            "elija",
+            "escoge",
+            "selecciona",
+            "seleccione",
+            "seleccionar",
+            "escolha",
+            "selecione",
+            "selecionar",
+            "scegli",
+            "scegliere",
+            "seleziona",
+            "selezionare",
+            "kies",
+            "selecteer",
+            "wybierz",
+            "vælg",
+        ];
+        let held = self.holds.as_deref().map(label_key);
+        match self.takes {
+            Takes::Entry => held
+                .is_none_or(|h| h.is_empty() || h.split(' ').take(2).any(|w| CHOOSE.contains(&w))),
+            _ => held.is_none(),
+        }
+    }
+
+    /// Whether a time belongs in it, too.
+    fn asks_for_a_time(&self) -> bool {
+        let said = format!("{} {}", label_key(&self.name), label_key(&self.hint));
+        let mut words = said.split(' ');
+        words.any(|w| {
+            matches!(
+                w,
+                "hh" | "time" | "uhrzeit" | "heure" | "hora" | "ora" | "tijd"
+            )
+        })
+    }
+
+    /// Is the day it asks for one that has been?
+    fn is_past(&self) -> bool {
+        const BEEN: [&str; 49] = [
+            "purchase",
+            "purchased",
+            "bought",
+            "acquired",
+            "lost",
+            "missing",
+            "incident",
+            "accident",
+            "damage",
+            "happened",
+            "happen",
+            "occurred",
+            "occur",
+            "joined",
+            "shipped",
+            "graduated",
+            "graduation",
+            "was",
+            "did",
+            "kaufdatum",
+            "kauf",
+            "gekauft",
+            "verloren",
+            "verlust",
+            "vorfall",
+            "vorfalls",
+            "unfall",
+            "schaden",
+            "achat",
+            "perte",
+            "perdu",
+            "sinistre",
+            "compra",
+            "perdida",
+            "perdio",
+            "incidente",
+            "accidente",
+            "siniestro",
+            "acquisto",
+            "smarrimento",
+            "sinistro",
+            "perda",
+            "acidente",
+            "aankoop",
+            "aankoopdatum",
+            "gekocht",
+            "zakupu",
+            "zguby",
+            "wypadku",
+        ];
+        let said = format!("{} {}", label_key(&self.name), label_key(&self.hint));
+        said.split(' ').any(|w| BEEN.contains(&w))
+    }
+
+    /// Is it the day that somebody was born? Nobody says that without the year.
+    fn is_of_birth(&self) -> bool {
+        const BORN: [&str; 11] = [
+            "birth",
+            "born",
+            "geburt",
+            "naissance",
+            "nacimiento",
+            "nascimento",
+            "nascita",
+            "geboorte",
+            "urodzenia",
+            "fødsel",
+            "fodelse",
+        ];
+        let name = label_key(&self.name);
+        BORN.iter().any(|w| name.contains(w)) || name.split(' ').any(|w| w == "dob")
+    }
+}
+
+/// What a form says of a field that it needs.
+fn says_needed(word: &str) -> bool {
+    const WORDS: [&str; 20] = [
+        "required",
+        "mandatory",
+        "pflichtfeld",
+        "pflichtangabe",
+        "erforderlich",
+        "pflicht",
+        "obligatoire",
+        "requis",
+        "obligatorio",
+        "obligatoria",
+        "requerido",
+        "obbligatorio",
+        "obbligatoria",
+        "richiesto",
+        "obrigatorio",
+        "obrigatoria",
+        "verplicht",
+        "wymagane",
+        "obligatorisk",
+        "pakrævet",
+    ];
+    WORDS.contains(&word)
 }
 
 /// A label without what only marks it, and whether it says that the field is
@@ -129,16 +305,31 @@ fn tidy(label: &str) -> (String, bool) {
             .trim_end_matches([' ', ':', '*'])
             .trim_start_matches(['*', ' ']);
         must |= name.starts_with('*') || name[bare.len()..].contains('*');
-        let lower = bare.to_ascii_lowercase();
-        let marks = ["(required)", "(optional)", "- required", "- optional"];
-        let mark = marks.iter().find(|m| lower.ends_with(*m));
-        must |= mark.is_some_and(|m| m.contains("required"));
-        let bare = &bare[..bare.len() - mark.map_or(0, |m| m.len())];
+        let bare = match mark(bare) {
+            Some((before, needed)) => {
+                must |= needed;
+                before
+            }
+            None => bare,
+        };
         if bare == name {
             return (name, must);
         }
         name = bare.to_string();
     }
+}
+
+/// What is before the mark at the end of `label`, as in "Phone (required)" and
+/// "Telefon - Pflichtfeld", and whether that says that the field is needed.
+fn mark(label: &str) -> Option<(&str, bool)> {
+    let inside = label.strip_suffix([')', ']']);
+    let (before, word) = match inside {
+        Some(label) => label.rsplit_once(['(', '['])?,
+        None => label.rsplit_once([" - ", " – ", ", "].iter().find(|b| label.contains(**b))?)?,
+    };
+    let word = label_key(word);
+    let needed = says_needed(&word);
+    (needed || is_optional(&word) && !word.contains(' ')).then_some((before, needed))
 }
 
 /// Whether a form says here that something can stay empty.
@@ -298,6 +489,20 @@ impl Reader<'_> {
         })
     }
 
+    /// Which part of the date at `i` comes first.
+    fn order(&self, i: usize) -> Option<Order> {
+        let at = |word: &str| {
+            let mut parts = self.inside(i);
+            parts.position(|p| label_key(&self.elements[p].label).split(' ').next() == Some(word))
+        };
+        let (day, month, year) = (at("day")?, at("month")?, at("year"));
+        Some(match () {
+            () if year.is_some_and(|y| y < month) => Order::YearMonthDay,
+            () if month < day => Order::MonthDayYear,
+            () => Order::DayMonthYear,
+        })
+    }
+
     /// Whether some part of the date at `i` is set. An empty one is 0, or
     /// shows a letter for each digit.
     fn date_is_set(&self, i: usize) -> bool {
@@ -364,8 +569,10 @@ impl Reader<'_> {
         let mut f = Field::new(i, &e.label, takes);
         if f.takes == Takes::Text {
             // What it shows while nothing is in it.
-            let mut shown = self.inside(i).map(|t| &self.elements[t].label);
-            f.optional |= shown.any(|t| is_optional(t));
+            for t in self.inside(i).map(|t| &self.elements[t].label) {
+                f.optional |= is_optional(t);
+                f.shape = f.shape.or_else(|| Notation::asked(t));
+            }
         }
         let value = e.value.as_deref().map(str::trim).filter(|v| !v.is_empty());
         f.holds = match (&f.takes, value) {
@@ -386,6 +593,7 @@ impl Reader<'_> {
             if let Some(takes) = self.date(i) {
                 let mut f = Field::new(i, &e.label, takes);
                 f.holds = self.date_is_set(i).then(|| "a date".into());
+                f.order = self.order(i);
                 items.push(Item::Field(f));
                 i = after;
             } else if let Some(f) = self.question(i).or_else(|| self.field(i)) {
@@ -532,6 +740,14 @@ pub fn read(elements: &[Element], root: usize) -> Vec<Field> {
             f.takes = Takes::Number;
         }
         fields.push(f);
+    }
+    // "DD/MM/YYYY" can also be said below the field.
+    for f in &mut fields {
+        if f.takes == Takes::Text && f.shape.is_some() && !f.asks_for_a_time() {
+            f.takes = Takes::Day;
+        } else if let Some(shape) = f.shape.take() {
+            f.order = f.order.or(Some(shape.order));
+        }
     }
     fields
 }
@@ -738,16 +954,19 @@ pub fn wanted(field: &Field, said: &str, text: &str, today: Option<&str>) -> Opt
             // "12 November 2026", for "12 to 14 November 2026".
             let words = || said.split_whitespace().all(known);
             let date = date.filter(|d| has.contains(d) || words());
+            let order = field.shape.map(|s| s.order).or(field.order);
+            let in_order = || days::in_order(said, order?).filter(|_| known(said));
             // "Next Monday" and "1 March" are days to come, but no birthdays.
             let coming = || {
-                let name = label_key(&field.name);
-                let past = ["birth", "born"].iter().any(|w| name.contains(w));
-                let (_, days) = days::dates(said, today.filter(|_| !past)?)?;
-                let first = days.first().filter(|_| known(said))?;
-                Some((first.year, first.month as u32 + 1, first.day))
+                let today = today.filter(|_| !field.is_of_birth() && known(said))?;
+                let day = days::one(said, Day::read(today)?, order, field.is_past())?;
+                Some((day.year, day.month as u32 + 1, day.day))
             };
-            let (y, m, d) = date.or_else(coming)?;
-            Some(format!("{y}-{m:02}-{d:02}"))
+            let (y, m, d) = date.or_else(in_order).or_else(coming)?;
+            Some(match field.shape {
+                Some(shape) => shape.digits(y, m, d),
+                None => format!("{y}-{m:02}-{d:02}"),
+            })
         }
         Takes::Month => {
             let has = days::written_months(text);

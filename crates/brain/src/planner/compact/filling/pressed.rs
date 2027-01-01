@@ -7,12 +7,16 @@
 //! take a moment. If there is nothing in the end, the user has to look. The
 //! button is not pressed again: the form may have been sent all the same.
 //!
+//! A page can also show something and not take the form: "Please enter your
+//! phone number." The form is still there then, with what was written in it, and
+//! the user is told what the page says ([`Pressed::news`]).
+//!
 //! What is around a page has news of its own: Chrome tells how much memory a tab
 //! takes, anew every two minutes. And a Mac's menu bar cannot be read while a
 //! list is open, so it seems to come up when the list closes.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use deskmage_core::action::{Action, Condition};
@@ -20,7 +24,7 @@ use deskmage_core::firewall::normalize::label_key;
 use deskmage_core::snapshot::{Element, ElementSource, Role, Snapshot};
 use deskmage_core::under::is_tooltip;
 
-use super::super::{Did, TaskView, upward};
+use super::super::{Did, TaskView, one_line, upward};
 use super::form::{is_a_box, is_a_field};
 use super::{is_a_wait, title};
 
@@ -108,14 +112,71 @@ impl Pressed {
 
     /// The same, or a line in view says so that was not there before.
     pub fn is_said(&self, view: &TaskView) -> bool {
+        let now = view.screen.as_deref();
+        now.is_some_and(|now| self.is_said_in(&now.elements)) || self.is_told(view)
+    }
+
+    /// Whether a line in `now` says that the form was taken, and was not there
+    /// before.
+    pub fn is_said_in(&self, now: &[Element]) -> bool {
         let signs = |all: &[Element]| -> Vec<String> {
             let texts = all.iter().filter(|e| !e.role.is_activatable());
             texts.filter_map(|e| sign(&e.label)).collect()
         };
         let before = signs(&self.before.elements);
-        let now = view.screen.as_deref().map(|now| signs(&now.elements));
-        let is_new = |s: &String| !before.contains(s);
-        now.is_some_and(|now| now.iter().any(is_new)) || self.is_told(view)
+        signs(now).iter().any(|s| !before.contains(s))
+    }
+
+    /// What the page says in `now` and did not say before, in the order of
+    /// reading.
+    pub fn news(&self, now: &[Element]) -> Vec<String> {
+        let new = missing(now, &self.before.elements);
+        let of_something_else = |r: &Role| {
+            r.is_activatable()
+                || is_a_field(r)
+                || is_tooltip(r)
+                || is_menu(r, &["menu", "menu_bar"])
+        };
+        let mut said: Vec<String> = Vec::new();
+        for i in (0..now.len()).filter(|i| new.contains(i)) {
+            let text = one_line(&now[i].label, usize::MAX);
+            let key = label_key(&text);
+            let is_page = |r: &Role| *r == Role::WebArea;
+            let counts = now[i].role != Role::WebArea
+                && is_in(now, i, |r| is_page(r) || *r == Role::Dialog)
+                && !is_in(now, i, of_something_else);
+            // A text is often in something that is called like it.
+            if counts && !key.is_empty() && !said.iter().any(|s| label_key(s).contains(&key)) {
+                said.push(text);
+            }
+        }
+        said
+    }
+
+    /// Whether the button is still there in `now`, or the page has moved since:
+    /// then it can be out of view.
+    pub fn is_still_there(&self, now: &[Element]) -> bool {
+        let was = &self.before.elements;
+        let button = was.get(self.at);
+        let is_it = |e: &Element| {
+            button.is_some_and(|b| e.role == b.role && e.label == b.label && e.enabled)
+        };
+        let at = |all: &[Element], f: &Element| {
+            let mut all = all
+                .iter()
+                .filter(|e| e.role == f.role && e.label == f.label);
+            all.next().map(|e| e.frame.y)
+        };
+        let has_moved = || {
+            let fields = now.iter().filter(|e| is_a_field(&e.role));
+            fields.into_iter().any(|f| at(was, f) != Some(f.frame.y))
+        };
+        now.iter().any(is_it) || has_moved()
+    }
+
+    /// Whether `now` shows the page that the button was on.
+    pub fn is_the_same_page(&self, now: &Snapshot) -> bool {
+        title(&self.before) == title(now)
     }
 
     /// The step that waits for something to see. `None`: there was time
@@ -189,29 +250,110 @@ fn signs_in(text: &str) -> Vec<String> {
 /// The key of `line`, if it says that a form was taken. A long one is about
 /// something else, such as what becomes of the data.
 fn sign(line: &str) -> Option<String> {
-    const LONG: usize = 100;
-    const TAKEN: [&str; 12] = [
-        "saved",
-        "submitted",
-        "sent",
-        "received",
-        "registered",
-        "booked",
-        "confirmed",
-        "success",
-        "successful",
-        "successfully",
-        "thank",
-        "thanks",
-    ];
-    // (The "t" is what is left of "wasn't".)
-    const NOT: [&str; 9] = [
-        "not", "no", "nothing", "never", "cannot", "unable", "failed", "error", "t",
-    ];
+    const LONG: usize = 240;
     if line.chars().count() > LONG {
         return None;
     }
     let key = label_key(line);
-    let has = |words: &[&str]| key.split(' ').any(|w| words.contains(&w));
-    (has(&TAKEN) && !has(&NOT)).then_some(key)
+    // "We can't wait to meet you!"
+    let plain = key.replace("can t wait", "").replace("cannot wait", "");
+    let taken = has(&plain, &TAKEN) || PHRASES.iter().any(|p| plain.contains(p));
+    (taken && !has(&plain, &NOT) && !refuses(line)).then_some(key)
 }
+
+/// Whether `line` says what is wrong with a form: "Phone is required."
+pub fn refuses(line: &str) -> bool {
+    /// With these it asks for something, unless that is in the mail.
+    const PLEASE: [&str; 9] = [
+        "please",
+        "bitte",
+        "veuillez",
+        "por favor",
+        "per favore",
+        "proszę",
+        "select",
+        "choose",
+        "provide",
+    ];
+    let key = label_key(line);
+    let begins = |p: &&str| key == *p || key.starts_with(&format!("{p} "));
+    let asks = || {
+        let of_a_mail = [
+            "mail",
+            "email",
+            "inbox",
+            "posteingang",
+            "correo",
+            "courriel",
+        ];
+        PLEASE.iter().any(begins) && !key.split(' ').any(|w| of_a_mail.contains(&w))
+    };
+    has(&key, &WRONG) || asks()
+}
+
+fn has(key: &str, words: &HashSet<String>) -> bool {
+    key.split(' ').any(|w| words.contains(w))
+}
+
+fn keys(words: &str) -> HashSet<String> {
+    words.split_whitespace().map(label_key).collect()
+}
+
+/// Words that say that a form was taken.
+static TAKEN: LazyLock<HashSet<String>> = LazyLock::new(|| {
+    keys(
+        "saved submitted sent received registered booked confirmed success successful successfully \
+         thank thanks delivered dispatched transmitted scheduled reserved updated accepted recorded \
+         danke dank gespeichert gesendet abgeschickt übermittelt erhalten eingegangen angemeldet \
+         gebucht bestätigt erfolgreich reserviert registriert versendet verschickt \
+         merci enregistré enregistrée enregistrés envoyé envoyée reçu reçue inscrit inscrite réservé \
+         réservée confirmé confirmée succès transmis transmise \
+         gracias guardado guardada enviado enviada recibido recibida registrado registrada reservado \
+         reservada confirmado confirmada éxito correctamente \
+         grazie salvato salvata inviato inviata ricevuto ricevuta registrato registrata prenotato \
+         prenotata confermato confermata successo \
+         obrigado obrigada recebido recebida salvo salva sucesso agendado agendada \
+         bedankt verzonden verstuurd ontvangen opgeslagen bevestigd geboekt geregistreerd \
+         gereserveerd gelukt succesvol \
+         dziękujemy dziękuję zapisano wysłano wysłane otrzymaliśmy przyjęte przyjęliśmy potwierdzone \
+         sukces pomyślnie tack skickat sparat bekräftad tak sendt gemt bekræftet takk lagret bekreftet",
+    )
+});
+/// What a page says instead.
+const PHRASES: [&str; 6] = [
+    "be in touch",
+    "contact you",
+    "get back to you",
+    "hear from us",
+    "melden uns",
+    "ihnen melden",
+];
+/// With one of these it says the opposite. (The "t" is what is left of
+/// "wasn't".)
+static NOT: LazyLock<HashSet<String>> = LazyLock::new(|| {
+    keys(
+        "not no nothing never cannot unable failed error t \
+         nicht kein keine nichts fehler fehlgeschlagen pas aucune aucun erreur échec échoué \
+         nada ningún ninguna errore fallito fallita erro falhou não niet geen fout mislukt \
+         nie błąd inte ikke fel feil fejl",
+    )
+});
+/// Words that say what is wrong with what is in a form.
+static WRONG: LazyLock<HashSet<String>> = LazyLock::new(|| {
+    keys(
+        "required invalid missing must need enter fill valid blank empty incomplete mandatory \
+         incorrect correct wrong problem error errors failed unavailable agree \
+         erforderlich pflichtfeld pflichtangabe ungültig ungültige eingeben ausfüllen auswählen \
+         fülle füllen fehlt fehlen angeben fehler gültige gültigen \
+         obligatoire requis invalide saisir saisissez remplir remplissez renseigner renseignez \
+         manquant valide erreur sélectionnez choisissez \
+         obligatorio obligatoria requerido requerida inválido inválida seleccione selecciona ingrese \
+         introduzca introduce rellene rellena complete falta indique válido válida \
+         obbligatorio obbligatoria richiesto inserisci inserire compila compilare seleziona manca \
+         errore valida \
+         obrigatório obrigatória preencha selecione insira informe erro \
+         verplicht ongeldig invullen vul kies ontbreekt fout geldig geldige \
+         wymagane wymagany nieprawidłowy podaj wypełnij wybierz uzupełnij brakuje błąd \
+         obligatoriskt fyll obligatorisk udfyld ugyldig",
+    )
+});
