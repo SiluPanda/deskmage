@@ -23,7 +23,8 @@
 //! This module only decides what to try next. Whether a step may run is
 //! the engine's call: every step, replayed or planned, passes the
 //! firewall. A step the user declines ends the task, in code: the planner
-//! is not given the chance to try another way.
+//! is not given the chance to try another way. And one that sends a form
+//! waits once while fields of it are empty ([`empty`]).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -62,9 +63,12 @@ use crate::voice::JpegOptions;
 use crate::voice::tools::batch_response;
 
 pub(crate) mod days;
+mod empty;
 pub(crate) mod hours;
 #[cfg(test)]
 mod tests;
+
+use empty::Forms;
 
 /// The answer a "done" check is asked about.
 const DONE: &str = "done";
@@ -762,6 +766,8 @@ impl<'a> Task<'a> {
         // opened in that time.
         let mut blind = 0u32;
         let mut opened: Vec<Action> = Vec::new();
+        // What was filled in, for the forms that the steps send.
+        let forms = Arc::new(Forms::default());
         // Whether a terminal in front is only where the request was typed.
         let mut own_terminal = cfg.asked_in_terminal;
         let mut prints = None;
@@ -863,7 +869,9 @@ impl<'a> Task<'a> {
             };
             self.tell(Progress::Planning { turn });
             let turn_started = Instant::now();
-            let ran = self.planner_turn(planner, &req, turn, keys, &opened).await;
+            let ran = self
+                .planner_turn(planner, &req, turn, keys, &opened, &forms)
+                .await;
             did.extend(ran.notes.iter().cloned().map(Did::Said));
             let mut tr = TurnReport {
                 turn,
@@ -1138,6 +1146,14 @@ impl<'a> Task<'a> {
                         Signal::Progress
                     }
                 }
+                // No dead end: the planner hears what to fill in first.
+                BatchStatus::Failed {
+                    error: StepError::StillEmpty(_),
+                    ..
+                } => {
+                    clean = false;
+                    Signal::Progress
+                }
                 BatchStatus::Failed { step, error } | BatchStatus::Diverged { step, error } => {
                     clean = false;
                     signal_target = ran
@@ -1306,7 +1322,7 @@ impl<'a> Task<'a> {
     /// too, and so does the task's stop. `keys`: where they went on the
     /// screen that the planner is shown. `opened`: what was opened already,
     /// though the planner cannot see it. A plan that begins with that goes
-    /// on from there.
+    /// on from there. `forms`: what the task has filled in.
     async fn planner_turn(
         &self,
         planner: &dyn Planner,
@@ -1314,6 +1330,7 @@ impl<'a> Task<'a> {
         turn: u32,
         keys: Option<KeysGoTo>,
         opened: &[Action],
+        forms: &Arc<Forms>,
     ) -> Ran {
         let (tx, mut rx) = mpsc::channel::<Action>(MAX_BATCH_LEN);
         let mut notes = Vec::new();
@@ -1335,11 +1352,13 @@ impl<'a> Task<'a> {
                 return None;
             }
             let (run_tx, run_rx) = mpsc::channel::<Action>(MAX_BATCH_LEN);
+            forms.next_steps(planner.fills_in());
             let batch = self.engine.run_planned(
                 format!("task-{turn}"),
                 mode,
                 run_rx,
                 keys,
+                Some(forms.clone()),
                 self.events.clone(),
                 self.stop.batch_cancel(),
             );

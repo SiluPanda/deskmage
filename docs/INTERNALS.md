@@ -33,7 +33,8 @@ What each part does, and how fast. [PLAN.md](../PLAN.md) has the design, [BENCHM
   drifts.
 - Tasks: a request in words goes down the cascade (a playbook or a built-in rule, else a planner's turns),
   its "done" checked in one pass, an advisor woken only when it is stuck, and a drifted
-  playbook healed by what the planner did.
+  playbook healed by what the planner did. A step that sends a form waits once while fields of
+  that are empty ([`empty`](../crates/brain/src/task/empty.rs)), whoever planned it.
 - Shadow tools: files and data handled directly in a workspace folder, confined to it
   (and, for shell commands, by the OS sandbox: seatbelt on macOS, bubblewrap on
   Linux), with undo.

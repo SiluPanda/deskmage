@@ -232,10 +232,11 @@ not. With the local model and seven small pages, such as an invitation, a bookin
 anything: 0.3.6 sent 10 of them, 0.3.7 none. Of 20 forms with a letter or flyer in the request, 0.3.6 sent 11, and 0.3.7
 none. The twelve forms above came out the same as before.
 
-These small pages also showed a fault that we have not fixed. If you say "book a table for …" or "apply for the job as …", and
-not "fill in this form", the model can press the button too early, with fields still empty, and then once more. Of 21 such
-requests, only 7 were sent once and with everything right; with 0.3.6, it was 9. For a form that matters, say "fill in this
-form: …", look at it, and send it then.
+These small pages also showed a fault. If you say "book a table for …" or "apply for the job as …", and not "fill in this
+form", the model can press the button too early, with fields still empty, and then once more. Of 21 such requests, 0.3.7 sent
+only 7 once and with everything right; 0.3.6 sent 9. After 0.3.7, such a press waits once, and the model is told which fields
+are empty. We have not measured yet what that changes. For a form that matters, say "fill in this form: …", look at it, and
+send it then.
 
 On these computers, a form took about 12 seconds on Windows, and one to four minutes on a Mac, depending on how busy
 that one was. We have not timed it on a Mac of our own. Nobody has tried forms in other browsers yet.

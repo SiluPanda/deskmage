@@ -1,0 +1,344 @@
+use super::*;
+use crate::gate::DenyAllGate;
+use crate::input::recording::RecordingInput;
+use crate::platform::PlatformFuture;
+
+/// A page with a form in a browser, or the same in a window of an app.
+struct Desk {
+    is_a_page: bool,
+    focus: Option<u64>,
+    /// The button that Return presses, if the app tells.
+    default: Option<u64>,
+    done: std::sync::Mutex<Vec<(u64, ElementOp)>>,
+}
+
+impl Desk {
+    fn app(&self) -> AppContext {
+        AppContext {
+            name: "Browser".into(),
+            pid: Some(7),
+            url: self.is_a_page.then(|| "https://jobs.example.com".into()),
+            ..AppContext::default()
+        }
+    }
+
+    fn all(&self) -> Vec<RawElement> {
+        let area = match self.is_a_page {
+            true => Role::WebArea,
+            false => Role::Group,
+        };
+        let all = [
+            (Role::Window, "Jobs", None),
+            (area, "Jobs", Some(0)),
+            (Role::TextField, "Name", Some(1)),
+            (Role::Other("date_field".into()), "Start", Some(1)),
+            (Role::TextField, "Day Start", Some(3)),
+            (Role::Button, "Book a date", Some(3)),
+            (Role::TextArea, "Letter", Some(1)),
+            (Role::SearchField, "Find a job", Some(1)),
+            (Role::TextField, "Search this site", Some(1)),
+            (Role::Button, "Apply now", Some(1)),
+            (Role::StaticText, "Apply now!", Some(9)),
+            (Role::TextField, "Salary from", Some(1)),
+            (Role::Button, "Apply", Some(1)),
+            (Role::Link, "Register", Some(1)),
+            (Role::Button, "Send", Some(0)),
+            (Role::Button, "OK", Some(0)),
+        ];
+        let all = (1..)
+            .zip(all)
+            .map(|(id, (role, label, parent))| RawElement {
+                handle: NativeHandle(id),
+                identity: id,
+                role,
+                label: label.into(),
+                value: None,
+                frame: Rect::new(20.0, 40.0 * id as f64, 300.0, 30.0),
+                enabled: true,
+                focused: self.focus == Some(id),
+                selected: false,
+                secure: false,
+                parent,
+            });
+        all.collect()
+    }
+
+    fn live(&self, id: u64) -> Option<LiveElement> {
+        let e = self.all().into_iter().find(|e| e.identity == id)?;
+        Some(LiveElement {
+            role: e.role,
+            label: e.label,
+            value: e.value,
+            frame: e.frame,
+            placed: true,
+            enabled: true,
+            focused: e.focused,
+            secure: false,
+            parent_label: None,
+            autocomplete: None,
+            input_type: None,
+            by_keys: false,
+            identity: id,
+            handle: e.handle,
+            app: self.app(),
+        })
+    }
+}
+
+impl PlatformAccessibility for Desk {
+    fn name(&self) -> &'static str {
+        "desk"
+    }
+    fn snapshot<'a>(&'a self, _: &'a ObserveScope) -> PlatformFuture<'a, Vec<RawSnapshot>> {
+        let all = RawSnapshot {
+            source: ElementSource::Ax,
+            app: self.app(),
+            elements: self.all(),
+        };
+        Box::pin(async { Ok(vec![all]) })
+    }
+    fn read_live(&self, h: NativeHandle) -> PlatformFuture<'_, LiveElement> {
+        Box::pin(async move { self.live(h.0).ok_or(PlatformError::ElementGone) })
+    }
+    fn perform(&self, h: NativeHandle, op: ElementOp) -> PlatformFuture<'_, ()> {
+        // This one cannot be written to.
+        let gone = h.0 == 12;
+        if !gone {
+            self.done.lock().unwrap().push((h.0, op));
+        }
+        Box::pin(async move {
+            match gone {
+                true => Err(PlatformError::ElementGone),
+                false => Ok(()),
+            }
+        })
+    }
+    fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {
+        Box::pin(async { Ok(self.focus.and_then(|id| self.live(id))) })
+    }
+    fn default_button(
+        &self,
+        _: Option<NativeHandle>,
+        _: Option<i32>,
+    ) -> PlatformFuture<'_, Option<LiveElement>> {
+        Box::pin(async { Ok(self.default.and_then(|id| self.live(id))) })
+    }
+    fn hit_test(&self, _: Point) -> PlatformFuture<'_, Option<LiveElement>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn frontmost(&self) -> PlatformFuture<'_, AppContext> {
+        Box::pin(async { Ok(self.app()) })
+    }
+}
+
+/// Is never content with a form, if it `holds`.
+#[derive(Default)]
+struct Eye {
+    holds: bool,
+    asked: std::sync::Mutex<Vec<String>>,
+    done: std::sync::Mutex<Vec<String>>,
+}
+
+impl FormCheck for Eye {
+    fn done(&self, _: &Action, source: ElementSource, on: &LiveElement) {
+        assert_eq!(source, ElementSource::Ax);
+        self.done.lock().unwrap().push(on.label.clone());
+    }
+    fn holds(&self, screen: &Snapshot, button: usize, into: Option<usize>) -> Option<String> {
+        let label = |i: usize| &*screen.elements[i].label;
+        let into = into.map_or(String::new(), |i| format!(", {} first", label(i)));
+        let asked = format!("{}{into}", label(button));
+        self.asked.lock().unwrap().push(asked);
+        self.holds.then(|| "still empty: \"Name\"".into())
+    }
+}
+
+/// Does `plan` with an `eye` on the form: how it went, and what the app and the
+/// keyboard got.
+async fn run(
+    desk: Desk,
+    mode: ExecMode,
+    plan: Vec<Action>,
+    eye: Option<&Arc<Eye>>,
+) -> (BatchStatus, usize) {
+    let (desk, input) = (Arc::new(desk), Arc::new(RecordingInput::default()));
+    let e = Engine::new(EngineParts {
+        primary: desk.clone(),
+        primary_source: ElementSource::Ax,
+        extra: Vec::new(),
+        input: input.clone(),
+        overlay: None,
+        audio: None,
+        capture: None,
+        tools: None,
+        grounder: None,
+        decisions: None,
+        gate: Arc::new(DenyAllGate),
+        firewall: Firewall::default(),
+        config: EngineConfig::default(),
+    });
+    e.observe().await.unwrap();
+    let (tx, rx) = mpsc::channel(4);
+    for a in plan {
+        tx.try_send(a).unwrap();
+    }
+    drop(tx);
+    let eye = eye.map(|e| e.clone() as Arc<dyn FormCheck>);
+    let (id, abort) = ("plan".into(), BatchCancel::new());
+    let res = e.run_planned(id, mode, rx, None, eye, None, abort).await;
+    let did = desk.done.lock().unwrap().len() + input.posted().len();
+    (res.status, did)
+}
+
+fn desk(is_a_page: bool, focus: Option<u64>, default: Option<u64>) -> Desk {
+    Desk {
+        is_a_page,
+        focus,
+        default,
+        done: std::sync::Mutex::default(),
+    }
+}
+
+fn press(label: &str, role: &str) -> Action {
+    Action::Press {
+        target: Target::label_role(label, role),
+    }
+}
+
+fn key(combo: &str) -> Action {
+    Action::Key {
+        combo: combo.parse().unwrap(),
+        target: None,
+    }
+}
+
+fn types(text: &str) -> Action {
+    Action::Type {
+        text: text.into(),
+        clear_first: false,
+        target: None,
+    }
+}
+
+fn click(button: crate::action::MouseButton) -> Action {
+    Action::Click {
+        target: Target::label_role("Apply now", "button"),
+        button,
+        count: 1,
+        modifiers: Vec::new(),
+    }
+}
+
+/// The button that a step sends a form with is known, also if it is pressed with
+/// Return. Nothing is done then, and nothing after it.
+#[tokio::test(start_paused = true)]
+async fn a_step_that_sends_a_form_can_be_held() {
+    use crate::action::MouseButton::{Left, Right};
+    let (page, window) = (true, false);
+    let (name, day, letter, find, search) = (Some(3), Some(5), Some(7), Some(8), Some(9));
+    let (apply, salary, send, ok) = (Some(10), Some(12), Some(15), Some(16));
+    for (on, step, asked) in [
+        (
+            desk(page, None, None),
+            press("Apply now", "button"),
+            "Apply now",
+        ),
+        (desk(page, None, None), click(Left), "Apply now"),
+        (desk(page, None, None), click(Right), ""),
+        // The text in it.
+        (
+            desk(page, None, None),
+            press("Apply now!", "static_text"),
+            "Apply now",
+        ),
+        // A filter, and something that is no button.
+        (desk(page, None, None), press("Apply", "button"), ""),
+        (desk(page, None, None), press("Register", "link"), ""),
+        (desk(page, name, None), key("Return"), "Apply now"),
+        (desk(page, day, None), key("Return"), "Apply now"),
+        (
+            desk(page, name, None),
+            types("Dana\n"),
+            "Apply now, Name first",
+        ),
+        (desk(page, name, None), types("\n"), "Apply now"),
+        (desk(page, name, None), types("Dana"), ""),
+        // That fills in the next field as well.
+        (desk(page, name, None), types("Dana\t2 May\n"), ""),
+        (desk(page, name, None), key("Tab"), ""),
+        (desk(page, apply, None), key("Return"), "Apply now"),
+        // There it is a new line.
+        (desk(page, letter, None), key("Return"), ""),
+        (desk(page, letter, None), types("Dear all,\nhello"), ""),
+        (desk(page, letter, None), key("ctrl+Return"), "Apply now"),
+        // A search is no form, and the next button is a filter.
+        (desk(page, find, None), key("Return"), ""),
+        (desk(page, search, None), key("Return"), ""),
+        (desk(page, salary, None), key("Return"), ""),
+        // The app says which button that is.
+        (desk(page, name, send), key("Return"), "Send"),
+        (desk(window, name, send), key("Return"), "Send"),
+        (desk(window, name, ok), key("Return"), ""),
+        (desk(window, name, None), key("Return"), ""),
+        (desk(window, None, None), press("Send", "button"), "Send"),
+    ] {
+        let eye = Arc::new(Eye {
+            holds: true,
+            ..Eye::default()
+        });
+        let case = format!("{step:?} on {:?}", on.focus);
+        let plan = vec![step, press("OK", "button")];
+        let (status, did) = run(on, ExecMode::Background, plan, Some(&eye)).await;
+        let all: Vec<&str> = Some(asked).into_iter().filter(|a| !a.is_empty()).collect();
+        assert_eq!(*eye.asked.lock().unwrap(), all, "{case}: {status:?}");
+        if all.is_empty() {
+            continue;
+        }
+        let BatchStatus::Failed { step: 0, error } = status else {
+            panic!("{case}: {status:?}");
+        };
+        assert_eq!(error.kind(), "still_empty");
+        assert_eq!(error.to_string(), "still empty: \"Name\"");
+        assert_eq!(did, 0, "{case}");
+        assert!(eye.done.lock().unwrap().is_empty(), "{case}");
+    }
+}
+
+/// A plan that only tells what it would do is not held, and neither is one that
+/// nobody has an eye on: a saved one, or one that came over the protocol.
+#[tokio::test(start_paused = true)]
+async fn other_plans_send_as_ever() {
+    let plan = || vec![press("Apply now", "button")];
+    let on = || desk(true, None, None);
+    let eye = Arc::new(Eye {
+        holds: true,
+        ..Eye::default()
+    });
+    let (status, did) = run(on(), ExecMode::DryRun, plan(), Some(&eye)).await;
+    assert_eq!((status, did), (BatchStatus::Completed, 0));
+    assert!(eye.asked.lock().unwrap().is_empty());
+    let (status, did) = run(on(), ExecMode::Background, plan(), None).await;
+    assert_eq!((status, did), (BatchStatus::Completed, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_form_hears_what_was_done() {
+    let eye = Arc::new(Eye::default());
+    let set = |label: &str| Action::SetValue {
+        target: Target::label(label),
+        value: "x".into(),
+    };
+    let plan = vec![
+        set("Name"),
+        press("Apply now", "button"),
+        types("hi"),
+        // This fails.
+        set("Salary from"),
+    ];
+    let on = desk(true, Some(7), None);
+    let (status, _) = run(on, ExecMode::Background, plan, Some(&eye)).await;
+    assert!(!matches!(status, BatchStatus::Completed), "{status:?}");
+    let done = ["Name", "Apply now", "Letter"];
+    assert_eq!(*eye.done.lock().unwrap(), done);
+    assert_eq!(*eye.asked.lock().unwrap(), ["Apply now"]);
+}

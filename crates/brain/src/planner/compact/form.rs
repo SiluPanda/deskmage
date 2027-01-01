@@ -57,6 +57,8 @@ pub struct Field {
     pub hint: String,
     /// Whether the form says that it needs this.
     pub must: bool,
+    /// Or that it does not.
+    pub optional: bool,
     pub takes: Takes,
     /// What it holds. A list always shows an entry, chosen or not.
     pub holds: Option<String>,
@@ -79,6 +81,7 @@ impl Field {
             name,
             hint: String::new(),
             must,
+            optional: is_optional(label),
             takes,
             holds: None,
         }
@@ -86,6 +89,7 @@ impl Field {
 
     /// Adds to what is said about it.
     fn say(&mut self, more: &str) {
+        self.optional |= is_optional(more);
         let known = label_key(&self.hint).contains(&label_key(more));
         if known || same(more, &self.name) {
             return;
@@ -135,6 +139,23 @@ fn tidy(label: &str) -> (String, bool) {
         }
         name = bare.to_string();
     }
+}
+
+/// Whether a form says here that something can stay empty.
+fn is_optional(said: &str) -> bool {
+    const WORDS: [&str; 10] = [
+        "optional",
+        "freiwillig",
+        "optionnel",
+        "optionnelle",
+        "facultatif",
+        "facultative",
+        "opcional",
+        "facultativo",
+        "facoltativo",
+        "facoltativa",
+    ];
+    label_key(said).split(' ').any(|w| WORDS.contains(&w))
 }
 
 /// Whether a label says anything. Chrome on Linux calls a box by what is in it,
@@ -304,6 +325,7 @@ impl Reader<'_> {
         let mut texts = texts.filter(|t| !is_choice(t));
         let name = texts.next().unwrap_or_else(|| e.label.clone());
         let mut field = Field::new(i, &name, Takes::Tick);
+        field.optional |= is_optional(&e.label);
         texts.for_each(|t| field.say(&t));
         self.boxes(&mut field, fields);
         field.group = Some(i);
@@ -336,6 +358,11 @@ impl Reader<'_> {
             _ => return None,
         };
         let mut f = Field::new(i, &e.label, takes);
+        if f.takes == Takes::Text {
+            // What it shows while nothing is in it.
+            let mut shown = self.inside(i).map(|t| &self.elements[t].label);
+            f.optional |= shown.any(|t| is_optional(t));
+        }
         let value = e.value.as_deref().map(str::trim).filter(|v| !v.is_empty());
         f.holds = match (&f.takes, value) {
             (Takes::Secret, _) => None,
@@ -478,6 +505,7 @@ pub fn read(elements: &[Element], root: usize) -> Vec<Field> {
             let (name, must) = tidy(t);
             f.name = name;
             f.must |= must;
+            f.optional |= is_optional(t);
             own.remove(0);
         }
         if let Some(last) = last {
@@ -938,4 +966,4 @@ fn chosen(of: &[String], want: &str) -> Vec<usize> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

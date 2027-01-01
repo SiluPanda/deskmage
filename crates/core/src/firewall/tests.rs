@@ -742,6 +742,67 @@ fn what_surely_sends_asks_if_the_request_does_not_say_to() {
     );
 }
 
+/// The same words, and those that pay, for who wants to know before the step.
+#[test]
+fn a_button_that_sends_is_known_by_its_label() {
+    for label in [
+        "Submit",
+        "Apply now",
+        "RSVP",
+        "Vote",
+        "Register",
+        "Book a table",
+        "Subscribe",
+        "Send",
+        "Send message",
+        "Sign up",
+        "Place order",
+        "Pay now",
+        "Donate",
+        "Registrarse",
+        "Einreichen",
+        "Comprar ahora",
+        "提交",
+    ] {
+        assert!(sends(label), "{label}");
+    }
+    for label in [
+        "",
+        "Apply",
+        "Apply filters",
+        "Confirm",
+        "Next",
+        "Continue",
+        "Save",
+        "Save draft",
+        "Search",
+        "Sign in",
+        "Cancel order",
+        "Buy later",
+        "Show time picker",
+        "Sent",
+        "已购买",
+    ] {
+        assert!(!sends(label), "{label}");
+    }
+}
+
+#[test]
+fn a_search_field_is_known_by_its_label() {
+    for label in [
+        "Search",
+        "Search this site",
+        "Address and search bar",
+        "Suche",
+        "検索",
+    ] {
+        assert!(names_a_search(label), "{label}");
+    }
+    for label in ["", "Name", "Address", "Research area", "Email address"] {
+        assert!(!names_a_search(label), "{label}");
+    }
+}
+
 #[test]
 fn return_asks_in_a_form_if_the_request_says_not_to_send_it() {
     let page = web("https://forms.example.com/rsvp");

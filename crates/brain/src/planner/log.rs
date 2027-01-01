@@ -112,6 +112,10 @@ impl Planner for LoggedPlanner {
         self.inner.lists(task)
     }
 
+    fn fills_in(&self) -> bool {
+        self.inner.fills_in()
+    }
+
     fn ready(&self) -> bool {
         self.inner.ready()
     }

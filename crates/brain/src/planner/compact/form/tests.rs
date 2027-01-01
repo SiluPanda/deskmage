@@ -5,7 +5,7 @@ use super::*;
 
 /// A tree as `tests/data/forms.txt` has it: two spaces for each level, a role,
 /// where it is, a name, and a value if there is one.
-fn tree(text: &str) -> Vec<Element> {
+pub(crate) fn tree(text: &str) -> Vec<Element> {
     let mut elements: Vec<Element> = Vec::new();
     let mut around: Vec<u32> = Vec::new();
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
@@ -112,7 +112,7 @@ fn a_form_reads_the_same_in_every_browser() {
 }
 
 /// A small page without any frames, as a layout that says nothing.
-fn page(lines: &str) -> Vec<Element> {
+pub(crate) fn page(lines: &str) -> Vec<Element> {
     let mut y = 0;
     let all = lines.lines().filter(|l| !l.trim().is_empty()).map(|l| {
         let l = l.strip_prefix("        ").unwrap_or(l);

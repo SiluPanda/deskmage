@@ -1516,3 +1516,9 @@ pub(super) fn names_a_list(label: &str) -> bool {
 pub fn names_a_password(label: &str) -> bool {
     PASSWORD_LABELS.matches(label)
 }
+
+/// Whether a field with this label is one for a search, or the one for
+/// addresses in a browser.
+pub fn names_a_search(label: &str) -> bool {
+    SEARCH_LABELS.matches(label)
+}

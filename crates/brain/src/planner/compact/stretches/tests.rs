@@ -16,6 +16,7 @@ fn asks(name: &str, hint: &str) -> Field {
         name: name.into(),
         hint: hint.into(),
         must: false,
+        optional: false,
         takes: Takes::Number,
         holds: None,
     }

@@ -22,8 +22,10 @@
 //! delta from the batch's starting snapshot so the planner can re-plan.
 
 mod controls;
+mod forms;
 
 pub use controls::are_a_date;
+pub use forms::{FormCheck, page_or_dialog};
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -274,6 +276,10 @@ pub enum StepError {
     /// Text was to be typed, and what has the focus is no text field.
     #[error("the {role} {label:?} takes no text: put the focus in a text field first")]
     NoTextField { role: String, label: String },
+    /// The form that the step sends is not filled in. It says which fields are
+    /// empty ([`FormCheck::holds`]).
+    #[error("{0}")]
+    StillEmpty(String),
 }
 
 fn there_are(apps: &[String]) -> String {
@@ -312,6 +318,7 @@ impl StepError {
             StepError::NotFrontmost { .. } => "not_frontmost",
             StepError::Covered(_) => "covered",
             StepError::NoTextField { .. } => "no_text_field",
+            StepError::StillEmpty(_) => "still_empty",
         }
     }
 
@@ -1060,6 +1067,8 @@ struct Run {
     /// Where keys went on the screen that the batch was planned on, if its
     /// planner says.
     planned: Option<KeysGoTo>,
+    /// Looks at a form before a step sends it.
+    form: Option<Arc<dyn FormCheck>>,
     highlight_id: u32,
     /// The current step's aim check, for its report.
     aim: Option<AimReport>,
@@ -6562,6 +6571,17 @@ impl Engine {
         {
             return stop_with(run, err_end(e), None, String::new());
         }
+        // Before anyone is asked about the step: it is not done yet.
+        let sends = forms::Sends {
+            action,
+            source: focus_source,
+            on: line_field,
+            returns: presses_return(action) && !is_terminal,
+            default_button: default_button.as_ref(),
+        };
+        if let Some(e) = self.still_empty(run, sends).await {
+            return stop_with(run, err_end(e), None, String::new());
+        }
         let mut t_info: Option<ElementInfo> = target.as_ref().and_then(Resolved::firewall_info);
         // A page may have another word for an entry of its list. It is judged
         // by its name, as if the list was opened and the entry pressed.
@@ -6752,6 +6772,10 @@ impl Engine {
             let now = self.focused(t.source).await.ok().flatten();
             moving = Moving::to(t, run.mode, now, run.moving.take());
         }
+        let on = run.form.as_ref().and_then(|_| match &target {
+            Some(t) => Some((t.source, t.live.clone()?)),
+            None => Some((focus_source, focused.clone()?)),
+        });
         let seq_before = self.router.bus().last_seq();
         let t_dispatch = Instant::now();
         let mut done = self
@@ -6794,6 +6818,9 @@ impl Engine {
                     self.keep_chosen(action, target.as_ref());
                     if matches!(action, Action::SetValue { .. } | Action::Type { .. }) {
                         self.typed.store(true, Ordering::SeqCst);
+                    }
+                    if let (Some(form), Some((source, on))) = (&run.form, &on) {
+                        form.done(action, *source, on);
                     }
                     if let (Action::Key { combo, .. }, Some(mut before)) = (action, in_line) {
                         before.at = Instant::now();
@@ -6943,7 +6970,7 @@ impl Engine {
         events: Option<mpsc::UnboundedSender<BatchEvent>>,
         abort: BatchCancel,
     ) -> BatchResult {
-        self.run_on(id, mode, actions, clocks, events, abort, None)
+        self.run_on(id, mode, actions, clocks, events, abort, None, None)
             .await
     }
 
@@ -6951,17 +6978,20 @@ impl Engine {
     /// `planned` ([`keys_go_to`](Self::keys_go_to)). If it begins with keys
     /// or text and names no target, they are for that. A planner may think
     /// for a while, in which another window comes up or a field goes away,
-    /// and then a Return would open or send what nobody meant.
+    /// and then a Return would open or send what nobody meant. `form` has a
+    /// say before a step sends something.
+    #[allow(clippy::too_many_arguments)]
     pub async fn run_planned(
         &self,
         id: String,
         mode: ExecMode,
         actions: mpsc::Receiver<Action>,
         planned: Option<KeysGoTo>,
+        form: Option<Arc<dyn FormCheck>>,
         events: Option<mpsc::UnboundedSender<BatchEvent>>,
         abort: BatchCancel,
     ) -> BatchResult {
-        self.run_on(id, mode, actions, None, events, abort, planned)
+        self.run_on(id, mode, actions, None, events, abort, planned, form)
             .await
     }
 
@@ -6975,6 +7005,7 @@ impl Engine {
         events: Option<mpsc::UnboundedSender<BatchEvent>>,
         abort: BatchCancel,
         planned: Option<KeysGoTo>,
+        form: Option<Arc<dyn FormCheck>>,
     ) -> BatchResult {
         let Ok(_busy) = self.busy.try_lock() else {
             return self.rejected(id, "another batch is running".into());
@@ -7025,6 +7056,7 @@ impl Engine {
             start: self.current_snapshot(),
             observation: None,
             planned,
+            form,
             highlight_id: 0,
             again: false,
             entry: None,
@@ -13310,7 +13342,7 @@ mod page_backend_tests {
                 drop(tx);
                 let abort = BatchCancel::new();
                 let id = "plan".into();
-                e.run_planned(id, ExecMode::Background, rx, seen, None, abort)
+                e.run_planned(id, ExecMode::Background, rx, seen, None, None, abort)
                     .await
                     .status
             };

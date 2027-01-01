@@ -422,7 +422,7 @@ pub fn are_a_date<'a>(names: impl IntoIterator<Item = &'a str>) -> bool {
 
 /// May there be such parts in it? In Windows a date is a text field that has
 /// text fields in it.
-fn of_a_date(role: &Role) -> bool {
+pub(super) fn of_a_date(role: &Role) -> bool {
     match role {
         Role::TextField => true,
         Role::Other(r) => r.contains("date") || r.contains("time"),

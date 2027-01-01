@@ -2,6 +2,16 @@
 
 All notable changes to `deskmage` are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- **A form is no longer sent before it is filled in.** Asked to "apply for the job as …", the
+  local model pressed "Apply now" first, then filled in the fields, and pressed it again. Now a
+  step that sends something in a web page or a dialog waits while fields of its form are empty,
+  and the model is told which. If it presses again, the form goes out, as some fields can stay
+  empty. This goes for every model. "Fill in this form: …" has its own rules, as before.
+
 ## [0.3.7] — 2026-12-31
 
 **Please update if you fill in forms with the local model.** 0.3.6 can take "Register now!" in a

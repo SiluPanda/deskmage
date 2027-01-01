@@ -24,7 +24,7 @@ mod prompt;
 pub mod shell;
 mod tools;
 
-pub use lexicon::names_a_password;
+pub use lexicon::{names_a_password, names_a_search};
 pub use tools::redact_secrets;
 
 use std::fmt;
@@ -1532,6 +1532,19 @@ fn commits(label: &str, of: Option<&Role>, cats: &AppCategories) -> bool {
                 || lexicon::COMMIT_ALONE_LABELS.is(label)
                 || all && lexicon::SETTLE_ALONE_LABELS.is(label));
     can && says && !any_phrase(label, COMMITS_NOTHING_WORDS)
+}
+
+/// Does a button that says this send something: a form, a message, an order?
+/// By the same words, whatever the request says. Not "Apply" or "Confirm", which
+/// may be about a filter or a date.
+pub fn sends(label: &str) -> bool {
+    let cats = AppCategories {
+        sending: Sending::NotTold,
+        ..AppCategories::default()
+    };
+    let pays = any_phrase(label, FINANCE_WORDS) || lexicon::FINANCE_LABELS.matches(label);
+    let pays = pays && !any_phrase(label, COMMITS_NOTHING_WORDS);
+    !lexicon::names_a_list(label) && (pays || commits(label, Some(&Role::Button), &cats))
 }
 
 /// Is it a button that tells nothing of what it does, or shows one of these? It

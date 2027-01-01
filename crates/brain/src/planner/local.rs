@@ -225,6 +225,10 @@ impl Planner for LocalPlanner {
         self.planner.lists(task)
     }
 
+    fn fills_in(&self) -> bool {
+        self.planner.fills_in()
+    }
+
     fn ready(&self) -> bool {
         self.model.ready()
     }

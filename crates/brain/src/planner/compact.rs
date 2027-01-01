@@ -32,7 +32,7 @@
 
 use std::collections::HashSet;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -61,7 +61,7 @@ use crate::task::place_among_files;
 
 mod event;
 mod filling;
-mod form;
+pub(crate) mod form;
 mod gone;
 mod month;
 mod orders;
@@ -163,13 +163,13 @@ fn one_line(s: &str, n: usize) -> String {
 
 /// How a step names an element: the first four words of its label as the
 /// screen shows it.
-fn short(label: &str) -> String {
+pub(crate) fn short(label: &str) -> String {
     let shown = one_line(label, MAX_TEXT);
     let words: Vec<&str> = shown.split(' ').take(4).collect();
     cut(&words.join(" "), MAX_NAME).trim_end().to_string()
 }
 
-fn quote(s: &str) -> String {
+pub(crate) fn quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -241,7 +241,7 @@ fn is_read(e: &Element) -> bool {
 }
 
 /// `i` and the elements around it, from the inside out.
-fn upward(elements: &[Element], i: usize) -> impl Iterator<Item = usize> + '_ {
+pub(crate) fn upward(elements: &[Element], i: usize) -> impl Iterator<Item = usize> + '_ {
     std::iter::successors(Some(i), |&i| {
         let parent = elements[i].parent? as usize;
         // Parents come first, so this ends.
@@ -616,6 +616,7 @@ fn step_line(a: &Action) -> Option<String> {
 fn reason<'a>(a: &Action, e: &'a StepError) -> &'a str {
     match e {
         StepError::Platform(PlatformError::NotTaken(takes)) => takes,
+        StepError::StillEmpty(fields) => fields,
         // Those that it has are on the screen while it is open.
         StepError::Platform(PlatformError::NoSuchChoice { .. }) => "the list has no such entry",
         StepError::NoSuchApp { .. } => "no app has that name",
@@ -1440,6 +1441,8 @@ pub struct CompactPlanner {
     changed: Mutex<Option<(String, Change)>>,
     /// The form that is being filled in.
     filling: Arc<Mutex<Option<Filling>>>,
+    /// The steps of the last reply do that.
+    fills_in: AtomicBool,
     /// Held while the model answers what was asked about it.
     hearing: Arc<tokio::sync::Mutex<()>>,
     listening: Mutex<Option<Cancel>>,
@@ -1606,6 +1609,7 @@ impl CompactPlanner {
             before: Mutex::default(),
             changed: Mutex::default(),
             filling: Arc::default(),
+            fills_in: AtomicBool::default(),
             hearing: Arc::default(),
             listening: Mutex::default(),
             looks: Arc::default(),
@@ -1836,6 +1840,10 @@ impl Planner for CompactPlanner {
         Filling::new(&task.request).is_some()
     }
 
+    fn fills_in(&self) -> bool {
+        self.fills_in.load(Ordering::SeqCst)
+    }
+
     fn ready(&self) -> bool {
         self.inner.ready()
     }
@@ -1852,7 +1860,10 @@ impl Planner for CompactPlanner {
             let started = Instant::now();
             let model = self.inner.model().to_string();
             let asked = view.request.clone();
-            let filled = match self.fill(view).await {
+            let next = self.fill(view).await;
+            let fills_in = matches!(next, Some(Next::Ask(_) | Next::Say(_)));
+            self.fills_in.store(fills_in, Ordering::SeqCst);
+            let filled = match next {
                 Some(Next::Ask(questions)) => return self.fill_in(view, questions).await,
                 Some(Next::Say(steps)) => Some(steps),
                 Some(Next::Wait) | None => None,

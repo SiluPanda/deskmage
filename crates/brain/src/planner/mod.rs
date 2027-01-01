@@ -290,6 +290,11 @@ pub trait Planner: Send + Sync {
     fn lists(&self, _task: &TaskView) -> bool {
         false
     }
+    /// Whether the steps of its last reply fill in a form by rules of their
+    /// own, which also say when it may be sent.
+    fn fills_in(&self) -> bool {
+        false
+    }
     /// Whether a question can be answered now, with nothing to load first.
     fn ready(&self) -> bool {
         true

@@ -1,13 +1,15 @@
 //! A form in a page, filled in from what the request says and saved, up to
-//! what the user is told in the end. The page is a stand-in, and the model is
-//! scripted: no browser, no network. Time is tokio's paused clock.
+//! what the user is told in the end. And one that a model sends before it has
+//! filled it in. The page is a stand-in, and the model is scripted: no browser,
+//! no network. Time is tokio's paused clock.
 
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use deskmage_brain::planner::compact::CompactPlanner;
 use deskmage_brain::planner::mock::ScriptedPlanner;
-use deskmage_brain::task::{Task, TaskConfig, TaskOutcome};
+use deskmage_brain::planner::{Part, PlanRequest, Planner, Turn};
+use deskmage_brain::task::{Task, TaskConfig, TaskOutcome, TaskReport};
 use deskmage_core::events::{AxNotification, EventRouter};
 use deskmage_core::firewall::Firewall;
 use deskmage_core::gate::DenyAllGate;
@@ -45,8 +47,9 @@ struct Shown {
     values: [String; 3],
     menu: bool,
     saved: bool,
-    /// The buttons that were pressed.
+    /// The buttons that were pressed, and what was in the fields each time.
     pressed: Vec<&'static str>,
+    sent: Vec<[String; 3]>,
 }
 
 struct Page {
@@ -128,6 +131,8 @@ impl Page {
     fn press(&self, button: &'static str) {
         let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
         shown.pressed.push(button);
+        let values = shown.values.clone();
+        shown.sent.push(values);
         shown.menu = false;
         drop(shown);
         self.tell(AxNotification::FocusedElementChanged);
@@ -315,11 +320,98 @@ async fn a_form_is_not_sent_if_the_request_says_not_to() {
     }
 }
 
+/// What comes of a request, if `planner` plans its steps.
+async fn ask(engine: &Arc<Engine>, planner: &dyn Planner, request: &str) -> TaskReport {
+    let config = TaskConfig {
+        screenshots: None,
+        ..TaskConfig::default()
+    };
+    let secrets = Args::new();
+    let task = Task {
+        planner: Some(planner),
+        ..Task::new(engine, &config, &secrets)
+    };
+    task.run(request).await
+}
+
+const PRESS: &str = r#"{"op": "press", "target": {"label": "Submit", "role": "button"}}"#;
+
+/// The last thing that the model was told.
+fn told(req: &PlanRequest) -> String {
+    let Some(Turn::User(parts)) = req.turns.last() else {
+        panic!("the last turn is the user's");
+    };
+    let texts = parts.iter().filter_map(|p| match p {
+        Part::Text(t) => Some(t.as_str()),
+        Part::Image(_) => None,
+    });
+    texts.collect::<Vec<_>>().join("\n")
+}
+
+/// A small model pressed "Apply now", then filled in the fields, and pressed it
+/// again: an empty form went out first. Now the press waits, and so does all
+/// that comes after it.
+#[tokio::test(start_paused = true)]
+async fn a_form_is_filled_in_before_it_is_sent() {
+    let (page, engine) = open(Saves::After(Duration::ZERO));
+    let small = Arc::new(ScriptedPlanner::replies(
+        "small",
+        [
+            "press 9 \"Submit\"\nset 3 \"Name\" = \"Ann\"",
+            "set 3 \"Name\" = \"Dana\"\nset 5 \"Phone\" = \"555 0100\"\n\
+             set 7 \"City\" = \"Portland\"\npress 9 \"Submit\"",
+            "done the booking was sent",
+        ],
+    ));
+    let planner = CompactPlanner::new(small.clone());
+    let request = "book for Dana, 555 0100, Portland, and submit it";
+    let report = ask(&engine, &planner, request).await;
+    let prompts: Vec<String> = small.requests().iter().map(told).collect();
+    let line = "Did:\n- press \"Submit\" -> failed: still empty: \"Name\", \"Phone\", \"City\"\n";
+    assert!(prompts[1].contains(line), "{}", prompts[1]);
+    let after = prompts[1].split(line).nth(1).unwrap();
+    assert!(after.starts_with("Screen: "), "{after}");
+    let done = matches!(report.outcome, TaskOutcome::Done { .. });
+    assert!(done && prompts.len() == 3, "{report:#?}");
+    let shown = page.shown.lock().unwrap_or_else(PoisonError::into_inner);
+    assert_eq!(shown.pressed, [SUBMIT]);
+    assert_eq!(shown.sent, [["Dana", "555 0100", "Portland"]]);
+}
+
+/// Nobody knows from the outside what a form needs, and the user may want it
+/// empty. So a model that presses again is not held up.
+#[tokio::test(start_paused = true)]
+async fn a_form_that_is_to_stay_empty_is_sent_at_the_second_press() {
+    let (page, engine) = open(Saves::After(Duration::ZERO));
+    let planner = ScriptedPlanner::replies("model", [PRESS, PRESS, "Done: it was sent"]);
+    let request = "leave all of it empty and submit it";
+    let report = ask(&engine, &planner, request).await;
+    let done = matches!(report.outcome, TaskOutcome::Done { .. });
+    assert!(done, "{report:#?}");
+    let why = told(&planner.requests()[1]);
+    assert!(why.contains("still_empty"), "{why}");
+    let shown = page.shown.lock().unwrap_or_else(PoisonError::into_inner);
+    assert_eq!(shown.pressed, [SUBMIT]);
+    assert_eq!(shown.sent, [["", "", ""]]);
+}
+
+/// "Fill in this form" has rules of its own for what the text does not say.
+#[tokio::test(start_paused = true)]
+async fn a_form_that_is_filled_in_by_rules_is_not_held_up() {
+    let (page, engine) = open(Saves::After(Duration::ZERO));
+    let small = ScriptedPlanner::replies("small", ["1: Dana\n2: -\n3: -"]);
+    let planner = CompactPlanner::new(Arc::new(small));
+    let request = "fill in this form: Dana. Then submit it.";
+    let report = ask(&engine, &planner, request).await;
+    let shown = page.shown.lock().unwrap_or_else(PoisonError::into_inner);
+    assert_eq!(shown.sent, [["Dana", "", ""]], "{report:#?}");
+}
+
 /// A model that presses "Submit" all the same does not get past the user. Nor
-/// if nobody told it to.
+/// if nobody told it to. The first press waits, as the form is empty, and the
+/// second is judged as ever.
 #[tokio::test(start_paused = true)]
 async fn a_model_that_sends_a_form_has_to_ask_unless_it_was_told_to() {
-    let press = r#"{"op": "press", "target": {"label": "Submit", "role": "button"}}"#;
     for (request, is_sent) in [
         ("answer the RSVP, but do not submit it", false),
         ("answer the RSVP. I'll look at it before it goes out", false),
@@ -330,18 +422,9 @@ async fn a_model_that_sends_a_form_has_to_ask_unless_it_was_told_to() {
         ("rellena el formulario y envíalo", true),
     ] {
         let (page, engine) = open(Saves::After(Duration::ZERO));
-        let planner = ScriptedPlanner::replies("model", [press, "Done: answered"]);
-        let config = TaskConfig {
-            screenshots: None,
-            ..TaskConfig::default()
-        };
-        let secrets = Args::new();
-        let task = Task {
-            planner: Some(&planner),
-            ..Task::new(&engine, &config, &secrets)
-        };
-        let outcome = task.run(request).await.outcome;
-        let denied = TaskOutcome::Denied { turn: 1, step: 0 };
+        let planner = ScriptedPlanner::replies("model", [PRESS, PRESS, "Done: answered"]);
+        let outcome = ask(&engine, &planner, request).await.outcome;
+        let denied = TaskOutcome::Denied { turn: 2, step: 0 };
         assert_eq!(outcome != denied, is_sent, "{request}: {outcome:?}");
         let shown = page.shown.lock().unwrap_or_else(PoisonError::into_inner);
         let sent = [SUBMIT].into_iter().filter(|_| is_sent);

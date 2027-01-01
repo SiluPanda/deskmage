@@ -128,6 +128,21 @@ fn the_model_is_told_what_a_field_takes() {
     assert_eq!(slow.as_deref(), Some(want));
 }
 
+/// And which fields a form still needs before it is sent.
+#[test]
+fn the_model_is_told_what_is_still_empty() {
+    let mut t = Translator::new(None, &[]);
+    let press = parse_step(r#"press 41 "Apply now""#).unwrap();
+    let empty = r#"still empty: "Name", "Email""#;
+    let told = did_line(&Did::Step {
+        action: Box::new(t.action(press).unwrap()),
+        failed: Some(StepError::StillEmpty(empty.into())),
+        idle: false,
+    });
+    let want = format!(r#"press "Apply now" -> failed: {empty}"#);
+    assert_eq!(told.as_deref(), Some(&*want));
+}
+
 #[test]
 fn the_prompt_is_the_one_the_model_was_trained_on() {
     let shared = shared();
