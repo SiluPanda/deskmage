@@ -510,6 +510,7 @@ On `failed` and `diverged` the daemon observes again before replying:
 | `timeout`, `condition_unavailable` | waiting |
 | `changed_during_confirmation` | the target changed while the human was deciding |
 | `not_frontmost`, `covered`, `no_text_field` | the step would have landed somewhere else: another app is in front, its window covers the target, or the focus is on a button that the words would press |
+| `for_a_person` | the step would answer "Are you human?" or the like for the user. Nobody can approve it: the user has to answer that |
 | `tool` | a shadow tool call failed: a missing file, a destination that exists, facts that changed, a timeout (since 1.1) |
 
 ## Errors
