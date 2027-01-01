@@ -191,11 +191,13 @@ impl Button {
 
 /// Whether there is a button below `fields` that ends a form.
 pub fn is_in_view(elements: &[Element], fields: &[Field]) -> bool {
-    let ends = |e: &Element| {
-        let mut words = SAVE.iter().chain(SUBMIT);
-        words.any(|w| starts_with(&plain(&e.label), w))
-    };
-    below(elements, fields).any(ends)
+    below(elements, fields).any(|e| ends(&e.label))
+}
+
+/// Whether a button called `label` ends a form.
+pub fn ends(label: &str) -> bool {
+    let mut words = SAVE.iter().chain(SUBMIT);
+    words.any(|w| starts_with(&plain(label), w))
 }
 
 /// Whether the button called `label` sends the form.

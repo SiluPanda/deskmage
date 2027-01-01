@@ -2307,9 +2307,8 @@ fn the_button_that_the_request_names_is_pressed() {
         assert_eq!(comes, format!("press {want}"), "{order}");
     }
     for (order, buttons) in [
-        ("save it", &["Back", "Next"][..]),
         // That does more than was asked for.
-        ("save it", &["Save and submit"]),
+        ("save it", &["Save and submit"][..]),
         ("submit it", &["Save draft"]),
         ("press Book now", &["Save draft", "Submit"]),
         ("submit it", &[]),
@@ -2353,4 +2352,137 @@ fn a_form_is_saved_where_the_button_is_not_below_it() {
     // The task knows no other way than those two.
     let (_, comes) = after_the_fields("fill in the form from my CV and submit it", &app);
     assert_eq!(comes, NOT_FOUND);
+}
+
+/// The first step of a form, and what comes after "Next step".
+const FIRST_STEP: &str = r#"
+        heading "Book a table"
+        heading "Step 1 of 2"
+        text_field "Name"
+        text_field "Guests"
+        text_field "Town"
+        button "Next step"
+        link "Imprint"
+"#;
+const SECOND_STEP: &str = r#"
+        heading "Book a table"
+        heading "Step 2 of 2"
+        text_field "Name"
+        text_field "Phone"
+        button "Back"
+        button "Book a table"
+"#;
+const A_TABLE: &str = "Fill in the form: Name Anna Berg, 2 guests, from Hamburg, for Ben Berg, \
+                       phone 555 0100";
+
+/// A task where the first step is filled in and `button` was pressed there, if it is.
+fn after_the_first_step(request: &str, first: &Arc<Snapshot>) -> (Play, String) {
+    let mut play = Play::new(request);
+    let asked = play.question(first);
+    assert_eq!(asked, ["1. Name", "2. Guests", "3. Town"]);
+    play.answer("1: Anna Berg\n2: 2\n3: Hamburg", |_| None);
+    let comes = play.at_the_bottom(first);
+    (play, comes)
+}
+
+#[test]
+fn a_form_goes_on_with_its_next_step() {
+    let (first, second) = (page("Book", FIRST_STEP), page("Book", SECOND_STEP));
+    let (mut play, comes) = after_the_first_step(A_TABLE, &first);
+    assert_eq!(comes, "press Next step");
+    // The page takes a moment.
+    assert_eq!(play.steps(&first, None), ["wait"]);
+    // The name in the second step is another one.
+    assert_eq!(play.question(&second), ["1. Name", "2. Phone"]);
+    play.answer("1: Ben Berg\n2: 555 0100", |_| None);
+    let done = "Done: Filled in 5 fields. Nothing was pressed to save or send it.";
+    assert_eq!(play.at_the_bottom(&second), done);
+}
+
+#[test]
+fn the_last_step_is_sent_only_if_the_request_says_so() {
+    let first = page("Book", FIRST_STEP);
+    let last = r#"
+        heading "Step 2 of 2"
+        static_text "Anna Berg, 2 guests"
+        button "Back"
+        button "Submit"
+"#;
+    let last = page("Book: all at a glance", last);
+    for (and, want) in [
+        (", and submit it", "press Submit"),
+        (
+            "",
+            "Done: Filled in 3 fields. Nothing was pressed to save or send it.",
+        ),
+    ] {
+        let request = format!("fill in the form{and}: Anna Berg, 2 guests, from Hamburg");
+        let (mut play, comes) = after_the_first_step(&request, &first);
+        assert_eq!(comes, "press Next step");
+        assert_eq!(play.at_the_bottom(&last), want, "{request}");
+    }
+}
+
+/// It may end the form, unless the page says that there is more.
+#[test]
+fn continue_leads_on_only_where_there_is_more() {
+    let with = |mark: &str, button: &str| {
+        let first = FIRST_STEP.replace("Step 1 of 2", mark);
+        page("Book", &first.replace("Next step", button))
+    };
+    let left = "Done: Filled in 3 fields. Nothing was pressed to save or send it.";
+    let goes_on = "press Continue";
+    for (mark, button, want) in [
+        ("Step 1 of 2", "Continue", goes_on),
+        ("Your details", "Continue", left),
+        ("Step 2 of 2", "Continue", left),
+        ("Your details", "Next", "press Next"),
+        ("Step 2 of 2", "Next", left),
+        ("Step 1 of 2", "Book now", left),
+    ] {
+        let (_, comes) = after_the_first_step(A_TABLE, &with(mark, button));
+        assert_eq!(comes, want, "{mark}, {button}");
+    }
+    let (_, comes) = after_the_first_step(
+        "fill in the form: Anna Berg, 2 guests, from Hamburg. Then save it",
+        &with("Your details", "Next"),
+    );
+    assert_eq!(comes, "press Next");
+}
+
+#[test]
+fn a_step_that_stays_is_told() {
+    let first = page("Book", FIRST_STEP);
+    let (mut play, comes) = after_the_first_step(A_TABLE, &first);
+    assert_eq!(comes, "press Next step");
+    assert_eq!(play.steps_failing(&first, ran_out), ["wait"]);
+    let told = "Question: I filled in 3 fields, but the form does not go on after \"Next step\". \
+                Please look at it.";
+    assert_eq!(play.steps(&first, None), [told]);
+}
+
+#[test]
+fn a_button_that_moved_is_pressed_again_for_the_next_step() {
+    let (first, second) = (page("Book", FIRST_STEP), page("Book", SECOND_STEP));
+    let mut play = Play::new(A_TABLE);
+    play.question(&first);
+    play.answer("1: Anna Berg\n2: 2\n3: Hamburg", |_| None);
+    let moved = |_: &str| Some(StepError::Shifted("moved".into()));
+    assert_eq!(play.steps_failing(&first, moved), ["press Next step"]);
+    assert_eq!(play.steps(&first, None), ["press Next step"]);
+    assert_eq!(play.question(&second), ["1. Name", "2. Phone"]);
+}
+
+/// What came before stays in view, and more comes below it.
+#[test]
+fn a_form_that_unfolds_is_asked_about_what_is_new() {
+    let first = page("Book", FIRST_STEP);
+    let more = FIRST_STEP.replace(
+        "        link",
+        "        text_field \"Phone\"\n        text_field \"Allergies\"\n        button \"Next step\"\n        link",
+    );
+    let (mut play, comes) = after_the_first_step(A_TABLE, &first);
+    assert_eq!(comes, "press Next step");
+    let asked = play.question(&page("Book", &more));
+    assert_eq!(asked, ["1. Phone", "2. Allergies"]);
 }

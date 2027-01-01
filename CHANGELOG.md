@@ -34,6 +34,9 @@ All notable changes to `deskmage` are documented in this file.
 - **"Fill in the booking form for Anna Berg, 2 people on Friday"** no longer gets the question
   "What goes in this form?". The request says it. If it leaves words to find, as in "ask them for
   a quote", the model goes through the form step by step.
+- **Forms that come in steps.** "Fill in this form: …" stopped at the end of the first step. Now it
+  goes on with "Next", or with "Continue" where the page says "Step 1 of 3". The last step is
+  sent only if you said so, as before.
 - **An empty form is not sent.** If a text said nothing about any field of a form, and you had
   asked to send it, "Submit" was pressed all the same. Now Deskmage asks what goes in the form.
 - **A date at the edge of the window can be set.** When only the frame of a date or a time was in

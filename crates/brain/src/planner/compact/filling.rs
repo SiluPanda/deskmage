@@ -29,10 +29,12 @@ use crate::task::{has_saved, not_saved, save_button};
 use crate::unsent::letter;
 
 mod ending;
+mod onward;
 mod pressed;
 mod told;
 
 use ending::End;
+use onward::{Came, Onward};
 use pressed::Pressed;
 
 const WHAT_GOES_IN: &str = "What goes in this form? Tell me after a colon, or say where it is, as in: \
@@ -53,6 +55,8 @@ const TRIES_AMID_CHANGES: u32 = 5;
 const PRESSES: usize = 3;
 /// So often it goes on down the page.
 const SCROLLS: u32 = 12;
+/// So often it goes on to the next step of a form.
+const STEPS: usize = 20;
 /// A text of fewer characters says nothing about a person.
 const SAYS_LITTLE: usize = 20;
 const MAX_TEXT: usize = 12_000;
@@ -529,6 +533,13 @@ pub struct Filling {
     /// text was.
     ends: Vec<String>,
     opens: usize,
+    /// What leads to the next step of the form was pressed.
+    onward: Option<Onward>,
+    /// How many steps are behind this one, and how often that was pressed here.
+    steps: usize,
+    tries_on: usize,
+    /// It was pressed, and this step stays.
+    held: Option<String>,
 }
 
 fn ask(question: &str) -> Next {
@@ -580,6 +591,10 @@ impl Filling {
             last: None,
             ends: Vec::new(),
             opens: 0,
+            onward: None,
+            steps: 0,
+            tries_on: 0,
+            held: None,
         })
     }
 
@@ -903,6 +918,9 @@ impl Filling {
                 return Some(wait.map_or_else(|| self.done(view), |w| Next::Say(json(&w))));
             }
         }
+        if let Some(next) = self.step_on(view, screen, missed) {
+            return Some(next);
+        }
         let fields = self.form(screen);
         if fields.is_empty() && !self.is_further_down(screen) {
             return match self.known.is_empty() {
@@ -992,6 +1010,60 @@ impl Filling {
         Some(self.further(view, elements, &fields))
     }
 
+    /// What comes after the press that leads to the next step of the form.
+    /// `None`: that one is here, or there was no such press, and all goes on.
+    fn step_on(&mut self, view: &TaskView, screen: &Snapshot, missed: bool) -> Option<Next> {
+        let mut onward = self.onward.take()?;
+        if missed {
+            return None;
+        }
+        let elements = &screen.elements;
+        // It may have one field, or none.
+        let fields = in_front(screen, 1);
+        let keys: Vec<String> = fields.iter().map(key).collect();
+        match onward.came(elements, &keys, &view.did) {
+            Came::Wait(wait) => {
+                self.onward = Some(onward);
+                Some(Next::Say(json(&wait)))
+            }
+            Came::Step { anew } => {
+                self.steps += 1;
+                (self.tries_on, self.scrolls) = (0, 0);
+                self.page = Some(title(screen).to_string());
+                if anew {
+                    self.leave_behind();
+                }
+                None
+            }
+            Came::Nothing => {
+                if self.asks_for_another(elements, &fields) {
+                    return None;
+                }
+                // Else it says at which field the page points.
+                if !self.refuses {
+                    self.held = Some(onward.button().to_string());
+                }
+                Some(self.done(view))
+            }
+        }
+    }
+
+    /// The fields of the step before are done with. One in the next may be called
+    /// the same, and is another.
+    fn leave_behind(&mut self) {
+        let step = self.steps;
+        for (_, key, _) in &mut self.known {
+            if !key.contains('\n') {
+                *key = format!("{step}\n{key}");
+            }
+        }
+        self.offered.clear();
+        self.boxes.clear();
+        self.refused.clear();
+        self.grouped.clear();
+        self.last = None;
+    }
+
     /// Whether it is known what goes in one of `fields`, and not in there yet.
     fn is_to_write(&mut self, fields: &[Field]) -> bool {
         let mut fields = fields.iter();
@@ -1066,14 +1138,21 @@ impl Filling {
 
     /// Whether there may be more of the form below what is in view.
     fn goes_on(&self, view: &TaskView, elements: &[Element], fields: &[Field]) -> bool {
-        let ends =
-            ending::is_in_view(elements, fields) || self.wish.end.find(elements, fields).is_some();
+        let ends = ending::is_in_view(elements, fields)
+            || self.wish.end.find(elements, fields).is_some()
+            || self.leads_on(elements, fields).is_some();
         // A bar with the button in it can be in view all the time.
         let is_cut = fields.iter().any(|f| is_cut_off(elements, f));
         let is_last = ends && !is_cut;
         let stuck = matches!(view.did.last(), Some(Did::Step { action, idle: true, .. })
             if matches!(**action, Action::Scroll { .. }));
         !is_last && !stuck && self.scrolls < SCROLLS
+    }
+
+    /// The button that leads to the next step of the form.
+    fn leads_on<'a>(&self, elements: &'a [Element], fields: &[Field]) -> Option<&'a Element> {
+        let goes = self.steps < STEPS && !onward::stays(self.asks());
+        goes.then(|| onward::button(elements, fields)).flatten()
     }
 
     /// All in view is seen to: what is below it, and then the end.
@@ -1098,6 +1177,14 @@ impl Filling {
             self.unpressed = None;
             self.ends.push(e.label.clone());
             return Self::press(e);
+        }
+        if let Some(e) = self.leads_on(elements, fields) {
+            if self.tries_on < PRESSES {
+                self.tries_on += 1;
+                self.onward = Onward::new(e, view, fields.iter().map(key).collect());
+                return Self::press(e);
+            }
+            self.held = Some(e.label.clone());
         }
         self.done(view)
     }
@@ -1211,6 +1298,12 @@ impl Filling {
                 ),
             },
         };
+        if let Some(button) = &self.held {
+            said = format!(
+                "Question: I filled in {set} field{s}, but the form does not go on after \
+                 {button:?}. Please look at it."
+            );
+        }
         for (why, names) in [
             (
                 "Worked out by the model, so please check",
