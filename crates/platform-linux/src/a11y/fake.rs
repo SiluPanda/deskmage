@@ -551,8 +551,10 @@ impl Accessible {
             d.asleep.retain(|b| *b != k.0);
             d.asked.push(k.0.clone());
             let mut told = HashMap::from([("explicit-name".into(), "true".into())]);
-            let tag = d.nodes[k].attributes.get_key_value("tag");
-            told.extend(tag.map(|(k, v)| (k.clone(), v.clone())));
+            for name in ["tag", "valuetext"] {
+                let its = d.nodes[k].attributes.get_key_value(name);
+                told.extend(its.map(|(k, v)| (k.clone(), v.clone())));
+            }
             Ok(told)
         })
     }

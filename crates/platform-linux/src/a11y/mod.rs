@@ -788,15 +788,26 @@ async fn part_of_text(
     Ok(Some((kind, text)))
 }
 
-/// The entry that is chosen in a list box. In the pages of Chromium and
-/// Firefox the box itself does not tell: what opens below it does, also while
-/// it is closed. `None`: it is what the box is called by, as in Qt, where that
-/// may have what was chosen when it was last open.
+/// The entry that is chosen in a list box. In the pages of Chromium the box
+/// itself does not tell: what opens below it does, also while it is closed. In
+/// Firefox that is there only while it is open, and the box tells by an
+/// attribute. (Older ones are like Chromium.) `None`: it is what the box is
+/// called by, as in Qt, where that may have what was chosen when it was last
+/// open.
 async fn chosen_in(conn: &Connection, of: &ObjRef, info: &NodeInfo) -> Option<String> {
+    let is_one = |n: &String| !n.trim().is_empty() && *n != info.name;
     let tells = match info.has(SELECTION) {
         true => of.clone(),
-        false if !attributes(conn, of).await.ok()?.contains_key("tag") => return None,
-        false => children(conn, of).await.ok()?.into_iter().next()?,
+        false => {
+            let mut told = attributes(conn, of).await.ok()?;
+            if !told.contains_key("tag") {
+                return None;
+            }
+            if let Some(chosen) = told.remove("valuetext") {
+                return Some(chosen).filter(is_one);
+            }
+            children(conn, of).await.ok()?.into_iter().next()?
+        }
     };
     let (b, p) = (tells.bus.as_str(), tells.path.as_str());
     let first = call(conn, b, p, SELECTION, "GetSelectedChild", &(0i32,)).await;
@@ -806,8 +817,7 @@ async fn chosen_in(conn: &Connection, of: &ObjRef, info: &NodeInfo) -> Option<St
     }
     let (b, p) = (entry.bus.as_str(), entry.path.as_str());
     let name = property::<String>(conn, b, p, ACCESSIBLE, "Name").await;
-    name.ok()
-        .filter(|n| !n.trim().is_empty() && *n != info.name)
+    name.ok().filter(is_one)
 }
 
 /// The names of all that can be chosen in the list box `of` of a web page, in

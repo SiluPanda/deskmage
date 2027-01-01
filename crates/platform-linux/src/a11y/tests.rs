@@ -2956,7 +2956,8 @@ fn open_list(d: &mut Desktop, k: f64) {
 }
 
 /// A closed list in a page: Chrome gives a character for what is in it as its
-/// text, Firefox no text at all. One that a page made by itself has a text,
+/// text, Firefox no text at all. Newer ones of that have nothing in it, and an
+/// attribute for what is chosen. One that a page made by itself has a text,
 /// GTK 3's boxes tell by themselves, and Qt's are called by it: what opens below
 /// that may have the choice from when it was last open.
 #[tokio::test]
@@ -2981,6 +2982,11 @@ async fn a_closed_list_says_what_is_chosen_in_it() {
     add(70, 4, of(70, "Plum"));
     add(80, 4, of(80, "City").text(""));
     add(90, 4, of(90, "Font"));
+    for (n, name, chosen) in [(100, "Sort by", "Price"), (110, "Size", "")] {
+        let mut list = of(n, name);
+        list.attributes.insert("valuetext".into(), chosen.into());
+        add(n as u32, 4, list);
+    }
     for (list, chosen) in [
         (90, "Fig"),
         (20, "Pear"),
@@ -3013,6 +3019,8 @@ async fn a_closed_list_says_what_is_chosen_in_it() {
         ("Plum", None),
         ("City", Some("")),
         ("Font", None),
+        ("Sort by", Some("Price")),
+        ("Size", None),
     ] {
         let e = find(s, label);
         assert_eq!(e.value.as_deref(), value, "{label}");

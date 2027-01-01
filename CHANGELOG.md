@@ -111,6 +111,8 @@ All notable changes to `deskmage` are documented in this file.
   there is just one: "Flyer" for "flyers", "Premium" for "the premium plan", "11-50" for 30 people.
   If there is none, the model hears what the list has. "Not applicable" is never taken for
   "Applicable".
+- **What is chosen in a list in Firefox on Linux is seen again.** Firefox 162 tells it in another way
+  than before, and the model read no value in any drop-down list.
 - **Resetting settings and calling something off ask first.** "Reset to Default", "Restore
   Defaults", "Cancel Subscription", "Cancel my order" and the like, in 18 languages, now bring the
   card, as "Delete" does. "Reset" or "Cancel" alone do not.
