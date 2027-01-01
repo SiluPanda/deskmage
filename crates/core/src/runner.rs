@@ -795,6 +795,8 @@ pub struct Engine {
     /// How many of the requests that are carried out say so or so about
     /// sending something ([`Engine::ask_before_sending`]).
     sending: Arc<[AtomicUsize; 3]>,
+    /// What was put in the fields of a site since then.
+    filled: Mutex<forms::Filled>,
     /// What may have opened the menu on the screen, of any batch.
     opener: Mutex<Option<Opener>>,
     /// Nothing was done since the last observation.
@@ -1585,6 +1587,7 @@ impl Engine {
             last_look: AtomicU64::new(0),
             menus_for: Mutex::new(None),
             sending: Arc::default(),
+            filled: Mutex::default(),
             opener: Mutex::new(None),
             looked: AtomicBool::new(false),
             typed: AtomicBool::new(false),
@@ -1749,6 +1752,9 @@ impl Engine {
     /// request that says not to, or does not say to
     /// ([`ActionContext::sending`](crate::firewall::ActionContext::sending)).
     pub fn ask_before_sending(&self, says: Sending) -> AsksFirst {
+        if self.sending() == Sending::Told {
+            *self.filled.lock().unwrap_or_else(|e| e.into_inner()) = forms::Filled::default();
+        }
         self.sending[says as usize].fetch_add(1, Ordering::SeqCst);
         AsksFirst(self.sending.clone(), says)
     }
@@ -4981,6 +4987,7 @@ impl Engine {
                 access_keys: false,
                 loses: None,
                 sending: Sending::Told,
+                ends_a_form: false,
             });
             let Action::OpenApp { name: other } = &action else {
                 unreachable!("made above")
@@ -6616,6 +6623,7 @@ impl Engine {
             returns: presses_return(action) && !is_terminal,
             default_button: default_button.as_ref(),
         };
+        let ends_a_form = self.ends_a_form(run, &sends).await;
         if let Some(e) = self.still_empty(run, sends).await {
             return stop_with(run, err_end(e), None, String::new());
         }
@@ -6651,6 +6659,7 @@ impl Engine {
             access_keys: self.primary.has_access_keys(),
             loses: self.loses(action, line_field, &app),
             sending: self.sending(),
+            ends_a_form,
         });
         // A text that is dropped there is pasted, and a line break in it runs.
         let its_app = |r: &Option<Resolved>| Some(r.as_ref()?.live.as_ref()?.app.clone());
@@ -6809,10 +6818,12 @@ impl Engine {
             let now = self.focused(t.source).await.ok().flatten();
             moving = Moving::to(t, run.mode, now, run.moving.take());
         }
-        let on = run.form.as_ref().and_then(|_| match &target {
-            Some(t) => Some((t.source, t.live.clone()?)),
-            None => Some((focus_source, focused.clone()?)),
-        });
+        let hears = run.form.is_some() || self.sending() != Sending::Told;
+        let on = match &target {
+            _ if !hears => None,
+            Some(t) => t.live.clone().map(|l| (t.source, l)),
+            None => focused.clone().map(|l| (focus_source, l)),
+        };
         let seq_before = self.router.bus().last_seq();
         let t_dispatch = Instant::now();
         let mut done = self
@@ -6856,8 +6867,11 @@ impl Engine {
                     if matches!(action, Action::SetValue { .. } | Action::Type { .. }) {
                         self.typed.store(true, Ordering::SeqCst);
                     }
-                    if let (Some(form), Some((source, on))) = (&run.form, &on) {
-                        form.done(action, *source, on);
+                    if let Some((source, on)) = &on {
+                        self.keep_filled(action, on);
+                        if let Some(form) = &run.form {
+                            form.done(action, *source, on);
+                        }
                     }
                     if let (Action::Key { combo, .. }, Some(mut before)) = (action, in_line) {
                         before.at = Instant::now();

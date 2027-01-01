@@ -16,6 +16,7 @@
 //!   exact action ([`crate::gate`]): sending messages, deleting data,
 //!   payments, credential entry, system settings, destructive shell commands.
 
+pub mod endings;
 mod lexicon;
 pub mod loss;
 pub mod normalize;
@@ -403,6 +404,9 @@ pub struct ActionContext<'a> {
     /// What the request says about sending something. Unless it says to, what
     /// sends a form, signs somebody up or books something asks first.
     pub sending: Sending,
+    /// The step ends a form with somebody's details in it, by where its button
+    /// is ([`endings`]). That one asks as well then, whatever it is called.
+    pub ends_a_form: bool,
 }
 
 /// What a request says about sending something.
@@ -1486,6 +1490,15 @@ fn choice_sends(label: &str) -> bool {
 }
 
 impl Sending {
+    /// The rule by which all that sends something asks, if there is one.
+    fn asks(self) -> Option<&'static str> {
+        match self {
+            Self::Told => None,
+            Self::NotTold => Some(NOT_ASKED_TO_SEND),
+            Self::ToldNotTo => Some(ASKED_NOT_TO_SEND),
+        }
+    }
+
     /// The same, for an entry of a list that is chosen.
     pub(crate) fn of_choice(self, label: &str) -> Self {
         if choice_sends(label) {
@@ -1675,6 +1688,13 @@ impl Firewall {
             }
         }
 
+        if let Some(why) = cats.sending.asks()
+            && ctx.ends_a_form
+            && !v.reasons.iter().any(|r| r.code == why)
+        {
+            let label = ctx.target.or(ctx.focused).map_or("", |t| &t.label);
+            v.add(RiskTier::Red, why, format!("{label:?} ends a form"));
+        }
         if let Some(loss) = ctx.loses {
             v.add(RiskTier::Red, "text_loss", loss.to_string());
         }
@@ -1728,12 +1748,7 @@ impl Firewall {
             && label.split_whitespace().count() == 1;
         let button = of.is_none_or(|t| matches!(t.role, Role::Button | Role::MenuItem));
         let a_list = lexicon::names_a_list(label);
-        let why = match cats.sending {
-            Sending::Told => None,
-            Sending::NotTold => Some(NOT_ASKED_TO_SEND),
-            Sending::ToldNotTo => Some(ASKED_NOT_TO_SEND),
-        };
-        if let Some(why) = why
+        if let Some(why) = cats.sending.asks()
             && !a_list
             && commits(label, of.map(|t| &t.role), cats)
         {

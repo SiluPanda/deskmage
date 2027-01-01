@@ -40,6 +40,7 @@ fn ctx<'a>(
         access_keys: false,
         loses: None,
         sending: Sending::Told,
+        ends_a_form: false,
     }
 }
 
@@ -2126,6 +2127,7 @@ fn drag_to_trash_is_red() {
         access_keys: false,
         loses: None,
         sending: Sending::Told,
+        ends_a_form: false,
     };
     assert_eq!(Firewall::default().classify(&c).tier, RiskTier::Red);
 }

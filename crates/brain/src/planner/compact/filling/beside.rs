@@ -1,0 +1,245 @@
+//! What is on a page with a form, and is none of it: buttons that empty it or
+//! open something, the search of the site, a newsletter. And which button ends
+//! the form, if its name does not tell, as with "Dispatch request".
+//!
+//! Names cannot say all of that, so the order of things counts as well. A
+//! newsletter has one field or two, and a button of its own. And a button
+//! belongs to the field before it.
+
+use std::collections::HashSet;
+use std::sync::LazyLock;
+
+use deskmage_core::firewall::endings::{self, undoes};
+use deskmage_core::firewall::normalize::label_key;
+use deskmage_core::firewall::{names_a_search, sends};
+use deskmage_core::snapshot::{Element, Role};
+
+use super::super::upward;
+use super::form::{Field, Takes, is_a_field};
+use super::{FIELDS, ending, onward};
+
+/// What a newsletter is called, and what it has to tell.
+const NEWS: &str = "\
+    newsletter newsletters news updates subscribe neuigkeiten aktuelles abonnieren boletín \
+    novedades suscríbete suscribirme suscribirse lettre infolettre nouveautés abonnez abonner \
+    novidades novità notiziario nieuwsbrief nieuws biuletyn nowości nyhetsbrev";
+
+/// What it asks for.
+const MAIL: &str = "email mail correo courriel";
+
+type Keys = LazyLock<HashSet<String>>;
+
+static NEWS_WORDS: Keys = LazyLock::new(|| keys(NEWS));
+
+fn keys(words: &str) -> HashSet<String> {
+    words.split_whitespace().map(label_key).collect()
+}
+
+fn has(said: &str, of: &HashSet<String>) -> bool {
+    label_key(said).split(' ').any(|w| of.contains(w))
+}
+
+/// Whether a button called `label` can be the one that ends a form.
+fn may_end(label: &str) -> bool {
+    endings::may_end(label) && !onward::leads_on(label, true)
+}
+
+/// Whether a button called `label` can lead to a form: it does not end one, and
+/// does nothing to one.
+pub fn may_lead_to_one(label: &str) -> bool {
+    !undoes(label) && !ending::ends(label) && !sends(label) && {
+        let first = label_key(label);
+        let first = first.split(' ').next().unwrap_or_default();
+        // "Open the form", "See the form", "Next: the form"
+        const TO_ONE: [&str; 6] = ["open", "see", "view", "show", "next", "back"];
+        TO_ONE.contains(&first) || may_end(label)
+    }
+}
+
+/// The page or the dialog that `i` is in.
+fn page(elements: &[Element], i: usize) -> Option<usize> {
+    upward(elements, i).find(|a| matches!(elements[*a].role, Role::WebArea | Role::Dialog))
+}
+
+/// Whether the element at `i` is `f`, or a part of it.
+fn is_part_of(elements: &[Element], i: usize, f: &Field) -> bool {
+    upward(elements, i).any(|a| f.at.contains(&a) || f.group == Some(a))
+}
+
+/// Whether the element at `i` is in a button, as the text of it is.
+fn is_in_a_button(elements: &[Element], i: usize) -> bool {
+    let mut around = upward(elements, i).skip(1);
+    around.any(|a| elements[a].role == Role::Button)
+}
+
+/// Whether the button at `i` is one of the form with `fields`, and not that of
+/// another field. None of them is in view once the form was scrolled on. Then
+/// it is another's if that is right before it.
+pub fn is_theirs(elements: &[Element], fields: &[Field], i: usize) -> bool {
+    let here = page(elements, i);
+    for b in (0..i).rev().filter(|b| page(elements, *b) == here) {
+        let role = &elements[b].role;
+        if is_a_field(role) {
+            return fields.iter().any(|f| is_part_of(elements, b, f));
+        }
+        if fields.is_empty() && matches!(role, Role::Heading | Role::Button | Role::Link) {
+            return true;
+        }
+    }
+    true
+}
+
+/// The button that ends the form with `fields`, by where it is: right after
+/// them, or the only one there is if none of them is in view. `None`: there is
+/// none, or it could be one of two.
+pub fn end<'a>(elements: &'a [Element], fields: &[Field]) -> Option<&'a Element> {
+    let last = fields.iter().flat_map(|f| f.at.iter().copied()).max();
+    let first = || elements.iter().position(|e| e.role == Role::WebArea);
+    let from = last.or_else(first)?;
+    let here = match last {
+        Some(_) => page(elements, from),
+        None => Some(from),
+    };
+    let after = (from + 1..elements.len()).filter(|i| page(elements, *i) == here);
+    let after = after.filter(|i| !is_in_a_button(elements, *i));
+    let mut found = None;
+    // Whether anything but buttons came after that.
+    let mut is_apart = false;
+    for i in after {
+        let e = &elements[i];
+        match &e.role {
+            _ if fields.iter().any(|f| is_part_of(elements, i, f)) => {}
+            Role::Heading if last.is_some() => break,
+            r if is_a_field(r) && last.is_some() => break,
+            Role::Button if !e.enabled || !is_theirs(elements, fields, i) => {}
+            Role::Button if sends(&e.label) => return Some(e),
+            Role::Button if may_end(&e.label) => match found {
+                None => (found, is_apart) = (Some(e), false),
+                Some(_) if is_apart && last.is_some() => {}
+                Some(_) => return None,
+            },
+            Role::Button => {}
+            _ => is_apart = true,
+        }
+    }
+    found
+}
+
+/// Fields of a page, and the button that ends them.
+#[derive(Default)]
+struct Part {
+    /// Which of the fields they are.
+    fields: Vec<usize>,
+    button: Option<usize>,
+    /// That button sends something by its name.
+    is_sent: bool,
+    /// The headings around them, and the texts.
+    headings: String,
+    texts: String,
+}
+
+impl Part {
+    /// Whether it is none of the form. `most`: so many fields has the largest
+    /// part of the page.
+    fn is_beside(&self, elements: &[Element], fields: &[Field], most: usize) -> bool {
+        static ADDRESS: Keys = LazyLock::new(|| keys(MAIL));
+        let is_a_line = |f: &&Field| {
+            let role = f.at.first().map(|i| &elements[*i].role);
+            role == Some(&Role::TextField) && matches!(f.takes, Takes::Text | Takes::Number)
+        };
+        let its: Vec<&Field> = self.fields.iter().map(|n| &fields[*n]).collect();
+        if its.len() > 2 || !its.iter().all(is_a_line) {
+            return false;
+        }
+        let button = self.button.map_or("", |b| &elements[b].label);
+        let is_lone = its.len() == 1;
+        let is_a_search = is_lone && (names_a_search(&its[0].name) || names_a_search(button));
+        let takes_mail =
+            |f: &&Field| has(&f.name, &ADDRESS) || has(&f.hint, &ADDRESS) || f.hint.contains('@');
+        let is_large = most >= FIELDS;
+        let tells_news = || {
+            has(button, &NEWS_WORDS)
+                || has(&self.headings, &NEWS_WORDS)
+                || its.iter().any(|f| has(&f.name, &NEWS_WORDS))
+                || is_large && has(&self.texts, &NEWS_WORDS)
+        };
+        let is_of_news = !button.is_empty() && its.iter().any(takes_mail) && tells_news();
+        is_a_search || is_of_news || is_large && is_lone && self.is_sent
+    }
+}
+
+/// `fields`, without the search of the site, a newsletter, and whatever else
+/// has one field and a button of its own.
+pub fn without(elements: &[Element], fields: Vec<Field>) -> Vec<Field> {
+    let parts = parts(elements, &fields);
+    let most = parts.iter().map(|p| p.fields.len()).max().unwrap_or(0);
+    let beside = parts
+        .iter()
+        .filter(|p| p.is_beside(elements, &fields, most));
+    let mut beside: HashSet<usize> = beside.flat_map(|p| p.fields.iter().copied()).collect();
+    // A search at the top of the page can do without a button.
+    for (n, two) in fields.windows(2).enumerate() {
+        let (at, next) = (two[0].at[0], two[1].at[0].max(two[0].at[0]));
+        let is_apart = elements[at..next].iter().any(|e| e.role == Role::Heading);
+        if is_apart && elements[at].role == Role::TextField && names_a_search(&two[0].name) {
+            beside.insert(n);
+        }
+    }
+    let all = fields.into_iter().enumerate();
+    all.filter(|(n, _)| !beside.contains(n))
+        .map(|(_, f)| f)
+        .collect()
+}
+
+/// The parts of the page that `fields` are in. Each ends with its button.
+fn parts(elements: &[Element], fields: &[Field]) -> Vec<Part> {
+    let Some(first) = fields.first().and_then(|f| f.at.first()) else {
+        return Vec::new();
+    };
+    let here = page(elements, *first);
+    let (mut parts, mut part) = (Vec::new(), Part::default());
+    // What may end the part, unless another field comes.
+    let mut last: Option<usize> = None;
+    let all = (here.map_or(0, |h| h + 1)..elements.len()).filter(|i| page(elements, *i) == here);
+    for i in all.filter(|i| !is_in_a_button(elements, *i)) {
+        let e = &elements[i];
+        if let Some(n) = fields.iter().position(|f| f.at.first() == Some(&i)) {
+            part.fields.push(n);
+            last = None;
+            continue;
+        }
+        if fields.iter().any(|f| is_part_of(elements, i, f)) {
+            continue;
+        }
+        let mut close = |part: &mut Part, button: usize, is_sent: bool| {
+            (part.button, part.is_sent) = (Some(button), is_sent);
+            parts.push(std::mem::take(part));
+        };
+        match e.role {
+            Role::Button if part.fields.is_empty() => part = Part::default(),
+            // "Send code" is about the field before it, and not the end.
+            Role::Button if has(&e.label, &HashSet::from(["code".into()])) => {}
+            Role::Button if names_a_search(&e.label) => close(&mut part, i, false),
+            Role::Button if ending::ends(&e.label) || sends(&e.label) => {
+                close(&mut part, i, !ending::saves(&e.label));
+                last = None;
+            }
+            Role::Button if last.is_none() && may_end(&e.label) => last = Some(i),
+            Role::Heading => {
+                if let Some(button) = last.take() {
+                    close(&mut part, button, false);
+                } else if has(&e.label, &NEWS_WORDS) && !part.fields.is_empty() {
+                    // The button of the form may be out of view.
+                    parts.push(std::mem::take(&mut part));
+                }
+                part.headings.push_str(&format!(" {}", e.label));
+            }
+            Role::StaticText | Role::Group => part.texts.push_str(&format!(" {}", e.label)),
+            _ => {}
+        }
+    }
+    part.button = last;
+    parts.push(part);
+    parts.retain(|p| !p.fields.is_empty());
+    parts
+}

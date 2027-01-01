@@ -35,8 +35,20 @@ All notable changes to `deskmage` are documented in this file.
   "What goes in this form?". The request says it. If it leaves words to find, as in "ask them for
   a quote", the model goes through the form step by step.
 - **Forms that come in steps.** "Fill in this form: …" stopped at the end of the first step. Now it
-  goes on with "Next", or with "Continue" where the page says "Step 1 of 3". The last step is
-  sent only if you said so, as before.
+  goes on with "Next", or with "Continue" where the page says "Step 1 of 3" or there is nothing
+  else to press. The last step is sent only if you said so, as before.
+- **Buttons with unusual names.** "Dispatch request" and "Get my quote" send a form as well. If you
+  did not ask to send it, Deskmage now asks before it presses the button that ends a form with
+  somebody's details in it, whatever that is called. If you did ask, "fill in this form and send
+  it: …" finds such a button, and no longer presses "Clear form" on the way to the fields.
+- **A search or a newsletter beside a form** no longer gets what belongs in the form, and its button
+  is not taken for the one that sends it.
+- **The form can be further down the page.** "Fill in this form: …" scrolls down to look for it, and
+  back up to a button that it has passed.
+- **"Submit it: …" counts although the text after it says "please submit the form".** And "No, do
+  not submit it" after the text counts, too.
+- **"I'm checking out at 10:00" is no wish to check anything.** It counted as "let me check it
+  first", and the form was not sent.
 - **An empty form is not sent.** If a text said nothing about any field of a form, and you had
   asked to send it, "Submit" was pressed all the same. Now Deskmage asks what goes in the form.
 - **A date at the edge of the window can be set.** When only the frame of a date or a time was in

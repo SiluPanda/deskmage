@@ -14,7 +14,7 @@
 use std::cmp::Reverse;
 use std::sync::Arc;
 
-use deskmage_core::action::{Action, Condition};
+use deskmage_core::action::{Action, Condition, Target};
 use deskmage_core::firewall::normalize::label_key;
 use deskmage_core::platform::PlatformError;
 use deskmage_core::runner::StepError;
@@ -28,6 +28,7 @@ use crate::task::days::Day;
 use crate::task::{has_saved, not_saved, save_button};
 use crate::unsent::letter;
 
+mod beside;
 mod ending;
 mod onward;
 mod pressed;
@@ -55,6 +56,8 @@ const TRIES_AMID_CHANGES: u32 = 5;
 const PRESSES: usize = 3;
 /// So often it goes on down the page.
 const SCROLLS: u32 = 12;
+/// So often it looks further down for a form that is not in view.
+const LOOKS: u32 = 3;
 /// So often it goes on to the next step of a form.
 const STEPS: usize = 20;
 /// A text of fewer characters says nothing about a person.
@@ -308,6 +311,12 @@ fn is_untouched(did: &[Did]) -> bool {
     })
 }
 
+/// Whether the page was scrolled just now, and did not move.
+fn is_stuck(did: &[Did]) -> bool {
+    matches!(did.last(), Some(Did::Step { action, idle: true, .. })
+        if matches!(**action, Action::Scroll { .. }))
+}
+
 /// Whether the last step was to press something, and that failed.
 fn did_not_press(did: &[Did]) -> bool {
     matches!(did.last(), Some(Did::Step { action, failed: Some(_), .. })
@@ -331,14 +340,8 @@ fn wait_for_a_page(view: &TaskView) -> Option<Next> {
     const TIMES: usize = 4;
     const EACH_MS: u32 = 500;
     let elements = &view.screen.as_deref()?.elements;
-    let page = elements.iter().position(|e| e.role == Role::WebArea)?;
-    let is_of_use = |i: usize| {
-        let role = &elements[i].role;
-        role.is_activatable() || role.is_text_input()
-    };
-    let mut inside = (page + 1..elements.len()).filter(|i| upward(elements, *i).any(|a| a == page));
-    let is_empty = !inside.any(is_of_use);
     let waits = view.did.iter().filter(|d| is_a_wait(d)).count();
+    let is_empty = on_the_page(elements)?.1 == 0;
     (is_empty && waits < TIMES && is_untouched(&view.did)).then(|| {
         Next::Say(json(&Action::WaitFor {
             any: vec![Condition::AxChanged(true)],
@@ -346,6 +349,18 @@ fn wait_for_a_page(view: &TaskView) -> Option<Next> {
             timeout_ms: EACH_MS,
         }))
     })
+}
+
+/// How much is on the page, and how much of that is to press or to fill in.
+fn on_the_page(elements: &[Element]) -> Option<(usize, usize)> {
+    let page = elements.iter().position(|e| e.role == Role::WebArea)?;
+    let inside = (page + 1..elements.len()).filter(|i| upward(elements, *i).any(|a| a == page));
+    let of_use = |i: &usize| {
+        let role = &elements[*i].role;
+        role.is_activatable() || role.is_text_input()
+    };
+    let inside: Vec<usize> = inside.collect();
+    Some((inside.len(), inside.iter().filter(|i| of_use(i)).count()))
 }
 
 /// The one of `choices` that `said` begins with, if it names no other. ("Not
@@ -374,6 +389,14 @@ fn also_called(name: &str) -> Vec<&str> {
 /// What opens the thing called `name`: a tab before a link, and that before
 /// the rest. `None` if there is none, or if two of a kind have it.
 fn opener<'a>(elements: &'a [Element], name: &str) -> Option<&'a Element> {
+    opener_among(elements.iter(), name)
+}
+
+/// The same, where not all of them come into question.
+fn opener_among<'a>(
+    elements: impl Iterator<Item = &'a Element>,
+    name: &str,
+) -> Option<&'a Element> {
     let kind = |r: &Role| match r {
         Role::Tab => Some(0),
         Role::Link => Some(1),
@@ -388,7 +411,7 @@ fn opener<'a>(elements: &'a [Element], name: &str) -> Option<&'a Element> {
             .iter()
             .any(|n| key.contains(&format!(" {} ", label_key(n))))
     };
-    let all = elements.iter().filter(|e| e.enabled && calls(e));
+    let all = elements.filter(|e| e.enabled && calls(e));
     let mut all: Vec<(i32, &Element)> = all.filter_map(|e| Some((kind(&e.role)?, e))).collect();
     all.sort_by_key(|(k, _)| *k);
     match &all[..] {
@@ -417,7 +440,7 @@ fn in_front(screen: &Snapshot, least: usize) -> Vec<Field> {
         elements[*i].role == Role::WebArea
             && (elements[*i].source != elements[0].source || is_in_front(*i))
     });
-    let forms = pages.map(|p| form::read(elements, p));
+    let forms = pages.map(|p| beside::without(elements, form::read(elements, p)));
     let form = forms.max_by_key(Vec::len).filter(|f| !f.is_empty());
     // Around a page is only what the browser itself has. On a Mac, three of
     // Chrome's buttons there open lists, as fields do.
@@ -540,6 +563,12 @@ pub struct Filling {
     tries_on: usize,
     /// It was pressed, and this step stays.
     held: Option<String>,
+    /// The button right after the last field in view, if it may end the form by
+    /// that, and how often the page was scrolled back to it.
+    may_end: Option<String>,
+    climbs: u32,
+    /// How often it looked for the form further down the page.
+    looks: u32,
 }
 
 fn ask(question: &str) -> Next {
@@ -595,6 +624,9 @@ impl Filling {
             steps: 0,
             tries_on: 0,
             held: None,
+            may_end: None,
+            climbs: 0,
+            looks: 0,
         })
     }
 
@@ -873,20 +905,84 @@ impl Filling {
         true
     }
 
-    /// The way to the form. `None`: a model may find it.
-    fn go_back(&self, elements: &[Element]) -> Option<Next> {
-        let back = self.back.as_deref();
-        let back = back.and_then(|b| {
+    /// The way to the form, which is not in view. `None`: a model may find it.
+    fn find_the_form(&mut self, view: &TaskView, screen: &Snapshot) -> Option<Next> {
+        let elements = &screen.elements;
+        let back = self.back.as_deref().and_then(|b| {
             let mut all = elements.iter().filter(|e| e.enabled && e.label == b);
             all.find(|e| e.role.is_activatable())
         });
-        let words = || {
-            let mut words = self.wish.form.iter().rev();
-            let way = words.find_map(|w| opener(elements, w));
-            // It is there already.
-            way.filter(|e| !(e.role == Role::Tab && e.selected))
+        if let Some(back) = back {
+            return Some(Self::press(back));
+        }
+        // A button that is called so can also send the form, or empty it.
+        let leads = |e: &&Element| e.role != Role::Button || beside::may_lead_to_one(&e.label);
+        let mut words = self.wish.form.iter().rev();
+        let way = words.find_map(|w| opener_among(elements.iter().filter(leads), w));
+        // It is there already.
+        let way = way.filter(|e| !(e.role == Role::Tab && e.selected));
+        if way.is_some_and(|e| e.role == Role::Tab) {
+            return way.map(Self::press);
+        }
+        let way = way.map(Self::press);
+        wait_for_a_page(view)
+            .or_else(|| self.look_down(view, screen, way.is_none()))
+            .or(way)
+    }
+
+    /// The step that brings more of the page into view, if the form may be there.
+    /// `is_lost`: nothing else leads to it.
+    fn look_down(&mut self, view: &TaskView, screen: &Snapshot, is_lost: bool) -> Option<Next> {
+        /// So much room a field needs above it for its name.
+        const NAME: f64 = 80.0;
+        /// One with less on it says no more than that it loads.
+        const LITTLE: usize = 3;
+        let elements = &screen.elements;
+        let (page, seen, by) = scrolled(elements)?;
+        let is_there =
+            on_the_page(elements).is_some_and(|(all, of_use)| of_use > 0 || all > LITTLE);
+        let at = page.token.index as usize;
+        let is_a_page = upward(elements, at).any(|a| elements[a].role == Role::WebArea)
+            || (at + 1..elements.len())
+                .any(|i| elements[i].role == Role::WebArea && upward(elements, i).any(|a| a == at));
+        if !is_there || !is_a_page || self.looks >= LOOKS || is_stuck(&view.did) {
+            return None;
+        }
+        // A page that is called like the form, or has the first of its fields.
+        let some = in_front(screen, 1);
+        let is_called_so = || {
+            let headings = elements.iter().filter(|e| e.role == Role::Heading);
+            let mut names = headings.map(|e| &*e.label).chain([title(screen)]);
+            names.any(|name| {
+                let name = label_key(name);
+                let mut words = name.split(' ');
+                words.any(|w| self.wish.form.iter().any(|f| f == w))
+            })
         };
-        back.or_else(words).map(Self::press)
+        if some.is_empty() && !is_lost && !is_called_so() {
+            return None;
+        }
+        // What is in view of the form stays there.
+        let tops = some
+            .iter()
+            .flat_map(|f| f.at.iter().copied().chain(f.group));
+        let top = tops.map(|i| elements[i].frame.y).reduce(f64::min);
+        let by = top.map_or(by, |top| by.min(top - seen.y - NAME));
+        if by < NAME {
+            // It fills the page, or it is none.
+            if is_called_so() {
+                self.page = Some(title(screen).to_string());
+                return self.next(view, false);
+            }
+            return None;
+        }
+        self.looks += 1;
+        #[allow(clippy::cast_possible_truncation)]
+        Some(Next::Say(json(&Action::Scroll {
+            target: Some(Target::token(page.token)),
+            dx: 0,
+            dy: by as i32,
+        })))
     }
 
     /// What to do on this screen. `None`: whatever the model thinks. `hears`:
@@ -924,7 +1020,7 @@ impl Filling {
         let fields = self.form(screen);
         if fields.is_empty() && !self.is_further_down(screen) {
             return match self.known.is_empty() {
-                true => self.go_back(elements).or_else(|| wait_for_a_page(view)),
+                true => self.find_the_form(view, screen),
                 false => Some(self.done(view)),
             };
         }
@@ -1021,14 +1117,25 @@ impl Filling {
         // It may have one field, or none.
         let fields = in_front(screen, 1);
         let keys: Vec<String> = fields.iter().map(key).collect();
-        match onward.came(elements, &keys, &view.did) {
+        let came = onward.came(elements, &keys, &view.did);
+        // "Continue" can have been the end of it.
+        let is_open = match came {
+            Came::Step { .. } => !fields.is_empty() || ending::is_in_view(elements, &fields),
+            _ => false,
+        };
+        if !is_open && onward.has_ended_it(view) {
+            self.ends.push(onward.button().to_string());
+            return Some(self.done(view));
+        }
+        match came {
             Came::Wait(wait) => {
                 self.onward = Some(onward);
                 Some(Next::Say(json(&wait)))
             }
             Came::Step { anew } => {
                 self.steps += 1;
-                (self.tries_on, self.scrolls) = (0, 0);
+                (self.tries_on, self.scrolls, self.climbs) = (0, 0, 0);
+                self.may_end = None;
                 self.page = Some(title(screen).to_string());
                 if anew {
                     self.leave_behind();
@@ -1144,15 +1251,32 @@ impl Filling {
         // A bar with the button in it can be in view all the time.
         let is_cut = fields.iter().any(|f| is_cut_off(elements, f));
         let is_last = ends && !is_cut;
-        let stuck = matches!(view.did.last(), Some(Did::Step { action, idle: true, .. })
-            if matches!(**action, Action::Scroll { .. }));
-        !is_last && !stuck && self.scrolls < SCROLLS
+        !is_last && !is_stuck(&view.did) && self.scrolls < SCROLLS
     }
 
     /// The button that leads to the next step of the form.
     fn leads_on<'a>(&self, elements: &'a [Element], fields: &[Field]) -> Option<&'a Element> {
         let goes = self.steps < STEPS && !onward::stays(self.asks());
-        goes.then(|| onward::button(elements, fields)).flatten()
+        let is_sent = self.wish.end.is_to_send();
+        goes.then(|| onward::button(elements, fields, is_sent))
+            .flatten()
+    }
+
+    /// The button that ends the form by where it is, if the request says to send
+    /// the form.
+    fn other_end<'a>(&self, elements: &'a [Element], fields: &[Field]) -> Option<&'a Element> {
+        let is_it = |e: &&Element| e.role == Role::Button && e.enabled;
+        let mut buttons = elements.iter().filter(is_it);
+        match &self.may_end {
+            _ if !self.wish.end.is_to_send() => None,
+            Some(name) => buttons.find(|e| e.label == *name),
+            // Nothing but that button is left in view, or there are no fields in
+            // the last step.
+            None => fields
+                .is_empty()
+                .then(|| beside::end(elements, fields))
+                .flatten(),
+        }
     }
 
     /// All in view is seen to: what is below it, and then the end.
@@ -1161,7 +1285,10 @@ impl Filling {
         if let Some(steps) = self.write_all(elements, fields) {
             return steps;
         }
-        if self.goes_on(view, elements, fields) {
+        if self.wish.end.is_to_send() && !fields.is_empty() {
+            self.may_end = beside::end(elements, fields).map(|e| e.label.clone());
+        }
+        if self.climbs == 0 && self.goes_on(view, elements, fields) {
             self.scrolls += 1;
             self.page = view.screen.as_deref().map(|s| title(s).to_string());
             return Next::Say(json(&scroll(elements, true)));
@@ -1172,13 +1299,24 @@ impl Filling {
         let end = &self.wish.end;
         // It can also be in a bar above the form.
         let above = || save_button(elements).filter(|_| end.only_saves());
-        if let Some(e) = end.find(elements, fields).or_else(above) {
+        let leads_on = self.leads_on(elements, fields);
+        let ends = end.find(elements, fields).or_else(above);
+        // One with a name of its own, if nothing else is there to press.
+        let ends = ends.or_else(|| {
+            let other = leads_on.is_none().then(|| self.other_end(elements, fields));
+            other.flatten()
+        });
+        if let Some(e) = ends {
             self.ended = Pressed::new(e, view);
             self.unpressed = None;
             self.ends.push(e.label.clone());
             return Self::press(e);
         }
-        if let Some(e) = self.leads_on(elements, fields) {
+        if leads_on.is_none() && self.may_end.is_some() && self.climbs < self.scrolls {
+            self.climbs += 1;
+            return Next::Say(json(&scroll(elements, false)));
+        }
+        if let Some(e) = leads_on {
             if self.tries_on < PRESSES {
                 self.tries_on += 1;
                 self.onward = Onward::new(e, view, fields.iter().map(key).collect());

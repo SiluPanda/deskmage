@@ -6,6 +6,9 @@ use crate::platform::PlatformFuture;
 /// A page with a form in a browser, or the same in a window of an app.
 struct Desk {
     is_a_page: bool,
+    /// What the page shows, if it is another one, and what it shows after that.
+    shows: std::sync::Mutex<Vec<(Role, &'static str)>>,
+    next: Vec<(Role, &'static str)>,
     focus: Option<u64>,
     /// The button that Return presses, if the app tells.
     default: Option<u64>,
@@ -27,7 +30,15 @@ impl Desk {
             true => Role::WebArea,
             false => Role::Group,
         };
-        let all = [
+        let shows = self.shows.lock().unwrap().clone();
+        let is_other = !shows.is_empty();
+        let shows = shows.into_iter().map(|(r, l)| (r, l, Some(1)));
+        let mut other = vec![
+            (Role::Window, "Shop", None),
+            (area.clone(), "Shop", Some(0)),
+        ];
+        other.extend(shows);
+        let jobs = vec![
             (Role::Window, "Jobs", None),
             (area, "Jobs", Some(0)),
             (Role::TextField, "Name", Some(1)),
@@ -45,6 +56,7 @@ impl Desk {
             (Role::Button, "Send", Some(0)),
             (Role::Button, "OK", Some(0)),
         ];
+        let all = if is_other { other } else { jobs };
         let all = (1..)
             .zip(all)
             .map(|(id, (role, label, parent))| RawElement {
@@ -103,6 +115,10 @@ impl PlatformAccessibility for Desk {
     fn perform(&self, h: NativeHandle, op: ElementOp) -> PlatformFuture<'_, ()> {
         // This one cannot be written to.
         let gone = h.0 == 12;
+        let on = self.live(h.0).filter(|l| l.label == "Continue");
+        if on.is_some() && matches!(op, ElementOp::Press) {
+            *self.shows.lock().unwrap() = self.next.clone();
+        }
         if !gone {
             self.done.lock().unwrap().push((h.0, op));
         }
@@ -193,6 +209,8 @@ async fn run(
 fn desk(is_a_page: bool, focus: Option<u64>, default: Option<u64>) -> Desk {
     Desk {
         is_a_page,
+        shows: std::sync::Mutex::default(),
+        next: Vec::new(),
         focus,
         default,
         done: std::sync::Mutex::default(),
@@ -341,4 +359,125 @@ async fn the_form_hears_what_was_done() {
     let done = ["Name", "Apply now", "Letter"];
     assert_eq!(*eye.done.lock().unwrap(), done);
     assert_eq!(*eye.asked.lock().unwrap(), ["Apply now"]);
+}
+
+/// The form of a shop, as it ends with `button`.
+fn shop(fields: &[&'static str], button: &'static str) -> Desk {
+    let fields = fields.iter().map(|f| (Role::TextField, *f));
+    let after = [(Role::CheckBox, "I agree"), (Role::Button, button)];
+    Desk {
+        shows: std::sync::Mutex::new(fields.chain(after).collect()),
+        ..desk(true, Some(3), None)
+    }
+}
+
+/// How `plan` ends on `desk` for a request that `says` so about sending.
+async fn asked(desk: Desk, says: Sending, plan: Vec<Action>) -> bool {
+    let e = Engine::new(EngineParts {
+        primary: Arc::new(desk),
+        primary_source: ElementSource::Ax,
+        extra: Vec::new(),
+        input: Arc::new(RecordingInput::default()),
+        overlay: None,
+        audio: None,
+        capture: None,
+        tools: None,
+        grounder: None,
+        decisions: None,
+        gate: Arc::new(DenyAllGate),
+        firewall: Firewall::default(),
+        config: EngineConfig::default(),
+    });
+    let _asks = e.ask_before_sending(says);
+    e.observe().await.unwrap();
+    let all = plan.len();
+    let (tx, rx) = mpsc::channel(all);
+    for a in plan {
+        tx.try_send(a).unwrap();
+    }
+    drop(tx);
+    let (id, mode, abort) = ("plan".into(), ExecMode::Background, BatchCancel::new());
+    let res = e.run_planned(id, mode, rx, None, None, None, abort).await;
+    match res.status {
+        BatchStatus::Completed => false,
+        status => {
+            let why = res.steps.last().unwrap();
+            assert!(why.reason.contains("_to_send"), "{status:?} {why:?}");
+            assert_eq!(res.steps.len(), all, "{status:?}");
+            true
+        }
+    }
+}
+
+/// A button with a name that says nothing of sending asks as well, if it ends a
+/// form with somebody's details in it and the request does not say to send it.
+#[tokio::test(start_paused = true)]
+async fn what_ends_a_form_asks_first_whatever_it_is_called() {
+    const QUOTE: [&str; 3] = ["Full name", "Email", "Roof size"];
+    const ROOF: [&str; 3] = ["Roof size", "Pitch", "Colour"];
+    let on = |label: &str| vec![press(label, "button")];
+    for (fields, button, asks) in [
+        (&QUOTE[..], "Dispatch request", true),
+        (&QUOTE, "Get my free quote", true),
+        (&QUOTE, "Clear form", false),
+        (&QUOTE, "Continue", false),
+        (&QUOTE, "Save draft", false),
+        // Nobody's details, and a log-in.
+        (&ROOF, "Work it out", false),
+        (&["Email", "Member number"], "Let me in", false),
+    ] {
+        for (says, asks) in [
+            (Sending::Told, false),
+            (Sending::NotTold, asks),
+            (Sending::ToldNotTo, asks),
+        ] {
+            let got = asked(shop(fields, button), says, on(button)).await;
+            assert_eq!(got, asks, "{button} with {says:?}");
+        }
+    }
+    let quote = || shop(&QUOTE, "Dispatch request");
+    let not = Sending::NotTold;
+    assert!(asked(quote(), not, vec![key("Return")]).await);
+    assert!(!asked(quote(), Sending::Told, vec![key("Return")]).await);
+    // That is a search for somebody.
+    let find = shop(&["Name", "City", "Postcode"], "Search");
+    assert!(!asked(find, not, vec![key("Return")]).await);
+}
+
+/// The end of a long form shows none of the fields that were filled in before.
+#[tokio::test(start_paused = true)]
+async fn the_end_of_a_long_form_is_known_by_what_was_written_before() {
+    let long = |fields: &[&'static str]| Desk {
+        next: vec![
+            (Role::TextField, "Anything else?"),
+            (Role::Button, "Dispatch request"),
+        ],
+        ..shop(fields, "Continue")
+    };
+    let set = |label: &str| Action::SetValue {
+        target: Target::label(label),
+        value: "x".into(),
+    };
+    let end = || ["Continue", "Dispatch request"].map(|b| press(b, "button"));
+    for (fields, asks) in [
+        (&["Full name", "Email", "Roof size"][..], true),
+        // Nobody's details, or only a part of a form.
+        (&["Roof size", "Pitch", "Colour"], false),
+        (&["Full name", "Roof size"], false),
+    ] {
+        let plan: Vec<_> = fields.iter().map(|f| set(f)).chain(end()).collect();
+        for (says, asks) in [(Sending::Told, false), (Sending::NotTold, asks)] {
+            let got = asked(long(fields), says, plan.clone()).await;
+            assert_eq!(got, asks, "{fields:?} with {says:?}");
+        }
+    }
+    // What was written on another site does not count.
+    let mut filled = Filled {
+        site: "roofs.example.com".into(),
+        fields: ["Email", "City", "Colour"].map(String::from).into(),
+    };
+    assert!(filled.is_about_somebody(Some("roofs.example.com")));
+    assert!(!filled.is_about_somebody(Some("news.example.com")));
+    filled.fields.pop_first();
+    assert!(!filled.is_about_somebody(Some("roofs.example.com")));
 }

@@ -4,8 +4,16 @@
 //! small model presses "Apply now" first, and fills in the fields afterwards.
 //! Here is found which button a step is about to press, on the screen as it is
 //! then. Once the step is done after all, the firewall judges it as ever.
+//!
+//! Not every button that sends a form says so: "Dispatch request", "Get my
+//! quote". Its place does, right after the fields, or what was done before: a
+//! long form shows others at its end. So the firewall is told that a step ends a
+//! form with somebody's details in it ([`ActionContext::ends_a_form`]).
+
+use std::collections::BTreeSet;
 
 use super::*;
+use crate::firewall::endings::{asks_for_details, may_send};
 use crate::firewall::{names_a_search, sends};
 
 /// Keeps an eye on the forms that the steps of a plan fill in and send
@@ -69,17 +77,158 @@ fn place_of(elements: &[Element], source: ElementSource, l: &LiveElement) -> Opt
     find(&same).or_else(|| find(&alike))
 }
 
+/// A field that is written into, or a part of one.
+fn is_written_into(role: &Role) -> bool {
+    role.is_text_input() || role.is_number_box() || controls::of_a_date(role)
+}
+
+/// Whether the element at `i` is in a field, as the button that opens a calendar
+/// is, and the hours of a time.
+fn is_in_a_field(elements: &[Element], i: usize) -> bool {
+    let mut all = around(elements, i).skip(1);
+    all.any(|a| is_written_into(&elements[a].role))
+}
+
 /// The button after `field` in the same page or dialog. One that is in a field
-/// belongs to that, as the one that opens a calendar.
+/// belongs to that.
 fn button_after(elements: &[Element], field: usize) -> Option<usize> {
-    let is_field = |r: &Role| r.is_text_input() || r.is_number_box() || controls::of_a_date(r);
-    let in_a_field = |i| around(elements, i).any(|a| is_field(&elements[a].role));
-    let is_button = |i: &usize| elements[*i].role == Role::Button && !in_a_field(*i);
+    let is_button = |i: &usize| elements[*i].role == Role::Button && !is_in_a_field(elements, *i);
     let button = (field + 1..elements.len()).find(is_button)?;
     (page_or_dialog(elements, button) == page_or_dialog(elements, field)).then_some(button)
 }
 
+/// A form that goes to somebody has so many fields, and asks who it is from.
+/// With fewer, it is one to log in, or to change a setting.
+const FIELDS: usize = 3;
+
+/// The fields of one site that were written into, for a request that does not say
+/// to send anything.
+#[derive(Debug, Default)]
+pub(super) struct Filled {
+    site: String,
+    fields: BTreeSet<String>,
+}
+
+impl Filled {
+    fn is_about_somebody(&self, site: Option<&str>) -> bool {
+        site == Some(&*self.site)
+            && self.fields.len() >= FIELDS
+            && self.fields.iter().any(|f| asks_for_details(f))
+    }
+}
+
+/// The site that `on` is on: the host of its page.
+fn site_of(on: &LiveElement) -> Option<&str> {
+    let url = on.app.url.as_deref()?;
+    let (_, rest) = url.split_once("://")?;
+    rest.split(['/', '?', '#']).next()
+}
+
+/// Whether the element at `i`, a button or a field, is in a form that asks for
+/// details of somebody, up to the button that ends another one. In a button
+/// there can be a text.
+fn is_about_somebody(elements: &[Element], i: usize) -> bool {
+    let is_button = |a: &usize| elements[*a].role == Role::Button;
+    let i = around(elements, i).find(is_button).unwrap_or(i);
+    let here = page_or_dialog(elements, i);
+    let is_here = |i: &usize| page_or_dialog(elements, *i) == here;
+    let ends = |i: &usize| {
+        let e = &elements[*i];
+        let is_end = e.role == Role::Button && (sends(&e.label) || may_send(&e.label));
+        is_end && !is_in_a_field(elements, *i)
+    };
+    let is_field = |i: &usize| {
+        let e = &elements[*i];
+        let is = is_written_into(&e.role) || matches!(e.role, Role::PopUpButton | Role::ComboBox);
+        is && !is_in_a_field(elements, *i) && !names_a_search(&e.label)
+    };
+    let before = (0..i).rev().filter(is_here).take_while(|i| !ends(i));
+    // There is nothing after the button that ends it.
+    let after = (i..elements.len()).filter(is_here);
+    let after = after.take_while(|i| !ends(i));
+    let fields: Vec<usize> = before.chain(after).filter(is_field).collect();
+    let asks = |i: &usize| asks_for_details(&elements[*i].label);
+    fields.len() >= FIELDS && fields.iter().any(asks)
+}
+
+/// Whether a Return in the field at `i` starts a search: by the first button after
+/// it that does anything with what is in the form.
+fn starts_a_search(elements: &[Element], i: usize) -> bool {
+    let here = page_or_dialog(elements, i);
+    let mut after = (i + 1..elements.len()).filter(|b| page_or_dialog(elements, *b) == here);
+    let does = |label: &str| names_a_search(label) || sends(label) || may_send(label);
+    let button = after.find(|b| elements[*b].role == Role::Button && does(&elements[*b].label));
+    button.is_some_and(|b| names_a_search(&elements[b].label))
+}
+
 impl Engine {
+    /// A field was written into.
+    pub(super) fn keep_filled(&self, action: &Action, on: &LiveElement) {
+        let writes = matches!(action, Action::SetValue { .. } | Action::Type { .. });
+        let site = site_of(on).filter(|_| writes && !names_a_search(&on.label));
+        let Some(site) = site.filter(|_| self.sending() != Sending::Told) else {
+            return;
+        };
+        let mut filled = self.filled.lock().unwrap_or_else(|e| e.into_inner());
+        if filled.site != site {
+            *filled = Filled {
+                site: site.into(),
+                ..Filled::default()
+            };
+        }
+        filled.fields.insert(on.label.clone());
+    }
+
+    /// The screen as it is now, if that can be read before `run` is cancelled.
+    async fn look_now(&self, run: &Run) -> Option<Arc<Snapshot>> {
+        let parts = tokio::select! {
+            biased;
+            () = run.cancel.cancelled() => return None,
+            parts = self.raw_snapshot() => parts.ok()?,
+        };
+        SnapshotRegistry::new().install(parts).ok()
+    }
+
+    /// Whether `step` ends a form with somebody's details in it, by what was
+    /// written on that site and by what the page shows. That only counts where
+    /// the request does not say to send anything.
+    pub(super) async fn ends_a_form(&self, run: &Run, step: &Sends<'_>) -> bool {
+        if !run.in_a_page || self.sending() == Sending::Told {
+            return false;
+        }
+        let clicks = presses(step.action) && !right_clicks(step.action);
+        let Some(on) = step.on.filter(|_| clicks || step.returns) else {
+            return false;
+        };
+        let may = match on.role {
+            Role::Button => may_send(&on.label),
+            // The text in a button.
+            _ if clicks => on.parent_label.as_deref().is_some_and(may_send),
+            _ => sends_from(on, step.action),
+        };
+        if !may {
+            return false;
+        }
+        let planned_on = {
+            let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            registry.current()
+        };
+        let has_it = |s: &Arc<Snapshot>| place_of(&s.elements, step.source, on).is_some();
+        let screen = match planned_on.filter(has_it) {
+            // The step before this one led to another page.
+            None => self.look_now(run).await,
+            screen => screen,
+        };
+        let elements = screen.as_ref().map_or(&[][..], |s| &s.elements);
+        let at = place_of(elements, step.source, on);
+        if !clicks && on.role != Role::Button && at.is_some_and(|at| starts_a_search(elements, at))
+        {
+            return false;
+        }
+        let filled = self.filled.lock().unwrap_or_else(|e| e.into_inner());
+        filled.is_about_somebody(site_of(on)) || at.is_some_and(|i| is_about_somebody(elements, i))
+    }
+
     /// Why `step` is not done yet, if it sends something: its plan has an eye
     /// on the form, and that is not ready.
     pub(super) async fn still_empty(&self, run: &Run, step: Sends<'_>) -> Option<StepError> {
@@ -103,12 +252,7 @@ impl Engine {
                 .on
                 .filter(|l| run.in_a_page && sends_from(l, step.action))?,
         };
-        let parts = tokio::select! {
-            biased;
-            () = run.cancel.cancelled() => return None,
-            parts = self.raw_snapshot() => parts.ok()?,
-        };
-        let screen = SnapshotRegistry::new().install(parts).ok()?;
+        let screen = self.look_now(run).await?;
         let all = &screen.elements;
         let at = place_of(all, step.source, on)?;
         let button = match pressed {

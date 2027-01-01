@@ -10,9 +10,11 @@
 use std::cmp::Reverse;
 use std::iter::once;
 
+use deskmage_core::firewall;
 use deskmage_core::firewall::normalize::label_key;
 use deskmage_core::snapshot::{Element, Role};
 
+use super::beside::is_theirs;
 use super::{Field, after};
 use crate::task::order_to_save;
 use crate::unsent::letter;
@@ -128,6 +130,7 @@ impl End {
             form,
             colon: None,
         };
+        let is_sent = is_sent && !is_taken_back(&given.words[given.last()..]);
         let mut buttons = asks.orders();
         buttons.extend(given.orders());
         buttons.retain(|b| is_sent || b.saves());
@@ -147,6 +150,12 @@ impl End {
         const GOES_ON: &str = "next continue back previous";
         let goes_on = |b: &Button| b.name.split(' ').any(|w| is_in(w, GOES_ON));
         self.buttons.iter().any(|b| !b.saves() && !goes_on(b))
+    }
+
+    /// Whether it says to send the form, whatever the button for that is called:
+    /// not "press Book now".
+    pub fn is_to_send(&self) -> bool {
+        self.buttons.iter().any(|b| b.starts == SUBMIT)
     }
 
     /// Whether it says to save the form, and to press nothing else.
@@ -191,7 +200,7 @@ impl Button {
 
 /// Whether there is a button below `fields` that ends a form.
 pub fn is_in_view(elements: &[Element], fields: &[Field]) -> bool {
-    below(elements, fields).any(|e| ends(&e.label))
+    below(elements, fields).any(|e| ends(&e.label) || firewall::sends(&e.label))
 }
 
 /// Whether a button called `label` ends a form.
@@ -210,12 +219,15 @@ pub fn saves(label: &str) -> bool {
     starts_with(&plain(label), SAVE[0]) && !sends(label)
 }
 
-/// The buttons after `fields`, or else on the page.
+/// The buttons after `fields`, or else on the page, but for those that belong to
+/// something beside the form.
 fn below<'a>(elements: &'a [Element], fields: &[Field]) -> impl Iterator<Item = &'a Element> {
     let last = fields.iter().flat_map(|f| f.at.iter().copied()).max();
     let page = || elements.iter().position(|e| e.role == Role::WebArea);
-    let after = elements.iter().skip(last.or_else(page).unwrap_or(0));
-    after.filter(|e| e.role == Role::Button)
+    let after = last.or_else(page).unwrap_or(0)..elements.len();
+    let buttons = after.filter(|i| elements[*i].role == Role::Button);
+    let theirs = buttons.filter(|i| is_theirs(elements, fields, *i));
+    theirs.map(|i| &elements[i])
 }
 
 /// The key of a label, where "Save & close" is "Save and close".
@@ -398,9 +410,38 @@ fn is_not_sent(said: &[Word]) -> bool {
     })
 }
 
+/// Whether `said`, the last sentence of what goes in the form, says not to send it
+/// after all: "No, do not submit it". "Do not send me a catalogue" is for whoever
+/// reads the form.
+fn is_taken_back(said: &[Word]) -> bool {
+    let is_all = |at: usize| {
+        let next = said.get(at + 1).filter(|w| w.gap == Gap::None);
+        next.is_none_or(|w| is_in(&w.text, "it this that them the anything yet now"))
+    };
+    let mut sends = (0..said.len()).filter(|at| is_in(&said[*at].text, "submit send"));
+    is_not_sent(said) && sends.all(is_all)
+}
+
+/// Whether the word at `at` is about a stay, and looks at nothing: "I'm checking
+/// out on Friday", "check in at 3 pm". Not so with "check in on it", or "check out
+/// the form".
+fn is_of_a_stay(said: &[Word], at: usize) -> bool {
+    let text = |at: usize| said.get(at).map_or("", |w| &*w.text);
+    let ends = |at: usize| said.get(at).is_none_or(|w| w.gap > Gap::None);
+    let is_when = |at: usize| {
+        let is = is_time(text(at)) || is_number(text(at)) || is_in(text(at), "the early late");
+        is && !ends(at)
+    };
+    is_in(text(at), "check checks")
+        && is_in(text(at + 1), "in out")
+        && (ends(at + 2)
+            || is_when(at + 2)
+            || is_in(text(at + 2), "at on around about by from until till") && is_when(at + 3))
+}
+
 /// Whether somebody but the one who reads `said` is to look at the form.
 fn is_looked_at(said: &[Word]) -> bool {
-    let looks = |at: &usize| is_in(&said[*at].text, LOOKS);
+    let looks = |at: &usize| is_in(&said[*at].text, LOOKS) && !is_of_a_stay(said, *at);
     (0..said.len()).filter(looks).any(|at| {
         let from = (0..=at).rev().find(|i| said[*i].gap == Gap::Sentence);
         let mut before = (from.unwrap_or(0)..at).rev();
@@ -607,10 +648,10 @@ impl Said<'_> {
                 continue;
             };
             let order = self.order(at, end, &button);
-            let order = order.filter(|_| self.colon.is_none_or(|colon| at < colon));
             // "Submit it. I mean, I will submit it."
             is_sent &= order.is_some() || !button.is_to_send() || self.is_past(at);
-            if order.is_some() {
+            // What comes after a colon goes in the form.
+            if order.is_some() && self.colon.is_none_or(|colon| at < colon) {
                 orders.push(button);
             }
             at = order.unwrap_or(end).max(at + 1);

@@ -1625,6 +1625,7 @@ impl Engine {
             access_keys: false,
             loses: None,
             sending: self.sending().of_choice(&info.label),
+            ends_a_form: false,
         });
         if verdict.requires_confirmation() && !run.approved {
             return Err(not_taken(

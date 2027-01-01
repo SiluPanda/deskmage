@@ -2023,7 +2023,12 @@ fn a_form_is_sent_only_if_the_request_says_so() {
         " from my CV and submit it. Leave me a note when it's done.",
         " from my CV, skip what you do not know and then submit it",
         " from my CV and submit it. If it does not answer a question, just skip it.",
+        " from my CV and submit it. I'm checking in at 3 pm.",
+        " and submit it: Dana Whitfield, 555 0100, Portland. I am checking out on Friday.",
         " and submit it: Dana Whitfield, 555 0100, Portland",
+        // What the text says itself takes nothing back.
+        " and submit it: Dana Whitfield, 555 0100, Portland. Please submit the form.",
+        " and submit it: Dana Whitfield, Portland, 555 0100. Duties: submit reports",
         ": Dana Whitfield, 555 0100, Portland. Then submit it. Thanks!",
         ": Dana Whitfield, 555 0100, Portland. Submit it.",
         ": I am Dana Whitfield, I do not smoke, I live in Portland. Then press Submit.",
@@ -2063,6 +2068,8 @@ fn a_form_is_sent_only_if_the_request_says_so() {
         " from my CV and make sure you can submit it",
         // Somebody looks at it first.
         " from my CV, I'll check it and submit it",
+        " from my CV, I want to check out the form, then submit it",
+        " from my CV, I'll check in on it, then submit it",
         " from my CV, I want to look at it, then submit it",
         " from my CV i will check it and submit it",
         " from my CV, my wife will check it and submit it",
@@ -2112,6 +2119,7 @@ fn a_form_is_sent_only_if_the_request_says_so() {
         " from my CV and send it to Ana",
         " from my CV and send it for review",
         " from my CV and submit it to my boss",
+        " and submit it: Dana Whitfield, 555 0100, Portland. No, do not submit it.",
         // Somebody else says so, in the text for the form.
         ": Dana Whitfield, 555 0100, Portland. Do not submit it",
         ": Dana Whitfield, 555 0100, Portland. I'll check it. Then submit it.",
@@ -2485,4 +2493,187 @@ fn a_form_that_unfolds_is_asked_about_what_is_new() {
     assert_eq!(comes, "press Next step");
     let asked = play.question(&page("Book", &more));
     assert_eq!(asked, ["1. Phone", "2. Allergies"]);
+}
+
+/// The same, where only numbers say which step it is: "Book a table (1/2)".
+#[test]
+fn numbers_say_which_step_it_is() {
+    let plain = |lines: &str, at: &str| {
+        let lines = lines.replace(&format!("        heading \"Step {at} of 2\"\n"), "");
+        let title = format!("Book a table ({at}/2)");
+        lines.replacen("Book a table", &title, 1)
+    };
+    let first = plain(FIRST_STEP, "1").replace("Next step", "Go on");
+    let (first, second) = (page("Book", &first), page("Book", &plain(SECOND_STEP, "2")));
+    let (mut play, comes) = after_the_first_step(A_TABLE, &first);
+    assert_eq!(comes, "press Go on");
+    assert_eq!(play.question(&second), ["1. Name", "2. Phone"]);
+}
+
+/// With an order to send the form, "Continue" is right either way: it leads to
+/// the next step, or it was the end.
+#[test]
+fn continue_ends_a_form_that_is_to_be_sent() {
+    let first = FIRST_STEP.replace("        heading \"Step 1 of 2\"\n", "");
+    let first = page("Book", &first.replace("Next step", "Continue"));
+    let request = "fill in the form and submit it: Anna Berg, 2 guests, from Hamburg, for Ben \
+                   Berg, phone 555 0100";
+    let (mut play, comes) = after_the_first_step(request, &first);
+    assert_eq!(comes, "press Continue");
+    let thanks = r#"
+        heading "Thank you!"
+        static_text "We have received your booking."
+        link "Back to the start"
+"#;
+    let done = "Done: Filled in 3 fields and pressed \"Continue\".";
+    assert_eq!(play.steps(&page("Book", thanks), None), [done]);
+
+    let (mut play, comes) = after_the_first_step(request, &first);
+    assert_eq!(comes, "press Continue");
+    let asked = play.question(&page("Book", SECOND_STEP));
+    assert_eq!(asked, ["1. Name", "2. Phone"]);
+    play.answer("1: Ben Berg\n2: 555 0100", |_| None);
+    let comes = play.at_the_bottom(&page("Book", SECOND_STEP));
+    assert_eq!(comes, "press Book a table");
+}
+
+/// Not every form is sent with "Submit". What comes after its last field is the
+/// button for that, if nothing says that it is another.
+#[test]
+fn the_last_button_ends_a_form_whatever_it_is_called() {
+    let request = |rest: &str| format!("fill in the form from my CV{rest}");
+    for (buttons, want) in [
+        (&["Dispatch request"][..], "Dispatch request"),
+        (&["Clear form", "Get my quote"], "Get my quote"),
+        (&["Get my quote", "Reset"], "Get my quote"),
+        (&["Save as draft", "Dispatch request"], "Dispatch request"),
+        (&["Upload a file", "Finalize entry"], "Finalize entry"),
+        (
+            &["Formular leeren", "Antrag einreichen"],
+            "Antrag einreichen",
+        ),
+        (&["Check in"], "Check in"),
+    ] {
+        let form = with_buttons(buttons);
+        let comes = |rest: &str| after_the_fields(&request(rest), &form).1;
+        assert_eq!(comes(" and submit it"), format!("press {want}"));
+        assert_eq!(comes(" and send it"), format!("press {want}"));
+        assert_eq!(comes(""), LEFT, "{buttons:?}");
+        assert_eq!(comes(", but do not submit it"), LEFT, "{buttons:?}");
+    }
+    for buttons in [
+        // It can be one or the other.
+        &["Get my quote", "Talk to an expert"][..],
+        // These end no form.
+        &["Clear form"],
+        &["Print", "Add another person"],
+        &["Back", "Help"],
+        &["Log in"],
+    ] {
+        let comes = after_the_fields(&request(" and submit it"), &with_buttons(buttons)).1;
+        assert_eq!(comes, NOT_FOUND, "{buttons:?}");
+    }
+}
+
+/// The form is longer than the screen: its last button is in view before the end
+/// of the page is, or the other way round.
+#[test]
+fn a_button_that_went_out_of_view_is_gone_back_to() {
+    let request = "fill in the form from my CV and submit it";
+    let form = with_buttons(&["Dispatch request"]);
+    let mut play = Play::new(request);
+    play.filling.text = Some(CV.into());
+    play.question(&form);
+    play.answer("1: Dana Whitfield\n2: 555 0100\n3: Portland\n", |_| None);
+    assert_eq!(play.steps(&form, None), ["scroll"]);
+    let below = page("Job Desk", "heading \"About us\"\nlink \"Imprint\"\n");
+    assert_eq!(play.steps(&below, None), ["scroll"]);
+    // That was the end of the page: back up, and there it is.
+    let Some(Did::Step { idle, .. }) = play.view.did.last_mut() else {
+        panic!("{:?}", play.view.did);
+    };
+    *idle = true;
+    assert_eq!(play.steps(&below, None), ["scroll"]);
+    assert_eq!(play.steps(&form, None), ["press Dispatch request"]);
+}
+
+/// Beside a form there can be a search and a newsletter. They got its values, and
+/// their buttons were taken for the one that ends it.
+#[test]
+fn a_search_and_a_newsletter_are_none_of_the_form() {
+    let search = "text_field \"Search this site\"\nbutton \"Search\"\n";
+    let heading = "heading \"Contact us\"\n";
+    let fields = "text_field \"Name\"\ntext_field \"Phone\"\ntext_field \"City\"\n";
+    let news = "heading \"Our newsletter\"\ntext_field \"Email address\"\n\
+                button \"Subscribe\"\n";
+    let request = "fill in the form from my CV and submit it";
+    for (lines, want) in [
+        (
+            [search, heading, fields, "button \"Send message\"\n", news].concat(),
+            "press Send message",
+        ),
+        (
+            [news, search, heading, fields, "button \"Get in touch\"\n"].concat(),
+            "press Get in touch",
+        ),
+        ([search, heading, fields, news].concat(), NOT_FOUND),
+    ] {
+        let form = page("Contact", &lines);
+        let mut play = Play::new(request);
+        play.filling.text = Some(CV.into());
+        assert_eq!(play.question(&form), ["1. Name", "2. Phone", "3. City"]);
+        play.answer("1: Dana Whitfield\n2: 555 0100\n3: Portland\n", |_| None);
+        assert_eq!(play.at_the_bottom(&form), want, "{lines}");
+    }
+}
+
+/// "Clear form" and "Submit form" have the word in them too, and lead nowhere.
+#[test]
+fn only_what_leads_to_a_form_is_pressed_on_the_way_there() {
+    for (button, is_way) in [
+        ("Open the form", true),
+        ("To the form", true),
+        ("Booking form", true),
+        ("Clear form", false),
+        ("Submit form", false),
+        ("Reset the form", false),
+        ("Send form", false),
+        ("Save form", false),
+    ] {
+        let lines = format!("heading \"Welcome\"\nlink \"Imprint\"\nbutton \"{button}\"\n");
+        let mut play = Play::new(A_TABLE);
+        let screen = page("Home", &lines);
+        // It may look further down first.
+        let comes = (0..=LOOKS).find_map(|_| match play.at(&screen, None)? {
+            Next::Say(steps) => {
+                let told = play.run(&steps, |_| None).concat();
+                (told != "scroll").then_some(told)
+            }
+            _ => None,
+        });
+        let want = is_way.then(|| format!("press {button}"));
+        assert_eq!(comes, want, "{button}");
+    }
+}
+
+/// What is above the form can fill the screen.
+#[test]
+fn a_form_further_down_the_page_is_looked_for() {
+    let top = r#"
+        heading "Booking form"
+        static_text "We have been at the harbour since 1912."
+        static_text "Groups of more than ten, please call."
+        link "Our menu"
+"#;
+    let mut play = Play::new(A_TABLE);
+    assert_eq!(play.steps(&page("Book", top), None), ["scroll"]);
+    let asked = play.question(&page("Book", FIRST_STEP));
+    assert_eq!(asked, ["1. Name", "2. Guests", "3. Town"]);
+    // It does not go on for ever.
+    let mut play = Play::new(A_TABLE);
+    let top = page("Book", top);
+    for _ in 0..LOOKS {
+        assert_eq!(play.steps(&top, None), ["scroll"]);
+    }
+    assert!(play.at(&top, None).is_none());
 }

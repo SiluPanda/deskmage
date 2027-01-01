@@ -106,6 +106,18 @@ impl Pressed {
         both.is_some_and(|(before, now)| now.iter().any(|line| !before.contains(line)))
     }
 
+    /// The same, or a line in view says so that was not there before.
+    pub fn is_said(&self, view: &TaskView) -> bool {
+        let signs = |all: &[Element]| -> Vec<String> {
+            let texts = all.iter().filter(|e| !e.role.is_activatable());
+            texts.filter_map(|e| sign(&e.label)).collect()
+        };
+        let before = signs(&self.before.elements);
+        let now = view.screen.as_deref().map(|now| signs(&now.elements));
+        let is_new = |s: &String| !before.contains(s);
+        now.is_some_and(|now| now.iter().any(is_new)) || self.is_told(view)
+    }
+
     /// The step that waits for something to see. `None`: there was time
     /// enough for that.
     pub fn wait(&mut self, did: &[Did]) -> Option<Action> {

@@ -97,6 +97,7 @@ pub fn classify(action_json: &str, s: &Situation) -> Result<Verdict, String> {
         access_keys: cfg!(not(target_os = "macos")),
         loses: None,
         sending: s.request.as_deref().map_or(Sending::Told, sending),
+        ends_a_form: false,
     };
     Ok(Firewall::default().classify(&ctx))
 }
