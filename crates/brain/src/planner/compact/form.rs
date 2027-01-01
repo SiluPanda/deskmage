@@ -672,8 +672,12 @@ impl<'a> Reader<'a> {
             return None;
         }
         let texts = self.inside(i).filter_map(|t| self.own_text(t));
-        let mut texts = texts.filter(|t| !is_choice(t));
-        let name = texts.next().unwrap_or_else(|| e.label.clone());
+        let mut texts = texts.filter(|t| !is_choice(t)).peekable();
+        // All that is in it can be its name, and then the first of that is the
+        // question. Else it has a name of its own, and a note can come first.
+        let whole = label_key(&e.label);
+        let first = texts.next_if(|t| whole.starts_with(&label_key(t)));
+        let name = first.unwrap_or_else(|| e.label.clone());
         let mut field = Field::new(i, &name, Takes::Tick);
         field.optional |= is_optional(&e.label);
         texts.for_each(|t| field.say(&t));

@@ -867,6 +867,42 @@ fn a_button_can_say_to_choose_or_count() {
 /// What has scrolled out of view is said to be at the edge, all of it. The name of
 /// a question there does not belong to the one before.
 #[test]
+fn a_question_goes_by_its_own_name_and_not_by_a_note_in_it() {
+    let form = tree(
+        r#"
+web_area [4, 87, 1092, 809] "Casting call"
+  group [18, 514, 1049, 74] "Musical skills"
+    static_text [30, 514, 89, 20] "Musical skills"
+    group [30, 538, 1025, 17] "Check all that apply"
+      static_text [30, 539, 103, 14] "Check all that apply"
+    check_box [34, 558, 14, 13] "Singing" = "0"
+    check_box [126, 558, 14, 13] "Dancing" = "0"
+  group [16, 615, 1053, 39] "Available for weekends"
+    group [16, 615, 1053, 17] "Required for rehearsals"
+      static_text [16, 616, 122, 14] "Required for rehearsals"
+    radio_button [21, 634, 13, 14] "Yes" = "0"
+    radio_button [90, 634, 14, 14] "No" = "0"
+  group [16, 665, 1053, 39] "How do you get here? Pick one"
+    static_text [16, 665, 122, 14] "How do you get here?"
+    static_text [16, 680, 122, 14] "Pick one"
+    radio_button [21, 695, 13, 14] "By bus" = "0"
+    radio_button [90, 695, 14, 14] "On foot" = "0"
+  group [16, 715, 1053, 39] "Shirt size"
+    static_text [16, 715, 122, 14] "Question 4 of 4"
+    static_text [16, 730, 122, 14] "Shirt size"
+    radio_button [21, 745, 13, 14] "Small" = "0"
+    radio_button [90, 745, 14, 14] "Large" = "0""#,
+    );
+    let want = [
+        r#"Musical skills (Check all that apply): Any(["Singing", "Dancing"])"#,
+        r#"Available for weekends (Required for rehearsals): One(["Yes", "No"])"#,
+        r#"How do you get here? (Pick one): One(["By bus", "On foot"])"#,
+        r#"Shirt size (Question 4 of 4): One(["Small", "Large"])"#,
+    ];
+    assert_eq!(fields(&form), want);
+}
+
+#[test]
 fn a_name_out_of_view_is_still_one() {
     let form = tree(
         r#"

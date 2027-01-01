@@ -90,6 +90,9 @@ All notable changes to `deskmage` are documented in this file.
   little since the last look.
 - **A question keeps its name when the page scrolls.** In a long web form, a name that was just out
   of view counted as part of the question above it. The question it belongs to was then left blank.
+- **A question goes by its own name, not by a note in it.** Some pages name a question only for
+  screen readers, and show just a note above "Yes" and "No", such as "Required for rehearsals".
+  That note counted as the question, and it was left blank. Now the model reads both.
 
 ## [0.3.7] — 2026-12-31
 
