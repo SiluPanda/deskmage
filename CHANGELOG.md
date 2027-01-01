@@ -24,6 +24,13 @@ All notable changes to `deskmage` are documented in this file.
   too.
 - **"By post" is no order to post.** A choice such as "Delivery by post" or "Versand per Post"
   asked for your OK first, and so did a click into a field for the post code.
+- **Pages that move while they are filled in.** Many pages take back a hint or show another one
+  once a field is filled in, and the fields below it move. The steps after that failed with "the
+  screen changed". Now they go on if the field is still the only one of its name. A button that
+  has moved is looked at again first, as before.
+- **A scroll is over when the page has moved.** In a browser, Deskmage sometimes looked before
+  that, and planned its next steps on the old view. And a scroll failed if the page had changed a
+  little since the last look.
 
 ## [0.3.7] — 2026-12-31
 

@@ -1,0 +1,236 @@
+//! A page that moves while the steps of a plan are done.
+//!
+//! A scroll is done when it is sent, and the page shows it later: whoever looks
+//! before that plans the next steps on the old view. And a page that is filled
+//! in takes back a hint here and asks for more there, so that the fields after
+//! that are in another place, or made anew, when it is their turn.
+
+use super::*;
+
+/// How long an app may take to show anything of a scroll, and then to come to
+/// rest: browsers glide. At the end of a page nothing moves. How often to look.
+const SCROLL_SHOWS_WITHIN: Duration = Duration::from_millis(500);
+const SCROLL_RESTS_WITHIN: Duration = Duration::from_millis(600);
+const SCROLL_LOOK: Duration = Duration::from_millis(25);
+
+/// How many things in it tell whether it was scrolled. One alone may be in a
+/// bar that stays at the top.
+const LANDMARKS: usize = 5;
+
+/// Something in what is to be scrolled, and where that is.
+pub(super) struct Landmark {
+    source: ElementSource,
+    handle: NativeHandle,
+    at: Rect,
+}
+
+/// Is it there to hold what somebody fills in or chooses?
+fn holds_an_answer(role: &Role) -> bool {
+    role.is_text_input()
+        || role.is_number_box()
+        || controls::of_a_date(role)
+        || matches!(
+            role,
+            Role::CheckBox | Role::RadioButton | Role::PopUpButton | Role::Slider
+        )
+}
+
+/// Does the step fill something in, or press it? A right-click opens a menu.
+fn fills_in_or_presses(action: &Action) -> bool {
+    match action {
+        Action::SetValue { .. } | Action::Type { .. } | Action::FocusOrClick { .. } => true,
+        Action::Click { .. } | Action::Press { .. } => presses(action) && !right_clicks(action),
+        _ => false,
+    }
+}
+
+/// So is what `t` says of the element `l` right?
+fn is_what_it_says(t: &Target, l: &LiveElement) -> bool {
+    let (is, want) = (label_key(&l.label), t.label.as_deref().map(label_key));
+    want.is_none_or(|w| !w.is_empty() && label_matches(&is, &w, false))
+        && t.role
+            .as_deref()
+            .is_none_or(|r| Role::from_name(r) == l.role)
+}
+
+impl Engine {
+    /// What the ref in `t` stands for, although it is void or the element is
+    /// not where it was (`e`). A scroll is for whatever part of the window it
+    /// was, wherever that is now. And what a step fills in may be somewhere else,
+    /// or another object, once an earlier step of the plan has filled in something
+    /// else: it is the only one of its role and name, as it was before, and
+    /// nothing came up over the page. For a button all this is not enough: it
+    /// may do something else by now.
+    pub(super) async fn still_there(
+        &self,
+        run: &mut Run,
+        action: &Action,
+        t: &Target,
+        e: &StepError,
+    ) -> Option<Resolved> {
+        let void = matches!(e, StepError::Token(TokenError::Invalidated { .. }));
+        let token = t
+            .element
+            .filter(|_| void || matches!(e, StepError::Shifted(_)))?;
+        let (source, live) = match action {
+            Action::Scroll { .. } => self.same_object(token).await?,
+            a if fills_in_or_presses(a) => self.only_one_called(run, token).await?,
+            _ => return None,
+        };
+        if !is_what_it_says(t, &live) {
+            return None;
+        }
+        run.amid = Some(e.clone());
+        Some(Resolved {
+            source,
+            point: live.frame.center(),
+            live: Some(live),
+            recognized: None,
+            described: None,
+            blind: false,
+        })
+    }
+
+    /// What `token` stood for when the screen was last looked at.
+    fn was(&self, token: ElementToken) -> Option<(Arc<Snapshot>, Element, NativeHandle)> {
+        let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        let (el, handle) = reg.known(token)?;
+        Some((reg.current()?, el, handle))
+    }
+
+    /// The same object with the same role, wherever it is now.
+    async fn same_object(&self, token: ElementToken) -> Option<(ElementSource, LiveElement)> {
+        let (_, el, handle) = self.was(token)?;
+        let live = self.backend(el.source)?.read_live(handle).await.ok()?;
+        (live.role == el.role && live.identity == el.identity).then_some((el.source, live))
+    }
+
+    /// The only thing with the role and the name of what `token` stood for, if
+    /// that was the only one, too.
+    async fn only_one_called(
+        &self,
+        run: &Run,
+        token: ElementToken,
+    ) -> Option<(ElementSource, LiveElement)> {
+        let (screen, el, _) = self.was(token)?;
+        let name = label_key(&el.label);
+        if name.is_empty() || !holds_an_answer(&el.role) || !run.goes_on_with(&el, false) {
+            return None;
+        }
+        let is_it = |source: ElementSource, role: &Role, label: &str| {
+            source == el.source && *role == el.role && label_key(label) == name
+        };
+        let before = screen.elements.iter();
+        if before
+            .filter(|e| is_it(e.source, &e.role, &e.label))
+            .count()
+            != 1
+        {
+            return None;
+        }
+        let parts = self.raw_snapshot().await.ok()?;
+        {
+            let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            if reg.has_something_over_it(&parts) {
+                return None;
+            }
+        }
+        let now = parts.iter().flat_map(|p| {
+            let its = p.elements.iter();
+            its.filter(|e| is_it(p.source, &e.role, &e.label))
+        });
+        let now: Vec<&RawElement> = now.collect();
+        let [one] = now[..] else { return None };
+        let live = self.backend(el.source)?.read_live(one.handle).await.ok()?;
+        is_it(el.source, &live.role, &live.label).then_some((el.source, live))
+    }
+
+    /// Some of what is in `t`, from the top to the bottom, and where it is now.
+    pub(super) async fn landmarks(&self, t: &Resolved) -> Vec<Landmark> {
+        let Some(area) = t.live.as_ref().map(|l| l.frame) else {
+            return Vec::new();
+        };
+        let inside: Vec<NativeHandle> = {
+            let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(screen) = reg.current() else {
+                return Vec::new();
+            };
+            let its = screen.elements.iter().filter(|e| {
+                let small = e.frame.w > 0.0 && e.frame.h > 0.0 && e.frame.h * 2.0 < area.h;
+                e.source == t.source && small && area.contains(e.frame.center())
+            });
+            let mut its: Vec<&Element> = its.collect();
+            its.sort_by(|a, b| a.frame.center().y.total_cmp(&b.frame.center().y));
+            let last = its.len().saturating_sub(1);
+            let mut some: Vec<usize> = (0..LANDMARKS).map(|k| k * last / (LANDMARKS - 1)).collect();
+            some.dedup();
+            let some = some.into_iter().filter_map(|i| its.get(i));
+            some.filter_map(|e| reg.handle_of(e)).collect()
+        };
+        let Some(app) = self.backend(t.source) else {
+            return Vec::new();
+        };
+        let mut marks = Vec::new();
+        for handle in inside {
+            if let Ok(l) = app.read_box(handle).await {
+                marks.push(Landmark {
+                    source: t.source,
+                    handle,
+                    at: l.frame,
+                });
+            }
+        }
+        marks
+    }
+
+    /// Wait until any of `marks` is elsewhere, or gone, and then until they rest.
+    pub(super) async fn has_scrolled(&self, run: &Run, mut marks: Vec<Landmark>) {
+        if marks.is_empty() {
+            return;
+        }
+        let mut moved = false;
+        let mut end = Instant::now() + SCROLL_SHOWS_WITHIN;
+        while Instant::now() < end {
+            let next = Instant::now() + SCROLL_LOOK;
+            tokio::select! {
+                biased;
+                () = run.cancel.cancelled() => return,
+                () = tokio::time::sleep_until(next) => {}
+            }
+            if !self.move_on(&mut marks).await {
+                match moved {
+                    true => return,
+                    false => continue,
+                }
+            }
+            if !moved {
+                moved = true;
+                end = Instant::now() + SCROLL_RESTS_WITHIN;
+            }
+        }
+    }
+
+    /// Is any of `marks` somewhere else than before, or gone? They have their
+    /// new places then.
+    async fn move_on(&self, marks: &mut Vec<Landmark>) -> bool {
+        let before = marks.len();
+        let mut moved = false;
+        let mut still = Vec::new();
+        for mut m in marks.drain(..) {
+            let Some(app) = self.backend(m.source) else {
+                continue;
+            };
+            if let Ok(l) = app.read_box(m.handle).await {
+                moved |= !l.frame.approx_eq(&m.at, 0.5);
+                m.at = l.frame;
+                still.push(m);
+            }
+        }
+        moved |= still.len() < before;
+        *marks = still;
+        moved
+    }
+}
+
+#[cfg(test)]
+mod tests;

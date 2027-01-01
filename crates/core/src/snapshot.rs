@@ -1143,6 +1143,24 @@ impl SnapshotRegistry {
         Some((e, void))
     }
 
+    /// An element as the current snapshot has it, with its handle, whether its
+    /// ref holds or not. Not one of another page.
+    pub fn known(&self, token: ElementToken) -> Option<(Element, NativeHandle)> {
+        let e = match self.resolve(token) {
+            Ok(r) => r.element,
+            Err(_) => self.voided(token)?.0,
+        };
+        let handle = self.handle_of(&e)?;
+        Some((e, handle))
+    }
+
+    /// Does a fresh look have a window, a dialog or a menu that the current
+    /// snapshot has not?
+    pub fn has_something_over_it(&self, parts: &[RawSnapshot]) -> bool {
+        let snap = self.current.as_deref();
+        snap.is_none_or(|s| self.came_up(s, parts))
+    }
+
     /// How often something was voided so far, for [`Self::reaffirm`].
     pub fn changes(&self) -> u64 {
         self.changes

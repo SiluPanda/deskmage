@@ -23,6 +23,7 @@
 
 mod controls;
 mod forms;
+mod moves;
 
 pub use controls::are_a_date;
 pub use forms::{FormCheck, page_or_dialog};
@@ -5909,6 +5910,10 @@ impl Engine {
                     Ok(None)
                 }
                 Action::Scroll { dx, dy, .. } => {
+                    let marks = match target {
+                        Some(t) => self.landmarks(t).await,
+                        None => Vec::new(),
+                    };
                     match target {
                         Some(t) if t.live.is_some() && (!drive || in_its_page(action, t)) => {
                             match self
@@ -5937,6 +5942,7 @@ impl Engine {
                             self.input.scroll(at, *dx, *dy)?;
                         }
                     }
+                    self.has_scrolled(run, marks).await;
                     Ok(None)
                 }
                 Action::Drag { .. } | Action::WaitFor { .. } | Action::Expect { .. } => {
@@ -6332,7 +6338,10 @@ impl Engine {
         let target = match action.target() {
             Some(t) => match self.resolve_until_stopped(run, t, beyond).await {
                 Some(Ok(r)) => Some(r),
-                Some(Err(e)) => return stop_with(run, err_end(e), None, String::new()),
+                Some(Err(e)) => match self.still_there(run, action, t, &e).await {
+                    Some(r) => Some(r),
+                    None => return stop_with(run, err_end(e), None, String::new()),
+                },
                 None => {
                     let cause = self.abort_cause(run);
                     let end = StepEnd::Stop(BatchStatus::Aborted { cause });
