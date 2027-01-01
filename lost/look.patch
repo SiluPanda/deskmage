@@ -1,0 +1,34 @@
+diff --git a/crates/brain/src/planner/compact/filling/pressed.rs b/crates/brain/src/planner/compact/filling/pressed.rs
+index adbfb73..ddbe26d 100644
+--- a/crates/brain/src/planner/compact/filling/pressed.rs
++++ b/crates/brain/src/planner/compact/filling/pressed.rs
+@@ -94,7 +94,15 @@ impl Pressed {
+             true => open_windows(is) > open_windows(was),
+             false => title(&self.before) != title(now),
+         };
+-        by_its_window || buttons(is) < buttons(was) || new.iter().any(|i| is_sign(*i))
++        let shows = by_its_window || buttons(is) < buttons(was) || new.iter().any(|i| is_sign(*i));
++        if shows {
++            eprintln!("SIGN title {:?} -> {:?}, windows {} -> {}, buttons {} -> {}, of a page {of_a_page}", title(&self.before), title(now), open_windows(was), open_windows(is), buttons(was), buttons(is));
++            for i in (0..is.len()).filter(|i| new.contains(i)) {
++                eprintln!("SIGN new{} at {i} of {}: {:?} {:?}", if is_sign(i) { "" } else { " (does not count)" }, is.len(), shown(&is[i]), is[i].frame);
++                if let Some(p) = upward(is, i).nth(1) { eprintln!("SIGN   in {:?}", shown(&is[p])); }
++            }
++        }
++        shows
+     }
+ 
+     /// Whether all of the page's text says that it took the form, in a line
+@@ -103,7 +111,11 @@ impl Pressed {
+     pub fn is_told(&self, view: &TaskView) -> bool {
+         let now = view.text.as_deref().map(signs_in);
+         let both = self.told.as_ref().zip(now);
+-        both.is_some_and(|(before, now)| now.iter().any(|line| !before.contains(line)))
++        both.is_some_and(|(before, now)| {
++            let new: Vec<_> = now.iter().filter(|line| !before.contains(line)).collect();
++            if !new.is_empty() { eprintln!("SIGN told {new:?}"); }
++            !new.is_empty()
++        })
+     }
+ 
+     /// The step that waits for something to see. `None`: there was time
