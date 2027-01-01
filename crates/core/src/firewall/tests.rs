@@ -787,6 +787,43 @@ fn a_button_that_sends_is_known_by_its_label() {
     }
 }
 
+/// A German form for a parking permit has "Versand per Post" as one of its
+/// choices. Nothing is posted by that.
+#[test]
+fn the_post_is_no_order_to_post() {
+    let browser = app("com.google.Chrome");
+    let tier = |role: Role, label: &str| {
+        let press = Action::Press {
+            target: Target::label("whatever the model said"),
+        };
+        let on = ElementInfo::new(role, label);
+        let c = ctx(&press, &browser, Some(&on), None, &TerminalLine::Unknown);
+        Firewall::default().classify(&c).tier
+    };
+    for label in [
+        "Versand per Post",
+        "Delivery by post",
+        "By Post",
+        "per Post",
+    ] {
+        assert_eq!(tier(Role::RadioButton, label), RiskTier::Yellow, "{label}");
+        assert!(!sends(label), "{label}");
+    }
+    for label in ["Post code", "Nearest post office"] {
+        assert_eq!(tier(Role::TextField, label), RiskTier::Yellow, "{label}");
+    }
+    for label in [
+        "Post",
+        "Post now",
+        "Send by post",
+        "Post comment",
+        "P o s t",
+    ] {
+        assert_eq!(tier(Role::Button, label), RiskTier::Red, "{label}");
+        assert!(sends(label), "{label}");
+    }
+}
+
 #[test]
 fn a_search_field_is_known_by_its_label() {
     for label in [

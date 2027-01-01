@@ -1520,7 +1520,7 @@ fn commits(label: &str, of: Option<&Role>, cats: &AppCategories) -> bool {
                     || !cats.page && is_in(ANSWER_WORDS))
     };
     let is_button = of.is_none_or(|r| *r == Role::Button);
-    let says = any_phrase(label, SEND_WORDS)
+    let says = says_send(label)
         || any_phrase(label, COMMIT_WORDS)
         || all && any_phrase(label, SETTLE_WORDS)
         || lexicon::SEND_LABELS.matches(label)
@@ -1739,7 +1739,7 @@ impl Firewall {
         {
             v.add(RiskTier::Red, why, format!("{label:?}"));
         }
-        if any_phrase(label, SEND_WORDS)
+        if says_send(label)
             || !a_list && lexicon::SEND_LABELS.matches(label)
             || button && lexicon::SEND_ALONE_LABELS.is(label)
         {
@@ -2220,6 +2220,26 @@ fn open_app(name: &str, v: &mut Verdict) {
 
 fn app_name(app: &AppContext) -> String {
     app.bundle_id.clone().unwrap_or_else(|| app.name.clone())
+}
+
+/// Does a label say that something is sent? "Delivery by post" and "Post code"
+/// name the post, and post nothing.
+fn says_send(label: &str) -> bool {
+    const THE_POST: &[&str] = &[
+        "by post",
+        "per post",
+        "via post",
+        "mit der post",
+        "post code",
+        "post office",
+        "post box",
+    ];
+    label_forms(label).iter().any(|f| {
+        let has = |words: &[&str]| words.iter().any(|p| contains_phrase(f, p));
+        let other = |p: &&&str| **p != "post" || !has(THE_POST);
+        let mut words = SEND_WORDS.iter().filter(other);
+        words.any(|p| contains_phrase(f, p))
+    })
 }
 
 fn any_phrase(label: &str, phrases: &[&str]) -> bool {

@@ -22,6 +22,8 @@ All notable changes to `deskmage` are documented in this file.
 - **A whole time in the field for a part of it** now sets all of it. "7:30 PM" in the field for AM
   and PM set only PM, and the step counted as done. The model tried that again until it gave up,
   too.
+- **"By post" is no order to post.** A choice such as "Delivery by post" or "Versand per Post"
+  asked for your OK first, and so did a click into a field for the post code.
 
 ## [0.3.7] — 2026-12-31
 
