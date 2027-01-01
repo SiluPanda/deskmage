@@ -946,6 +946,12 @@ private func isInParagraphs(_ el: AXUIElement) -> Bool {
     return inside.contains { asString(copyAttr($0, "AXRole")) == "AXGroup" }
 }
 
+/// Safari has a box for a number as a text field, with its two arrows in it.
+private func hasArrows(_ field: Info) -> Bool {
+    guard field.role == "AXTextField" else { return false }
+    return field.children.prefix(4).contains { asString(copyAttr($0, "AXRole")) == "AXIncrementor" }
+}
+
 private func writeLive(
     _ w: inout JSONWriter, handle: UInt64, element: AXUIElement, info: Info, pid: pid_t
 ) {
@@ -967,6 +973,7 @@ private func writeLive(
     // nothing then: it looks up only what is typed.
     let typed = page != nil ? !isGecko(pid) || field && isInParagraphs(element) : field && isChromium(pid)
     if typed { w.field("by_keys", true) }
+    if page != nil, hasArrows(info) { w.field("number", true) }
     writeApp(&w, pid: pid, windowTitle: false, page: page.flatMap(pageAddress))
     w.endObject()
 }

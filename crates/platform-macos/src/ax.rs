@@ -79,6 +79,8 @@ struct ElementJson {
     #[serde(default)]
     by_keys: bool,
     #[serde(default)]
+    number: bool,
+    #[serde(default)]
     app: Option<AppJson>,
 }
 
@@ -129,7 +131,7 @@ impl ElementJson {
             secure: self.secure,
             parent_label: self.parent_label,
             autocomplete: None,
-            input_type: None,
+            input_type: self.number.then(|| "number".into()),
             by_keys: self.by_keys,
             identity: self.identity,
             handle: NativeHandle(self.handle),

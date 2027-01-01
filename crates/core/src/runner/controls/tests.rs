@@ -100,6 +100,8 @@ struct Ways {
     /// The box for a number takes only what is typed, as in Firefox on a Mac:
     /// what comes of that.
     typed: Option<Told>,
+    /// What that box is.
+    number: Numbers,
     /// Whether its boxes say if they are on.
     boxes: Boxes,
 }
@@ -136,6 +138,17 @@ enum Told {
     No,
     /// It is a text, and there.
     Text,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Numbers {
+    /// One for a number. It refuses a text.
+    Mac,
+    /// A text field. It says that it took any text, drops one that is no
+    /// number, and tells nothing as long as it is empty.
+    Windows,
+    /// A text field that is only typed into, and that leaves out most letters.
+    Linux,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -192,12 +205,14 @@ const MAC: Ways = Ways {
     late: false,
     lost: None,
     typed: None,
+    number: Numbers::Mac,
     boxes: Boxes::Tell,
 };
 /// Chrome and Edge on Windows.
 const WINDOWS: Ways = Ways {
     closes: None,
     entries: Role3::Row,
+    number: Numbers::Windows,
     ..MAC
 };
 /// A page's own list, in Chrome and Safari on a Mac.
@@ -213,6 +228,7 @@ const OWN: Ways = Ways {
 const LINUX: Ways = Ways {
     list: Role2::Combo,
     set: Told::No,
+    number: Numbers::Linux,
     ..MAC
 };
 /// GTK 4.
@@ -527,7 +543,15 @@ impl Page {
         }
         let name = (!self.its.silent).then(|| s.name.clone());
         is.push((NAME, Role::TextField, "Name", name, Some(0)));
-        is.push((HOURS, part, "Hours a week", Some(s.hours.clone()), Some(0)));
+        let (number, hours) = match self.its.number {
+            Numbers::Mac => (part, Some(s.hours.clone())),
+            Numbers::Windows => {
+                let hours = Some(s.hours.clone()).filter(|h| !h.is_empty());
+                (Role::TextField, hours)
+            }
+            Numbers::Linux => (Role::TextField, Some(s.hours.clone())),
+        };
+        is.push((HOURS, number, "Hours a week", hours, Some(0)));
         let volume = Some(match self.its.in_words {
             true => format!("{} of 100", s.volume),
             false => s.volume.to_string(),
@@ -615,7 +639,7 @@ impl Page {
             secure: false,
             parent_label: None,
             autocomplete: None,
-            input_type: None,
+            input_type: (h == HOURS && self.its.number != Numbers::Mac).then(|| "number".into()),
             by_keys: self.its.safari && h == BODY,
             identity: h,
             handle: e.handle,
@@ -757,8 +781,15 @@ impl PlatformAccessibility for Page {
                 ElementOp::SetValue(v) if h.0 == NAME && self.its.silent => {
                     self.state.lock().unwrap().name = v;
                 }
+                ElementOp::SetValue(v) if h.0 == HOURS && self.its.number == Numbers::Windows => {
+                    let fits = v.parse::<f64>().is_ok();
+                    self.state.lock().unwrap().hours = if fits { v } else { String::new() };
+                }
                 ElementOp::SetValue(v) => match self.its.set {
                     Told::Lie => {}
+                    Told::Text if h.0 == HOURS && v.parse::<f64>().is_err() => {
+                        return Err(PlatformError::NotTaken("it takes a number".into()));
+                    }
                     Told::Text if h.0 == VOLUME => {
                         self.state.lock().unwrap().volume = v.parse().unwrap();
                     }
@@ -781,7 +812,9 @@ impl PlatformAccessibility for Page {
             Ok(match op {
                 ElementOp::Press => self.its.presses,
                 ElementOp::SetValue(v) if one_line => !v.contains('\n'),
-                ElementOp::SetValue(_) if h.0 == HOURS => self.its.typed.is_none(),
+                ElementOp::SetValue(_) if h.0 == HOURS => {
+                    self.its.typed.is_none() && self.its.number != Numbers::Linux
+                }
                 ElementOp::SetValue(_) => !edits,
                 _ => true,
             })
@@ -864,7 +897,9 @@ impl PlatformInput for Page {
                 self.tells(at);
                 s.settle();
             }
-            (Key::Named(NamedKey::Delete), HOURS) if self.its.typed == Some(Told::Text) => {
+            (Key::Named(NamedKey::Delete), HOURS)
+                if self.its.typed == Some(Told::Text) || self.its.number == Numbers::Linux =>
+            {
                 s.hours.clear();
             }
             (Key::Char('a'), BODY) => {
@@ -911,6 +946,9 @@ impl PlatformInput for Page {
         if s.focus == HOURS && self.its.typed == Some(Told::Text) {
             let digits = text.chars().filter(char::is_ascii_digit);
             s.hours.extend(digits);
+        } else if s.focus == HOURS && self.its.number == Numbers::Linux {
+            let fits = |c: &char| c.is_ascii_digit() || "+-.eE".contains(*c);
+            s.hours.extend(text.chars().filter(fits));
         }
         if s.focus == BODY && s.loses > 0 {
             s.loses -= 1;
@@ -1510,6 +1548,8 @@ async fn a_time_goes_with_its_half_of_the_day() {
             (hour, "16", "04/15/p"),
             (hour, "7", "07/15/p"),
             (hour, "0", "12/15/a"),
+            (hour, "4 PM", "04/15/p"),
+            (hour, "4 AM", "04/15/a"),
             (hour, "13:45", "01/15/p"),
         ] {
             let done = set(&e, ExecMode::Auto, name, value).await;
@@ -1542,10 +1582,13 @@ async fn a_field_that_takes_nothing_is_no_success() {
     let same = set(&e, ExecMode::Auto, "Name", "5").await;
     assert_eq!(same, BatchStatus::Completed);
     // A box for a number tells that nothing is in it.
-    for was in ["", "7"] {
+    for (was, says) in [
+        ("", "shows an empty field now"),
+        ("7", "shows what was there before"),
+    ] {
         page.state.lock().unwrap().hours = was.into();
-        let old = error(&set(&e, ExecMode::Auto, "Hours a week", "12").await);
-        assert!(old.contains("shows what was there before"), "{old}");
+        let now = error(&set(&e, ExecMode::Auto, "Hours a week", "12").await);
+        assert!(now.contains(says), "{now}");
     }
     let same = set(&e, ExecMode::Auto, "Hours a week", "7.0").await;
     assert_eq!(same, BatchStatus::Completed);
@@ -1560,7 +1603,7 @@ async fn a_field_that_takes_nothing_is_no_success() {
     for (typed, value, says) in [
         (Told::Text, "12", "done"),
         (Told::Text, "", "done"),
-        (Told::Text, "twelve", "shows an empty field"),
+        (Told::Text, "twelve", "takes a number, and shows none"),
         (Told::Lie, "12", "shows what was there before"),
         (Told::Lie, "", "shows what was there before"),
         (Told::Lie, "7.0", "done"),
@@ -1577,6 +1620,105 @@ async fn a_field_that_takes_nothing_is_no_success() {
         };
         assert!(says_now.contains(says), "{value:?}: {says_now}");
     }
+}
+
+/// What a text has besides its number does not fit in a box for that.
+#[test]
+fn a_text_has_one_number_or_it_has_none() {
+    for (text, number) in [
+        ("6 years", "6"),
+        ("6", "6"),
+        (" 6 ", "6"),
+        ("6.", "6"),
+        ("about 6.5 kg", "6.5"),
+        ("1,5 kg", "1.5"),
+        ("0,250 kg", "0.250"),
+        ("$1,200", "1200"),
+        ("1,234,567.89 USD", "1234567.89"),
+        ("50%", "50"),
+        ("30 m²", "30"),
+        ("#12", "12"),
+        ("6-year", "6"),
+        ("+6", "6"),
+        ("-5 °C", "-5"),
+        ("−5", "-5"),
+        ("full-time, 40 hours", "40"),
+        ("経験6年", "6"),
+    ] {
+        assert_eq!(only_number(text).as_deref(), Some(number), "{text:?}");
+    }
+    for text in [
+        "",
+        "six",
+        "6 or 7",
+        "6-7 years",
+        "1/2",
+        "6½",
+        "7:30",
+        "2027-01-31",
+        "1 200",
+        "1.200,50 €",
+        "1e5",
+        "B12",
+        "No.12",
+        ".5 miles",
+        "-$5",
+        "minus 5",
+        "Temperature - 5",
+        "6 and a half years",
+        "1.5 million",
+        "2 dozens",
+        "50k",
+        "7 am",
+        "7 p.m.",
+    ] {
+        assert_eq!(only_number(text), None, "{text:?}");
+    }
+}
+
+/// "6 years" is 6 to a box for a number, in the page of a browser on each
+/// system. What is no number leaves it empty, and that is no success.
+#[tokio::test(start_paused = true)]
+async fn a_box_for_a_number_gets_only_that() {
+    const NONE: &str = "this takes a number, and shows none now";
+    let mac = Ways {
+        set: Told::Text,
+        ..MAC
+    };
+    let typed = Ways {
+        typed: Some(Told::Text),
+        ..MAC
+    };
+    for (its, six, several) in [
+        (mac, "it takes a number", "it takes a number"),
+        (typed, NONE, "it shows another number now"),
+        (WINDOWS, NONE, NONE),
+        (LINUX, NONE, "it shows another number now"),
+    ] {
+        for mode in [ExecMode::Auto, ExecMode::Drive] {
+            let (page, e) = Page::new(Ways { chat: true, ..its });
+            for (value, shows) in [("6 years", "6"), ("$1,200", "1200"), ("7", "7")] {
+                let done = set(&e, mode, "Hours a week", value).await;
+                assert_eq!(done, BatchStatus::Completed, "{value}");
+                assert_eq!(page.state.lock().unwrap().hours, shows, "{value}");
+                // It has that now.
+                let done = set(&e, mode, "Hours a week", value).await;
+                assert_eq!(done, BatchStatus::Completed, "{value}");
+            }
+            for (value, why) in [("six", six), ("6 or 7", several)] {
+                let no = error(&set(&e, mode, "Hours a week", value).await);
+                assert_eq!(no, why, "{value}");
+            }
+        }
+    }
+    // A text field has all of it.
+    let (page, e) = Page::new(Ways {
+        silent: true,
+        ..MAC
+    });
+    let done = set(&e, ExecMode::Auto, "Name", "6 years").await;
+    assert_eq!(done, BatchStatus::Completed);
+    assert_eq!(page.state.lock().unwrap().name, "6 years");
 }
 
 /// Some sliders take a number, and some say so and stay where they are. The

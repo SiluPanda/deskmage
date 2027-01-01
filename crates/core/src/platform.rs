@@ -183,7 +183,8 @@ pub struct LiveElement {
     /// Web only: `autocomplete` attribute.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autocomplete: Option<String>,
-    /// Web only: `<input type>`.
+    /// `<input type>`, as DevTools tells it. The other ways to a page tell only
+    /// of "number", and Linux does of such a box in any app.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_type: Option<String>,
     /// Text has to be typed here. The pages of Safari and of Chromium on a
@@ -202,6 +203,12 @@ fn yes() -> bool {
 }
 
 impl LiveElement {
+    /// Does it take a number, and no other text?
+    pub fn takes_a_number(&self) -> bool {
+        let spins = matches!(&self.role, Role::Other(r) if r == "spinbutton");
+        spins || self.role.is_number_box() || self.input_type.as_deref() == Some("number")
+    }
+
     pub fn firewall_info(&self) -> crate::firewall::ElementInfo {
         crate::firewall::ElementInfo {
             role: self.role.clone(),

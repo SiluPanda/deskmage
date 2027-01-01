@@ -120,6 +120,74 @@ fn stays(l: &LiveElement, value: &str) -> Result<(), StepError> {
     }
 }
 
+// ---------------------------------------------------------------- numbers
+
+/// The number in `text`, if there is exactly one: "6" in "6 years", "1200" in
+/// "$1,200". Not in "B12", and not where a word makes another number of it, as
+/// in "1.5 million".
+fn only_number(text: &str) -> Option<String> {
+    const MAKE_ANOTHER: [&str; 10] = [
+        "minus", "half", "am", "pm", "k", "dozen", "hundred", "thousand", "million", "billion",
+    ];
+    let digit = |c: char| c.is_ascii_digit();
+    let (from, to) = (text.find(digit)?, text.rfind(digit)? + 1);
+    let (before, number, after) = (&text[..from], &text[from..to], &text[to..]);
+    let rest = format!("{before} {after}").replace('.', "").to_lowercase();
+    let mut words = rest.split(|c: char| !c.is_alphabetic());
+    let makes_another =
+        |w: &str| MAKE_ANOTHER.contains(&w) || MAKE_ANOTHER.contains(&w.trim_end_matches('s'));
+    // "6½", but "30 m²".
+    let more = |c: char| c.is_numeric() && !"²³".contains(c);
+    let another = words.any(makes_another) || rest.contains(more);
+    if another || before.ends_with(|c: char| c.is_ascii_alphabetic() || ".,".contains(c)) {
+        return None;
+    }
+    let dash = ['-', '−'];
+    let mut dashes = before.split_whitespace();
+    let sign = match dashes.any(|w| w.starts_with(dash) || w.ends_with(dash)) {
+        false => "",
+        true if before.trim_start().strip_prefix(dash) == Some("") => "-",
+        true => return None,
+    };
+    // "1,200", and "1,5" as many people write it.
+    let in_threes = || {
+        let long = |group: &str| group.split('.').next().map_or(0, str::len);
+        let first = number.find(',').is_some_and(|at| at <= 3) && !number.starts_with('0');
+        first && number.split(',').skip(1).all(|group| long(group) == 3)
+    };
+    let number = match in_threes() {
+        true => number.replace(',', ""),
+        false => number.replacen(',', ".", 1),
+    };
+    let plain = number.chars().all(|c| digit(c) || c == '.') && number.parse::<f64>().is_ok();
+    plain.then(|| sign.to_string() + &number)
+}
+
+/// A box that takes only a number gets that of a longer text.
+pub(super) fn numbered(action: &Action, t: &Resolved) -> Option<Action> {
+    let Action::SetValue { target, value } = action else {
+        return None;
+    };
+    t.live.as_ref().filter(|l| l.takes_a_number())?;
+    Some(Action::SetValue {
+        target: target.clone(),
+        value: only_number(value).filter(|n| n != value)?,
+    })
+}
+
+/// What such a box shows. One in a page tells of nothing by telling nothing.
+/// Others may never tell.
+pub(super) fn number_shown(l: &LiveElement) -> Option<&str> {
+    l.value.as_deref().or(l.input_type.as_ref().map(|_| ""))
+}
+
+/// Does such a box show `value` as `shown`? It may have a unit next to it.
+pub(super) fn is_the_number(value: &str, shown: &str) -> bool {
+    let number = |s: &str| s.trim().parse::<f64>().ok();
+    let has = number(shown).or_else(|| number(&only_number(shown)?));
+    shows_as(value, shown) || number(value).is_some_and(|n| Some(n) == has)
+}
+
 // ---------------------------------------------------------------- sliders
 
 /// Where a slider stands, if it tells that as a number.
@@ -897,24 +965,29 @@ impl Engine {
     ) -> Result<(), StepError> {
         /// Of a longer one the middle may not be told.
         const SHORT: usize = 200;
-        let number = |s: &str| s.trim().parse::<f64>().ok();
-        let tells = |l: &LiveElement, v: &str| match l.role.is_number_box() {
-            // It tells that it is empty.
-            true => number(value).is_some_and(|n| number(v) != Some(n)),
-            // One that is empty may never tell what is in it, and one that
-            // shows it in its own way shows no other text now.
-            false => {
-                let short = !v.trim().is_empty() && v.len() <= SHORT;
-                l.role.is_text_input() && short && !shows_as(value, v)
-            }
-        };
-        let before = t.live.as_ref();
-        let Some((l, was)) = before.and_then(|l| Some((l, l.value.as_deref()?))) else {
+        let Some(l) = t.live.as_ref() else {
             return Ok(());
         };
-        let tells = tells(l, was);
-        let edits = l.role == Role::TextArea && l.app.url.is_some();
-        let edits = edits && !told(l).is_empty() && !value.trim().is_empty();
+        let counts = l.takes_a_number();
+        let was = match counts {
+            true => number_shown(l),
+            false => l.value.as_deref(),
+        };
+        let Some(was) = was else {
+            return Ok(());
+        };
+        // One that is empty may never tell what is in it, and one that shows it
+        // in its own way shows no other text now.
+        let tells = match counts {
+            true => !is_the_number(value, was),
+            false => {
+                let short = !was.trim().is_empty() && was.len() <= SHORT;
+                l.role.is_text_input() && short && !shows_as(value, was)
+            }
+        };
+        let edits = l.role == Role::TextArea && l.app.url.is_some() && !told(l).is_empty();
+        // A box for a number tells that it is empty.
+        let edits = (edits || counts) && !value.trim().is_empty();
         if !tells && !edits {
             return Ok(());
         }
@@ -923,8 +996,11 @@ impl Engine {
         let is = |l: &LiveElement| !old(l) && !gone(l);
         let now = self.read_until(run, t, SHOWS_WITHIN, is).await;
         match now {
+            Some(l) if gone(&l) => Err(not_taken(match counts {
+                true => shows_none(value),
+                false => NOT_SHOWN,
+            })),
             Some(l) if old(&l) => Err(not_taken(OLD_VALUE)),
-            Some(l) if gone(&l) => Err(not_taken(NOT_SHOWN)),
             _ => Ok(()),
         }
     }

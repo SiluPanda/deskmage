@@ -1334,16 +1334,29 @@ fn amiss(text: &str, was: &str, now: &str) -> Option<&'static str> {
 /// The same for a box that takes a number, and tells it as one.
 fn not_the_number(text: &str, was: &str, now: &str) -> Option<&'static str> {
     let number = |s: &str| s.trim().parse::<f64>().ok();
-    let is = match text.trim().is_empty() {
-        true => number(now).is_none(),
-        false => number(now).is_some_and(|n| Some(n) == number(text)),
+    let digits = |s: &str| s.contains(|c: char| c.is_ascii_digit());
+    let is = match (digits(text), digits(now)) {
+        _ if text.trim().is_empty() => number(now).is_none(),
+        // It may have a word for a number, as for a month, and a number for a
+        // word, as for the half of the day.
+        (true, false) => !now.trim().is_empty(),
+        (false, true) => true,
+        _ => controls::is_the_number(text, now),
     };
     let why = match number(now) {
-        None => NOT_SHOWN,
+        None => shows_none(text),
         n if n == number(was) => OLD_VALUE,
         _ => "it shows another number now",
     };
     (!is).then_some(why)
+}
+
+/// Why such a box shows no number, where `text` was put in.
+fn shows_none(text: &str) -> &'static str {
+    match text.trim().parse::<f64>() {
+        Ok(_) => NOT_SHOWN,
+        Err(_) => "this takes a number, and shows none now",
+    }
 }
 
 /// A key was pressed that may send the focus elsewhere, and this had it. The
@@ -4435,17 +4448,22 @@ impl Engine {
     async fn typed_amiss(&self, run: &Run, field: &Resolved, text: &str) -> Option<&'static str> {
         let live = field.live.as_ref()?;
         let was = live.value.as_deref().unwrap_or_default();
-        if live.role.is_number_box() {
+        // A Return at the end may have sent it.
+        if text.ends_with(['\n', '\r']) {
+            return None;
+        }
+        if live.takes_a_number() {
+            // What comes after a Tab is in another field.
+            let text = text.split('\t').next().unwrap_or_default();
             // It tells what is in it, if that is only nothing.
-            let wrong = |l: &LiveElement| not_the_number(text, was, l.value.as_deref()?);
+            let wrong = |l: &LiveElement| not_the_number(text, was, controls::number_shown(l)?);
             let is = |l: &LiveElement| wrong(l).is_none();
             let now = self.read_until(run, field, controls::SHOWS_WITHIN, is);
             let wrong = now.await.as_ref().and_then(wrong);
             return wrong.filter(|_| !run.cancel.is_cancelled());
         }
         let typed = self.unshown().as_ref().is_some_and(|k| !k.terminal);
-        // A Return at the end may have sent it.
-        if !typed || run.left.is_some() || text.ends_with(['\n', '\r']) {
+        if !typed || run.left.is_some() {
             return None;
         }
         self.keys_show(run).await;
@@ -6315,6 +6333,8 @@ impl Engine {
             },
             None => None,
         };
+        let number = target.as_ref().and_then(|t| controls::numbered(action, t));
+        let action = number.as_ref().unwrap_or(action);
         let typed = match &target {
             Some(t) => self.typed_over(run, action, t).await,
             None => None,

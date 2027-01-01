@@ -11,6 +11,9 @@ All notable changes to `deskmage` are documented in this file.
   step that sends something in a web page or a dialog waits while fields of its form are empty,
   and the model is told which. If it presses again, the form goes out, as some fields can stay
   empty. This goes for every model. "Fill in this form: …" has its own rules, as before.
+- **A number field gets only the number.** "6 years" left the field empty in Chrome on Windows,
+  and the step counted as done. On a Mac it failed, and on Linux the field had "6e". Now 6 goes in.
+  If such a field shows no number afterwards, the step fails and says so.
 
 ## [0.3.7] — 2026-12-31
 

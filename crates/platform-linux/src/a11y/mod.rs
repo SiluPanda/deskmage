@@ -536,6 +536,16 @@ fn takes_keys_only(n: &NodeInfo) -> bool {
     n.role == role::SPIN_BUTTON && !n.states.has(state::EDITABLE)
 }
 
+/// Is it a box of the app `a` that takes a number, and no other text? In a page
+/// it has the number from its text.
+fn takes_a_number(n: &NodeInfo, a: &AppInfo) -> bool {
+    let set = match a.browser() {
+        true => !takes_keys_only(n),
+        false => n.has(VALUE),
+    };
+    n.role == role::SPIN_BUTTON && set
+}
+
 /// Firefox calls a time what it calls any group. What is in it tells: such
 /// numbers.
 fn mark_times(nodes: &mut [Walked]) {
@@ -1737,8 +1747,7 @@ async fn perform(
     let info = read_node(conn, obj, Reads::default()).await?;
     let (b, p) = (obj.bus.as_str(), obj.path.as_str());
     let refused = |what: &str| PlatformError::Backend(format!("the app refused to {what}"));
-    // In a page, such a box has its number from its text.
-    let number_box = info.role == role::SPIN_BUTTON && info.has(VALUE) && !a.browser();
+    let number_box = takes_a_number(&info, a) && !a.browser();
     let op = match op {
         ElementOp::Press if typed_into(info.role) => ElementOp::Focus,
         ElementOp::Open | ElementOp::ShowMenu if typed_into(info.role) => {
@@ -3212,7 +3221,11 @@ impl Inner {
             app.url = self.told(&obj.bus, self.page_of(conn, obj).await)?;
         }
         lock(&self.handles).keep(obj, inside.map(Arc::new), off);
-        Ok(live_element(obj, info, placed, app, parent_label))
+        let number = takes_a_number(&info, &a);
+        Ok(LiveElement {
+            input_type: number.then(|| "number".into()),
+            ..live_element(obj, info, placed, app, parent_label)
+        })
     }
 
     async fn snapshot(

@@ -560,6 +560,8 @@ async fn a_number_in_firefox_is_written() {
     let (ax, _server) = backend(&desk, None);
     let s = ax.snapshot(&visible()).await.unwrap().remove(0);
     let (hours, year) = (find(&s, "Hours").handle, find(&s, "Year").handle);
+    assert!(ax.read_live(hours).await.unwrap().takes_a_number());
+    assert!(!ax.read_live(year).await.unwrap().takes_a_number());
     let op = ElementOp::SetValue("6".into());
     assert!(ax.offers(hours, &op).await.unwrap());
     let set = async |field, v: &str| ax.perform(field, ElementOp::SetValue(v.into())).await;
@@ -594,6 +596,7 @@ async fn a_number_box_is_set_by_its_number() {
     let (ax, _server) = backend(&desk, None);
     let s = ax.snapshot(&visible()).await.unwrap().remove(0);
     let minute = find(&s, "Minute").handle;
+    assert!(ax.read_live(minute).await.unwrap().takes_a_number());
     let set = async |v: &str| ax.perform(minute, ElementOp::SetValue(v.into())).await;
     set("30").await.unwrap();
     set("07").await.unwrap();

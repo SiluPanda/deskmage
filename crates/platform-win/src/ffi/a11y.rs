@@ -960,6 +960,8 @@ impl Uia {
         // Once Firefox has emptied the editor of a page for somebody, the
         // cursor of some stays in front of each letter that is typed.
         let by_keys = n.in_firefox && n.role.is_text_input() && self.inside(fresh).next().is_some();
+        // (So are the parts of a date, which the engine knows by their names.)
+        let number = n.in_a_page && n.control_type == control::SPINNER;
         Ok(LiveElement {
             role: n.role,
             label: n.name,
@@ -971,7 +973,7 @@ impl Uia {
             secure: n.secure,
             parent_label,
             autocomplete: None,
-            input_type: None,
+            input_type: number.then(|| "number".into()),
             by_keys,
             identity: n.identity,
             handle,
