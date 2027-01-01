@@ -20,6 +20,10 @@ const SCROLL_RESTS_FOR: u32 = 3;
 /// bar that stays at the top.
 const LANDMARKS: usize = 5;
 
+/// What is this many times less high than the window is something in what is
+/// scrolled, and not that itself.
+const SMALL: f64 = 4.0;
+
 /// Something in what is to be scrolled, and where that is.
 pub(super) struct Landmark {
     source: ElementSource,
@@ -149,18 +153,23 @@ impl Engine {
     }
 
     /// Some of what is in `t`, from the top to the bottom, and where it is now.
+    /// A scroll can also be aimed at something small, such as a link in a page:
+    /// that moves along.
     pub(super) async fn landmarks(&self, t: &Resolved) -> Vec<Landmark> {
-        let Some(area) = t.live.as_ref().map(|l| l.frame) else {
+        let Some(live) = t.live.as_ref() else {
             return Vec::new();
         };
+        let area = live.frame;
         let inside: Vec<NativeHandle> = {
             let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
             let Some(screen) = reg.current() else {
                 return Vec::new();
             };
-            let its = screen.elements.iter().filter(|e| {
+            let all = screen.elements.iter().filter(|e| e.source == t.source);
+            let high = all.clone().map(|e| e.frame.h).fold(0.0, f64::max);
+            let its = all.filter(|e| {
                 let small = e.frame.w > 0.0 && e.frame.h > 0.0 && e.frame.h * 2.0 < area.h;
-                e.source == t.source && small && area.contains(e.frame.center())
+                small && area.contains(e.frame.center())
             });
             let mut its: Vec<&Element> = its.collect();
             its.sort_by(|a, b| a.frame.center().y.total_cmp(&b.frame.center().y));
@@ -168,7 +177,11 @@ impl Engine {
             let mut some: Vec<usize> = (0..LANDMARKS).map(|k| k * last / (LANDMARKS - 1)).collect();
             some.dedup();
             let some = some.into_iter().filter_map(|i| its.get(i));
-            some.filter_map(|e| reg.handle_of(e)).collect()
+            let some: Vec<NativeHandle> = some.filter_map(|e| reg.handle_of(e)).collect();
+            match some.is_empty() && area.h > 0.0 && area.h * SMALL < high {
+                true => vec![live.handle],
+                false => some,
+            }
         };
         let Some(app) = self.backend(t.source) else {
             return Vec::new();

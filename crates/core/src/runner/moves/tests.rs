@@ -222,7 +222,8 @@ fn scroll(target: Target) -> Action {
 }
 
 /// A scroll is over when the page shows it and has come to rest. Where that
-/// does not come, as at the end of a page, it is not waited for long.
+/// does not come, as at the end of a page, it is not waited for long. It may be
+/// aimed at the page or at something small in it.
 #[tokio::test(start_paused = true)]
 async fn a_scroll_is_over_when_the_page_has_moved() {
     for (later, glides, halts, by) in [
@@ -232,16 +233,19 @@ async fn a_scroll_is_over_when_the_page_has_moved() {
         (80, 200, 50, 300.0),
         (0, 1, 0, 0.0),
     ] {
-        let page = Page::new((ms(later), ms(glides), by), None, false);
-        *page.halts.lock().unwrap() = ms(halts);
-        let (status, took) = run(&page, &[("Courses", scroll)]).await;
-        assert!(status == BatchStatus::Completed, "{status:?}");
-        let there = match by > 0.0 {
-            true => ms(later + glides + halts),
-            false => SCROLL_SHOWS_WITHIN,
-        };
-        let soon = there + SCROLL_LOOK * (SCROLL_RESTS_FOR + 1);
-        assert!(took >= there && took <= soon, "{later}, {glides}: {took:?}");
+        for aim in ["Courses", "Email"] {
+            let page = Page::new((ms(later), ms(glides), by), None, false);
+            *page.halts.lock().unwrap() = ms(halts);
+            let (status, took) = run(&page, &[(aim, scroll)]).await;
+            assert!(status == BatchStatus::Completed, "{aim}: {status:?}");
+            let there = match by > 0.0 {
+                true => ms(later + glides + halts),
+                false => SCROLL_SHOWS_WITHIN,
+            };
+            let soon = there + SCROLL_LOOK * (SCROLL_RESTS_FOR + 1);
+            let well = took >= there && took <= soon;
+            assert!(well, "{aim}, {later}, {glides}: {took:?}");
+        }
     }
 }
 
