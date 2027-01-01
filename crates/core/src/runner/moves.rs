@@ -8,10 +8,13 @@
 use super::*;
 
 /// How long an app may take to show anything of a scroll, and then to come to
-/// rest: browsers glide. At the end of a page nothing moves. How often to look.
+/// rest: browsers glide. At the end of a page nothing moves. How often to look,
+/// and how many looks in a row find a page that rests where it was: one with a
+/// lot to draw may stand still for a moment on its way.
 const SCROLL_SHOWS_WITHIN: Duration = Duration::from_millis(500);
 const SCROLL_RESTS_WITHIN: Duration = Duration::from_millis(600);
 const SCROLL_LOOK: Duration = Duration::from_millis(25);
+const SCROLL_RESTS_FOR: u32 = 3;
 
 /// How many things in it tell whether it was scrolled. One alone may be in a
 /// bar that stays at the top.
@@ -188,7 +191,7 @@ impl Engine {
         if marks.is_empty() {
             return;
         }
-        let mut moved = false;
+        let (mut moved, mut rests) = (false, 0);
         let mut end = Instant::now() + SCROLL_SHOWS_WITHIN;
         while Instant::now() < end {
             let next = Instant::now() + SCROLL_LOOK;
@@ -198,11 +201,13 @@ impl Engine {
                 () = tokio::time::sleep_until(next) => {}
             }
             if !self.move_on(&mut marks).await {
-                match moved {
+                rests += 1;
+                match moved && rests >= SCROLL_RESTS_FOR {
                     true => return,
                     false => continue,
                 }
             }
+            rests = 0;
             if !moved {
                 moved = true;
                 end = Instant::now() + SCROLL_RESTS_WITHIN;

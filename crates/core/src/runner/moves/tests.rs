@@ -20,6 +20,8 @@ struct Page {
     /// and by so much.
     turned: Mutex<Option<Instant>>,
     scrolls: (Duration, Duration, f64),
+    /// It stands still for so long half way.
+    halts: Mutex<Duration>,
     change: Option<Change>,
     /// The browser says that something changed.
     tells: bool,
@@ -65,6 +67,7 @@ impl Page {
             all: Mutex::new(all),
             turned: Mutex::default(),
             scrolls,
+            halts: Mutex::default(),
             change,
             tells,
             router: OnceLock::new(),
@@ -86,6 +89,8 @@ impl Page {
         let (later, glides, by) = self.scrolls;
         let since = self.turned.lock().unwrap().map(|at| at + later);
         let since = since.map_or(Duration::ZERO, |at| Instant::now().duration_since(at));
+        let halts = *self.halts.lock().unwrap();
+        let since = since.min((glides / 2).max(since.saturating_sub(halts)));
         let share = (since.as_secs_f64() / glides.as_secs_f64()).min(1.0);
         let mut all = self.all.lock().unwrap().clone();
         for e in all.iter_mut().filter(|e| e.identity > 3) {
@@ -220,20 +225,22 @@ fn scroll(target: Target) -> Action {
 /// does not come, as at the end of a page, it is not waited for long.
 #[tokio::test(start_paused = true)]
 async fn a_scroll_is_over_when_the_page_has_moved() {
-    for (later, glides, by) in [
-        (0, 1, 300.0),
-        (150, 1, 300.0),
-        (80, 200, 300.0),
-        (0, 1, 0.0),
+    for (later, glides, halts, by) in [
+        (0, 1, 0, 300.0),
+        (150, 1, 0, 300.0),
+        (80, 200, 0, 300.0),
+        (80, 200, 50, 300.0),
+        (0, 1, 0, 0.0),
     ] {
         let page = Page::new((ms(later), ms(glides), by), None, false);
+        *page.halts.lock().unwrap() = ms(halts);
         let (status, took) = run(&page, &[("Courses", scroll)]).await;
         assert!(status == BatchStatus::Completed, "{status:?}");
         let there = match by > 0.0 {
-            true => ms(later + glides),
+            true => ms(later + glides + halts),
             false => SCROLL_SHOWS_WITHIN,
         };
-        let soon = there + SCROLL_LOOK * 3;
+        let soon = there + SCROLL_LOOK * (SCROLL_RESTS_FOR + 1);
         assert!(took >= there && took <= soon, "{later}, {glides}: {took:?}");
     }
 }

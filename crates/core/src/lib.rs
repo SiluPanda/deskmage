@@ -48,6 +48,7 @@ pub mod ground;
 pub mod input;
 pub mod keys;
 pub mod menus;
+pub mod offers;
 #[cfg(feature = "overlay")]
 pub mod overlay;
 pub mod platform;

@@ -28,6 +28,9 @@ All notable changes to `deskmage` are documented in this file.
   once a field is filled in, and the fields below it move. The steps after that failed with "the
   screen changed". Now they go on if the field is still the only one of its name. A button that
   has moved is looked at again first, as before.
+- **The browser's list of earlier entries no longer gets in the way.** Chrome shows what was
+  entered in such a field before, in a small window below it. When that came up on Linux, the
+  next step failed with "the screen changed".
 - **"Fill in the booking form for Anna Berg, 2 people on Friday"** no longer gets the question
   "What goes in this form?". The request says it. If it leaves words to find, as in "ask them for
   a quote", the model goes through the form step by step.

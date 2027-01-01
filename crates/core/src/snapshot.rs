@@ -33,6 +33,7 @@ use crate::firewall::is_calculator;
 use crate::firewall::normalize::label_key;
 use crate::geometry::Rect;
 use crate::menus::in_closed_menu;
+use crate::offers::in_offers;
 use crate::token::ElementToken;
 use crate::under::is_layer;
 
@@ -1095,7 +1096,8 @@ impl SnapshotRegistry {
         }
     }
 
-    /// Is there a window, a dialog or a menu that was not there?
+    /// Is there a window, a dialog or a menu that was not there? What a field
+    /// offers while somebody types in it ([`in_offers`]) is none of these.
     fn came_up(&self, snap: &Snapshot, parts: &[RawSnapshot]) -> bool {
         let comes_up = |e: &RawElement| e.role == Role::MenuItem || is_layer(&e.role);
         let new = |p: &RawSnapshot, e: &RawElement| {
@@ -1103,8 +1105,15 @@ impl SnapshotRegistry {
             let is_it = |i: &u32| snap.elements[*i as usize].role == e.role;
             !was.is_some_and(|its| its.iter().any(is_it))
         };
+        let has_the_keys = |e: &RawElement| e.focused && e.role.is_text_input();
         parts.iter().any(|p| {
-            let up = |(i, e)| comes_up(e) && new(p, e) && !in_closed_menu(&p.elements, i);
+            let offered = match p.elements.iter().any(has_the_keys) {
+                true => in_offers(&p.elements),
+                false => vec![false; p.elements.len()],
+            };
+            let up = |(i, e): (usize, &RawElement)| {
+                comes_up(e) && new(p, e) && !offered[i] && !in_closed_menu(&p.elements, i)
+            };
             p.elements.iter().enumerate().any(up)
         })
     }
@@ -1171,9 +1180,10 @@ impl SnapshotRegistry {
     /// with a name is still there (the same object, with the same role and
     /// name, in the same place) and no window, dialog or menu came up. A
     /// tooltip or a field's “clear” button that is new, what a field holds,
-    /// and a window's title do not matter. Nor do the commands of closed
-    /// menus, which `parts` need not have: they are read again when one is
-    /// pressed. `changes` is [`Self::changes`] from before the look.
+    /// and a window's title do not matter. Nor does what a field offers, if it
+    /// comes, goes or moves, nor do the commands of closed menus, which `parts`
+    /// need not have: they are read again when one is pressed. `changes` is
+    /// [`Self::changes`] from before the look.
     ///
     /// `typed`: deskmage has put text in a field since the snapshot, and a
     /// field that grows pushes aside what is next to it. Then places may be
@@ -1196,12 +1206,13 @@ impl SnapshotRegistry {
         let mut moved = Vec::new();
         let mut fresh = Vec::new();
         let mut last: HashMap<ElementSource, usize> = HashMap::new();
+        let offered = in_offers(&snap.elements);
         for (i, e) in snap.elements.iter().enumerate() {
             if in_closed_menu(&snap.elements, i) {
                 good.push(e.token.index);
                 continue;
             }
-            let named = !e.label.trim().is_empty();
+            let named = !e.label.trim().is_empty() && !offered[i];
             let Some(n) = look.is[i] else {
                 let hint = is_placeholder(&snap.elements, i);
                 if named && !hint && !(typed && look.pushed_out(i)) {
@@ -1544,6 +1555,48 @@ mod tests {
     }
 
     const CREATED: InvalidationCause = InvalidationCause::Ax(AxNotification::Created);
+
+    /// What a browser offers below the field that has the focus.
+    fn offer(now: &mut Vec<RawElement>) {
+        let at = now.len() as u32;
+        now.push(raw(30, Role::Window, "", None));
+        now.push(raw(31, Role::List, "Autofill", Some(at)));
+        now.push(raw(32, Role::Group, "", Some(at + 1)));
+        now.push(raw(33, Role::Row, "Groceries", Some(at + 2)));
+    }
+
+    #[test]
+    fn what_a_field_offers_changes_nothing() {
+        let save = ElementToken::new(1, 2);
+        // It comes, and the field has the focus. Else it may be anything.
+        for typing in [true, false] {
+            for typed in [true, false] {
+                let mut now = form();
+                now[1].focused = typing;
+                offer(&mut now);
+                let look = [part(now)];
+                let mut reg = voided(CREATED);
+                let n = reg.changes();
+                let same = reg.reaffirm(&look, n, typed) == Reaffirmed::Same;
+                assert_eq!(same, typing);
+                assert_eq!(reg.resolve(save).is_ok(), typing);
+                assert_eq!(reg.has_something_over_it(&look), !typing);
+            }
+        }
+        // It goes, and its entries with it.
+        for typed in [true, false] {
+            let mut was = form();
+            offer(&mut was);
+            let mut reg = SnapshotRegistry::new();
+            reg.install(vec![part(was)]).unwrap();
+            let all = InvalidationScope::Source(ElementSource::Sim);
+            assert_eq!(reg.invalidate(all, CREATED), 9);
+            let n = reg.changes();
+            assert_eq!(reg.reaffirm(&[part(form())], n, typed), Reaffirmed::Same);
+            assert!(reg.resolve(save).is_ok());
+            assert!(reg.resolve(ElementToken::new(1, 8)).is_err());
+        }
+    }
 
     #[test]
     fn refs_are_good_again_if_nothing_one_would_act_on_changed() {

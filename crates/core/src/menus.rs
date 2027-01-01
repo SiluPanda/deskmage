@@ -195,12 +195,16 @@ fn menu_bar() -> Role {
 /// What the rules here need to know of an element, read or installed.
 pub trait InTree {
     fn role(&self) -> &Role;
+    fn label(&self) -> &str;
     fn parent(&self) -> Option<u32>;
 }
 
 impl InTree for RawElement {
     fn role(&self) -> &Role {
         &self.role
+    }
+    fn label(&self) -> &str {
+        &self.label
     }
     fn parent(&self) -> Option<u32> {
         self.parent
@@ -210,6 +214,9 @@ impl InTree for RawElement {
 impl InTree for Element {
     fn role(&self) -> &Role {
         &self.role
+    }
+    fn label(&self) -> &str {
+        &self.label
     }
     fn parent(&self) -> Option<u32> {
         self.parent
