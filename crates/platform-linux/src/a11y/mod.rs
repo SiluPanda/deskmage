@@ -65,7 +65,7 @@ use tokio::task::JoinSet;
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant};
 
 use crate::dbus::{BusThread, CALL_TIMEOUT, call, next_message, property};
-use crate::keys::CHROMIUM_CLICK;
+use crate::keys::{CHROMIUM_CLICK, FIREFOX_CLICK};
 use crate::kwin::KwinWindows;
 use crate::session::{DisplayKind, Session};
 use crate::windows::{self, Place, Window, Windows, X11Windows, fits};
@@ -4376,7 +4376,11 @@ impl PlatformAccessibility for LinuxAccessibility {
                 .run(async move {
                     let conn = inner.conn().await?;
                     let a = inner.app(&conn, &obj.bus).await;
-                    Ok(a.chromium.then_some(CHROMIUM_CLICK))
+                    Ok(match (a.chromium, a.gecko) {
+                        (true, _) => Some(CHROMIUM_CLICK),
+                        (_, true) => Some(FIREFOX_CLICK),
+                        _ => None,
+                    })
                 })
                 .await
         })

@@ -83,6 +83,10 @@ All notable changes to `deskmage` are documented in this file.
   far there as in other apps. In a small window "scroll down" went on by more than a screenful, and
   the model never saw what was in between. The same goes for other browsers and apps that are made
   with Chromium.
+- **The same in Firefox, on Linux and on Windows.** It goes twice as far for a click of the wheel as
+  most apps. And on a Windows screen where everything is drawn larger, such as at 150 percent, the
+  wheel went further than asked in every app that scrolls with it. Now each scroll goes as far as
+  it is to.
 - **A date at the edge of the window can be set.** When only the frame of a date or a time was in
   view, and what it is typed into was not, the step failed with "it did not work".
 - **A scroll is over when the page has moved.** In a browser, Deskmage sometimes looked before

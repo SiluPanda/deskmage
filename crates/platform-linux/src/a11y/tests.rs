@@ -3333,8 +3333,36 @@ async fn a_field_may_have_to_be_left_before_its_app_reads_it() {
         assert_eq!(read, reads, "{toolkit}");
         let offers = ax.offers(date, &ElementOp::Focus).await.unwrap();
         assert_eq!(offers, focuses, "{toolkit}");
-        let goes = ax.wheel_goes(date).await.unwrap();
-        assert_eq!(goes, (toolkit == "a page").then_some(120.0), "{toolkit}");
+    }
+}
+
+/// A browser goes more than twice as far for a click of the wheel as most
+/// apps. Scrolled as they are, it would pass over some of a page.
+#[tokio::test]
+async fn a_browser_tells_how_far_its_wheel_goes() {
+    for (app, far) in [
+        ("GTK 3", None),
+        ("Chromium", Some(120.0)),
+        ("Firefox", Some(114.0)),
+    ] {
+        let (d, _windows) = calculator();
+        let desk = d.shared();
+        {
+            let mut d = desk.lock().unwrap();
+            match app {
+                "Chromium" => d.chromium.push(CALCULATOR.into()),
+                "Firefox" => d.gecko.push(CALCULATOR.into()),
+                _ => {}
+            }
+        }
+        let (ax, _server) = backend(&desk, None);
+        let scope = ObserveScope {
+            pid: Some(CALCULATOR_PID as i32),
+            ..visible()
+        };
+        let seen = ax.snapshot(&scope).await.unwrap();
+        let goes = ax.wheel_goes(seen[0].elements[0].handle).await.unwrap();
+        assert_eq!(goes, far, "{app}");
     }
 }
 

@@ -281,20 +281,27 @@ pub fn pointer_allowed(scope: Option<i32>) -> PlatformResult<()> {
 /// How far one wheel notch scrolls, in pixels, for converting deskmage's
 /// pixel scrolls (as on macOS). A notch is 120 units; most apps scroll
 /// three lines for it.
-pub const PIXELS_PER_NOTCH: i32 = 50;
-pub const WHEEL_DELTA: i32 = 120;
+pub const PIXELS_PER_NOTCH: f64 = 50.0;
+pub const WHEEL_DELTA: f64 = 120.0;
+
+/// The same in an app made with `framework` (UI Automation's name for it), on
+/// a screen of this `scale`. In Chromium three lines are 100 pixels, and
+/// Firefox goes for six of them.
+pub fn notch_goes(framework: &str, scale: f64) -> f64 {
+    let goes = match framework {
+        "Chrome" => 100.0,
+        "Gecko" => 114.0,
+        _ => PIXELS_PER_NOTCH,
+    };
+    goes * scale
+}
 
 /// Wheel units for a scroll of `pixels` (same sign; never zero for a
-/// nonzero scroll). Apps that scroll smoothly honour partial notches.
-pub fn wheel_units(pixels: i32) -> i32 {
-    if pixels == 0 {
-        return 0;
-    }
-    // Rounded half away from zero.
-    let units = (i64::from(pixels) * i64::from(WHEEL_DELTA)
-        + i64::from(pixels.signum()) * i64::from(PIXELS_PER_NOTCH / 2))
-        / i64::from(PIXELS_PER_NOTCH);
-    let units = units.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+/// nonzero scroll) where one notch goes so far. Apps that scroll smoothly
+/// honour partial notches.
+pub fn wheel_units(pixels: i32, notch: f64) -> i32 {
+    // (A cast ends at the far ends of an `i32`.)
+    let units = (f64::from(pixels) * WHEEL_DELTA / notch.max(1.0)).round() as i32;
     if units == 0 { pixels.signum() } else { units }
 }
 
@@ -302,8 +309,8 @@ pub fn wheel_units(pixels: i32) -> i32 {
 /// away from the user (positive) to scroll up, the other way from
 /// deskmage's `dy`; at the far end (`i32::MIN`) the sign flips without
 /// overflowing.
-pub fn vertical_wheel_units(dy: i32) -> i32 {
-    wheel_units(dy).saturating_neg()
+pub fn vertical_wheel_units(dy: i32, notch: f64) -> i32 {
+    wheel_units(dy, notch).saturating_neg()
 }
 
 #[cfg(test)]
@@ -495,22 +502,44 @@ mod tests {
 
     #[test]
     fn scrolls_become_wheel_units_never_zero() {
-        assert_eq!(wheel_units(0), 0);
-        assert_eq!(wheel_units(50), 120);
-        assert_eq!(wheel_units(-50), -120);
-        assert_eq!(wheel_units(100), 240);
-        assert_eq!(wheel_units(1), 2);
-        assert_eq!(wheel_units(-1), -2);
-        assert_eq!(wheel_units(25), 60);
-        assert!(wheel_units(i32::MAX) > 0 && wheel_units(i32::MIN) < 0);
+        let units = |pixels| wheel_units(pixels, PIXELS_PER_NOTCH);
+        assert_eq!(units(0), 0);
+        assert_eq!(units(50), 120);
+        assert_eq!(units(-50), -120);
+        assert_eq!(units(100), 240);
+        assert_eq!(units(1), 2);
+        assert_eq!(units(-1), -2);
+        assert_eq!(units(25), 60);
+        assert_eq!(wheel_units(1, 400.0), 1, "any scroll moves");
+        assert!(units(i32::MAX) > 0 && units(i32::MIN) < 0);
+    }
+
+    /// A browser goes for a notch twice as far as most apps, and every app
+    /// further on a screen where everything is larger. Nobody would see what
+    /// a scroll passes over.
+    #[test]
+    fn a_scroll_goes_as_far_as_it_is_to_in_each_app() {
+        for (framework, scale, notch) in [
+            ("Win32", 1.0, 50.0),
+            ("Win32", 1.5, 75.0),
+            ("Chrome", 1.0, 100.0),
+            ("Gecko", 1.0, 114.0),
+            ("Gecko", 1.25, 142.5),
+        ] {
+            let goes = notch_goes(framework, scale);
+            assert_eq!(goes, notch, "{framework} at {scale}");
+            let notches = f64::from(wheel_units(630, goes)) / WHEEL_DELTA;
+            assert!((notches * notch - 630.0).abs() < 1.0, "{notches}");
+        }
     }
 
     #[test]
     fn a_vertical_scroll_turns_the_wheel_the_other_way_even_at_the_far_end() {
-        assert_eq!(vertical_wheel_units(50), -120);
-        assert_eq!(vertical_wheel_units(-50), 120);
-        assert_eq!(vertical_wheel_units(0), 0);
-        assert_eq!(vertical_wheel_units(i32::MIN), i32::MAX);
-        assert_eq!(vertical_wheel_units(i32::MAX), -i32::MAX);
+        let units = |dy| vertical_wheel_units(dy, PIXELS_PER_NOTCH);
+        assert_eq!(units(50), -120);
+        assert_eq!(units(-50), 120);
+        assert_eq!(units(0), 0);
+        assert_eq!(units(i32::MIN), i32::MAX);
+        assert_eq!(units(i32::MAX), -i32::MAX);
     }
 }

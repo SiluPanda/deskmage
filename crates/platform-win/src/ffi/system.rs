@@ -5,9 +5,11 @@
 
 use std::sync::OnceLock;
 
+use deskmage_core::geometry::Point;
 use deskmage_core::snapshot::AppContext;
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, POINT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid, TOKEN_ELEVATION,
     TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevation, TokenIntegrityLevel,
@@ -24,7 +26,8 @@ use windows::Win32::System::Threading::{
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetEvent,
 };
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
+    SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow,
@@ -44,6 +47,21 @@ pub fn dpi_aware() {
         let _ =
             unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     });
+}
+
+/// The scale of the monitor that `at` is on, or is nearest to (1.0 at 96 DPI).
+pub fn scale_at(at: Point) -> f64 {
+    let at = POINT {
+        x: at.x.round() as i32,
+        y: at.y.round() as i32,
+    };
+    let (mut x, mut y) = (0u32, 0u32);
+    // SAFETY: a monitor's handle and out pointers valid for the call.
+    let ok = unsafe {
+        let m = MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST);
+        GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut x, &mut y).is_ok()
+    };
+    crate::screen::dpi_scale(if ok { x } else { 96 })
 }
 
 /// Today's date where the user is, written out.

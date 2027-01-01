@@ -2154,6 +2154,16 @@ impl PlatformAccessibility for WinAccessibility {
         })
     }
 
+    fn wheel_goes(&self, handle: NativeHandle) -> PlatformFuture<'_, Option<f64>> {
+        self.worker.call(move |u| {
+            let el = u.element(handle)?;
+            // SAFETY: a getter on a live element.
+            let place = in_time(unsafe { el.CurrentBoundingRectangle() })?;
+            let scale = place.map_or(1.0, |r| system::scale_at(rect_of(r).center()));
+            Ok(Some(keys::notch_goes(&toolkit(&el).1, scale)))
+        })
+    }
+
     fn draws_at_once(&self, handle: NativeHandle) -> PlatformFuture<'_, bool> {
         self.worker.call(move |u| {
             let el = u.element(handle)?;

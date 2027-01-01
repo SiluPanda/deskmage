@@ -176,6 +176,9 @@ const OF_A_PAGE: f64 = 0.7;
 
 /// How far Chromium goes for a click of the wheel, however small its window.
 pub const CHROMIUM_CLICK: f64 = 120.0;
+/// The same for Firefox. In a box in a page it goes by the size of its letters:
+/// as far as this where they are as large as most.
+pub const FIREFOX_CLICK: f64 = 114.0;
 
 /// Wheel clicks for a scroll of `pixels` (deskmage scrolls in pixels, as on
 /// macOS) in an app that goes so far for a `click`. If that is not known, it
@@ -260,13 +263,15 @@ mod tests {
     }
 
     #[test]
-    fn a_long_scroll_stays_within_a_page_of_chromium() {
-        assert_eq!(wheel_clicks(0, Some(CHROMIUM_CLICK)), 0);
-        assert_eq!(wheel_clicks(-10, Some(CHROMIUM_CLICK)), 1);
-        for page in [250.0, 513.0, 681.0, 893.0, 1600.0] {
-            let clicks = wheel_clicks((page * OF_A_PAGE) as i32, Some(CHROMIUM_CLICK));
-            let scrolled = f64::from(clicks) * CHROMIUM_CLICK / page;
-            assert!((0.45..0.97).contains(&scrolled), "{page}: {scrolled}");
+    fn a_long_scroll_stays_within_a_page_of_a_browser() {
+        for click in [CHROMIUM_CLICK, FIREFOX_CLICK] {
+            assert_eq!(wheel_clicks(0, Some(click)), 0);
+            assert_eq!(wheel_clicks(-10, Some(click)), 1);
+            for page in [250.0, 513.0, 681.0, 893.0, 1600.0] {
+                let clicks = wheel_clicks((page * OF_A_PAGE) as i32, Some(click));
+                let scrolled = f64::from(clicks) * click / page;
+                assert!((0.45..0.97).contains(&scrolled), "{page}: {scrolled}");
+            }
         }
     }
 

@@ -38,11 +38,10 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CombineRgn,
     CreateCompatibleDC, CreateDIBSection, CreateRectRgn, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-    EnumDisplayMonitors, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR,
-    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, RGN_OR, SelectObject, SetWindowRgn,
+    EnumDisplayMonitors, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, RGN_OR,
+    SelectObject, SetWindowRgn,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::{GetCurrentInputMessageSource, IMO_HARDWARE, INPUT_MESSAGE_SOURCE};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HWND_TOPMOST, LWA_ALPHA,
@@ -134,18 +133,6 @@ fn monitors() -> Vec<Rect> {
     };
     list.sort_by_key(|(_, primary)| !primary);
     list.into_iter().map(|(r, _)| r).collect()
-}
-
-/// The primary monitor's scale (1.0 at 96 DPI).
-fn primary_scale() -> f64 {
-    let (mut x, mut y) = (0u32, 0u32);
-    // SAFETY: the primary monitor's handle and out pointers valid for the
-    // call.
-    let ok = unsafe {
-        let m = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-        GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut x, &mut y).is_ok()
-    };
-    screen::dpi_scale(if ok { x } else { 96 })
 }
 
 /// Does the user want animations (Settings, Accessibility, Visual effects)?
@@ -579,7 +566,8 @@ impl WinOverlay {
         let desk = super::input::desktop();
         let space = OverlaySpace {
             origin: Point::new(f64::from(desk.left), f64::from(desk.top)),
-            scale: primary_scale(),
+            // That of the primary monitor: its corner is where all is counted from.
+            scale: super::system::scale_at(Point::new(0.0, 0.0)),
         };
         let surface = space.to_scene(Rect::new(
             f64::from(desk.left),
