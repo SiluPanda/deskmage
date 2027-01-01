@@ -55,7 +55,7 @@ use crate::advisor::{
     AdviceRequest, Advisor, Escalate, Escalation, EscalationPolicy, Signal, Stuck,
 };
 use crate::live::Attachment;
-use crate::planner::compact::{OS, in_page, interactive, upward};
+use crate::planner::compact::{OS, in_page, interactive, loading, upward};
 use crate::planner::{
     Did, Part, PlanRequest, PlanTurn, Planner, Reply, StopReason, TaskView, Turn, TurnError, Usage,
     prompt, stream_plan,
@@ -1098,13 +1098,18 @@ impl<'a> Task<'a> {
                     // A form that is filled in by rules waits for its page itself.
                     let left = now.as_deref().filter(|_| acted && !planner.fills_in());
                     let left = left.and_then(|s| page::left_by(&ran.actions, s));
-                    let seen = match left {
-                        Some(left) => {
-                            let look = self.engine.observe_page(|s| left.waits(s));
-                            self.unless_stopped(look).await.ok().and_then(Result::ok)
-                        }
-                        None => self.engine.observe().await.ok(),
+                    let mut seen = None;
+                    if left.as_ref().is_none_or(|l| !l.opens()) {
+                        seen = self.engine.observe().await.ok();
+                    }
+                    let waits = |l: &page::Left| {
+                        l.opens() || seen.as_deref().is_some_and(|s| l.waits(s).is_some())
                     };
+                    if let Some(left) = left.filter(waits) {
+                        let look = self.engine.observe_page(|s| left.waits(s));
+                        let look = self.unless_stopped(look).await;
+                        seen = look.ok().and_then(Result::ok).or(seen);
+                    }
                     seen.or_else(|| result.observation.clone())
                 }
             };
@@ -2503,10 +2508,7 @@ fn lost_press(ran: &[Action], before: &Snapshot, after: &Snapshot) -> Option<usi
 /// them goes on, and goes away, by itself: GNOME's Text Editor has one for a
 /// moment, and a shortcut that did nothing passed for one that worked.
 fn difference(before: &Snapshot, after: &Snapshot) -> SnapshotDelta {
-    let bar = |s: &Snapshot, i: u32| {
-        let role = s.elements[i as usize].role.as_str();
-        ["progress_bar", "progressindicator", "busyindicator"].contains(&role)
-    };
+    let bar = |s: &Snapshot, i: u32| loading::is_a_bar(&s.elements[i as usize].role);
     let mut d = diff(before, after);
     d.removed.retain(|&i| !bar(before, i));
     d.changed.retain(|c| !bar(after, c.index));

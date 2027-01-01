@@ -900,7 +900,12 @@ impl Uia {
             let there = filled || !tabs && !pages.is_empty();
             let class = read_cached(&windows[0]).class;
             let now = std::time::Instant::now();
-            if self.page.look_again(first, &class, there, now) {
+            if let Some(missed) = self.page.missed_for(first, &class, there, now) {
+                if missed >= uia::PAGE_ASKED
+                    && let Some(e) = elements.first()
+                {
+                    self.ask_what_is_in(&e.frame);
+                }
                 let app = system::app_context(pid, None);
                 return Err(PlatformError::Starting(app.name));
             }
@@ -1411,6 +1416,18 @@ impl Uia {
         };
         let live = el.map(|el| self.live_from(&el)).transpose()?;
         Ok(live.and_then(|live| in_scope(live, scope)))
+    }
+
+    /// Has the browser look at what is in the page in `window`
+    /// ([`uia::PAGE_ASKED`]).
+    fn ask_what_is_in(&self, window: &Rect) {
+        let at = window.center();
+        let pt = POINT {
+            x: at.x.round() as i32,
+            y: at.y.round() as i32,
+        };
+        // SAFETY: a call on the live automation object.
+        let _ = unsafe { self.auto.ElementFromPoint(pt) };
     }
 
     /// Everything on the desktop is in some element, so a failure is not

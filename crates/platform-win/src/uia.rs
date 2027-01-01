@@ -548,8 +548,14 @@ pub fn looks_at_the_shells(windows: &[(String, bool)]) -> bool {
     windows.iter().any(in_front) || windows.iter().all(|(class, _)| is_the_shells(class))
 }
 
-/// How long a browser may take to tell of its page.
-const PAGE_COMES_WITHIN: Duration = Duration::from_secs(2);
+/// How long a browser may take to tell of its page. (One of three thousand
+/// rows took a second, and others three on a busy computer.)
+const PAGE_COMES_WITHIN: Duration = Duration::from_secs(4);
+/// From when on it is asked what is in the page. Of one that has not come all
+/// the way (a picture in it is still to come) Chromium tells no sooner than
+/// something in it changes, and that may be never. Asked what is at a point in
+/// it, it looks there, and tells of the page along with that.
+pub const PAGE_ASKED: Duration = Duration::from_secs(1);
 
 /// The window whose page is to come. A browser tells of its pages only once
 /// somebody asks, so whoever asks first sees its buttons and no page.
@@ -559,20 +565,27 @@ pub struct PageToCome {
 }
 
 impl PageToCome {
-    /// Whether to look at `window`, which is in front, once more: one of a
-    /// browser that shows no page. Some have none (the browser's own task
-    /// manager), so it is waited for once, until there is one.
-    pub fn look_again(&mut self, window: isize, class: &str, page: bool, now: Instant) -> bool {
+    /// For how long `window`, which is in front, has shown no page, if it is
+    /// worth looking at once more: one of a browser. Some have none (the
+    /// browser's own task manager), so it is waited for once, until there is
+    /// one.
+    pub fn missed_for(
+        &mut self,
+        window: isize,
+        class: &str,
+        page: bool,
+        now: Instant,
+    ) -> Option<Duration> {
         let known = self.missed.filter(|(w, _)| *w == window);
         if page || !is_a_browsers(class) {
             if known.is_some() {
                 self.missed = None;
             }
-            return false;
+            return None;
         }
         let since = known.map_or(now, |(_, since)| since);
         self.missed = Some((window, since));
-        now.duration_since(since) < PAGE_COMES_WITHIN
+        Some(now.duration_since(since)).filter(|t| *t < PAGE_COMES_WITHIN)
     }
 }
 
@@ -1039,28 +1052,29 @@ mod tests {
         let (chrome, start) = ("Chrome_WidgetWin_1", Instant::now());
         let at = |ms| start + Duration::from_millis(ms);
         let mut p = PageToCome::default();
-        for (ms, window, class, page, again) in [
-            (0, 7, "Notepad", false, false),
-            (0, 7, chrome, true, false),
+        for (ms, window, class, page, missed) in [
+            (0, 7, "Notepad", false, None),
+            (0, 7, chrome, true, None),
             // A new browser, whose page comes.
-            (100, 8, chrome, false, true),
-            (400, 8, chrome, false, true),
-            (500, 8, chrome, true, false),
+            (100, 8, chrome, false, Some(0)),
+            (400, 8, chrome, false, Some(300)),
+            (500, 8, chrome, true, None),
             // It goes to another page.
-            (60_000, 8, chrome, false, true),
-            (60_300, 8, chrome, true, false),
+            (60_000, 8, chrome, false, Some(0)),
+            (60_300, 8, chrome, true, None),
             // One without a page.
-            (70_000, 9, chrome, false, true),
-            (71_900, 9, chrome, false, true),
-            (72_000, 9, chrome, false, false),
-            (99_000, 9, chrome, false, false),
+            (70_000, 9, chrome, false, Some(0)),
+            (73_900, 9, chrome, false, Some(3_900)),
+            (74_000, 9, chrome, false, None),
+            (99_000, 9, chrome, false, None),
             // Another window with a page changes nothing for that one.
-            (99_100, 8, chrome, true, false),
-            (99_200, 9, chrome, false, false),
-            (99_300, 10, "MozillaWindowClass", false, true),
+            (99_100, 8, chrome, true, None),
+            (99_200, 9, chrome, false, None),
+            (99_300, 10, "MozillaWindowClass", false, Some(0)),
         ] {
-            let told = p.look_again(window, class, page, at(ms));
-            assert_eq!(told, again, "{ms} ms, window {window}");
+            let told = p.missed_for(window, class, page, at(ms));
+            let missed = missed.map(Duration::from_millis);
+            assert_eq!(told, missed, "{ms} ms, window {window}");
         }
     }
 }

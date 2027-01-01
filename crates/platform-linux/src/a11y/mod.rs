@@ -78,6 +78,7 @@ pub mod layout;
 mod open;
 pub mod roles;
 pub mod shell;
+mod untold;
 
 #[cfg(test)]
 pub(crate) mod fake;
@@ -637,7 +638,7 @@ async fn read_value(conn: &Connection, obj: &ObjRef, info: &NodeInfo) -> Option<
     if text.as_ref().is_some_and(|t| !(t.is_empty() && is_part)) {
         return text;
     }
-    if info.has(VALUE) {
+    if info.has(VALUE) && !info.states.has(state::INDETERMINATE) {
         return property::<f64>(conn, b, p, VALUE, "CurrentValue")
             .await
             .ok()
@@ -853,10 +854,14 @@ async fn read_text(conn: &Connection, bus: &str, path: &str) -> Option<String> {
     Some(shorten_value(start + &end))
 }
 
-/// A number as a person writes it (no `.0` on whole numbers).
+/// A number as a person writes it (no `.0` on whole numbers). Chromium keeps
+/// 0.6 in fewer bits, and tells of 0.6000000238418579.
 fn number(v: f64) -> String {
+    let short = v as f32;
     if v.fract() == 0.0 && v.abs() < 1e15 {
         format!("{}", v as i64)
+    } else if f64::from(short) == v {
+        format!("{short}")
     } else {
         format!("{v}")
     }
@@ -1353,14 +1358,6 @@ fn not_on_the_bus(app: &str) -> PlatformError {
     ))
 }
 
-/// Whether something of a web page is told.
-fn tells_of_a_page(nodes: &[Walked]) -> bool {
-    let page = |n: &Walked| n.info.role == role::DOCUMENT_WEB;
-    nodes
-        .iter()
-        .any(|n| n.parent.is_some_and(|p| page(&nodes[p as usize])))
-}
-
 fn nothing_active() -> PlatformError {
     PlatformError::NotFound("no window is active".into())
 }
@@ -1379,11 +1376,12 @@ const FRONT_WITHIN: Duration = Duration::from_millis(100);
 /// a menu of it opens or closes.
 const BACK_WITHIN: Duration = Duration::from_millis(100);
 
-/// How long the first look at an app made with Chromium waits for its page.
-/// (A very long one took half a second.)
-const PAGE_WITHIN: Duration = Duration::from_millis(1500);
-/// How often it looks for that, unless the app tells sooner of a change.
+/// How often a page is looked for that an app made with Chromium does not tell
+/// of yet, unless the app tells sooner of a change.
 const PAGE_LOOK: Duration = Duration::from_millis(100);
+/// After how long, and how often from then on, it is asked what is in that
+/// page. Most come all the way before, and are told of as a whole.
+const PAGE_ASKED: Duration = Duration::from_secs(1);
 
 /// The active window (a top-level with the ACTIVE state) of `apps`. Where
 /// several say they are, it is the one of the process `front`; if that one
@@ -2371,9 +2369,8 @@ struct Inner {
     /// The field of a Qt app that last did. Dolphin tells of a row after it,
     /// while the keys go into the field for the new name.
     field: Mutex<Option<ObjRef>>,
-    /// The apps made with Chromium (bus names) that were asked to tell of
-    /// what is in their windows.
-    woken: Mutex<HashSet<String>>,
+    /// The pages in apps made with Chromium that were waited for.
+    untold: Mutex<untold::Waited>,
     /// The app that was opened from here last (its desktop file's id).
     opened: Mutex<Option<String>>,
     /// The menus of Qt apps that came up, the latest last.
@@ -2484,10 +2481,9 @@ impl Inner {
         }
     }
 
-    /// A walk of the app `a` from its `root`. One made with Chromium is
-    /// asked first to tell of what is in its windows. If it had not been
-    /// before, it makes its own controls known at once, and its page in a
-    /// moment.
+    /// A walk of the app `a` from its `root`. One made with Chromium that
+    /// does not tell of its page is asked to, and is given a moment for that
+    /// ([`untold`]).
     async fn walk_app(
         &self,
         conn: &Connection,
@@ -2495,33 +2491,39 @@ impl Inner {
         root: &ObjRef,
         reach: Reach<'_>,
     ) -> PlatformResult<Walk> {
-        if !a.chromium || lock(&self.woken).contains(&root.bus) {
-            return walk_tree(conn, root.clone(), reach).await;
+        let seen = walk_tree(conn, root.clone(), reach).await?;
+        if !a.chromium || self.page_to_come(&root.bus, &seen).is_none() {
+            return Ok(seen);
         }
         let news = open::Bell::of_app(conn, &root.bus).await;
         if attributes(conn, root).await.is_err() {
-            return walk_tree(conn, root.clone(), reach).await;
+            return Ok(seen);
         }
-        {
-            let mut woken = lock(&self.woken);
-            if woken.len() > 256 {
-                woken.clear();
-            }
-            woken.insert(root.bus.clone());
-        }
-        let deadline = tokio::time::Instant::now() + PAGE_WITHIN;
+        let mut asked = Instant::now();
         loop {
             let seen = walk_tree(conn, root.clone(), reach).await?;
-            let now = tokio::time::Instant::now();
-            if tells_of_a_page(&seen.nodes) || now >= deadline {
+            let Some(page) = self.page_to_come(&root.bus, &seen) else {
                 return Ok(seen);
+            };
+            if page.empty && asked.elapsed() >= PAGE_ASKED {
+                page.ask(conn, reach.reads.coords()).await;
+                asked = Instant::now();
             }
-            let until = deadline.min(now + PAGE_LOOK);
+            let look = tokio::time::Instant::now() + PAGE_LOOK;
             tokio::select! {
                 () = news.rung() => {}
-                () = tokio::time::sleep_until(until) => {}
+                () = tokio::time::sleep_until(look) => {}
             }
         }
+    }
+
+    /// The page that the app on `bus`, one made with Chromium, does not tell
+    /// of in `seen`, if it may yet do that.
+    fn page_to_come(&self, bus: &str, seen: &Walk) -> Option<untold::Untold> {
+        let untold = untold::untold(&seen.nodes);
+        let window = untold.as_ref().map(|u| &u.window);
+        let again = lock(&self.untold).look_again(bus, window, Instant::now());
+        untold.filter(|_| again)
     }
 
     fn watch_app(&self, bus: &str) {
@@ -3973,7 +3975,7 @@ impl LinuxAccessibility {
                 watched: Mutex::new(Vec::new()),
                 focus: Mutex::new(None),
                 field: Mutex::new(None),
-                woken: Mutex::default(),
+                untold: Mutex::default(),
                 opened: Mutex::default(),
                 menus: Mutex::default(),
                 pages: Mutex::default(),
@@ -4054,9 +4056,11 @@ impl LinuxAccessibility {
                         let mut walked = inner.walk_app(&conn, &a, &app, whole).await;
                         if let Ok(w) = &mut walked
                             && a.chromium
-                            && w.nodes.iter().all(|n| n.parent.unwrap_or_default() == 0)
+                            && (w.nodes.iter().all(|n| n.parent.unwrap_or_default() == 0)
+                                || untold::untold(&w.nodes).is_some_and(|u| u.empty))
                         {
-                            // It keeps to itself what is in its windows.
+                            // It keeps to itself what is in its windows, or
+                            // in a page.
                             w.miss(2);
                         }
                         if let Ok(w) = &mut walked

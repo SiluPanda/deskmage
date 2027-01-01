@@ -638,14 +638,23 @@ private func isSafari(_ pid: pid_t) -> Bool { appIdentity(pid).bundleId == "com.
 /// first asked? Safari's do too, since macOS 27.
 private func pagesComeLate(_ pid: pid_t) -> Bool { isSafari(pid) || isChromium(pid) }
 
-/// Apps that have shown a window: a browser's page was waited for then.
-private let metPids = Locked<Set<pid_t>>([])
+/// Since when a browser shows no page that tells what is on it. One of
+/// Chromium's is waited for until it does, or once. Safari has windows without
+/// a page: it is waited for at the first look only.
+private let pageMissed = Locked<[pid_t: DispatchTime]>([:])
 
-/// How long the first look at a browser's windows waits for its page.
-private let pageWait = DispatchTimeInterval.milliseconds(1500)
+/// How long a browser's page is waited for from then on. (In Chromium one of
+/// three thousand rows took a second, and others three on a busy computer.)
+private func pageWait(_ pid: pid_t) -> DispatchTimeInterval { isChromium(pid) ? .seconds(5) : .milliseconds(1500) }
 /// How often it looks for it, unless told sooner: Chromium announces pages
 /// it loads, but not the tree it makes for one that was there already.
 private let pageLook = DispatchTimeInterval.milliseconds(100)
+/// After how long, and how often from then on, it is asked what is in the
+/// page. Of one that has not come all the way (a picture in it is still to
+/// come) Chromium tells no sooner than something in it changes, and that may be
+/// never. Asked what is at a point in it, it looks there, and tells of the page
+/// along with that.
+private let pageAsk = DispatchTimeInterval.seconds(1)
 
 /// Tells a waiting thread that something changed in an app.
 private final class Changes {
@@ -700,16 +709,29 @@ public func od_ax_snapshot(
         return (walk(asElements(windows as AnyObject?), scope), err)
     }
     var (found, err) = look()
-    if let first = found, !first.records.isEmpty, metPids.with({ $0.insert(pid).inserted }),
-        !first.pageIsThere, pagesComeLate(pid)
-    {
-        // It has only just been asked: its page comes in a moment.
-        let changes = Changes(in: pid)
-        let deadline = DispatchTime.now() + pageWait
-        while found?.pageIsThere != true, DispatchTime.now() < deadline {
-            changes.wait(until: min(deadline, .now() + pageLook))
-            (found, err) = look()
+    if let first = found, !first.records.isEmpty, pagesComeLate(pid) {
+        let now = DispatchTime.now()
+        let since = pageMissed.with { missed in
+            let since = missed[pid] ?? now
+            missed[pid] = since
+            return since
         }
+        let deadline = since + pageWait(pid)
+        if !first.pageIsThere, now < deadline {
+            // It has only just been asked: its page comes in a moment.
+            let changes = Changes(in: pid)
+            var asks = now + pageAsk
+            while found?.pageIsThere != true, DispatchTime.now() < deadline {
+                if let at = found?.inPage, DispatchTime.now() >= asks {
+                    var hit: AXUIElement?
+                    _ = AXUIElementCopyElementAtPosition(app, Float(at.x), Float(at.y), &hit)
+                    asks = .now() + pageAsk
+                }
+                changes.wait(until: min(deadline, .now() + pageLook))
+                (found, err) = look()
+            }
+        }
+        if found?.pageIsThere == true, isChromium(pid) { pageMissed.with { $0[pid] = nil } }
     }
     guard let found else {
         guard err == .cannotComplete else {
@@ -750,21 +772,27 @@ private struct Walk {
     var truncated = false
     /// Whether something in it was not told of.
     var missed = false
-    /// The first web page.
+    /// The first web page, and a point in it.
     var page: AXUIElement?
-    /// Whether it has anything in it yet.
+    var inPage: CGPoint?
+    /// Whether it has anything in it yet, or another one in its window.
     var pageIsThere = false
 }
 
 private func walk(_ windows: [AXUIElement], _ scope: WalkScope) -> Walk {
     struct Pending {
         let element: AXUIElement
+        let window: Int
         let parent: Int?
         let depth: Int
         let clip: CGRect
     }
-    var stack = windows.reversed().map { Pending(element: $0, parent: nil, depth: 0, clip: scope.screens) }
+    var stack = windows.enumerated().reversed().map {
+        Pending(element: $1, window: $0, parent: nil, depth: 0, clip: scope.screens)
+    }
     var out = Walk()
+    // The window that the first page is in: the one in front comes first.
+    var pageWindow = 0
     var depths: [Int] = []
     // Elements whose label is filled in from their first text descendant.
     var unlabeled: [Int] = []
@@ -788,8 +816,14 @@ private func walk(_ windows: [AXUIElement], _ scope: WalkScope) -> Walk {
             unlabeled.append(index)
         }
         if info.role == "AXWebArea" {
-            if out.page == nil { out.page = item.element }
-            if !info.children.isEmpty { out.pageIsThere = true }
+            if out.page == nil {
+                out.page = item.element
+                pageWindow = item.window
+                // An empty one has no size in Chromium.
+                let shown = info.frame.isEmpty ? item.clip : info.frame.intersection(item.clip)
+                out.inPage = shown.isEmpty ? nil : CGPoint(x: shown.midX, y: shown.midY)
+            }
+            if item.window == pageWindow, !info.children.isEmpty { out.pageIsThere = true }
         }
         guard item.depth < scope.depth else { continue }
         var kids = info.children
@@ -804,7 +838,8 @@ private func walk(_ windows: [AXUIElement], _ scope: WalkScope) -> Walk {
             childClip = childClip.intersection(info.frame)
         }
         for k in kids.reversed() {
-            stack.append(Pending(element: k, parent: index, depth: item.depth + 1, clip: childClip))
+            stack.append(
+                Pending(element: k, window: item.window, parent: index, depth: item.depth + 1, clip: childClip))
         }
     }
     // Rows, cells and icon buttons without their own label take the text

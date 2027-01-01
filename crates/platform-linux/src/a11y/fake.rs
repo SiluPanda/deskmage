@@ -191,6 +191,9 @@ pub struct Desktop {
     /// before it has its tree.
     pub asleep: Vec<String>,
     pub late: u32,
+    /// Those whose page has not come all the way: it is empty until somebody
+    /// asks what is at a point in it.
+    pub coming: Vec<String>,
     /// The apps that were asked for attributes, each time.
     pub asked: Vec<String>,
     /// Those too early in their start to say so.
@@ -238,6 +241,7 @@ impl Desktop {
             slow: 0,
             asleep: Vec::new(),
             late: 0,
+            coming: Vec::new(),
             asked: Vec::new(),
             starting: Vec::new(),
             takes_back: 0,
@@ -497,6 +501,9 @@ impl Accessible {
                 d.late -= 1;
                 return Ok(Vec::new());
             }
+            if d.coming.contains(&k.0) && d.nodes[k].role == role::DOCUMENT_WEB {
+                return Ok(Vec::new());
+            }
             Ok(d.nodes[k].children.iter().map(wire).collect())
         })
     }
@@ -535,6 +542,10 @@ impl Accessible {
     #[zbus(property)]
     fn name(&self, #[zbus(header)] h: Option<Header<'_>>) -> fdo::Result<String> {
         on(&self.0, prop_key(h), ACCESSIBLE, |d, k| {
+            let to_come = d.late > 0 || d.coming.contains(&k.0);
+            if to_come && d.nodes[k].role == role::DOCUMENT_WEB {
+                return Ok(String::new());
+            }
             Ok(d.nodes[k].name.clone())
         })
     }
@@ -622,6 +633,13 @@ impl Component {
             let nothing = || (k.0.clone(), OwnedObjectPath::try_from(NULL_PATH).unwrap());
             if d.chromium.contains(&k.0) {
                 let hit = d.chromium_at(k, x, y);
+                let in_page = |k: &Key| {
+                    let mut up = std::iter::successors(Some(k), |k| d.nodes[*k].parent.as_ref());
+                    up.any(|k| d.nodes[k].role == role::DOCUMENT_WEB)
+                };
+                if hit.as_ref().is_some_and(in_page) {
+                    d.coming.retain(|b| *b != k.0);
+                }
                 return Ok((hit.as_ref().map_or_else(nothing, wire),));
             }
             let inside = |n: &Node| {

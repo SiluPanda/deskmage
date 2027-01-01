@@ -113,6 +113,13 @@ All notable changes to `deskmage` are documented in this file.
   asked how many books there are about travel, it pressed "Travel" and told the number of all books.
   Now Deskmage looks again until something else is there: for up to four seconds after a link and
   two after a button, and for longer while there is no page at all.
+- **Pages of Chrome that stayed empty.** Chrome tells other programs of a page only once it has come
+  all the way. If a picture in it never came, or the page was very long, Deskmage saw the browser's
+  buttons and no page. Now it waits for up to five seconds (three on Windows), and asks Chrome what
+  is in the page, which makes it tell. This goes for Edge and apps made with Electron, too.
+- **"Loading…" is waited for.** A page can answer a press with "Loading…", "Please wait" or a wheel,
+  and the model took that for all there is. Now Deskmage looks again until it is gone, for up to
+  eight seconds. On Linux and Windows it did not know such a wheel at all.
 - **Return in a search that makes suggestions.** Wikipedia and others put a new field where the
   search was, as soon as something is written in it. Return then failed with "the screen changed".
   Now it goes to the new field, if that has the same name and what was written.

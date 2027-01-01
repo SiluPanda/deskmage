@@ -274,6 +274,68 @@ async fn the_model_sees_the_page_that_a_link_leads_to() {
     }
 }
 
+/// A page that says "Loading…" is looked at once it has loaded, whatever the
+/// step was. One that always says so, or does not stop, holds nobody up for
+/// long.
+#[tokio::test(start_paused = true)]
+async fn the_model_sees_what_a_page_was_loading() {
+    let ms = Duration::from_millis;
+    let with = |more: &[&Part4]| {
+        let more = more.iter().map(|p| (*p).clone());
+        books().into_iter().chain(more).collect::<Vec<_>>()
+    };
+    let says = (14, Role::StaticText, "Loading more books…", 2);
+    let bar = (15, Role::Other("progress_bar".into()), "", 2);
+    let stock = (16, Role::CheckBox, "In stock", 2);
+    let more = (17, Role::StaticText, "Gardens of Kyoto", 2);
+    for (case, page, answer, then, within) in [
+        (
+            "a text",
+            books(),
+            "press 7 \"Show more\"",
+            vec![(ms(300), with(&[&says])), (ms(6_000), with(&[&more]))],
+            (6_000, 7_000),
+        ),
+        (
+            "a bar, after a step that leads to no other page",
+            with(&[&stock]),
+            "press 8 \"In stock\"",
+            vec![
+                (ms(20), with(&[&stock, &bar])),
+                (ms(5_000), with(&[&stock, &more])),
+            ],
+            (5_000, 6_000),
+        ),
+        (
+            "it does not stop",
+            books(),
+            "press 7 \"Show more\"",
+            vec![(ms(300), with(&[&says, &more]))],
+            (8_000, 9_000),
+        ),
+        (
+            "it always says so",
+            with(&[&says]),
+            "press 7 \"Show more\"",
+            vec![(ms(300), with(&[&says, &more]))],
+            (300, 2_000),
+        ),
+    ] {
+        let ran = ask(
+            "show more books",
+            page,
+            then,
+            &[answer, "done Here they are."],
+        )
+        .await;
+        let told = ran.told.last().cloned().unwrap_or_default();
+        assert_eq!(ran.told.len(), 2, "{case}: {:?}", ran.outcome);
+        assert!(told.contains("Gardens of Kyoto"), "{case}: {told}");
+        let took = ran.took.as_millis();
+        assert!((within.0..within.1).contains(&took), "{case}: {took} ms");
+    }
+}
+
 /// What does nothing that shows does not hold up the task for long.
 #[tokio::test(start_paused = true)]
 async fn nobody_waits_for_ever_for_a_page_that_does_not_come() {

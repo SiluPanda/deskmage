@@ -1464,6 +1464,26 @@ fn numbers_read_as_people_write_them() {
     assert_eq!(number(3.0), "3");
     assert_eq!(number(0.5), "0.5");
     assert_eq!(number(-2.0), "-2");
+    assert_eq!(number(0.6), "0.6");
+    assert_eq!(number(f64::from(0.6_f32)), "0.6");
+}
+
+/// A bar that only says that something goes on has no number. Chromium tells of
+/// a zero, and that it does not know.
+#[tokio::test]
+async fn a_bar_that_does_not_know_how_far_it_is_has_no_number() {
+    let desk = desktop();
+    let bar = |name: &str| Node::new(role::PROGRESS_BAR, name).at(10, 400, 200, 20);
+    for (at, n) in [
+        (40, bar("Loading").with(VALUE).state(state::INDETERMINATE)),
+        (41, bar("Profile").with(VALUE)),
+    ] {
+        desk.lock().unwrap().add(APP, &p(at), &p(2), n);
+    }
+    let (ax, _server) = backend(&desk, None);
+    let s = ax.snapshot(&visible()).await.unwrap().remove(0);
+    assert_eq!(find(&s, "Loading").value, None);
+    assert_eq!(find(&s, "Profile").value.as_deref(), Some("0"));
 }
 
 /// The display server's side of a desktop: its windows, and what is done
@@ -2550,6 +2570,27 @@ async fn chrome_is_asked_to_tell_of_its_page() {
     let (ax, _server) = backend(&desk, None);
     ax.snapshot(&visible()).await.unwrap();
     assert!(desk.lock().unwrap().asked.is_empty());
+}
+
+/// A page that has not come all the way is empty for whoever looks, until
+/// somebody asks what is in it: at a point in pixels, of which there can be
+/// more than one to a unit.
+#[tokio::test]
+async fn a_page_that_is_still_coming_is_told_of_when_it_is_asked_about() {
+    let look = async |k: f64| {
+        let mut d = Desktop::new();
+        browser(&mut d, k, (1200, 300), (600, 500));
+        (d.asleep, d.coming) = (vec![BROWSER.into()], vec![BROWSER.into()]);
+        let desk = d.shared();
+        let (ax, _server) = backend(&desk, None);
+        for _ in 0..2 {
+            let s = &ax.snapshot(&visible()).await.unwrap()[0];
+            let told = s.elements.iter().any(|e| e.label == "Go");
+            assert!(told, "{k} pixels to a unit");
+        }
+        assert_eq!(desk.lock().unwrap().asked, [BROWSER]);
+    };
+    tokio::join!(look(1.0), look(1.5), look(2.0));
 }
 
 /// A password field in a page of Chrome is masked, though nobody has looked

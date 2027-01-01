@@ -1764,8 +1764,11 @@ impl Engine {
             let before = bus.last_seq();
             let seen = self.observe().await?;
             let now = Instant::now();
-            let end = match full.map_or_else(|| waits(&seen), |_| None) {
-                Some(within) => start + within,
+            let end = match waits(&seen) {
+                Some(within) => {
+                    full = None;
+                    start + within
+                }
                 None => *full.get_or_insert(now + PAGE_FILLS_WITHIN),
             };
             let left = end.saturating_duration_since(now);

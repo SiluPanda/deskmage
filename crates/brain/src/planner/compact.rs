@@ -66,6 +66,7 @@ mod event;
 mod filling;
 pub(crate) mod form;
 mod gone;
+pub(crate) mod loading;
 mod month;
 mod orders;
 mod plain;
@@ -1591,33 +1592,15 @@ fn scroll(elements: &[Element], down: bool) -> Action {
 /// come).
 fn wait(elements: &[Element]) -> Vec<Condition> {
     let mut any = vec![Condition::AxChanged(true)];
-    let spinner = |e: &&Element| matches!(&e.role, Role::Other(r) if r == "progressindicator" || r == "busyindicator");
-    let says = |e: &&Element| {
-        let l = e.label.to_lowercase();
-        e.role == Role::StaticText
-            && [
-                "loading",
-                "please wait",
-                "connecting",
-                "one moment",
-                "just a moment",
-            ]
-            .iter()
-            .any(|w| l.contains(w))
-    };
-    if let Some(e) = elements.iter().find(says) {
-        any.push(Condition::ElementGone(ElementQuerySpec {
-            label: Some(cut(e.label.trim(), MAX_LABEL_LEN)),
+    let sign = loading::signs(elements).max_by_key(|e| !e.label.trim().is_empty());
+    any.extend(sign.map(|e| {
+        let label = e.label.trim();
+        Condition::ElementGone(ElementQuerySpec {
+            label: (!label.is_empty()).then(|| cut(label, MAX_LABEL_LEN)),
             role: Some(e.role.as_str().into()),
-            exact: true,
-        }));
-    } else if let Some(e) = elements.iter().find(spinner) {
-        any.push(Condition::ElementGone(ElementQuerySpec {
-            label: None,
-            role: Some(e.role.as_str().into()),
-            exact: false,
-        }));
-    }
+            exact: !label.is_empty(),
+        })
+    }));
     any
 }
 
