@@ -21,7 +21,7 @@ use deskmage_core::firewall::sends;
 use deskmage_core::snapshot::{Element, Role, Snapshot};
 
 use crate::planner::Did;
-use crate::planner::compact::{page, picture, short, step_line, upward};
+use crate::planner::compact::{held, page, picture, short, step_line, upward};
 
 /// The share of their parts that two screens have in common if they are the
 /// same one, in percent. In a long list, a note that is open instead of
@@ -282,16 +282,15 @@ impl Been {
         hint: Option<&str>,
     ) -> Arc<Snapshot> {
         let all = &screen.elements;
-        let gone = |i: &usize| {
-            let e = all.get(*i)?;
-            let stays = e.label.is_empty()
+        let stays = |e: &Element| {
+            e.label.is_empty()
                 || e.selected
                 || e.role.is_text_input()
                 || sends(&e.label)
-                || hint.is_some_and(|h| h.contains(&short(&e.label)));
-            (!stays).then_some(*i)
+                || hint.is_some_and(|h| h.contains(&short(&e.label)))
         };
-        let gone: HashSet<usize> = self.pressed.for_nothing().iter().filter_map(gone).collect();
+        let mut gone: HashSet<usize> = self.pressed.for_nothing().into_iter().collect();
+        gone.retain(|i| all.get(*i).is_some_and(|e| !stays(e)));
         if gone.is_empty() {
             return screen.clone();
         }
@@ -299,7 +298,12 @@ impl Been {
         for (i, e) in left.elements.iter_mut().enumerate() {
             // The text of a button may be a part of its own in it.
             let of_it = |a: usize| gone.contains(&a) && all[a].label == all[i].label;
-            if upward(all, i).any(of_it) {
+            // And a press on a row goes to the link in it.
+            let goes_to_it = || {
+                let link = held(all, i).filter(|_| !stays(&all[i]));
+                link.is_some_and(|l| gone.contains(&(l.token.index as usize)))
+            };
+            if upward(all, i).any(of_it) || goes_to_it() {
                 silence(e);
             }
         }
@@ -611,6 +615,39 @@ mod tests {
             &been.without_what_led_nowhere(&other, None),
             &other
         ));
+    }
+
+    /// A press on a row of a page is one on its link. With only the link gone,
+    /// the row would be pressed next.
+    #[test]
+    fn with_a_link_that_led_nowhere_goes_its_row() {
+        let parts = [
+            (0, Role::Window, "Guide"),
+            (1, Role::WebArea, "Guide"),
+            (2, Role::Row, "December 2020, an example"),
+            (3, Role::Link, "December 2020"),
+            (3, Role::StaticText, "an example"),
+            (2, Role::Row, "Keyboard"),
+            (3, Role::Link, "Keyboard"),
+        ];
+        let guide = screen(&parts);
+        let mut chosen = Snapshot::clone(&guide);
+        chosen.elements[2].selected = true;
+        for (at, left) in [
+            (guide, "Guide|Guide|||an example|Keyboard|Keyboard"),
+            (
+                Arc::new(chosen),
+                "Guide|Guide|December 2020, an example||an example|Keyboard|Keyboard",
+            ),
+        ] {
+            let mut been = Been::default();
+            for _ in 0..2 {
+                been.look(&at);
+                been.ran(&[press_on(&at, "December 2020", false)]);
+            }
+            been.look(&at);
+            assert_eq!(names(&been.without_what_led_nowhere(&at, None)), left);
+        }
     }
 
     #[test]

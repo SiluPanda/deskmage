@@ -135,9 +135,9 @@ All notable changes to `deskmage` are documented in this file.
   card, as "Delete" does. "Reset" or "Cancel" alone do not.
 - **Round in circles.** The local model opened a wrong page, went back, and opened it again, until it
   had no turns left. Now every model is told when it is back at a place, and what it pressed there.
-  If that led nowhere twice, the short prompt leaves it out the third time, so that a small model
-  tries something else. At the end of a page, it also scrolled on and on. Now it is asked again,
-  for another step.
+  If that led nowhere twice, the short prompt leaves it out the third time, with the row that it is
+  in, so that a small model tries something else. At the end of a page, it also scrolled on and on.
+  Now it is asked again, for another step.
 - **"Go on" between two pages of a form** no longer asks for your OK, as "Next" and "Continue" do not.
 - **A page is read once it is there.** After a press on a link, a browser shows the old page until
   the new one begins. Deskmage looked at once, and the model took the old page for the new one:

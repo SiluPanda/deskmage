@@ -263,7 +263,7 @@ fn said_inside(elements: &[Element], labels: &[String], i: usize) -> bool {
 /// The only control in a row, a cell, a heading or a group of a page, if that
 /// is called by it. A press on the row means the link: the row is as wide as
 /// the page, and in its middle there may be nothing.
-fn held(elements: &[Element], i: usize) -> Option<&Element> {
+pub(crate) fn held(elements: &[Element], i: usize) -> Option<&Element> {
     let e = &elements[i];
     if !holds(&e.role) || !in_page(elements, i) {
         return None;
