@@ -312,7 +312,8 @@ fn scroll(target: Target) -> Action {
 
 /// A scroll is over when the page shows it and has come to rest. Where that
 /// does not come, as at the end of a page, it is not waited for long. It may be
-/// aimed at the page or at something small in it.
+/// aimed at the page or at something small in it, by its number or by its name,
+/// and then nobody may have looked before.
 #[tokio::test(start_paused = true)]
 async fn a_scroll_is_over_when_the_page_has_moved() {
     for (later, glides, halts, by) in [
@@ -320,22 +321,52 @@ async fn a_scroll_is_over_when_the_page_has_moved() {
         (150, 1, 0, 300.0),
         (80, 200, 0, 300.0),
         (80, 200, 50, 300.0),
+        // It has a lot to draw on its way.
+        (80, 200, 150, 300.0),
+        // That is the end of the page.
+        (80, 200, 0, 100.0),
         (0, 1, 0, 0.0),
     ] {
-        for aim in ["Courses", "Email"] {
+        for (aim, role) in [("Courses", "web_area"), ("Email", "text_field")] {
             let page = Page::new((ms(later), ms(glides), by), None, false);
             *page.halts.lock().unwrap() = ms(halts);
-            let (status, took) = run(&page, &[(aim, scroll)]).await;
-            assert!(status == BatchStatus::Completed, "{aim}: {status:?}");
             let there = match by > 0.0 {
                 true => ms(later + glides + halts),
                 false => SCROLL_SHOWS_WITHIN,
             };
-            let soon = there + SCROLL_LOOK * (SCROLL_RESTS_FOR + 1);
-            let well = took >= there && took <= soon;
-            assert!(well, "{aim}, {later}, {glides}: {took:?}");
+            let rests = match by < 300.0 {
+                true => SCROLL_HALTS_FOR,
+                false => SCROLL_RESTS_FOR,
+            };
+            let soon = there + SCROLL_LOOK * (rests + 1);
+            let numbered = run(&page, &[(aim, scroll)]).await;
+            *page.turned.lock().unwrap() = None;
+            let batch = Batch {
+                id: None,
+                mode: ExecMode::Background,
+                actions: vec![scroll(Target::label_role(aim, role))],
+            };
+            let start = Instant::now();
+            let res = engine(&page).run_batch(batch, None, None).await;
+            for (status, took) in [numbered, (res.status, start.elapsed())] {
+                assert!(status == BatchStatus::Completed, "{aim}: {status:?}");
+                let well = took >= there && took <= soon;
+                assert!(well, "{aim}, {later}, {glides}, {halts}, {by}: {took:?}");
+            }
         }
     }
+}
+
+/// A wheel turns by whole clicks, and never further than to the nearest. Where
+/// nobody knows how far one goes, it is to go as far as it was told.
+#[test]
+fn how_far_a_scroll_is_to_go() {
+    assert_eq!(goes(0, 300, None), 300.0);
+    assert_eq!(goes(-500, 20, None), 500.0);
+    assert_eq!(goes(0, -290, Some(120.0)), 240.0);
+    assert_eq!(goes(0, 310, Some(120.0)), 310.0);
+    assert_eq!(goes(0, 10, Some(120.0)), 10.0);
+    assert_eq!(goes(0, 300, Some(0.0)), 300.0);
 }
 
 /// The page takes back what it said below the field that was filled in.

@@ -111,8 +111,12 @@ All notable changes to `deskmage` are documented in this file.
   view, and what it is typed into was not, the step failed with "it did not work".
 - **A scroll is over when the page has moved.** In a browser, Deskmage sometimes looked before
   that, and planned its next steps on the old view. That could still happen if the scroll was aimed
-  at something small, such as a link, as another model or an agent may do. And a scroll failed if
-  the page had changed a little since the last look.
+  at something small, such as a link, or if nobody had looked before it, as with another model or an
+  agent. And a scroll failed if the page had changed a little since the last look.
+- **The first look at Firefox on Linux is complete.** Firefox asks a page where everything in it is
+  only once somebody wants to know that, and its first answers are empty. So in the first look after
+  its start, nothing in the page had a place, and the page itself had no name. Now Deskmage looks
+  again when Firefox has heard from the page.
 - **A question keeps its name when the page scrolls.** In a long web form, a name that was just out
   of view counted as part of the question above it. The question it belongs to was then left blank.
 - **A question goes by its own name, not by a note in it.** Some pages name a question only for

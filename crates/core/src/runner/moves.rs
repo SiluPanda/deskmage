@@ -9,12 +9,16 @@ use super::*;
 
 /// How long an app may take to show anything of a scroll, and then to come to
 /// rest: browsers glide. At the end of a page nothing moves. How often to look,
-/// and how many looks in a row find a page that rests where it was: one with a
-/// lot to draw may stand still for a moment on its way.
+/// and how many looks in a row find a page that rests where it was.
 const SCROLL_SHOWS_WITHIN: Duration = Duration::from_millis(500);
 const SCROLL_RESTS_WITHIN: Duration = Duration::from_millis(600);
 const SCROLL_LOOK: Duration = Duration::from_millis(25);
 const SCROLL_RESTS_FOR: u32 = 3;
+/// The same, if it has not come as far as it was to go: it may be at its end,
+/// or have so much to draw that it stands still on its way.
+const SCROLL_HALTS_FOR: u32 = 8;
+/// An app that goes this share of the way went all of it.
+const ALL_THE_WAY: f64 = 0.9;
 
 /// How many things in it tell whether it was scrolled. One alone may be in a
 /// bar that stays at the top.
@@ -44,11 +48,62 @@ const IN_IT: [(f64, f64); 9] = [
 /// A line is narrower than this.
 const LINE: f64 = 2.0;
 
-/// Something in what is to be scrolled, and where that is.
+/// Something in what is to be scrolled, where that was before, and where it is.
 pub(super) struct Landmark {
     source: ElementSource,
     handle: NativeHandle,
+    was: Rect,
     at: Rect,
+}
+
+impl Landmark {
+    fn new(source: ElementSource, handle: NativeHandle, at: Rect) -> Self {
+        Self {
+            source,
+            handle,
+            was: at,
+            at,
+        }
+    }
+
+    /// How far it has come, to the side or up and down.
+    fn went(&self) -> f64 {
+        let (from, to) = (self.was.center(), self.at.center());
+        (to.x - from.x).abs().max((to.y - from.y).abs())
+    }
+}
+
+/// How far a scroll is to go, if an app goes so far for one `click` of the
+/// wheel: that turns by whole ones in some places.
+pub(super) fn goes(dx: i32, dy: i32, click: Option<f64>) -> f64 {
+    let far = f64::from(dx.unsigned_abs().max(dy.unsigned_abs()));
+    let clicks = |click: f64| (far / click).round().max(1.0) * click;
+    click
+        .filter(|c| *c > 0.0)
+        .map_or(far, |c| clicks(c).min(far))
+}
+
+/// Some of `all` that is within `area`, from the top to the bottom, without what
+/// is nearly as high as that. Nothing is in something small: then that `itself`.
+fn some_within(
+    all: impl Iterator<Item = (NativeHandle, Rect)>,
+    area: Rect,
+    itself: NativeHandle,
+) -> Vec<NativeHandle> {
+    let mut high = 0.0_f64;
+    let all = all.inspect(|(_, frame)| high = high.max(frame.h));
+    let mut its: Vec<(NativeHandle, Rect)> = all
+        .filter(|(_, f)| f.w > 0.0 && f.h > 0.0 && f.h * 2.0 < area.h && area.contains(f.center()))
+        .collect();
+    its.sort_by(|(_, a), (_, b)| a.center().y.total_cmp(&b.center().y));
+    let last = its.len().saturating_sub(1);
+    let mut some: Vec<usize> = (0..LANDMARKS).map(|k| k * last / (LANDMARKS - 1)).collect();
+    some.dedup();
+    let some: Vec<NativeHandle> = some.iter().filter_map(|i| Some(its.get(*i)?.0)).collect();
+    match some.is_empty() && area.h > 0.0 && area.h * SMALL < high {
+        true => vec![itself],
+        false => some,
+    }
 }
 
 /// What to call `l`, which is known.
@@ -365,15 +420,11 @@ impl Engine {
             let (Some(live), Some(app)) = (&t.live, self.backend(t.source)) else {
                 break;
             };
-            let mark = Landmark {
-                source: t.source,
-                handle: live.handle,
-                at: live.frame,
-            };
+            let mark = Landmark::new(t.source, live.handle, live.frame);
             if !matches!(app.bring_into_view(live.handle, clear).await, Ok(true)) {
                 continue;
             }
-            self.has_scrolled(run, vec![mark]).await;
+            self.has_scrolled(run, vec![mark], 0.0).await;
             let now = app.read_live(live.handle).await;
             let now = now.map_err(|e| refused(index, e.into()))?;
             if now.identity != live.identity || now.firewall_info() != live.firewall_info() {
@@ -399,52 +450,38 @@ impl Engine {
     /// Some of what is in `t`, from the top to the bottom, and where it is now.
     /// A scroll can also be aimed at something small, such as a link in a page:
     /// that moves along.
-    pub(super) async fn landmarks(&self, t: &Resolved) -> Vec<Landmark> {
-        let Some(live) = t.live.as_ref() else {
+    pub(super) async fn landmarks(&self, run: &Run, t: &Resolved) -> Vec<Landmark> {
+        let (Some(live), Some(app)) = (t.live.as_ref(), self.backend(t.source)) else {
             return Vec::new();
         };
-        let area = live.frame;
-        let inside: Vec<NativeHandle> = {
-            let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(screen) = reg.current() else {
-                return Vec::new();
-            };
-            let all = screen.elements.iter().filter(|e| e.source == t.source);
-            let high = all.clone().map(|e| e.frame.h).fold(0.0, f64::max);
-            let its = all.filter(|e| {
-                let small = e.frame.w > 0.0 && e.frame.h > 0.0 && e.frame.h * 2.0 < area.h;
-                small && area.contains(e.frame.center())
-            });
-            let mut its: Vec<&Element> = its.collect();
-            its.sort_by(|a, b| a.frame.center().y.total_cmp(&b.frame.center().y));
-            let last = its.len().saturating_sub(1);
-            let mut some: Vec<usize> = (0..LANDMARKS).map(|k| k * last / (LANDMARKS - 1)).collect();
-            some.dedup();
-            let some = some.into_iter().filter_map(|i| its.get(i));
-            let some: Vec<NativeHandle> = some.filter_map(|e| reg.handle_of(e)).collect();
-            match some.is_empty() && area.h > 0.0 && area.h * SMALL < high {
-                true => vec![live.handle],
-                false => some,
+        let inside = match &run.looked {
+            Some(parts) => {
+                let its = parts.iter().filter(|p| p.source == t.source);
+                let all = its.flat_map(|p| &p.elements).map(|e| (e.handle, e.frame));
+                some_within(all, live.frame, live.handle)
             }
-        };
-        let Some(app) = self.backend(t.source) else {
-            return Vec::new();
+            None => {
+                let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(screen) = reg.current() else {
+                    return Vec::new();
+                };
+                let its = screen.elements.iter().filter(|e| e.source == t.source);
+                let all = its.filter_map(|e| Some((reg.handle_of(e)?, e.frame)));
+                some_within(all, live.frame, live.handle)
+            }
         };
         let mut marks = Vec::new();
         for handle in inside {
             if let Ok(l) = app.read_box(handle).await {
-                marks.push(Landmark {
-                    source: t.source,
-                    handle,
-                    at: l.frame,
-                });
+                marks.push(Landmark::new(t.source, handle, l.frame));
             }
         }
         marks
     }
 
-    /// Wait until any of `marks` is elsewhere, or gone, and then until they rest.
-    pub(super) async fn has_scrolled(&self, run: &Run, mut marks: Vec<Landmark>) {
+    /// Wait until any of `marks` is elsewhere, or gone, and then until they
+    /// rest. They were to go so `far`.
+    pub(super) async fn has_scrolled(&self, run: &Run, mut marks: Vec<Landmark>, far: f64) {
         if marks.is_empty() {
             return;
         }
@@ -459,7 +496,12 @@ impl Engine {
             }
             if !self.move_on(&mut marks).await {
                 rests += 1;
-                match moved && rests >= SCROLL_RESTS_FOR {
+                let there = |m: &Landmark| m.went() >= far * ALL_THE_WAY;
+                let rested = match marks.is_empty() || marks.iter().any(there) {
+                    true => SCROLL_RESTS_FOR,
+                    false => SCROLL_HALTS_FOR,
+                };
+                match moved && rests >= rested {
                     true => return,
                     false => continue,
                 }

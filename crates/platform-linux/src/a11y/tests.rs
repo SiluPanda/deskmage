@@ -2707,6 +2707,39 @@ async fn a_page_that_nobody_has_asked_for_hides_no_password_field() {
     }
 }
 
+/// Firefox asks a page where everything in it is once somebody wants to know
+/// that, and answers with nothing until it has heard. The first look at it has
+/// the places all the same, and so has the mask of a password field.
+#[tokio::test]
+async fn the_first_look_at_firefox_knows_where_everything_is() {
+    for unheard in [0, 1, 3] {
+        let desk = desktop();
+        {
+            let mut d = desk.lock().unwrap();
+            d.gecko.push(APP.into());
+            let page = Node::new(role::DOCUMENT_WEB, "Courses").at(100, 130, 400, 270);
+            d.add(APP, &p(41), &p(2), page);
+            let button = Node::new(role::BUTTON, "Next").at(180, 200, 80, 30);
+            d.add(APP, &p(42), &p(41), button);
+            let field = Node::new(role::PASSWORD_TEXT, "Password").at(180, 300, 200, 24);
+            d.add(APP, &p(43), &p(41), field.text("hunter2"));
+        }
+        let (ax, _server) = backend(&desk, None);
+        desk.lock().unwrap().unheard = unheard;
+        let s = ax.snapshot(&visible()).await.unwrap().remove(0);
+        for (label, place) in [
+            ("Courses", Rect::new(100.0, 130.0, 400.0, 270.0)),
+            ("Next", Rect::new(180.0, 200.0, 80.0, 30.0)),
+        ] {
+            assert_eq!(find(&s, label).frame, place, "{label}, {unheard}");
+        }
+        desk.lock().unwrap().unheard = unheard;
+        let field = Rect::new(180.0, 300.0, 200.0, 24.0);
+        let hidden = ax.secure_fields(SCREEN, true).await.unwrap();
+        assert!(hidden.contains(&field), "{unheard}: {hidden:?}");
+    }
+}
+
 /// What is in a page says which one, for the firewall: a Return in a chat
 /// sends. The page of an advertisement in it does not count, and the buttons
 /// around it are in none.

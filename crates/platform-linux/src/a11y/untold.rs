@@ -7,6 +7,10 @@
 //! something in it changes, and that may be never: a page that a person reads
 //! is empty for whoever asks. Asked what is at a point in the page, it looks
 //! there, and tells of the page along with that.
+//!
+//! An app made with Firefox's tells of its pages at once, but it asks them
+//! where everything is, and some of the names, no sooner than somebody asks it
+//! for that. Until it has heard, its answers are empty.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -88,6 +92,17 @@ pub(super) fn untold(nodes: &[Walked]) -> Option<Untold> {
     })
 }
 
+/// A page on the screen of which an app made with Firefox's does not know where
+/// that is. Then it does not know that of what is in it, either.
+pub(super) fn unplaced(nodes: &[Walked]) -> Option<&ObjRef> {
+    let is_page = |n: &Walked| n.info.role == role::DOCUMENT_WEB;
+    let up = |n: &Walked| n.parent.map(|p| &nodes[p as usize]);
+    let outer = |n: &&Walked| is_page(n) && !std::iter::successors(up(n), |p| up(p)).any(is_page);
+    let unplaced = |n: &&Walked| n.info.states.on_screen() && n.info.extents.is_none();
+    let page = nodes.iter().filter(outer).find(unplaced);
+    page.map(|n| &n.obj)
+}
+
 impl Untold {
     /// Asks what is in the page. How many pixels there are to a unit only the
     /// page itself would tell, and a point is given in pixels.
@@ -101,23 +116,24 @@ impl Untold {
     }
 }
 
-/// Since when the page in a window is not told of.
+/// Since when the page in a window is not told of, or where a page is.
 #[derive(Debug, Default)]
 pub(super) struct Waited(HashMap<ObjRef, Instant>);
 
 impl Waited {
     /// Whether to look at the app on `bus` once more, as it does not tell of
-    /// the page in `window`. Some windows have none (the browser's own task
-    /// manager), so each is waited for once, until its page is told of.
-    pub(super) fn look_again(&mut self, bus: &str, window: Option<&ObjRef>, now: Instant) -> bool {
-        self.0.retain(|w, _| w.bus != bus || Some(w) == window);
-        let Some(window) = window else {
+    /// the page in the window `what`, or where the page `what` is. Some windows
+    /// have none (the browser's own task manager), so each is waited for once,
+    /// until it is told of.
+    pub(super) fn look_again(&mut self, bus: &str, what: Option<&ObjRef>, now: Instant) -> bool {
+        self.0.retain(|w, _| w.bus != bus || Some(w) == what);
+        let Some(what) = what else {
             return false;
         };
         if self.0.len() > 256 {
             self.0.clear();
         }
-        let since = *self.0.entry(window.clone()).or_insert(now);
+        let since = *self.0.entry(what.clone()).or_insert(now);
         now.duration_since(since) < WITHIN
     }
 }
@@ -252,6 +268,36 @@ mod tests {
             let found = untold(&walk(&nodes));
             let found = found.map(|u| (u.window.path, u.empty, u.middle.unwrap().x));
             assert_eq!(found, want, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_page_is_unplaced_if_it_is_on_the_screen_and_nobody_knows_where() {
+        let (frame, page) = (role::FRAME, role::DOCUMENT_WEB);
+        let app = (role::APPLICATION, 0, false, "Firefox");
+        // The page of a tab that is not in front, one that is, and an
+        // advertisement in that.
+        let window = [(frame, 0, true, "Shop"), (page, 1, false, "News")];
+        let front = [(page, 1, false, "Shop"), (page, 3, false, "Ad")];
+        let all = [&[app], &window[..], &front[..]].concat();
+        for (shown, placed, want) in [
+            (&[2, 3, 4][..], &[][..], Some("2")),
+            (&[3, 4], &[], Some("3")),
+            (&[3, 4], &[3], None),
+            (&[3, 4], &[3, 4], None),
+            (&[], &[], None),
+        ] {
+            let mut nodes = walk(&all);
+            for (i, n) in nodes.iter_mut().enumerate().skip(2) {
+                if !shown.contains(&i) {
+                    n.info.states = States::default();
+                }
+                if placed.contains(&i) {
+                    n.info.extents = Some(Rect::new(0.0, 80.0, 800.0, 600.0));
+                }
+            }
+            let found = unplaced(&nodes).map(|o| o.path.as_str());
+            assert_eq!(found, want, "{shown:?}, {placed:?}");
         }
     }
 

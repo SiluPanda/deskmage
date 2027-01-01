@@ -173,6 +173,9 @@ pub struct Desktop {
     /// and change it a moment later. What they are asked meanwhile is lost.
     /// Asked for more of a text than there is, they give nothing.
     pub gecko: Vec<String>,
+    /// How many more times these are asked where a page of theirs is before
+    /// they know that, or where anything in it is, or what it is called.
+    pub unheard: u32,
     /// Those made with Qt.
     pub qt: Vec<String>,
     /// Nothing takes the focus when asked to.
@@ -255,6 +258,7 @@ impl Desktop {
             gtk4: Vec::new(),
             chromium: Vec::new(),
             gecko: Vec::new(),
+            unheard: 0,
             qt: Vec::new(),
             no_focus: false,
             changing: None,
@@ -390,6 +394,17 @@ impl Desktop {
     fn in_windows(&self, bus: &str) -> bool {
         let its = |apps: &[String]| apps.iter().any(|b| b == bus);
         its(&self.gtk4) || self.wayland && its(&self.qt)
+    }
+
+    /// Whether `k` is a page, or something in one.
+    fn in_page(&self, k: &Key) -> bool {
+        let mut up = std::iter::successors(Some(k), |k| self.nodes[*k].parent.as_ref());
+        up.any(|k| self.nodes[k].role == role::DOCUMENT_WEB)
+    }
+
+    /// Whether `k` is in a page of Firefox that has yet to say where it is.
+    fn is_unheard(&self, k: &Key) -> bool {
+        self.unheard > 0 && self.gecko.contains(&k.0) && self.in_page(k)
     }
 
     /// An answer is given. Has the app heard from its page before that?
@@ -588,7 +603,8 @@ impl Accessible {
     fn name(&self, #[zbus(header)] h: Option<Header<'_>>) -> fdo::Result<String> {
         on(&self.0, prop_key(h), ACCESSIBLE, |d, k| {
             let to_come = d.late > 0 || d.coming.contains(&k.0);
-            if to_come && d.nodes[k].role == role::DOCUMENT_WEB {
+            let is_page = d.nodes[k].role == role::DOCUMENT_WEB;
+            if is_page && (to_come || d.is_unheard(k)) {
                 return Ok(String::new());
             }
             Ok(d.nodes[k].name.clone())
@@ -655,6 +671,10 @@ impl Component {
                 *times += 1;
                 d.nodes.get_mut(k).unwrap().extents.1 += 3;
             }
+            if d.is_unheard(k) {
+                d.unheard -= u32::from(d.nodes[k].role == role::DOCUMENT_WEB);
+                return Ok(((-1, -1, -1, -1),));
+            }
             let (x, y, w, h) = d.nodes[k].extents;
             let (left, top) = d.nodes[k].corner;
             match (d.in_windows(&k.0), coord_type) {
@@ -683,11 +703,7 @@ impl Component {
             let nothing = || (k.0.clone(), OwnedObjectPath::try_from(NULL_PATH).unwrap());
             if d.chromium.contains(&k.0) {
                 let hit = d.chromium_at(k, x, y);
-                let in_page = |k: &Key| {
-                    let mut up = std::iter::successors(Some(k), |k| d.nodes[*k].parent.as_ref());
-                    up.any(|k| d.nodes[k].role == role::DOCUMENT_WEB)
-                };
-                if in_page(k) || hit.as_ref().is_some_and(in_page) {
+                if d.in_page(k) || hit.as_ref().is_some_and(|k| d.in_page(k)) {
                     d.coming.retain(|b| *b != k.0);
                     d.looks = !d.moves.is_empty();
                     d.hear();

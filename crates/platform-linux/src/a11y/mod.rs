@@ -1389,7 +1389,8 @@ const FRONT_WITHIN: Duration = Duration::from_millis(100);
 const BACK_WITHIN: Duration = Duration::from_millis(100);
 
 /// How often a page is looked for that an app made with Chromium does not tell
-/// of yet, unless the app tells sooner of a change.
+/// of yet, or one made with Firefox's has yet to hear from, unless the app tells
+/// sooner of a change.
 const PAGE_LOOK: Duration = Duration::from_millis(100);
 /// After how long, and how often from then on, it is asked what is in that
 /// page. Most come all the way before, and are told of as a whole.
@@ -2476,7 +2477,7 @@ struct Inner {
     /// The field of a Qt app that last did. Dolphin tells of a row after it,
     /// while the keys go into the field for the new name.
     field: Mutex<Option<ObjRef>>,
-    /// The pages in apps made with Chromium that were waited for.
+    /// The pages in apps made with Chromium or Firefox's that were waited for.
     untold: Mutex<untold::Waited>,
     /// The pages that they show, by their names on the bus.
     shown: Mutex<Shown<String, ObjRef>>,
@@ -2591,7 +2592,8 @@ impl Inner {
     }
 
     /// A walk of the app `a` from its `root`. In the pages of one made with
-    /// Chromium, everything is where it is now ([`places`]).
+    /// Chromium, everything is where it is now ([`places`]), and in those of
+    /// Firefox, it has a place.
     async fn walk_app(
         &self,
         conn: &Connection,
@@ -2599,6 +2601,9 @@ impl Inner {
         root: &ObjRef,
         reach: Reach<'_>,
     ) -> PlatformResult<Walk> {
+        if a.gecko {
+            return self.walk_heard(conn, root, reach).await;
+        }
         if !a.chromium {
             return walk_tree(conn, root.clone(), reach).await;
         }
@@ -2661,6 +2666,36 @@ impl Inner {
             if page.empty && asked.elapsed() >= PAGE_ASKED {
                 page.ask(conn, reach.reads.coords()).await;
                 asked = Instant::now();
+            }
+            let look = tokio::time::Instant::now() + PAGE_LOOK;
+            tokio::select! {
+                () = news.rung() => {}
+                () = tokio::time::sleep_until(look) => {}
+            }
+        }
+    }
+
+    /// A walk of an app made with Firefox's. If it has yet to hear from a page
+    /// where that is, it is walked again ([`untold::unplaced`]).
+    async fn walk_heard(
+        &self,
+        conn: &Connection,
+        root: &ObjRef,
+        reach: Reach<'_>,
+    ) -> PlatformResult<Walk> {
+        let has_heard = |seen: &Walk| {
+            let page = untold::unplaced(&seen.nodes);
+            !lock(&self.untold).look_again(&root.bus, page, Instant::now())
+        };
+        let seen = walk_tree(conn, root.clone(), reach).await?;
+        if has_heard(&seen) {
+            return Ok(seen);
+        }
+        let news = open::Bell::of_app(conn, &root.bus).await;
+        loop {
+            let seen = walk_tree(conn, root.clone(), reach).await?;
+            if has_heard(&seen) {
+                return Ok(seen);
             }
             let look = tokio::time::Instant::now() + PAGE_LOOK;
             tokio::select! {

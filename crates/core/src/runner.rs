@@ -1142,6 +1142,9 @@ struct Run {
     /// The screen is not what it was when the current step was planned, but
     /// what the step is about is: the error that its ref is void.
     amid: Option<StepError>,
+    /// The look that the target of the current step was found in, if that is
+    /// not the installed one.
+    looked: Option<Vec<RawSnapshot>>,
 }
 
 /// What keys did last to a field, or to the line of a terminal. The app reads
@@ -3125,6 +3128,7 @@ impl Engine {
                 described: None,
                 blind: false,
             };
+            run.looked = Some(parts);
             return Ok((r, how(picked)));
         }
         // 3. A command in a menu that is closed, by its whole name.
@@ -6048,9 +6052,10 @@ impl Engine {
                 }
                 Action::Scroll { dx, dy, .. } => {
                     let marks = match target {
-                        Some(t) => self.landmarks(t).await,
+                        Some(t) => self.landmarks(run, t).await,
                         None => Vec::new(),
                     };
+                    let mut click = None;
                     match target {
                         Some(t) if t.live.is_some() && (!drive || in_its_page(action, t)) => {
                             match self
@@ -6066,7 +6071,7 @@ impl Engine {
                                     if let Some(e) = self.covered(run, t).await.refusal() {
                                         return Err(e);
                                     }
-                                    let click = self.wheel_goes(t).await;
+                                    click = self.wheel_goes(t).await;
                                     self.input.scroll(at, *dx, *dy, click)?
                                 }
                                 r => r?,
@@ -6076,7 +6081,7 @@ impl Engine {
                             if drive {
                                 self.input.mouse_move(t.point)?;
                             }
-                            let click = self.wheel_goes(t).await;
+                            click = self.wheel_goes(t).await;
                             self.input.scroll(t.point, *dx, *dy, click)?;
                         }
                         None => {
@@ -6084,7 +6089,8 @@ impl Engine {
                             self.input.scroll(at, *dx, *dy, None)?;
                         }
                     }
-                    self.has_scrolled(run, marks).await;
+                    let far = moves::goes(*dx, *dy, click);
+                    self.has_scrolled(run, marks, far).await;
                     Ok(None)
                 }
                 Action::Drag { .. } | Action::WaitFor { .. } | Action::Expect { .. } => {
@@ -6216,6 +6222,7 @@ impl Engine {
         run.acted_on = None;
         run.dropped_on = None;
         run.amid = None;
+        run.looked = None;
         run.approved = false;
         run.keys = matches!(action, Action::Type { .. } | Action::Key { .. });
         run.fits = fits(action);
@@ -7274,6 +7281,7 @@ impl Engine {
             used: None,
             wrote: None,
             amid: None,
+            looked: None,
             aim: None,
             output: None,
             risk: None,
