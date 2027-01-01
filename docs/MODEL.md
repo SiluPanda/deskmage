@@ -225,6 +225,18 @@ saved, because we made the button do nothing, or the click get lost. Deskmage as
 ask for any of the 298 that were saved. All these pages were our own. A real one can still fool it: any text that is new in
 the page counts as an answer, also an error message.
 
+**Asking before it sends.** We tried what is new in 0.3.7 on the same three systems, in Chrome. In place of the model, a
+stand-in always chose to press the button. In 75 rounds, the request did not say to send anything, or said not to, and
+Deskmage asked every time before it pressed "Submit", "Register" and the like. In 66 rounds it had no reason to ask, and did
+not. With the local model and seven small pages, such as an invitation, a booking and a poll, 21 requests did not say to send
+anything: 0.3.6 sent 10 of them, 0.3.7 none. Of 20 forms with a letter or flyer in the request, 0.3.6 sent 11, and 0.3.7
+none. The twelve forms above came out the same as before.
+
+These small pages also showed a fault that we have not fixed. If you say "book a table for …" or "apply for the job as …", and
+not "fill in this form", the model can press the button too early, with fields still empty, and then once more. Of 21 such
+requests, only 7 were sent once and with everything right; with 0.3.6, it was 9. For a form that matters, say "fill in this
+form: …", look at it, and send it then.
+
 On these computers, a form took about 12 seconds on Windows, and one to four minutes on a Mac, depending on how busy
 that one was. We have not timed it on a Mac of our own. Nobody has tried forms in other browsers yet.
 

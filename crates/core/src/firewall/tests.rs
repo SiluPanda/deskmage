@@ -664,7 +664,7 @@ fn what_sends_a_form_asks_if_the_request_says_not_to() {
     }
     assert_eq!(
         press_unsent(&page, Role::Button, "Submit").explain(),
-        "Your request says not to send something."
+        "Your request seems to say not to send this."
     );
 }
 
@@ -798,7 +798,7 @@ fn return_asks_in_a_form_if_the_request_says_not_to_send_it() {
     );
     assert_eq!(
         v.explain(),
-        "Your request says not to send something. A line break in this field can send the form."
+        "Your request seems to say not to send this. A line break in this field can send the form."
     );
 }
 
@@ -834,7 +834,7 @@ fn a_click_on_nobody_knows_what_asks_if_the_request_says_not_to_send() {
     }
     assert_eq!(
         press_unsent(&page, Role::Button, "").explain(),
-        "Your request says not to send something. What is at this spot can't be read."
+        "Your request seems to say not to send this. What is at this spot can't be read."
     );
 }
 

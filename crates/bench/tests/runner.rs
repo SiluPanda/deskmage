@@ -682,7 +682,7 @@ async fn what_sends_something_asks_as_long_as_a_request_says_not_to() {
         .iter()
         .map(|q| q.verdict.explain())
         .collect();
-    assert_eq!(asked, ["Your request says not to send something."; 2]);
+    assert_eq!(asked, ["Your request seems to say not to send this."; 2]);
 }
 
 /// Hands each confirmation request to the test.

@@ -69,6 +69,10 @@ the same twelve forms, 116 of 120 fields are now right on a Mac, and 114 on Wind
 **0.3.6** fixes a serious fault, so please update: with the local model, 0.3.3 to 0.3.5 submitted a form even if you
 wrote "but do not submit it". When Deskmage fills in a form, it now sends it only if you plainly say so. It tells you
 which button it pressed, and asks you to check if the press did nothing.
+
+**0.3.7** asks you before it presses "Submit", "Register", "Book" and the like, unless you told it to send something.
+That goes for every request and every model. It also fixes a fault of 0.3.6: a letter or flyer that you pasted, with
+"Register now!" in it, could send the form.
 [What it gets wrong](docs/MODEL.md#forms-on-the-web), and [all changes](CHANGELOG.md).
 
 <p align="center">

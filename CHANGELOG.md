@@ -2,7 +2,11 @@
 
 All notable changes to `deskmage` are documented in this file.
 
-## [Unreleased]
+## [0.3.7] — 2026-12-31
+
+**Please update if you fill in forms with the local model.** 0.3.6 can take "Register now!" in a
+text that you pasted for your own order, and send the form. Until you have updated, leave such
+lines out.
 
 ### Changed
 
@@ -27,6 +31,12 @@ All notable changes to `deskmage` are documented in this file.
 - **A letter or a flyer that you pasted could send the form.** With the local model, "Fill in
   the form with this: Yoga for beginners, Mondays at 6 pm. Register now!" pressed "Register",
   as if you had said so. Now only your own words count.
+
+### Known problems
+
+- **A small form can be sent too early.** Asked to "book a table for …" or "apply for the job as …",
+  the local model sometimes presses the button while fields are still empty, and then again. 0.3.6
+  does that, too. "Fill in this form: …" is safer. [What we measured](docs/MODEL.md#forms-on-the-web).
 
 ## [0.3.6] — 2026-12-31
 
