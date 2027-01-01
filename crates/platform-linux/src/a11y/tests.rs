@@ -303,10 +303,19 @@ async fn rows_and_buttons_without_a_name_go_by_the_text_in_them() {
     assert_eq!(named(Role::Cell), ["7"]);
     assert!(named(Role::Button).contains(&"Delete all"));
     assert!(!named(Role::Group).contains(&"In a group"));
-    // Read again before a step, each has the same name.
-    for e in &s.elements {
-        let live = ax.read_live(e.handle).await.unwrap();
-        assert_eq!(live.label, e.label);
+    // Read again before a step, each has the same name. So it has where the page
+    // has pushed it out of sight, and the text in it.
+    for sight in [true, false] {
+        if !sight {
+            let mut d = desk.lock().unwrap();
+            for node in d.nodes.values_mut() {
+                node.states.retain(|s| *s != state::SHOWING);
+            }
+        }
+        for e in &s.elements {
+            let live = ax.read_live(e.handle).await.unwrap();
+            assert_eq!(live.label, e.label, "{sight}");
+        }
     }
 }
 

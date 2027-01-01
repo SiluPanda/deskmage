@@ -3284,8 +3284,11 @@ impl Inner {
         });
         let mut info = info?;
         if goes_by_its_text(&info) {
-            // The rule of a snapshot, so that the names agree.
-            let inside = walk(conn, obj.clone(), NAME_DEPTH, NAME_OBJECTS, true, reads).await;
+            // The rule of a snapshot, so that the names agree. That only has
+            // what is on the screen: of something that is out of sight by now,
+            // so is the text.
+            let shows = info.states.on_screen();
+            let inside = walk(conn, obj.clone(), NAME_DEPTH, NAME_OBJECTS, shows, reads).await;
             if let Some(name) = inside.ok().as_deref().and_then(|w| text_inside(w, 0)) {
                 info.name = name.to_string();
             }

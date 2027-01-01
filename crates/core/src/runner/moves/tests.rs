@@ -371,7 +371,16 @@ async fn the_first_step_goes_on_where_a_page_moved_by_itself() {
         an_ad(all);
         all.push(part(32, Role::Dialog, "Leave this page?", 100.0));
     };
-    let cases: [Case; 12] = [
+    // Of a row at the edge, its text is out of sight.
+    let half_a_row: Change = |all| {
+        an_ad(all);
+        all.last_mut().unwrap().label.clear();
+    };
+    let other_row: Change = |all| {
+        an_ad(all);
+        all.last_mut().unwrap().label = "Tom".into();
+    };
+    let cases: [Case; 14] = [
         (an_ad, "Next", press, true),
         (an_ad, "Home", press, true),
         (an_ad, "Email", set, true),
@@ -385,21 +394,23 @@ async fn the_first_step_goes_on_where_a_page_moved_by_itself() {
         (other_order, "Next", press, false),
         (gone, "Next", press, false),
         (asks, "Next", press, false),
+        (half_a_row, "Next", press, true),
+        (other_row, "Next", press, false),
     ];
     for (i, (change, name, step, goes)) in cases.into_iter().enumerate() {
         for (tells, sight) in [(true, 600.0), (true, 200.0), (false, 600.0)] {
             let page = Page::new((ms(0), ms(1), 0.0), None, tells);
             *page.sight.lock().unwrap() = sight;
-            for (id, role, text) in [
-                (40, Role::Button, "Reload"),
-                (41, Role::StaticText, "12:30"),
+            for (id, role, text, parent) in [
+                (40, Role::Button, "Reload", 0),
+                (41, Role::StaticText, "12:30", 0),
+                (42, Role::Row, "Anna", 1),
             ] {
-                let beside = part(id, role, text, 180.0);
-                let parent = Some(0);
-                page.all
-                    .lock()
-                    .unwrap()
-                    .push(RawElement { parent, ..beside });
+                let more = RawElement {
+                    parent: Some(parent),
+                    ..part(id, role, text, 180.0)
+                };
+                page.all.lock().unwrap().push(more);
             }
             let e = engine(&page);
             let (status, _) = plan_and_run(&e, &page, &[(name, step)], Some(change)).await;

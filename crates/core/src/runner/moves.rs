@@ -181,17 +181,21 @@ impl Engine {
             }
         };
         let app = self.backend(el.source)?;
-        let same = |e: &Element, l: &LiveElement| {
-            let same = l.identity == e.identity && l.role == e.role;
-            same && label_key(&l.label) == label_key(&e.label)
+        let is_it = |e: &Element, l: &LiveElement| l.identity == e.identity && l.role == e.role;
+        let called = |e: &Element, l: &LiveElement| label_key(&l.label) == label_key(&e.label);
+        // A row may go by the text in it, and has no name then where only its
+        // edge is in sight. That text is looked at as well.
+        let half = |e: &Element, l: &LiveElement| {
+            matches!(e.role, Role::Row | Role::Cell) && l.label.trim().is_empty()
         };
         for (e, handle) in &unseen {
             let now = app.read_live(*handle).await.ok()?;
-            if !same(e, &now) {
+            if !is_it(e, &now) || !called(e, &now) && !half(e, &now) {
                 return None;
             }
         }
-        let live = app.read_live(handle).await.ok().filter(|l| same(&el, l))?;
+        let live = app.read_live(handle).await.ok();
+        let live = live.filter(|l| is_it(&el, l) && called(&el, l))?;
         Some((el.source, live))
     }
 

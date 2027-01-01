@@ -6976,12 +6976,7 @@ impl Engine {
                         .as_ref()
                         .and_then(|t| Some((t.source, t.live.as_ref()?.identity)));
                     *self.used.lock().unwrap_or_else(|e| e.into_inner()) = run.used;
-                    run.wrote = match action {
-                        Action::SetValue { target, value } => {
-                            target.element.map(|field| (field, value.clone()))
-                        }
-                        _ => None,
-                    };
+                    run.wrote = all_it_wrote(action);
                     run.settled_since = None;
                     let before = run.moving.take();
                     run.moving = moving.or(before.filter(|_| leaves_the_focus(action)));
@@ -7479,6 +7474,21 @@ fn may_point(run: &Run, t: &Resolved) -> bool {
 /// The same, if the place is known.
 fn would_point(run: &Run) -> bool {
     run.auto || run.mode == ExecMode::Drive
+}
+
+/// The field that `action` filled in, and all that is in it then. It may have
+/// been typed over what was there.
+fn all_it_wrote(action: &Action) -> Option<(ElementToken, String)> {
+    let (target, text) = match action {
+        Action::SetValue { target, value } => (target, value),
+        Action::Type {
+            text,
+            clear_first: true,
+            target: Some(target),
+        } if !text.ends_with(['\n', '\r']) => (target, text),
+        _ => return None,
+    };
+    Some((target.element?, text.clone()))
 }
 
 /// Is the action a right-click?
@@ -8497,6 +8507,8 @@ mod page_backend_tests {
         suggests: Option<(Role, &'static str, &'static str)>,
         comes: Comes,
         due: Mutex<Option<Instant>>,
+        /// Its fields take a text only from the keyboard.
+        by_keys: bool,
         /// The element that has the focus.
         focus: Mutex<Option<u64>>,
         pressed: Mutex<Vec<u64>>,
@@ -8514,6 +8526,27 @@ mod page_backend_tests {
     }
 
     impl Lively {
+        /// A field has another text now, which a search makes suggestions for.
+        fn has(&self, h: u64, text: &str) {
+            let mut now = self.now.lock().unwrap();
+            let field = now.elements.iter_mut().find(|e| e.handle.0 == h).unwrap();
+            field.value = Some(text.into());
+            match self.comes {
+                _ if self.suggests.is_none() => {}
+                Comes::AtOnce => {
+                    drop(now);
+                    self.suggest();
+                }
+                Comes::After(ms) => {
+                    now.elements[1] = el(13, Role::Group, "", Some(0));
+                    *self.focus.lock().unwrap() = None;
+                    let then = Instant::now() + Duration::from_millis(ms);
+                    *self.due.lock().unwrap() = Some(then);
+                }
+                Comes::WhenFocused => {}
+            }
+        }
+
         /// Another field takes the place of the search, and the focus.
         fn suggest(&self) {
             let (role, label, shows) = self.suggests.clone().unwrap();
@@ -8552,6 +8585,7 @@ mod page_backend_tests {
                 suggests: None,
                 comes: Comes::AtOnce,
                 due: Mutex::default(),
+                by_keys: false,
                 focus: Mutex::default(),
                 pressed: Mutex::default(),
                 early: Mutex::default(),
@@ -8559,10 +8593,10 @@ mod page_backend_tests {
         }
 
         fn engine(self: &Arc<Self>) -> Arc<Engine> {
-            self.engine_with(Arc::default())
+            self.engine_with(Arc::<RecordingInput>::default())
         }
 
-        fn engine_with(self: &Arc<Self>, input: Arc<RecordingInput>) -> Arc<Engine> {
+        fn engine_with(self: &Arc<Self>, input: Arc<dyn PlatformInput>) -> Arc<Engine> {
             let e = Engine::new(EngineParts {
                 primary: self.clone(),
                 primary_source: ElementSource::Ax,
@@ -8623,29 +8657,21 @@ mod page_backend_tests {
         fn perform(&self, h: NativeHandle, op: ElementOp) -> PlatformFuture<'_, ()> {
             self.pressed.lock().unwrap().push(h.0);
             if let ElementOp::SetValue(text) = &op {
-                let mut now = self.now.lock().unwrap();
-                let field = now.elements.iter_mut().find(|e| e.handle == h).unwrap();
-                field.value = Some(text.clone());
+                self.has(h.0, text);
             }
-            match (self.comes, &op) {
-                _ if self.suggests.is_none() => {}
-                (Comes::AtOnce, ElementOp::SetValue(_)) => {
+            if self.suggests.is_some() {
+                let goes = op == ElementOp::Focus && self.comes == Comes::WhenFocused;
+                if goes {
                     self.suggest();
-                    return Box::pin(async { Ok(()) });
+                } else if op == ElementOp::Focus {
+                    *self.focus.lock().unwrap() = Some(h.0);
                 }
-                (Comes::After(ms), ElementOp::SetValue(_)) => {
-                    let gone = el(13, Role::Group, "", Some(0));
-                    self.now.lock().unwrap().elements[1] = gone;
-                    *self.focus.lock().unwrap() = None;
-                    let then = Instant::now() + Duration::from_millis(ms);
-                    *self.due.lock().unwrap() = Some(then);
-                    return Box::pin(async { Ok(()) });
-                }
-                (Comes::WhenFocused, ElementOp::Focus) => {
-                    self.suggest();
-                    return Box::pin(async { Err(PlatformError::ElementGone) });
-                }
-                _ => return Box::pin(async { Ok(()) }),
+                return Box::pin(async move {
+                    match goes {
+                        true => Err(PlatformError::ElementGone),
+                        false => Ok(()),
+                    }
+                });
             }
             if let (true, ElementOp::SetValue(text)) = (self.by_text, op) {
                 let mut now = self.now.lock().unwrap();
@@ -8716,6 +8742,41 @@ mod page_backend_tests {
         fn frontmost(&self) -> PlatformFuture<'_, AppContext> {
             let app = self.now.lock().unwrap().app.clone();
             Box::pin(async move { Ok(app) })
+        }
+        fn offers<'a>(&'a self, _: NativeHandle, op: &'a ElementOp) -> PlatformFuture<'a, bool> {
+            let text = matches!(op, ElementOp::SetValue(_) | ElementOp::InsertText(_));
+            let takes = !(text && self.by_keys);
+            Box::pin(async move { Ok(takes) })
+        }
+    }
+
+    /// The keyboard at that desk. Which fields got a Return, and what they had.
+    struct Typed(Arc<Lively>, Mutex<Vec<(u64, String)>>);
+
+    impl PlatformInput for Typed {
+        fn post_key(&self, key: Key, down: bool, _: KeyDest) -> PlatformResult<()> {
+            if let (true, Key::Named(NamedKey::Return)) = (down, key) {
+                let on = self.0.focus.lock().unwrap().unwrap();
+                let now = self.0.now.lock().unwrap();
+                let field = now.elements.iter().find(|e| e.handle.0 == on).unwrap();
+                let has = field.value.clone().unwrap_or_default();
+                self.1.lock().unwrap().push((on, has));
+            }
+            Ok(())
+        }
+        fn post_text(&self, text: &str, _: KeyDest) -> PlatformResult<()> {
+            let on = self.0.focus.lock().unwrap().unwrap();
+            self.0.has(on, text);
+            Ok(())
+        }
+        fn post_mouse(&self, _: crate::platform::MouseEvent) -> PlatformResult<()> {
+            Ok(())
+        }
+        fn post_scroll(&self, _: Point, _: i32, _: i32) -> PlatformResult<()> {
+            Ok(())
+        }
+        fn cursor_position(&self) -> PlatformResult<Point> {
+            Ok(Point::new(0.0, 0.0))
         }
     }
 
@@ -9037,6 +9098,54 @@ mod page_backend_tests {
             let res = e.run_batch(one(ExecMode::Background, enter(field)), None, None);
             assert_eq!(res.await.is_completed(), like_it, "{case}");
             assert_eq!(input.posted().len() > posted, like_it, "{case}");
+        }
+    }
+
+    /// The same in Chromium's pages on Linux, where a field is filled in with the
+    /// keyboard.
+    #[tokio::test(start_paused = true)]
+    async fn return_goes_to_the_new_field_also_after_the_text_was_typed() {
+        let search = "Search Wikipedia";
+        for (comes, role, shows, sent) in [
+            (Comes::AtOnce, Role::ComboBox, "alan turing", true),
+            (Comes::After(300), Role::ComboBox, "alan turing", true),
+            (Comes::After(5_000), Role::ComboBox, "alan turing", false),
+            (Comes::AtOnce, Role::ComboBox, "alan", false),
+            (Comes::AtOnce, Role::Button, "alan turing", false),
+        ] {
+            let desk = Arc::new(Lively {
+                suggests: Some((role.clone(), search, shows)),
+                comes,
+                by_keys: true,
+                ..Lively::of(Role::TextField)
+            });
+            desk.now.lock().unwrap().elements[1].label = search.into();
+            let keys = Arc::new(Typed(desk.clone(), Mutex::default()));
+            let e = desk.engine_with(keys.clone());
+            let s = e.observe().await.unwrap();
+            let field = Target::token(s.elements[1].token);
+            let batch = Batch {
+                id: None,
+                mode: ExecMode::Auto,
+                actions: vec![
+                    Action::SetValue {
+                        target: field.clone(),
+                        value: "alan turing".into(),
+                    },
+                    Action::Key {
+                        combo: KeyCombo::named(NamedKey::Return),
+                        target: Some(field),
+                    },
+                ],
+            };
+            let res = e.run_batch(batch, None, None).await;
+            let case = format!("{comes:?} {role:?} {shows}: {:?}", res.status);
+            assert_eq!(res.is_completed(), sent, "{case}");
+            let want = match sent {
+                true => vec![(12, shows.to_string())],
+                false => Vec::new(),
+            };
+            assert_eq!(*keys.1.lock().unwrap(), want, "{case}");
         }
     }
 
