@@ -21,6 +21,7 @@ fn asks(name: &str, hint: &str) -> Field {
         holds: None,
         shape: None,
         order: None,
+        by: super::super::form::By::Value,
     }
 }
 

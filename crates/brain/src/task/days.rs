@@ -253,7 +253,7 @@ fn all(request: &str, today: Day) -> Vec<Named> {
     while i < words.len() {
         let day = day_at(&words, i, today);
         let next = i + day.as_ref().map_or(1, |d| d.words);
-        let has_been = day.is_some() && has_been(&said, &words, i..next);
+        let has_been = day.is_some() && has_been(&said, &words, i..next, &[]);
         found.extend(day.and_then(|d| match has_been {
             _ if d.gone => Some(d),
             true => {
@@ -276,15 +276,45 @@ fn all(request: &str, today: Day) -> Vec<Named> {
 }
 
 /// Whether what is told of the day at `at` has been: "ich habe es am 2. März
-/// gekauft".
-fn has_been(said: &[&str], words: &[&str], at: std::ops::Range<usize>) -> bool {
-    let tells = |w: &str| HAS_BEEN.contains(&w) || languages::HAS_BEEN.contains(&w);
+/// gekauft". `also`: more words that tell so.
+fn has_been(said: &[&str], words: &[&str], at: std::ops::Range<usize>, also: &[&str]) -> bool {
+    /// "I was hoping for the 2nd" is about one to come.
+    const HOPING: &[&str] = &[
+        "hoping",
+        "wondering",
+        "thinking",
+        "planning",
+        "looking",
+        "going",
+        "wanting",
+    ];
+    let known = [HAS_BEEN, languages::HAS_BEEN, also];
+    let hopes = |i: usize| words.get(i + 1).is_some_and(|w| HOPING.contains(w));
+    let tells = |i: usize| known.iter().any(|k| k.contains(&words[i])) && !hopes(i);
     let ends = |i: usize| said[i].ends_with([',', '.', ';', ':', '!', '?']);
     let before = (0..at.start).rev().take(6);
     let before = before.take_while(|i| !ends(*i) && !ELSE.contains(&words[*i]));
     let after = (at.end..words.len()).take(3);
     let after = after.take_while(|i| !ends(*i - 1) && !ELSE.contains(&words[*i]));
-    before.chain(after).any(|i| tells(words[i]))
+    before.chain(after).any(tells)
+}
+
+/// Whether `text` tells of the day that it calls `said` as one that has been, as
+/// in "I was there on 2 February". That is enough where a form asks for the day.
+/// Elsewhere it may say how things are: "The meeting was on Friday, make it
+/// Monday".
+pub(crate) fn is_told_as_gone(text: &str, said: &str) -> bool {
+    let raw: Vec<&str> = text.split_whitespace().collect();
+    let words: Vec<String> = raw.iter().map(|w| plain(w)).collect();
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let said: Vec<String> = said.split_whitespace().map(plain).collect();
+    let is_it = |at: &usize| {
+        let its = words.get(*at..at + said.len());
+        its.is_some_and(|its| its.iter().zip(&said).all(|(a, b)| a == b))
+    };
+    let at = (0..words.len()).find(is_it).filter(|_| !said.is_empty());
+    let was: Vec<&str> = PAST.iter().chain(languages::WAS).copied().collect();
+    at.is_some_and(|at| has_been(&raw, &words, at..at + said.len(), &was))
 }
 
 /// A day that a request names.

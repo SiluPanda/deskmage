@@ -701,3 +701,165 @@ fn a_number_goes_in_as_digits() {
     }
     assert_eq!(written("Guests in words", "six").as_deref(), Some("six"));
 }
+
+/// The names, hints and marks of fields that a page lays out in its own way.
+#[test]
+fn a_page_names_what_it_makes_of_buttons() {
+    let form = page(
+        r#"
+        web_area "Casting"
+          static_text "Full name required"
+          text_field "Full name required" = ""
+          static_text "Comments required"
+          text_field "Comments required" = ""
+          static_text "Number of references (optional)"
+          button "-"
+          static_text "0"
+          button "+"
+          static_text "Country"
+          button "Select country"
+          static_text "Preferred date"
+          button "Choose a date"
+          button "Choose file"
+          static_text "Seats"
+          button "-"
+          text_field "Seats" = "2"
+          button "+"
+          static_text "Available at weekends"
+          static_text "Choose one"
+          radio_button "Yes" = "0"
+          radio_button "No" = "0"
+          button "Dispatch""#,
+    );
+    let want = [
+        "Full name*: Text",
+        "Comments*: Text",
+        "Number of references: Number = 0",
+        "Country: Entry",
+        "Preferred date: Day",
+        "Seats: Text = 2",
+        r#"Available at weekends (Choose one): One(["Yes", "No"])"#,
+    ];
+    assert_eq!(fields(&form), want);
+    let by: Vec<By> = read(&form, 0).iter().map(|f| f.by).collect();
+    let value = By::Value;
+    let want = [
+        value,
+        value,
+        By::Counting,
+        By::List,
+        By::Looking,
+        value,
+        value,
+    ];
+    assert_eq!(by, want);
+    // One alone may be a question.
+    let form = page("web_area \"Trip\"\n  text_field \"Assistance required\" = \"\"");
+    assert_eq!(fields(&form), ["Assistance required: Text"]);
+}
+
+/// The page says how it wants a date, and the browser shows it in another way.
+#[test]
+fn what_the_page_says_of_a_date_goes_before_the_browser() {
+    let form = tree(
+        r#"
+web_area [0, 0, 400, 400] "Carpool"
+  static_text [0, 40, 200, 20] "Pickup date"
+  date_field [0, 62, 200, 30] "Pickup date"
+    text_field [4, 66, 20, 20] "Month Pickup date" = "0"
+    text_field [30, 66, 20, 20] "Day Pickup date" = "0"
+    text_field [60, 66, 40, 20] "Year Pickup date" = "0"
+  static_text [0, 94, 200, 18] "DD/MM/YYYY""#,
+    );
+    let field = &read(&form, 0)[0];
+    assert_eq!(field.order, Some(Order::DayMonthYear));
+    let today = Some("Friday, September 10, 2027");
+    let want = wanted(field, "10/09", "carpool at 10:00 am on 10/09", today);
+    assert_eq!(want.as_deref(), Some("2027-09-10"));
+}
+
+/// Whether a day has been is known by what the form asks for, or by what the user
+/// says of it. What is to come is so in any case.
+#[test]
+fn a_day_has_been_if_the_form_or_the_user_says_so() {
+    let day = |label: &str, said: &str, text: &str| {
+        let field = Field::new(0, label, Takes::Day);
+        wanted(&field, said, text, Some("Friday, November 19, 2027"))
+    };
+    let of = |label, said, text| day(label, said, text).unwrap_or_default();
+    assert_eq!(
+        of("Besuchsdatum", "2. Februar", "da war am 2. Februar"),
+        "2027-02-02"
+    );
+    assert_eq!(
+        of("Date", "2 February", "I was there on 2 February"),
+        "2027-02-02"
+    );
+    assert_eq!(
+        of("Date", "2 February", "a table on 2 February"),
+        "2028-02-02"
+    );
+    assert_eq!(
+        of("Date", "2 February", "I was hoping for 2 February"),
+        "2028-02-02"
+    );
+    assert_eq!(
+        of("When did you visit?", "tomorrow", "put in tomorrow"),
+        "2027-11-20"
+    );
+    assert_eq!(
+        of("When did you visit?", "2 February", "2 February"),
+        "2027-02-02"
+    );
+}
+
+#[test]
+fn a_button_can_say_to_choose_or_count() {
+    for (label, name, is) in [
+        ("Choose…", "", true),
+        ("-- Select --", "", true),
+        ("Select an option", "", true),
+        ("Bitte wählen", "", true),
+        ("Selecciona una opción", "", true),
+        ("Select country", "Country", true),
+        ("Select country", "City", false),
+        ("Select all", "Days", false),
+        ("Choose file", "Photo", false),
+        ("Submit", "", false),
+        ("", "", false),
+    ] {
+        assert_eq!(says_to_choose(label, name), is, "{label}");
+    }
+    for (label, less, more) in [
+        ("−", true, false),
+        ("+", false, true),
+        ("Remove one", true, false),
+        ("Increase adults", false, true),
+        ("Anzahl erhöhen", false, true),
+        ("Book", false, false),
+    ] {
+        assert_eq!(counts(label), (less, more), "{label}");
+    }
+    for label in [
+        "09:00",
+        "9:30 am",
+        "10.15",
+        "4 pm",
+        "10:00 - 11:00",
+        "14h30",
+        "18:00 Uhr",
+    ] {
+        assert!(is_a_time(label), "{label}");
+    }
+    for label in [
+        "12",
+        "Morning",
+        "09:00, 10:00, 11:00",
+        "am",
+        "25:00",
+        "Room 9:00",
+        "",
+    ] {
+        assert!(!is_a_time(label), "{label}");
+    }
+}

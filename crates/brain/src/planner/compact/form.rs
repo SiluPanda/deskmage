@@ -10,7 +10,9 @@
 use std::ops::Range;
 
 use deskmage_core::action::Action;
+use deskmage_core::firewall::endings::{may_end, undoes};
 use deskmage_core::firewall::normalize::label_key;
+use deskmage_core::firewall::sends;
 use deskmage_core::geometry::Rect;
 use deskmage_core::runner::are_a_date;
 use deskmage_core::snapshot::{Element, Role};
@@ -45,6 +47,32 @@ pub enum Takes {
     Secret,
 }
 
+/// How a field is answered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum By {
+    /// It takes what goes in it.
+    #[default]
+    Value,
+    /// A button of the page opens a list, and an entry of that is pressed.
+    List,
+    /// One button takes one away, and another adds one.
+    Counting,
+    /// Each choice is a button.
+    Buttons,
+    /// A button opens what one has to find the way in, as a calendar.
+    Looking,
+}
+
+/// What a form has told before, and does not tell of itself now.
+#[derive(Clone, Debug, Default)]
+pub struct Seen {
+    /// What was chosen in lists that the page made. Their buttons are called so
+    /// from then on.
+    pub chosen: Vec<String>,
+    /// Its labels end with "required", and with no more than that.
+    pub marks: bool,
+}
+
 /// A question of a form.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Field {
@@ -66,6 +94,7 @@ pub struct Field {
     pub shape: Option<Notation>,
     /// Which number of a date comes first in one that is made for dates.
     pub order: Option<Order>,
+    pub by: By,
 }
 
 impl Field {
@@ -90,6 +119,16 @@ impl Field {
             holds: None,
             shape: Notation::asked(label),
             order: None,
+            by: By::Value,
+        }
+    }
+
+    /// The same for what a page makes of buttons. What is before it is its name.
+    fn made(at: Vec<usize>, takes: Takes, by: By) -> Field {
+        Field {
+            at,
+            by,
+            ..Field::new(0, "", takes)
         }
     }
 
@@ -138,45 +177,21 @@ impl Field {
 
     /// Whether nothing is in it. A list then often shows what to do with it.
     pub fn is_empty(&self) -> bool {
-        // As keys: without accents.
-        const CHOOSE: [&str; 30] = [
-            "choose",
-            "select",
-            "pick",
-            "please",
-            "bitte",
-            "auswahlen",
-            "wahlen",
-            "wahle",
-            "choisir",
-            "choisissez",
-            "selectionner",
-            "selectionnez",
-            "veuillez",
-            "elige",
-            "elija",
-            "escoge",
-            "selecciona",
-            "seleccione",
-            "seleccionar",
-            "escolha",
-            "selecione",
-            "selecionar",
-            "scegli",
-            "scegliere",
-            "seleziona",
-            "selezionare",
-            "kies",
-            "selecteer",
-            "wybierz",
-            "vælg",
-        ];
         let held = self.holds.as_deref().map(label_key);
         match self.takes {
             Takes::Entry => held
                 .is_none_or(|h| h.is_empty() || h.split(' ').take(2).any(|w| CHOOSE.contains(&w))),
+            _ if self.by == By::Counting => held.is_none_or(|h| h == "0"),
             _ => held.is_none(),
         }
+    }
+
+    /// Whether what it holds is only where it starts: "1" for how many. What the
+    /// text says goes before that.
+    pub fn is_a_start(&self) -> bool {
+        let held = self.holds.as_deref().unwrap_or_default();
+        let is_first = self.takes == Takes::Number && matches!(held.trim(), "0" | "1");
+        self.by == By::Counting || is_first
     }
 
     /// Whether a time belongs in it, too.
@@ -266,6 +281,127 @@ impl Field {
         let name = label_key(&self.name);
         BORN.iter().any(|w| name.contains(w)) || name.split(' ').any(|w| w == "dob")
     }
+}
+
+/// How a list says that nothing is chosen in it. As keys: without accents.
+const CHOOSE: [&str; 30] = [
+    "choose",
+    "select",
+    "pick",
+    "please",
+    "bitte",
+    "auswahlen",
+    "wahlen",
+    "wahle",
+    "choisir",
+    "choisissez",
+    "selectionner",
+    "selectionnez",
+    "veuillez",
+    "elige",
+    "elija",
+    "escoge",
+    "selecciona",
+    "seleccione",
+    "seleccionar",
+    "escolha",
+    "selecione",
+    "selecionar",
+    "scegli",
+    "scegliere",
+    "seleziona",
+    "selezionare",
+    "kies",
+    "selecteer",
+    "wybierz",
+    "vælg",
+];
+
+/// Whether a button called `label` says to choose something, and nothing else of
+/// what: "-- Select --", "Choose an option", or "Select country" after `name`,
+/// "Country". Not "Choose file", or "Select all".
+fn says_to_choose(label: &str, name: &str) -> bool {
+    const ANY: &str = "a an one the option options item entry value from list here your it ein eine \
+                       einen etwas un une element una uno opcion opciones opzione een optie um uma \
+                       opcao";
+    let (label, name) = (label_key(label), label_key(name));
+    let (choose, what): (Vec<&str>, Vec<&str>) = label.split(' ').partition(|w| CHOOSE.contains(w));
+    let is_known = |w: &str| {
+        ANY.split(' ')
+            .chain(name.split(' '))
+            .any(|known| known == w)
+    };
+    !choose.is_empty() && what.into_iter().all(is_known)
+}
+
+/// Whether a button called `label` opens a calendar: "Choose a date", or how one
+/// is written.
+fn opens_a_calendar(label: &str) -> bool {
+    let key = label_key(label);
+    let has = |is: fn(&str) -> bool| key.split(' ').any(is);
+    has(|w| CHOOSE.contains(&w)) && has(days::asks_for_a_day) || Notation::asked(label).is_some()
+}
+
+/// Whether a button called `label` takes one away from a number, and whether it
+/// adds one.
+fn counts(label: &str) -> (bool, bool) {
+    const LESS: &str = "decrease decrement minus less fewer remove subtract reduce weniger verringern \
+                        entfernen moins diminuer retirer menos disminuir quitar reducir meno \
+                        diminuisci rimuovi minder verlagen verwijderen diminuir remover mniej usun";
+    const MORE: &str = "increase increment plus more add mehr erhohen hinzufugen augmenter ajouter mas \
+                        aumentar anadir agregar piu aumenta aggiungi meer verhogen toevoegen mais \
+                        adicionar wiecej dodaj";
+    let key = label_key(label);
+    let has = |words: &str| key.split(' ').any(|k| words.split(' ').any(|w| w == k));
+    let sign = label.trim();
+    (
+        matches!(sign, "-" | "−" | "–" | "—") || has(LESS),
+        matches!(sign, "+" | "＋") || has(MORE),
+    )
+}
+
+/// Whether `label` is a time, or from when to when.
+fn is_a_time(label: &str) -> bool {
+    let low = label.to_lowercase();
+    let low = low.replace(" am", "am").replace(" pm", "pm");
+    let parts = low.split([' ', '-', '–', '—']).filter(|p| !p.is_empty());
+    let digits = |s: &str, most: u32| {
+        (1..=2).contains(&s.len()) && s.parse::<u32>().is_ok_and(|n| n <= most)
+    };
+    let is_time = |p: &str| {
+        let bare = p.trim_end_matches(['a', 'p', 'm', '.', 'h']);
+        match bare.split_once([':', '.', 'h']) {
+            Some((h, m)) => digits(h, 24) && m.len() == 2 && digits(m, 59),
+            None => bare != p && digits(bare, 24),
+        }
+    };
+    let said = |p: &str| {
+        matches!(
+            p,
+            "am" | "pm" | "a.m." | "p.m." | "uhr" | "to" | "bis" | "à"
+        )
+    };
+    let mut times = 0;
+    let all = parts.into_iter().all(|p| {
+        let is = is_time(p);
+        times += u32::from(is);
+        is || said(p)
+    });
+    all && (1..=2).contains(&times)
+}
+
+/// What is before the mark in "Full name required". It is one only where other
+/// labels have it, too: "Assistance required" is a question.
+fn bare_mark(label: &str) -> Option<&str> {
+    let (before, word) = label.trim().rsplit_once(' ')?;
+    let is_whole = before.ends_with(char::is_alphanumeric);
+    (is_whole && says_needed(&label_key(word))).then_some(before)
+}
+
+/// Whether the labels of a form are marked so.
+pub fn marks(elements: &[Element]) -> bool {
+    let fields = elements.iter().filter(|e| is_a_field(&e.role));
+    fields.filter(|e| bare_mark(&e.label).is_some()).count() > 1
 }
 
 /// What a form says of a field that it needs.
@@ -427,6 +563,7 @@ enum Item {
 struct Reader<'a> {
     elements: &'a [Element],
     texts: Texts<'a>,
+    seen: &'a Seen,
 }
 
 fn is_a_date(r: &Role) -> bool {
@@ -442,10 +579,14 @@ pub fn is_a_field(r: &Role) -> bool {
     r.is_text_input() || is_a_box(r) || list || r.is_number_box() || is_a_date(r)
 }
 
-impl Reader<'_> {
-    fn new(elements: &[Element]) -> Reader<'_> {
+impl<'a> Reader<'a> {
+    fn new(elements: &'a [Element], seen: &'a Seen) -> Reader<'a> {
         let texts = Texts::new(elements);
-        Reader { elements, texts }
+        Reader {
+            elements,
+            texts,
+            seen,
+        }
     }
 
     fn inside(&self, i: usize) -> Range<usize> {
@@ -584,6 +725,144 @@ impl Reader<'_> {
         Some(f)
     }
 
+    fn is_a_button(&self, i: usize) -> bool {
+        matches!(self.elements[i].role, Role::Button | Role::MenuButton)
+    }
+
+    /// The field that the page has made of the button at `i`, and of others after
+    /// it, and where that ends. `name`: what was said before it.
+    fn made(&self, i: usize, name: &str) -> Option<(Field, usize)> {
+        if !self.is_a_button(i) {
+            return None;
+        }
+        let label = &self.elements[i].label;
+        let after = self.inside(i).end;
+        if let Some(made) = self.counter(i).or_else(|| self.times(i)) {
+            return Some(made);
+        }
+        if opens_a_calendar(label) {
+            let mut f = Field::made(vec![i], Takes::Day, By::Looking);
+            f.shape = Notation::asked(label);
+            return Some((f, after));
+        }
+        let is_chosen = self.seen.chosen.iter().any(|c| same(c, label));
+        (is_chosen || says_to_choose(label, name)).then(|| {
+            let mut f = Field::made(vec![i], Takes::Entry, By::List);
+            f.holds = is_chosen.then(|| label.clone());
+            (f, after)
+        })
+    }
+
+    /// "−", a number, and "+".
+    fn counter(&self, i: usize) -> Option<(Field, usize)> {
+        /// What can be around the number.
+        const NEAR: usize = 6;
+        if !counts(&self.elements[i].label).0 {
+            return None;
+        }
+        let from = self.inside(i).end;
+        let mut number = None;
+        for n in from..self.elements.len().min(from + NEAR) {
+            let e = &self.elements[n];
+            if self.is_a_button(n) {
+                let number = number.filter(|_| counts(&e.label).1)?;
+                let mut f = Field::made(vec![i, n], Takes::Number, By::Counting);
+                f.holds = Some(number);
+                return Some((f, self.inside(n).end));
+            }
+            if is_a_field(&e.role) {
+                return None;
+            }
+            let said = e.value.as_deref().unwrap_or(&e.label).trim();
+            let is_one = said.parse::<u32>().is_ok();
+            number = number.or_else(|| is_one.then(|| said.to_string()));
+        }
+        None
+    }
+
+    /// Whether the button at `i` is the "−" or the "+" of a field beside it.
+    fn is_beside_a_number(&self, i: usize) -> bool {
+        const NEAR: usize = 3;
+        let (less, more) = counts(&self.elements[i].label);
+        let after = self.inside(i).end;
+        let near = (i.saturating_sub(NEAR)..i).chain(after..after + NEAR);
+        let mut near = near.filter_map(|n| self.elements.get(n));
+        self.is_a_button(i)
+            && (less || more)
+            && near.any(|e| {
+                let value = e.value.as_deref().unwrap_or_default().trim();
+                e.role.is_number_box() || e.role.is_text_input() && value.parse::<u32>().is_ok()
+            })
+    }
+
+    /// Times to choose from, each a button.
+    fn times(&self, i: usize) -> Option<(Field, usize)> {
+        let is_time = |n: usize| self.is_a_button(n) && is_a_time(&self.elements[n].label);
+        let (mut at, mut next, mut end) = (Vec::new(), i, i);
+        while let Some(e) = self.elements.get(next) {
+            if is_time(next) {
+                at.push(next);
+                (next, end) = (self.inside(next).end, self.inside(next).end);
+            } else if !self.is_a_button(next) && (!says_a_name(&e.label) || is_a_time(&e.label)) {
+                // What is around each of them.
+                next += 1;
+            } else {
+                break;
+            }
+        }
+        let is_free = |n: &usize| self.elements[*n].enabled;
+        (at.len() > 1).then(|| (self.choices(at.into_iter().filter(is_free).collect()), end))
+    }
+
+    /// The field that the buttons `at` answer.
+    fn choices(&self, at: Vec<usize>) -> Field {
+        let names = at.iter().map(|i| self.elements[*i].label.clone());
+        let takes = Takes::One(names.collect());
+        Field::made(at, takes, By::Buttons)
+    }
+
+    /// The question that `i` holds together with a button for each choice. What
+    /// is done with the form is none, and the tools of a text are none.
+    fn buttons(&self, i: usize) -> Option<Field> {
+        const MOST: usize = 12;
+        const WORDS: usize = 5;
+        const TOOLS: &str = "action actions button buttons toolbar tool tools format formatting menu \
+                             navigation pagination page pages share social links tabs controls \
+                             breadcrumb breadcrumbs header footer player playback carousel gallery \
+                             slides language languages theme appearance font zoom contrast \
+                             accessibility view sort filter filters cookie cookies consent \
+                             aktionen sprache cookies acciones idioma azioni lingua langue taal";
+        let e = &self.elements[i];
+        let key = label_key(&e.label);
+        let is_tool = key.split(' ').any(|k| TOOLS.split(' ').any(|t| t == k));
+        if e.role != Role::Group || !says_a_name(&e.label) || is_tool {
+            return None;
+        }
+        let inside = || self.inside(i);
+        let at: Vec<usize> = inside().filter(|b| self.is_a_button(*b)).collect();
+        let is_choice = |b: &usize| {
+            let l = &self.elements[*b].label;
+            let is_short = says_a_name(l) && l.split_whitespace().count() <= WORDS;
+            is_short && !sends(l) && !undoes(l) && may_end(l) && !says_to_choose(l, "")
+        };
+        let other = |b: usize| {
+            let r = &self.elements[b].role;
+            is_a_field(r) || matches!(r, Role::Link | Role::Heading | Role::SearchField)
+        };
+        if !(2..=MOST).contains(&at.len()) || !at.iter().all(is_choice) || inside().any(other) {
+            return None;
+        }
+        let is_one = |t: &str| at.iter().any(|b| same(&self.elements[*b].label, t));
+        let mut texts = inside().filter_map(|t| self.own_text(t));
+        let mut texts = texts.by_ref().filter(|t| !is_one(t));
+        let (name, must) = tidy(&texts.next().unwrap_or_else(|| e.label.clone()));
+        let mut f = self.choices(at.clone());
+        (f.name, f.must, f.group) = (name, must, Some(i));
+        f.optional = is_optional(&e.label);
+        texts.for_each(|t| f.say(&t));
+        Some(f)
+    }
+
     fn items(&self, root: usize) -> Vec<Item> {
         let mut items = Vec::new();
         let Range { start: mut i, end } = self.inside(root);
@@ -596,8 +875,17 @@ impl Reader<'_> {
                 f.order = self.order(i);
                 items.push(Item::Field(f));
                 i = after;
-            } else if let Some(f) = self.question(i).or_else(|| self.field(i)) {
+            } else if let Some(f) = self
+                .question(i)
+                .or_else(|| self.field(i))
+                .or_else(|| self.buttons(i))
+            {
                 items.push(Item::Field(f));
+                i = after;
+            } else if let Some((f, end)) = self.made(i, &said_last(&items)) {
+                items.push(Item::Field(f));
+                i = end;
+            } else if self.is_beside_a_number(i) {
                 i = after;
             } else if matches!(e.role, Role::Button | Role::MenuButton | Role::Heading) {
                 items.push(Item::End((e.role != Role::Heading).then_some(i)));
@@ -654,6 +942,20 @@ impl Reader<'_> {
         out
     }
 
+    /// Whether the second of two texts only says more of the first: it is right
+    /// below that, and smaller, or it says what to do.
+    fn is_about(&self, name: usize, more: usize, said: &str) -> bool {
+        const DO: [&str; 14] = [
+            "tick", "check", "mark", "tap", "maximum", "minimum", "max", "min", "up", "only",
+            "optional", "required", "enter", "for",
+        ];
+        let (above, here) = (self.elements[name].frame, self.elements[more].frame);
+        let key = label_key(said);
+        let first = key.split(' ').next().unwrap_or_default();
+        let says_what = DO.contains(&first) || CHOOSE.contains(&first);
+        gap(above, here) <= here.h && (here.h < above.h * 0.93 || says_what)
+    }
+
     /// Gives `last` those of the texts after it that are about it: each right
     /// below what is before it, or nearer to that than to what is next.
     fn explain(&self, last: &mut Field, texts: &[(usize, String)], next: Option<usize>) {
@@ -682,9 +984,23 @@ fn gap(a: Rect, b: Rect) -> f64 {
     (b.y - (a.y + a.h)).max(a.y - (b.y + b.h)).max(0.0)
 }
 
+/// What was said right before what comes next, in one.
+fn said_last(items: &[Item]) -> String {
+    let last = items.iter().rev().map_while(|i| match i {
+        Item::Said(_, t) => Some(&**t),
+        _ => None,
+    });
+    last.take(2).collect::<Vec<_>>().join(" ")
+}
+
 /// The fields of the form in `root`, in the order of reading.
 pub fn read(elements: &[Element], root: usize) -> Vec<Field> {
-    let reader = Reader::new(elements);
+    read_again(elements, root, &Seen::default())
+}
+
+/// The same for a form of which something is known.
+pub fn read_again(elements: &[Element], root: usize, seen: &Seen) -> Vec<Field> {
+    let reader = Reader::new(elements, seen);
     let items = reader.together(reader.items(root));
     let mut fields: Vec<Field> = Vec::new();
     // What was said since the last field, and whether that can be about it.
@@ -712,7 +1028,13 @@ pub fn read(elements: &[Element], root: usize) -> Vec<Field> {
         // be read there is one for screen readers, and may be in other words.
         let named = !f.name.is_empty();
         let own = before.iter().rposition(|(_, t)| named && same(t, &f.name));
-        let mut own = before.split_off(own.unwrap_or(before.len().saturating_sub(1)));
+        let own = own.unwrap_or_else(|| match &before[..] {
+            [.., (name, _), (more, t)] if !named && reader.is_about(*name, *more, t) => {
+                before.len() - 2
+            }
+            _ => before.len().saturating_sub(1),
+        });
+        let mut own = before.split_off(own);
         if let (false, [(_, t), ..]) = (named, &own[..]) {
             let (name, must) = tidy(t);
             f.name = name;
@@ -746,7 +1068,15 @@ pub fn read(elements: &[Element], root: usize) -> Vec<Field> {
         if f.takes == Takes::Text && f.shape.is_some() && !f.asks_for_a_time() {
             f.takes = Takes::Day;
         } else if let Some(shape) = f.shape.take() {
-            f.order = f.order.or(Some(shape.order));
+            // What the page says goes before how the browser shows it.
+            f.order = Some(shape.order);
+        }
+    }
+    if seen.marks || marks(elements) {
+        for f in &mut fields {
+            if let Some(name) = bare_mark(&f.name) {
+                (f.name, f.must) = (name.to_string(), true);
+            }
         }
     }
     fields
@@ -959,7 +1289,11 @@ pub fn wanted(field: &Field, said: &str, text: &str, today: Option<&str>) -> Opt
             // "Next Monday" and "1 March" are days to come, but no birthdays.
             let coming = || {
                 let today = today.filter(|_| !field.is_of_birth() && known(said))?;
-                let day = days::one(said, Day::read(today)?, order, field.is_past())?;
+                let today = Day::read(today)?;
+                let past = field.is_past() || days::is_told_as_gone(text, said);
+                // "Tomorrow" has not been, whatever the form asks for.
+                let day = days::one(said, today, order, past);
+                let day = day.or_else(|| days::one(said, today, order, false))?;
                 Some((day.year, day.month as u32 + 1, day.day))
             };
             let (y, m, d) = date.or_else(in_order).or_else(coming)?;
@@ -1146,6 +1480,29 @@ pub fn steps(elements: &[Element], field: &Field, want: &str) -> Vec<Action> {
         value: value.into(),
     };
     let on = |i: usize| matches!(elements[i].value.as_deref(), Some("1" | "true"));
+    let press = |i: usize| Action::Press {
+        target: named(&elements[i]),
+    };
+    let shows = |want: &str| field.holds.as_deref().is_some_and(|held| same(held, want));
+    match (field.by, &field.takes) {
+        (By::Value, _) => {}
+        (By::List, _) if shows(want) => return Vec::new(),
+        (By::List, _) => return vec![press(field.at[0])],
+        (By::Counting, _) => {
+            /// Nobody presses a button more often.
+            const MOST: u64 = 30;
+            let number = |s: &str| s.trim().parse::<i64>().ok();
+            let held = field.holds.as_deref().and_then(number).unwrap_or(0);
+            let by = number(want).map_or(0, |want| want - held);
+            let times = usize::try_from(by.unsigned_abs().min(MOST)).unwrap_or(0);
+            return vec![press(field.at[usize::from(by > 0)]); times];
+        }
+        (By::Buttons, Takes::One(of)) => {
+            let chosen = chosen(of, want).into_iter().take(1);
+            return chosen.map(|n| press(field.at[n])).collect();
+        }
+        (By::Buttons | By::Looking, _) => return Vec::new(),
+    }
     match &field.takes {
         Takes::Secret => Vec::new(),
         Takes::Tick => {

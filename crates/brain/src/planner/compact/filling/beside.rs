@@ -62,7 +62,7 @@ fn page(elements: &[Element], i: usize) -> Option<usize> {
 }
 
 /// Whether the element at `i` is `f`, or a part of it.
-fn is_part_of(elements: &[Element], i: usize, f: &Field) -> bool {
+pub fn is_part_of(elements: &[Element], i: usize, f: &Field) -> bool {
     upward(elements, i).any(|a| f.at.contains(&a) || f.group == Some(a))
 }
 
@@ -168,9 +168,32 @@ impl Part {
     }
 }
 
+/// Those of `fields` that are where most of them are: a page can open a dialog of
+/// its own beside the form, or have the form in one.
+fn of_one_dialog(elements: &[Element], fields: Vec<Field>) -> Vec<Field> {
+    let dialog = |f: &Field| {
+        let mut around = upward(elements, *f.at.first()?);
+        around.find(|a| elements[*a].role == Role::Dialog)
+    };
+    let of: Vec<Option<usize>> = fields.iter().map(dialog).collect();
+    // What one may tick counts last: that is all there is in one about cookies.
+    let count = |d: &Option<usize>| {
+        let all = || fields.iter().zip(&of).filter(|(_, o)| *o == d);
+        let more = all().filter(|(f, _)| f.takes != Takes::Tick);
+        (more.count(), all().count())
+    };
+    // The first of them, if two have as many.
+    let Some(most) = of.iter().rev().max_by_key(|d| count(d)) else {
+        return fields;
+    };
+    let all = fields.into_iter().zip(&of);
+    all.filter(|(_, d)| *d == most).map(|(f, _)| f).collect()
+}
+
 /// `fields`, without the search of the site, a newsletter, and whatever else
 /// has one field and a button of its own.
 pub fn without(elements: &[Element], fields: Vec<Field>) -> Vec<Field> {
+    let fields = of_one_dialog(elements, fields);
     let parts = parts(elements, &fields);
     let most = parts.iter().map(|p| p.fields.len()).max().unwrap_or(0);
     let beside = parts

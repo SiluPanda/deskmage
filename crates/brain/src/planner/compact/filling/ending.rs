@@ -14,7 +14,7 @@ use deskmage_core::firewall;
 use deskmage_core::firewall::normalize::label_key;
 use deskmage_core::snapshot::{Element, Role};
 
-use super::beside::is_theirs;
+use super::beside::{is_part_of, is_theirs};
 use super::{Field, after};
 use crate::task::order_to_save;
 use crate::unsent::letter;
@@ -225,7 +225,9 @@ fn below<'a>(elements: &'a [Element], fields: &[Field]) -> impl Iterator<Item = 
     let last = fields.iter().flat_map(|f| f.at.iter().copied()).max();
     let page = || elements.iter().position(|e| e.role == Role::WebArea);
     let after = last.or_else(page).unwrap_or(0)..elements.len();
-    let buttons = after.filter(|i| elements[*i].role == Role::Button);
+    // "Show time picker Check-out time" is a part of a field.
+    let is_its_own = |i: usize| fields.iter().any(|f| is_part_of(elements, i, f));
+    let buttons = after.filter(move |i| elements[*i].role == Role::Button && !is_its_own(*i));
     let theirs = buttons.filter(|i| is_theirs(elements, fields, *i));
     theirs.map(|i| &elements[i])
 }

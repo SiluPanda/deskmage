@@ -513,7 +513,7 @@ fn what_a_browser_has_around_a_page_is_no_form() {
             ..screen.elements[2].clone()
         });
     }
-    assert_eq!(in_front(&cv, FIELDS), []);
+    assert_eq!(in_front(&cv, FIELDS, &Seen::default()), []);
     let mut steps = play.steps(&cv, Some(CV));
     if steps == ["press CV"] {
         steps = play.steps(&cv, Some(CV));
@@ -2831,4 +2831,377 @@ fn a_form_further_down_the_page_is_looked_for() {
         assert_eq!(play.steps(&top, None), ["scroll"]);
     }
     assert!(play.at(&top, None).is_none());
+}
+
+/// A page with fields, and things that it has made by itself below them.
+const OWN: &str = r#"
+        static_text "Full name"
+        text_field "Full name"
+        static_text "Email"
+        text_field "Email"
+"#;
+
+/// The page `OWN` and `more`, where `name` and `mail` were written.
+fn own(more: &str) -> Arc<Snapshot> {
+    page("Book a cut", &format!("{OWN}{more}"))
+}
+
+/// A button opens a list, and an entry of it is pressed. Before that, all else is
+/// written: another step could close it.
+#[test]
+fn a_list_that_a_page_has_made_is_opened_and_chosen_from() {
+    let closed = |shows: &str| {
+        own(&format!(
+            r#"
+        static_text "Hair type *"
+        button "{shows}"
+        static_text "Phone"
+        text_field "Phone"
+        button "Confirm appointment"
+"#
+        ))
+    };
+    let open = own(r#"
+        static_text "Hair type *"
+        button "Choose…"
+        list ""
+          row "Straight"
+          row "Wavy"
+          row "Curly"
+        static_text "Phone"
+        text_field "Phone"
+        button "Confirm appointment"
+"#);
+    let request = "fill in the form and send it: Ann Lee, ann@example.com, straight hair, 555 0199";
+    let mut play = Play::new(request);
+    let asked = play.question(&closed("Choose…"));
+    let want = ["1. Full name", "2. Email", "3. Hair type", "4. Phone"];
+    assert_eq!(asked, want);
+    let done = play.answer(
+        "1: Ann Lee\n2: ann@example.com\n3: straight\n4: 555 0199",
+        |_| None,
+    );
+    let want = [
+        "Full name = Ann Lee",
+        "Email = ann@example.com",
+        "Phone = 555 0199",
+    ];
+    assert_eq!(done, want);
+    assert_eq!(play.steps(&closed("Choose…"), None), ["press Choose…"]);
+    assert_eq!(play.steps(&open, None), ["press Straight"]);
+    // Its button is called so now, and is not the one that ends the form.
+    let end = play.at_the_bottom(&closed("Straight"));
+    assert_eq!(end, "press Confirm appointment");
+}
+
+/// The list has other names for it than the text: the model is asked once more.
+#[test]
+fn the_entries_of_a_list_are_asked_about_once_it_is_open() {
+    let closed = own(r#"
+        group "Plan"
+          static_text "Plan"
+        button "-- Select --"
+        button "Send"
+"#);
+    let open = own(r#"
+        group "Plan"
+          static_text "Plan"
+        button "-- Select --"
+        button "Send"
+        list ""
+          row "Basic, one user"
+          row "Team, up to ten"
+"#);
+    let request = "fill in the form and send it: Ann Lee, ann@example.com, the plan for our team";
+    for (said, comes) in [
+        ("Team, up to ten", "press Team, up to ten"),
+        ("-", "press -- Select --"),
+    ] {
+        let mut play = Play::new(request);
+        assert_eq!(
+            play.question(&closed),
+            ["1. Full name", "2. Email", "3. Plan"]
+        );
+        play.answer(
+            "1: Ann Lee\n2: ann@example.com\n3: the plan for our team",
+            |_| None,
+        );
+        assert_eq!(play.steps(&closed, None), ["press -- Select --"]);
+        assert_eq!(
+            play.question(&open),
+            ["1. Plan: - / Basic, one user / Team, up to ten"]
+        );
+        assert_eq!(play.answer(&format!("1: {said}"), |_| None), [""; 0]);
+        // None of them: it is closed again.
+        assert_eq!(play.steps(&open, None), [comes]);
+    }
+}
+
+/// It does not open: that is tried again, and then told.
+#[test]
+fn a_list_that_does_not_open_is_told() {
+    let screen = own(r#"
+        static_text "Plan"
+        button "Select a plan"
+"#);
+    let mut play = Play::new("fill in the form: Ann Lee, ann@example.com, plan Basic");
+    assert_eq!(
+        play.question(&screen),
+        ["1. Full name", "2. Email", "3. Plan"]
+    );
+    play.answer("1: Ann Lee\n2: ann@example.com\n3: Basic", |_| None);
+    assert_eq!(play.steps(&screen, None), ["press Select a plan"]);
+    assert_eq!(play.steps(&screen, None), ["wait"]);
+    let end = play.at_the_bottom(&screen);
+    assert!(end.contains("Filled in 2 fields"), "{end}");
+    assert!(end.contains("Did not work: Plan."), "{end}");
+}
+
+/// What is typed into some lists is only looked for in them. What they offer then
+/// has to be pressed.
+#[test]
+fn what_a_field_offers_for_what_is_typed_is_pressed() {
+    let screen = |value: &str, more: &str| {
+        own(&format!(
+            r#"
+        static_text "Consultation"
+        combo_box "Consultation" = "{value}"
+{more}
+        button "Transmit"
+"#
+        ))
+    };
+    let offers = |names: &[&str]| -> String {
+        let rows = names.iter().map(|n| format!("          row \"{n}\"\n"));
+        format!("        list \"\"\n{}", rows.collect::<String>())
+    };
+    let request = "fill in the form: Ann Lee, ann@example.com, physio please";
+    let begin = || {
+        let mut play = Play::new(request);
+        let asked = play.question(&screen("", ""));
+        assert_eq!(asked, ["1. Full name", "2. Email", "3. Consultation"]);
+        let done = play.answer("1: Ann Lee\n2: ann@example.com\n3: physio", |_| None);
+        // It comes last, and alone.
+        assert_eq!(done, ["Full name = Ann Lee", "Email = ann@example.com"]);
+        assert_eq!(play.steps(&screen("", ""), None), ["Consultation = physio"]);
+        play
+    };
+    let mut play = begin();
+    let one = screen("physio", &offers(&["Physiotherapy"]));
+    assert_eq!(play.steps(&one, None), ["press Physiotherapy"]);
+    let mut play = begin();
+    let two = screen(
+        "physio",
+        &offers(&["Physiotherapy, 30 min", "Physiotherapy, 60 min"]),
+    );
+    let asked = play.question(&two);
+    let want = ["1. Consultation: - / Physiotherapy, 30 min / Physiotherapy, 60 min"];
+    assert_eq!(asked, want);
+    // Neither: what was typed stays, and the user is told.
+    assert_eq!(play.answer("1: -", |_| None), [""; 0]);
+    let end = play.at_the_bottom(&two);
+    assert!(
+        end.contains("Filled in 2 fields") && end.contains("Consultation"),
+        "{end}"
+    );
+    // It offers nothing: it may be a field that takes any text.
+    let mut play = begin();
+    let none = screen("physio", "");
+    assert_eq!(play.steps(&none, None), ["wait"]);
+    let end = play.at_the_bottom(&none);
+    assert!(end.contains("Filled in 3 fields"), "{end}");
+}
+
+/// A list of the system tells its entries while it is closed. It is set at once.
+#[test]
+fn a_list_that_tells_its_entries_is_set_at_once() {
+    let screen = own(r#"
+        static_text "Country"
+        combo_box "Country" = "Select…"
+"#);
+    let mut play = Play::new("fill in the form: Ann Lee, ann@example.com, Norway");
+    let list = screen
+        .elements
+        .iter()
+        .find(|e| e.label == "Country" && e.value.is_some());
+    play.view.entries = vec![(list.unwrap().token, vec!["Norway".into(), "Spain".into()])];
+    let asked = play.question(&screen);
+    assert_eq!(asked[2], "3. Country: Norway / Spain");
+    let done = play.answer("1: Ann Lee\n2: ann@example.com\n3: Norway", |_| None);
+    assert_eq!(done[2], "Country = Norway");
+}
+
+/// "−", a number and "+".
+#[test]
+fn a_number_is_counted_up() {
+    let screen = |n: &str| {
+        own(&format!(
+            r#"
+        static_text "Guests (required)"
+        button "−"
+        static_text "{n}"
+        button "+"
+        button "Book a table"
+"#
+        ))
+    };
+    let request = "fill in the form and submit it: Ann Lee, ann@example.com, 3 people";
+    let mut play = Play::new(request);
+    let asked = play.question(&screen("1"));
+    assert_eq!(asked[2], "3. Guests: a number");
+    let done = play.answer("1: Ann Lee\n2: ann@example.com\n3: 3", |_| None);
+    assert_eq!(done[2..], ["press +", "press +"]);
+    // One of them was missed.
+    assert_eq!(play.steps(&screen("2"), None), ["press +"]);
+    assert_eq!(play.at_the_bottom(&screen("3")), "press Book a table");
+    // There is one already, and the text says nothing of it.
+    let mut play = Play::new("fill in the form: Ann Lee, ann@example.com");
+    play.question(&screen("1"));
+    play.answer("1: Ann Lee\n2: ann@example.com\n3: -", |_| None);
+    let end = play.at_the_bottom(&screen("1"));
+    assert!(
+        end.contains("Filled in 2 fields") && !end.contains("does not say"),
+        "{end}"
+    );
+    // None, and the form needs one.
+    let mut play = Play::new("fill in the form and submit it: Ann Lee, ann@example.com");
+    play.question(&screen("0"));
+    play.answer("1: Ann Lee\n2: ann@example.com\n3: -", |_| None);
+    let end = play.at_the_bottom(&screen("0"));
+    assert!(end.contains("The form also needs: Guests"), "{end}");
+}
+
+/// Times, and other choices, each on a button.
+#[test]
+fn a_choice_can_be_a_button() {
+    let screen = own(r#"
+        static_text "Time"
+        button "09:00"
+        button "10:30"
+        button "14:00"
+        group "Seat"
+          static_text "Seat"
+          button "Window"
+          button "Aisle"
+        group "Actions"
+          button "Dispatch"
+          button "Preview"
+"#);
+    let mut play =
+        Play::new("fill in the form: Ann Lee, ann@example.com, half past ten, by the window");
+    let asked = play.question(&screen);
+    assert_eq!(
+        asked[2..],
+        ["3. Time: 09:00 / 10:30 / 14:00", "4. Seat: Window / Aisle"]
+    );
+    let done = play.answer(
+        "1: Ann Lee\n2: ann@example.com\n3: 10:30\n4: Window",
+        |_| None,
+    );
+    assert_eq!(done[2..], ["press 10:30", "press Window"]);
+}
+
+/// A calendar of the page is for the model that goes step by step. The form goes
+/// on once that is closed.
+#[test]
+fn the_day_in_a_calendar_is_left_to_the_model() {
+    let closed = |shows: &str| {
+        own(&format!(
+            r#"
+        static_text "Arrival"
+        button "{shows}"
+        button "Send request"
+"#
+        ))
+    };
+    let days: String = (1..=30)
+        .map(|n| format!("          button \"{n}\"\n"))
+        .collect();
+    let open = own(&format!(
+        "        static_text \"Arrival\"\n        button \"Choose a date\"\n        \
+         group \"May 2027\"\n{days}        button \"Send request\"\n"
+    ));
+    let request = "fill in the form and send it: Ann Lee, ann@example.com, 5 May 2027";
+    let mut play = Play::new(request);
+    let asked = play.question(&closed("Choose a date"));
+    assert_eq!(asked[2], "3. Arrival: the date, as the text has it");
+    let done = play.answer("1: Ann Lee\n2: ann@example.com\n3: 5 May 2027", |_| None);
+    assert_eq!(done, ["Full name = Ann Lee", "Email = ann@example.com"]);
+    assert_eq!(play.at(&closed("Choose a date"), None), None);
+    assert_eq!(play.at(&open, None), None);
+    let end = play.at_the_bottom(&closed("May 5, 2027"));
+    assert_eq!(end, "press Send request");
+    // It never comes to an end: what is left is told.
+    let mut play = Play::new(request);
+    play.question(&closed("Choose a date"));
+    play.answer("1: Ann Lee\n2: ann@example.com\n3: 5 May 2027", |_| None);
+    let turns = (0..20)
+        .take_while(|_| play.at(&open, None).is_none())
+        .count();
+    assert!((5..12).contains(&turns), "{turns}");
+}
+
+/// "Show time picker Check-out time" ends no form.
+#[test]
+fn a_button_in_a_field_does_not_end_the_form() {
+    let screen = own(r#"
+        static_text "Check-out time"
+        date_field "Check-out time"
+          text_field "Hours Check-out time" = "0"
+          text_field "Minutes Check-out time" = "0"
+          button "Show time picker Check-out time"
+"#);
+    let mut play = Play::new("fill in the form and send it: Ann Lee, ann@example.com, 10:00");
+    play.question(&screen);
+    play.answer("1: Ann Lee\n2: ann@example.com\n3: 10:00", |_| None);
+    // There is more of it below.
+    assert_eq!(play.steps(&screen, None), ["scroll"]);
+}
+
+/// A dialog of the page is beside the form, or has it.
+#[test]
+fn the_form_is_where_most_fields_are() {
+    let cookies = r#"
+        static_text "City"
+        text_field "City"
+        dialog "Your privacy"
+          check_box "Necessary" = "1"
+          check_box "Statistics" = "0"
+          check_box "Marketing" = "0"
+          check_box "Preferences" = "0"
+          button "Accept selection"
+"#;
+    let mut play = Play::new("fill in the form: Ann Lee, ann@example.com, Oslo");
+    let asked = play.question(&own(cookies));
+    assert_eq!(asked, ["1. Full name", "2. Email", "3. City"]);
+    let news = r#"
+        static_text "City"
+        text_field "City"
+        dialog "Get our newsletter"
+          static_text "Be the first to hear about it."
+          text_field "Email address"
+          button "Sign up"
+"#;
+    let mut play = Play::new("fill in the form: Ann Lee, ann@example.com, Oslo");
+    assert_eq!(
+        play.question(&own(news)),
+        ["1. Full name", "2. Email", "3. City"]
+    );
+    let inside = r#"
+        static_text "Ask for more"
+        text_field "Ask for more"
+        dialog "Contact us"
+          static_text "Name"
+          text_field "Name"
+          static_text "Phone"
+          text_field "Phone"
+          static_text "Message"
+          text_field "Message"
+          static_text "City"
+          text_field "City"
+          button "Send"
+"#;
+    let mut play = Play::new("fill in the form: Ann Lee, 555 0199, Oslo");
+    let asked = play.question(&own(inside));
+    assert_eq!(asked, ["1. Name", "2. Phone", "3. Message", "4. City"]);
 }

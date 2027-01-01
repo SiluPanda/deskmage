@@ -2249,9 +2249,29 @@ fn says_send(label: &str) -> bool {
         "post office",
         "post box",
     ];
+    // Where somebody stands, and what somebody writes: as the first words of it,
+    // for "Publish blog post" does what it says.
+    const A_POST: &[&str] = &[
+        "security post",
+        "guard post",
+        "first aid post",
+        "border post",
+        "command post",
+        "trading post",
+        "goal post",
+        "lamp post",
+        "blog post",
+        "guest post",
+        "forum post",
+        "social media post",
+    ];
     label_forms(label).iter().any(|f| {
         let has = |words: &[&str]| words.iter().any(|p| contains_phrase(f, p));
-        let other = |p: &&&str| **p != "post" || !has(THE_POST);
+        let is_a_post = || {
+            let rest = A_POST.iter().find_map(|p| f.strip_prefix(p));
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+        };
+        let other = |p: &&&str| **p != "post" || !has(THE_POST) && !is_a_post();
         let mut words = SEND_WORDS.iter().filter(other);
         words.any(|p| contains_phrase(f, p))
     })

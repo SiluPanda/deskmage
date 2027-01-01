@@ -17,7 +17,7 @@ use deskmage_core::platform::LiveElement;
 use deskmage_core::runner::{FormCheck, page_or_dialog};
 use deskmage_core::snapshot::{Element, ElementSource, Role, Snapshot};
 
-use crate::planner::compact::form::{self, Field, Takes};
+use crate::planner::compact::form::{self, By, Field, Takes};
 use crate::planner::compact::{quote, short, upward};
 
 /// So many empty fields are named, and the others counted.
@@ -197,7 +197,10 @@ impl Known {
         };
         let from = (page..button).rev().find(sends).unwrap_or(page);
         let is_its = |f: &Field| (from..button).contains(&f.at[0]) && is_here(f.at[0]);
-        let matters = |f: &Field| !f.optional && !f.name.is_empty() && !names_a_search(&f.name);
+        let matters = |f: &Field| {
+            let is_named = !f.name.is_empty() && !names_a_search(&f.name);
+            f.by == By::Value && !f.optional && is_named
+        };
         let is_written = |f: &Field| into.is_some_and(|i| is_in(elements, i, f));
         let fields = form::read(elements, page).into_iter();
         let fields = fields.filter(|f| is_its(f) && matters(f) && !is_written(f));

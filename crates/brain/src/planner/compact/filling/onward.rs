@@ -13,7 +13,7 @@ use deskmage_core::snapshot::{Element, Role};
 
 use super::super::{Did, TaskView, upward};
 use super::Field;
-use super::beside::is_theirs;
+use super::beside::{is_part_of, is_theirs};
 use super::ending;
 use super::pressed::{Pressed, refuses};
 
@@ -216,6 +216,7 @@ pub fn button<'a>(elements: &'a [Element], fields: &[Field], is_sent: bool) -> O
                 return None;
             }
             Role::Button if !is_theirs(elements, fields, i) => {}
+            Role::Button if fields.iter().any(|f| is_part_of(elements, i, f)) => {}
             Role::Button if ending::ends(&e.label) || firewall::sends(&e.label) => return None,
             Role::Button if found.is_none() && e.enabled && leads_on(&e.label, more) => {
                 found = Some(e);

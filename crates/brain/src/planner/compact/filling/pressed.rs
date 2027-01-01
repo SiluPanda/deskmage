@@ -288,7 +288,7 @@ pub fn refuses(line: &str) -> bool {
         ];
         PLEASE.iter().any(begins) && !key.split(' ').any(|w| of_a_mail.contains(&w))
     };
-    has(&key, &WRONG) || asks()
+    has(&key, &WRONG) || REFUSALS.iter().any(|p| key.contains(p)) || asks()
 }
 
 fn has(key: &str, words: &HashSet<String>) -> bool {
@@ -338,6 +338,19 @@ static NOT: LazyLock<HashSet<String>> = LazyLock::new(|| {
          nie błąd inte ikke fel feil fejl",
     )
 });
+/// The same in more words, as keys. Whoever writes to one field has something to
+/// say of it.
+const REFUSALS: [&str; 9] = [
+    "this field",
+    "dieses feld",
+    "ce champ",
+    "este campo",
+    "questo campo",
+    "dit veld",
+    "to pole",
+    "could not",
+    "couldn t",
+];
 /// Words that say what is wrong with what is in a form.
 static WRONG: LazyLock<HashSet<String>> = LazyLock::new(|| {
     keys(
@@ -357,3 +370,29 @@ static WRONG: LazyLock<HashSet<String>> = LazyLock::new(|| {
          obligatoriskt fyll obligatorisk udfyld ugyldig",
     )
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whoever_writes_to_a_field_has_something_to_say_of_it() {
+        for line in [
+            "Completa este campo",
+            "Please fill out this field.",
+            "Ce champ est vide",
+            "We could not send your message.",
+            "Your message couldn't be sent",
+        ] {
+            assert!(refuses(line), "{line}");
+            assert_eq!(sign(line), None, "{line}");
+        }
+        for line in [
+            "Your message was sent.",
+            "Gracias, hemos recibido tu mensaje",
+        ] {
+            assert!(!refuses(line), "{line}");
+            assert!(sign(line).is_some(), "{line}");
+        }
+    }
+}

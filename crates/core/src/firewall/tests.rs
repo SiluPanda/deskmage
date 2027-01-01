@@ -813,10 +813,22 @@ fn the_post_is_no_order_to_post() {
     for label in ["Post code", "Nearest post office"] {
         assert_eq!(tier(Role::TextField, label), RiskTier::Yellow, "{label}");
     }
+    // Where somebody stands, and what somebody writes.
+    for label in [
+        "Security Post",
+        "First aid post",
+        "Security post 2",
+        "Blog post",
+    ] {
+        assert_eq!(tier(Role::Row, label), RiskTier::Yellow, "{label}");
+        assert!(!sends(label), "{label}");
+    }
     for label in [
         "Post",
         "Post now",
         "Send by post",
+        "Publish blog post",
+        "Send blog post",
         "Post comment",
         "P o s t",
     ] {

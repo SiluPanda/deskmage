@@ -70,6 +70,15 @@ All notable changes to `deskmage` are documented in this file.
   "Friday is January 1, 2027", but only in a calendar or beside a text field with "date" in its
   name. Now also where a page has its own way to choose a day, and in other languages. "24/11" gets
   its date as well, and "I bought it on 15 September" no longer gets one of next year.
+- **Forms with controls that the page has made itself.** "Fill in this form: …" did not see a list
+  behind a button that says "Choose…", a number between "−" and "+", or a choice where each option
+  is a button. It typed into a field that offers entries as you type, and chose none of them. Now it
+  uses all of these. The model finds a day in such a page's own calendar step by step, and the form
+  goes on from there.
+- **A newsletter in a dialog beside the form** no longer gets what belongs in the form. And "Show
+  time picker Check-out time" is not taken for the button that ends it.
+- **"Security Post" can be chosen from a list.** It counted as an order to post something, and
+  asked for your OK first. The same goes for "First aid post" and "Blog post".
 - **Scrolling in Chrome on Linux skips nothing.** One click of the wheel goes more than twice as
   far there as in other apps. In a small window "scroll down" went on by more than a screenful, and
   the model never saw what was in between. The same goes for other browsers and apps that are made

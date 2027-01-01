@@ -333,6 +333,36 @@ pub(super) const HAS_BEEN: &[&str] = &[
     "zgubiłam",
 ];
 
+/// "Was", and "had", of one or of more.
+pub(super) const WAS: &[&str] = &[
+    "war",
+    "waren",
+    "hatte",
+    "hatten",
+    "était",
+    "étais",
+    "étions",
+    "fui",
+    "fue",
+    "fuimos",
+    "estuve",
+    "estuvo",
+    "estuvimos",
+    "ero",
+    "era",
+    "eravamo",
+    "stato",
+    "stata",
+    "estava",
+    "estive",
+    "foi",
+    "byłem",
+    "byłam",
+    "był",
+    "była",
+    "było",
+];
+
 /// Whether `word` stands before a day, and not before a name.
 pub(super) fn leads(word: &str) -> bool {
     BEFORE.contains(&word)
