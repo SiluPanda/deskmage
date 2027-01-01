@@ -970,7 +970,8 @@ impl<'a> Reader<'a> {
                 Some(n) => below < gap(here, frame(n)) && below <= here.h * 2.0,
                 None => below <= here.h * 0.6,
             };
-            if !near {
+            let is_told = here.y > above.y || here.x >= above.x + above.w;
+            if !near || !is_told {
                 break;
             }
             last.say(t);
@@ -1044,7 +1045,8 @@ pub fn read_again(elements: &[Element], root: usize, seen: &Seen) -> Vec<Field> 
         }
         if let Some(last) = last {
             // A field without a caption can come after what is said of `last`.
-            if own.first().is_some_and(|(_, t)| !same(t, &f.name)) && before.is_empty() {
+            let bare = named && own.first().is_some_and(|(_, t)| !same(t, &f.name));
+            if bare && before.is_empty() {
                 let at = Some(f.at[0]);
                 let known = last.hint.len();
                 reader.explain(last, &own[..1], at);

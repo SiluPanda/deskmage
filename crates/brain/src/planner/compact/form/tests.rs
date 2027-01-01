@@ -863,3 +863,22 @@ fn a_button_can_say_to_choose_or_count() {
         assert!(!is_a_time(label), "{label}");
     }
 }
+
+/// What has scrolled out of view is said to be at the edge, all of it. The name of
+/// a question there does not belong to the one before.
+#[test]
+fn a_name_out_of_view_is_still_one() {
+    let form = tree(
+        r#"
+web_area [0, 100, 400, 400] "Casting"
+  check_box [8, 100, 14, 0] "Dancing" = "0"
+  check_box [8, 100, 14, 0] "Choral" = "0"
+  static_text [0, 100, 300, 0] "Available for weekends"
+  static_text [0, 103, 200, 15] "Required for rehearsals"
+  radio_button [8, 122, 14, 14] "Yes" = "0"
+  radio_button [60, 122, 14, 14] "No" = "0""#,
+    );
+    let last = fields(&form).pop().unwrap_or_default();
+    let want = r#"Available for weekends (Required for rehearsals): One(["Yes", "No"])"#;
+    assert_eq!(last, want);
+}

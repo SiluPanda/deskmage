@@ -88,6 +88,8 @@ All notable changes to `deskmage` are documented in this file.
 - **A scroll is over when the page has moved.** In a browser, Deskmage sometimes looked before
   that, and planned its next steps on the old view. And a scroll failed if the page had changed a
   little since the last look.
+- **A question keeps its name when the page scrolls.** In a long web form, a name that was just out
+  of view counted as part of the question above it. The question it belongs to was then left blank.
 
 ## [0.3.7] — 2026-12-31
 
