@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::planner::mock::ScriptedPlanner;
 use crate::stream::parse_plan;
+use crate::task::been::Been;
 
 fn element(i: usize, role: &str, label: &str) -> Element {
     Element {
@@ -70,6 +71,21 @@ fn actions(screen: &Arc<Snapshot>, reply: &str) -> Vec<Value> {
 /// Examples written by the training side (see the module's docs).
 fn shared() -> Value {
     serde_json::from_str(include_str!("../../../tests/data/compact.json")).unwrap()
+}
+
+/// The elements of an example. None: nothing could be read.
+fn elements_of(all: &Value) -> Option<Vec<Element>> {
+    let all = all.as_array()?.iter().enumerate();
+    let element = |(i, e): (usize, &Value)| Element {
+        value: e[2].as_str().map(str::to_string),
+        focused: e[3].as_bool().unwrap(),
+        enabled: e[4].as_bool().unwrap(),
+        secure: e[5].as_bool().unwrap(),
+        parent: e[6].as_u64().map(|p| u32::try_from(p).unwrap()),
+        selected: e[7].as_bool().unwrap(),
+        ..element(i, e[0].as_str().unwrap(), e[1].as_str().unwrap())
+    };
+    Some(all.map(element).collect())
 }
 
 /// A step the history tells of, with an error that gives `why`, and the
@@ -177,20 +193,7 @@ fn the_prompt_is_the_one_the_model_was_trained_on() {
     assert!(cases.len() >= 30);
     for c in cases {
         let s = |v: &Value| v.as_str().map(str::to_string);
-        // None: nothing could be read.
-        let elements = c["elements"].as_array().map(|all| {
-            let all = all.iter().enumerate();
-            all.map(|(i, e)| Element {
-                value: s(&e[2]),
-                focused: e[3].as_bool().unwrap(),
-                enabled: e[4].as_bool().unwrap(),
-                secure: e[5].as_bool().unwrap(),
-                parent: e[6].as_u64().map(|p| u32::try_from(p).unwrap()),
-                selected: e[7].as_bool().unwrap(),
-                ..element(i, e[0].as_str().unwrap(), e[1].as_str().unwrap())
-            })
-            .collect()
-        });
+        let elements = elements_of(&c["elements"]);
         let app = AppContext {
             name: s(&c["app"]).unwrap(),
             window_title: s(&c["title"]),
@@ -263,6 +266,38 @@ fn a_list_tells_what_it_has_as_in_training() {
             c[2].as_str().unwrap(),
             "{wanted}"
         );
+    }
+}
+
+#[test]
+fn a_place_that_is_there_again_is_told_as_in_training() {
+    let shared = shared();
+    let cases = shared["been"].as_array().unwrap();
+    assert!(cases.len() >= 6);
+    for c in cases {
+        let mut been = Been::default();
+        for (n, look) in c["looks"].as_array().unwrap().iter().enumerate() {
+            let s = |v: &Value| v.as_str().map(str::to_string);
+            let told = elements_of(&look["elements"]).and_then(|elements| {
+                let app = AppContext {
+                    name: s(&look["app"]).unwrap(),
+                    window_title: s(&look["title"]),
+                    url: s(&look["url"]),
+                    ..AppContext::default()
+                };
+                been.look(&Snapshot {
+                    generation: 7,
+                    apps: vec![(ElementSource::Ax, app)],
+                    elements,
+                })
+            });
+            assert_eq!(told, s(&look["told"]), "{}, {n}", c["name"]);
+            let steps = look["did"].as_array().unwrap().iter();
+            let steps: Vec<Did> = steps
+                .map(|d| did(d[0].as_str().unwrap(), d[1].as_str(), &[]))
+                .collect();
+            been.ran(&steps);
+        }
     }
 }
 

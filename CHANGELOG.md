@@ -99,6 +99,8 @@ All notable changes to `deskmage` are documented in this file.
   there is just one: "Flyer" for "flyers", "Premium" for "the premium plan", "11-50" for 30 people.
   If there is none, the model hears what the list has. "Not applicable" is never taken for
   "Applicable".
+- **Round in circles.** The local model opened a wrong page, went back, and opened it again, until it
+  had no turns left. Now every model is told when it is back at a place, and what it pressed there.
 - **"Go on" between two pages of a form** no longer asks for your OK, as "Next" and "Continue" do not.
 
 ## [0.3.7] — 2026-12-31

@@ -63,12 +63,14 @@ use crate::unsent::{says_not_to_send, sending};
 use crate::voice::JpegOptions;
 use crate::voice::tools::batch_response;
 
+pub(crate) mod been;
 pub(crate) mod days;
 pub(crate) mod empty;
 pub(crate) mod hours;
 #[cfg(test)]
 mod tests;
 
+use been::Been;
 use empty::Forms;
 
 /// The answer a "done" check is asked about.
@@ -767,6 +769,8 @@ impl<'a> Task<'a> {
         // opened in that time.
         let mut blind = 0u32;
         let mut opened: Vec<Action> = Vec::new();
+        // The screens so far, for the one that is there again.
+        let mut been = Been::default();
         // What was filled in, for the forms that the steps send.
         let forms = Arc::new(Forms::default());
         // Whether a terminal in front is only where the request was typed.
@@ -817,6 +821,10 @@ impl<'a> Task<'a> {
                 prints = pid.map(|p| self.engine.prints_in(p));
             }
             let shown = without_terminal(now.as_ref(), own_terminal);
+            let again = shown.as_deref().and_then(|s| been.look(s));
+            if let Some(told) = &again {
+                pending.push_str(&format!("{told}\n"));
+            }
             let mut parts = vec![Part::Text(format!(
                 "{}\n{}",
                 pending.trim_end(),
@@ -842,7 +850,10 @@ impl<'a> Task<'a> {
                 hint: both(
                     hint.take()
                         .or_else(|| way_there(request, &did, shown.as_deref())),
-                    the_days(&request_now, today.as_deref(), shown.as_deref()),
+                    both(
+                        the_days(&request_now, today.as_deref(), shown.as_deref()),
+                        again,
+                    ),
                 ),
                 screen: shown.clone(),
                 text: None,
@@ -1091,6 +1102,7 @@ impl<'a> Task<'a> {
                 (Some(b), Some(a)) if result.is_completed() => lost_press(&ran.actions, b, a),
                 _ => None,
             };
+            let before = did.len();
             for (i, a) in ran.actions.iter().enumerate() {
                 let r = result.steps.iter().find(|s| s.index == i);
                 attempts.push(attempt_line(turn, a, r.map(|s| outcome_text(&s.outcome))));
@@ -1118,6 +1130,7 @@ impl<'a> Task<'a> {
                     idle: unchanged && changes(a) || lost == Some(i),
                 });
             }
+            been.ran(&did[before..]);
             if attempts.len() > 12 {
                 attempts.drain(..attempts.len() - 12);
             }

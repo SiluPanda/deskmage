@@ -32,6 +32,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -305,6 +306,31 @@ fn open_dialog(elements: &[Element], front: Option<usize>) -> Option<usize> {
     })
 }
 
+/// What a screen shows, for telling whether it is there again: the page in a
+/// browser, else the window in front. The buttons of a browser change with the
+/// way there.
+pub(crate) fn picture(screen: &Snapshot) -> HashSet<u64> {
+    let elements = &screen.elements;
+    let (_, front) = windows(elements, &title_of(screen));
+    let in_front = |i: usize| {
+        elements[i].source != ElementSource::Ax || front.is_none_or(|f| outermost(elements, i) == f)
+    };
+    let page = (0..elements.len()).find(|&i| elements[i].role == Role::WebArea && in_front(i));
+    let root = page.or(front);
+    let part = |(i, e): (usize, &Element)| {
+        let label = one_line(&e.label, MAX_TEXT);
+        let value = value_of(e).filter(|_| !e.is_secure()).unwrap_or_default();
+        let says = !label.is_empty() || !value.trim().is_empty();
+        let inside = |r: usize| i != r && upward(elements, i).any(|a| a == r);
+        (says && root.is_none_or(inside)).then(|| {
+            let mut h = DefaultHasher::new();
+            (e.role.as_str(), label, value).hash(&mut h);
+            h.finish()
+        })
+    };
+    elements.iter().enumerate().filter_map(part).collect()
+}
+
 /// The elements, one per line under their index. Of windows that are not in
 /// front only the title is told (of nameless ones everything: they may be
 /// menus). Elements that say nothing or lie behind a dialog are left out;
@@ -462,20 +488,36 @@ pub const OS: &str = if cfg!(target_os = "macos") {
 
 /// The app in front, and its page if it is a browser that is driven: that is
 /// a part of its own, and names itself.
-fn in_front(view: &TaskView) -> (Option<&AppContext>, Option<&AppContext>) {
-    let apps = view.screen.as_ref().map_or(&[][..], |s| &s.apps);
+fn in_front(screen: Option<&Snapshot>) -> (Option<&AppContext>, Option<&AppContext>) {
+    let apps = screen.map_or(&[][..], |s| &s.apps);
     let mut all = apps.iter().map(|(_, a)| a);
     (all.clone().next(), all.find(|a| a.url.is_some()))
+}
+
+/// The title of the page, or of the window in front.
+fn title_of(screen: &Snapshot) -> String {
+    let (front, page) = in_front(Some(screen));
+    let title = |a: Option<&AppContext>| a.and_then(|a| a.window_title.clone());
+    title(page).or_else(|| title(front)).unwrap_or_default()
+}
+
+/// The page or window in front by its name: its app, its title, and its address
+/// if that is known. None if it has no title.
+pub(crate) fn page(screen: &Snapshot) -> Option<String> {
+    let (front, page) = in_front(Some(screen));
+    let app = front.map_or("", |a| &a.name);
+    let url = page.and_then(|p| p.url.as_deref()).unwrap_or_default();
+    let title = one_line(&title_of(screen), MAX_TEXT);
+    (!title.is_empty()).then(|| format!("{app}\n{title}\n{url}"))
 }
 
 /// What the texts on the screen are read for.
 fn reading(view: &TaskView) -> Reading {
     let task: Vec<&str> = view.request.split_whitespace().collect();
-    let (front, page) = in_front(view);
-    let title = |a: Option<&AppContext>| a.and_then(|a| a.window_title.clone());
+    let (front, _) = in_front(view.screen.as_deref());
     Reading {
         task: cut(&task.join(" "), MAX_TASK),
-        title: title(page).or_else(|| title(front)).unwrap_or_default(),
+        title: view.screen.as_deref().map(title_of).unwrap_or_default(),
         ends: front.is_some_and(is_terminal),
     }
 }
@@ -521,7 +563,7 @@ pub fn user_text(view: &TaskView, os: &str) -> String {
     if let Some(h) = &view.hint {
         out.push_str(&format!("Hint: {}\n", one_line(h, MAX_HINT)));
     }
-    let (front, page) = in_front(view);
+    let (front, page) = in_front(view.screen.as_deref());
     out.push_str(&format!(
         "Screen: {} {}",
         quote(&one_line(front.map_or("", |a| &a.name), MAX_TEXT)),
@@ -573,7 +615,7 @@ fn did_line(d: &Did) -> Option<String> {
     }
 }
 
-fn step_line(a: &Action) -> Option<String> {
+pub(crate) fn step_line(a: &Action) -> Option<String> {
     let name = |t: &Target| {
         let l = t.label.as_deref().filter(|l| *l != NAMELESS);
         quote(&short(l.unwrap_or_default()))

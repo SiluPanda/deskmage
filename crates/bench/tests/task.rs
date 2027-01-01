@@ -817,8 +817,8 @@ async fn a_small_model_works_from_a_short_prompt_and_one_step_per_line() {
     for line in [
         "- note \"it was there\"\n- press \"Trip ideas\"\n",
         "- set \"Search\" = \"Groceries\"\n- key Return\n",
-        // The search had opened it.
-        "- press \"Groceries\" -> nothing changed\nScreen: ",
+        // The search had opened it, and it was open at first.
+        "- press \"Groceries\" -> nothing changed\nHint: You were here before. From here you did: press \"Trip ideas\".\nScreen: ",
     ] {
         assert!(last.contains(line), "{line:?} is not in\n{last}");
     }
@@ -1081,6 +1081,39 @@ async fn a_small_model_that_goes_round_in_circles_is_stopped() {
     // Twice each, and the fifth was not done.
     assert_eq!(small.requests().len(), 5);
     assert_eq!(report.turns.last().unwrap().actions, 0);
+}
+
+/// It went back from a wrong turn and took it again: its history did not tell
+/// it that it was where it had started.
+#[tokio::test(start_paused = true)]
+async fn a_small_model_is_told_when_it_was_here_before() {
+    let r = ready().await;
+    // Opens one note after the other until it is told that it was there.
+    let small = Arc::new(ScriptedPlanner::new("small", |req| {
+        let text = last_user_text(req);
+        if text.contains("Hint: You were here before.") {
+            return Ok("done It is in neither of them.".into());
+        }
+        let next = match text.contains("\"Notes — Trip ideas\"\n") {
+            true => "Groceries",
+            false => "Trip ideas",
+        };
+        let n = number_of(&text, &format!("row \"{next}\"")).expect("a row");
+        Ok(format!("press {n} \"{next}\""))
+    }));
+    let planner = CompactPlanner::new(small.clone());
+    let cfg = config();
+    let secrets = Args::new();
+    let task = Task {
+        planner: Some(&planner),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    let report = task.run("which note has the phone number?").await;
+    assert!(report.is_done(), "{report:#?}");
+    let prompts: Vec<String> = small.requests().iter().map(last_user_text).collect();
+    assert_eq!(prompts.len(), 3, "{}", prompts.join("\n\n"));
+    let told = "Did:\n- press \"Trip ideas\"\n- press \"Groceries\"\nHint: You were here before. From here you did: press \"Trip ideas\".\nScreen: ";
+    assert!(prompts[2].contains(told), "{}", prompts[2]);
 }
 
 /// The pages of a month are turned without asking the model, so that takes
