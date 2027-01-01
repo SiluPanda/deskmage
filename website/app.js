@@ -263,7 +263,7 @@
     list.setAttribute('aria-label', group.dataset.tabs);
     const tabs = panels.map((panel) => {
       const tab = document.createElement('button');
-      tab.type = 'button'; tab.id = panel.id + '-tab'; tab.textContent = $('h3', panel).textContent;
+      tab.type = 'button'; tab.id = panel.id + '-tab'; tab.append(...$('h3', panel).cloneNode(true).childNodes);
       tab.setAttribute('role', 'tab'); tab.setAttribute('aria-controls', panel.id);
       panel.setAttribute('role', 'tabpanel'); panel.setAttribute('aria-labelledby', tab.id);
       list.append(tab);
