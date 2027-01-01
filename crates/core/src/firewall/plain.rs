@@ -29,6 +29,8 @@ fn sentence(r: &Reason) -> String {
         "not_asked_to_send" => "Your request does not clearly say to send this.",
         "may_send_a_form" => "A line break in this field can send the form.",
         "delete_data" => "This deletes something.",
+        "reset_settings" => "This puts settings back to how they were at first.",
+        "call_off" => "This calls something off.",
         "financial" => "This has to do with a payment.",
         "security_change" => "This changes a security setting.",
         "past_a_warning" => "This goes on in spite of a warning.",

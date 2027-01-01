@@ -204,6 +204,93 @@ fn red_labels_by_category() {
     }
 }
 
+/// What someone chose is gone after a reset, and an order that was called off may
+/// not come back. What empties a filter or closes a window is free.
+#[test]
+fn putting_settings_back_and_calling_something_off_ask() {
+    let page = web("https://app.example.com/settings");
+    let native = app("com.example.app");
+    let why = |app: &AppContext, role: Role, label: &str| {
+        let v = press(app, role, label);
+        (v.tier == RiskTier::Red).then(|| v.explain())
+    };
+    let resets = "This puts settings back to how they were at first.";
+    let calls_off = "This calls something off.";
+    for (says, labels) in [
+        (
+            resets,
+            &[
+                "Reset to Default",
+                "Reset to defaults…",
+                "RESET SETTINGS",
+                "Restore Defaults",
+                "Restore default settings",
+                "Restore_Defaults",
+                "Load defaults",
+                "Auf Standardwerte zurücksetzen",
+                "デフォルトに戻す",
+            ][..],
+        ),
+        (
+            calls_off,
+            &[
+                "Cancel Subscription",
+                "Cancel my order",
+                "Cancel free trial",
+                "Cancel 2 tickets",
+                "Yes, cancel the booking",
+                "CANCEL APPOINTMENT",
+                "Cancel booking request",
+                "Annuler ma commande",
+                "Abo kündigen",
+                "取消订单",
+            ][..],
+        ),
+    ] {
+        for label in labels {
+            for (app, role) in [
+                (&page, Role::Button),
+                (&page, Role::Link),
+                (&native, Role::Button),
+                (&native, Role::MenuItem),
+            ] {
+                assert_eq!(why(app, role, label).as_deref(), Some(says), "{label}");
+            }
+        }
+    }
+    for label in [
+        "Reset",
+        "Reset view",
+        "Reset filters",
+        "Reset zoom",
+        "Defaults",
+        "Default",
+        "Default Apps",
+        "Save as default",
+        "Use class defaults",
+        "Restore",
+        "Restore window",
+        "Clear all",
+        "Cancel",
+        "Cancel changes",
+        "Cancel upload",
+        "No, don’t cancel my order",
+        "Order history",
+        "Zurücksetzen",
+        "Abbrechen",
+    ] {
+        assert_eq!(why(&page, Role::Button, label), None, "{label}");
+        assert_eq!(why(&native, Role::MenuItem, label), None, "{label}");
+    }
+    // An article about it.
+    for label in [
+        "How to cancel your subscription",
+        "What happens when I reset settings?",
+    ] {
+        assert_eq!(why(&page, Role::Link, label), None, "{label}");
+    }
+}
+
 /// If the system's own warning is turned off, one press empties the trash.
 #[test]
 fn what_empties_the_trash_is_red() {
@@ -612,7 +699,7 @@ fn what_sends_a_form_asks_if_the_request_says_not_to() {
         (Role::Button, "Save"),
         (Role::Button, "Save draft"),
         (Role::Button, "Save and finish later"),
-        (Role::Button, "Cancel booking request"),
+        (Role::Button, "Cancel editing"),
         (Role::Button, "Don't submit"),
         (Role::Button, "Upload CV"),
         (Role::Button, "Apply filters"),
@@ -1034,6 +1121,8 @@ fn every_foreign_phrase_matches_and_spares_english() {
         &*lexicon::DELETE_LABELS,
         &*lexicon::FINANCE_LABELS,
         &*lexicon::PAST_A_WARNING_LABELS,
+        &*lexicon::RESET_LABELS,
+        &*lexicon::CALL_OFF_LABELS,
     ] {
         assert!(lexicon.phrases().len() > 40);
         for p in lexicon.phrases() {

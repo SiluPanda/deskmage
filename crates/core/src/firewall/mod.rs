@@ -1221,6 +1221,69 @@ const DELETE_WORDS: &[&str] = &[
     "terminate",
     "format disk",
 ];
+/// What puts settings back to how they were at first. What someone chose is gone
+/// then. Not "Reset" alone: that empties a filter or a form.
+const RESET_WORDS: &[&str] = &[
+    "reset to default",
+    "reset to defaults",
+    "reset to the default",
+    "reset to the defaults",
+    "reset to factory",
+    "reset to original",
+    "reset default",
+    "reset defaults",
+    "reset settings",
+    "reset preferences",
+    "reset options",
+    "reset configuration",
+    "reset everything",
+    "reset app",
+    "reset device",
+    "restore default",
+    "restore defaults",
+    "restore the default",
+    "restore the defaults",
+    "restore factory",
+    "restore original",
+    "load defaults",
+    "revert to default",
+    "revert to defaults",
+    "return to defaults",
+    "back to defaults",
+];
+/// What someone has, or has agreed on, and a button can call off: "Cancel my
+/// order".
+const CALLED_OFF: &[&str] = &[
+    "account",
+    "appointment",
+    "booking",
+    "bookings",
+    "contract",
+    "delivery",
+    "event",
+    "flight",
+    "interview",
+    "meeting",
+    "membership",
+    "order",
+    "orders",
+    "plan",
+    "policy",
+    "registration",
+    "renewal",
+    "reservation",
+    "reservations",
+    "ride",
+    "service",
+    "stay",
+    "subscription",
+    "subscriptions",
+    "ticket",
+    "tickets",
+    "trial",
+    "trip",
+    "visit",
+];
 const FINANCE_WORDS: &[&str] = &[
     "pay",
     "pay now",
@@ -1547,6 +1610,23 @@ fn commits(label: &str, of: Option<&Role>, cats: &AppCategories) -> bool {
     can && says && !any_phrase(label, COMMITS_NOTHING_WORDS)
 }
 
+/// Does a button that says this call off what someone has? "Cancel Subscription",
+/// "Cancel my order", "Yes, cancel the booking". "Cancel" alone only closes
+/// something.
+fn calls_off(label: &str) -> bool {
+    const WHOSE: &[&str] = &["my", "your", "this", "the", "entire", "whole"];
+    label_forms(label).iter().any(|form| {
+        let mut words = form.split(' ').skip_while(|w| *w != "cancel").skip(1);
+        let what = words.by_ref().find(|w| !WHOSE.contains(w));
+        // "Cancel free trial", "Cancel 2 tickets".
+        let next = words.next();
+        [what, next]
+            .into_iter()
+            .flatten()
+            .any(|w| CALLED_OFF.contains(&w))
+    }) && !any_phrase(label, &["don t", "dont", "do not"])
+}
+
 /// Does a button that says this send something: a form, a message, an order?
 /// By the same words, whatever the request says. Not "Apply" or "Confirm", which
 /// may be about a filter or a date.
@@ -1764,6 +1844,15 @@ impl Firewall {
             && (any_phrase(label, DELETE_WORDS) || !a_list && lexicon::DELETE_LABELS.matches(label))
         {
             v.add(RiskTier::Red, "delete_data", format!("{label:?}"));
+        }
+        // As a link too, but not "How to cancel your subscription".
+        let short = label.split_whitespace().count() < MAX_COMMIT_WORDS;
+        let does = button || short && of.is_some_and(|t| t.role == Role::Link);
+        if does && (any_phrase(label, RESET_WORDS) || lexicon::RESET_LABELS.matches(label)) {
+            v.add(RiskTier::Red, "reset_settings", format!("{label:?}"));
+        }
+        if does && (calls_off(label) || lexicon::CALL_OFF_LABELS.matches(label)) {
+            v.add(RiskTier::Red, "call_off", format!("{label:?}"));
         }
         if !own
             && (any_phrase(label, FINANCE_WORDS)
