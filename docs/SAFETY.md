@@ -70,6 +70,9 @@ breaks.
 - **A warning is for you.** To go on in spite of one asks first: "Run anyway" when Windows
   does not know a program, "Open Anyway" on a Mac, "Keep dangerous file" or "Accept the Risk
   and Continue" in a browser.
+- **"Verify you are human" is for you, too.** A page that asks this, or "I'm not a robot",
+  wants a person, so no planner and no agent can press it, and there is no card to approve
+  that. Deskmage tells you what the page wants to know, and the task ends there.
 
 **Acting on the right thing**
 

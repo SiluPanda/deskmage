@@ -1627,6 +1627,55 @@ fn calls_off(label: &str) -> bool {
     }) && !any_phrase(label, &["don t", "dont", "do not"])
 }
 
+/// Does this ask whether a person is there: "Verify you are human", "I'm not a
+/// robot"? A page asks that to keep programs out, and a program that says yes
+/// lies. So nobody can approve it for deskmage either: it is for the user.
+pub fn is_for_a_person(role: &Role, label: &str) -> bool {
+    match role {
+        // The name of a page or of an entry about it.
+        Role::Link | Role::MenuItem | Role::Tab | Role::Row | Role::Cell => false,
+        r if r.is_text_input() => {
+            let about_it = [
+                "key",
+                "secret",
+                "score",
+                "threshold",
+                "site",
+                "id",
+                "version",
+            ];
+            any_phrase(label, &["captcha", "captcha code"]) && !any_phrase(label, &about_it)
+        }
+        _ => lexicon::A_PERSON_LABELS.matches(label),
+    }
+}
+
+/// What the action would answer of that kind, by its name.
+pub fn answers_for_a_person(
+    action: &Action,
+    target: Option<&ElementInfo>,
+    focused: Option<&ElementInfo>,
+) -> Option<String> {
+    let of = match action {
+        Action::Click { .. }
+        | Action::Press { .. }
+        | Action::FocusOrClick { .. }
+        | Action::SetValue { .. }
+        | Action::Drag { .. } => target?,
+        Action::Type { .. } => target.or(focused)?,
+        Action::Key { combo, .. }
+            if matches!(combo.key, Key::Named(NamedKey::Return | NamedKey::Space)) =>
+        {
+            target.or(focused)?
+        }
+        _ => return None,
+    };
+    let mut names = of.labels().into_iter();
+    names
+        .find(|l| is_for_a_person(&of.role, l))
+        .map(str::to_string)
+}
+
 /// Does a button that says this send something: a form, a message, an order?
 /// By the same words, whatever the request says. Not "Apply" or "Confirm", which
 /// may be about a filter or a date.

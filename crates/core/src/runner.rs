@@ -50,7 +50,7 @@ use crate::firewall::loss::{self, Loss};
 use crate::firewall::normalize::label_key;
 use crate::firewall::{
     ActionContext, ElementInfo, Firewall, RiskTier, Sending, TerminalLine, Verdict,
-    breaks_with_shift, is_calculator, is_terminal, presses_return,
+    answers_for_a_person, breaks_with_shift, is_calculator, is_terminal, presses_return,
 };
 use crate::frame::{BusyConfig, FrameDiffConfig, FramePipeline, TileSet};
 use crate::gate::{
@@ -281,6 +281,10 @@ pub enum StepError {
     /// empty ([`FormCheck::holds`]).
     #[error("{0}")]
     StillEmpty(String),
+    /// It asks whether a person is there, and nobody else can say so
+    /// ([`is_for_a_person`](crate::firewall::is_for_a_person)).
+    #[error("{0:?} asks whether a person is there, so only the user can answer it")]
+    ForAPerson(String),
     /// A part of a date or a time takes no such value. There is one that sets
     /// all of it, as in the example, if the field around it gets that.
     #[error("{takes}; set {whole:?} = {example:?} sets all of it")]
@@ -328,6 +332,7 @@ impl StepError {
             StepError::Covered(_) => "covered",
             StepError::NoTextField { .. } => "no_text_field",
             StepError::StillEmpty(_) => "still_empty",
+            StepError::ForAPerson(_) => "for_a_person",
         }
     }
 
@@ -1123,6 +1128,8 @@ struct Run {
     fits: fn(&Role) -> Fit,
     /// What the last input went to, where that is known.
     used: Option<(ElementSource, u64)>,
+    /// The field that the last step filled in, and what it has now.
+    wrote: Option<(ElementToken, String)>,
     /// The screen is not what it was when the current step was planned, but
     /// what the step is about is: the error that its ref is void.
     amid: Option<StepError>,
@@ -1739,6 +1746,43 @@ impl Engine {
         self.observe_as(None).await
     }
 
+    /// [`Self::observe`] after a step that leads to another page, which comes
+    /// in its own time: a browser shows the old one until then, says nothing
+    /// of it, and has no page at all for a moment. So this looks again while
+    /// `waits` says for how long a screen that looks like this is no answer,
+    /// from now on. `None`: something else is there. That comes in pieces, so
+    /// the last look is one after which nothing changed for a moment
+    /// ([`PAGE_RESTS`]).
+    pub async fn observe_page(
+        &self,
+        waits: impl Fn(&Snapshot) -> Option<Duration>,
+    ) -> Result<Arc<Snapshot>, StepError> {
+        let bus = self.router.bus();
+        let start = Instant::now();
+        let mut full = None;
+        loop {
+            let before = bus.last_seq();
+            let seen = self.observe().await?;
+            let now = Instant::now();
+            let end = match full.map_or_else(|| waits(&seen), |_| None) {
+                Some(within) => start + within,
+                None => *full.get_or_insert(now + PAGE_FILLS_WITHIN),
+            };
+            let left = end.saturating_duration_since(now);
+            if left.is_zero() {
+                return Ok(seen);
+            }
+            let rest = Rest {
+                most: PAGE_RESTS.most.min(left),
+                ..PAGE_RESTS
+            };
+            self.rest_as(rest, before).await;
+            if full.is_some() && bus.last_semantic_seq() <= before {
+                return Ok(seen);
+            }
+        }
+    }
+
     /// Until the returned guard is dropped, observations also list the
     /// commands in the closed menus of the app in front that share a word
     /// with `request`. Only macOS has menus that no window shows.
@@ -2173,12 +2217,16 @@ impl Engine {
     /// What a void ref stood for, if that has the focus: keys go there, no
     /// matter where it is now, or what else the screen shows. A field that
     /// is called by its text (a file's new name) has another name once it is
-    /// filled in. `None` as well for a ref that still holds.
+    /// filled in. And a page may put a new field where the old one was, as soon
+    /// as something is written in it: a search that makes suggestions. It has
+    /// the same name then, and what the step before `wrote`. `None` as well for
+    /// a ref that still holds.
     async fn has_the_keys(
         &self,
         token: ElementToken,
         label_assert: Option<&str>,
         role_assert: Option<&str>,
+        wrote: Option<&str>,
     ) -> Option<(Resolved, StepError)> {
         let (el, void) = {
             let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
@@ -2192,6 +2240,13 @@ impl Engine {
             && el.identity == live.identity
             && el.role == live.role
             && name(&el.label, el.value.as_deref()) == name(&live.label, live.value.as_deref());
+        let in_its_place = wrote.is_some_and(|text| {
+            let called = label_key(&el.label);
+            (el.role.is_text_input() && live.role.is_text_input())
+                && (!called.is_empty() && called == label_key(&live.label))
+                && live.value.as_deref() == Some(text)
+        });
+        let same = same || in_its_place;
         let meant = label_assert
             .is_none_or(|l| label_matches(&label_key(&el.label), &label_key(l), false))
             && role_assert.is_none_or(|r| Role::from_name(r) == el.role);
@@ -2905,8 +2960,10 @@ impl Engine {
     ) -> Result<(Resolved, AimHow), StepError> {
         if let Some(tok) = t.element {
             let (label, role) = (t.label.as_deref(), t.role.as_deref());
+            let wrote = run.wrote.as_ref().filter(|(field, _)| *field == tok);
+            let wrote = wrote.map(|(_, text)| text.as_str());
             if run.keys
-                && let Some((r, void)) = self.has_the_keys(tok, label, role).await
+                && let Some((r, void)) = self.has_the_keys(tok, label, role, wrote).await
             {
                 run.amid = Some(void);
                 return Ok((r, AimHow::Snapped));
@@ -6655,6 +6712,10 @@ impl Engine {
         let d_info: Option<ElementInfo> = drop_target.as_ref().and_then(Resolved::firewall_info);
         let f_info: Option<ElementInfo> = focused.as_ref().map(LiveElement::firewall_info);
         let b_info: Option<ElementInfo> = default_button.as_ref().map(LiveElement::firewall_info);
+        if let Some(asks) = answers_for_a_person(action, t_info.as_ref(), f_info.as_ref()) {
+            let only_the_user = StepError::ForAPerson(asks);
+            return stop_with(run, err_end(only_the_user), None, String::new());
+        }
         let mut verdict = self.firewall.classify(&ActionContext {
             action: as_judged,
             mode: run.mode,
@@ -6861,6 +6922,12 @@ impl Engine {
                     run.used = target
                         .as_ref()
                         .and_then(|t| Some((t.source, t.live.as_ref()?.identity)));
+                    run.wrote = match action {
+                        Action::SetValue { target, value } => {
+                            target.element.map(|field| (field, value.clone()))
+                        }
+                        _ => None,
+                    };
                     run.settled_since = None;
                     let before = run.moving.take();
                     run.moving = moving.or(before.filter(|_| leaves_the_focus(action)));
@@ -7130,6 +7197,7 @@ impl Engine {
             keys: false,
             fits: |_| Fit::Yes,
             used: None,
+            wrote: None,
             amid: None,
             aim: None,
             output: None,
@@ -7546,6 +7614,16 @@ const FOCUS_MOVES_WITHIN: Duration = Duration::from_millis(400);
 
 /// How long a browser may take to focus a field in its page.
 const PAGE_FOCUSES_WITHIN: Duration = Duration::from_secs(1);
+/// Nothing comes after a look at a page for so long, or for so long after the
+/// last thing that came: the page is all there.
+const PAGE_RESTS: Rest = Rest {
+    first: Duration::from_millis(150),
+    quiet: Duration::from_millis(150),
+    fade: Duration::ZERO,
+    most: Duration::from_millis(400),
+};
+/// Once it has begun to come. Some pages never rest.
+const PAGE_FILLS_WITHIN: Duration = Duration::from_millis(1_200);
 
 /// How long a window that opens may take to put the focus in the field that
 /// text is for. After that, a person is asked, or the text is not typed.
@@ -8343,7 +8421,9 @@ mod page_backend_tests {
     /// `slides` says. Its app announces the change, or not (`quiet`). The
     /// first one may open something a moment later (`opens`): whatever is
     /// pressed before that is `early`. Or it is a box to type a file's new
-    /// name in (`by_text`), which goes by its text and is as wide as that.
+    /// name in (`by_text`), which goes by its text and is as wide as that. Or
+    /// it is a search, and something else has its place and the focus once a
+    /// text is in it (`suggests`): what that is, is called and shows.
     struct Lively {
         now: Mutex<RawSnapshot>,
         router: std::sync::OnceLock<Arc<crate::events::EventRouter>>,
@@ -8354,6 +8434,7 @@ mod page_backend_tests {
         quiet: bool,
         opens: Option<Arc<AtomicBool>>,
         by_text: bool,
+        suggests: Option<(Role, &'static str, &'static str)>,
         /// The element that has the focus.
         focus: Mutex<Option<u64>>,
         pressed: Mutex<Vec<u64>>,
@@ -8380,6 +8461,7 @@ mod page_backend_tests {
                 quiet: false,
                 opens: None,
                 by_text: false,
+                suggests: None,
                 focus: Mutex::default(),
                 pressed: Mutex::default(),
                 early: Mutex::default(),
@@ -8426,7 +8508,9 @@ mod page_backend_tests {
                 self.slides.store(slides - 1, Ordering::SeqCst);
                 now.elements[2].frame.y += 9.0;
             }
-            let e = now.elements.iter().find(|e| e.handle == h).unwrap();
+            let Some(e) = now.elements.iter().find(|e| e.handle == h) else {
+                return Box::pin(async { Err(PlatformError::ElementGone) });
+            };
             let live = LiveElement {
                 role: e.role.clone(),
                 label: e.label.clone(),
@@ -8452,6 +8536,21 @@ mod page_backend_tests {
                 let mut now = self.now.lock().unwrap();
                 let field = now.elements.iter_mut().find(|e| e.handle == h).unwrap();
                 field.value = Some(text.clone());
+            }
+            if let (Some((role, label, shows)), ElementOp::SetValue(_)) = (&self.suggests, &op) {
+                let mut now = self.now.lock().unwrap();
+                now.elements[1] = RawElement {
+                    value: Some((*shows).into()),
+                    ..el(12, role.clone(), label, Some(0))
+                };
+                *self.focus.lock().unwrap() = Some(12);
+                self.router.get().unwrap().ax_notification(
+                    ElementSource::Ax,
+                    crate::events::AxNotification::Created,
+                    None,
+                    Some(7),
+                );
+                return Box::pin(async { Ok(()) });
             }
             if let (true, ElementOp::SetValue(text)) = (self.by_text, op) {
                 let mut now = self.now.lock().unwrap();
@@ -8717,6 +8816,187 @@ mod page_backend_tests {
             assert_eq!(res.is_completed(), sent, "{case}");
             assert_eq!(!input.posted().is_empty(), sent, "{case}");
             assert_eq!(*desk.pressed.lock().unwrap(), [2], "{case}");
+        }
+    }
+
+    /// "Verify you are human" is for the user. No step gets there, whoever
+    /// plans it and whatever it is called in the plan, and nobody is asked to
+    /// approve it.
+    #[tokio::test]
+    async fn a_check_for_humans_is_left_to_the_user() {
+        for (role, label, left) in [
+            (Role::CheckBox, "Verify you are human", true),
+            (Role::CheckBox, "I'm not a robot", true),
+            (Role::CheckBox, "I want news", false),
+        ] {
+            let desk = Arc::new(Lively::of(role));
+            desk.now.lock().unwrap().elements[1].label = label.into();
+            *desk.focus.lock().unwrap() = Some(2);
+            let input = Arc::new(RecordingInput::default());
+            let e = desk.engine_with(input.clone());
+            for n in 0..3 {
+                let s = e.observe().await.unwrap();
+                let target = Target::token(s.elements[1].token);
+                let action = match n {
+                    0 => Action::Press { target },
+                    1 => Action::SetValue {
+                        target,
+                        value: "on".into(),
+                    },
+                    _ => Action::Key {
+                        combo: KeyCombo::named(NamedKey::Space),
+                        target: None,
+                    },
+                };
+                let case = format!("{label}: {action:?}");
+                let res = e.run_batch(one(ExecMode::Auto, action), None, None).await;
+                let error = match &res.status {
+                    BatchStatus::Failed { error, .. } => Some(error.kind()),
+                    _ => None,
+                };
+                let case = format!("{case}: {:?}", res.status);
+                assert_eq!(error == Some("for_a_person"), left, "{case}");
+            }
+            let done = desk.pressed.lock().unwrap().len() + input.posted().len();
+            assert_eq!(done == 0, left, "{label}");
+        }
+    }
+
+    /// A page that makes suggestions puts another field where its search was, as
+    /// soon as there is something in it. The Return after that is for the new
+    /// one, if it is called the same and has what was written.
+    #[tokio::test]
+    async fn return_goes_to_the_field_that_took_the_place_of_a_search() {
+        let search = "Search Wikipedia";
+        for (takes, sent) in [
+            ((Role::ComboBox, search, "alan turing"), true),
+            ((Role::TextField, search, "alan turing"), true),
+            // Something else is there now, or something else is in it.
+            ((Role::ComboBox, "Filter", "alan turing"), false),
+            ((Role::ComboBox, "", "alan turing"), false),
+            ((Role::ComboBox, search, "alan"), false),
+            ((Role::Button, search, "alan turing"), false),
+        ] {
+            let case = format!("{takes:?}");
+            let like_it = takes.0 == Role::TextField;
+            let desk = Arc::new(Lively {
+                suggests: Some(takes),
+                ..Lively::of(Role::TextField)
+            });
+            desk.now.lock().unwrap().elements[1].label = search.into();
+            *desk.focus.lock().unwrap() = Some(2);
+            let input = Arc::new(RecordingInput::default());
+            let e = desk.engine_with(input.clone());
+            let s = e.observe().await.unwrap();
+            let field = Target::token(s.elements[1].token);
+            let enter = |target| Action::Key {
+                combo: KeyCombo::named(NamedKey::Return),
+                target: Some(target),
+            };
+            let batch = Batch {
+                id: None,
+                mode: ExecMode::Background,
+                actions: vec![
+                    Action::SetValue {
+                        target: field.clone(),
+                        value: "alan turing".into(),
+                    },
+                    enter(field.clone()),
+                ],
+            };
+            let res = e.run_batch(batch, None, None).await;
+            let case = format!("{case}: {:?}", res.status);
+            assert_eq!(res.is_completed(), sent, "{case}");
+            assert_eq!(!input.posted().is_empty(), sent, "{case}");
+            // Nothing was written in the next plan. That only goes on if the
+            // field is what it was.
+            let posted = input.posted().len();
+            let res = e.run_batch(one(ExecMode::Background, enter(field)), None, None);
+            assert_eq!(res.await.is_completed(), like_it, "{case}");
+            assert_eq!(input.posted().len() > posted, like_it, "{case}");
+        }
+    }
+
+    /// A browser shows the old page until the new one begins, has none for a
+    /// moment, and fills the new one bit by bit. Whoever waits for it gets all
+    /// of it, and not much later than it is there. If nothing comes, the old
+    /// one is what there is.
+    #[tokio::test(start_paused = true)]
+    async fn a_look_at_a_page_waits_until_it_is_there() {
+        let ms = Duration::from_millis;
+        let page = |names: &[&str]| {
+            let mut all = vec![el(1, Role::Window, "Browser", None)];
+            all.extend(
+                names
+                    .iter()
+                    .take(1)
+                    .map(|n| el(2, Role::WebArea, n, Some(0))),
+            );
+            let texts = names.iter().enumerate().skip(1);
+            all.extend(texts.map(|(i, n)| el(2 + i as u64, Role::StaticText, n, Some(1))));
+            all
+        };
+        let old = page(&["Books", "1,000 results"]);
+        let new = page(&["Travel", "Travel", "11 results"]);
+        let none = page(&[]);
+        let comes = [
+            (900, none.clone()),
+            (1_100, page(&["Travel", "Travel"])),
+            (1_200, new.clone()),
+        ];
+        let never_rests = (1..40).map(|i| (1_200 + 100 * i, new.clone()));
+        let never_rests: Vec<_> = comes.iter().cloned().chain(never_rests).collect();
+        // Where the old page is still there, less time is given to the new one
+        // than where there is none.
+        for (case, comes, last, took) in [
+            ("it comes", comes.to_vec(), &new, ms(1_200)..=ms(1_500)),
+            ("nothing comes", vec![], &old, ms(2_000)..=ms(2_000)),
+            (
+                "no page comes",
+                comes[..1].to_vec(),
+                &none,
+                ms(4_000)..=ms(4_000),
+            ),
+            (
+                "it is never still",
+                never_rests,
+                &new,
+                ms(2_300)..=ms(2_750),
+            ),
+        ] {
+            let desk = Arc::new(Lively::of(Role::Button));
+            desk.now.lock().unwrap().elements = old.clone();
+            let e = desk.engine();
+            e.observe().await.unwrap();
+            let began = Instant::now();
+            let there = desk.clone();
+            tokio::spawn(async move {
+                for (at, elements) in comes {
+                    tokio::time::sleep_until(began + ms(at)).await;
+                    there.now.lock().unwrap().elements = elements;
+                    let n = crate::events::AxNotification::LayoutChanged;
+                    let router = there.router.get().unwrap();
+                    router.ax_notification(ElementSource::Ax, n, None, Some(7));
+                }
+            });
+            let waits = |s: &Snapshot| match s.elements.get(1)?.label.as_str() {
+                "Books" => Some(ms(2_000)),
+                _ => None,
+            };
+            let waits = |s: &Snapshot| match s.elements.len() {
+                1 => Some(ms(4_000)),
+                _ => waits(s),
+            };
+            let seen = e.observe_page(waits).await.unwrap();
+            let names = |all: &[RawElement]| all.iter().map(|e| e.label.clone()).collect();
+            let want: Vec<String> = names(last);
+            let got: Vec<String> = seen.elements.iter().map(|e| e.label.clone()).collect();
+            assert_eq!(got, want, "{case}");
+            assert!(
+                took.contains(&began.elapsed()),
+                "{case}: {:?}",
+                began.elapsed()
+            );
         }
     }
 

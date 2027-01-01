@@ -46,6 +46,42 @@ fn a_reply_in_words_is_a_question_or_a_done() {
     }
 }
 
+/// Where one press only selects, two open. An entry of a list in a page that
+/// holds a link opens with one: told to double-click it, the local model tried
+/// the same thing until it was given up.
+#[test]
+fn a_double_click_is_no_way_out_for_a_link() {
+    let screen = |place: Role, inside: Role| {
+        let mut s = snapshot("json");
+        s.elements = vec![
+            element(place, "Docs"),
+            element(Role::Row, "Installing Python modules"),
+            element(inside, "Installing Python modules"),
+        ];
+        for (i, e) in s.elements.iter_mut().enumerate() {
+            e.token = ElementToken::new(7, u32::try_from(i).unwrap());
+            e.parent = i.checked_sub(1).map(|p| u32::try_from(p).unwrap());
+        }
+        s
+    };
+    let press = |i: u32| {
+        [Action::Press {
+            target: Target::token(ElementToken::new(7, i)),
+        }]
+    };
+    let twice = Some("Double-click “Installing Python modules”.".to_string());
+    for (place, inside, at, hint) in [
+        (Role::WebArea, Role::Link, 1, None),
+        (Role::WebArea, Role::StaticText, 1, twice.clone()),
+        (Role::Window, Role::Link, 1, twice.clone()),
+        (Role::Window, Role::StaticText, 1, twice),
+    ] {
+        let s = screen(place.clone(), inside.clone());
+        let got = way_out(&press(at), Some(&s));
+        assert_eq!(got, hint, "{place:?}, {inside:?}");
+    }
+}
+
 /// Without a check there is no number of one.
 #[test]
 fn what_is_not_seen_is_told_as_such() {

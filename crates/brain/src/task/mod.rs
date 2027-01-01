@@ -33,7 +33,9 @@ use std::time::{Duration, Instant};
 use deskmage_core::action::{Action, Batch, ExecMode, MAX_BATCH_LEN, MouseButton, Target};
 use deskmage_core::decide::{Choice, DecisionGate, Question, QuestionKind};
 use deskmage_core::firewall::normalize::label_key;
-use deskmage_core::firewall::{Sending, is_file_manager, is_terminal, names_terminal};
+use deskmage_core::firewall::{
+    Sending, is_file_manager, is_for_a_person, is_terminal, names_terminal,
+};
 use deskmage_core::keys::Key;
 use deskmage_core::playbook::{
     Args, Drift, Playbook, PlaybookStore, Recorder, Replay, ReplayOutcome, replay, slug_of,
@@ -53,7 +55,7 @@ use crate::advisor::{
     AdviceRequest, Advisor, Escalate, Escalation, EscalationPolicy, Signal, Stuck,
 };
 use crate::live::Attachment;
-use crate::planner::compact::OS;
+use crate::planner::compact::{OS, in_page, interactive, upward};
 use crate::planner::{
     Did, Part, PlanRequest, PlanTurn, Planner, Reply, StopReason, TaskView, Turn, TurnError, Usage,
     prompt, stream_plan,
@@ -67,6 +69,7 @@ pub(crate) mod been;
 pub(crate) mod days;
 pub(crate) mod empty;
 pub(crate) mod hours;
+mod page;
 #[cfg(test)]
 mod tests;
 
@@ -1092,7 +1095,16 @@ impl<'a> Task<'a> {
                         // A stop is seen to at the start of the next turn.
                         let _ = self.unless_stopped(self.engine.rest()).await;
                     }
-                    let seen = self.engine.observe().await.ok();
+                    // A form that is filled in by rules waits for its page itself.
+                    let left = now.as_deref().filter(|_| acted && !planner.fills_in());
+                    let left = left.and_then(|s| page::left_by(&ran.actions, s));
+                    let seen = match left {
+                        Some(left) => {
+                            let look = self.engine.observe_page(|s| left.waits(s));
+                            self.unless_stopped(look).await.ok().and_then(Result::ok)
+                        }
+                        None => self.engine.observe().await.ok(),
+                    };
                     seen.or_else(|| result.observation.clone())
                 }
             };
@@ -1175,6 +1187,14 @@ impl<'a> Task<'a> {
                     Signal::Progress
                 }
                 BatchStatus::Failed { step, error } | BatchStatus::Diverged { step, error } => {
+                    if let Some(check) =
+                        for_the_user(ran.actions.get(*step), error, after.as_deref())
+                    {
+                        tr.elapsed_ms = millis(turn_started.elapsed());
+                        tr.batch = Some(strip_batch(result));
+                        report.turns.push(tr);
+                        return TaskOutcome::NeedsUser { question: check };
+                    }
                     clean = false;
                     signal_target = ran
                         .actions
@@ -2101,6 +2121,32 @@ fn pressed(action: &Action) -> Option<&Target> {
     }
 }
 
+/// What to tell the user if a page wants to know whether a person is there: a
+/// step would have said so, or waited in vain for the page behind it.
+fn for_the_user(
+    step: Option<&Action>,
+    error: &StepError,
+    screen: Option<&Snapshot>,
+) -> Option<String> {
+    let in_the_way = |s: &Snapshot| {
+        let mut all = s.elements.iter().enumerate();
+        let check = all.find(|(i, e)| {
+            interactive(&e.role) && in_page(&s.elements, *i) && is_for_a_person(&e.role, &e.label)
+        });
+        check.map(|(_, e)| e.label.clone())
+    };
+    let asks = match error {
+        StepError::ForAPerson(asks) => asks.clone(),
+        _ if matches!(step, Some(Action::WaitFor { .. })) => in_the_way(screen?)?,
+        _ => return None,
+    };
+    Some(format!(
+        "The page wants to know whether a person is there. Please answer “{}” yourself, then \
+         ask me again.",
+        truncate(asks.trim(), 80)
+    ))
+}
+
 /// What to try after steps that twice changed nothing, where the reason is
 /// plain: among icons and in lists, one press only selects. (After the first
 /// time, the thing may well be open already.)
@@ -2116,6 +2162,9 @@ fn way_out(actions: &[Action], screen: Option<&Snapshot>) -> Option<String> {
         (None, Some(l)) => screen.elements.iter().find(|e| e.label == *l)?,
         _ => return None,
     };
+    if in_a_link(&screen.elements, pressed.token.index as usize) {
+        return None;
+    }
     let opens = match &pressed.role {
         Role::Row | Role::Cell | Role::Image => true,
         Role::Other(r) => matches!(r.as_str(), "icon" | "list_item" | "tree_item"),
@@ -2124,6 +2173,14 @@ fn way_out(actions: &[Action], screen: Option<&Snapshot>) -> Option<String> {
     let name: Vec<&str> = pressed.label.split_whitespace().take(8).collect();
     (opens && !name.is_empty())
         .then(|| format!("Double-click “{}”.", truncate(&name.join(" "), 80)))
+}
+
+/// Is it about a link in a page: is one in it, or around it? One press opens
+/// that.
+fn in_a_link(elements: &[Element], i: usize) -> bool {
+    let link = |k: usize| elements[k].role == Role::Link;
+    let mut inside = (i + 1..elements.len()).take_while(|&k| upward(elements, k).any(|a| a == i));
+    in_page(elements, i) && (inside.any(link) || upward(elements, i).any(link))
 }
 
 /// How to save, if the request says to, something was written, and no step

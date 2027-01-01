@@ -668,6 +668,52 @@ fn a_row_is_filled_in_by_the_one_field_in_it() {
     assert_eq!(press[0]["target"], row);
 }
 
+/// An entry of a list in a page is as wide as the page, with a link in it. A
+/// press in the middle of it hits nothing, or what happens to be there.
+#[test]
+fn a_press_on_an_entry_of_a_page_is_for_its_link() {
+    // What is in the entry, and which of that is pressed.
+    let entry = |place: &str, name: &str, inside: &[(&str, &str)]| {
+        let mut e = vec![element(0, place, "Books"), element(1, "row", name)];
+        let inside = inside.iter().enumerate();
+        e.extend(inside.map(|(i, (r, l))| element(2 + i, r, l)));
+        for (i, e) in e.iter_mut().enumerate().skip(1) {
+            e.parent = Some(u32::from(i > 1));
+        }
+        screen("Browser", e)
+    };
+    let page = "web_area";
+    for (place, name, inside, at) in [
+        (page, "Travel", &[("link", "Travel")][..], 2),
+        (
+            page,
+            "Travel 11",
+            &[("link", "Travel"), ("static_text", "11")],
+            2,
+        ),
+        (
+            page,
+            "Issues",
+            &[("static_text", "Issues"), ("link", "Issues (93)")],
+            3,
+        ),
+        (page, "More", &[("button", "More")], 2),
+        // Which one is meant, or is it about the row after all?
+        (page, "Travel", &[("link", "Travel"), ("button", "Fold")], 1),
+        (page, "Travel", &[("link", "Delete")], 1),
+        (page, "Travel", &[("check_box", "Travel")], 1),
+        (page, "Travel", &[("static_text", "Travel")], 1),
+        // An app opens its row.
+        ("window", "Travel", &[("link", "Travel")], 1),
+    ] {
+        let s = entry(place, name, inside);
+        let press = actions(&s, &format!("press 1 \"{name}\""));
+        let want = json!({"ref": format!("s7:{at}"), "label": s.elements[at].label});
+        assert_eq!(press[0]["target"], want, "{place}, {name}: {inside:?}");
+        assert_eq!(press[0]["op"], "press", "{place}, {name}: {inside:?}");
+    }
+}
+
 /// The model learned that one press opens Documents, as in a sidebar. Among the
 /// files that selects it, and what was meant for it went into the home folder.
 #[test]

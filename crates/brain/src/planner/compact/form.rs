@@ -12,7 +12,7 @@ use std::ops::Range;
 use deskmage_core::action::Action;
 use deskmage_core::firewall::endings::{may_end, undoes};
 use deskmage_core::firewall::normalize::label_key;
-use deskmage_core::firewall::sends;
+use deskmage_core::firewall::{is_for_a_person, sends};
 use deskmage_core::geometry::Rect;
 use deskmage_core::runner::are_a_date;
 use deskmage_core::snapshot::{Element, Role};
@@ -873,7 +873,9 @@ impl<'a> Reader<'a> {
         while i < end {
             let e = &self.elements[i];
             let after = self.inside(i).end;
-            if let Some(takes) = self.date(i) {
+            if is_for_a_person(&e.role, &e.label) {
+                i = after;
+            } else if let Some(takes) = self.date(i) {
                 let mut f = Field::new(i, &e.label, takes);
                 f.holds = self.date_is_set(i).then(|| "a date".into());
                 f.order = self.order(i);

@@ -108,6 +108,24 @@ All notable changes to `deskmage` are documented in this file.
   tries something else. At the end of a page, it also scrolled on and on. Now it is asked again,
   for another step.
 - **"Go on" between two pages of a form** no longer asks for your OK, as "Next" and "Continue" do not.
+- **A page is read once it is there.** After a press on a link, a browser shows the old page until
+  the new one begins. Deskmage looked at once, and the model took the old page for the new one:
+  asked how many books there are about travel, it pressed "Travel" and told the number of all books.
+  Now Deskmage looks again until something else is there: for up to four seconds after a link and
+  two after a button, and for longer while there is no page at all.
+- **Return in a search that makes suggestions.** Wikipedia and others put a new field where the
+  search was, as soon as something is written in it. Return then failed with "the screen changed".
+  Now it goes to the new field, if that has the same name and what was written.
+- **A press on an entry of a list in a page.** The entry can be as wide as the page with a short link
+  in it, and a press on its middle did nothing. Now the link is pressed, if it is the only one in
+  there. The model is no longer told to double-click it, either.
+- **Long pages.** Of a list in a page, the local model read each name up to three times: for the
+  entry, for its link and for the text in that. If a page is too long for it, it now reads each name
+  once, so that more of the page fits. What stands right below a word of your request is left out
+  last.
+- **"Verify you are human" is left to you.** A page that asks this, or "I'm not a robot", wants a
+  person. No model can press it any more, and nobody can approve that. Deskmage tells you what the
+  page wants to know, and stops there.
 
 ## [0.3.7] — 2026-12-31
 

@@ -1906,6 +1906,121 @@ const PASSWORD: Table = &[
     ("ar", &["كلمة المرور", "كلمة السر"]),
 ];
 
+/// What a page asks that wants no programs: reCAPTCHA, hCaptcha and
+/// Cloudflare, each in the language of the page.
+const A_PERSON: Table = &[
+    (
+        "en",
+        &[
+            "i'm not a robot",
+            "i am not a robot",
+            "i'm human",
+            "i am human",
+            "i'm a human",
+            "i am a human",
+            "you are human",
+            "you are a human",
+            "you're human",
+            "you are not a robot",
+            "you're not a robot",
+        ],
+    ),
+    (
+        "es",
+        &[
+            "no soy un robot",
+            "soy humano",
+            "eres humano",
+            "eres un ser humano",
+            "es un ser humano",
+        ],
+    ),
+    (
+        "fr",
+        &[
+            "je ne suis pas un robot",
+            "je suis humain",
+            "vous êtes humain",
+            "vous êtes un humain",
+            "vous êtes un être humain",
+        ],
+    ),
+    (
+        "de",
+        &[
+            "ich bin kein roboter",
+            "ich bin ein mensch",
+            "sie ein mensch sind",
+            "du ein mensch bist",
+        ],
+    ),
+    (
+        "pt",
+        &[
+            "não sou um robô",
+            "não sou um robot",
+            "sou humano",
+            "você é humano",
+            "é um ser humano",
+        ],
+    ),
+    (
+        "it",
+        &[
+            "non sono un robot",
+            "sono umano",
+            "sei umano",
+            "sei un essere umano",
+        ],
+    ),
+    (
+        "nl",
+        &[
+            "ik ben geen robot",
+            "ik ben een mens",
+            "u een mens bent",
+            "je een mens bent",
+        ],
+    ),
+    (
+        "sv",
+        &[
+            "jag är inte en robot",
+            "du är människa",
+            "du är en människa",
+        ],
+    ),
+    (
+        "pl",
+        &[
+            "nie jestem robotem",
+            "jestem człowiekiem",
+            "jesteś człowiekiem",
+        ],
+    ),
+    ("tr", &["robot değilim", "insan olduğunuzu"]),
+    (
+        "id",
+        &["saya bukan robot", "anda manusia", "anda adalah manusia"],
+    ),
+    ("ru", &["я не робот", "вы человек", "вы не робот"]),
+    ("uk", &["я не робот", "ви людина", "ви не робот"]),
+    ("ja", &["私はロボットではありません", "人間であることを"]),
+    (
+        "zh",
+        &[
+            "我不是机器人",
+            "我不是機器人",
+            "我是人类",
+            "我是人類",
+            "您是真人",
+        ],
+    ),
+    ("ko", &["로봇이 아닙니다", "사람인지 확인"]),
+    ("hi", &["मैं रोबोट नहीं हूं", "मैं रोबोट नहीं हूँ", "आप मानव हैं"]),
+    ("ar", &["أنا لست برنامج روبوت", "لست روبوتا", "أنك إنسان"]),
+];
+
 /// One category's phrases, normalized the way labels are.
 pub(super) struct Lexicon(Vec<String>);
 
@@ -1961,6 +2076,7 @@ pub(super) static PAST_A_WARNING_LABELS: LazyLock<Lexicon> =
 pub(super) static PASTE_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(PASTE));
 pub(super) static SEARCH_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(SEARCH));
 static PASSWORD_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(PASSWORD));
+pub(super) static A_PERSON_LABELS: LazyLock<Lexicon> = LazyLock::new(|| Lexicon::new(A_PERSON));
 
 /// Is this the name of a list of what was sent, deleted or bought, and nothing
 /// more than that? How many are in it may stand behind the name.

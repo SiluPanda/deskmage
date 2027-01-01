@@ -204,6 +204,59 @@ fn red_labels_by_category() {
     }
 }
 
+/// What keeps programs out, in the words of reCAPTCHA, hCaptcha and Cloudflare.
+/// Not what is written about that, nor the settings for it.
+#[test]
+fn a_check_for_humans_is_known_by_its_words() {
+    for label in [
+        "I'm not a robot",
+        "I’m not a robot",
+        "I am human",
+        "Verify you are human",
+        "Confirm that you are a human",
+        "Ich bin kein Roboter",
+        "Bestätigen Sie, dass Sie ein Mensch sind",
+        "Je ne suis pas un robot",
+        "Vérifiez que vous êtes humain",
+        "No soy un robot",
+        "Não sou um robô",
+        "Ben robot değilim",
+        "Я не робот",
+        "Подтвердите, что вы человек",
+        "私はロボットではありません",
+        "我不是机器人",
+        "로봇이 아닙니다.",
+        "मैं रोबोट नहीं हूं",
+    ] {
+        for role in [Role::CheckBox, Role::Button, Role::StaticText] {
+            assert!(is_for_a_person(&role, label), "{role:?} {label}");
+        }
+        for role in [Role::Link, Role::Row, Role::TextField] {
+            assert!(!is_for_a_person(&role, label), "{role:?} {label}");
+        }
+    }
+    for label in [
+        "I agree to the terms",
+        "Human resources",
+        "Robot vacuum",
+        "Enable reCAPTCHA",
+        "Verify",
+        "Verify your email",
+        "Are you a student?",
+    ] {
+        assert!(!is_for_a_person(&Role::CheckBox, label), "{label}");
+        assert!(!is_for_a_person(&Role::Button, label), "{label}");
+    }
+    for (label, is) in [
+        ("Captcha", true),
+        ("Enter the CAPTCHA code", true),
+        ("reCAPTCHA site key", false),
+        ("Name", false),
+    ] {
+        assert_eq!(is_for_a_person(&Role::TextField, label), is, "{label}");
+    }
+}
+
 /// What someone chose is gone after a reset, and an order that was called off may
 /// not come back. What empties a filter or closes a window is free.
 #[test]
