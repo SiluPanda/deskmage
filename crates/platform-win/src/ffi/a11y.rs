@@ -35,6 +35,7 @@ use deskmage_core::privacy::is_password_manager;
 use deskmage_core::runner::are_a_date;
 use deskmage_core::snapshot::{
     AppContext, ElementSource, MAX_VALUE, NativeHandle, RawElement, RawSnapshot, Role, VALUE_END,
+    shown_name,
 };
 use tokio::sync::oneshot;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, SetLastError, WIN32_ERROR, WPARAM};
@@ -876,8 +877,8 @@ impl Uia {
                         slides.then(|| number_of(&el)).flatten().or(told)
                     }
                 },
+                label: shown_name(&n.role, n.name),
                 role: n.role,
-                label: n.name,
                 frame: n.frame,
                 enabled: n.enabled,
                 focused: n.focused,
@@ -963,8 +964,8 @@ impl Uia {
         // (So are the parts of a date, which the engine knows by their names.)
         let number = n.in_a_page && n.control_type == control::SPINNER;
         Ok(LiveElement {
+            label: shown_name(&n.role, n.name),
             role: n.role,
-            label: n.name,
             value,
             frame: n.frame,
             placed: true,

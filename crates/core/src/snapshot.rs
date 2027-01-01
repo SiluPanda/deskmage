@@ -66,6 +66,39 @@ pub fn after_the_gap(v: &str) -> Option<&str> {
     is_shortened(v).then(|| &v[end..])
 }
 
+/// What a part of the screen is called, by the name that its app gives it. A
+/// tab goes by its page alone: Chrome and Edge add how much memory it takes
+/// ("- Memory usage - 39.5 MB", in the language of the browser). Nobody asks
+/// for a tab by that, and it is another number at every look, as if the screen
+/// had changed.
+pub fn shown_name(role: &Role, mut name: String) -> String {
+    if *role == Role::Tab
+        && let Some(page) = without_memory(&name).map(str::len)
+    {
+        name.truncate(page);
+    }
+    name
+}
+
+/// The name of a tab before "- Memory usage - 39.5 MB", if it ends like that.
+fn without_memory(name: &str) -> Option<&str> {
+    let dash = |c: char| matches!(c, '-' | '–' | '—');
+    let size = name.trim_end_matches(char::is_alphabetic);
+    let unit = &name[size.len()..];
+    let is_unit =
+        (2..=3).contains(&unit.chars().count()) && unit.ends_with(['B', 'b', 'o', 'Б', 'б']);
+    let size = size.trim_end();
+    let says = size.trim_end_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | ','));
+    let words = says.trim_end_matches(|c: char| c.is_whitespace() || c == ':' || dash(c));
+    if !is_unit || says.len() == size.len() || words.len() == says.len() {
+        return None;
+    }
+    let (page, what) = words.rsplit_once(dash)?;
+    let apart = page.ends_with(char::is_whitespace) && what.starts_with(char::is_whitespace);
+    let page = page.trim_end();
+    (apart && !page.is_empty() && !what.contains(|c: char| c.is_ascii_digit())).then_some(page)
+}
+
 /// Is this field for a text of several lines, or has it one? Windows calls
 /// both kinds of fields the same.
 pub fn holds_a_text(role: &Role, value: Option<&str>) -> bool {
@@ -2098,6 +2131,45 @@ mod tests {
                 .all(|e| e.value.is_none() && e.is_secure())
         );
         assert!(!snap.to_compact_text().contains("hunter2"));
+    }
+
+    #[test]
+    fn a_tab_goes_by_its_page_and_not_by_its_memory() {
+        let tab = |name: &str| shown_name(&Role::Tab, name.into());
+        for (told, page) in [
+            ("Booking - Memory usage - 26 MB", "Booking"),
+            (
+                "Inbox (3) - Mail - Memory usage - 39.5 MB",
+                "Inbox (3) - Mail",
+            ),
+            ("Inbox - High memory usage - 1.2 GB", "Inbox"),
+            (
+                "Posteingang – Arbeitsspeichernutzung: 1,2 GB",
+                "Posteingang",
+            ),
+            (
+                "Boîte de réception - Utilisation de la mémoire - 118\u{a0}Mo",
+                "Boîte de réception",
+            ),
+            ("Почта — Использование памяти: 96,1 МБ", "Почта"),
+        ] {
+            assert_eq!(tab(told), page);
+        }
+        // What is for sale has a size, too.
+        for page in [
+            "Booking",
+            "128 GB",
+            "Phone 16 - 128 GB",
+            "Shop - Phone 16 - 128 GB",
+            "Shop - Memory",
+            "Trip to Rome - Day 3",
+            "- Memory usage - 26 MB",
+            "",
+        ] {
+            assert_eq!(tab(page), page);
+        }
+        let text = "Booking - Memory usage - 26 MB";
+        assert_eq!(shown_name(&Role::StaticText, text.into()), text);
     }
 
     #[test]

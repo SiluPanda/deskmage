@@ -21,7 +21,7 @@ use deskmage_core::platform::{
     PlatformFuture, PlatformResult, SliderRange, StreamHandle, Taken, date_command,
 };
 use deskmage_core::snapshot::{
-    AppContext, ElementSource, NativeHandle, RawElement, RawSnapshot, Role,
+    AppContext, ElementSource, NativeHandle, RawElement, RawSnapshot, Role, shown_name,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -98,7 +98,7 @@ impl ElementJson {
             handle: NativeHandle(self.handle),
             identity: self.identity,
             role: self.role(),
-            label: self.label.clone(),
+            label: shown_name(&self.role(), self.label.clone()),
             value: if self.secure {
                 None
             } else {
@@ -116,13 +116,14 @@ impl ElementJson {
     fn live(self) -> PlatformResult<LiveElement> {
         let role = self.role();
         let frame = self.frame();
+        let label = shown_name(&role, self.label);
         let app = self
             .app
             .ok_or_else(|| PlatformError::Backend("live element without its app".into()))?
             .context();
         Ok(LiveElement {
             role,
-            label: self.label,
+            label,
             value: if self.secure { None } else { self.value },
             frame,
             placed: true,

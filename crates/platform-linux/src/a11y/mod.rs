@@ -56,7 +56,7 @@ use deskmage_core::platform::{
 use deskmage_core::runner::are_a_date;
 use deskmage_core::snapshot::{
     AppContext, ElementSource, MAX_VALUE, NativeHandle, RawElement, RawSnapshot, Role, VALUE_END,
-    is_shortened, shorten_value,
+    is_shortened, shorten_value, shown_name,
 };
 use deskmage_core::under::is_layer;
 use tokio::sync::OnceCell;
@@ -201,6 +201,11 @@ impl NodeInfo {
 
     pub fn secure(&self) -> bool {
         roles::is_secure(self.role)
+    }
+
+    /// What it is called on the screen.
+    fn label(&self) -> String {
+        shown_name(&roles::role_of(self.role, self.states), self.name.clone())
     }
 }
 
@@ -3324,7 +3329,7 @@ impl Inner {
                 handle: handles.insert(&w.obj, inside, w.off),
                 identity: w.obj.identity(),
                 role: roles::role_of(w.info.role, w.info.states),
-                label: w.info.name.clone(),
+                label: w.info.label(),
                 value: w.info.value.clone(),
                 frame: w.info.extents.unwrap_or_default(),
                 enabled: w.info.states.enabled(),
@@ -3890,7 +3895,7 @@ fn live_element(
     LiveElement {
         role: roles::role_of(info.role, info.states),
         secure: info.secure(),
-        label: info.name,
+        label: info.label(),
         value: info.value,
         frame: info.extents.unwrap_or_default(),
         placed,
