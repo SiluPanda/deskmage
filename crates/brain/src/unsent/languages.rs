@@ -49,7 +49,7 @@ struct Language {
     weak: &'static str,
     /// To fill in.
     fill: &'static str,
-    /// What says so with that, or if nothing is said of sending: "only".
+    /// What says so with that, if nothing is said of sending: "only".
     hints: &'static str,
     /// There is no space between words, or not in all places.
     unspaced: bool,
@@ -814,7 +814,9 @@ impl Language {
         let hint = || {
             let says_so = clauses.iter().any(|c| sends(c));
             let mut hints = clauses.iter().filter_map(|c| has(c, self.hints));
-            hints.next().filter(|_| !says_so)
+            // "Zeig mir nur das Wetter" has nothing to do with it.
+            let fills = clauses.iter().any(|c| has(c, self.fill).is_some());
+            hints.next().filter(|_| !says_so && fills)
         };
         let mut held = clauses.iter().filter_map(|c| holds(c));
         held.next().or_else(weak).or_else(hint)

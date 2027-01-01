@@ -36,7 +36,7 @@ const KINDS: &[(&str, &str)] = &[
         "submi* sumbi* subm* send sends sent sending sendng resend* post posts posted posting \
          publish* release* handed handing lodge* lodging file files filed filing email* mail \
          mailed mailing upload* transmit* deliver delivers delivering dispatch* fire forward \
-         forwards forwarding distribut*",
+         forwards forwarding distribut* tweet*",
     ),
     // What signs somebody up, books, buys, or ends a form.
     (
@@ -544,26 +544,38 @@ const WEAK: &[&str] = &[
     "give|hand ~ back",
 ];
 
-/// Those that count only if a request says nothing of sending: "just fill it
-/// in".
+/// Those that count only if a request says nothing of sending: "get it ready".
 const HINTS: &[&str] = &[
+    "draft|prepare|prep|ready|progress|preview|pencil|embargo",
+    "WHO do|does|will|want|wants ~ rest|later",
+    "prefill*|prepopulat*",
+    "pre fill|filled|filling|populate|populated",
+    "then|and stop",
+];
+
+/// The same, if the request has to do with what could be sent ([`FORMS`]): "just
+/// fill it in", but not "just show me the weather".
+const OF_FORMS: &[&str] = &[
     "only|just|merely|simply",
     "that is it|all|enough .",
     "nothing|no more|else|further",
-    "leave|keep ~ open|there|ready|up|as|filled|be|it",
-    "draft|prepare|prep|ready|progress",
-    "WHO do|does|will|want|wants ~ rest|later",
+    "leave|keep ~ open|there|up|as|filled|be|it",
     "from there",
     "show|give|return|hand ~ me|us",
-    "then|and stop",
     "then|and ping|tell|alert|notify|call|text|poke|nudge|message me|us",
     "minimize|minimise|hide it|this|that|the window|page|tab|form|browser|.",
-    "prefill*|prepopulat*",
-    "pre fill|filled|filling|populate|populated",
     "locally|offline",
     "stay on|at",
     "close the|that|this? tab|page|window|browser",
 ];
+
+/// What is filled in, answered or made ready, and could be sent then.
+const FORMS: &str = "form forms field fields fill* prefill* complet* populat* prepopulat* answer* \
+                     application* apply applying regist* enrol* signup sign rsvp* invit* survey* \
+                     questionnaire* poll* quiz* petition* claim* booking* book reservation* reserve \
+                     checkout cart basket order ticket* appointment* request* draft* reply replies \
+                     comment* review* submission* submi* assignment* homework timesheet* expense* \
+                     report* return* details";
 
 /// How one is told to send something, to sign up or to book: a clause begins
 /// with it, or with some of [`AHEAD`] before it. "Email" and "claim" are also
@@ -776,10 +788,13 @@ fn sign(request: &str) -> Option<&'static str> {
     leave_out(&mut words, &ASIDE);
     let is_ordered = tells(&words, &ORDER, AHEAD);
     let is_said = is_ordered || tells(&words, &OTHER, AHEAD);
+    let is_form = |w: &Word| FORMS.split(' ').any(|f| is(&w.text, f));
+    let is_of_a_form = words.iter().any(is_form);
     first
         .or_else(|| find(&words, &SIGN))
         .or_else(|| find(&words, &WEAKER).filter(|_| !is_ordered && !is_foreign))
         .or_else(|| find(&words, &HINT).filter(|_| !is_said && !is_foreign))
+        .or_else(|| find(&words, &OF_A_FORM).filter(|_| !is_said && !is_foreign && is_of_a_form))
         .or_else(|| languages::sign(&words, &spoken))
 }
 
@@ -789,6 +804,7 @@ static ASIDE: Patterns = LazyLock::new(|| read(ASIDES));
 static SIGN: Patterns = LazyLock::new(|| read(SIGNS));
 static WEAKER: Patterns = LazyLock::new(|| read(WEAK));
 static HINT: Patterns = LazyLock::new(|| read(HINTS));
+static OF_A_FORM: Patterns = LazyLock::new(|| read(OF_FORMS));
 static ORDER: Patterns = LazyLock::new(|| read(ORDERS));
 static LAST_ORDER: Patterns = LazyLock::new(|| read(LAST));
 static OTHER: Patterns = LazyLock::new(|| read(OTHERS));

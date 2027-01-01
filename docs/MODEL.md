@@ -248,8 +248,8 @@ that one was. We have not timed it on a Mac of our own. Nobody has tried forms i
   you up or to book.
 - That goes by words as well. A language model that did not know the rule wrote 131 requests in 18 languages that must
   not send anything, most of them in roundabout words. At the first try, 1 of them would have got past it, and we fixed
-  that. Other buttons that may send something, such as "Apply" or "Share", ask only if Deskmage hears the "do not". It did
-  in 74 of the 131. And it asks too often: of 112 requests that did order to send, post or book something, in just as
+  that. Other buttons that may send something, such as "Apply" or "Share", ask only if Deskmage hears the "do not". It does
+  in 66 of the 131. And it asks too often: of 112 requests that did order to send, post or book something, in just as
   unusual words, it understood 51. Most of the others were messages and posts, which ask in any case.
 - Where the button to save a form is always in view, as in a bar at the bottom, it may press it before it has seen
   the whole form. In a list of choices that is longer than the window, it now and then ticks a wrong one.

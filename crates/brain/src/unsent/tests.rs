@@ -46,6 +46,34 @@ fn holding_back_is_heard() {
     }
 }
 
+/// "Only" and "show me" hold something back where there is something to send,
+/// and are everyday words elsewhere.
+#[test]
+fn everyday_words_hold_nothing_back() {
+    for request in [
+        "show me the weather in Paris",
+        "show only the red shoes",
+        "find the opening hours and give me the phone number",
+        "just open YouTube",
+        "play some music and keep it open",
+        "Zeig mir nur das Wetter in Bonn",
+        "Muéstrame solo los zapatos rojos",
+        "Montre-moi seulement les trains du matin",
+    ] {
+        assert_eq!(sending(request), Sending::NotTold, "{request}");
+    }
+    for request in [
+        "just fill in the form",
+        "show me the survey with all answers in it",
+        "tick all the boxes of the form and leave it there",
+        "get the letter ready",
+        "Füll nur das Formular aus",
+        "Solo rellena el formulario",
+    ] {
+        assert_eq!(sending(request), Sending::ToldNotTo, "{request}");
+    }
+}
+
 /// These sound like it, or have a "not" about something else.
 #[test]
 fn an_order_is_not_held_back() {
