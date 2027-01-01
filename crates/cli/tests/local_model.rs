@@ -122,6 +122,7 @@ fn installed(store: &ModelStore) -> CatalogModel {
             sha256: Box::leak(hash_file(&path).unwrap().into_boxed_str()),
             role,
             release,
+            earlier: &[],
         }
     };
     let added = Release {

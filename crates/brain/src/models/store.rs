@@ -114,6 +114,16 @@ pub enum FileState {
     /// The right size (its content is checked by [`ModelStore::ready`]
     /// and [`ModelStore::verify`]).
     Present,
+    /// What an earlier deskmage got, as far as its size tells. It works, and
+    /// there is a newer one.
+    Earlier,
+}
+
+impl FileState {
+    /// There is something to go on with.
+    fn is_here(self) -> bool {
+        matches!(self, FileState::Present | FileState::Earlier)
+    }
 }
 
 /// How far a download is.
@@ -138,6 +148,13 @@ struct Seen {
     size: u64,
     modified_ns: u64,
     sha256: String,
+}
+
+impl Seen {
+    /// Whether a file that is like this `now` is still the one that was read.
+    fn unchanged(&self, now: &Seen) -> bool {
+        self.size == now.size && self.modified_ns == now.modified_ns
+    }
 }
 
 pub struct ModelStore {
@@ -235,18 +252,42 @@ impl ModelStore {
     }
 
     pub fn state(&self, m: &CatalogModel, f: &CatalogFile) -> FileState {
-        match std::fs::metadata(self.path(m, f)) {
-            Ok(md) if md.is_file() && md.len() == f.size => FileState::Present,
-            Ok(md) if md.is_file() => FileState::WrongSize(md.len()),
-            _ => FileState::Missing,
+        let size = match std::fs::metadata(self.path(m, f)) {
+            Ok(md) if md.is_file() => md.len(),
+            _ => return FileState::Missing,
+        };
+        let was = f.earlier.iter().any(|e| e.size == size);
+        match (size == f.size, was) {
+            (true, false) => FileState::Present,
+            (false, true) => FileState::Earlier,
+            (false, false) => FileState::WrongSize(size),
+            // What was found when it was last read tells the two apart.
+            (true, true) => match self.last_read(m, f) {
+                Some(sha256) if f.was(&sha256) => FileState::Earlier,
+                _ => FileState::Present,
+            },
         }
     }
 
-    /// Every file is here, the right size (not read).
+    /// The hash of a file that has not changed since it was last read.
+    fn last_read(&self, m: &CatalogModel, f: &CatalogFile) -> Option<String> {
+        let seen = self.read_seen(m).remove(f.name())?;
+        let now = describe(&self.path(m, f)).ok()?;
+        seen.unchanged(&now).then_some(seen.sha256)
+    }
+
+    /// Every file is here, the right size (not read). Some may be what an
+    /// earlier deskmage got.
     pub fn installed(&self, m: &CatalogModel) -> bool {
-        m.files
-            .iter()
-            .all(|f| self.state(m, f) == FileState::Present)
+        m.files.iter().all(|f| self.state(m, f).is_here())
+    }
+
+    /// The files of a model that is here of which there are newer ones, and
+    /// how much these are.
+    pub fn newer(&self, m: &CatalogModel) -> Option<u64> {
+        let earlier = |f: &&CatalogFile| self.state(m, f) == FileState::Earlier;
+        let size: u64 = m.files.iter().filter(earlier).map(|f| f.size).sum();
+        (size > 0 && self.installed(m)).then_some(size)
     }
 
     /// The model's files, each matching its pinned hash: for starting a
@@ -259,7 +300,7 @@ impl ModelStore {
         let mut paths = Vec::new();
         for f in m.files {
             match self.state(m, f) {
-                FileState::Present => {}
+                FileState::Present | FileState::Earlier => {}
                 FileState::Missing => {
                     return Err(StoreError::NotInstalled {
                         id: m.id.into(),
@@ -284,9 +325,9 @@ impl ModelStore {
         Ok(paths)
     }
 
-    /// Whether a present file matches its pinned hash, read only if it
-    /// changed since it last did. True if it was read (and `seen`
-    /// updated).
+    /// Whether a present file matches its pinned hash, or that of an earlier
+    /// version, read only if it changed since it last did. True if it was
+    /// read (and `seen` updated).
     fn check(
         &self,
         m: &CatalogModel,
@@ -295,14 +336,12 @@ impl ModelStore {
     ) -> Result<bool, StoreError> {
         let path = self.path(m, f);
         let now = describe(&path)?;
-        let unchanged = seen.get(f.name()).is_some_and(|s| {
-            s.size == now.size && s.modified_ns == now.modified_ns && s.sha256 == f.sha256
-        });
-        if unchanged {
+        let known = |s: &Seen| s.unchanged(&now) && f.is_or_was(&s.sha256);
+        if seen.get(f.name()).is_some_and(known) {
             return Ok(false);
         }
         let sha256 = hash_file(&path)?;
-        if sha256 != f.sha256 {
+        if !f.is_or_was(&sha256) {
             seen.remove(f.name());
             return Err(mismatch(f, now.size, sha256));
         }
@@ -318,11 +357,11 @@ impl ModelStore {
             .iter()
             .map(|f| {
                 let r = match self.state(m, f) {
-                    FileState::Present => {
+                    FileState::Present | FileState::Earlier => {
                         let path = self.path(m, f);
                         describe(&path).and_then(|now| {
                             let sha256 = hash_file(&path)?;
-                            if sha256 != f.sha256 {
+                            if !f.is_or_was(&sha256) {
                                 return Err(mismatch(f, now.size, sha256));
                             }
                             seen.insert(f.name().to_string(), Seen { sha256, ..now });
@@ -356,10 +395,11 @@ impl ModelStore {
         fs4::available_space(at).map_err(|e| StoreError::Io(format!("{}: {e}", at.display())))
     }
 
-    /// Download the files that are not here (or not right), each checked
-    /// against its pinned size and hash as it streams in. Nothing is kept
-    /// that does not match, and nothing is downloaded without the disk
-    /// space for it plus the headroom.
+    /// Download the files that are not here (or not right, or not the newest),
+    /// each checked against its pinned size and hash as it streams in. Nothing
+    /// is kept that does not match, and nothing is downloaded without the disk
+    /// space for it plus the headroom. An earlier version of a file stays until
+    /// all of the new one is here.
     pub async fn pull(
         &self,
         m: &CatalogModel,
@@ -376,7 +416,8 @@ impl ModelStore {
                 && match self.check(m, f, &mut seen) {
                     Ok(read) => {
                         changed |= read;
-                        true
+                        // Two versions can be of one size.
+                        seen.get(f.name()).is_some_and(|s| s.sha256 == f.sha256)
                     }
                     Err(_) => false,
                 };

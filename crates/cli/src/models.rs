@@ -151,8 +151,9 @@ fn entry(store: &ModelStore, m: &CatalogModel, first: bool) -> String {
     } else {
         "not installed"
     };
+    let newer = newer(store, m).map(|n| format!("    {n}\n"));
     format!(
-        "{}{:<15} {:<18} {:>9}  {}\n    {}\n    runs on {}; {} from {}\n",
+        "{}{:<15} {:<18} {:>9}  {}\n    {}\n    runs on {}; {} from {}\n{}",
         if first { "* " } else { "  " },
         m.id,
         m.params,
@@ -162,7 +163,23 @@ fn entry(store: &ModelStore, m: &CatalogModel, first: bool) -> String {
         m.runtime.describe(),
         m.license,
         m.page(),
+        newer.unwrap_or_default(),
     )
+}
+
+/// How to get what is newer than what an earlier deskmage got of `m`.
+fn newer(store: &ModelStore, m: &CatalogModel) -> Option<String> {
+    let size = bytes(store.newer(m)?);
+    Some(format!(
+        "there is a newer version of {0}: `deskmage models pull {0}` gets it ({size})",
+        m.id
+    ))
+}
+
+/// [`newer`], for the planning model that is used when none is named.
+pub fn newer_planner() -> Option<String> {
+    let store = store().ok()?;
+    newer(&store, installed_planner(&store)?)
 }
 
 /// Download `id` (or the first planning model), and llama-server if there
@@ -175,13 +192,15 @@ pub fn pull(store: &ModelStore, id: Option<&str>, yes: bool) -> Result<String, S
             .next()
             .ok_or("deskmage knows no planning model")?,
     };
+    // (Once they are read, it is clear which versions they are.)
+    let ready = store.installed(m) && store.ready(m).is_ok();
     let wanted: Vec<&CatalogFile> = m
         .files
         .iter()
         .filter(|f| store.state(m, f) != FileState::Present)
         .collect();
     let missing: u64 = wanted.iter().map(|f| f.size).sum();
-    let here = missing == 0 && store.ready(m).is_ok();
+    let here = missing == 0 && ready;
     let build = build_to_get(store).filter(|_| m.runtime == Runtime::LlamaServer);
     if here && build.is_none() {
         return Ok(format!("{} is already installed and verified\n", m.id));
@@ -507,6 +526,9 @@ fn llama_server(
 pub struct Installed {
     /// The one that carries out requests in words.
     pub planning: Option<&'static str>,
+    /// How to get what is newer than that, if anything is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub newer: Option<String>,
     /// The ones that find a control by its description (`--grounder`).
     pub grounding: Vec<&'static str>,
     pub llama_server: Option<PathBuf>,
@@ -518,8 +540,10 @@ pub struct Installed {
 /// What of the catalog is in `store`.
 pub fn installed(store: &ModelStore) -> Installed {
     let llama_server = find_llama_server(store);
+    let planning = installed_planner(store);
     Installed {
-        planning: installed_planner(store).map(|m| m.id),
+        planning: planning.map(|m| m.id),
+        newer: planning.and_then(|m| newer(store, m)),
         grounding: catalog::for_job(Job::Point)
             .filter(|m| store.installed(m))
             .map(|m| m.id)
@@ -754,6 +778,7 @@ mod tests {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
+    use deskmage_brain::models::catalog::Earlier;
     use deskmage_brain::models::store::hash_file;
     use deskmage_brain::planner::mock::MockHttp;
 
@@ -783,6 +808,7 @@ mod tests {
                 sha256: hash(data),
                 role: FileRole::Model,
                 release: None,
+                earlier: &[],
             })
             .collect();
         PlanningModel {
@@ -804,6 +830,44 @@ mod tests {
             // One that the user chose: none is downloaded.
             llama_server: Some("llama-server".into()),
         }
+    }
+
+    /// Who has the add-on of an earlier deskmage goes on with it, and hears of
+    /// the new one. The command bar counts only that as still to come.
+    #[tokio::test]
+    async fn an_earlier_version_is_used_and_the_new_one_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockHttp::start().await;
+        let files: [(&str, &[u8]); 2] = [("model.gguf", b"weights"), ("added.gguf", b"new one")];
+        let mut m = planning_model(dir.path(), &server, &files);
+        let old = dir.path().join("old");
+        std::fs::write(&old, b"old").unwrap();
+        let mut files = m.model.files.to_vec();
+        files[1].earlier = leak([Earlier {
+            size: 3,
+            sha256: leak(hash_file(&old).unwrap()).as_str(),
+        }]);
+        m.model = leak(CatalogModel {
+            files: leak(files),
+            ..*m.model
+        });
+        let folder = m.store.model_dir(m.model);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("model.gguf"), b"weights").unwrap();
+        std::fs::write(folder.join("added.gguf"), b"old").unwrap();
+
+        assert!(m.store.ready(m.model).is_ok());
+        assert_eq!(m.left().as_deref(), Some("1 KB"));
+        let told = "there is a newer version of test-model: `deskmage models pull test-model` gets \
+                    it (1 KB)";
+        assert_eq!(newer(&m.store, m.model).as_deref(), Some(told));
+        let listed = entry(&m.store, m.model, true);
+        assert!(listed.contains("  installed\n"), "{listed}");
+        assert!(listed.ends_with(&format!("\n    {told}\n")), "{listed}");
+
+        std::fs::write(folder.join("added.gguf"), b"new one").unwrap();
+        assert_eq!((newer(&m.store, m.model), m.left()), (None, None));
+        assert!(!entry(&m.store, m.model, true).contains("newer"));
     }
 
     #[test]

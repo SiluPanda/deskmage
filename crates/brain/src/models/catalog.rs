@@ -66,6 +66,14 @@ impl Release {
     }
 }
 
+/// What a file was in an earlier deskmage.
+#[derive(Clone, Copy, Debug)]
+pub struct Earlier {
+    pub size: u64,
+    /// Lowercase hex.
+    pub sha256: &'static str,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct CatalogFile {
     /// The path in the repository, or the name in the release.
@@ -76,12 +84,25 @@ pub struct CatalogFile {
     pub role: FileRole,
     /// The release it is in, if it is not in the model's repository.
     pub release: Option<Release>,
+    /// What it was before, under the same name. A computer that has one of
+    /// these goes on with it until the user gets the new one.
+    pub earlier: &'static [Earlier],
 }
 
 impl CatalogFile {
     /// The file's name on disk (the last part of its path).
     pub fn name(&self) -> &'static str {
         self.path.rsplit('/').next().unwrap_or(self.path)
+    }
+
+    /// Whether a file with this hash is it, or was it once.
+    pub fn is_or_was(&self, sha256: &str) -> bool {
+        self.sha256 == sha256 || self.was(sha256)
+    }
+
+    /// Whether a file with this hash was it once.
+    pub fn was(&self, sha256: &str) -> bool {
+        self.earlier.iter().any(|e| e.sha256 == sha256)
     }
 }
 
@@ -136,6 +157,7 @@ pub const CATALOG: &[CatalogModel] = &[
                 sha256: "fa401b55b07ee70a54c6dae3903c783a6e65064312529ea57175cb5f8dec6634",
                 role: FileRole::Model,
                 release: None,
+                earlier: &[],
             },
             CatalogFile {
                 path: "deskmage-e2b.gguf",
@@ -146,6 +168,7 @@ pub const CATALOG: &[CatalogModel] = &[
                     repo: "SiluPanda/deskmage",
                     tag: "deskmage-e2b-1",
                 }),
+                earlier: &[],
             },
         ],
         summary: "Google's Gemma 4 E2B with our own training for desktop work. The default.",
@@ -166,6 +189,7 @@ pub const CATALOG: &[CatalogModel] = &[
                 sha256: "bb1a5330b13f2731e3e4629ba6aa53fabe8d14d3cb6edc0911a19157d74b7254",
                 role: FileRole::Model,
                 release: None,
+                earlier: &[],
             },
             CatalogFile {
                 path: "mmproj-Deixis-0.8B-F16.gguf",
@@ -173,6 +197,7 @@ pub const CATALOG: &[CatalogModel] = &[
                 sha256: "9c95c816c443a52ad14aa3891b9783e3c96c69c585e1dbb3a8ece5aba03de614",
                 role: FileRole::Projector,
                 release: None,
+                earlier: &[],
             },
         ],
         summary: "Points at a described control, and says when it is not on the screen \
@@ -194,6 +219,7 @@ pub const CATALOG: &[CatalogModel] = &[
                 sha256: "b591d94d48d425170057668d35531db1f5556384f41b172009656b58b110df15",
                 role: FileRole::Model,
                 release: None,
+                earlier: &[],
             },
             CatalogFile {
                 path: "Holo-3.1-0.8B.mmproj-f16.gguf",
@@ -201,6 +227,7 @@ pub const CATALOG: &[CatalogModel] = &[
                 sha256: "e1df4bc8a7b5f560c22ecdd1d0f3ba78ade62fb37c965b4020b805df1a5231c7",
                 role: FileRole::Projector,
                 release: None,
+                earlier: &[],
             },
         ],
         summary: "H Company's Holo-3.1: always points (it cannot say a target is missing).",
@@ -221,6 +248,7 @@ pub const CATALOG: &[CatalogModel] = &[
                 sha256: "71e0277105cc83bdd83621f646b9e41cd12e158161f654d975e4f5116f163307",
                 role: FileRole::Model,
                 release: None,
+                earlier: &[],
             },
             CatalogFile {
                 path: "mmproj-Deixis-4B-F16.gguf",
@@ -228,6 +256,7 @@ pub const CATALOG: &[CatalogModel] = &[
                 sha256: "28e115f46aed05352b62a33c6cf65b5e2b0989bbebbcf9188ede05cba11ab448",
                 role: FileRole::Projector,
                 release: None,
+                earlier: &[],
             },
         ],
         summary: "The larger Deixis: more accurate, about 3.4 GB and slower.",
@@ -247,6 +276,7 @@ pub const CATALOG: &[CatalogModel] = &[
             sha256: "665c29a726089d355da38ab0ff108a013a4e16518744c1169cf6b9bd2c248912",
             role: FileRole::Model,
             release: None,
+            earlier: &[],
         }],
         summary: "A cursor-action model: answers with pointer moves, not points. Listed for \
                   its verified weights; deskmage cannot use it as the grounder yet.",

@@ -380,7 +380,10 @@ pub fn render(r: &Report) -> String {
     ));
     let local = &r.local_models;
     let planning = match local.planning {
-        Some(id) => id.to_string(),
+        Some(id) => match &local.newer {
+            Some(newer) => format!("{id}\n            {newer}"),
+            None => id.to_string(),
+        },
         None => format!(
             "none{}",
             models::get_planner()
@@ -474,6 +477,7 @@ mod tests {
         }];
         let local = Installed {
             planning: Some("tiny"),
+            newer: Some("there is a newer version".into()),
             grounding: Vec::new(),
             llama_server: Some("/opt/llama-server".into()),
             needed_first: Some("it needs the C++ runtime"),
@@ -496,7 +500,8 @@ mod tests {
         let json = serde_json::to_value(&r).unwrap();
         assert!(json["permissions"].is_array() && json["notes"].is_array());
         assert!(text.contains("gemini    GEMINI_API_KEY"), "{text}");
-        assert!(text.contains("planning  tiny\n"), "{text}");
+        let planning = "planning  tiny\n            there is a newer version\n  grounding";
+        assert!(text.contains(planning), "{text}");
         let run_by = "run by    /opt/llama-server\n            MISSING: it needs the C++ runtime\n";
         assert!(text.contains(run_by), "{text}");
         assert_eq!(json["local_models"]["planning"], "tiny");

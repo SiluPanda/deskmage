@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
 
-use super::catalog::{self, CatalogFile, CatalogModel, FileRole, Job, Release, Runtime};
+use super::catalog::{self, CatalogFile, CatalogModel, Earlier, FileRole, Job, Release, Runtime};
 use super::runtime::{self, Build};
 use super::store::{FileState, ModelStore, StoreError};
 use crate::grounder::PromptStyle;
@@ -27,6 +27,10 @@ fn every_catalog_model_is_pinned_to_a_commit_a_size_and_a_hash() {
         for f in m.files {
             assert!(hex(f.sha256, 64), "{}", f.path);
             assert!(f.size > 10_000_000, "{}", f.path);
+            for e in f.earlier {
+                assert!(hex(e.sha256, 64) && e.size > 10_000_000, "{}", f.path);
+                assert_ne!(e.sha256, f.sha256, "{}", f.path);
+            }
             // What was added to a model is published where that was done.
             assert_eq!(f.release.is_some(), f.role == FileRole::Adapter);
         }
@@ -84,6 +88,7 @@ fn test_model(files: &[(&str, &[u8])]) -> CatalogModel {
             sha256: sha(data),
             role: FileRole::Model,
             release: None,
+            earlier: &[],
         })
         .collect();
     CatalogModel {
@@ -582,6 +587,58 @@ async fn a_file_changed_on_disk_is_read_again_and_refused() {
     assert_eq!(pull.await.unwrap().unwrap().downloaded, ["model.gguf"]);
     assert!(store.ready(&m).is_ok());
     assert!(store.verify(&m).iter().all(|(_, r)| r.is_ok()));
+}
+
+/// Who has the file of an earlier deskmage goes on with it, and gets the new
+/// one when they ask for it: whether it is as large as the old one or not.
+#[tokio::test]
+async fn what_an_earlier_version_got_works_until_the_new_one_is_here() {
+    for new in [&b"the new add-on"[..], b"another"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (weights, old) = (b"weights".to_vec(), b"the old".to_vec());
+        let mut m = test_model(&[("model.gguf", &weights), ("added.gguf", new)]);
+        let mut files = m.files.to_vec();
+        files[1].earlier = Box::leak(Box::new([Earlier {
+            size: old.len() as u64,
+            sha256: sha(&old),
+        }]));
+        m.files = Box::leak(files.into_boxed_slice());
+        let mut server = MockHttp::start().await;
+        let store = ModelStore::with_source(dir.path(), &server.url(""));
+        let store = Arc::new(store.unwrap().with_headroom(0));
+        std::fs::create_dir_all(store.model_dir(&m)).unwrap();
+        let (base, added) = (store.path(&m, &m.files[0]), store.path(&m, &m.files[1]));
+        std::fs::write(&base, &weights).unwrap();
+        std::fs::write(&added, &old).unwrap();
+
+        assert!(store.installed(&m) && !store.partly(&m));
+        assert_eq!(store.ready(&m).unwrap(), [base, added.clone()]);
+        let size = new.len() as u64;
+        assert_eq!(store.state(&m, &m.files[1]), FileState::Earlier);
+        assert_eq!((store.newer(&m), store.left(&m)), (Some(size), size));
+        assert!(store.verify(&m).iter().all(|(_, r)| r.is_ok()));
+
+        // The download breaks: the old one is still there.
+        let head = format!("200 OK\r\ncontent-length: {size}");
+        let none = "503 Service Unavailable\r\ncontent-length: 0".to_string();
+        let answers = [(head.clone(), &new[..3]), (none, &b""[..])];
+        let (r, _) = pull_with(&store, m, &mut server, &answers).await;
+        assert!(r.is_err());
+        assert_eq!(std::fs::read(&added).unwrap(), old);
+        assert!(store.ready(&m).is_ok() && store.newer(&m).is_some());
+
+        // Only the new one comes, and is there then.
+        let (r, _) = pull_with(&store, m, &mut server, &[(head, new)]).await;
+        assert_eq!(r.unwrap(), ["added.gguf"]);
+        assert_eq!(std::fs::read(&added).unwrap(), new);
+        assert!(store.ready(&m).is_ok());
+        assert_eq!((store.newer(&m), store.left(&m)), (None, 0));
+        assert_eq!(store.state(&m, &m.files[1]), FileState::Present);
+
+        // Something else of the old size is neither.
+        std::fs::write(&added, b"strange").unwrap();
+        assert!(store.ready(&m).is_err());
+    }
 }
 
 #[cfg(unix)]

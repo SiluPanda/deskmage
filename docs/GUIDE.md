@@ -291,6 +291,9 @@ deskmage daemon --grounder deixis-0.8b
   file is checked against the size and SHA-256 pinned in the catalog, and nothing is kept
   that does not match. A download that breaks goes on where it stopped. Files go to
   `~/Library/Application Support/Deskmage/models` (`$DESKMAGE_MODELS` overrides it).
+- **A newer version is a download of its own.** When an update of deskmage comes with a newer
+  version of our model, the one you have goes on working. `deskmage task`, `models` and `doctor`
+  tell you about the new one, and `deskmage models pull` gets only the file that has changed.
 - **From a mirror, if you need one.** Where Hugging Face is blocked, name a mirror of it in
   `HF_ENDPOINT`, as for Hugging Face's own tools:
   `HF_ENDPOINT=https://hf-mirror.com deskmage models pull`. Its files are checked the same way.

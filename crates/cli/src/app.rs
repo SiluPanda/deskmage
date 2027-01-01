@@ -1637,6 +1637,9 @@ fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
         Ok(p) => (Some(p), None),
         Err(why) => (None, Some(why)),
     };
+    let named = t.planner.planner.as_deref();
+    let ours = named.is_none_or(|api| api.eq_ignore_ascii_case("local"))
+        && t.planner.planner_model.is_none();
     // The built-in rules need neither.
     let known = deskmage_brain::instant::anywhere(&t.request).is_some();
     if let (Some(why), None, false) = (&no_planner, &store, known) {
@@ -1761,6 +1764,12 @@ fn task_cmd(t: TaskArgs) -> Result<ExitCode, String> {
     } else {
         native_session(&t.native, parts, work)?
     };
+    if let Some(newer) = (ours && std::io::stderr().is_terminal())
+        .then(crate::models::newer_planner)
+        .flatten()
+    {
+        eprintln!("deskmage: {newer}");
+    }
     if person {
         return Ok(ExitCode::from(task::exit_code(&report)));
     }

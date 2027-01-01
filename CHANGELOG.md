@@ -4,6 +4,13 @@ All notable changes to `deskmage` are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **A newer local model is a small download.** When an update of Deskmage comes with a newer add-on
+  for the local model, the one you have goes on working. `deskmage task`, `models` and `doctor` tell
+  you about the new one, and `deskmage models pull` gets only that. Before, such an update would have
+  left you without a local model until you had downloaded it.
+
 ### Fixed
 
 - **A form is no longer sent before it is filled in.** Asked to "apply for the job as …", the
