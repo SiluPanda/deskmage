@@ -153,6 +153,8 @@ fn why(e: &StepError) -> String {
         | StepError::ChangedDuringConfirmation
         | StepError::Platform(PlatformError::ElementGone) => "the screen changed".into(),
         StepError::Disabled => "it is disabled".into(),
+        // What sets all of it is for who plans the next step.
+        StepError::OnlyAPart { takes, .. } => (*takes).into(),
         StepError::Timeout { .. } => "it took too long".into(),
         // The backends say which app it is.
         StepError::Platform(PlatformError::Timeout(who)) if who.ends_with(" does not answer") => {
@@ -589,6 +591,22 @@ mod tests {
             error: "the planner timed out".into(),
         };
         assert_eq!(ending(&r, None), "the planner timed out");
+    }
+
+    /// How to set all of a time is for the model.
+    #[test]
+    fn a_part_of_a_time_says_only_what_it_takes() {
+        let error = StepError::OnlyAPart {
+            takes: "this takes AM or PM",
+            whole: "Time".into(),
+            example: "14:30",
+        };
+        let failed = StepOutcome::Failed { error };
+        let said = told(Style::plain(), |t| {
+            t.event(&step("set_value", "Filling in “AM/PM Time”", failed))
+                .unwrap();
+        });
+        assert_eq!(said, "  ✗ Filling in “AM/PM Time”: this takes AM or PM\n");
     }
 
     #[test]

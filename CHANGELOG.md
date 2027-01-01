@@ -14,6 +14,11 @@ All notable changes to `deskmage` are documented in this file.
 - **A number field gets only the number.** "6 years" left the field empty in Chrome on Windows,
   and the step counted as done. On a Mac it failed, and on Linux the field had "6e". Now 6 goes in.
   If such a field shows no number afterwards, the step fails and says so.
+- **The model is told how to set a whole time.** To enter 19:30, it wrote "7" in the field for AM
+  and PM. It was told only that this takes AM or PM, and tried the same again until it gave up.
+  Now it also hears that the time can be set in one go. The same goes for the parts of a date.
+- **Full hours.** In Chrome on Windows and Linux, setting an empty time to 19:00 left the minutes
+  empty, and the step counted as done.
 
 ## [0.3.7] — 2026-12-31
 

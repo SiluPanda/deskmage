@@ -30,6 +30,7 @@
 //! The training scripts of Deskmage's own small model write the same text;
 //! `tests/data/compact.json` holds examples both sides are tested against.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -613,10 +614,19 @@ fn step_line(a: &Action) -> Option<String> {
 /// Why a step failed, in the few words the model knows. What a field takes
 /// is worth more words: told only that "7:30" did not work in the box for the
 /// hours, it tried again; told that it takes a number, it wrote "7" there.
-fn reason<'a>(a: &Action, e: &'a StepError) -> &'a str {
-    match e {
+fn reason<'a>(a: &Action, e: &'a StepError) -> Cow<'a, str> {
+    let why = match e {
         StepError::Platform(PlatformError::NotTaken(takes)) => takes,
         StepError::StillEmpty(fields) => fields,
+        // Written as that step is.
+        StepError::OnlyAPart {
+            takes,
+            whole,
+            example,
+        } => {
+            let all = format!("set {} = {}", quote(&short(whole)), quote(example));
+            return format!("{takes}; {all} sets all of it").into();
+        }
         // Those that it has are on the screen while it is open.
         StepError::Platform(PlatformError::NoSuchChoice { .. }) => "the list has no such entry",
         StepError::NoSuchApp { .. } => "no app has that name",
@@ -639,7 +649,8 @@ fn reason<'a>(a: &Action, e: &'a StepError) -> &'a str {
             PlatformError::Timeout(_) | PlatformError::Starting(_) | PlatformError::Behind,
         ) => "it timed out",
         _ => "it did not work",
-    }
+    };
+    why.into()
 }
 
 /// An address as the model wrote it (no scheme), or a web search for

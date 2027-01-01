@@ -580,21 +580,22 @@ fn may_be_a_date(value: &str) -> bool {
     value.len() <= 40 && many >= 2 && numbers.all(|long| matches!(long, 1 | 2 | 4))
 }
 
-/// How a value for a box with these parts is written.
-fn example(parts: &[Part]) -> &'static str {
+/// What a box with these parts takes, and how that is written.
+fn example(parts: &[Part]) -> (&'static str, &'static str) {
     let has = |p| parts.contains(&p);
     match (has(Part::Day), has(Part::Month), has(Part::Hour)) {
-        (true, _, true) => "this takes a day and a time, as in 2027-01-31 14:30",
-        (true, _, false) => "this takes a date, as in 2027-01-31",
-        (false, true, _) => "this takes a month, as in 2027-01",
-        _ if has(Part::Week) => "this takes a week, as in 2027-W03",
-        _ => "this takes a time, as in 14:30",
+        (true, _, true) => ("a day and a time", "2027-01-31 14:30"),
+        (true, _, false) => ("a date", "2027-01-31"),
+        (false, true, _) => ("a month", "2027-01"),
+        _ if has(Part::Week) => ("a week", "2027-W03"),
+        _ => ("a time", "14:30"),
     }
 }
 
-/// The same for `part` alone.
-fn example_of(part: Part) -> &'static str {
-    match part {
+/// `part` of the box `whole`, which has these `parts`, takes no such value. Who
+/// has one for all of the box is told where that goes.
+fn not_for(part: Part, whole: &str, parts: &[Part]) -> StepError {
+    let takes = match part {
         Part::Year => "this takes a year, as in 2027",
         Part::Month => "this takes a month, as in 01",
         Part::Week => "this takes a week, as in 03",
@@ -602,6 +603,15 @@ fn example_of(part: Part) -> &'static str {
         Part::Hour => "this takes an hour, as in 14",
         Part::Minute => "this takes the minutes, as in 30",
         Part::Half => "this takes AM or PM",
+    };
+    let whole: Vec<&str> = whole.split_whitespace().collect();
+    match whole.is_empty() {
+        true => not_taken(takes),
+        false => StepError::OnlyAPart {
+            takes,
+            whole: whole.join(" "),
+            example: example(parts).1,
+        },
     }
 }
 
@@ -849,9 +859,9 @@ impl Engine {
                 let halves = kinds.contains(&Part::Half);
                 let typed = match only {
                     _ if parts.is_empty() => return Ok(Set::AsUsual),
-                    Some(i) => {
+                    Some((i, whole)) => {
                         let typed = typed_alone(kinds[i], value, halves);
-                        let typed = typed.ok_or_else(|| not_taken(example_of(kinds[i])));
+                        let typed = typed.ok_or_else(|| not_for(kinds[i], &whole, &kinds));
                         let mut all = vec![(parts[i].1, typed.map_err(fail)?)];
                         // 16 is 4, and in the afternoon.
                         let half = kinds.iter().position(|p| *p == Part::Half);
@@ -865,7 +875,9 @@ impl Engine {
                         let typed = kinds.iter().map(|p| typed_as(*p, &value, halves));
                         let typed: Option<Vec<String>> = typed.collect();
                         let typed = typed.filter(|_| fits);
-                        let typed = typed.ok_or_else(|| fail(not_taken(example(&kinds))))?;
+                        let (takes, as_in) = example(&kinds);
+                        let takes = format!("this takes {takes}, as in {as_in}");
+                        let typed = typed.ok_or_else(|| fail(not_taken(&takes)))?;
                         parts.iter().map(|(_, h)| *h).zip(typed).collect()
                     }
                 };
@@ -1627,11 +1639,12 @@ impl Engine {
 
     /// The fields that a date or a time is written into, as they come one
     /// after the other: those in `t`, or, if it is one of them, all that its
-    /// date has, and which it is. None, if it has nothing to do with a date.
+    /// date has, and which it is, with the name of the date. None, if it has
+    /// nothing to do with one.
     async fn parts_of(
         &self,
         t: &Resolved,
-    ) -> Result<(Vec<(Part, NativeHandle)>, Option<usize>), StepError> {
+    ) -> Result<(Vec<(Part, NativeHandle)>, Option<(usize, String)>), StepError> {
         let nothing = || Ok((Vec::new(), None));
         let now = self.raw_snapshot().await?;
         let same = |e: &RawElement, l: &LiveElement| match l.identity {
@@ -1677,7 +1690,7 @@ impl Engine {
         };
         let parts = parts_in(whole);
         match parts.iter().position(|(_, h)| *h == this.e.handle) {
-            Some(i) => Ok((parts, Some(i))),
+            Some(i) => Ok((parts, Some((i, whole.label.clone())))),
             None => nothing(),
         }
     }
@@ -1697,7 +1710,9 @@ impl Engine {
         let backend = self.backend(source).ok_or(StepError::NoBackend(source));
         let live = backend.map_err(fail)?.read_live(part).await;
         let live = live.map_err(|e| fail(e.into()))?;
-        if has_typed(&live, typed) {
+        // Chrome on Windows and Linux has a 0 for one that is empty, too.
+        let may_be_empty = typed == "00" && told(&live) == "0";
+        if has_typed(&live, typed) && !may_be_empty {
             return Ok(Some(live));
         }
         let was = told(&live).to_string();
@@ -1746,7 +1761,8 @@ impl Engine {
                 };
                 Err(fail(not_taken(e)))
             }
-            Some(l) if has_typed(&l, typed) => Ok(Some(l)),
+            Some(l) if has_typed(&l, typed) && !may_be_empty => Ok(Some(l)),
+            // It does not tell whether the keys have arrived.
             now => {
                 self.rest_unless_stopped(run, since).await;
                 Ok(now)

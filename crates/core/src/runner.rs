@@ -280,6 +280,14 @@ pub enum StepError {
     /// empty ([`FormCheck::holds`]).
     #[error("{0}")]
     StillEmpty(String),
+    /// A part of a date or a time takes no such value. There is one that sets
+    /// all of it, as in the example, if the field around it gets that.
+    #[error("{takes}; set {whole:?} = {example:?} sets all of it")]
+    OnlyAPart {
+        takes: &'static str,
+        whole: String,
+        example: &'static str,
+    },
 }
 
 fn there_are(apps: &[String]) -> String {
@@ -306,7 +314,7 @@ impl StepError {
             StepError::Shifted(_) => "shifted",
             StepError::Disabled => "disabled",
             StepError::NoBackend(_) => "no_backend",
-            StepError::Platform(_) => "platform",
+            StepError::Platform(_) | StepError::OnlyAPart { .. } => "platform",
             StepError::Input(InputError::Fused) => "fused",
             StepError::Input(_) => "input",
             StepError::Timeout { .. } => "timeout",

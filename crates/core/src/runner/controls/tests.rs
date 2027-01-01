@@ -100,8 +100,8 @@ struct Ways {
     /// The box for a number takes only what is typed, as in Firefox on a Mac:
     /// what comes of that.
     typed: Option<Told>,
-    /// What that box is.
-    number: Numbers,
+    /// What that box is, and a date.
+    fields: Fields,
     /// Whether its boxes say if they are on.
     boxes: Boxes,
 }
@@ -140,14 +140,16 @@ enum Told {
     Text,
 }
 
+/// What a browser has for a number, and for each part of a date.
 #[derive(Clone, Copy, PartialEq)]
-enum Numbers {
+enum Fields {
     /// One for a number. It refuses a text.
     Mac,
     /// A text field. It says that it took any text, drops one that is no
     /// number, and tells nothing as long as it is empty.
     Windows,
     /// A text field that is only typed into, and that leaves out most letters.
+    /// Those of a date are in a group of their own.
     Linux,
 }
 
@@ -205,14 +207,14 @@ const MAC: Ways = Ways {
     late: false,
     lost: None,
     typed: None,
-    number: Numbers::Mac,
+    fields: Fields::Mac,
     boxes: Boxes::Tell,
 };
 /// Chrome and Edge on Windows.
 const WINDOWS: Ways = Ways {
     closes: None,
     entries: Role3::Row,
-    number: Numbers::Windows,
+    fields: Fields::Windows,
     ..MAC
 };
 /// A page's own list, in Chrome and Safari on a Mac.
@@ -228,7 +230,7 @@ const OWN: Ways = Ways {
 const LINUX: Ways = Ways {
     list: Role2::Combo,
     set: Told::No,
-    number: Numbers::Linux,
+    fields: Fields::Linux,
     ..MAC
 };
 /// GTK 4.
@@ -286,6 +288,8 @@ const COLOR: u64 = 13;
 const DAYS: u64 = 14;
 /// An editor in the page. Only keys tell that of its text.
 const BODY: u64 = 15;
+/// The group that the parts of a date are in.
+const WITHIN: u64 = 16;
 const MENU: u64 = 20;
 const ENTRIES: [&str; 6] = ["Austria", "Brazil", "Delete", "Norway", "Peru", "Ukraine"];
 /// So many are in view when it opens.
@@ -517,8 +521,11 @@ impl Page {
             Role2::PopUp => Role::PopUpButton,
             Role2::Combo => Role::ComboBox,
         };
-        let date = Role::Other("date".into());
-        let part = Role::Other("incrementor".into());
+        let (date, part) = match self.its.fields {
+            Fields::Mac => ("timefield", Role::Other("incrementor".into())),
+            _ => ("date_field", Role::TextField),
+        };
+        let date = Role::Other(date.into());
         let mut is = vec![
             (1, Role::Window, "Form", None, None),
             (LIST, list, "Country", Some(s.country.clone()), Some(0)),
@@ -527,9 +534,16 @@ impl Page {
             (NO, Role::RadioButton, "No", on(s.no), Some(0)),
             (DATE, date, "Start", None, Some(0)),
         ];
+        if self.its.fields == Fields::Linux {
+            is.push((WITHIN, Role::Group, ":", None, Some(5)));
+        }
+        let within = is.len() as u32 - 1;
         for (i, (id, name, _)) in self.its.parts.into_iter().enumerate() {
             let shows = match (s.parts[i].as_str(), name) {
                 ("", _) if self.its.blank => "",
+                ("a", _) if self.its.fields == Fields::Windows => "AM",
+                ("p", _) if self.its.fields == Fields::Windows => "PM",
+                ("00", _) if self.its.fields == Fields::Linux => "0",
                 ("", IN_WORDS) => "--",
                 ("a", IN_WORDS | COUNTED_IN_WORDS) => "오전",
                 ("p", IN_WORDS | COUNTED_IN_WORDS) => "오후",
@@ -539,17 +553,17 @@ impl Page {
                 ("p", _) => "2",
                 (typed, _) => typed,
             };
-            is.push((id, part.clone(), name, Some(shows.into()), Some(5)));
+            is.push((id, part.clone(), name, Some(shows.into()), Some(within)));
         }
         let name = (!self.its.silent).then(|| s.name.clone());
         is.push((NAME, Role::TextField, "Name", name, Some(0)));
-        let (number, hours) = match self.its.number {
-            Numbers::Mac => (part, Some(s.hours.clone())),
-            Numbers::Windows => {
+        let (number, hours) = match self.its.fields {
+            Fields::Mac => (part, Some(s.hours.clone())),
+            Fields::Windows => {
                 let hours = Some(s.hours.clone()).filter(|h| !h.is_empty());
                 (Role::TextField, hours)
             }
-            Numbers::Linux => (Role::TextField, Some(s.hours.clone())),
+            Fields::Linux => (Role::TextField, Some(s.hours.clone())),
         };
         is.push((HOURS, number, "Hours a week", hours, Some(0)));
         let volume = Some(match self.its.in_words {
@@ -608,7 +622,7 @@ impl Page {
                 frame: match id {
                     1 => Rect::new(0.0, 0.0, 4_000.0, 4_000.0),
                     // As much as its parts.
-                    DATE => Rect::new(10.0, 270.0, 100.0, 120.0),
+                    DATE | WITHIN => Rect::new(10.0, 270.0, 100.0, 120.0),
                     // So Firefox has it.
                     91 => Rect::default(),
                     _ => place(id),
@@ -639,7 +653,7 @@ impl Page {
             secure: false,
             parent_label: None,
             autocomplete: None,
-            input_type: (h == HOURS && self.its.number != Numbers::Mac).then(|| "number".into()),
+            input_type: (h == HOURS && self.its.fields != Fields::Mac).then(|| "number".into()),
             by_keys: self.its.safari && h == BODY,
             identity: h,
             handle: e.handle,
@@ -781,7 +795,7 @@ impl PlatformAccessibility for Page {
                 ElementOp::SetValue(v) if h.0 == NAME && self.its.silent => {
                     self.state.lock().unwrap().name = v;
                 }
-                ElementOp::SetValue(v) if h.0 == HOURS && self.its.number == Numbers::Windows => {
+                ElementOp::SetValue(v) if h.0 == HOURS && self.its.fields == Fields::Windows => {
                     let fits = v.parse::<f64>().is_ok();
                     self.state.lock().unwrap().hours = if fits { v } else { String::new() };
                 }
@@ -813,7 +827,7 @@ impl PlatformAccessibility for Page {
                 ElementOp::Press => self.its.presses,
                 ElementOp::SetValue(v) if one_line => !v.contains('\n'),
                 ElementOp::SetValue(_) if h.0 == HOURS => {
-                    self.its.typed.is_none() && self.its.number != Numbers::Linux
+                    self.its.typed.is_none() && self.its.fields != Fields::Linux
                 }
                 ElementOp::SetValue(_) => !edits,
                 _ => true,
@@ -898,7 +912,7 @@ impl PlatformInput for Page {
                 s.settle();
             }
             (Key::Named(NamedKey::Delete), HOURS)
-                if self.its.typed == Some(Told::Text) || self.its.number == Numbers::Linux =>
+                if self.its.typed == Some(Told::Text) || self.its.fields == Fields::Linux =>
             {
                 s.hours.clear();
             }
@@ -946,7 +960,7 @@ impl PlatformInput for Page {
         if s.focus == HOURS && self.its.typed == Some(Told::Text) {
             let digits = text.chars().filter(char::is_ascii_digit);
             s.hours.extend(digits);
-        } else if s.focus == HOURS && self.its.number == Numbers::Linux {
+        } else if s.focus == HOURS && self.its.fields == Fields::Linux {
             let fits = |c: &char| c.is_ascii_digit() || "+-.eE".contains(*c);
             s.hours.extend(text.chars().filter(fits));
         }
@@ -1464,8 +1478,6 @@ async fn a_date_is_typed_part_by_part() {
         assert_eq!(done, BatchStatus::Completed, "{part}");
         assert_eq!(page.date(), shows, "{part}");
     }
-    let takes = error(&set(&e, Auto, "Month Start", "13").await);
-    assert_eq!(takes, "this takes a month, as in 01");
     // Nothing arrives.
     let (_, e) = Page::new(Ways { deaf: true, ..MAC });
     let lost = error(&set(&e, Auto, "Start", "2027-01-18").await);
@@ -1561,8 +1573,75 @@ async fn a_time_goes_with_its_half_of_the_day() {
             assert_eq!(date, shows, "{parts:?}: {value}");
         }
         let takes = error(&set(&e, ExecMode::Auto, hour, "24").await);
-        assert_eq!(takes, "this takes an hour, as in 14");
+        assert!(
+            takes.starts_with("this takes an hour, as in 14; "),
+            "{takes}"
+        );
     }
+}
+
+/// Chrome has the parts of a date as boxes for a number on a Mac, as text
+/// fields on Windows, and one level further in on Linux. One that takes no such
+/// value says what sets all of it, and that does.
+#[tokio::test(start_paused = true)]
+async fn a_part_says_what_sets_all_of_the_date() {
+    let time = [
+        ("AM/PM Start", "7", "AM or PM"),
+        ("Hours Start", "25", "an hour, as in 14"),
+        ("Minutes Start", "7 pm sharp", "the minutes, as in 30"),
+    ];
+    let day = [
+        ("Month Start", "13", "a month, as in 01"),
+        ("Day Start", "Monday", "a day, as in 31"),
+        ("Year Start", "27", "a year, as in 2027"),
+    ];
+    for its in [MAC, WINDOWS, LINUX] {
+        for (parts, wrong, example, shows) in [
+            (TIME, time, "14:30", "02/30/p"),
+            (DAY, day, "2027-01-31", "01/31/2027"),
+        ] {
+            let (page, e) = Page::new(Ways { parts, ..its });
+            for (part, value, takes) in wrong {
+                let why = error(&set(&e, ExecMode::Auto, part, value).await);
+                let all = format!(r#"set "Start" = "{example}" sets all of it"#);
+                assert_eq!(why, format!("this takes {takes}; {all}"));
+                assert_eq!(page.date(), "//", "{part}: {value}");
+            }
+            let done = set(&e, ExecMode::Auto, "Start", example).await;
+            assert_eq!(done, BatchStatus::Completed, "{example}");
+            assert_eq!(page.date(), shows, "{example}");
+        }
+        // One that is empty may say 0.
+        let (page, e) = Page::new(Ways { parts: TIME, ..its });
+        let done = set(&e, ExecMode::Auto, "Start", "19:00").await;
+        assert_eq!(done, BatchStatus::Completed);
+        assert_eq!(page.date(), "07/00/p");
+    }
+}
+
+#[test]
+fn what_sets_all_of_a_date_is_taken() {
+    use Part::{Day, Half, Hour, Minute, Month, Week, Year};
+    for (kinds, is) in [
+        (&[Hour, Minute, Half][..], "14:30"),
+        (&[Hour, Minute], "14:30"),
+        (&[Year, Month, Day], "2027-01-31"),
+        (&[Year, Month], "2027-01"),
+        (&[Year, Week], "2027-W03"),
+        (&[Month, Day, Year, Hour, Minute], "2027-01-31 14:30"),
+    ] {
+        let all = written(is).unwrap();
+        assert!(all.iter().all(|(part, _)| kinds.contains(part)), "{is}");
+        for part in kinds {
+            assert!(typed_as(*part, &all, true).is_some(), "{is}: {part:?}");
+            let why = not_for(*part, "Pick-up\n time", kinds).to_string();
+            let set = format!(r#"; set "Pick-up time" = "{is}" sets all of it"#);
+            assert!(why.ends_with(&set), "{why}");
+        }
+    }
+    // Nobody can set what has no name.
+    let why = not_for(Half, " ", &[Hour, Minute, Half]);
+    assert_eq!(why, not_taken("this takes AM or PM"));
 }
 
 /// A text field said that it took a value, and shows its old one.

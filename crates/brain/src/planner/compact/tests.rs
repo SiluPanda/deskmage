@@ -128,6 +128,33 @@ fn the_model_is_told_what_a_field_takes() {
     assert_eq!(slow.as_deref(), Some(want));
 }
 
+/// Told only that a field takes AM or PM, it wrote "7" there again, and again.
+/// So it is told what sets the time, by a name that it can write.
+#[test]
+fn the_model_is_told_how_to_set_all_of_a_time() {
+    let mut t = Translator::new(None, &[]);
+    let set = parse_step(r#"set 47 "AM/PM Time" = "7""#).unwrap();
+    let set = t.action(set).unwrap();
+    for (whole, name) in [
+        ("Time", r#""Time""#),
+        ("When do you want to come?", r#""When do you want""#),
+        ("Time\n(24 \"h\")", r#""Time (24 \"h\")""#),
+    ] {
+        let told = did_line(&Did::Step {
+            action: Box::new(set.clone()),
+            failed: Some(StepError::OnlyAPart {
+                takes: "this takes AM or PM",
+                whole: whole.into(),
+                example: "14:30",
+            }),
+            idle: false,
+        });
+        let failed = r#"set "AM/PM Time" = "7" -> failed: this takes AM or PM"#;
+        let want = format!(r#"{failed}; set {name} = "14:30" sets all of it"#);
+        assert_eq!(told.as_deref(), Some(&*want));
+    }
+}
+
 /// And which fields a form still needs before it is sent.
 #[test]
 fn the_model_is_told_what_is_still_empty() {
