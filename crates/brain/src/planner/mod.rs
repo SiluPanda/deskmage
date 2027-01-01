@@ -114,10 +114,19 @@ pub struct PlanRequest {
     /// The same task as data, for a planner that words its own prompt
     /// ([`compact`]). The others read `turns`.
     pub task: Option<TaskView>,
-    /// What the reply can look like, in llama.cpp's notation. Only the model
-    /// on this machine takes it ([`local`]), and answers without the add-on
-    /// that has taught it to write steps. The others leave it out.
-    pub grammar: Option<String>,
+    /// What the reply can look like. Only the model on this machine takes it
+    /// ([`local`]). The others leave it out.
+    pub grammar: Option<Grammar>,
+}
+
+/// What a reply can look like, in llama.cpp's notation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Grammar {
+    /// Something else than steps. The add-on has taught the model to write
+    /// those, so it answers without it.
+    Answer(String),
+    /// Steps.
+    Steps(String),
 }
 
 /// A task and where it stands.
@@ -143,6 +152,9 @@ pub struct TaskView {
     pub entries: Vec<(ElementToken, Vec<String>)>,
     /// The next step, if that is known without a model.
     pub next: Option<Action>,
+    /// What came to nothing on this very screen, and would once more: steps
+    /// without a target, as they are written in the history.
+    pub vain: Vec<String>,
 }
 
 /// One thing that happened in a task.

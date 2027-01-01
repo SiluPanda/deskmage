@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use super::{
-    Part, PlanFuture, PlanReply, PlanRequest, Planner, PlannerError, StopReason, TaskView, Turn,
-    Usage, http, spawn_reply,
+    Grammar, Part, PlanFuture, PlanReply, PlanRequest, Planner, PlannerError, StopReason, TaskView,
+    Turn, Usage, http, spawn_reply,
 };
 
 /// Where it is written.
@@ -127,7 +127,12 @@ impl Planner for LoggedPlanner {
     fn plan<'a>(&'a self, req: &'a PlanRequest) -> PlanFuture<'a> {
         Box::pin(async move {
             let model = self.inner.model().to_string();
-            self.log.entry(&format!("{model} is asked"), &asked(req));
+            let again = match req.grammar {
+                Some(Grammar::Steps(_)) => " once more, for something else",
+                _ => "",
+            };
+            self.log
+                .entry(&format!("{model} is asked{again}"), &asked(req));
             let started = Instant::now();
             let mut answer = Answer {
                 log: self.log.clone(),

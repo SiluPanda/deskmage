@@ -8,7 +8,8 @@
 //!
 //! Some take the same turn all the same. So what was pressed twice on a screen
 //! that is there once more, and exactly as it was, is not on it the third time:
-//! the planner has to choose something else.
+//! the planner has to choose something else. What has no part of its own there,
+//! such as a scroll at the end of a page, it is told of as in vain.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
@@ -52,10 +53,19 @@ pub(crate) struct Been {
 /// A part of a screen, and what was done to it.
 type Done = (u64, String);
 
-/// What was done to the parts of each screen.
+/// A screen, exactly as it was, and what was done there.
+#[derive(Default)]
+struct There {
+    shows: HashSet<u64>,
+    done: Vec<Done>,
+    /// What came to nothing, of the steps that are for no part of it.
+    vain: Vec<String>,
+}
+
+/// What was done on each screen.
 #[derive(Default)]
 struct Pressed {
-    on: Vec<(HashSet<u64>, Vec<Done>)>,
+    on: Vec<There>,
     here: Option<usize>,
     /// The parts of the screen that was last looked at, by their numbers.
     parts: Vec<u64>,
@@ -65,12 +75,15 @@ impl Pressed {
     fn look(&mut self, shows: &HashSet<u64>, elements: &[Element]) {
         self.parts = parts(elements);
         self.here = (shows.len() >= FEW).then(|| {
-            let known = self.on.iter().position(|(s, _)| s == shows);
+            let known = self.on.iter().position(|t| t.shows == *shows);
             known.unwrap_or_else(|| {
                 if self.on.len() == KEPT {
                     self.on.remove(0);
                 }
-                self.on.push((shows.clone(), Vec::new()));
+                self.on.push(There {
+                    shows: shows.clone(),
+                    ..There::default()
+                });
                 self.on.len() - 1
             })
         });
@@ -80,14 +93,15 @@ impl Pressed {
         let part = |(n, how)| Some((*self.parts.get(n)?, how));
         if let Some(i) = self.here {
             let did: HashSet<Done> = steps.iter().filter_map(done_to).filter_map(part).collect();
-            self.on[i].1.extend(did);
+            self.on[i].done.extend(did);
+            self.on[i].vain.extend(steps.iter().filter_map(in_vain));
         }
     }
 
     /// The numbers of what the same was done to here so often that it leads
     /// nowhere.
     fn for_nothing(&self) -> Vec<usize> {
-        let here = self.here.map_or(&[][..], |i| &self.on[i].1);
+        let here = self.here.map_or(&[][..], |i| &self.on[i].done);
         let often = |did| here.iter().filter(|d| *d == did).count() >= OFTEN;
         let gone: HashSet<u64> = here.iter().filter(|d| often(*d)).map(|d| d.0).collect();
         let all = self.parts.iter().enumerate();
@@ -132,6 +146,28 @@ fn done_to(d: &Did) -> Option<(usize, String)> {
         }
         _ => None,
     }
+}
+
+/// A step that is for no part of the screen and came to nothing.
+fn in_vain(d: &Did) -> Option<String> {
+    let Did::Step {
+        action,
+        failed,
+        idle,
+    } = d
+    else {
+        return None;
+    };
+    let alone = matches!(
+        **action,
+        Action::Scroll { .. }
+            | Action::WaitFor { .. }
+            | Action::Key { .. }
+            | Action::OpenApp { .. }
+            | Action::Navigate { .. }
+    );
+    let vain = alone && (*idle || failed.is_some());
+    vain.then(|| step_line(action)).flatten()
 }
 
 /// What is on a screen.
@@ -270,6 +306,26 @@ impl Been {
         Arc::new(left)
     }
 
+    /// What came to nothing on the screen that was last looked at, and would
+    /// once more. A page that is at its end is so after one scroll. What is
+    /// waited for may still come, once.
+    pub fn in_vain(&self) -> Vec<String> {
+        let here = self.pressed.here.map(|i| &self.pressed.on[i].vain);
+        let all = here.map_or(&[][..], Vec::as_slice);
+        let often = |line: &String| {
+            let enough = if line.starts_with("scroll ") {
+                1
+            } else {
+                OFTEN
+            };
+            all.iter().filter(|l| *l == line).count() >= enough
+        };
+        let mut vain: Vec<String> = all.iter().filter(|l| often(l)).cloned().collect();
+        vain.sort();
+        vain.dedup();
+        vain
+    }
+
     /// Takes note of what was done on the screen that was last looked at.
     pub fn ran(&mut self, steps: &[Did]) {
         let leads = |d: &Did| match d {
@@ -309,6 +365,7 @@ mod tests {
     use super::*;
     use deskmage_core::action::Target;
     use deskmage_core::geometry::Rect;
+    use deskmage_core::runner::StepError;
     use deskmage_core::snapshot::{AppContext, ElementSource};
     use deskmage_core::token::ElementToken;
 
@@ -428,6 +485,56 @@ mod tests {
     fn names(screen: &Snapshot) -> String {
         let all: Vec<&str> = screen.elements.iter().map(|e| &*e.label).collect();
         all.join("|")
+    }
+
+    #[test]
+    fn what_came_to_nothing_on_a_screen_is_in_vain_there() {
+        let did = |action: Action, error: Option<StepError>, idle: bool| Did::Step {
+            action: Box::new(action),
+            failed: error,
+            idle,
+        };
+        let scroll = |dy: i32, idle| {
+            let target = None;
+            did(Action::Scroll { target, dx: 0, dy }, None, idle)
+        };
+        let wait = || {
+            let (op, ms) = ("wait_for", 8000);
+            let any = serde_json::json!([{"ax_changed": true}]);
+            let wait = serde_json::json!({"op": op, "any": any, "timeout_ms": ms});
+            let late = StepError::Timeout { op, ms };
+            did(serde_json::from_value(wait).unwrap(), Some(late), false)
+        };
+        let page = |name| {
+            screen(&[
+                (0, Role::Window, "Settings"),
+                (1, Role::Button, "Apply"),
+                (1, Role::Button, "Back"),
+                (1, Role::StaticText, name),
+            ])
+        };
+        let (top, end) = (page("Editor"), page("Memory"));
+        let mut been = Been::default();
+        let in_vain = |been: &mut Been, at: &Snapshot| {
+            been.look(at);
+            been.in_vain().join("|")
+        };
+        assert_eq!(in_vain(&mut been, &top), "");
+        been.ran(&[scroll(300, false)]);
+        assert_eq!(in_vain(&mut been, &end), "");
+        // It is the end of the page.
+        been.ran(&[scroll(300, true)]);
+        assert_eq!(in_vain(&mut been, &end), "scroll down");
+        // What takes long may take longer, but not for ever.
+        been.ran(&[wait()]);
+        assert_eq!(in_vain(&mut been, &end), "scroll down");
+        been.ran(&[wait()]);
+        assert_eq!(in_vain(&mut been, &end), "scroll down|wait");
+        // A button is another matter: it is no longer shown.
+        been.ran(&[press_on(&end, "Apply", true), press_on(&end, "Apply", true)]);
+        assert_eq!(in_vain(&mut been, &end), "scroll down|wait");
+        assert_eq!(in_vain(&mut been, &top), "");
+        assert_eq!(in_vain(&mut been, &end), "scroll down|wait");
     }
 
     #[test]

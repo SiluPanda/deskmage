@@ -324,7 +324,7 @@ async fn dropping_a_reply_cancels_its_request() {
 #[test]
 fn a_grammar_goes_only_to_our_own_server() {
     let req = PlanRequest {
-        grammar: Some("root ::= \"yes\"".into()),
+        grammar: Some(Grammar::Answer("root ::= \"yes\"".into())),
         ..request()
     };
     let body = |grammars: bool, add_on: bool, req: &PlanRequest| {
@@ -340,6 +340,15 @@ fn a_grammar_goes_only_to_our_own_server() {
         (json!("root ::= \"yes\""), Value::Null)
     );
     assert_eq!(body(true, true, &req), (json!("root ::= \"yes\""), without));
-    // Every other question is one for the add-on.
+    // It has learned to write steps, and every other question is one for it.
+    let steps = PlanRequest {
+        grammar: Some(Grammar::Steps("root ::= \"wait\"".into())),
+        ..request()
+    };
+    assert_eq!(
+        body(true, true, &steps),
+        (json!("root ::= \"wait\""), Value::Null)
+    );
+    assert_eq!(body(false, false, &steps), (Value::Null, Value::Null));
     assert_eq!(body(true, true, &request()), (Value::Null, Value::Null));
 }

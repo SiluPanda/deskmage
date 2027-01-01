@@ -229,6 +229,7 @@ fn the_prompt_is_the_one_the_model_was_trained_on() {
             text: None,
             entries: Vec::new(),
             next: None,
+            vain: Vec::new(),
         };
         let text = user_text(&view, c["os"].as_str().unwrap());
         assert_eq!(text, c["text"].as_str().unwrap(), "{}", c["name"]);
@@ -1166,6 +1167,72 @@ async fn the_small_window_for_an_event_is_closed() {
     for did in [&[][..], &[r#"set 1 "Title" = "The vet""#]] {
         assert_eq!(asked.says(&open, did).await, "Question: What?\n");
     }
+}
+
+/// At the end of a page it scrolled on, and was told that nothing changed, and
+/// scrolled on. So it is asked once more, and has to begin with something else.
+#[tokio::test]
+async fn what_came_to_nothing_here_is_no_answer() {
+    let page = screen(
+        "Safari",
+        vec![
+            element(0, "window", "Settings"),
+            element(1, "button", "Advanced"),
+            element(2, "static_text", "Editor"),
+        ],
+    );
+    let says = async |answer: &'static str, vain: &[&str]| {
+        let inner = Arc::new(ScriptedPlanner::new("small", move |req: &PlanRequest| {
+            Ok(match &req.grammar {
+                None => answer.to_string(),
+                Some(_) => "press 1 \"Advanced\"\n".into(),
+            })
+        }));
+        let req = PlanRequest {
+            system: String::new(),
+            turns: Vec::new(),
+            max_tokens: 4096,
+            task: Some(TaskView {
+                request: "what is the memory limit?".into(),
+                screen: Some(page.clone()),
+                vain: vain.iter().map(|v| (*v).into()).collect(),
+                ..TaskView::default()
+            }),
+            grammar: None,
+        };
+        let planner = CompactPlanner::new(inner.clone());
+        let reply = planner.plan(&req).await.unwrap().finish().await.unwrap();
+        let asked = inner.requests();
+        assert!(asked.iter().all(|r| r.turns == asked[0].turns), "{asked:?}");
+        let rules = asked.last().unwrap().grammar.clone();
+        (reply.reply.text, asked.len(), rules)
+    };
+    let (goes_on, asked, rules) = says("scroll down\n", &[]).await;
+    assert!(goes_on.contains(r#""op":"scroll""#), "{goes_on}");
+    assert_eq!((asked, rules), (1, None));
+    for answer in ["scroll down", "\nscroll down \npress 1 \"Advanced\"\n"] {
+        let (other, asked, rules) = says(answer, &["scroll down", "wait"]).await;
+        assert!(
+            other.contains("Advanced") && !other.contains("scroll"),
+            "{other}"
+        );
+        assert_eq!(asked, 2);
+        let steps = r#"root ::= ("press " | "double " | "menu " | "set " | "key " | "open " | "go " | "ask ") ([^\n] | "\n")*"#;
+        assert_eq!(rules, Some(Grammar::Steps(format!("{steps}\n"))));
+    }
+    // Any other answer is taken as it is, with all of its lines.
+    let both = "scroll up\npress 1 \"Advanced\"\n";
+    let (taken, asked, _) = says(both, &["key Return", "scroll down"]).await;
+    assert!(
+        taken.contains(r#""op":"scroll""#) && taken.contains("Advanced"),
+        "{taken}"
+    );
+    assert_eq!(asked, 1);
+    let (.., rules) = says("key Return", &["key Return"]).await;
+    let Some(Grammar::Steps(rules)) = rules else {
+        panic!("{rules:?}")
+    };
+    assert!(!rules.contains("key"), "{rules}");
 }
 
 /// Told that the list has no "19:00", the model wrote it once more. The list had

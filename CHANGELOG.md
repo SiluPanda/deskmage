@@ -101,6 +101,9 @@ All notable changes to `deskmage` are documented in this file.
   "Applicable".
 - **Round in circles.** The local model opened a wrong page, went back, and opened it again, until it
   had no turns left. Now every model is told when it is back at a place, and what it pressed there.
+  If that led nowhere twice, the short prompt leaves it out the third time, so that a small model
+  tries something else. At the end of a page, it also scrolled on and on. Now it is asked again,
+  for another step.
 - **"Go on" between two pages of a form** no longer asks for your OK, as "Next" and "Continue" do not.
 
 ## [0.3.7] — 2026-12-31

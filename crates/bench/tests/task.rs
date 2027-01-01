@@ -870,6 +870,45 @@ async fn a_small_model_that_goes_to_and_fro_has_to_try_something_else() {
     }
 }
 
+/// At the end of a page there is nothing more to scroll to. A small model that
+/// goes on all the same is asked for something else, and is not given up.
+#[tokio::test(start_paused = true)]
+async fn a_small_model_that_scrolls_on_at_the_end_is_asked_for_something_else() {
+    let r = ready().await;
+    let small = Arc::new(ScriptedPlanner::new("small", |req| {
+        let text = last_user_text(req);
+        let open = text.contains("\"Notes — Trip ideas\"");
+        Ok(
+            match (&req.grammar, number_of(&text, "row \"Trip ideas\"")) {
+                (None, _) if open => "done It is open.".into(),
+                (Some(_), Some(n)) => format!("press {n} \"Trip ideas\""),
+                _ => "scroll down".into(),
+            },
+        )
+    }));
+    let planner = CompactPlanner::new(small.clone());
+    let cfg = config();
+    let secrets = Args::new();
+    let task = Task {
+        planner: Some(&planner),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    let report = task.run("find the trip").await;
+    let asked = small.requests();
+    let prompts: Vec<String> = asked.iter().map(last_user_text).collect();
+    assert!(report.is_done(), "{report:#?}\n{}", prompts.join("\n\n"));
+    let more: Vec<bool> = asked.iter().map(|r| r.grammar.is_some()).collect();
+    assert_eq!(
+        more,
+        [false, false, true, false],
+        "{}",
+        prompts.join("\n\n")
+    );
+    let line = "- scroll down -> nothing changed\n";
+    assert!(prompts[1].contains(line), "{}", prompts[1]);
+    assert_eq!(prompts[1], prompts[2]);
+}
+
 /// A small model does what it did before when it sees what it saw before.
 /// So it is told that nothing changed, and what to try where that is plain.
 #[tokio::test(start_paused = true)]

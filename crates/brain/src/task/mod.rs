@@ -864,6 +864,7 @@ impl<'a> Task<'a> {
                 text: None,
                 entries: Vec::new(),
                 next: next.take(),
+                vain: shown.as_ref().map(|_| been.in_vain()).unwrap_or_default(),
             };
             if shown.is_some() && planner.lists(&view) {
                 view.entries = match self.unless_stopped(self.engine.entries_in_front()).await {

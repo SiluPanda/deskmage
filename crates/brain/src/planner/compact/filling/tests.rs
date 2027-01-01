@@ -6,7 +6,7 @@ use deskmage_core::token::ElementToken;
 use super::super::CompactPlanner;
 use super::*;
 use crate::planner::mock::ScriptedPlanner;
-use crate::planner::{PlanRequest, Planner, StopReason};
+use crate::planner::{Grammar, PlanRequest, Planner, StopReason};
 
 /// A page in a browser: two spaces for each level, a role, a name, and a value
 /// if there is one; "!" for what is chosen.
@@ -796,7 +796,10 @@ async fn the_model_is_asked_once_for_all_fields_in_view() {
         panic!("{requests:?}")
     };
     assert_eq!(asked.system, form::SYSTEM);
-    assert!(asked.grammar.as_deref().unwrap().contains("\"3: \" line"));
+    let Some(Grammar::Answer(rules)) = &asked.grammar else {
+        panic!("{asked:?}")
+    };
+    assert!(rules.contains("\"3: \" line"), "{rules}");
     // The next task of the same words starts anew.
     let (steps, ..) = plans(&top, None, vec![]).await;
     assert!(steps.contains("CV"), "{steps}");

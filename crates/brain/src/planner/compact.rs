@@ -53,8 +53,8 @@ use deskmage_core::token::ElementToken;
 use tokio::sync::mpsc;
 
 use super::{
-    Cancel, Did, PlanFuture, PlanReply, PlanRequest, Planner, PlannerError, StopReason, TaskView,
-    Turn, Usage, http, spawn_reply,
+    Cancel, Did, Grammar, PlanFuture, PlanReply, PlanRequest, Planner, PlannerError, StopReason,
+    TaskView, Turn, Usage, http, spawn_reply,
 };
 use crate::instant::{looks_like_url, to_url};
 use crate::task::days::{self, Day};
@@ -1624,7 +1624,7 @@ struct Timing {
 /// Questions of the two kinds and of the usual lengths, about nothing
 /// ([`super::local::LocalPlanner::prepare`]).
 pub(super) fn rehearsal() -> [PlanRequest; 2] {
-    let ask = |system: &str, user: String, grammar: Option<String>| PlanRequest {
+    let ask = |system: &str, user: String, grammar: Option<Grammar>| PlanRequest {
         system: system.into(),
         turns: vec![Turn::user(user)],
         max_tokens: 24,
@@ -1642,9 +1642,20 @@ pub(super) fn rehearsal() -> [PlanRequest; 2] {
         ask(
             form::SYSTEM,
             form::question(&text, &fields),
-            Some(form::grammar(&fields)),
+            Some(Grammar::Answer(form::grammar(&fields))),
         ),
     ]
+}
+
+/// What an answer can look like that has to begin with something else than
+/// `vain`, which came to nothing: a step that does something, or a question.
+/// That it is done is no way out, and neither is a note.
+fn something_else(vain: &[String]) -> String {
+    const VERBS: [&str; 8] = ["press", "double", "menu", "set", "key", "open", "go", "ask"];
+    let is = |line: &String, verb: &str| line.split(' ').next() == Some(verb);
+    let left = VERBS.iter().filter(|v| !vain.iter().any(|l| is(l, v)));
+    let left: Vec<String> = left.map(|v| format!("\"{v} \"")).collect();
+    format!("root ::= ({}) ([^\\n] | \"\\n\")*\n", left.join(" | "))
 }
 
 /// So many turns may go into one form.
@@ -1669,6 +1680,38 @@ impl CompactPlanner {
             listening: Mutex::default(),
             looks: Arc::default(),
         }
+    }
+
+    /// Asks the model for the next steps. An answer that begins with what came
+    /// to nothing here is asked for once more, and has to begin with something
+    /// else: at the end of a page, a small model scrolled on until its task was
+    /// given up. Comes with what was read of the answer so far.
+    async fn ask(
+        &self,
+        ask: PlanRequest,
+        vain: &[String],
+    ) -> Result<(String, PlanReply), PlannerError> {
+        let mut reply = self.inner.plan(&ask).await?;
+        let mut begins = String::new();
+        if vain.is_empty() {
+            return Ok((begins, reply));
+        }
+        while !begins.trim_start().contains('\n')
+            && let Some(more) = reply.text.recv().await
+        {
+            begins.push_str(&more);
+        }
+        let first = begins.trim_start().lines().next().unwrap_or_default();
+        if !vain.iter().any(|v| v == first.trim_end()) {
+            return Ok((begins, reply));
+        }
+        // The model stops writing, and can be asked again.
+        drop(reply);
+        let other = PlanRequest {
+            grammar: Some(Grammar::Steps(something_else(vain))),
+            ..ask
+        };
+        Ok((String::new(), self.inner.plan(&other).await?))
     }
 
     /// The next steps for a form that is to be filled in, or the question
@@ -1712,7 +1755,7 @@ impl CompactPlanner {
             turns: q.turns,
             max_tokens: MAX_REPLY_TOKENS,
             task: None,
-            grammar: Some(q.grammar),
+            grammar: Some(Grammar::Answer(q.grammar)),
         };
         let mut questions = questions.into_iter().map(ask);
         let Some(first) = questions.next() else {
@@ -1969,11 +2012,12 @@ impl Planner for CompactPlanner {
                 task: None,
                 grammar: None,
             };
+            let (begins, reply) = self.ask(ask, &view.vain).await?;
             let PlanReply {
                 mut text,
                 outcome,
                 guard,
-            } = self.inner.plan(&ask).await?;
+            } = reply;
             let today = view.today.as_deref();
             let dates = today.and_then(|t| days::dates(&view.request, t));
             let mut steps = Translator::new(view.screen.clone(), &view.did)
@@ -1987,7 +2031,11 @@ impl Planner for CompactPlanner {
                 started,
                 http::Redact::default(),
                 move |mut sink| async move {
-                    while let Some(chunk) = text.recv().await {
+                    let mut begins = Some(begins).filter(|b| !b.is_empty());
+                    while let Some(chunk) = match begins.take() {
+                        Some(read) => Some(read),
+                        None => text.recv().await,
+                    } {
                         let out = steps.push(&chunk);
                         if let Some(turn) = steps.turned.take() {
                             *lock(&turning) = Some((request.clone(), turn));

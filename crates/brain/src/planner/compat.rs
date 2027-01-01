@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 use super::http::{self, Http, Timeouts, is_loopback};
 use super::sse::Sse;
 use super::{
-    Part, PlanFuture, PlanRequest, Planner, PlannerError, StopReason, Turn, Usage, conversation,
-    joined_text, spawn_reply,
+    Grammar, Part, PlanFuture, PlanRequest, Planner, PlannerError, StopReason, Turn, Usage,
+    conversation, joined_text, spawn_reply,
 };
 use crate::live::b64;
 
@@ -37,7 +37,8 @@ pub struct CompatConfig {
     /// `chat_template_kwargs` (llama.cpp, vLLM, SGLang). `None`: not sent.
     pub think: Option<bool>,
     /// Whether it is llama.cpp's server, which takes [`PlanRequest::grammar`],
-    /// and whether it has an add-on (a LoRA) to leave out for that.
+    /// and whether it has an add-on (a LoRA) to leave out for an answer that
+    /// is no list of steps.
     pub grammars: bool,
     pub add_on: bool,
     pub timeouts: Timeouts,
@@ -119,11 +120,15 @@ impl CompatPlanner {
         if let Some(t) = self.cfg.think {
             body["chat_template_kwargs"] = json!({ "enable_thinking": t });
         }
-        if let Some(g) = req.grammar.as_ref().filter(|_| self.cfg.grammars) {
-            body["grammar"] = json!(g);
-            if self.cfg.add_on {
-                body["lora"] = json!([{ "id": 0, "scale": 0.0 }]);
+        match req.grammar.as_ref().filter(|_| self.cfg.grammars) {
+            Some(Grammar::Steps(g)) => body["grammar"] = json!(g),
+            Some(Grammar::Answer(g)) => {
+                body["grammar"] = json!(g);
+                if self.cfg.add_on {
+                    body["lora"] = json!([{ "id": 0, "scale": 0.0 }]);
+                }
             }
+            None => {}
         }
         Ok(body)
     }
