@@ -781,6 +781,62 @@ pub(super) enum Set {
     Done(Option<String>),
 }
 
+/// The fields that a date or a time is written into, as they come one after the
+/// other, and which of them was asked for, with the name of the date.
+type DateParts = (Vec<(Part, NativeHandle)>, Option<(usize, String)>);
+
+/// The fields that are in `t`, or, if it is one of them, all that its date has.
+/// None, if `t` has nothing to do with one, or `now` does not show them.
+fn parts_among(now: &[RawSnapshot], t: &Resolved) -> DateParts {
+    let nothing = || (Vec::new(), None);
+    let same = |e: &RawElement, l: &LiveElement| match l.identity {
+        0 => e.handle == l.handle,
+        identity => e.identity == identity,
+    };
+    let its = |x: &Entry<'_>| x.of.source == t.source;
+    let is_it = |x: &Entry<'_>| its(x) && t.live.as_ref().is_some_and(|l| same(x.e, l));
+    let Some(this) = Entry::all(now).find(is_it) else {
+        return nothing();
+    };
+    let field = |e: &RawElement| e.role.is_text_input() || matches!(e.role, Role::Other(_));
+    let parts_in = |whole: &RawElement| -> Vec<(Part, NativeHandle)> {
+        let within = |x: &Entry<'_>| x.above().any(|e| std::ptr::eq(e, whole));
+        let fields = Entry::all(now).filter(|x| its(x) && field(x.e) && within(x));
+        let fields: Vec<&RawElement> = fields.map(|x| x.e).collect();
+        let named = |e: &&RawElement| Part::called(&e.label);
+        let part = |(i, e): (usize, &&RawElement)| {
+            // Safari has no name for the half of the day. It comes after the
+            // minutes, or, as in Korean, before the hour.
+            let nameless = e.label.is_empty() && e.role.is_number_box();
+            let before = fields[..i].iter().rev().find_map(named);
+            let after = fields[i..].iter().find_map(named);
+            let half = before == Some(Part::Minute) || after == Some(Part::Hour);
+            let half = (nameless && half).then_some(Part::Half);
+            Some((named(e).or(half)?, e.handle))
+        };
+        let mut parts: Vec<_> = fields.iter().enumerate().filter_map(part).collect();
+        // It is written last: in Firefox, an hour of 12 makes it PM.
+        parts.sort_by_key(|(p, _)| *p == Part::Half);
+        let mut kinds: Vec<Part> = parts.iter().map(|(p, _)| *p).collect();
+        kinds.sort();
+        kinds.dedup();
+        let one_each = kinds.len() == parts.len() && parts.len() > 1;
+        if one_each { parts } else { Vec::new() }
+    };
+    let parts = parts_in(this.e);
+    if !parts.is_empty() {
+        return (parts, None);
+    }
+    let Some(whole) = this.above().find(|e| of_a_date(&e.role)) else {
+        return nothing();
+    };
+    let parts = parts_in(whole);
+    match parts.iter().position(|(_, h)| *h == this.e.handle) {
+        Some(i) => (parts, Some((i, whole.label.clone()))),
+        None => nothing(),
+    }
+}
+
 impl Engine {
     /// Set `t` to `value`, if it is one of the controls that are no text.
     pub(super) async fn set_control(
@@ -848,7 +904,7 @@ impl Engine {
                 if !is_part && !is_whole {
                     return Ok(Set::AsUsual);
                 }
-                let (parts, only) = match self.parts_of(t).await {
+                let (parts, only) = match self.parts_of(run, t, app).await {
                     // It is hardly a date, and nobody can tell now.
                     Err(_) if !is_part && live.role == Role::TextField => {
                         return Ok(Set::AsUsual);
@@ -1645,62 +1701,22 @@ impl Engine {
 
     // --------------------------------------------------------------- dates
 
-    /// The fields that a date or a time is written into, as they come one
-    /// after the other: those in `t`, or, if it is one of them, all that its
-    /// date has, and which it is, with the name of the date. None, if it has
-    /// nothing to do with one.
+    /// The fields that `t` is written into, if it is a date or a time, or one
+    /// of them.
     async fn parts_of(
         &self,
+        run: &Run,
         t: &Resolved,
-    ) -> Result<(Vec<(Part, NativeHandle)>, Option<(usize, String)>), StepError> {
-        let nothing = || Ok((Vec::new(), None));
-        let now = self.raw_snapshot().await?;
-        let same = |e: &RawElement, l: &LiveElement| match l.identity {
-            0 => e.handle == l.handle,
-            identity => e.identity == identity,
-        };
-        let its = |x: &Entry<'_>| x.of.source == t.source;
-        let is_it = |x: &Entry<'_>| its(x) && t.live.as_ref().is_some_and(|l| same(x.e, l));
-        let Some(this) = Entry::all(&now).find(is_it) else {
-            return nothing();
-        };
-        let field = |e: &RawElement| e.role.is_text_input() || matches!(e.role, Role::Other(_));
-        let parts_in = |whole: &RawElement| -> Vec<(Part, NativeHandle)> {
-            let within = |x: &Entry<'_>| x.above().any(|e| std::ptr::eq(e, whole));
-            let fields = Entry::all(&now).filter(|x| its(x) && field(x.e) && within(x));
-            let fields: Vec<&RawElement> = fields.map(|x| x.e).collect();
-            let named = |e: &&RawElement| Part::called(&e.label);
-            let part = |(i, e): (usize, &&RawElement)| {
-                // Safari has no name for the half of the day. It comes after
-                // the minutes, or, as in Korean, before the hour.
-                let nameless = e.label.is_empty() && e.role.is_number_box();
-                let before = fields[..i].iter().rev().find_map(named);
-                let after = fields[i..].iter().find_map(named);
-                let half = before == Some(Part::Minute) || after == Some(Part::Hour);
-                let half = (nameless && half).then_some(Part::Half);
-                Some((named(e).or(half)?, e.handle))
-            };
-            let mut parts: Vec<_> = fields.iter().enumerate().filter_map(part).collect();
-            // It is written last: in Firefox, an hour of 12 makes it PM.
-            parts.sort_by_key(|(p, _)| *p == Part::Half);
-            let mut kinds: Vec<Part> = parts.iter().map(|(p, _)| *p).collect();
-            kinds.sort();
-            kinds.dedup();
-            let one_each = kinds.len() == parts.len() && parts.len() > 1;
-            if one_each { parts } else { Vec::new() }
-        };
-        let parts = parts_in(this.e);
-        if !parts.is_empty() {
-            return Ok((parts, None));
+        app: &AppContext,
+    ) -> Result<DateParts, StepError> {
+        let found = parts_among(&self.raw_snapshot().await?, t);
+        let is_date = |r: &Role| of_a_date(r) && !r.is_text_input();
+        if !found.0.is_empty() || !t.live.as_ref().is_some_and(|l| is_date(&l.role)) {
+            return Ok(found);
         }
-        let Some(whole) = this.above().find(|e| of_a_date(&e.role)) else {
-            return nothing();
-        };
-        let parts = parts_in(whole);
-        match parts.iter().position(|(_, h)| *h == this.e.handle) {
-            Some(i) => Ok((parts, Some((i, whole.label.clone())))),
-            None => nothing(),
-        }
+        // It may be in view by its edge, and its fields not at all. They come
+        // there with the focus.
+        Ok(parts_among(&self.whole(run, t.source, app).await, t))
     }
 
     /// Type `typed` into the field of a part of a date, and tell how that is

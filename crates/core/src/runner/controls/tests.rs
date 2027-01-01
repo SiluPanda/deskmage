@@ -104,6 +104,8 @@ struct Ways {
     fields: Fields,
     /// Whether its boxes say if they are on.
     boxes: Boxes,
+    /// Only the edge of a date is in view, until one of its parts has the focus.
+    edge: bool,
 }
 
 impl Ways {
@@ -209,6 +211,7 @@ const MAC: Ways = Ways {
     typed: None,
     fields: Fields::Mac,
     boxes: Boxes::Tell,
+    edge: false,
 };
 /// Chrome and Edge on Windows.
 const WINDOWS: Ways = Ways {
@@ -538,7 +541,10 @@ impl Page {
             is.push((WITHIN, Role::Group, ":", None, Some(5)));
         }
         let within = is.len() as u32 - 1;
-        for (i, (id, name, _)) in self.its.parts.into_iter().enumerate() {
+        let parts = self.its.parts;
+        let in_view = all || !self.its.edge || parts.iter().any(|p| p.0 == s.focus);
+        let parts = parts.into_iter().enumerate().filter(|_| in_view);
+        for (i, (id, name, _)) in parts {
             let shows = match (s.parts[i].as_str(), name) {
                 ("", _) if self.its.blank => "",
                 ("a", _) if self.its.fields == Fields::Windows => "AM",
@@ -1506,6 +1512,28 @@ async fn a_date_is_typed_part_by_part() {
         let says = if its.undoes { "again" } else { "shows nothing" };
         assert!(lost.contains(says), "{lost}");
     }
+}
+
+/// At the edge of the window there may be the frame of a date, and none of its
+/// parts.
+#[tokio::test(start_paused = true)]
+async fn a_date_is_set_though_its_parts_are_out_of_view() {
+    use ExecMode::{Auto, Background, Drive};
+    for its in [MAC, WINDOWS, LINUX] {
+        for mode in [Auto, Background, Drive] {
+            let (page, e) = Page::new(Ways { edge: true, ..its });
+            let done = set(&e, mode, "Start", "2027-01-18").await;
+            assert_eq!(done, BatchStatus::Completed, "{mode:?}");
+            assert_eq!(page.date(), "01/18/2027", "{mode:?}");
+        }
+    }
+    let (page, e) = Page::new(Ways {
+        edge: true,
+        ..LINUX
+    });
+    let takes = error(&set(&e, Auto, "Start", "14:30").await);
+    assert_eq!(takes, "this takes a date, as in 2027-01-31");
+    assert_eq!(page.date(), "//");
 }
 
 /// Firefox may tell a page of a date only once its last part has lost the
