@@ -49,6 +49,11 @@ All notable changes to `deskmage` are documented in this file.
   not submit it" after the text counts, too.
 - **"I'm checking out at 10:00" is no wish to check anything.** It counted as "let me check it
   first", and the form was not sent.
+- **Fewer needless questions.** "Please arrange a beard trim for …", "can you get me signed up?",
+  "put my application through" and "anna lund, 2 people, friday send it" are orders, too. Of 253
+  such requests that a language model wrote and that no rule was made from, 181 were understood
+  before and 197 after the first of these changes. And "I need to see the doctor" or "I agree to
+  the terms" no longer sound like "not yet".
 - **An empty form is not sent.** If a text said nothing about any field of a form, and you had
   asked to send it, "Submit" was pressed all the same. Now Deskmage asks what goes in the form.
 - **A date at the edge of the window can be set.** When only the frame of a date or a time was in

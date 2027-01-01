@@ -40,6 +40,11 @@ fn holding_back_is_heard() {
         "write an email to Bob that I can check before sending",
         "book the room, but not without asking me",
         "put the answer in my clipboard",
+        "fill in the booking form, I want to check out the form first",
+        "arrange a visit for me, but let me see it before it goes out",
+        "fill in the order and let us do it",
+        "get me signed up, but don't click the last button",
+        "fill in Zanele Moreau for me, I need to do this later",
     ] {
         assert_eq!(sending(request), Sending::ToldNotTo, "{request}");
         assert!(!says_to_send(request), "{request}");
@@ -107,6 +112,33 @@ fn an_order_is_not_held_back() {
         "Fill in the claim from the receipt and turn it in",
         "complete the booking",
         "confirm my booking for Friday",
+        "book a room for me, I'm checking in on Friday and checking out on Sunday",
+        "reserve the room. I will check in late",
+        "Please arrange a beard trim for Rafael Dahl on June 20th",
+        "Hey, can you get me signed up for the swap? My name is Kim Yilmaz",
+        "Can you help me register? My name is Chloe Holm",
+        "please schedule a museum tour for Mei Tanaka, 3 people",
+        "set up an appointment for Noor, make it for 15 March at 10:00",
+        "can you get me in for a skin fade?",
+        "get me set up for the trial class",
+        "Please process a return for order HH-7766. It was sent on 10 July",
+        "Get my dog registered. Let's do 10 March at 10:00",
+        "Get us in for 6 people on Friday. Let's do it!",
+        "Please submit a lunch order for me",
+        "could you please put my application through?",
+        "Book an appointment for Femi. I need to see the doctor on 3 October",
+        "Send the ticket for me. I want a call on 26 May at 10:00",
+        "Register my bike. I agree to the terms",
+        "Send a bug report. The page freezes when I click the button",
+        "Quiero inscribirme para clases de batería el 21 de noviembre",
+        "Por favor, registra a Priya para el 20 de marzo",
+        "Registre a Chloe, início 23 de março",
+        "anna lund, 2 people, friday at 7 send it",
+        "nils holm nils@example.org beard trim 29 december dispatch it please",
+        "Put in the request for Bogdan Kimura, he lives in Gdansk",
+        "Request mail collection for Viktor Weber on 28 January",
+        "please schedule our tasting for 10 March",
+        "Get my quote for 39 Oak Avenue, basic coverage",
     ] {
         assert_eq!(sending(request), Sending::Told, "{request}");
     }
@@ -148,6 +180,13 @@ fn what_goes_in_a_form_is_no_order() {
         "create a note titled Keys: please send the links to Tom",
         "use the contact form to say please send the catalogue to my office",
         "answer the invitation. Message: Thank you. Please book a table for me. Ann",
+        "Put my details on the page: Ann Lee, room 12. I am checking out at 10:00",
+        "Put my details in. I need a call on 24 May at 15:30 about the bill",
+        "Put my details in. I want to discuss my order, it was sent on 10 July",
+        "help me fill in the form",
+        "arrange the windows side by side",
+        "anna lund, 2 people, this is the page to order it",
+        "fill this in, i do not know how to submit it",
     ] {
         assert_eq!(sending(request), Sending::NotTold, "{request}");
         assert!(!says_to_send(request), "{request}");

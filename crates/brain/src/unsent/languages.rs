@@ -88,7 +88,11 @@ const LANGUAGES: &[Language] = &[
                 finaliza_la_compra finaliza_el_pedido finaliza_la_reserva confirmalo confirmala \
                 confirma_la_reserva confirma_mi_reserva confirma_la_cita confirma_mi_asistencia \
                 confirma_la_inscripcion ponme_en_la_lista cancela_mi_suscripcion cancela_la_reserva \
-                cancela_mi_reserva cancela_la_cita cancela_mi_cita acepta_la_invitacion pide_hora pide_cita",
+                cancela_mi_reserva cancela_la_cita cancela_mi_cita acepta_la_invitacion pide_hora pide_cita \
+                registra_a registra_al registre_a inscribe_al quiero_inscribirme quiero_registrarme \
+                quiero_apuntarme quiero_reservar quiero_solicitar necesito_inscribirme necesito_registrarme \
+                necesito_reservar quisiera_reservar quisiera_inscribirme haz_el_envio haz_la_reserva \
+                haz_una_reserva haz_el_pedido haz_la_solicitud",
         please: "por_favor puedes podrias podes puede podria me nos ahora ya si vale ok quiero_que necesito_que",
         signs: "ultimo_paso ultima_pantalla ultimo_clic frena freno parate la_miro lo_miro un_ojo soy_yo antes_quiero hasta_donde me_cuentas me_lo_ensen* me_la_ensen* ensename* quiero_leer* quiero_ver* quiero_revis* quiero_mirar* yo_primero de_momento por_ahora por_el_momento todavia_no aun_no yo_mismo yo_misma visto_bueno mi_ok mi_aprobacion preguntame pregunteme avisame_antes espera espere esperate reviso revisarlo revisarla revise revisemos echarle un_vistazo dejame dejeme para_ahi detente",
         weak: "preparad* prepara preparame decid* pienso pensar pensarlo duda dudas dudando como_quedaria como_seria borrador borradores",
@@ -210,7 +214,9 @@ const LANGUAGES: &[Language] = &[
                 marca_um_horario marque_um_horario marca_uma_mesa marque_uma_mesa finaliza_a_compra \
                 finaliza_a_inscricao finaliza_a_reserva conclui_a_compra conclui_a_inscricao \
                 conclui_a_reserva cancela_a_minha cancele_a_minha cancela_a_reserva cancele_a_reserva \
-                aceita_o_convite aceite_o_convite confirma_minha confirme_minha",
+                aceita_o_convite aceite_o_convite confirma_minha confirme_minha registra_a registra_o \
+                registre_a registre_o registe_a registe_o registrar registar agenda_um* agenda_para agende \
+                agendar solicita solicite solicitar quero_me_inscrever quero_reservar",
         please: "por_favor pode podes voce poderia me agora sim ok ja_podes quero",
         signs: "ultimo_passo ultima_etapa ultimo_clique sou_eu dar_o_aval aval tem_de_dar tem_que_dar ainda_tem ainda_vou ainda_quero ainda_falta como_ficaria para_na para_no para_em pare_na pare_no pare_em leio entrego submeto revejo por_enquanto por_agora ainda_nao eu_mesmo eu_mesma eu_envio eu_mando eu_clico eu_aperto eu_publico que_eu pra_eu para_eu meu_ok meu_aval minha_aprovacao me_pergunt* pergunte_me pergunta_me espera espere aguarde aguarda quero_revisar quero_ver quero_ler dar_uma_olhada pare para_ai",
         weak: "preparad* prepara prepare decid* pensar pensando duvida como_seria rascunho rascunhos",
