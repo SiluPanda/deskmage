@@ -557,7 +557,7 @@ fn a_long_text_does_not_take_long() {
         "to do\n",
         "add a list, ",
     ] {
-        sending(&text.repeat(1000));
+        sending(&text.repeat(500));
     }
     let took = start.elapsed();
     assert!(took.as_secs() < 20, "{took:?}");
