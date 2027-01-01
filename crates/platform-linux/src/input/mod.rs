@@ -374,15 +374,11 @@ impl PlatformInput for PortalInput {
     }
 
     fn post_scroll(&self, at: Point, dx: i32, dy: i32) -> PlatformResult<()> {
-        pointer_allowed(self.scope)?;
-        let s = self.session.clone();
-        self.bus.block(async move {
-            s.move_to(at.x, at.y).await?;
-            let clicks = |by: i32| wheel_clicks(by).cast_signed() * by.signum();
-            s.scroll(clicks(dx), clicks(dy)).await
-        })?;
-        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
-        Ok(())
+        self.turn(at, dx, dy, None)
+    }
+
+    fn post_wheel(&self, at: Point, dx: i32, dy: i32, click: f64) -> PlatformResult<()> {
+        self.turn(at, dx, dy, Some(click))
     }
 
     /// KDE tells where the pointer is. Elsewhere it is where deskmage last
@@ -406,6 +402,20 @@ impl PlatformInput for PortalInput {
 
     fn watch_physical_input(&self, handler: RawEventHandler) -> PlatformResult<StreamHandle> {
         watch::watch_evdev(handler)
+    }
+}
+
+impl PortalInput {
+    fn turn(&self, at: Point, dx: i32, dy: i32, click: Option<f64>) -> PlatformResult<()> {
+        pointer_allowed(self.scope)?;
+        let s = self.session.clone();
+        self.bus.block(async move {
+            s.move_to(at.x, at.y).await?;
+            let clicks = |by: i32| wheel_clicks(by, click).cast_signed() * by.signum();
+            s.scroll(clicks(dx), clicks(dy)).await
+        })?;
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
+        Ok(())
     }
 }
 
@@ -556,6 +566,9 @@ mod tests {
             .post_key(Key::Named(NamedKey::Escape), true, KeyDest::Pid(4242))
             .unwrap();
         input.post_scroll(Point::new(10.0, 10.0), 0, -100).unwrap();
+        input
+            .post_wheel(Point::new(10.0, 10.0), 0, 360, 120.0)
+            .unwrap();
         assert_eq!(
             take(&log),
             [
@@ -568,6 +581,8 @@ mod tests {
                 "Keysym 0xff1b 1",
                 "MotionAbsolute 42 10 10",
                 "Wheel 0 -2",
+                "MotionAbsolute 42 10 10",
+                "Wheel 0 3",
             ]
         );
         // Another app is active: nothing is typed.

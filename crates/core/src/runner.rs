@@ -3955,6 +3955,12 @@ impl Engine {
         }
     }
 
+    /// How far the app of `t` goes for one click of the wheel, if that is known.
+    async fn wheel_goes(&self, t: &Resolved) -> Option<f64> {
+        let (handle, b) = (t.backend_handle()?, self.backend(t.source)?);
+        b.wheel_goes(handle).await.ok().flatten()
+    }
+
     /// Is `t` sure to show at once what a key does to it?
     async fn draws_at_once(&self, t: &Resolved) -> bool {
         match (t.backend_handle(), self.backend(t.source)) {
@@ -5933,7 +5939,8 @@ impl Engine {
                                     if let Some(e) = self.covered(run, t).await.refusal() {
                                         return Err(e);
                                     }
-                                    self.input.scroll(at, *dx, *dy)?
+                                    let click = self.wheel_goes(t).await;
+                                    self.input.scroll(at, *dx, *dy, click)?
                                 }
                                 r => r?,
                             }
@@ -5942,11 +5949,12 @@ impl Engine {
                             if drive {
                                 self.input.mouse_move(t.point)?;
                             }
-                            self.input.scroll(t.point, *dx, *dy)?;
+                            let click = self.wheel_goes(t).await;
+                            self.input.scroll(t.point, *dx, *dy, click)?;
                         }
                         None => {
                             let at = self.input.backend().cursor_position()?;
-                            self.input.scroll(at, *dx, *dy)?;
+                            self.input.scroll(at, *dx, *dy, None)?;
                         }
                     }
                     self.has_scrolled(run, marks).await;
@@ -8853,6 +8861,8 @@ mod page_backend_tests {
         /// whatever text).
         lacks: Mutex<Vec<(u64, ElementOp)>>,
         refuses: Mutex<Vec<(u64, ElementOp)>>,
+        /// How far it goes for a click of the wheel.
+        click: Mutex<Option<f64>>,
         /// Its closed menus, and which looks went into them.
         menus: Mutex<Option<MenuBar>>,
         looks: Mutex<Vec<MenuLook>>,
@@ -8903,6 +8913,7 @@ mod page_backend_tests {
                 takes: Mutex::default(),
                 lacks: Mutex::default(),
                 refuses: Mutex::default(),
+                click: Mutex::default(),
                 menus: Mutex::default(),
                 looks: Mutex::default(),
                 tells: AtomicBool::default(),
@@ -9075,6 +9086,10 @@ mod page_backend_tests {
         fn offers<'a>(&'a self, h: NativeHandle, op: &'a ElementOp) -> PlatformFuture<'a, bool> {
             let lacks = is_among(&self.lacks.lock().unwrap(), h, op);
             Box::pin(async move { Ok(!lacks) })
+        }
+        fn wheel_goes(&self, _: NativeHandle) -> PlatformFuture<'_, Option<f64>> {
+            let goes = *self.click.lock().unwrap();
+            Box::pin(async move { Ok(goes) })
         }
         fn perform(&self, h: NativeHandle, op: ElementOp) -> PlatformFuture<'_, ()> {
             let refuses = is_among(&self.lacks.lock().unwrap(), h, &op)
@@ -9956,6 +9971,34 @@ mod page_backend_tests {
                 assert_eq!(res.is_completed(), goes, "{shows:?}: {:?}", res.status);
             }
             assert_eq!(input.posted().len(), if goes { 2 } else { 0 }, "{shows:?}");
+        }
+    }
+
+    /// One app goes twice as far as another for a click of the wheel. What it
+    /// passes over nobody sees.
+    #[tokio::test(start_paused = true)]
+    async fn the_wheel_turns_as_far_as_this_app_needs() {
+        for goes in [None, Some(120.0)] {
+            for mode in [ExecMode::Auto, ExecMode::Drive] {
+                let (desk, input) = two_windows();
+                *desk.click.lock().unwrap() = goes;
+                let by = ElementOp::ScrollBy { dx: 0, dy: 100 };
+                desk.refuses.lock().unwrap().push((5, by));
+                let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
+                e.observe().await.unwrap();
+                let scroll = Action::Scroll {
+                    target: Some(Target::label("Files")),
+                    dx: 0,
+                    dy: 100,
+                };
+                let res = e.run_batch(one(mode, scroll), None, None).await;
+                assert!(res.is_completed(), "{:?}", res.status);
+                let turned = input.posted().into_iter().find_map(|p| match p {
+                    Posted::Scroll { dy, click, .. } => Some((dy, click)),
+                    _ => None,
+                });
+                assert_eq!(turned, Some((100, goes)), "{mode:?}");
+            }
         }
     }
 

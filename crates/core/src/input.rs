@@ -337,12 +337,23 @@ impl SafeInput {
         Ok(self.backend.knock(dest)?)
     }
 
-    pub fn scroll(&self, at: Point, dx: i32, dy: i32) -> Result<(), InputError> {
+    /// `click`: how far the app goes for one click of the wheel, if that is
+    /// known.
+    pub fn scroll(
+        &self,
+        at: Point,
+        dx: i32,
+        dy: i32,
+        click: Option<f64>,
+    ) -> Result<(), InputError> {
         let _held = self.lock();
         if self.is_fused() {
             return Err(InputError::Fused);
         }
-        self.backend.post_scroll(at, dx, dy)?;
+        match click {
+            Some(click) => self.backend.post_wheel(at, dx, dy, click)?,
+            None => self.backend.post_scroll(at, dx, dy)?,
+        }
         Ok(())
     }
 
@@ -432,6 +443,7 @@ pub mod recording {
             at: Point,
             dx: i32,
             dy: i32,
+            click: Option<f64>,
         },
         /// A key that means nothing.
         Knock(KeyDest),
@@ -482,6 +494,10 @@ pub mod recording {
         }
         pub fn os_held_buttons(&self) -> Vec<MouseButton> {
             self.os_buttons.lock().unwrap().clone()
+        }
+        fn turned(&self, at: Point, dx: i32, dy: i32, click: Option<f64>) {
+            let wheel = Posted::Scroll { at, dx, dy, click };
+            self.log.lock().unwrap().push((Instant::now(), wheel));
         }
         fn releases(&self) -> Result<(), PlatformError> {
             let mut stuck = self.stuck.lock().unwrap();
@@ -536,10 +552,11 @@ pub mod recording {
             Ok(())
         }
         fn post_scroll(&self, at: Point, dx: i32, dy: i32) -> Result<(), PlatformError> {
-            self.log
-                .lock()
-                .unwrap()
-                .push((Instant::now(), Posted::Scroll { at, dx, dy }));
+            self.turned(at, dx, dy, None);
+            Ok(())
+        }
+        fn post_wheel(&self, at: Point, dx: i32, dy: i32, click: f64) -> Result<(), PlatformError> {
+            self.turned(at, dx, dy, Some(click));
             Ok(())
         }
         fn press_lasts(&self) -> Duration {

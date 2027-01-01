@@ -168,24 +168,28 @@ pub fn x11_key(keycode: u8) -> Key {
     evdev_key(u16::from(keycode).saturating_sub(8))
 }
 
-/// How far a click of the wheel scrolls at least, about: in Qt and
-/// Chromium, and in a small view of GTK.
+/// How far a click of the wheel scrolls at least, about: in Qt, and in a small
+/// view of GTK.
 const PIXELS_PER_CLICK: f64 = 50.0;
 /// How much of the view a long scroll is for, mostly.
 const OF_A_PAGE: f64 = 0.7;
 
+/// How far Chromium goes for a click of the wheel, however small its window.
+pub const CHROMIUM_CLICK: f64 = 120.0;
+
 /// Wheel clicks for a scroll of `pixels` (deskmage scrolls in pixels, as on
-/// macOS). GTK 3 and 4 scroll by the height of the view to the power of 2/3
-/// for each, which is not known here. A long scroll tells how high the view
-/// is, though, and must not be longer than that: nobody would see what it
-/// passes over.
+/// macOS) in an app that goes so far for a `click`. If that is not known, it
+/// may be GTK 3 or 4, which scroll by the height of the view to the power of
+/// 2/3 for each. A long scroll tells how high the view is, and must not be
+/// longer than that: nobody would see what it passes over.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-pub fn wheel_clicks(pixels: i32) -> u32 {
+pub fn wheel_clicks(pixels: i32, click: Option<f64>) -> u32 {
     if pixels == 0 {
         return 0;
     }
     let far = f64::from(pixels.unsigned_abs());
-    let click = (far / OF_A_PAGE).powf(2.0 / 3.0).max(PIXELS_PER_CLICK);
+    let gtk = || (far / OF_A_PAGE).powf(2.0 / 3.0).max(PIXELS_PER_CLICK);
+    let click = click.unwrap_or_else(gtk).max(1.0);
     (far / click).round().max(1.0) as u32
 }
 
@@ -248,17 +252,28 @@ mod tests {
 
     #[test]
     fn scrolls_in_pixels_become_whole_wheel_clicks() {
-        assert_eq!(wheel_clicks(0), 0);
-        assert_eq!(wheel_clicks(10), 1, "any scroll moves");
-        assert_eq!(wheel_clicks(-50), 1);
-        assert_eq!(wheel_clicks(120), 2);
-        assert_eq!(wheel_clicks(-300), 5);
+        assert_eq!(wheel_clicks(0, None), 0);
+        assert_eq!(wheel_clicks(10, None), 1, "any scroll moves");
+        assert_eq!(wheel_clicks(-50, None), 1);
+        assert_eq!(wheel_clicks(120, None), 2);
+        assert_eq!(wheel_clicks(-300, None), 5);
+    }
+
+    #[test]
+    fn a_long_scroll_stays_within_a_page_of_chromium() {
+        assert_eq!(wheel_clicks(0, Some(CHROMIUM_CLICK)), 0);
+        assert_eq!(wheel_clicks(-10, Some(CHROMIUM_CLICK)), 1);
+        for page in [250.0, 513.0, 681.0, 893.0, 1600.0] {
+            let clicks = wheel_clicks((page * OF_A_PAGE) as i32, Some(CHROMIUM_CLICK));
+            let scrolled = f64::from(clicks) * CHROMIUM_CLICK / page;
+            assert!((0.45..0.97).contains(&scrolled), "{page}: {scrolled}");
+        }
     }
 
     #[test]
     fn a_long_scroll_stays_within_a_page_of_gtk() {
         for page in [200.0, 400.0, 900.0, 1600.0, 2800.0] {
-            let clicks = f64::from(wheel_clicks((page * OF_A_PAGE) as i32));
+            let clicks = f64::from(wheel_clicks((page * OF_A_PAGE) as i32, None));
             let scrolled = clicks * f64::powf(page, 2.0 / 3.0) / page;
             assert!((0.5..0.85).contains(&scrolled), "{page}: {scrolled}");
         }

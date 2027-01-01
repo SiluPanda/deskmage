@@ -56,6 +56,10 @@ All notable changes to `deskmage` are documented in this file.
   the terms" no longer sound like "not yet".
 - **An empty form is not sent.** If a text said nothing about any field of a form, and you had
   asked to send it, "Submit" was pressed all the same. Now Deskmage asks what goes in the form.
+- **Scrolling in Chrome on Linux skips nothing.** One click of the wheel goes more than twice as
+  far there as in other apps. In a small window "scroll down" went on by more than a screenful, and
+  the model never saw what was in between. The same goes for other browsers and apps that are made
+  with Chromium.
 - **A date at the edge of the window can be set.** When only the frame of a date or a time was in
   view, and what it is typed into was not, the step failed with "it did not work".
 - **A scroll is over when the page has moved.** In a browser, Deskmage sometimes looked before

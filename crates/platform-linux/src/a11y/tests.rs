@@ -3237,6 +3237,8 @@ async fn a_field_may_have_to_be_left_before_its_app_reads_it() {
         assert_eq!(read, reads, "{toolkit}");
         let offers = ax.offers(date, &ElementOp::Focus).await.unwrap();
         assert_eq!(offers, focuses, "{toolkit}");
+        let goes = ax.wheel_goes(date).await.unwrap();
+        assert_eq!(goes, (toolkit == "a page").then_some(120.0), "{toolkit}");
     }
 }
 

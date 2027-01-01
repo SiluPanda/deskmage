@@ -64,6 +64,7 @@ use tokio::task::JoinSet;
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant};
 
 use crate::dbus::{BusThread, CALL_TIMEOUT, call, next_message, property};
+use crate::keys::CHROMIUM_CLICK;
 use crate::kwin::KwinWindows;
 use crate::session::{DisplayKind, Session};
 use crate::windows::{self, Place, Window, Windows, X11Windows, fits};
@@ -4274,6 +4275,20 @@ impl PlatformAccessibility for LinuxAccessibility {
                 .run(async move {
                     let conn = inner.conn().await?;
                     Ok(is_a_browsers_own(&attributes(&conn, &obj).await?))
+                })
+                .await
+        })
+    }
+
+    fn wheel_goes(&self, handle: NativeHandle) -> PlatformFuture<'_, Option<f64>> {
+        Box::pin(async move {
+            let obj = self.object(handle)?;
+            let inner = self.inner.clone();
+            self.bus
+                .run(async move {
+                    let conn = inner.conn().await?;
+                    let a = inner.app(&conn, &obj.bus).await;
+                    Ok(a.chromium.then_some(CHROMIUM_CLICK))
                 })
                 .await
         })

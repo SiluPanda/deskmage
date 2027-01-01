@@ -39,7 +39,7 @@ use x11rb::wrapper::ConnectionExt as _;
 use crate::capture::connect_display;
 use crate::keys::{char_keysym, key_keysym, wheel_clicks};
 use crate::layout::{self, Layouts, Stroke};
-use crate::windows::coord;
+use crate::windows::{apps_scale, coord};
 
 /// How long an app has to say that it has read what was typed, while more
 /// waits to be typed: GNOME takes one for dead after as long.
@@ -148,14 +148,14 @@ pub fn button(b: MouseButton) -> u8 {
 }
 
 /// Wheel buttons for a scroll (`dy > 0` down, `dx > 0` right), with how
-/// many clicks each.
-pub fn wheel(dx: i32, dy: i32) -> Vec<(u8, u32)> {
+/// many clicks each in an app that goes so far for a `click`.
+pub fn wheel(dx: i32, dy: i32, click: Option<f64>) -> Vec<(u8, u32)> {
     let mut v = Vec::new();
     if dy != 0 {
-        v.push((if dy > 0 { 5 } else { 4 }, wheel_clicks(dy)));
+        v.push((if dy > 0 { 5 } else { 4 }, wheel_clicks(dy, click)));
     }
     if dx != 0 {
-        v.push((if dx > 0 { 7 } else { 6 }, wheel_clicks(dx)));
+        v.push((if dx > 0 { 7 } else { 6 }, wheel_clicks(dx, click)));
     }
     v
 }
@@ -835,6 +835,20 @@ impl X11Input {
         super::keys_allowed(dest, self.scope, |p| x.goes_to(p))
     }
 
+    fn turn(&self, at: Point, dx: i32, dy: i32, click: Option<f64>) -> PlatformResult<()> {
+        super::pointer_allowed(self.scope)?;
+        let x = self.x();
+        let (px, py) = (coord(at.x), coord(at.y));
+        x.fake(xproto::MOTION_NOTIFY_EVENT, 0, px, py)?;
+        for (b, clicks) in wheel(dx, dy, click) {
+            for _ in 0..clicks.min(100) {
+                x.fake(xproto::BUTTON_PRESS_EVENT, b, px, py)?;
+                x.fake(xproto::BUTTON_RELEASE_EVENT, b, px, py)?;
+            }
+        }
+        x.sync()
+    }
+
     fn modifiers(&self, x: &mut X11, mods: Modifiers, down: bool) -> PlatformResult<()> {
         let keys = || {
             mods.iter()
@@ -915,17 +929,17 @@ impl PlatformInput for X11Input {
     }
 
     fn post_scroll(&self, at: Point, dx: i32, dy: i32) -> PlatformResult<()> {
-        super::pointer_allowed(self.scope)?;
-        let x = self.x();
-        let (px, py) = (coord(at.x), coord(at.y));
-        x.fake(xproto::MOTION_NOTIFY_EVENT, 0, px, py)?;
-        for (b, clicks) in wheel(dx, dy) {
-            for _ in 0..clicks.min(100) {
-                x.fake(xproto::BUTTON_PRESS_EVENT, b, px, py)?;
-                x.fake(xproto::BUTTON_RELEASE_EVENT, b, px, py)?;
-            }
-        }
-        x.sync()
+        self.turn(at, dx, dy, None)
+    }
+
+    /// The places on the screen are in its own pixels. An app that draws larger
+    /// goes farther, too.
+    fn post_wheel(&self, at: Point, dx: i32, dy: i32, click: f64) -> PlatformResult<()> {
+        let larger = {
+            let x = self.x();
+            apps_scale(&x.conn, x.root)
+        };
+        self.turn(at, dx, dy, Some(click * larger))
     }
 
     fn press_lasts(&self) -> Duration {
@@ -1609,6 +1623,11 @@ mod tests {
             ]
         );
         assert_eq!(input.cursor_position().unwrap(), Point::new(10.0, 10.0));
+        input
+            .post_wheel(Point::new(10.0, 10.0), 0, 130, 120.0)
+            .unwrap();
+        let once = ["Motion 10 10", "ButtonPress 5", "ButtonRelease 5"];
+        assert_eq!(fake.take_log(), once);
     }
 
     #[test]
@@ -1625,11 +1644,12 @@ mod tests {
         assert_eq!(button(MouseButton::Left), 1);
         assert_eq!(button(MouseButton::Middle), 2);
         assert_eq!(button(MouseButton::Right), 3);
-        assert_eq!(wheel(0, 120), [(5, 2)]);
-        assert_eq!(wheel(0, -50), [(4, 1)]);
-        assert_eq!(wheel(-10, 0), [(6, 1)]);
-        assert_eq!(wheel(100, -100), [(4, 2), (7, 2)]);
-        assert!(wheel(0, 0).is_empty());
+        assert_eq!(wheel(0, 120, None), [(5, 2)]);
+        assert_eq!(wheel(0, -50, None), [(4, 1)]);
+        assert_eq!(wheel(-10, 0, None), [(6, 1)]);
+        assert_eq!(wheel(100, -100, None), [(4, 2), (7, 2)]);
+        assert_eq!(wheel(0, 360, Some(120.0)), [(5, 3)]);
+        assert!(wheel(0, 0, None).is_empty());
         assert_eq!(coord(70000.0), i16::MAX);
         assert_eq!(coord(-3.6), -4);
     }

@@ -343,6 +343,12 @@ pub trait PlatformAccessibility: Send + Sync {
         Box::pin(async { Ok(Taken::Heard) })
     }
 
+    /// How far the app that this is in goes for one click of the wheel, in
+    /// pixels as it draws them. `None`: that is not known.
+    fn wheel_goes(&self, _handle: NativeHandle) -> PlatformFuture<'_, Option<f64>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Does this text field in a page show at once what a key does to it, as
     /// those of the browser do? An editor that the page made may draw a new
     /// line a moment later, and what is typed before that goes astray. `false`,
@@ -556,6 +562,11 @@ pub trait PlatformInput: Send + Sync {
     fn post_text(&self, text: &str, dest: KeyDest) -> PlatformResult<()>;
     fn post_mouse(&self, ev: MouseEvent) -> PlatformResult<()>;
     fn post_scroll(&self, at: Point, dx: i32, dy: i32) -> PlatformResult<()>;
+    /// [`Self::post_scroll`] in an app that goes so far for one `click` of the
+    /// wheel. Only where the wheel turns by clicks does that matter.
+    fn post_wheel(&self, at: Point, dx: i32, dy: i32, _click: f64) -> PlatformResult<()> {
+        self.post_scroll(at, dx, dy)
+    }
     fn cursor_position(&self) -> PlatformResult<Point>;
 
     /// Wait until an app that is [`PlatformError::Behind`] has read what was
