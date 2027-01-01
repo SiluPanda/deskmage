@@ -94,6 +94,7 @@ pub mod pattern {
     pub const SELECTION_ITEM: i32 = 10010;
     pub const TEXT: i32 = 10014;
     pub const TOGGLE: i32 = 10015;
+    pub const SCROLL_ITEM: i32 = 10017;
     pub const LEGACY_IACCESSIBLE: i32 = 10018;
 }
 

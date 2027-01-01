@@ -62,6 +62,10 @@ pub enum PlatformError {
     /// there would be blind.
     #[error("nobody can tell what is at that place of the screen")]
     Blind,
+    /// The pointer cannot go there: at the nearest edge, where the system would
+    /// put it instead, is something else.
+    #[error("({x}, {y}) is on none of the screens")]
+    OffScreen { x: i32, y: i32 },
     /// A field takes no such value: what it does take. Small models are told
     /// it word for word, so nothing that an app says belongs in it.
     #[error("{0}")]
@@ -95,6 +99,23 @@ fn it_has(choices: &[String]) -> String {
 impl PlatformError {
     pub fn unsupported(what: impl Into<String>) -> Self {
         PlatformError::Unsupported(what.into())
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn off_screen(at: Point) -> Self {
+        PlatformError::OffScreen {
+            x: at.x.round() as i32,
+            y: at.y.round() as i32,
+        }
+    }
+}
+
+/// Is `at` on one of the `screens`, for [`PlatformInput::reaches`]? Where nobody
+/// knows of any, that is no reason to refuse it.
+pub fn on_a_screen(screens: &[Rect], at: Point) -> PlatformResult<()> {
+    match screens.is_empty() || screens.iter().any(|s| s.contains(at)) {
+        true => Ok(()),
+        false => Err(PlatformError::off_screen(at)),
     }
 }
 
@@ -439,10 +460,11 @@ pub trait PlatformAccessibility: Send + Sync {
         })
     }
 
-    /// Bring the element into view, clear of what covers the edges of its
-    /// page, before a click in its middle is judged. Has it moved? (Only a
-    /// page does this: what is out of view in an app is not listed.)
-    fn bring_into_view(&self, _handle: NativeHandle) -> PlatformFuture<'_, bool> {
+    /// Have its app bring the element into view, before a click in its middle is
+    /// judged. Was anything done for that? The element may take a moment to get
+    /// there. `clear`: also of what covers the edges of its page (DevTools sees
+    /// to that always), so that it comes to the middle.
+    fn bring_into_view(&self, _handle: NativeHandle, _clear: bool) -> PlatformFuture<'_, bool> {
         Box::pin(async { Ok(false) })
     }
 
@@ -625,9 +647,11 @@ pub trait PlatformInput: Send + Sync {
         Ok(Duration::ZERO)
     }
 
-    /// Can the pointer go to `at`? Not to each screen, on Wayland: only to
-    /// those that the person shares. A drag asks for both its ends before it
-    /// takes anything.
+    /// Can the pointer go to `at`? Not where no screen is
+    /// ([`PlatformError::OffScreen`]), and on Wayland not to each screen: only
+    /// to those that the person shares. [`SafeInput`](crate::input::SafeInput)
+    /// asks before it sends the pointer anywhere, and a drag asks for both its
+    /// ends before it takes anything.
     fn reaches(&self, _at: Point) -> PlatformResult<()> {
         Ok(())
     }

@@ -11,6 +11,9 @@
 //! The fuse check and the post happen under the same lock as the release, so
 //! there is no window in which a concurrent step can sneak a press in after
 //! the release (property-tested with racing threads).
+//!
+//! Nor does it send the pointer where no screen is: every system takes it to
+//! the nearest edge of one then, and what is there would get the click.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -236,6 +239,7 @@ impl SafeInput {
             Some(b) => MouseEventKind::Drag(*b),
             None => MouseEventKind::Move,
         };
+        self.backend.reaches(at)?;
         self.backend.post_mouse(MouseEvent {
             kind,
             at,
@@ -258,6 +262,7 @@ impl SafeInput {
         if self.is_fused() {
             return Err(InputError::Fused);
         }
+        self.backend.reaches(at)?;
         self.backend.post_mouse(MouseEvent {
             kind: MouseEventKind::Down(button),
             at,
@@ -301,6 +306,7 @@ impl SafeInput {
         stop: &CancellationToken,
     ) -> Result<(), InputError> {
         self.check_guard(at)?;
+        self.backend.reaches(at)?;
         let (mods, dest) = (Modifiers::from_list(modifiers), KeyDest::Hid);
         let lasts = self.backend.press_lasts();
         let mut pressed: Vec<Modifier> = Vec::new();
@@ -350,6 +356,7 @@ impl SafeInput {
         if self.is_fused() {
             return Err(InputError::Fused);
         }
+        self.backend.reaches(at)?;
         match click {
             Some(click) => self.backend.post_wheel(at, dx, dy, click)?,
             None => self.backend.post_scroll(at, dx, dy)?,
@@ -466,6 +473,8 @@ pub mod recording {
         pub shortcut: Duration,
         /// How long a knock takes to arrive here.
         pub knock: Duration,
+        /// The screens, where there are ends to them.
+        pub screens: Vec<Rect>,
     }
 
     impl RecordingInput {
@@ -571,6 +580,9 @@ pub mod recording {
                 log.push((Instant::now(), Posted::Knock(dest)));
             }
             Ok(self.knock)
+        }
+        fn reaches(&self, at: Point) -> Result<(), PlatformError> {
+            crate::platform::on_a_screen(&self.screens, at)
         }
         fn cursor_position(&self) -> Result<Point, PlatformError> {
             Ok(Point::default())

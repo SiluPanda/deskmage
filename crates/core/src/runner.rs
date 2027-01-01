@@ -79,7 +79,7 @@ use crate::sovereignty::{
 };
 use crate::telemetry::{Clock, TurnClocks};
 use crate::token::ElementToken;
-use crate::under::{Under, in_tooltip, is_layer, takes_clicks, under};
+use crate::under::{Under, in_tooltip, is_a_window, is_layer, takes_clicks, under};
 
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
@@ -268,6 +268,11 @@ pub enum StepError {
     /// another app's window, or a dialog or a menu of the same app.
     #[error("{0} covers the target: a click there would land in it")]
     Covered(String),
+    /// What the pointer was to go to is where nobody sees it: on no screen, or
+    /// beyond the end of its window or of what scrolls it. Its app did not
+    /// bring it back.
+    #[error("{0} is out of sight: it has to be scrolled into view first")]
+    OutOfSight(String),
     /// No app goes by that name. The error names some that there are.
     #[error("no app is called {name:?}{}", there_are(.installed))]
     NoSuchApp {
@@ -330,6 +335,7 @@ impl StepError {
             StepError::Busy => "busy",
             StepError::NotFrontmost { .. } => "not_frontmost",
             StepError::Covered(_) => "covered",
+            StepError::OutOfSight(_) => "out_of_sight",
             StepError::NoTextField { .. } => "no_text_field",
             StepError::StillEmpty(_) => "still_empty",
             StepError::ForAPerson(_) => "for_a_person",
@@ -346,6 +352,7 @@ impl StepError {
                 | StepError::ChangedDuringConfirmation
                 | StepError::NotFrontmost { .. }
                 | StepError::Covered(_)
+                | StepError::OutOfSight(_)
                 | StepError::NoTextField { .. }
                 | StepError::Platform(PlatformError::ElementGone)
         )
@@ -2683,7 +2690,11 @@ impl Engine {
             self.wait_resumed(run, index).await?;
         }
         let gone = |e: PlatformError| refused(index, e.into());
-        if !page.bring_into_view(live.handle).await.map_err(gone)? {
+        if !page
+            .bring_into_view(live.handle, true)
+            .await
+            .map_err(gone)?
+        {
             return Ok(t);
         }
         let live = page.read_live(live.handle).await.map_err(gone)?;
@@ -4888,7 +4899,7 @@ impl Engine {
             for p in [Some(near), Some(to), None] {
                 let rested = Instant::now() + DROP_RESTS / 3;
                 self.hold(run, tokio::time::sleep_until(rested)).await?;
-                if let Some(p) = p {
+                if let Some(p) = p.filter(|p| reaches(*p).is_ok()) {
                     self.input.mouse_move(p).map_err(|e| fail(e.into()))?;
                 }
             }
@@ -5674,6 +5685,9 @@ impl Engine {
             self.take_the_mouse(run, index, target, judged).await?;
             let mut first = None;
             for t in places.iter().filter(|t| t.place().is_some()) {
+                if let Some(e) = self.unseen(t).await {
+                    return Err(refused(index, e));
+                }
                 match self.covered(run, t).await {
                     // The pointer comes here first, and may clear it away.
                     c @ (Cover::Nothing | Cover::Unknown) if first.is_none() => {
@@ -6045,6 +6059,9 @@ impl Engine {
                             {
                                 Err(StepError::Platform(PlatformError::Unsupported(_))) => {
                                     let at = t.place().ok_or_else(|| t.nowhere())?;
+                                    if let Some(e) = self.unseen(t).await {
+                                        return Err(e);
+                                    }
                                     // The wheel turns what is on top.
                                     if let Some(e) = self.covered(run, t).await.refusal() {
                                         return Err(e);
@@ -6534,6 +6551,15 @@ impl Engine {
                     && lands_in_the_middle(action, run.mode, t.source) =>
             {
                 match self.in_view(run, index, t).await {
+                    Ok(t) => Some(t),
+                    Err(end) => return stop_with(run, end, None, String::new()),
+                }
+            }
+            t => t,
+        };
+        let target = match target {
+            Some(t) if t.source != ElementSource::Cdp && goes_to_it(action, run.mode, &t) => {
+                match self.in_sight(run, index, action, t).await {
                     Ok(t) => Some(t),
                     Err(end) => return stop_with(run, end, None, String::new()),
                 }
@@ -7448,6 +7474,13 @@ fn takes_the_pointer(action: &Action, mode: ExecMode, t: &Resolved) -> bool {
             Action::Scroll { .. } | Action::Drag { .. } => true,
             _ => false,
         }
+}
+
+/// May the step send the pointer to `t`, an element of an app? A scroll does
+/// where the app does not scroll it itself.
+fn goes_to_it(action: &Action, mode: ExecMode, t: &Resolved) -> bool {
+    let scrolls = mode != ExecMode::DryRun && matches!(action, Action::Scroll { .. });
+    t.live.is_some() && (scrolls || takes_the_pointer(action, mode, t))
 }
 
 /// Is this click done in the page that has `t`? A page that does not know
@@ -10765,6 +10798,7 @@ mod page_backend_tests {
         use crate::platform::MouseEventKind::{Down, Drag, Move, Up};
         for (x, goes) in [(700.0, false), (1000.0, true)] {
             let mut parts = two_windows().0.parts.clone();
+            parts[0].elements[0].frame = Rect::new(0.0, 0.0, 1100.0, 600.0);
             for (id, label, x) in [(20, "Letter", 100.0), (21, "Letters", x)] {
                 let mut there = el(id, Role::StaticText, label, Some(0));
                 there.frame = Rect::new(x - 5.0, 5.0, 10.0, 10.0);

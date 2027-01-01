@@ -736,16 +736,24 @@ mod tests {
         assert!(safe.held_buttons().is_empty());
     }
 
-    /// The place has gone before the press that holds Control.
+    /// The place goes before the press that holds Control: after deskmage has
+    /// asked for it, or before that. Then no key goes down at all.
     #[test]
     fn a_press_that_fails_leaves_no_key_down() {
         let (input, log, _server) = input(None, None);
-        let safe = SafeInput::new(Arc::new(input));
+        let (left, gone) = (MouseButton::Left, Point::new(-50.0, 30.0));
         let control = Modifiers::NONE.with(Modifier::Control);
-        let gone = Point::new(-50.0, 30.0);
-        let press = safe.mouse_down(MouseButton::Left, gone, 1, control);
+        let press = input.post_mouse(MouseEvent {
+            kind: MouseEventKind::Down(left),
+            at: gone,
+            click_count: 1,
+            modifiers: control,
+        });
         assert!(press.is_err());
         assert_eq!(take(&log), ["Keysym 0xffe3 1", "Keysym 0xffe3 0"]);
+        let safe = SafeInput::new(Arc::new(input));
+        assert!(safe.mouse_down(left, gone, 1, control).is_err());
+        assert!(take(&log).is_empty());
     }
 
     #[test]

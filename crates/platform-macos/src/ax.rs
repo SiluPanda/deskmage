@@ -460,6 +460,11 @@ impl PlatformAccessibility for MacAccessibility {
         }
     }
 
+    /// A browser puts it in the middle right away.
+    fn bring_into_view(&self, handle: NativeHandle, clear: bool) -> PlatformFuture<'_, bool> {
+        Box::pin(blocking(move || Ok(!clear && ffi::ax_show(handle.0))))
+    }
+
     fn taken(&self, handle: NativeHandle) -> PlatformFuture<'_, Taken> {
         Box::pin(blocking(move || Ok(ffi::ax_taken(handle.0))))
     }

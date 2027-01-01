@@ -820,6 +820,7 @@ fn reason<'a>(a: &Action, e: &'a StepError) -> Cow<'a, str> {
         | StepError::Platform(PlatformError::NotFound(_)) => "it is not there",
         StepError::Token(_)
         | StepError::Shifted(_)
+        | StepError::OutOfSight(_)
         | StepError::ChangedDuringConfirmation
         | StepError::NotFrontmost { .. }
         | StepError::Platform(PlatformError::ElementGone) => "the screen changed",

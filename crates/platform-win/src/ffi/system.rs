@@ -9,7 +9,9 @@ use deskmage_core::geometry::Point;
 use deskmage_core::snapshot::AppContext;
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, POINT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
-use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
+use windows::Win32::Graphics::Gdi::{
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MonitorFromPoint,
+};
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid, TOKEN_ELEVATION,
     TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevation, TokenIntegrityLevel,
@@ -49,12 +51,22 @@ pub fn dpi_aware() {
     });
 }
 
-/// The scale of the monitor that `at` is on, or is nearest to (1.0 at 96 DPI).
-pub fn scale_at(at: Point) -> f64 {
-    let at = POINT {
+fn in_pixels(at: Point) -> POINT {
+    POINT {
         x: at.x.round() as i32,
         y: at.y.round() as i32,
-    };
+    }
+}
+
+/// Is `at` on any monitor?
+pub fn on_a_monitor(at: Point) -> bool {
+    // SAFETY: a plain query; the handle is only compared with none.
+    !unsafe { MonitorFromPoint(in_pixels(at), MONITOR_DEFAULTTONULL) }.is_invalid()
+}
+
+/// The scale of the monitor that `at` is on, or is nearest to (1.0 at 96 DPI).
+pub fn scale_at(at: Point) -> f64 {
+    let at = in_pixels(at);
     let (mut x, mut y) = (0u32, 0u32);
     // SAFETY: a monitor's handle and out pointers valid for the call.
     let ok = unsafe {

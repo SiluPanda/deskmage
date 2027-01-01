@@ -20,11 +20,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use deskmage_core::action::MouseButton;
-use deskmage_core::geometry::Point;
+use deskmage_core::geometry::{Point, Rect};
 use deskmage_core::keys::{Key, Modifiers};
 use deskmage_core::platform::{
     KeyDest, MouseEvent, MouseEventKind, PlatformError, PlatformFuture, PlatformInput,
-    PlatformResult, RawEventHandler, StreamHandle, TooltipHere,
+    PlatformResult, RawEventHandler, StreamHandle, TooltipHere, on_a_screen,
 };
 use x11rb::connection::Connection as _;
 use x11rb::protocol::Event;
@@ -36,7 +36,7 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-use crate::capture::connect_display;
+use crate::capture::{connect_display, x11_displays};
 use crate::keys::{char_keysym, key_keysym, wheel_clicks};
 use crate::layout::{self, Layouts, Stroke};
 use crate::windows::{apps_scale, coord};
@@ -166,6 +166,8 @@ fn x_err(e: impl std::fmt::Display) -> PlatformError {
 
 struct X11 {
     conn: RustConnection,
+    /// Its number, and its root window.
+    screen: usize,
     root: xproto::Window,
     xkb: bool,
     layouts: Layouts,
@@ -217,6 +219,7 @@ impl X11 {
         let asked = conn.setup().resource_id_base;
         let mut x = X11 {
             conn,
+            screen,
             root,
             xkb,
             layouts: Layouts::default(),
@@ -946,6 +949,16 @@ impl PlatformInput for X11Input {
         PRESS_LASTS
     }
 
+    /// The server takes the pointer to the nearest edge for any other place.
+    fn reaches(&self, at: Point) -> PlatformResult<()> {
+        let screens = {
+            let x = self.x();
+            x11_displays(&x.conn, x.screen)?
+        };
+        let screens: Vec<Rect> = screens.into_iter().map(|d| d.frame).collect();
+        on_a_screen(&screens, at)
+    }
+
     fn cursor_position(&self) -> PlatformResult<Point> {
         self.x().pointer()
     }
@@ -1628,6 +1641,30 @@ mod tests {
             .unwrap();
         let once = ["Motion 10 10", "ButtonPress 5", "ButtonRelease 5"];
         assert_eq!(fake.take_log(), once);
+    }
+
+    /// A server takes the pointer to the nearest edge for a place that none of
+    /// its monitors shows, and whatever is there would get the click.
+    #[test]
+    fn the_pointer_goes_to_no_place_that_no_monitor_shows() {
+        let (fake, input) = display(0);
+        fake.state.lock().unwrap().monitors = vec![(0, 0, 1280, 1024), (1280, 0, 640, 480)];
+        let safe = SafeInput::new(Arc::new(input));
+        for (x, y, shown) in [
+            (1279.0, 1023.0, true),
+            (1900.0, 300.0, true),
+            (1900.0, 600.0, false),
+            (600.0, 1049.0, false),
+            (-5.0, 300.0, false),
+        ] {
+            let at = Point::new(x, y);
+            let moved = safe.mouse_move(at);
+            let pressed = safe.mouse_down(MouseButton::Left, at, 1, Modifiers::NONE);
+            safe.release_held();
+            assert_eq!((moved.is_ok(), pressed.is_ok()), (shown, shown), "{at:?}");
+            let sent = fake.take_log();
+            assert_eq!(!sent.is_empty(), shown, "{at:?}: {sent:?}");
+        }
     }
 
     #[test]

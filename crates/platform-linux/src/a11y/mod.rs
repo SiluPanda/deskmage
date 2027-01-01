@@ -1586,6 +1586,28 @@ fn action_for(op: &ElementOp, names: &[String]) -> Option<usize> {
     }
 }
 
+/// Does Firefox press this, though it lists no action? It lists one only where
+/// the element hears the click itself, and many pages hear it further out. Only
+/// controls that have no others in them: a click in the middle of a list's
+/// entry goes to the link there.
+fn pressed_unlisted(a: &AppInfo, op: &ElementOp, role: u32, names: &[String]) -> bool {
+    a.gecko
+        && *op == ElementOp::Press
+        && names.is_empty()
+        && matches!(
+            role,
+            role::BUTTON
+                | role::TOGGLE_BUTTON
+                | role::CHECK_BOX
+                | role::RADIO_BUTTON
+                | role::PAGE_TAB
+                | role::LINK
+                | role::MENU_ITEM
+                | role::CHECK_MENU_ITEM
+                | role::RADIO_MENU_ITEM
+        )
+}
+
 /// Is this a field to type into? What it calls "activate" is what Return
 /// does there: in a chat it sends the message. A press or a click by a
 /// person only puts the cursor in it.
@@ -1636,7 +1658,8 @@ async fn offers(
     if !info.has(ACTION) || a.gtk3 && opens_a_dialog(&info) {
         return Ok(false);
     }
-    Ok(action_for(op, &action_names(conn, obj).await?).is_some())
+    let names = action_names(conn, obj).await?;
+    Ok(action_for(op, &names).is_some() || pressed_unlisted(a, op, info.role, &names))
 }
 
 /// Give a number box the number that `text` says. As text it would look
@@ -1823,10 +1846,15 @@ async fn perform(
                 }
                 _ => "this element cannot be pressed; it is clicked in auto or drive mode",
             };
-            let i = action_for(&op, &names).ok_or_else(|| PlatformError::unsupported(none))?;
+            let none = || PlatformError::unsupported(none);
+            let listed = action_for(&op, &names);
+            let unlisted = pressed_unlisted(a, &op, info.role, &names).then_some(0);
+            let i = listed.or(unlisted).ok_or_else(none)?;
             let done: bool = call(conn, b, p, ACTION, "DoAction", &(i as i32,)).await?;
-            done.then_some(())
-                .ok_or_else(|| refused(&format!("do {:?}", names[i])))
+            done.then_some(()).ok_or_else(|| match names.get(i) {
+                Some(name) => refused(&format!("do {name:?}")),
+                None => none(),
+            })
         }
         ElementOp::Focus => {
             if !info.has(COMPONENT) {
@@ -2065,6 +2093,46 @@ async fn opened_at(conn: &Connection, window: &ObjRef, at: Point, coords: u32) -
         }
     }
     window.clone()
+}
+
+/// Have its app bring `obj` into view: what scrolls it goes only as far as it
+/// has to. `clear`: to the middle of the page, where nothing stays that was put
+/// at an edge. Only browsers do that. GTK and Qt say that they did not, or do
+/// not know the call.
+async fn bring_into_view(
+    conn: &Connection,
+    obj: &ObjRef,
+    clear: bool,
+    coords: u32,
+) -> PlatformResult<bool> {
+    /// `ATSPI_SCROLL_ANYWHERE`.
+    const ANYWHERE: u32 = 6;
+    let (b, p) = (obj.bus.as_str(), obj.path.as_str());
+    let done: PlatformResult<bool> = if clear {
+        let pages = pages_around(conn, obj).await?;
+        let Some(page) = pages.first() else {
+            return Ok(false);
+        };
+        let (page, own) = tokio::join!(extents(conn, page, coords), bounds(conn, obj, coords));
+        let (Some(page), own) = (page?, own?) else {
+            return Ok(false);
+        };
+        let (from, to) = (own.center(), page.center());
+        let aside = from.x < page.x || from.x >= page.max_x();
+        let x = if aside { to.x - own.w / 2.0 } else { own.x };
+        let to = (
+            coords,
+            x.round() as i32,
+            (to.y - own.h / 2.0).round() as i32,
+        );
+        call(conn, b, p, COMPONENT, "ScrollToPoint", &to).await
+    } else {
+        call(conn, b, p, COMPONENT, "ScrollTo", &(ANYWHERE,)).await
+    };
+    match done {
+        Err(PlatformError::Unsupported(_)) => Ok(false),
+        done => done,
+    }
 }
 
 /// The pages that `obj` is in, the outermost first. There is none around the
@@ -4377,6 +4445,22 @@ impl PlatformAccessibility for LinuxAccessibility {
                 .run(async move {
                     let conn = inner.conn().await?;
                     Ok(is_a_browsers_own(&attributes(&conn, &obj).await?))
+                })
+                .await
+        })
+    }
+
+    fn bring_into_view(&self, handle: NativeHandle, clear: bool) -> PlatformFuture<'_, bool> {
+        Box::pin(async move {
+            let obj = self.object(handle)?;
+            let inner = self.inner.clone();
+            self.bus
+                .run(async move {
+                    let conn = inner.conn().await?;
+                    let a = inner.app(&conn, &obj.bus).await;
+                    let coords = inner.reads(&a)?.coords();
+                    let done = bring_into_view(&conn, &obj, clear, coords).await;
+                    inner.told(&obj.bus, done)
                 })
                 .await
         })

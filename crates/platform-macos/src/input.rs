@@ -117,6 +117,14 @@ impl PlatformInput for MacInput {
             .map_err(|c| post_error("scroll", c))
     }
 
+    /// What goes to one app alone does not move the pointer.
+    fn reaches(&self, at: Point) -> PlatformResult<()> {
+        match self.scope.is_some() || ffi::on_a_display(at.x, at.y) {
+            true => Ok(()),
+            false => Err(PlatformError::off_screen(at)),
+        }
+    }
+
     fn cursor_position(&self) -> PlatformResult<Point> {
         ffi::cursor()
             .map(|(x, y)| Point::new(x, y))

@@ -706,6 +706,8 @@ impl<'a> Look<'a> {
         let object = |e: &Element| {
             let title = matches!(e.role, Role::Window | Role::Application);
             let name = label_key(&e.label);
+            // Firefox says what a page is called only after what is in it.
+            let title = title || e.role == Role::WebArea && name.is_empty();
             let mut its = at.get(&(e.source, e.identity))?.clone();
             its.retain(|n| {
                 let now = seen[*n].1;

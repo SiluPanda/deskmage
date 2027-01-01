@@ -118,6 +118,14 @@ public func od_alert(_ title: UnsafePointer<CChar>?, _ text: UnsafePointer<CChar
     return true
 }
 
+/// Is the place on any display? Posted elsewhere, a click goes to the nearest
+/// edge of one.
+@_cdecl("od_on_a_display")
+public func od_on_a_display(_ x: Double, _ y: Double) -> Bool {
+    var count: UInt32 = 0
+    return CGGetDisplaysWithPoint(CGPoint(x: x, y: y), 0, nil, &count) == .success && count > 0
+}
+
 /// Values written per display by `od_displays`.
 let displayRecord = 8
 

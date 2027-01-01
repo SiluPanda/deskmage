@@ -306,6 +306,13 @@ impl PlatformInput for WinInput {
         send(&inputs)
     }
 
+    fn reaches(&self, at: Point) -> PlatformResult<()> {
+        match super::system::on_a_monitor(at) {
+            true => Ok(()),
+            false => Err(PlatformError::off_screen(at)),
+        }
+    }
+
     fn cursor_position(&self) -> PlatformResult<Point> {
         let mut p = POINT::default();
         // SAFETY: `p` is a valid out pointer for the call.

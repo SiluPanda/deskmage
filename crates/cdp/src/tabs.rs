@@ -558,10 +558,10 @@ impl PlatformAccessibility for BrowserTabs {
         })
     }
 
-    fn bring_into_view(&self, handle: NativeHandle) -> PlatformFuture<'_, bool> {
+    fn bring_into_view(&self, handle: NativeHandle, clear: bool) -> PlatformFuture<'_, bool> {
         Box::pin(async move {
             let (_, page, raw) = self.tab_of(handle)?;
-            page.bring_into_view(raw).await
+            page.bring_into_view(raw, clear).await
         })
     }
 

@@ -149,6 +149,9 @@ element may be anywhere, if all that has a name in that page is still the same o
 order as far as it is in sight. This is not so for a step that a person must approve, nor for the
 element that the last step of any batch used: what that did may show only now.
 
+An element that is out of sight by then is scrolled into view before the pointer goes to it. Where
+its app does not do that, the step fails with `out_of_sight`.
+
 It never clicks remembered coordinates. Each `observe` starts a new generation, so
 while a batch runs (this session's or another's) `observe` is refused with `busy`: a
 new generation would make the refs the batch is acting on stale. A batch observes
@@ -516,7 +519,7 @@ On `failed` and `diverged` the daemon observes again before replying:
 | `fused` | input is fused after a human stop |
 | `timeout`, `condition_unavailable` | waiting |
 | `changed_during_confirmation` | the target changed while the human was deciding |
-| `not_frontmost`, `covered`, `no_text_field` | the step would have landed somewhere else: another app is in front, its window covers the target, or the focus is on a button that the words would press |
+| `not_frontmost`, `covered`, `out_of_sight`, `no_text_field` | the step would have landed somewhere else: another app is in front, its window covers the target, the target is where no screen or window shows it, or the focus is on a button that the words would press |
 | `for_a_person` | the step would answer "Are you human?" or the like for the user. Nobody can approve it: the user has to answer that |
 | `tool` | a shadow tool call failed: a missing file, a destination that exists, facts that changed, a timeout (since 1.1) |
 

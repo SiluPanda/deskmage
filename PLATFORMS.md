@@ -183,6 +183,10 @@ belong. Chrome and Electron apps do not take text that way, so it is typed there
 `drive` mode. A page moves the focus a moment after it is asked to. The keys wait for that: sooner,
 they would go into the field that had it before.
 
+Where a page listens for a click further out than at its button, Firefox lists no action for the
+button, and presses it all the same if asked for the first one. So deskmage asks for that there, and
+takes the mouse only if Firefox says no.
+
 Password fields never leave capture, and their text is never read. GTK 4 calls only
 one of its three kinds a password field. For the others it hands out the text like any
 other: a field that draws dots, or whose label says password, counts as one too.

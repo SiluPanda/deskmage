@@ -1448,7 +1448,7 @@ impl PlatformAccessibility for CdpAccessibility {
         Box::pin(self.holders_of(handle.0))
     }
 
-    fn bring_into_view(&self, handle: NativeHandle) -> PlatformFuture<'_, bool> {
+    fn bring_into_view(&self, handle: NativeHandle, _clear: bool) -> PlatformFuture<'_, bool> {
         Box::pin(self.show_node(handle.0))
     }
 

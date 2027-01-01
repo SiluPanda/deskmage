@@ -382,10 +382,7 @@ fn unshared(screen: Rect) -> Stream {
 fn on_a_screen(now: &kwin::Pointer, to: Point) -> PlatformResult<()> {
     match now.screens().any(|s| s.contains(to)) {
         true => Ok(()),
-        false => Err(PlatformError::Unsupported(format!(
-            "({}, {}) is on none of the screens",
-            to.x, to.y
-        ))),
+        false => Err(PlatformError::off_screen(to)),
     }
 }
 
@@ -605,11 +602,12 @@ impl RemoteSession {
             .await
     }
 
-    /// Can the pointer go to a desktop position?
+    /// Can the pointer go to a desktop position? [`Self::move_to`] looks once
+    /// more.
     pub async fn reaches(&self, x: f64, y: f64) -> PlatformResult<()> {
         self.permits_pointer()?;
         if let Some(kwin) = &self.kwin {
-            return on_a_screen(&kwin.pointer().await?, Point::new(x, y));
+            return on_a_screen(&kwin.pointer_lately().await?, Point::new(x, y));
         }
         self.scale_of(self.stream_at(x, y)?).await.map(drop)
     }

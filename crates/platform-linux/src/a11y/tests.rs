@@ -12,7 +12,7 @@ use deskmage_core::snapshot::{RawElement, RawSnapshot, Role, SnapshotRegistry};
 use zbus::Connection;
 
 use super::apps::{DesktopApp, Installed};
-use super::fake::{self, Desktop, Node, Shared};
+use super::fake::{self, Desktop, Node, Shared, UNLISTED};
 use super::open::{Launch, Want};
 use super::roles::{role, state};
 use super::*;
@@ -3402,6 +3402,98 @@ async fn a_browser_tells_how_far_its_wheel_goes() {
         let seen = ax.snapshot(&scope).await.unwrap();
         let goes = ax.wheel_goes(seen[0].elements[0].handle).await.unwrap();
         assert_eq!(goes, far, "{app}");
+    }
+}
+
+/// A browser brings into view what is out of it, or to the middle of its page,
+/// where nothing that stays at an edge lies over it. No other app does.
+#[tokio::test]
+async fn only_a_browser_brings_something_into_view() {
+    for (app, does) in [
+        ("Firefox", true),
+        ("Chromium", true),
+        ("GTK 3", false),
+        ("GTK 4", false),
+    ] {
+        let desk = desktop();
+        {
+            let mut d = desk.lock().unwrap();
+            let page = Node::new(role::DOCUMENT_WEB, "Courses").at(100, 130, 400, 270);
+            d.add(APP, &p(41), &p(2), page);
+            let button = |label, x| Node::new(role::BUTTON, label).at(x, 200, 80, 30);
+            d.add(APP, &p(42), &p(41), button("Next", 180));
+            d.add(APP, &p(43), &p(41), button("Far right", 300));
+            match app {
+                "Firefox" => d.gecko.push(APP.into()),
+                "Chromium" => d.chromium.push(APP.into()),
+                "GTK 4" => d.gtk4.push(APP.into()),
+                _ => {}
+            }
+        }
+        let (ax, _server) = backend(&desk, None);
+        ax.snapshot(&visible()).await.unwrap();
+        {
+            let mut d = desk.lock().unwrap();
+            d.node(APP, &p(42)).extents = (180, 900, 80, 30);
+            d.node(APP, &p(43)).extents = (900, 900, 80, 30);
+        }
+        let of = |n: u32| NativeHandle(ObjRef::new(APP, p(n)).identity());
+        for (n, clear, wants) in [
+            (42, false, Some(format!("ScrollTo {} 6", p(42)))),
+            (42, true, Some(format!("ScrollToPoint {} 180 250", p(42)))),
+            (43, true, Some(format!("ScrollToPoint {} 260 250", p(43)))),
+            // That is not in the page.
+            (7, true, None),
+        ] {
+            let did = ax.bring_into_view(of(n), clear).await.unwrap();
+            let wants = wants.filter(|_| does);
+            assert_eq!(did, wants.is_some(), "{app}: {n}, {clear}");
+            let log = std::mem::take(&mut desk.lock().unwrap().log);
+            assert_eq!(log, Vec::from_iter(wants), "{app}");
+        }
+    }
+}
+
+/// Firefox lists an action only where a button hears the click itself. Many
+/// pages hear it further out, and it presses such a one all the same. The entry
+/// of a list may have a link in its middle: that is left to the pointer.
+#[tokio::test]
+async fn firefox_presses_what_lists_no_action() {
+    let (one, none): (&[&str], &[&str]) = (&[UNLISTED], &[]);
+    for (firefox, role, actions, offers, does) in [
+        (true, role::RADIO_BUTTON, one, true, true),
+        (true, role::BUTTON, one, true, true),
+        (true, role::LINK, one, true, true),
+        (true, role::LIST_ITEM, one, false, false),
+        (false, role::RADIO_BUTTON, one, false, false),
+        // It says that it did not: then the pointer does it.
+        (true, role::RADIO_BUTTON, none, true, false),
+    ] {
+        let desk = desktop();
+        {
+            let mut d = desk.lock().unwrap();
+            let node = Node::new(role, "Thin crust").at(180, 400, 80, 30);
+            d.add(APP, &p(41), &p(2), node.actions(actions));
+            if firefox {
+                d.gecko.push(APP.into());
+            }
+        }
+        let (ax, _server) = backend(&desk, None);
+        let s = ax.snapshot(&visible()).await.unwrap().remove(0);
+        let crust = find(&s, "Thin crust").handle;
+        let case = format!("{firefox}, {role}, {actions:?}");
+        let offered = ax.offers(crust, &ElementOp::Press).await.unwrap();
+        assert_eq!(offered, offers, "{case}");
+        match ax.perform(crust, ElementOp::Press).await {
+            Ok(()) => assert!(does, "{case}"),
+            Err(PlatformError::Unsupported(_)) => assert!(!does, "{case}"),
+            Err(e) => panic!("{case}: {e:?}"),
+        }
+        let pressed = format!("DoAction {} {UNLISTED}", p(41));
+        assert_eq!(
+            desk.lock().unwrap().log,
+            Vec::from_iter(does.then_some(pressed))
+        );
     }
 }
 

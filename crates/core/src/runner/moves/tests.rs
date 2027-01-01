@@ -1,9 +1,10 @@
 use std::sync::{Mutex, OnceLock};
 
 use super::*;
+use crate::action::MouseButton;
 use crate::events::AxNotification;
 use crate::gate::DenyAllGate;
-use crate::input::recording::RecordingInput;
+use crate::input::recording::{Posted, RecordingInput};
 use crate::platform::PlatformFuture;
 
 const fn ms(n: u64) -> Duration {
@@ -12,6 +13,10 @@ const fn ms(n: u64) -> Duration {
 
 /// What becomes of a page when a field of it is filled in.
 type Change = fn(&mut Vec<RawElement>);
+
+/// What a browser does to bring one of them into view, and maybe to the middle,
+/// and what it says to that.
+type Brings = fn(&mut Vec<RawElement>, usize, bool) -> bool;
 
 /// A page with a form in a browser.
 struct Page {
@@ -29,6 +34,11 @@ struct Page {
     tells: bool,
     router: OnceLock<Arc<EventRouter>>,
     done: Mutex<Vec<String>>,
+    brings: Mutex<Option<Brings>>,
+    /// How often it was asked for that.
+    asked: AtomicUsize,
+    /// It does nothing with an element itself: that takes the pointer.
+    by_pointer: AtomicBool,
 }
 
 fn part(id: u64, role: Role, label: &str, y: f64) -> RawElement {
@@ -75,6 +85,9 @@ impl Page {
             tells,
             router: OnceLock::new(),
             done: Mutex::default(),
+            brings: Mutex::default(),
+            asked: AtomicUsize::default(),
+            by_pointer: AtomicBool::default(),
         })
     }
 
@@ -165,11 +178,32 @@ impl PlatformAccessibility for Page {
         }
         Box::pin(async { Ok(()) })
     }
+    fn offers<'a>(&'a self, _: NativeHandle, _: &'a ElementOp) -> PlatformFuture<'a, bool> {
+        let does = !self.by_pointer.load(Ordering::SeqCst);
+        Box::pin(async move { Ok(does) })
+    }
     fn focused(&self) -> PlatformFuture<'_, Option<LiveElement>> {
         Box::pin(async { Ok(None) })
     }
-    fn hit_test(&self, _: Point) -> PlatformFuture<'_, Option<LiveElement>> {
-        Box::pin(async { Ok(None) })
+    /// What comes later is on top.
+    fn hit_test(&self, at: Point) -> PlatformFuture<'_, Option<LiveElement>> {
+        let all = self.now();
+        let hit = all.iter().rev().find(|e| e.frame.contains(at));
+        let hit = hit.map(|e| e.handle);
+        Box::pin(async move {
+            match hit {
+                Some(h) => self.read_live(h).await.map(Some),
+                None => Ok(None),
+            }
+        })
+    }
+    fn bring_into_view(&self, h: NativeHandle, clear: bool) -> PlatformFuture<'_, bool> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let mut all = self.all.lock().unwrap();
+        let i = all.iter().position(|e| e.handle == h).unwrap();
+        let does = self.brings.lock().unwrap().unwrap();
+        let done = does(&mut all, i, clear);
+        Box::pin(async move { Ok(done) })
     }
     fn frontmost(&self) -> PlatformFuture<'_, AppContext> {
         Box::pin(async { Ok(self.app()) })
@@ -185,11 +219,15 @@ async fn run(page: &Arc<Page>, steps: &[Step]) -> (BatchStatus, Duration) {
 }
 
 fn engine(page: &Arc<Page>) -> Arc<Engine> {
+    engine_with(page, Arc::default())
+}
+
+fn engine_with(page: &Arc<Page>, input: Arc<RecordingInput>) -> Arc<Engine> {
     let e = Engine::new(EngineParts {
         primary: page.clone(),
         primary_source: ElementSource::Ax,
         extra: Vec::new(),
-        input: Arc::new(RecordingInput::default()),
+        input,
         overlay: None,
         audio: None,
         capture: None,
@@ -212,6 +250,16 @@ async fn plan_and_run(
     steps: &[Step],
     meanwhile: Option<Change>,
 ) -> (BatchStatus, Duration) {
+    plan_and_run_in(ExecMode::Background, e, page, steps, meanwhile).await
+}
+
+async fn plan_and_run_in(
+    mode: ExecMode,
+    e: &Arc<Engine>,
+    page: &Arc<Page>,
+    steps: &[Step],
+    meanwhile: Option<Change>,
+) -> (BatchStatus, Duration) {
     let screen = e.observe().await.unwrap();
     let token = |name: &str| {
         let mut all = screen.elements.iter().rev();
@@ -226,7 +274,7 @@ async fn plan_and_run(
     }
     let batch = Batch {
         id: None,
-        mode: ExecMode::Background,
+        mode,
         actions,
     };
     let start = Instant::now();
@@ -243,6 +291,15 @@ fn set(target: Target) -> Action {
 
 fn press(target: Target) -> Action {
     Action::Press { target }
+}
+
+fn click(target: Target) -> Action {
+    Action::Click {
+        target,
+        button: MouseButton::Left,
+        count: 1,
+        modifiers: Vec::new(),
+    }
 }
 
 fn scroll(target: Target) -> Action {
@@ -420,6 +477,38 @@ async fn the_first_step_goes_on_where_a_page_moved_by_itself() {
             assert_eq!(done.len(), usize::from(goes), "{case} {done:?}");
         }
     }
+    // With a clock in the page, what is right beside the button has to be enough.
+    // Firefox says what a page is called only after what is in it. Another name
+    // is another page.
+    let named: Change = |all| {
+        all[1].label = "Courses".into();
+        all[12].label = "12:31".into();
+    };
+    for (name, goes) in [("Courses", true), ("", true), ("Your courses", false)] {
+        let page = Page::new((ms(0), ms(1), 0.0), None, true);
+        {
+            let mut all = page.all.lock().unwrap();
+            all[1].label = name.into();
+            for (id, role, text, parent) in [
+                (40, Role::Group, "Level", 1),
+                (41, Role::RadioButton, "Beginner", 9),
+                (42, Role::RadioButton, "Advanced", 9),
+                (43, Role::StaticText, "12:30", 1),
+            ] {
+                all.push(RawElement {
+                    parent: Some(parent),
+                    ..part(id, role, text, id as f64 * 10.0)
+                });
+            }
+        }
+        let e = engine(&page);
+        let (status, _) = plan_and_run(&e, &page, &[("Advanced", press)], Some(named)).await;
+        assert_eq!(
+            status == BatchStatus::Completed,
+            goes,
+            "{name:?}: {status:?}"
+        );
+    }
     // What was pressed just now may be why the page changes, only later.
     let page = Page::new((ms(0), ms(1), 0.0), None, true);
     let e = engine(&page);
@@ -462,5 +551,196 @@ async fn a_page_that_changed_is_still_scrolled() {
             let (status, _) = run(&page, &[("Name", set), ("Courses", scroll)]).await;
             assert_eq!(status == BatchStatus::Completed, goes, "{status:?}");
         }
+    }
+}
+
+/// Where "Next" is once the page has shown an ad: so far down.
+fn down_to(all: &mut Vec<RawElement>, y: f64) {
+    an_ad(all);
+    let by = y - all[8].frame.y;
+    for e in &mut all[4..] {
+        e.frame.y += by;
+    }
+}
+
+/// The page is scrolled until what is `i` is there. What stays where it is has
+/// no number below 60.
+fn scrolled_to(all: &mut [RawElement], i: usize, y: f64) {
+    let by = y - all[i].frame.y;
+    for e in all[3..].iter_mut().filter(|e| e.identity < 60) {
+        e.frame.y += by;
+    }
+}
+
+/// How a step went, and where the pointer did it.
+async fn pointed(
+    page: &Arc<Page>,
+    (mode, step): (ExecMode, Step),
+    screen: Rect,
+    meanwhile: Change,
+) -> (BatchStatus, Vec<Point>) {
+    use crate::platform::MouseEventKind::{Down, Move};
+    let input = Arc::new(RecordingInput {
+        screens: vec![screen],
+        ..RecordingInput::default()
+    });
+    let e = engine_with(page, input.clone());
+    let (status, _) = plan_and_run_in(mode, &e, page, &[step], Some(meanwhile)).await;
+    let places = input.posted().into_iter().filter_map(|p| match p {
+        Posted::Mouse(m) => {
+            assert!(screen.contains(m.at), "{m:?}");
+            matches!(m.kind, Down(_)).then_some(m.at)
+        }
+        Posted::Scroll { at, .. } => Some(at),
+        other => panic!("{other:?}"),
+    });
+    let places: Vec<_> = places.collect();
+    let moved = input.posted().iter().any(|p| match p {
+        Posted::Mouse(m) => m.kind == Move,
+        _ => false,
+    });
+    assert_eq!(moved, !places.is_empty(), "{status:?}");
+    (status, places)
+}
+
+/// A click goes to the nearest edge of the screen if there is nothing at its
+/// place, and what is there gets it. So what has been pushed out of view is
+/// brought back first, clear of what stays at the edge of the page, or else the
+/// pointer stays where it is.
+#[tokio::test(start_paused = true)]
+async fn the_pointer_goes_only_where_something_is_to_be_seen() {
+    let screen = Rect::new(0.0, 0.0, 800.0, 600.0);
+    let at = |y: f64| Some(Point::new(220.0, y));
+    let as_far_as_needed: Brings = |all, i, clear| {
+        scrolled_to(all, i, if clear { 290.0 } else { 580.0 });
+        true
+    };
+    let does_not: Brings = |_, _, _| false;
+    let only_says_so: Brings = |_, _, _| true;
+    let to_another: Brings = |all, i, _| {
+        scrolled_to(all, i, 290.0);
+        all[i].label = "Pay now".into();
+        true
+    };
+    let gone: Change = |all| down_to(all, 700.0);
+    let most_of_it: Change = |all| down_to(all, 595.0);
+    let half_of_it: Change = |all| down_to(all, 591.0);
+    let a_bar: Change = |all| {
+        down_to(all, 700.0);
+        let mut bar = part(60, Role::Button, "Accept cookies", 540.0);
+        bar.frame.h = 60.0;
+        all.push(bar);
+    };
+    let higher: Change = |all| down_to(all, 450.0);
+    let cases: [(Change, Brings, f64, Option<Point>, usize); 9] = [
+        (gone, as_far_as_needed, 600.0, at(590.0), 1),
+        (a_bar, as_far_as_needed, 600.0, at(300.0), 2),
+        (gone, does_not, 600.0, None, 2),
+        (gone, only_says_so, 600.0, None, 2),
+        (gone, to_another, 600.0, None, 1),
+        (most_of_it, as_far_as_needed, 600.0, at(590.0), 1),
+        // What is left of it is enough.
+        (half_of_it, does_not, 600.0, at(595.5), 0),
+        // The window hangs out of the screen.
+        (higher, does_not, 600.0, at(460.0), 0),
+        (higher, does_not, 400.0, None, 2),
+    ];
+    for (i, (change, brings, high, place, asked)) in cases.into_iter().enumerate() {
+        let screen = Rect { h: high, ..screen };
+        // A press that its app does not do is a click.
+        let how: [(ExecMode, Step); 2] = [
+            (ExecMode::Drive, ("Next", click)),
+            (ExecMode::Auto, ("Next", press)),
+        ];
+        for (mode, step) in how {
+            let page = Page::new((ms(0), ms(1), 0.0), None, true);
+            *page.brings.lock().unwrap() = Some(brings);
+            page.by_pointer.store(true, Ordering::SeqCst);
+            let (status, places) = pointed(&page, (mode, step), screen, change).await;
+            let case = format!("{i}, {mode:?}: {status:?}");
+            assert_eq!(places, Vec::from_iter(place), "{case}");
+            assert_eq!(page.asked.load(Ordering::SeqCst), asked, "{case}");
+            let diverged = matches!(status, BatchStatus::Diverged { .. });
+            let done = status == BatchStatus::Completed;
+            assert_eq!(
+                (done, diverged),
+                (place.is_some(), place.is_none()),
+                "{case}"
+            );
+            assert!(page.done.lock().unwrap().is_empty(), "{case}");
+        }
+        // One that its app does is done wherever it is.
+        let page = Page::new((ms(0), ms(1), 0.0), None, true);
+        let step: (ExecMode, Step) = (ExecMode::Auto, ("Next", press));
+        let (status, places) = pointed(&page, step, screen, change).await;
+        assert!(status == BatchStatus::Completed && places.is_empty(), "{i}");
+        assert_eq!(*page.done.lock().unwrap(), ["Next"]);
+    }
+}
+
+/// Not each app tells right how large things are: what is there is there. A
+/// long list goes on below its window, and is scrolled where it is in view.
+#[tokio::test(start_paused = true)]
+async fn what_is_in_view_gets_the_pointer() {
+    let screen = Rect::new(0.0, 0.0, 800.0, 600.0);
+    let nothing: Change = |_| {};
+    for (height, high, step, y) in [
+        (100.0, 600.0, ("Next", click as fn(Target) -> Action), 190.0),
+        (600.0, 600.0, ("Courses", scroll), 300.0),
+        (5000.0, 600.0, ("Courses", scroll), 300.0),
+        (5000.0, 250.0, ("Courses", scroll), 120.0),
+    ] {
+        let page = Page::new((ms(0), ms(1), 300.0), None, true);
+        page.all.lock().unwrap()[1].frame.h = height;
+        let screen = Rect { h: high, ..screen };
+        page.by_pointer.store(true, Ordering::SeqCst);
+        let step = (ExecMode::Drive, step);
+        let (status, places) = pointed(&page, step, screen, nothing).await;
+        assert_eq!(places, [Point::new(220.0, y)], "{height}: {status:?}");
+        assert_eq!(page.asked.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// What scrolls cuts off what is in it, and so does a window. A menu hangs out
+/// of that, and the entries of a box do. A dialog of a page is no window.
+#[tokio::test(start_paused = true)]
+async fn what_holds_something_cuts_it_off() {
+    use Role::{Button, ComboBox, Dialog, Group, MenuItem, Row, ScrollArea, WebArea, Window};
+    let menu = || Role::Other("menu".into());
+    for (around, cuts) in [
+        (vec![Window, Group, Button], vec![0]),
+        (
+            vec![Window, ScrollArea, WebArea, Dialog, Group, Button],
+            vec![2, 1, 0],
+        ),
+        (
+            vec![Window, WebArea, ScrollArea, WebArea, Button],
+            vec![3, 2, 1, 0],
+        ),
+        (
+            vec![Window, ScrollArea, Dialog, ScrollArea, Button],
+            vec![3, 2],
+        ),
+        (vec![Window, WebArea, menu(), MenuItem], vec![1, 0]),
+        (vec![Window, ScrollArea, menu(), MenuItem], vec![]),
+        (vec![Window, WebArea, ComboBox, Row], vec![]),
+        (
+            vec![Window, ScrollArea, menu(), ScrollArea, MenuItem],
+            vec![3],
+        ),
+    ] {
+        let page = Page::new((ms(0), ms(1), 0.0), None, true);
+        let each = around.iter().zip(0_u32..).map(|(role, i)| RawElement {
+            parent: i.checked_sub(1),
+            ..part(u64::from(i) + 1, role.clone(), "", 0.0)
+        });
+        *page.all.lock().unwrap() = each.collect();
+        let e = engine(&page);
+        e.observe().await.unwrap();
+        let inmost = NativeHandle(around.len() as u64);
+        let live = page.read_live(inmost).await.unwrap();
+        let edges = e.edges(ElementSource::Ax, &live);
+        let edges: Vec<_> = edges.iter().map(|(h, _)| h.0 - 1).collect();
+        assert_eq!(edges, cuts, "{around:?}");
     }
 }

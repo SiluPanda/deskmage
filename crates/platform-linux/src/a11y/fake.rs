@@ -28,6 +28,8 @@ pub type Drawn = (i32, i32, i32, i32);
 pub const SHELL: &str = ":1.2";
 pub const STAGE: &str = "/org/a11y/atspi/accessible/stage";
 pub const WINDOWS: &str = "/org/a11y/atspi/accessible/windows";
+/// An action that is done and not listed.
+pub const UNLISTED: &str = "unlisted";
 /// Where the shell says that what is not shown is.
 const NOWHERE: Drawn = (i32::MIN, i32::MIN, i32::MIN, i32::MIN);
 
@@ -228,6 +230,19 @@ pub struct Desktop {
 pub type Shared = Arc<Mutex<Desktop>>;
 
 impl Desktop {
+    /// A browser brings something into view. GTK 4 says that it cannot, the
+    /// others that they did not.
+    fn scrolls(&mut self, k: &Key, how: String) -> fdo::Result<bool> {
+        let browser = self.chromium.contains(&k.0) || self.gecko.contains(&k.0);
+        if self.gtk4.contains(&k.0) {
+            return Err(fdo::Error::NotSupported(String::new()));
+        }
+        if browser {
+            self.log.push(how);
+        }
+        Ok(browser)
+    }
+
     pub fn new() -> Desktop {
         let mut nodes = HashMap::new();
         let mut root = Node::new(role::FRAME, "main");
@@ -692,6 +707,26 @@ impl Component {
         })
     }
 
+    fn scroll_to(&self, kind: u32, #[zbus(header)] h: Header<'_>) -> fdo::Result<bool> {
+        on(&self.0, key(&h), COMPONENT, |d, k| {
+            d.scrolls(k, format!("ScrollTo {} {kind}", k.1))
+        })
+    }
+
+    fn scroll_to_point(
+        &self,
+        coord_type: u32,
+        x: i32,
+        y: i32,
+        #[zbus(header)] h: Header<'_>,
+    ) -> fdo::Result<bool> {
+        on(&self.0, key(&h), COMPONENT, |d, k| {
+            let in_window = coord_type == COORD_WINDOW;
+            assert_eq!(in_window, d.in_windows(&k.0), "a point for {}", k.0);
+            d.scrolls(k, format!("ScrollToPoint {} {x} {y}", k.1))
+        })
+    }
+
     fn grab_focus(&self, #[zbus(header)] h: Header<'_>) -> fdo::Result<bool> {
         on(&self.0, key(&h), COMPONENT, |d, k| {
             if d.no_focus {
@@ -721,7 +756,7 @@ impl Action {
                 true => String::new(),
                 false => a.to_string(),
             };
-            let actions = d.nodes[k].actions.iter();
+            let actions = d.nodes[k].actions.iter().filter(|a| **a != UNLISTED);
             Ok(actions
                 .map(|a| (name(a), String::new(), String::new()))
                 .collect())

@@ -42,6 +42,7 @@ unsafe extern "C" {
     fn od_ask_permissions(wanted: u32) -> i32;
     fn od_alert(title: *const c_char, text: *const c_char) -> bool;
     fn od_displays(out: *mut f64, capacity: i32) -> i32;
+    fn od_on_a_display(x: f64, y: f64) -> bool;
 
     fn od_ax_frontmost_pid() -> i32;
     fn od_ax_app_info(pid: i32, len: *mut isize) -> *mut u8;
@@ -60,6 +61,7 @@ unsafe extern "C" {
     fn od_ax_hit_test(x: f64, y: f64, len: *mut isize) -> *mut u8;
     fn od_ax_holders(handle: u64, len: *mut isize) -> *mut u8;
     fn od_ax_perform(handle: u64, op: i32, text: *const c_char, dx: i32, dy: i32) -> i32;
+    fn od_ax_show(handle: u64) -> i32;
     fn od_ax_inserts(handle: u64) -> i32;
     fn od_ax_takes_value(handle: u64, lines: i32) -> i32;
     fn od_ax_taken(handle: u64) -> i32;
@@ -253,6 +255,12 @@ pub(crate) fn display_records() -> Option<Vec<[f64; DISPLAY_RECORD]>> {
     Some(buf)
 }
 
+/// Whether any display shows this place.
+pub(crate) fn on_a_display(x: f64, y: f64) -> bool {
+    // SAFETY: scalar arguments.
+    unsafe { od_on_a_display(x, y) }
+}
+
 // ----------------------------------------------------------------- buffers
 
 /// Copy a bridge-allocated buffer out and free it.
@@ -372,6 +380,12 @@ pub(crate) fn ax_perform(handle: u64, op: AxOp<'_>) -> i32 {
     let ptr = text.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
     // SAFETY: `ptr` is null or a NUL-terminated string that outlives the call.
     unsafe { od_ax_perform(handle, code, ptr, dx, dy) }
+}
+
+/// Has the app been told to bring an element into view? Not each one offers it.
+pub(crate) fn ax_show(handle: u64) -> bool {
+    // SAFETY: Takes a plain number; an unknown one is a no.
+    unsafe { od_ax_show(handle) == 1 }
 }
 
 /// Whether a text can be put in at the cursor of an element.

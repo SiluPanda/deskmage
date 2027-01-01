@@ -15,7 +15,7 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use deskmage_core::geometry::{Point, Rect};
 use deskmage_core::platform::{PlatformError, PlatformResult, StreamHandle};
@@ -228,6 +228,8 @@ pub struct Kwin {
     ids: Mutex<Ids>,
     /// Scripts come and go one at a time: their numbers depend on it.
     one: tokio::sync::Mutex<()>,
+    /// What it said of the pointer last, and when.
+    pointer: Mutex<Option<(Instant, Pointer)>>,
 }
 
 impl std::fmt::Debug for Kwin {
@@ -265,6 +267,7 @@ impl Kwin {
             waiting,
             ids: Mutex::default(),
             one: tokio::sync::Mutex::default(),
+            pointer: Mutex::default(),
         };
         kwin.tidy().await;
         Ok(kwin)
@@ -384,8 +387,21 @@ impl Kwin {
 
     pub async fn pointer(&self) -> PlatformResult<Pointer> {
         let answer = self.ask(POINTER).await?;
-        serde_json::from_str(&answer)
-            .map_err(|e| PlatformError::Backend(format!("KWin's pointer: {e}")))
+        let now: Pointer = serde_json::from_str(&answer)
+            .map_err(|e| PlatformError::Backend(format!("KWin's pointer: {e}")))?;
+        *lock(&self.pointer) = Some((Instant::now(), now.clone()));
+        Ok(now)
+    }
+
+    /// The same, or what it was a moment ago. The screens are where they were:
+    /// a step asks for them several times, and a script takes a while.
+    pub async fn pointer_lately(&self) -> PlatformResult<Pointer> {
+        const LATELY: Duration = Duration::from_secs(1);
+        let last = lock(&self.pointer).clone();
+        match last.filter(|(at, _)| at.elapsed() < LATELY) {
+            Some((_, last)) => Ok(last),
+            None => self.pointer().await,
+        }
     }
 
     async fn told(&self) -> PlatformResult<Vec<Told>> {

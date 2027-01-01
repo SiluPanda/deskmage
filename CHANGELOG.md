@@ -33,6 +33,12 @@ All notable changes to `deskmage` are documented in this file.
   up on the right button. Now the step goes on if the button and what is beside it are the same. In a
   web page it may also have moved, if everything else with a name there is the same. What needs your
   OK is looked at again first, as before.
+- **No click where nothing can be seen.** A banner can push a button below the edge of the screen
+  while the model thinks. If it took the mouse to press it, the click went to the edge instead, to
+  whatever was there, and the step counted as done. Now the app is asked to scroll the button into
+  view first. If it does not, the step fails, and the pointer stays where it is.
+- **Buttons of a page in Firefox on Linux.** Where a page listens for the click further out, Firefox
+  says that the button has nothing to do, and Deskmage took the mouse. Now Firefox presses it.
 - **Parts of a page that only hold others** no longer have a name on Linux. In Chrome they were
   called by the signs that stand for what is in them.
 - **The browser's list of earlier entries no longer gets in the way.** Chrome shows what was

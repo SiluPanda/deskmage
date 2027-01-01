@@ -24,11 +24,48 @@ const LANDMARKS: usize = 5;
 /// scrolled, and not that itself.
 const SMALL: f64 = 4.0;
 
+/// Of something that is cut off, this much is enough to go to with the pointer,
+/// or all of it if it is no larger.
+const ENOUGH: f64 = 8.0;
+
+/// Where in that, as shares of it. A window may hang out of the screen.
+const IN_IT: [(f64, f64); 9] = [
+    (0.5, 0.5),
+    (0.5, 0.2),
+    (0.2, 0.5),
+    (0.8, 0.5),
+    (0.5, 0.8),
+    (0.2, 0.2),
+    (0.8, 0.2),
+    (0.2, 0.8),
+    (0.8, 0.8),
+];
+
+/// A line is narrower than this.
+const LINE: f64 = 2.0;
+
 /// Something in what is to be scrolled, and where that is.
 pub(super) struct Landmark {
     source: ElementSource,
     handle: NativeHandle,
     at: Rect,
+}
+
+/// What to call `l`, which is known.
+fn the(l: &LiveElement) -> String {
+    match l.label.trim().is_empty() {
+        true => format!("the {}", l.role.as_str().replace('_', " ")),
+        false => called(l),
+    }
+}
+
+/// Is the middle of `f`, `at`, in view in `edge`? Chromium on a Mac has what is
+/// not as a line at the end of its page.
+fn shows(edge: &Rect, f: &Rect, at: Point) -> bool {
+    let ends = |from: f64, to: f64, there: f64| (there - from).min(to - there) < LINE;
+    let line = f.h < LINE && ends(edge.y, edge.max_y(), at.y)
+        || f.w < LINE && ends(edge.x, edge.max_x(), at.x);
+    edge.contains(at) && !line
 }
 
 /// Is it there to hold what somebody fills in or chooses?
@@ -197,6 +234,166 @@ impl Engine {
         let live = app.read_live(handle).await.ok();
         let live = live.filter(|l| is_it(&el, l) && called(&el, l))?;
         Some((el.source, live))
+    }
+
+    /// What cuts off what is in it, around `l` and up to its window, each with
+    /// where it was at the last look. A menu hangs out of its window, and so do
+    /// the entries of a box to choose from. In a page, a menu or a dialog is a
+    /// part of that.
+    fn edges(&self, source: ElementSource, l: &LiveElement) -> Vec<(NativeHandle, Rect)> {
+        let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(screen) = reg.current().filter(|_| l.identity != 0) else {
+            return Vec::new();
+        };
+        let around = |e: &Element| e.parent.and_then(|p| screen.get(p));
+        let its = |e: &&Element| e.source == source && e.identity == l.identity;
+        let first = screen.elements.iter().find(its).and_then(around);
+        let all: Vec<_> = std::iter::successors(first, |e| around(e)).collect();
+        let page = all.iter().rposition(|e| e.role == Role::WebArea);
+        let mut edges = Vec::new();
+        for (i, e) in all.into_iter().enumerate() {
+            let in_page = page.is_some_and(|p| i < p);
+            let window = is_a_window(&e.role) && !in_page;
+            let hangs = match e.role {
+                Role::ComboBox | Role::PopUpButton => true,
+                _ => is_layer(&e.role) && !window && !in_page,
+            };
+            if hangs {
+                break;
+            }
+            if window || matches!(e.role, Role::WebArea | Role::ScrollArea) {
+                edges.extend(reg.handle_of(e).map(|h| (h, e.frame)));
+            }
+            if window {
+                break;
+            }
+        }
+        edges
+    }
+
+    /// Why the pointer cannot meet `t` at its place: no screen shows that, or
+    /// what `t` is in ends before it. Where the app says that `t` is there, it
+    /// is. Not each one tells right how large all around it is.
+    pub(super) async fn unseen(&self, t: &Resolved) -> Option<StepError> {
+        let at = t.place()?;
+        let hidden = || StepError::OutOfSight(t.live.as_ref().map_or("it".into(), the));
+        match self.input.backend().reaches(at) {
+            Ok(()) => {}
+            Err(PlatformError::OffScreen { .. }) => return Some(hidden()),
+            Err(e) => return Some(e.into()),
+        }
+        let live = t.live.as_ref().filter(|_| t.source != ElementSource::Cdp)?;
+        let app = self.backend(t.source)?;
+        for (handle, then) in self.edges(t.source, live) {
+            if shows(&then, &live.frame, at) {
+                continue;
+            }
+            // It may have been moved since, or made larger.
+            let now = app.read_live(handle).await.ok()?.frame;
+            if !now.is_empty() && !shows(&now, &live.frame, at) {
+                return (!self.is_there(t, at).await).then(hidden);
+            }
+        }
+        None
+    }
+
+    /// Does the app say that `t`, or something in it, is at `at`?
+    async fn is_there(&self, t: &Resolved, at: Point) -> bool {
+        let (Some(live), Ok(Some(hit))) = (&t.live, self.primary.hit_test(at).await) else {
+            return false;
+        };
+        let is_it = |h: &Holder| h.identity != 0 && h.identity == live.identity;
+        let all = self.holders(t.source, &hit).await;
+        same_thing(&hit, live) || all.is_some_and(|all| all.iter().any(is_it))
+    }
+
+    /// A place in what is in view of `t`, if that is enough to go to: its
+    /// middle, or the first of some others that a screen shows.
+    async fn rest_of(&self, t: &Resolved) -> Option<Point> {
+        let (live, app) = (t.live.as_ref()?, self.backend(t.source)?);
+        let mut seen = live.frame;
+        for (handle, _) in self.edges(t.source, live) {
+            let edge = app.read_live(handle).await.ok()?.frame;
+            if !edge.is_empty() {
+                seen = seen.intersection(&edge)?;
+            }
+        }
+        let enough = |has: f64, all: f64| has >= ENOUGH.min(all) && has >= LINE;
+        if !enough(seen.w, live.frame.w) || !enough(seen.h, live.frame.h) {
+            return None;
+        }
+        let place = |(x, y)| Point::new(seen.x + seen.w * x, seen.y + seen.h * y);
+        let reaches = |p: &Point| self.input.backend().reaches(*p).is_ok();
+        IN_IT.into_iter().map(place).find(reaches)
+    }
+
+    /// `t`, an element of an app that the pointer may go to, at a place where it
+    /// is to be seen. It was when the step was planned, and may have been pushed
+    /// out of view since. The pointer goes to what is left of it there. Else its
+    /// app is asked to bring it back, and once more if it is then under
+    /// something that stays at the edge of the page. Not for a scroll: that
+    /// starts from what the screen shows.
+    pub(super) async fn in_sight(
+        &self,
+        run: &Run,
+        index: usize,
+        action: &Action,
+        t: Resolved,
+    ) -> Result<Resolved, StepEnd> {
+        let Some(live) = &t.live else {
+            return Ok(t);
+        };
+        // A place in it that was pointed at is on the screen.
+        let pointed_at = t.point.distance(live.frame.center()) > 1.0;
+        if pointed_at || self.unseen(&t).await.is_none() {
+            return Ok(t);
+        }
+        let scrolls = matches!(action, Action::Scroll { .. });
+        if let Some(point) = self.rest_of(&t).await {
+            let rest = Resolved { point, ..t.clone() };
+            if scrolls || self.landing(rest.clone()).await.is_ok() {
+                return Ok(rest);
+            }
+        }
+        if scrolls {
+            // The app may do that without the pointer, wherever it is.
+            return Ok(t);
+        }
+        self.wait_resumed(run, index).await?;
+        let mut t = t;
+        for clear in [false, true] {
+            let (Some(live), Some(app)) = (&t.live, self.backend(t.source)) else {
+                break;
+            };
+            let mark = Landmark {
+                source: t.source,
+                handle: live.handle,
+                at: live.frame,
+            };
+            if !matches!(app.bring_into_view(live.handle, clear).await, Ok(true)) {
+                continue;
+            }
+            self.has_scrolled(run, vec![mark]).await;
+            let now = app.read_live(live.handle).await;
+            let now = now.map_err(|e| refused(index, e.into()))?;
+            if now.identity != live.identity || now.firewall_info() != live.firewall_info() {
+                let e = format!("{} is another one now", the(live));
+                return Err(refused(index, StepError::Shifted(e)));
+            }
+            t = Resolved {
+                point: now.frame.center(),
+                live: Some(now),
+                ..t
+            };
+            let seen = self.unseen(&t).await.is_none();
+            if seen && (clear || self.landing(t.clone()).await.is_ok()) {
+                return Ok(t);
+            }
+        }
+        match self.unseen(&t).await {
+            Some(e) => Err(refused(index, e)),
+            None => Ok(t),
+        }
     }
 
     /// Some of what is in `t`, from the top to the bottom, and where it is now.

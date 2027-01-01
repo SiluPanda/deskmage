@@ -98,6 +98,10 @@ breaks.
   deskmage asks what would get a click at that place. If that is another control, a
   tooltip, a window that stays on top or a message of the desktop, it waits a moment for
   that to go. If it does not go, the step fails and says what covers the target.
+- **No click where nothing can be seen.** A page may push its target out of view just then,
+  or a window may hang out of the screen. The app is asked to scroll the target into view. If
+  it does not, the step fails. The pointer is never sent to a place that no screen shows: the
+  system would take it to the nearest edge, and what is there would get the click.
 - **No clicking from memory.** deskmage never clicks a coordinate it remembered.
 
 **Privacy**

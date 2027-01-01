@@ -39,6 +39,11 @@ pub fn is_layer(role: &Role) -> bool {
     }
 }
 
+/// A window of its own, and not a menu of another one.
+pub fn is_a_window(role: &Role) -> bool {
+    matches!(role, Role::Window | Role::Dialog)
+}
+
 /// It goes as soon as the pointer does.
 pub fn is_tooltip(role: &Role) -> bool {
     matches!(role, Role::Other(n) if n == "tooltip" || n == "helptag")

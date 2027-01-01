@@ -51,7 +51,7 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationFocusChangedEventHandler, IUIAutomationFocusChangedEventHandler_Impl,
     IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
     IUIAutomationPropertyChangedEventHandler, IUIAutomationRangeValuePattern,
-    IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern,
+    IUIAutomationScrollItemPattern, IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern,
     IUIAutomationStructureChangedEventHandler, IUIAutomationStructureChangedEventHandler_Impl,
     IUIAutomationTextPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker,
     IUIAutomationValuePattern, StructureChangeType, TextPatternRangeEndpoint_End,
@@ -2151,6 +2151,16 @@ impl PlatformAccessibility for WinAccessibility {
             let aria = unsafe { el.CurrentAriaProperties() };
             let aria = aria.map_or(String::new(), |a| text(&a));
             Ok(uia::taken(kind, &framework, &aria))
+        })
+    }
+
+    /// Nothing more can be asked for.
+    fn bring_into_view(&self, handle: NativeHandle, clear: bool) -> PlatformFuture<'_, bool> {
+        self.worker.call(move |u| {
+            let el = u.element(handle)?;
+            let item = pattern_of::<IUIAutomationScrollItemPattern>(&el, pattern::SCROLL_ITEM);
+            // SAFETY: a call on a live pattern.
+            Ok(!clear && item.is_some_and(|p| unsafe { p.ScrollIntoView() }.is_ok()))
         })
     }
 

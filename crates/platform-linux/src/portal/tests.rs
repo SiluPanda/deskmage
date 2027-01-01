@@ -507,8 +507,11 @@ async fn on_kde_the_pointer_goes_the_way_from_where_it_is() {
     // The second screen is lower than the first.
     for (x, y) in [(1500.0, 800.0), (-5.0, 5.0)] {
         let off = s.move_to(x, y).await;
-        assert!(matches!(off, Err(PlatformError::Unsupported(_))), "{off:?}");
-        assert!(s.reaches(x, y).await.is_err());
+        assert!(
+            matches!(off, Err(PlatformError::OffScreen { .. })),
+            "{off:?}"
+        );
+        assert_eq!(s.reaches(x, y).await, off);
     }
     s.reaches(1500.0, 700.0).await.unwrap();
     // A click of the wheel is 15 pixels there.

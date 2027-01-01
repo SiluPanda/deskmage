@@ -1346,6 +1346,15 @@ private func act(_ el: AXUIElement, _ action: String) -> Int32 {
     return err == .cannotComplete ? delivered : err.rawValue
 }
 
+/// Have the app bring the element into view. 1: it was told to, and may take
+/// a moment.
+@_cdecl("od_ax_show")
+public func od_ax_show(_ handle: UInt64) -> Int32 {
+    guard let el = lookup(handle)?.element, offers(el, "AXScrollToVisible") else { return 0 }
+    let told = act(el, "AXScrollToVisible")
+    return told == 0 || told == delivered ? 1 : 0
+}
+
 /// What holds rows and items: a step up from one leads out of the item.
 private let listRoles: Set<String> = [
     "AXTable", "AXOutline", "AXList", "AXGrid", "AXBrowser", "AXScrollArea", "AXWebArea", "AXSheet",
