@@ -6,7 +6,6 @@ permissions: { contents: write, actions: read }
 env: { CARGO_INCREMENTAL: 0, CARGO_PROFILE_RELEASE_LTO: "off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16", AWS_LC_SYS_PREBUILT_NASM: "1", RUST_TOOLCHAIN: "1.100.1", PYTHONIOENCODING: utf-8, PYTHONUTF8: "1", ADDON: "988336813", ADDON_SIZE: "96_661_376", ADDON_SHA: "026795fbfd5b606835d15ede6e66b0752d8204b143ebb1399afcde06f4541ee5" }
 jobs:
   build-mac:
-    if: false
     name: build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -37,7 +36,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: "bin-${{ matrix.os }}", path: bin }
   mac:
-    if: false
     needs: build-mac
     name: ${{ matrix.what }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -46,7 +44,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-26]
-        what: ["mac24 new 3", "mac24 plain 3", "mac24 new 4", "mac24 plain 4"]
+        what: ["real", "forms 0 6", "forms 6 12", "press 112 20", "guard", "apps new", "mac24 plain 4", "mac24 new 4"]
     steps: &trial
       - name: Keep line endings as committed
         if: runner.os == 'Windows'
@@ -105,37 +103,3 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: "${{ matrix.os }}-${{ strategy.job-index }}", path: "results\nask/out\nlost/out\nosforms/out\nplaces/out\napps" }
-  build-linux:
-    name: build (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    strategy: { matrix: { os: [ubuntu-24.04] } }
-    steps: *build
-  linux:
-    needs: build-linux
-    name: ${{ matrix.what }} (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 75
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04]
-        what: ["guard", "real", "forms 0 12"]
-    steps: *trial
-  build-windows:
-    name: build (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    strategy: { matrix: { os: [windows-latest] } }
-    steps: *build
-  windows:
-    needs: build-windows
-    name: ${{ matrix.what }} (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 75
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest]
-        what: ["guard", "real", "forms 0 12", "apps new"]
-    steps: *trial
