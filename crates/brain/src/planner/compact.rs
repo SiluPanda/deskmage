@@ -348,7 +348,9 @@ fn windows(elements: &[Element], title: &str) -> (Vec<usize>, Option<usize>) {
 
 /// The dialog open inside the window in front: it takes every click until
 /// it is closed, so nothing around it can be used. A web page's is not one:
-/// many of those only lie beside the text.
+/// many of those only lie beside the text. Nor is one that lies beside the
+/// page: to AT-SPI, the bar with which Chrome says above it that it is not
+/// the default browser is a dialog.
 fn open_dialog(elements: &[Element], front: Option<usize>) -> Option<usize> {
     let front = front?;
     let native = |i: usize| elements[i].source == ElementSource::Ax;
@@ -358,12 +360,23 @@ fn open_dialog(elements: &[Element], front: Option<usize>) -> Option<usize> {
             interactive(&e.role) && e.enabled && upward(elements, i).any(|a| a == d)
         })
     };
+    let frames = |role: Role| {
+        let such = move |e: &&Element| e.role == role && !e.frame.is_empty();
+        elements.iter().filter(such).map(|e| e.frame)
+    };
+    let beside_the_page = |d: usize| {
+        let bar = elements[d].frame;
+        !bar.is_empty()
+            && frames(Role::WebArea).next().is_some()
+            && !frames(Role::WebArea).any(|page| page.intersects(&bar))
+    };
     (0..elements.len()).rev().find(|&i| {
         elements[i].role == Role::Dialog
             && i != front
             && native(i)
             && outermost(elements, i) == front
             && !in_page(elements, i)
+            && !beside_the_page(i)
             && usable(i)
     })
 }

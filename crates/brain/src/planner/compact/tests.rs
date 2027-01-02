@@ -2002,6 +2002,47 @@ fn little_month(head: &[&str], days: &[std::ops::RangeInclusive<u32>]) -> Arc<Sn
     screen("Calendar", e)
 }
 
+/// Chrome's word that it is not the default browser is a dialog to AT-SPI. It is a
+/// bar above the page, which can be used all the same. A dialog over the page takes
+/// every click.
+#[test]
+fn a_bar_above_the_page_does_not_hide_that() {
+    let at = |y: f64, h: f64| Rect::new(0.0, y, 1280.0, h);
+    let parts = [
+        ("window", "Shop - Google Chrome", None, at(0.0, 900.0)),
+        ("button", "Reload", Some(0), at(50.0, 30.0)),
+        ("dialog", "Infobar", Some(0), at(87.0, 40.0)),
+        ("button", "Set as default", Some(2), at(92.0, 30.0)),
+        ("web_area", "Shop", Some(0), at(127.0, 773.0)),
+        ("button", "Add to cart", Some(4), at(300.0, 30.0)),
+    ];
+    let lines = |bar: Rect| {
+        let parts = parts.iter().enumerate();
+        let mut e: Vec<Element> = parts
+            .map(|(i, (role, label, parent, frame))| Element {
+                parent: *parent,
+                frame: *frame,
+                ..element(i, role, label)
+            })
+            .collect();
+        e[2].frame = bar;
+        let shop = Reading {
+            title: "Shop - Google Chrome".into(),
+            ..Reading::default()
+        };
+        screen_lines(&e, &shop).join("\n")
+    };
+    let above = lines(at(87.0, 40.0));
+    for part in ["Reload", "Set as default", "Add to cart"] {
+        assert!(above.contains(part), "{part}: {above}");
+    }
+    for over in [at(200.0, 300.0), Rect::default()] {
+        let said = lines(over);
+        assert!(said.contains("Set as default"), "{said}");
+        assert!(!said.contains("Add to cart"), "{said}");
+    }
+}
+
 /// The little month of GNOME's Calendar 46 has two buttons called "2" in
 /// December, and only the order they are in tells which is January's.
 #[test]

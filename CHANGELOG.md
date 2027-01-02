@@ -23,6 +23,9 @@ All notable changes to `deskmage` are documented in this file.
   missed if they belong to a part of the page that is out of view, such as its end. Now they are
   told of, and can be pressed, on Linux and on Windows. On Linux, a look takes about as long as
   before, and a third of the time at a page with very many parts one below the other.
+- **A bar above a page does not hide the page.** With "Google Chrome isn't your default browser"
+  above it, the local model saw that bar on Linux and nothing else, and "Fill in this form: …" found
+  no form.
 - **A form is no longer sent before it is filled in.** Asked to "apply for the job as …", the
   local model pressed "Apply now" first, then filled in the fields, and pressed it again. Now a
   step that sends something in a web page or a dialog waits while fields of its form are empty,
