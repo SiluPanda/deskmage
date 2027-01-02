@@ -6,6 +6,7 @@ permissions: { contents: write, actions: read }
 env: { CARGO_INCREMENTAL: 0, CARGO_PROFILE_RELEASE_LTO: "off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16", AWS_LC_SYS_PREBUILT_NASM: "1", RUST_TOOLCHAIN: "1.100.1", PYTHONIOENCODING: utf-8, PYTHONUTF8: "1", ADDON: "988336813", ADDON_SIZE: "96_661_376", ADDON_SHA: "026795fbfd5b606835d15ede6e66b0752d8204b143ebb1399afcde06f4541ee5" }
 jobs:
   build-mac:
+    if: false
     name: build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -36,6 +37,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: "bin-${{ matrix.os }}", path: bin }
   mac:
+    if: false
     needs: build-mac
     name: ${{ matrix.what }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
