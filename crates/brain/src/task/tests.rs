@@ -543,6 +543,20 @@ fn the_way_leads_to_the_folder_to_save_in() {
     assert_eq!(way(IDEAS, &[], &dialog(7)), None);
     assert_eq!(way(DESKTOP, &[], &dialog(4)), None);
     assert_eq!(way(IDEAS, &[pressed("/home/demo/Documents")], &home), None);
+    // That takes no model, as long as it works.
+    let step = |did: &[Did], s: &Snapshot| to_the_folder(IDEAS, did, Some(s));
+    let Some(Action::Press { target }) = step(&[], &home) else {
+        panic!("no step");
+    };
+    assert_eq!(target.element, Some(home.elements[7].token));
+    assert_eq!(target.label.as_deref(), Some("/home/demo/Documents"));
+    let in_vain = Did::Step {
+        action: Box::new(Action::Press { target }),
+        failed: Some(StepError::Disabled),
+        idle: false,
+    };
+    assert_eq!(step(&[in_vain], &home), None);
+    assert_eq!(step(&[], &dialog(7)), None);
     // A press among the files opens nothing. And it may be there already.
     assert_eq!(way("save it in Pictures", &[], &home), None);
     assert_eq!(way(IDEAS, &[], &dialog(13)), None);
@@ -826,6 +840,105 @@ fn the_same_steps_are_not_done_a_third_time() {
     ] {
         assert!(!third_round(&did(steps), next), "{steps:?}");
     }
+}
+
+/// "Choose Option 2": it opened the list, and said that this was chosen.
+#[test]
+fn a_list_that_is_still_open_is_not_done() {
+    let step = |action| Did::Step {
+        action: Box::new(action),
+        failed: None,
+        idle: false,
+    };
+    let press = |label: &str| {
+        step(Action::Press {
+            target: Target::label(label),
+        })
+    };
+    let page = |entries: &[&str]| {
+        let mut s = snapshot("Dropdown");
+        s.elements = vec![
+            element(Role::WebArea, "Dropdown"),
+            element(Role::ComboBox, "Size"),
+            element(Role::Button, "Options"),
+        ];
+        s.elements[1].parent = Some(0);
+        s.elements.extend(entries.iter().map(|l| Element {
+            parent: Some(1),
+            ..element(Role::MenuItem, l)
+        }));
+        s
+    };
+    let open = page(&["Small", "Large", "Extra large"]);
+    let is_open = |did: &[Did], s: &Snapshot| open_list(did, Some(s)).is_some();
+    assert!(is_open(&[press("Size")], &open));
+    assert!(is_open(&[press("Size"), Did::NotDone], &open));
+    assert!(!is_open(&[press("Size")], &page(&[])));
+    assert!(!is_open(&[press("Size"), press("Large")], &open));
+    assert!(!is_open(&[press("Options")], &open));
+    assert!(!is_open(&[], &open));
+
+    let hint = |request: &str| in_the_open_list(request, &[press("Size")], Some(&open));
+    for (request, want) in [
+        ("choose large", Some("Press “Large”.")),
+        ("take the extra large one", Some("Press “Extra large”.")),
+        ("small or large?", None),
+        ("choose a size", None),
+        ("choose the smallest", None),
+    ] {
+        assert_eq!(hint(request).as_deref(), want, "{request}");
+    }
+    assert_eq!(in_the_open_list("choose large", &[], Some(&open)), None);
+}
+
+/// It scrolled down the whole first page of Wikipedia for it.
+#[test]
+fn a_search_begins_in_the_field_for_it() {
+    let page = |fields: &[(&str, &str)]| {
+        let mut s = snapshot("Wikipedia");
+        let bar = element(Role::TextField, "Address and search bar");
+        s.elements = vec![bar, element(Role::WebArea, "Wikipedia")];
+        s.elements.extend(fields.iter().map(|(l, v)| Element {
+            parent: Some(1),
+            value: Some((*v).into()),
+            ..element(Role::TextField, l)
+        }));
+        s
+    };
+    let one = page(&[("Search Wikipedia", ""), ("Email", "")]);
+    let hint = |request: &str, s: &Snapshot| searches_first(request, &[], Some(s));
+    let told = Some("Fill in “Search Wikipedia”.".to_string());
+    assert_eq!(
+        hint("Search for Alan Turing and tell me when he was born", &one),
+        told
+    );
+    assert_eq!(hint("Please look up Alan Turing", &one), told);
+    for request in [
+        "when was Alan Turing born?",
+        "open the search settings",
+        "find the login",
+    ] {
+        assert_eq!(hint(request, &one), None, "{request}");
+    }
+    for s in [
+        page(&[("Email", "")]),
+        page(&[("Search Wikipedia", "Ada Lovelace")]),
+        page(&[("Search Wikipedia", ""), ("Search this page", "")]),
+    ] {
+        assert_eq!(hint("search for Alan Turing", &s), None);
+    }
+    let wrote = Did::Step {
+        action: Box::new(Action::SetValue {
+            target: Target::label("Search Wikipedia"),
+            value: "Alan Turing".into(),
+        }),
+        failed: None,
+        idle: false,
+    };
+    assert_eq!(
+        searches_first("search for Alan Turing", &[wrote], Some(&one)),
+        None
+    );
 }
 
 /// It filled in an event, pressed "Cancel", looked at another day, and said that

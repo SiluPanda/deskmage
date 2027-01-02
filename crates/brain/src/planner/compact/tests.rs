@@ -1351,6 +1351,36 @@ fn a_time_goes_into_the_boxes_for_the_hour_and_the_minute() {
     assert_eq!(told(&other, 1, "645"), None);
 }
 
+/// "15 March 2027" became "15/03/2027" in a field that says "mm/dd/yyyy".
+#[tokio::test]
+async fn a_date_is_written_as_the_page_says() {
+    let page = |before: &str, after: &str| {
+        let all = [
+            ("window", "Flights"),
+            ("web_area", "Flights"),
+            ("static_text", before),
+            ("text_field", "Date"),
+            ("group", after),
+            ("button", "Choose Date"),
+        ];
+        let all = all.iter().enumerate();
+        screen("Safari", all.map(|(i, (r, l))| element(i, r, l)).collect())
+    };
+    let asked = Asked::new(
+        "Set the date to 15 March 2027",
+        "set 3 \"Date\" = \"15/03/2027\"",
+    );
+    for (before, after, want) in [
+        ("Date", "(date format:mm/dd/yyyy)", "03/15/2027"),
+        ("Date (MM/DD/YYYY)", "Required", "03/15/2027"),
+        ("Date", "DD.MM.YYYY", "15.03.2027"),
+        ("Date", "Any day", "15/03/2027"),
+    ] {
+        let said = asked.says(&page(before, after), &[]).await;
+        assert!(said.contains(&format!("\"{want}\"")), "{after}: {said}");
+    }
+}
+
 /// A task that a playbook began has done something before it asks for the first
 /// time. That is not what the task before it did about the same days.
 #[tokio::test]
@@ -1757,6 +1787,18 @@ async fn what_came_to_nothing_here_is_no_answer() {
         "{taken}"
     );
     assert_eq!(asked, 1);
+    // What a list does not have, whatever number it has now.
+    let set = "set 48 \"Subject\" = \"Computer Vision\"";
+    let (other, asked, rules) = says(set, &["set \"Subject\" = \"Computer Vision\""]).await;
+    assert!(other.contains("Advanced"), "{other}");
+    assert_eq!(asked, 2);
+    let Some(Grammar::Steps(rules)) = rules else {
+        panic!("{rules:?}")
+    };
+    assert!(
+        rules.contains("scroll") && !rules.contains("set"),
+        "{rules}"
+    );
     let (.., rules) = says("key Return", &["key Return"]).await;
     let Some(Grammar::Steps(rules)) = rules else {
         panic!("{rules:?}")

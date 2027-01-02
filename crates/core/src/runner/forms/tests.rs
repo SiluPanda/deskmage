@@ -37,7 +37,13 @@ impl Desk {
             (area.clone(), "Shop", Some(0)),
         ];
         for (role, label) in shows {
-            // A choice is in the group before it, and a text in the button.
+            // A choice is in the group before it, a text in the button, and a
+            // button in the heading of the same name.
+            let in_heading = |r: &Role, l: &str| *r == Role::Heading && l == label;
+            if let Some(i) = other.iter().rposition(|(r, l, _)| in_heading(r, l)) {
+                other.push((role, label, Some(i as u32)));
+                continue;
+            }
             let around = match role {
                 Role::RadioButton | Role::CheckBox => Role::Group,
                 Role::StaticText => Role::Button,
@@ -413,7 +419,9 @@ async fn asked(desk: Desk, says: Sending, plan: Vec<Action>) -> bool {
         BatchStatus::Completed => false,
         status => {
             let why = res.steps.last().unwrap();
-            assert!(why.reason.contains("_to_send"), "{status:?} {why:?}");
+            let known = ["_to_send", "replaces_a_file"];
+            let is_known = known.iter().any(|k| why.reason.contains(k));
+            assert!(is_known, "{status:?} {why:?}");
             assert_eq!(res.steps.len(), all, "{status:?}");
             true
         }
@@ -453,6 +461,74 @@ async fn what_ends_a_form_asks_first_whatever_it_is_called() {
     // That is a search for somebody.
     let find = shop(&["Name", "City", "Postcode"], "Search");
     assert!(!asked(find, not, vec![key("Return")]).await);
+}
+
+/// "Replace" where the app asks what is to become of a file that is there, and
+/// whatever the request says about sending.
+#[tokio::test(start_paused = true)]
+async fn a_file_that_is_there_is_not_replaced_without_a_yes() {
+    const THERE: &str = "A file named “ideas.txt” already exists. Do you want to replace it?";
+    let dialog = |text: &'static str, button: &'static str, default| Desk {
+        shows: std::sync::Mutex::new(vec![
+            (Role::Heading, text),
+            (Role::Button, "Cancel"),
+            (Role::Button, button),
+        ]),
+        ..desk(false, default, default)
+    };
+    // The window and what is in it come first.
+    let (cancel, replace) = (Some(4), Some(5));
+    for (text, button, focus, step, asks) in [
+        (THERE, "Replace", None, press("Replace", "button"), true),
+        (THERE, "Yes", None, press("Yes", "button"), true),
+        (THERE, "Replace", replace, key("Return"), true),
+        (THERE, "Replace", cancel, key("Return"), false),
+        (THERE, "Replace", None, press("Cancel", "button"), false),
+        (
+            THERE,
+            "Keep Both",
+            None,
+            press("Keep Both", "button"),
+            false,
+        ),
+        // A word in a text.
+        (
+            "Find and replace",
+            "Replace",
+            None,
+            press("Replace", "button"),
+            false,
+        ),
+    ] {
+        for says in [Sending::Told, Sending::NotTold] {
+            let got = asked(dialog(text, button, focus), says, vec![step.clone()]).await;
+            assert_eq!(got, asks, "{button} in {text:?}, {step:?}");
+        }
+    }
+}
+
+/// "Open the billing address section" asked whether that is to be sent.
+#[tokio::test(start_paused = true)]
+async fn a_heading_that_opens_does_not_end_a_form() {
+    for (heading, button, asks) in [
+        ("Billing address", "Billing address", false),
+        ("Your details", "Dispatch request", true),
+        // Wherever it is.
+        ("Submit", "Submit", true),
+    ] {
+        let form = Desk {
+            shows: std::sync::Mutex::new(vec![
+                (Role::TextField, "Full name"),
+                (Role::TextField, "Email"),
+                (Role::TextField, "City"),
+                (Role::Heading, heading),
+                (Role::Button, button),
+            ]),
+            ..desk(true, Some(3), None)
+        };
+        let got = asked(form, Sending::NotTold, vec![press(button, "button")]).await;
+        assert_eq!(got, asks, "{button}");
+    }
 }
 
 /// A choice is no end of a form, whatever its group is called.

@@ -18,6 +18,8 @@ use std::sync::Arc;
 
 use deskmage_core::action::Action;
 use deskmage_core::firewall::sends;
+use deskmage_core::platform::PlatformError;
+use deskmage_core::runner::StepError;
 use deskmage_core::snapshot::{Element, Role, Snapshot};
 
 use crate::planner::Did;
@@ -66,6 +68,17 @@ struct There {
     vain: Vec<String>,
 }
 
+/// Was that to open an app that is not there? It is on no screen, then.
+fn is_no_app(d: &Did) -> bool {
+    matches!(
+        d,
+        Did::Step {
+            failed: Some(StepError::NoSuchApp { .. }),
+            ..
+        }
+    )
+}
+
 /// What was done on each screen.
 #[derive(Default)]
 struct Pressed {
@@ -76,6 +89,8 @@ struct Pressed {
     /// All that was done in the task, on whatever screen. Who copies one number
     /// after the other comes back to the same button for each.
     all: HashSet<(Option<u64>, String)>,
+    /// The apps that were to be opened and are not there.
+    no_apps: Vec<String>,
 }
 
 impl Pressed {
@@ -120,9 +135,11 @@ impl Pressed {
             self.all.extend(new.filter(|_| !idle));
             did.extend(to.map(|to| (to, before)));
         }
+        let (no_apps, vain): (Vec<&Did>, Vec<&Did>) = steps.iter().partition(|d| is_no_app(d));
+        self.no_apps.extend(no_apps.into_iter().filter_map(in_vain));
         if let Some(i) = self.here {
             self.on[i].done.extend(did);
-            self.on[i].vain.extend(steps.iter().filter_map(in_vain));
+            self.on[i].vain.extend(vain.into_iter().filter_map(in_vain));
         }
     }
 
@@ -181,7 +198,8 @@ fn done_to(d: &Did) -> Option<(usize, String)> {
     }
 }
 
-/// A step that is for no part of the screen and came to nothing.
+/// A step that came to nothing and is for no part of the screen, or for an entry
+/// that a list does not have.
 fn in_vain(d: &Did) -> Option<String> {
     let Did::Step {
         action,
@@ -199,7 +217,13 @@ fn in_vain(d: &Did) -> Option<String> {
             | Action::OpenApp { .. }
             | Action::Navigate { .. }
     );
-    let vain = alone && (*idle || failed.is_some());
+    // A list that has no such entry will not have it the next time.
+    let is_missing = matches!(**action, Action::SetValue { .. })
+        && matches!(
+            failed,
+            Some(StepError::Platform(PlatformError::NoSuchChoice { .. }))
+        );
+    let vain = is_missing || alone && (*idle || failed.is_some());
     vain.then(|| step_line(action)).flatten()
 }
 
@@ -344,13 +368,13 @@ impl Been {
     }
 
     /// What came to nothing on the screen that was last looked at, and would
-    /// once more. A page that is at its end is so after one scroll. What is
-    /// waited for may still come, once.
+    /// once more. A page that is at its end is so after one scroll, and a list
+    /// has what it has. What is waited for may still come, once.
     pub fn in_vain(&self) -> Vec<String> {
         let here = self.pressed.here.map(|i| &self.pressed.on[i].vain);
-        let all = here.map_or(&[][..], Vec::as_slice);
+        let all = [here.map_or(&[][..], Vec::as_slice), &self.pressed.no_apps].concat();
         let often = |line: &String| {
-            let enough = if line.starts_with("scroll ") {
+            let enough = if line.starts_with("scroll ") || line.starts_with("set ") {
                 1
             } else {
                 OFTEN
@@ -402,7 +426,6 @@ mod tests {
     use super::*;
     use deskmage_core::action::Target;
     use deskmage_core::geometry::Rect;
-    use deskmage_core::runner::StepError;
     use deskmage_core::snapshot::{AppContext, ElementSource};
     use deskmage_core::token::ElementToken;
 
@@ -556,6 +579,13 @@ mod tests {
             been.look(at);
             been.in_vain().join("|")
         };
+        let choose = |error| {
+            let set = Action::SetValue {
+                target: Target::label("Subject"),
+                value: "Computer Vision".into(),
+            };
+            did(set, Some(error), false)
+        };
         assert_eq!(in_vain(&mut been, &top), "");
         been.ran(&[scroll(300, false)]);
         assert_eq!(in_vain(&mut been, &end), "");
@@ -572,6 +602,33 @@ mod tests {
         assert_eq!(in_vain(&mut been, &end), "scroll down|wait");
         assert_eq!(in_vain(&mut been, &top), "");
         assert_eq!(in_vain(&mut been, &end), "scroll down|wait");
+        // An app that is not there is so wherever that is asked.
+        let no_app = || {
+            let notes = Action::OpenApp {
+                name: "Notes".into(),
+            };
+            let error = StepError::NoSuchApp {
+                name: "Notes".into(),
+                installed: vec!["Text Editor".into()],
+            };
+            did(notes, Some(error), false)
+        };
+        been.look(&top);
+        been.ran(&[no_app()]);
+        assert_eq!(in_vain(&mut been, &end), "scroll down|wait");
+        been.ran(&[no_app()]);
+        assert_eq!(in_vain(&mut been, &top), "open \"Notes\"");
+        been.pressed.no_apps.clear();
+        // A list has what it has, and a field may take it the next time.
+        been.look(&top);
+        been.ran(&[choose(StepError::Disabled)]);
+        assert_eq!(in_vain(&mut been, &top), "");
+        been.ran(&[choose(StepError::Platform(PlatformError::NoSuchChoice {
+            value: "Computer Vision".into(),
+            choices: vec!["Physics".into(), "Mathematics".into()],
+        }))]);
+        let set = "set \"Subject\" = \"Computer Vision\"";
+        assert_eq!(in_vain(&mut been, &top), set);
     }
 
     #[test]

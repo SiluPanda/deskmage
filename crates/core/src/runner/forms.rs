@@ -14,6 +14,7 @@ use std::collections::BTreeSet;
 
 use super::*;
 use crate::firewall::endings::{asks_for_details, may_send};
+use crate::firewall::loss::{asks_to_replace, may_replace};
 use crate::firewall::{names_a_search, sends};
 
 /// Keeps an eye on the forms that the steps of a plan fill in and send
@@ -196,6 +197,48 @@ impl Engine {
         SnapshotRegistry::new().install(parts).ok()
     }
 
+    /// A screen with `on` in it: the one that was planned on, or how it is now.
+    async fn screen_with(
+        &self,
+        run: &Run,
+        source: ElementSource,
+        on: &LiveElement,
+    ) -> Option<Arc<Snapshot>> {
+        let planned_on = {
+            let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            registry.current()
+        };
+        let has_it = |s: &Arc<Snapshot>| place_of(&s.elements, source, on).is_some();
+        match planned_on.filter(has_it) {
+            // The step before this one led to another page.
+            None => self.look_now(run).await,
+            screen => screen,
+        }
+    }
+
+    /// Whether `step` puts something in the place of a file that is there:
+    /// "Replace" where the app asks whether to. A small model saved a text in
+    /// the wrong folder, where there was another of that name, and went on.
+    pub(super) async fn replaces_a_file(&self, run: &Run, step: &Sends<'_>) -> bool {
+        let clicks = presses(step.action) && !right_clicks(step.action);
+        let is_button = |l: &&LiveElement| l.role == Role::Button;
+        let pressed = match clicks {
+            true => step.on,
+            false if step.returns => step.default_button.or(step.on.filter(is_button)),
+            false => None,
+        };
+        let may = |l: &&LiveElement| may_replace(button_around(l).unwrap_or(&l.label));
+        let Some(on) = pressed.filter(may) else {
+            return false;
+        };
+        let screen = self.screen_with(run, step.source, on).await;
+        let elements = screen.as_ref().map_or(&[][..], |s| &s.elements);
+        let window = |i: usize| (page_or_dialog(elements, i), around(elements, i).last());
+        let here = place_of(elements, step.source, on).map(window);
+        let around_it = (0..elements.len()).filter(|i| here.is_none_or(|h| h == window(*i)));
+        asks_to_replace(around_it.map(|i| &*elements[i].label))
+    }
+
     /// Whether `step` ends a form with somebody's details in it, by what was
     /// written on that site and by what the page shows. That only counts where
     /// the request does not say to send anything.
@@ -215,20 +258,16 @@ impl Engine {
         if !may {
             return false;
         }
-        let planned_on = {
-            let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-            registry.current()
-        };
-        let has_it = |s: &Arc<Snapshot>| place_of(&s.elements, step.source, on).is_some();
-        let screen = match planned_on.filter(has_it) {
-            // The step before this one led to another page.
-            None => self.look_now(run).await,
-            screen => screen,
-        };
+        let screen = self.screen_with(run, step.source, on).await;
         let elements = screen.as_ref().map_or(&[][..], |s| &s.elements);
         let at = place_of(elements, step.source, on);
         if !clicks && on.role != Role::Button && at.is_some_and(|at| starts_a_search(elements, at))
         {
+            return false;
+        }
+        // A heading that opens what is below it: "Billing address".
+        let is_heading = |at| around(elements, at).any(|a| elements[a].role == Role::Heading);
+        if clicks && !sends(&on.label) && at.is_some_and(is_heading) {
             return false;
         }
         // What is around it can be a part of the form as well.

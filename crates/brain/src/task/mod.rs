@@ -771,6 +771,8 @@ impl<'a> Task<'a> {
         let mut saving = false;
         // It was told once that what it filled in is gone.
         let mut thrown = false;
+        // And that the list it opened is still open.
+        let mut listed = false;
         // The last plan, and how often in a row it came to nothing.
         let mut last_plan: Vec<String> = Vec::new();
         let mut same = 0u32;
@@ -854,7 +856,9 @@ impl<'a> Task<'a> {
             let request_now = in_dates(request, today.as_deref(), shown.as_deref());
             let own_hint = hint
                 .take()
-                .or_else(|| way_there(request, &did, shown.as_deref()));
+                .or_else(|| way_there(request, &did, shown.as_deref()))
+                .or_else(|| in_the_open_list(request, &did, shown.as_deref()))
+                .or_else(|| searches_first(request, &did, shown.as_deref()));
             let left = shown
                 .as_ref()
                 .map(|s| been.without_what_led_nowhere(s, own_hint.as_deref()))
@@ -874,7 +878,9 @@ impl<'a> Task<'a> {
                 screen: left,
                 text: None,
                 entries: Vec::new(),
-                next: next.take(),
+                next: next
+                    .take()
+                    .or_else(|| to_the_folder(request, &did, shown.as_deref())),
                 vain: shown.as_ref().map(|_| been.in_vain()).unwrap_or_default(),
             };
             if shown.is_some() && planner.lists(&view) {
@@ -1054,6 +1060,13 @@ impl<'a> Task<'a> {
                             }
                             thrown = true;
                             pending.push_str(THROWN);
+                            did.push(Did::NotDone);
+                            screen = now;
+                            continue;
+                        }
+                        if !listed && open_list(&did, shown.as_deref()).is_some() {
+                            listed = true;
+                            pending.push_str(LISTED);
                             did.push(Did::NotDone);
                             screen = now;
                             continue;
@@ -1329,6 +1342,10 @@ impl<'a> Task<'a> {
                     }
                     thrown = true;
                     pending.push_str(THROWN);
+                    did.push(Did::NotDone);
+                } else if !listed && open_list(&did, after.as_deref()).is_some() {
+                    listed = true;
+                    pending.push_str(LISTED);
                     did.push(Did::NotDone);
                 } else if !saving && let Some(step) = not_saved(request, &did, after.as_deref()) {
                     saving = true;
@@ -2266,6 +2283,78 @@ const SAVE: &str = "Save";
 const THROWN: &str = "That is not done: what you filled in was given up with “Cancel”, and nothing \
                       was saved. Do it again, and save it.\n";
 
+const LISTED: &str = "That is not done: the list that you opened is still open, and nothing in it was \
+                      chosen. Press the entry that is meant.\n";
+
+/// The entries of the list that the last step opened, if it is still open. A
+/// small model opened one and said that "Option 2" was chosen.
+fn open_list<'a>(did: &[Did], screen: Option<&'a Snapshot>) -> Option<Vec<&'a Element>> {
+    let all = &screen?.elements;
+    let steps = did.iter().rev();
+    let last = steps.filter(|d| matches!(d, Did::Step { .. })).take(1);
+    let last = last.flat_map(|d| worked(std::slice::from_ref(d))).next()?;
+    let name = pressed(last)?.label.as_deref().unwrap_or_default();
+    let is_it = |e: &Element| {
+        matches!(e.role, Role::ComboBox | Role::PopUpButton) && e.label.trim() == name.trim()
+    };
+    let is_entry = |e: &Element| match &e.role {
+        Role::MenuItem => true,
+        Role::Other(r) => matches!(r.as_str(), "list_item" | "option"),
+        _ => false,
+    };
+    let entries = all.iter().enumerate().filter(|(i, e)| {
+        let in_it = || upward(all, *i).skip(1).any(|a| is_it(&all[a]));
+        is_entry(e) && e.enabled && in_it()
+    });
+    let entries: Vec<&Element> = entries.map(|(_, e)| e).collect();
+    (entries.len() > 1).then_some(entries)
+}
+
+/// What to press in the list that was just opened, if `request` names one of its
+/// entries and no other.
+fn in_the_open_list(request: &str, did: &[Did], screen: Option<&Snapshot>) -> Option<String> {
+    let entries = open_list(did, screen)?;
+    let asked = format!(" {} ", label_key(request));
+    let keys = entries.iter().map(|e| (label_key(&e.label), *e));
+    let named = keys.filter(|(key, _)| !key.is_empty() && asked.contains(&format!(" {key} ")));
+    let named: Vec<(String, &Element)> = named.collect();
+    // "Extra large" has "large" in it.
+    let (longest, e) = named.iter().max_by_key(|(key, _)| key.len())?;
+    let is_one = named
+        .iter()
+        .all(|(key, other)| std::ptr::eq(*other, *e) || key != longest && longest.contains(key));
+    is_one.then(|| format!("Press “{}”.", e.label.trim()))
+}
+
+/// The field of a page to begin with, if `request` says to search there for
+/// something, and nothing was written yet. A small model scrolled through all of
+/// Wikipedia's first page for "Search for Alan Turing".
+fn searches_first(request: &str, did: &[Did], screen: Option<&Snapshot>) -> Option<String> {
+    let key = label_key(request);
+    let polite = ["please ", "can you ", "could you "];
+    let key = polite
+        .iter()
+        .fold(&*key, |k, p| k.strip_prefix(p).unwrap_or(k));
+    let says = [
+        "search for ",
+        "look up ",
+        "search the site for ",
+        "search this site for ",
+    ];
+    if !says.iter().any(|s| key.starts_with(s)) || worked(did).any(|a| words(a).is_some()) {
+        return None;
+    }
+    let all = &screen?.elements;
+    let in_page = |i: usize| upward(all, i).any(|a| all[a].role == Role::WebArea);
+    let mut fields = all.iter().enumerate().filter(|(i, e)| {
+        let writes = matches!(e.role, Role::TextField | Role::SearchField | Role::ComboBox);
+        writes && e.enabled && names_a_search(&e.label) && in_page(*i)
+    });
+    let (_, field) = fields.next().filter(|_| fields.next().is_none())?;
+    let is_empty = field.value.as_deref().is_none_or(|v| v.trim().is_empty());
+    is_empty.then(|| format!("Fill in “{}”.", field.label.trim()))
+}
+
 /// Whether what was filled in last was thrown away: "Cancel" was pressed after
 /// it, and nothing was filled in or sent since. A small model said of such an
 /// event that it was in the calendar.
@@ -2427,7 +2516,8 @@ fn way_there(request: &str, did: &[Did], screen: Option<&Snapshot>) -> Option<St
     let screen = screen?;
     let (_, app) = screen.apps.first()?;
     if !is_file_manager(app) {
-        return way_to_save(request, did, screen);
+        let way = way_to_save(request, did, screen)?;
+        return Some(format!("Press “{}”.", truncate(&way.label, 80)));
     }
     let place = new_folder_in(request)?;
     let is = |name: &str| is_place(name, place);
@@ -2458,7 +2548,7 @@ fn way_there(request: &str, did: &[Did], screen: Option<&Snapshot>) -> Option<St
 /// What leads to the folder that a file is to be saved in ("make a text file
 /// called ideas.txt in Documents"), while another one is chosen beside it. A
 /// small model may save it there, and say that it is in the right one.
-fn way_to_save(request: &str, did: &[Did], screen: &Snapshot) -> Option<String> {
+fn way_to_save<'a>(request: &str, did: &[Did], screen: &'a Snapshot) -> Option<&'a Element> {
     let all = &screen.elements;
     let saves = |e: &Element| e.role == Role::Button && e.label.trim().eq_ignore_ascii_case(SAVE);
     if !all.iter().any(saves) {
@@ -2482,7 +2572,26 @@ fn way_to_save(request: &str, did: &[Did], screen: &Snapshot) -> Option<String> 
         .iter()
         .any(|e| listed(e) && e.parent == way.parent && e.selected);
     let new = way.enabled && !way.selected && !has_pressed(did, |l| l == way.label);
-    (chosen && new).then(|| format!("Press “{}”.", truncate(&way.label, 80)))
+    (chosen && new).then_some(way)
+}
+
+/// The step that leads there, which needs no model. One saved the file where it
+/// was, whatever it was told. If that does not work, it is left to the model.
+fn to_the_folder(request: &str, did: &[Did], screen: Option<&Snapshot>) -> Option<Action> {
+    let screen = screen.filter(|s| !s.apps.first().is_some_and(|(_, a)| is_file_manager(a)))?;
+    let way = way_to_save(request, did, screen)?;
+    let target = Target {
+        element: Some(way.token),
+        ..Target::label(&way.label)
+    };
+    let step = Action::Press { target };
+    let tried = did.iter().any(|d| {
+        let Did::Step { action, .. } = d else {
+            return false;
+        };
+        pressed(action).and_then(|t| t.label.as_deref()) == Some(&*way.label)
+    });
+    (!tried).then_some(step)
 }
 
 /// Is this an entry in the list beside the files?

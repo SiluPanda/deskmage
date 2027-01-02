@@ -4,7 +4,9 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::LazyLock;
 
+use super::normalize::label_key;
 use crate::keys::{Key, KeyCombo, Modifier, NamedKey};
 use crate::snapshot::{is_shortened, unshown};
 
@@ -142,6 +144,46 @@ pub fn overwrites(combo: &KeyCombo) -> bool {
     }
 }
 
+/// How an app says that a file is there already.
+const IS_THERE: &str = "\
+    already exists|already exist|already has a file|already contains|already an item|\
+    bereits vorhanden|existiert bereits|schon vorhanden|existiert schon|\
+    ya existe|ya existen|existe déjà|existent déjà|esiste già|já existe|bestaat al|\
+    już istnieje|уже существует|已存在|已经存在|既に存在|すでに存在|이미 있|이미 존재";
+
+/// Buttons that put another in its place. In some apps they only say "Yes".
+const REPLACES: &str = "\
+    replace|overwrite|ersetzen|überschreiben|reemplazar|sobrescribir|remplacer|écraser|\
+    sostituisci|sovrascrivi|substituir|sobrescrever|vervangen|overschrijven|zastąp|nadpisz|\
+    заменить|перезаписать|替换|覆盖|置き換え|上書き|대치|바꾸|덮어쓰";
+const YES: &str = "yes|ja|sí|oui|sì|sim|tak|да|是|はい|예";
+
+fn keys(words: &str) -> Vec<String> {
+    words.split('|').map(label_key).collect()
+}
+
+/// Whether a button of this name may put something in the place of a file. What
+/// is around it has to tell ([`asks_to_replace`]): a search replaces words.
+pub fn may_replace(button: &str) -> bool {
+    static KEYS: LazyLock<Vec<String>> = LazyLock::new(|| [keys(REPLACES), keys(YES)].concat());
+    let button = label_key(button);
+    KEYS.iter().any(|k| match button.strip_prefix(&**k) {
+        // "Yes, replace it", but not "Yesterday".
+        Some(rest) => !k.is_ascii() || rest.is_empty() || rest.starts_with(' '),
+        None => false,
+    })
+}
+
+/// Whether the texts around such a button ask what is to become of a file that
+/// is there: "“ideas.txt” already exists. Do you want to replace it?"
+pub fn asks_to_replace<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    static THERE: LazyLock<Vec<String>> = LazyLock::new(|| keys(IS_THERE));
+    static REPLACED: LazyLock<Vec<String>> = LazyLock::new(|| keys(REPLACES));
+    let all: Vec<String> = texts.map(label_key).collect();
+    let says = |words: &[String]| all.iter().any(|t| words.iter().any(|w| t.contains(&**w)));
+    says(&THERE) && says(&REPLACED)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,6 +296,67 @@ mod tests {
         ] {
             let combo: KeyCombo = combo.parse().unwrap();
             assert_eq!(overwrites(&combo), yes, "{combo}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_there_is_known_in_many_languages() {
+        for (button, texts) in [
+            (
+                "Replace",
+                &["A file named “ideas.txt” already exists. Do you want to replace it?"][..],
+            ),
+            (
+                "Yes",
+                &["ideas.txt already exists.\nDo you want to replace it?"],
+            ),
+            (
+                "Replace the file in the destination",
+                &["The destination already has a file named “ideas.txt”"],
+            ),
+            (
+                "Ersetzen",
+                &["„Ideen.txt“ ist bereits vorhanden. Möchtest du es ersetzen?"],
+            ),
+            (
+                "Ja",
+                &[
+                    "Ideen.txt ist bereits vorhanden.",
+                    "Möchten Sie sie ersetzen?",
+                ],
+            ),
+            (
+                "Remplacer",
+                &["« idées.txt » existe déjà. Voulez-vous le remplacer ?"],
+            ),
+            ("Sí", &["ideas.txt ya existe. ¿Desea reemplazarlo?"]),
+            ("替换", &["“ideas.txt”已存在。您要替换它吗？"]),
+            (
+                "置き換える",
+                &["“ideas.txt”はすでに存在します。置き換えますか？"],
+            ),
+        ] {
+            assert!(may_replace(button), "{button}");
+            let texts = texts.iter().copied().chain([button]);
+            assert!(asks_to_replace(texts), "{button}");
+        }
+        for button in [
+            "Cancel",
+            "Keep Both",
+            "Yesterday",
+            "Save",
+            "Replacement parts",
+            "",
+        ] {
+            assert!(!may_replace(button), "{button}");
+        }
+        // Words of a text, and a question about something else.
+        for texts in [
+            &["Find", "Replace", "Replace All"][..],
+            &["An account with this address already exists."],
+            &["Do you want to replace the battery?"],
+        ] {
+            assert!(!asks_to_replace(texts.iter().copied()), "{texts:?}");
         }
     }
 }

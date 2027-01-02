@@ -1440,6 +1440,12 @@ impl Translator {
                 let today = self.dates.as_ref().map(|(today, _)| *today);
                 let digits = shows.zip(today);
                 let digits = digits.and_then(|(shows, d)| days::in_digits(&value, shows, d));
+                let asked = to.and_then(|f| {
+                    let asked = notation_near(elements, f.token.index as usize)?;
+                    let named = self.dates.as_ref().map_or(&[][..], |(_, d)| d);
+                    days::in_notation(&value, asked, &self.request, named)
+                });
+                let digits = digits.or(asked);
                 let text = to.and_then(|f| self.whole(f, &value));
                 Action::SetValue {
                     target: match field {
@@ -1529,6 +1535,26 @@ fn named(e: &Element) -> Target {
         label: label.filter(|l| !l.trim().is_empty() && l.chars().count() <= MAX_LABEL_LEN),
         ..Target::default()
     }
+}
+
+/// How a date is to be written in the field at `i`, if that is said in its name
+/// or next to it: "(MM/DD/YYYY)".
+fn notation_near(elements: &[Element], i: usize) -> Option<days::Notation> {
+    /// How far from it, in elements.
+    const NEAR: usize = 4;
+    let is_text = |j: &usize| {
+        let role = &elements[*j].role;
+        matches!(role, Role::StaticText | Role::Group) || inside(elements, *j, i)
+    };
+    let before = (0..i).rev().take(2).take_while(is_text);
+    let after = (i + 1..elements.len()).take(NEAR).take_while(is_text);
+    let mut near = std::iter::once(i).chain(after).chain(before);
+    near.find_map(|j| days::Notation::asked(&elements[j].label))
+}
+
+/// Whether the element at `j` is in the one at `i`.
+fn inside(elements: &[Element], j: usize, i: usize) -> bool {
+    upward(elements, j).skip(1).any(|a| a == i)
 }
 
 /// The text field in `row`, if it is one with just that. The row goes by the
@@ -1824,9 +1850,23 @@ pub(super) fn rehearsal() -> [PlanRequest; 2] {
 fn something_else(vain: &[String]) -> String {
     const VERBS: [&str; 8] = ["press", "double", "menu", "set", "key", "open", "go", "ask"];
     let is = |line: &String, verb: &str| line.split(' ').next() == Some(verb);
-    let left = VERBS.iter().filter(|v| !vain.iter().any(|l| is(l, v)));
+    let any = |verb: &str| vain.iter().any(|l| is(l, verb));
+    // What a list does not have may be further down.
+    let more = any("set").then_some("scroll");
+    let left = VERBS.iter().copied().chain(more).filter(|v| !any(v));
     let left: Vec<String> = left.map(|v| format!("\"{v} \"")).collect();
     format!("root ::= ({}) ([^\\n] | \"\\n\")*\n", left.join(" | "))
+}
+
+/// `set 48 "Subject" = "Physics"` without the 48, which is another one on the
+/// next look.
+fn without_number(line: &str) -> String {
+    let parts = line.split_once(' ').and_then(|(verb, rest)| {
+        let (n, rest) = rest.split_once(' ')?;
+        n.parse::<usize>().ok()?;
+        Some(format!("{verb} {rest}"))
+    });
+    parts.unwrap_or_else(|| line.into())
 }
 
 /// So many turns may go into one form.
@@ -1875,7 +1915,8 @@ impl CompactPlanner {
             begins.push_str(&more);
         }
         let first = begins.trim_start().lines().next().unwrap_or_default();
-        if !vain.iter().any(|v| v == first.trim_end()) {
+        let first = without_number(first.trim_end());
+        if !vain.iter().any(|v| without_number(v) == first) {
             return Ok((begins, reply));
         }
         // The model stops writing, and can be asked again.

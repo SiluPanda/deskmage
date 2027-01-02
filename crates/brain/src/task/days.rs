@@ -344,6 +344,31 @@ pub(crate) fn in_digits(text: &str, field: &str, today: Day) -> Option<String> {
     }
 }
 
+/// `text` as a field wants a date, if it is one that `request` has: with its
+/// year, or as one of the days `named` there. "15/03/2027" in one for
+/// "mm/dd/yyyy". A text that can be two of them is left as it is.
+pub(crate) fn in_notation(
+    text: &str,
+    asked: Notation,
+    request: &str,
+    named: &[Day],
+) -> Option<String> {
+    let orders = [
+        Order::MonthDayYear,
+        Order::DayMonthYear,
+        Order::YearMonthDay,
+    ];
+    let named = named.iter().map(|d| (d.year, d.month as u32 + 1, d.day));
+    let mut meant: Vec<(u32, u32, u32)> = written(request).into_iter().chain(named).collect();
+    meant.sort_unstable();
+    meant.dedup();
+    meant.retain(|d| orders.iter().any(|o| in_order(text, *o) == Some(*d)));
+    match meant[..] {
+        [(year, month, day)] => Some(asked.digits(year, month, day)),
+        _ => None,
+    }
+}
+
 /// The dates that `text` has with their year, in its order: the year, the month
 /// and the day. "4 May 1988", "May 4th, 1988", "1988-05-04", "04.05.1988".
 /// "4/5/1988" is one only if another date there tells which is the month.
@@ -1131,6 +1156,36 @@ mod tests {
     use super::*;
 
     const TODAY: &str = "Saturday, December 26, 2026";
+
+    #[test]
+    fn a_date_is_written_as_a_field_asks_for_it() {
+        const TODAY: &str = "Saturday, January 2, 2027";
+        let request = "from 15 March 2027 to April 3";
+        let twins = "from 3 April 2027 to 4 March 2027";
+        let born = "my date of birth is 4 May 1988";
+        for (request, text, asked, want) in [
+            (
+                request,
+                "15/03/2027",
+                "(date format: mm/dd/yyyy)",
+                Some("03/15/2027"),
+            ),
+            (request, "2027-03-15", "MM/DD/YYYY", Some("03/15/2027")),
+            (request, "03/15/2027", "MM/DD/YYYY", Some("03/15/2027")),
+            (request, "3/15/2027", "DD.MM.YYYY", Some("15.03.2027")),
+            (request, "03/04/2027", "MM/DD/YYYY", Some("04/03/2027")),
+            (born, "04.05.1988", "MM/DD/YYYY", Some("05/04/1988")),
+            // Not one of the days that are meant, no date, and either of two.
+            (request, "16/03/2027", "MM/DD/YYYY", None),
+            (request, "Anna", "MM/DD/YYYY", None),
+            (twins, "03/04/2027", "MM/DD/YYYY", None),
+        ] {
+            let asked = Notation::asked(asked).unwrap();
+            let named = dates(request, TODAY).map_or(Vec::new(), |(_, d)| d);
+            let got = in_notation(text, asked, request, &named);
+            assert_eq!(got.as_deref(), want, "{text}");
+        }
+    }
 
     /// What has been is told as it was, and digits only where they can be one
     /// day.

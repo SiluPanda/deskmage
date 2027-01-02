@@ -19,6 +19,9 @@ All notable changes to `deskmage` are documented in this file.
   more at what stands beside a button that is there more than once. If that is something else, it does
   not press, or asks you again. We found this by reading the code, and tried it with made-up lists
   only.
+- **A file that is there already is not replaced without your yes.** When an app asks "“ideas.txt”
+  already exists. Do you want to replace it?", "Replace" now brings up the card first. Before, the
+  local model could press it by itself.
 - **An event that ends at 3 pm does not begin at 3 am.** "Conference on January 15 until 3 pm" was
   read as from 3 in the morning to 3 in the afternoon.
 - **What was cancelled is not done.** The local model filled in an event, pressed "Cancel", and said
@@ -30,6 +33,12 @@ All notable changes to `deskmage` are documented in this file.
 - **A time in two boxes.** Apps for alarms have one box for the hour and one for the minute, often
   without a name. A small model wrote "645" in the first one. Deskmage now puts 06 and 45 where they
   belong, and sets AM or PM where there is a button for it.
+- **Small things on web pages that stopped the local model.** Told that a list has no such entry, it
+  tried the same one until the task was given up: now it has to do something else. It opened a list
+  and said that the entry was chosen: now it hears that the list is still open. A date is written the
+  way that the page asks for it ("mm/dd/yyyy"). "Search for …" begins in the page's search field.
+- **An app that is not there is not opened again and again.** "Write a note" made the local model
+  look for an app called Notes until the task was given up, with a text editor open in front of it.
 - **Forms with two fields of the same name.** A form for two guests asks twice for a "First name".
   When one of its fields had to be filled in again, the second name could land in the first field,
   and further down on a long page the second one was taken for the first. Now each is a field of its
@@ -58,7 +67,7 @@ All notable changes to `deskmage` are documented in this file.
   button, unless you ask for it: "delete it, then undo that".
 - **A file goes into the folder that you name.** Asked for "a text file called ideas.txt in
   Documents", the local model sometimes saved it where the dialog happened to start, and said that it
-  was in Documents. Now it is told what leads to your folder, as it was for new folders before.
+  was in Documents. Now Deskmage opens your folder in the dialog itself.
 - **A date more than half a year ahead gets into the right month.** The little month in GNOME's
   Calendar does not say its year. On the way from January to November, Deskmage took July for the
   one of last year, stopped there, and "a concert on Nov 20" went to July 20. It said that it was in

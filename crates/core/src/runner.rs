@@ -6851,6 +6851,7 @@ impl Engine {
             default_button: default_button.as_ref(),
         };
         let ends_a_form = self.ends_a_form(run, &sends).await;
+        let replaces_a_file = self.replaces_a_file(run, &sends).await;
         if let Some(e) = self.still_empty(run, sends).await {
             return stop_with(run, err_end(e), None, String::new());
         }
@@ -6892,6 +6893,9 @@ impl Engine {
             sending: self.sending(),
             ends_a_form,
         });
+        if replaces_a_file {
+            verdict.raise(RiskTier::Red, "replaces_a_file", String::new());
+        }
         // A text that is dropped there is pasted, and a line break in it runs.
         let its_app = |r: &Option<Resolved>| Some(r.as_ref()?.live.as_ref()?.app.clone());
         if let (Action::Drag { .. }, Some(to)) = (action, its_app(&drop_target))
