@@ -869,26 +869,128 @@ private struct Walk {
     }
 }
 
+/// Parts of a page that are out of view. What is in them may show all the same: many pages
+/// have a part as high as the window that holds the whole text, which goes on below it. And
+/// what floats over a page, such as a button to chat, may belong to its end.
+///
+/// Most of a long page is out of view, so it is looked for a little way only: first nearest
+/// to the top of the tree, and there in what comes last, as that is where things float.
+struct OutOfView<Node> {
+    struct Part {
+        let inside: [Node]
+        let depth: Int
+        let clip: CGRect
+        /// Where in the walk that goes what shows in it: in which record, and as how
+        /// manieth of that.
+        let parent: Int
+        let rank: Int
+        let window: Int
+    }
+    /// How many nodes it may still read.
+    private(set) var reads: Int
+    /// Where a node is, and what is in it, if that is to be looked into.
+    let read: (Node) -> (frame: CGRect, inside: [Node])?
+    /// By their depth.
+    private var parts: [[Part]] = []
+
+    init(reads: Int, read: @escaping (Node) -> (frame: CGRect, inside: [Node])?) {
+        self.reads = reads
+        self.read = read
+    }
+
+    mutating func add(_ part: Part) {
+        guard !part.inside.isEmpty else { return }
+        while parts.count <= part.depth { parts.append([]) }
+        parts[part.depth].append(part)
+    }
+
+    /// The next of them in which something shows, and what.
+    mutating func next() -> (part: Part, shows: [Node])? {
+        while reads > 0, let at = parts.firstIndex(where: { !$0.isEmpty }) {
+            let part = parts[at].removeLast()
+            var shows: [Node] = []
+            for node in part.inside.prefix(reads) {
+                reads -= 1
+                guard let (frame, inside) = read(node) else { continue }
+                if !frame.isEmpty, frame.intersects(part.clip) {
+                    shows.append(node)
+                } else {
+                    add(
+                        Part(
+                            inside: inside, depth: part.depth + 1, clip: part.clip, parent: part.parent,
+                            rank: part.rank, window: part.window))
+                }
+            }
+            if !shows.isEmpty { return (part, shows) }
+        }
+        return nil
+    }
+}
+
+/// So much is read of that in each look.
+private let readsOutOfView = 120
+
+/// Where `el` is, and what is in it if it is a plain part of a page.
+private func placeOf(_ el: AXUIElement) -> (frame: CGRect, inside: [AXUIElement])? {
+    let (v, err) = copyMany(el, ["AXRole", "AXPosition", "AXSize", "AXChildren"])
+    guard err == .success else { return nil }
+    var frame = CGRect.zero
+    if let p = asPoint(v[1]), let s = asSize(v[2]) { frame = CGRect(origin: p, size: s) }
+    return (frame, asString(v[0]) == "AXGroup" ? asElements(v[3]) : [])
+}
+
+/// The order in which a walk comes by records of which each is in the one that `parents`
+/// says, and is the manieth there that `ranks` says.
+func inOrder(_ parents: [Int?], _ ranks: [Int]) -> [Int] {
+    var inside = [[Int]](repeating: [], count: parents.count)
+    var stack: [Int] = []
+    for (i, parent) in parents.enumerated() {
+        if let parent { inside[parent].append(i) } else { stack.append(i) }
+    }
+    stack.reverse()
+    var order: [Int] = []
+    while let i = stack.popLast() {
+        order.append(i)
+        stack += inside[i].sorted { (ranks[$0], $0) < (ranks[$1], $1) }.reversed()
+    }
+    return order
+}
+
 private func walk(_ windows: [AXUIElement], _ scope: WalkScope) -> Walk {
     struct Pending {
         let element: AXUIElement
         let window: Int
         let parent: Int?
+        /// As how manieth it is in that.
+        let rank: Int
         let depth: Int
         let clip: CGRect
         let inPage: Bool
     }
     var stack = windows.enumerated().reversed().map {
-        Pending(element: $1, window: $0, parent: nil, depth: 0, clip: scope.screens, inPage: false)
+        Pending(element: $1, window: $0, parent: nil, rank: $0, depth: 0, clip: scope.screens, inPage: false)
     }
     var out = Walk()
     // The window that the first page is in: the one in front comes first.
     var pageWindow = 0
     var depths: [Int] = []
+    var ranks: [Int] = []
     // Elements whose label is filled in from their first text descendant.
     var unlabeled: [Int] = []
     let visibleOnly = scope.visibleOnly
-    while let item = stack.popLast() {
+    var outOfView = OutOfView(reads: readsOutOfView, read: placeOf)
+    var inTurn = true
+    while true {
+        guard let item = stack.popLast() else {
+            guard let (part, shows) = outOfView.next() else { break }
+            inTurn = false
+            stack = shows.reversed().map {
+                Pending(
+                    element: $0, window: part.window, parent: part.parent, rank: part.rank, depth: part.depth,
+                    clip: part.clip, inPage: true)
+            }
+            continue
+        }
         if out.records.count >= scope.elements {
             out.truncated = true
             break
@@ -899,10 +1001,19 @@ private func walk(_ windows: [AXUIElement], _ scope: WalkScope) -> Walk {
             continue
         }
         let visible = info.frame.width <= 0 || info.frame.height <= 0 || info.frame.intersects(item.clip)
-        if visibleOnly && !visible { continue }
+        if visibleOnly && !visible {
+            if item.inPage, info.role == "AXGroup", item.depth < scope.depth, let parent = item.parent {
+                outOfView.add(
+                    .init(
+                        inside: info.children, depth: item.depth + 1, clip: item.clip, parent: parent,
+                        rank: item.rank, window: item.window))
+            }
+            continue
+        }
         let index = out.records.count
         out.records.append((item.element, info, item.parent))
-        depths.append(item.depth)
+        depths.append(item.parent.map { depths[$0] + 1 } ?? 0)
+        ranks.append(item.rank)
         if info.label.isEmpty, inheritsTextLabel.contains(info.role) {
             unlabeled.append(index)
         }
@@ -932,12 +1043,22 @@ private func walk(_ windows: [AXUIElement], _ scope: WalkScope) -> Walk {
             childClip = childClip.intersection(info.frame)
         }
         let inPage = item.inPage || info.role == "AXWebArea"
-        for k in kids.reversed() {
+        for (rank, k) in kids.enumerated().reversed() {
             stack.append(
                 Pending(
-                    element: k, window: item.window, parent: index, depth: item.depth + 1, clip: childClip,
-                    inPage: inPage))
+                    element: k, window: item.window, parent: index, rank: rank, depth: item.depth + 1,
+                    clip: childClip, inPage: inPage))
         }
+    }
+    if !inTurn {
+        let order = inOrder(out.records.map(\.parent), ranks)
+        var now = [Int](repeating: 0, count: order.count)
+        for (to, from) in order.enumerated() { now[from] = to }
+        let was = out.records
+        out.records = order.map { (was[$0].element, was[$0].info, was[$0].parent.map { now[$0] }) }
+        depths = order.map { depths[$0] }
+        unlabeled = unlabeled.map { now[$0] }
+        out.inside = out.inside.map { now[$0] }.sorted()
     }
     // Rows, cells and icon buttons without their own label take the text
     // of their first static-text descendant (DFS order: descendants follow).
@@ -2130,18 +2251,23 @@ struct SecureWalk<Node: Hashable> {
     /// The most elements it reads; an app with more is given up on.
     let cap: Int
     let read: (Node) -> AXRead<SecureWalkItem<Node>>
+    /// The fields in a page, wherever in that they are, as its app tells. A part of a
+    /// page may lie outside the region, and one in it show there. `nil`: the app does
+    /// not tell, and the walk leaves out nothing of the page.
+    let fieldsInPage: (Node) -> [Node]?
 
     func fields(in windows: AXRead<[Node]>) -> [CGRect]? {
-        var stack: [Node]
+        // Each with whether it is in a page that does not tell of its fields.
+        var stack: [(node: Node, untold: Bool)]
         switch windows {
-        case .ok(let w): stack = w
+        case .ok(let w): stack = w.map { ($0, false) }
         // No windows to list, or no app any more.
         case .failed(.noValue), .failed(.attributeUnsupported), .failed(.invalidUIElement): return []
         case .failed: return nil
         }
         var seen = Set<Node>()
         var rects: [CGRect] = []
-        while let el = stack.popLast() {
+        while let (el, inUntold) = stack.popLast() {
             // An AX tree can loop back on itself: each element once.
             guard seen.insert(el).inserted else { continue }
             if seen.count > cap { return nil }
@@ -2153,13 +2279,20 @@ struct SecureWalk<Node: Hashable> {
             case .failed: return nil
             }
             let f = item.frame
-            if !f.isNull, f.width > 0, f.height > 0, !f.intersects(region) { continue }
+            let outside = !f.isNull && f.width > 0 && f.height > 0 && !f.intersects(region)
+            if outside, !inUntold { continue }
             if item.role == "AXSecureTextField" || item.subrole == "AXSecureTextField" {
                 guard !f.isNull else { return nil }
-                rects.append(f)
+                if !outside { rects.append(f) }
                 continue
             }
-            stack.append(contentsOf: item.children)
+            var untold = inUntold
+            if item.role == "AXWebArea" {
+                let fields = fieldsInPage(el)
+                untold = fields == nil
+                stack += (fields ?? []).map { ($0, false) }
+            }
+            stack += item.children.map { ($0, untold) }
         }
         return rects
     }
@@ -2194,6 +2327,23 @@ private func secureWalkRead(_ el: AXUIElement) -> AXRead<SecureWalkItem<AXUIElem
     var frame = CGRect.null
     if let p = asPoint(v[2]), let s = asSize(v[3]) { frame = CGRect(origin: p, size: s) }
     return .ok(SecureWalkItem(role: asString(v[0]), subrole: asString(v[1]), frame: frame, children: asElements(v[4])))
+}
+
+/// The text fields in `page`, those for passwords among them, and the pages in it, which
+/// may hold more. `nil`: its app does not tell.
+private func fields(in page: AXUIElement) -> [AXUIElement]? {
+    let about: [String: Any] = [
+        "AXSearchKey": ["AXTextFieldSearchKey", "AXFrameSearchKey"], "AXDirection": "AXDirectionNext",
+        "AXResultsLimit": 1000,
+    ]
+    var found: CFTypeRef?
+    let err = AXUIElementCopyParameterizedAttributeValue(
+        page, "AXUIElementsForSearchPredicate" as CFString, about as CFDictionary, &found)
+    switch err {
+    case .success: return asElements(found)
+    case .noValue: return []
+    default: return nil
+    }
 }
 
 func boundsOf(_ info: [String: AnyObject]) -> CGRect? {
@@ -2236,7 +2386,8 @@ public func od_ax_secure_rects(
             apps[pid, default: []].append(bounds)
         }
     }
-    let walk = SecureWalk<AXUIElement>(region: region, cap: secureWalkCap, read: secureWalkRead)
+    let walk = SecureWalk<AXUIElement>(
+        region: region, cap: secureWalkCap, read: secureWalkRead, fieldsInPage: fields)
     var rects: [CGRect] = []
     for (pid, windows) in apps where !isWindowServer(pid) {
         if isChromium(pid) {
@@ -2269,7 +2420,8 @@ public func od_ax_secure_rects(
 /// 16 one of exactly the cap is walked through; 32 a secure field with no
 /// frame gives the app up; 64 an element that cannot be read does, while
 /// 128 one that vanished is passed over; 256 only fields in the region are
-/// reported.
+/// reported, 512 also those in a page in a part that lies outside it, and 1024
+/// where the page does not tell of its fields.
 @_cdecl("od_test_secure_walk")
 public func od_test_secure_walk() -> Int32 {
     let region = CGRect(x: 0, y: 0, width: 100, height: 100)
@@ -2278,7 +2430,10 @@ public func od_test_secure_walk() -> Int32 {
         .ok(SecureWalkItem(role: role, subrole: nil, frame: frame, children: children))
     }
     func walk(_ tree: [Int: AXRead<SecureWalkItem<Int>>], cap: Int = 50) -> SecureWalk<Int> {
-        SecureWalk(region: region, cap: cap) { tree[$0] ?? .failed(.invalidUIElement) }
+        SecureWalk(
+            region: region, cap: cap, read: { tree[$0] ?? .failed(.invalidUIElement) },
+            // A page tells of every field in it, also of those elsewhere.
+            fieldsInPage: { page in page == 2 ? [4, 5] : nil })
     }
     let field = item("AXSecureTextField", inside)
     var bits: Int32 = 0
@@ -2302,6 +2457,56 @@ public func od_test_secure_walk() -> Int32 {
     if walk(gone).fields(in: .ok([1])) == [inside] { bits |= 128 }
     let far = [1: item("AXWindow", region, [2, 3]), 2: field, 3: item("AXSecureTextField", CGRect(x: 500, y: 0, width: 20, height: 10))]
     if walk(far).fields(in: .ok([1])) == [inside] { bits |= 256 }
+    let below = CGRect(x: 0, y: 500, width: 100, height: 100)
+    let page = [
+        1: item("AXWindow", region, [2]), 2: item("AXWebArea", region, [3]), 3: item("AXGroup", below, [4, 5]),
+        4: field, 5: item("AXSecureTextField", below),
+    ]
+    if walk(page).fields(in: .ok([1])) == [inside] { bits |= 512 }
+    let silent = [
+        1: item("AXWindow", region, [6]), 6: item("AXWebArea", region, [3]), 3: item("AXGroup", below, [4, 5]),
+        4: field, 5: item("AXSecureTextField", below),
+    ]
+    if walk(silent).fields(in: .ok([1])) == [inside] { bits |= 1024 }
+    return bits
+}
+
+/// Test hook: what is looked for in parts of a page that are out of view, in
+/// made-up pages. Returns bits, each set when it did the right thing: 1 what
+/// shows in a part that does not is found, with its place in the walk; 2 so is
+/// what is further down in there, but nothing without a size; 4 it looks nearest
+/// to the top of the tree first, and there in what comes last; 8 it stops after so
+/// many; 16 what was found late is put where it belongs.
+@_cdecl("od_test_out_of_view")
+public func od_test_out_of_view() -> Int32 {
+    let view = CGRect(x: 0, y: 0, width: 100, height: 100)
+    let (shows, above) = (CGRect(x: 0, y: 10, width: 50, height: 20), CGRect(x: 0, y: -500, width: 100, height: 100))
+    func pages(_ tree: [Int: (CGRect, [Int])], reads: Int = 50) -> OutOfView<Int> {
+        OutOfView(reads: reads) { tree[$0].map { (frame: $0.0, inside: $0.1) } }
+    }
+    func part(_ inside: [Int], depth: Int = 3, rank: Int = 0) -> OutOfView<Int>.Part {
+        .init(inside: inside, depth: depth, clip: view, parent: 7, rank: rank, window: 0)
+    }
+    var bits: Int32 = 0
+    var body = pages([1: (above, []), 2: (shows, [3]), 3: (shows, [])])
+    body.add(part([1, 2], rank: 4))
+    if let (at, found) = body.next(), found == [2], at.parent == 7, at.rank == 4, at.depth == 3, body.next() == nil {
+        bits |= 1
+    }
+    var deep = pages([1: (above, [2, 4]), 2: (.zero, [3]), 3: (shows, []), 4: (.zero, [])])
+    deep.add(part([1]))
+    if let (at, found) = deep.next(), found == [3], at.depth == 5, at.parent == 7, deep.next() == nil { bits |= 2 }
+    // A chat button in the page's end, and a long text before that.
+    var long = pages([1: (shows, []), 2: (shows, []), 3: (shows, [])])
+    long.add(part([1], depth: 5))
+    long.add(part([2], depth: 4))
+    long.add(part([3], depth: 4))
+    if long.next()?.shows == [3], long.next()?.shows == [2], long.next()?.shows == [1] { bits |= 4 }
+    var far = pages(Dictionary(uniqueKeysWithValues: (1...60).map { ($0, ($0 == 60 ? shows : above, [])) }))
+    far.add(part(Array(1...60)))
+    if far.next() == nil, far.reads == 0 { bits |= 8 }
+    // 0 [1 [2], 3, 4 in the place between], and another window.
+    if inOrder([nil, 0, 1, 0, 0, nil, 4], [0, 0, 0, 2, 1, 1, 0]) == [0, 1, 2, 4, 6, 3, 5] { bits |= 16 }
     return bits
 }
 

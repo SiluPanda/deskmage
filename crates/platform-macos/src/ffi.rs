@@ -200,6 +200,7 @@ unsafe extern "C" {
     fn od_test_keychain_ui_guard() -> i32;
     fn od_test_capture_start_race() -> i32;
     fn od_test_secure_walk() -> i32;
+    fn od_test_out_of_view() -> i32;
     fn od_test_watch() -> i32;
     fn od_test_text_changes(old: *const c_char, new: *const c_char) -> i32;
     fn od_test_app_around(executable: *const c_char) -> i32;
@@ -1599,6 +1600,30 @@ mod tests {
             (64, "an element that could not be read was passed over"),
             (128, "a vanished element gave the app up"),
             (256, "the fields reported were not those in the region"),
+            (
+                512,
+                "one in a part of a page that is out of view was missed",
+            ),
+            (
+                1024,
+                "it was missed in a page that does not tell of its fields",
+            ),
+        ];
+        for (bit, what) in expect {
+            assert_eq!(bits & bit, bit, "{what} ({bits:#b})");
+        }
+    }
+
+    #[test]
+    fn what_shows_in_a_part_of_a_page_that_does_not_is_found() {
+        // SAFETY: no arguments; the hook looks through pages of its own.
+        let bits = unsafe { od_test_out_of_view() };
+        let expect = [
+            (1, "what shows in a part out of view was not found"),
+            (2, "what is further down in there was not found"),
+            (4, "it looked in the long text before the page's end"),
+            (8, "it went on looking"),
+            (16, "what was found late was not put where it belongs"),
         ];
         for (bit, what) in expect {
             assert_eq!(bits & bit, bit, "{what} ({bits:#b})");

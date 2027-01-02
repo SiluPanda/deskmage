@@ -1108,6 +1108,8 @@ async fn walk_tree(conn: &Connection, root: ObjRef, reach: Reach<'_>) -> Platfor
     let (mut pages, mut shows) = (Vec::new(), HashSet::new());
     let (mut left_out, mut ranks) = (showing::LeftOut::new(), Vec::new());
     let mut rounds = 0;
+    // How many it came by in what does not show.
+    let mut looked = 0;
     'walk: while !level.is_empty() {
         let expand = depth < reach.max_depth;
         let mut next = Vec::new();
@@ -1155,8 +1157,11 @@ async fn walk_tree(conn: &Connection, root: ObjRef, reach: Reach<'_>) -> Platfor
                             && (in_view || is_page(n, in_page, reads))
                     };
                     let open = !visible_only || parent.is_none() || info.as_ref().is_ok_and(shown);
+                    // Who wants to know whether anything was left out looks through
+                    // what does not show, unless the page tells of all that does.
+                    let through = probe_beyond && in_page && !told && !open;
                     let kids = async {
-                        match info.is_ok() && open && (expand || probe_beyond) {
+                        match info.is_ok() && (open || through) && (expand || probe_beyond) {
                             true => Some(children(&conn, &obj).await),
                             false => None,
                         }
@@ -1186,7 +1191,7 @@ async fn walk_tree(conn: &Connection, root: ObjRef, reach: Reach<'_>) -> Platfor
                         rank,
                         above,
                     };
-                    (i, node, info, open, kids, shows)
+                    (i, node, info, (open, through), kids, shows)
                 });
             }
             let mut got = Vec::with_capacity(chunk.len());
@@ -1199,7 +1204,7 @@ async fn walk_tree(conn: &Connection, root: ObjRef, reach: Reach<'_>) -> Platfor
                 walk.miss(depth);
             }
             got.sort_by_key(|r| r.0);
-            for (_, node, info, open, kids, shown) in got {
+            for (_, node, info, (open, through), kids, shown) in got {
                 let info = match info {
                     Ok(i) => i,
                     Err(e) if node.parent.is_none() => return Err(e),
@@ -1212,6 +1217,22 @@ async fn walk_tree(conn: &Connection, root: ObjRef, reach: Reach<'_>) -> Platfor
                 if !open {
                     if let Some(parent) = node.parent.filter(|_| node.told) {
                         left_out.insert(node.obj, (parent, node.rank));
+                        continue;
+                    }
+                    match kids.filter(|_| through) {
+                        None | Some(Err(PlatformError::ElementGone)) => {}
+                        Some(Err(_)) => walk.miss(depth + 1),
+                        Some(Ok(kids)) if !kids.is_empty() && (!expand || looked >= reach.max) => {
+                            walk.miss(depth + 1);
+                        }
+                        Some(Ok(kids)) => {
+                            looked += kids.len();
+                            let new = kids.into_iter().filter(|k| seen.insert(k.clone()));
+                            next.extend(new.map(|obj| Next {
+                                obj,
+                                ..node.clone()
+                            }));
+                        }
                     }
                     continue;
                 }

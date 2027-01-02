@@ -2763,6 +2763,19 @@ async fn what_floats_over_a_page_is_told_wherever_it_is_in_that() {
     }
 }
 
+/// A password in what floats over a page is masked, also if the page does not tell
+/// what shows in it.
+#[tokio::test]
+async fn a_password_that_floats_over_a_page_is_always_masked() {
+    for (chromium, tells) in [(true, true), (true, false), (false, true), (false, false)] {
+        let desk = page_under_things(chromium, tells);
+        let (ax, _server) = backend(&desk, None);
+        let hidden = ax.secure_fields(SCREEN, true).await.unwrap();
+        let field = Rect::new(320.0, 400.0, 200.0, 24.0);
+        assert!(hidden.contains(&field), "{chromium} {tells}: {hidden:?}");
+    }
+}
+
 /// Of a page whose app tells what shows in it, nothing else is asked. An app that
 /// does not tell is asked for each of its objects, as before.
 #[tokio::test]

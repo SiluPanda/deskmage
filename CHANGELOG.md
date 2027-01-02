@@ -13,16 +13,21 @@ All notable changes to `deskmage` are documented in this file.
 
 ### Fixed
 
+- **A password field in a floating dialog is black in screenshots.** Deskmage blacks out password
+  fields before a model gets a screenshot. On Linux and on a Mac it missed those in a part of a web
+  page that is out of view itself. A dialog that floats over a page can belong to such a part, and
+  so can all that lies one screen down in some pages. What shows in such a field is dots. Now these
+  fields are found wherever they are in a page. Windows had looked everywhere.
 - **Pages that were empty after a scroll.** One screen down in an article of Wikipedia, Deskmage saw
   the browser and nothing of the article. The outer part of such a page is only as high as the
   window, and the text goes on below it. Once that part was scrolled away, Deskmage did not look
-  into it. Now it does, on Linux and on Windows. In Firefox on Linux it had also missed much of the
-  Rust package registry, of BBC News and of the Internet Archive, as parts that only hold others can
-  have no size there.
+  into it. Now it does. In Firefox on Linux it had also missed much of the Rust package registry, of
+  BBC News and of the Internet Archive, as parts that only hold others can have no size there.
 - **What floats over a page is seen.** A dialog, a notice about cookies and a button to chat were
   missed if they belong to a part of the page that is out of view, such as its end. Now they are
-  told of, and can be pressed, on Linux and on Windows. On Linux, a look takes about as long as
-  before, and a third of the time at a page with very many parts one below the other.
+  told of, and can be pressed. On a Mac, Deskmage looks for them a little way only, nearest to the
+  top of the page's tree first. On Linux, a look takes about as long as before, and a third of the
+  time at a page with very many parts one below the other.
 - **A bar above a page does not hide the page.** With "Google Chrome isn't your default browser"
   above it, the local model saw that bar on Linux and nothing else, and "Fill in this form: …" found
   no form.
