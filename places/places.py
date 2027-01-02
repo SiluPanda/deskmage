@@ -346,10 +346,21 @@ def files(who, case, name, program):
     if len(k) < 5: shot(f"files-{name}"); return verdict(who, case, name, "sees the files", False, f"{len(k)} rows, {told(r)}")
     high = (a[k[4]]["y"] - a[k[0]]["y"]) / 4; r, s = run(program, [dict(op="scroll", target=dict(label=next(x["label"] for x in els(r) if str(x.get("label")).startswith(f"Row {k[3]}"))), dy=300)]); b = find_rows(r); both = [i for i in k if i in b]; went = a[both[0]]["y"] - b[both[0]]["y"] if both else None
     verdict(who, case, name, "a scroll by 300 goes no further", went is not None and 0 < went <= 306, f"went {went}, rows {high:.0f} high, {told(r)}"); subprocess.run(["taskkill", "/f", "/im", "explorer.exe"], capture_output=True); time.sleep(2); subprocess.Popen(["explorer.exe"]); time.sleep(5)
+def probe(who, case, name, program):
+    """What makes a browser on a Mac tell of a page that has not come all the way, and how soon it knows what is at a point."""
+    if name != programs[-1][0]: return
+    look = lambda *a: say(subprocess.run([os.environ["PROBE"], NAMES[who], *a], capture_output=True, text=True, timeout=120).stdout.rstrip())
+    real, programs[-1] = programs[-1], ["none", "/usr/bin/true"]  # show() would look at the page itself
+    for nudge in ("nothing", "app", "system", "read", "manual", "enhanced", "show", "focus", "move", "manual+app", "enhanced+app"):
+        if (n := show(who, "hang")) is None: continue
+        look(nudge); t = js(n, TRUTH); say(f"      the page itself: {t and t['state']}, {t and len(t['rows'])} rows")
+    n = show(who, "over"); js(n, "scrollTo(0, 524) ?? 1"); time.sleep(1.5)
+    under = js(n, """(() => { const b = [...document.querySelectorAll(".over")].pop().getBoundingClientRect(); const i = [...document.querySelectorAll("#rows a")].findIndex(a => { const r = a.getBoundingClientRect(), y = r.y + r.height / 2; return y > b.y + 6 && y < Math.min(b.bottom, innerHeight) - 6; }); return i < 0 ? null : i; })()""")
+    say(f"   under the notice: {under}"); look("at", f"Row {under}"); look("at", f"Row {(under or 9) - 3}"); programs[-1] = real
 if WIN and os.environ.get("SCALE"): scale_to(int(os.environ["SCALE"]))
 for who in BROWSERS:
     say(f"\n======== {who}")
-    for case, f in (("places", places), ("hang", places), ("rows", rows), ("late", late), ("moves", moves), ("bar", bar), ("secret", secret), ("over", over), ("inner", inner)):
+    for case, f in (("places", places), ("hang", places), ("rows", rows), ("late", late), ("moves", moves), ("bar", bar), ("secret", secret), ("over", over), ("inner", inner), ("probe", probe)):
         if case not in CASES: continue
         for name, program in programs:
             try: f(who, case, name, program)
