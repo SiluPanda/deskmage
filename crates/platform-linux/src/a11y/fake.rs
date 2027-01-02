@@ -196,6 +196,8 @@ pub struct Desktop {
     /// asked for attributes; and how many more times a page is empty then,
     /// before it has its tree.
     pub asleep: Vec<String>,
+    /// Until then, these do not even tell of their windows.
+    pub shut: Vec<String>,
     pub late: u32,
     /// Those whose page has not come all the way: it is empty until somebody
     /// asks what is at a point in it.
@@ -269,6 +271,7 @@ impl Desktop {
             found: None,
             slow: 0,
             asleep: Vec::new(),
+            shut: Vec::new(),
             late: 0,
             coming: Vec::new(),
             moves: Vec::new(),
@@ -552,6 +555,9 @@ impl Accessible {
             {
                 d.draw(&next);
             }
+            if d.shut.contains(&k.0) && k.1 == ROOT_PATH {
+                return Ok(Vec::new());
+            }
             if d.asleep.contains(&k.0) && k.1 != ROOT_PATH {
                 let nothing = OwnedObjectPath::try_from(NULL_PATH).unwrap();
                 return Ok(vec![(k.0.clone(), nothing)]);
@@ -580,6 +586,7 @@ impl Accessible {
     ) -> fdo::Result<HashMap<String, String>> {
         on(&self.0, key(&h), ACCESSIBLE, |d, k| {
             d.asleep.retain(|b| *b != k.0);
+            d.shut.retain(|b| *b != k.0);
             d.asked.push(k.0.clone());
             let mut told = HashMap::from([("explicit-name".into(), "true".into())]);
             for name in ["tag", "valuetext"] {

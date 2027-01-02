@@ -2604,6 +2604,35 @@ async fn chrome_is_asked_to_tell_of_its_page() {
     assert!(desk.lock().unwrap().asked.is_empty());
 }
 
+/// Started for an account that never ran it, Chrome shows its terms first, and
+/// does not even tell of that window until somebody asks. It has no page that one
+/// could wait for.
+#[tokio::test]
+async fn chrome_is_asked_to_tell_of_its_windows() {
+    let mut d = Desktop::new();
+    d.app(BROWSER, 4_000_031, "Google Chrome");
+    d.chromium.push(BROWSER.into());
+    let terms = Node::new(role::DIALOG, "Terms of Service").at(540, 271, 600, 508);
+    d.add(BROWSER, &p(1), ROOT_PATH, terms.state(state::ACTIVE));
+    let cancel = Node::new(role::BUTTON, "Cancel").at(950, 721, 81, 38);
+    d.add(BROWSER, &p(2), &p(1), cancel.actions(&["click"]));
+    d.gnome_wayland(&[UNDER, (540, 271, 600, 508)]);
+    d.shut = vec![BROWSER.into()];
+    let desk = d.shared();
+    let (ax, _server) = backend(&desk, None);
+    let start = Instant::now();
+    let pid = ObserveScope {
+        pid: Some(4_000_031),
+        ..visible()
+    };
+    for _ in 0..2 {
+        let s = &ax.snapshot(&pid).await.unwrap()[0];
+        assert!(s.elements.iter().any(|e| e.label == "Cancel"));
+    }
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_eq!(desk.lock().unwrap().asked, [BROWSER]);
+}
+
 /// A page that has not come all the way is empty for whoever looks, until
 /// somebody asks what is in it: at a point in pixels, of which there can be
 /// more than one to a unit.

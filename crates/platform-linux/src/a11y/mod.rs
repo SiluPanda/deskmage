@@ -2788,7 +2788,7 @@ impl Inner {
     ) -> PlatformResult<Walk> {
         let has_heard = |seen: &Walk| {
             let page = untold::unplaced(&seen.nodes);
-            !lock(&self.untold).look_again(&root.bus, page, Instant::now())
+            !lock(&self.untold).look_again(&root.bus, page, untold::WITHIN, Instant::now())
         };
         let seen = walk_tree(conn, root.clone(), reach).await?;
         if has_heard(&seen) {
@@ -2813,7 +2813,8 @@ impl Inner {
     fn page_to_come(&self, bus: &str, seen: &Walk) -> Option<untold::Untold> {
         let untold = untold::untold(&seen.nodes);
         let window = untold.as_ref().map(|u| &u.window);
-        let again = lock(&self.untold).look_again(bus, window, Instant::now());
+        let within = untold.as_ref().map_or(untold::WITHIN, |u| u.within);
+        let again = lock(&self.untold).look_again(bus, window, within, Instant::now());
         untold.filter(|_| again)
     }
 

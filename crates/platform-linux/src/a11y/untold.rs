@@ -23,16 +23,20 @@ use super::{ObjRef, Walked, object_at};
 
 /// A page is told of within so long, or not at all. (One of three thousand
 /// rows took a second, and others took three on a busy computer.)
-const WITHIN: Duration = Duration::from_secs(5);
+pub(super) const WITHIN: Duration = Duration::from_secs(5);
+/// The same of its windows, which take no time to tell of. An app may have none.
+const WINDOWS_WITHIN: Duration = Duration::from_millis(1500);
 
 /// A page with nothing in it that looks like one which is not told of. Any
 /// other one has a name at least.
 const BLANK: &str = "about:blank";
 
-/// A window with a page that is not told of.
+/// A window with a page that is not told of, or an app whose windows are not.
 #[derive(Debug, PartialEq)]
 pub(super) struct Untold {
     pub window: ObjRef,
+    /// It is given so long for that.
+    pub within: Duration,
     /// The app says that there is a page in it, and that nothing is in that.
     pub empty: bool,
     /// The middle of what the page is in.
@@ -41,7 +45,8 @@ pub(super) struct Untold {
 
 /// The window of an app, made with Chromium, whose page is not told of, if
 /// there is one. `nodes`: a walk from the app. In the window in front that is
-/// so, or in any if that has no page: a bubble of the browser's has none.
+/// so, or in any if that has no page: a bubble of the browser's has none. Asked
+/// nothing yet, it may not even tell of its windows: then it is the app.
 pub(super) fn untold(nodes: &[Walked]) -> Option<Untold> {
     let is_page = |i: usize| nodes[i].info.role == role::DOCUMENT_WEB;
     let up = |i: usize| nodes[i].parent.map(|p| p as usize);
@@ -71,9 +76,24 @@ pub(super) fn untold(nodes: &[Walked]) -> Option<Untold> {
     };
     if pages.is_empty() {
         // It tells of no page at all.
-        let w = *front.or(windows.first())?;
+        let Some(w) = front.or(windows.first()).copied() else {
+            return Some(Untold {
+                window: nodes.first()?.obj.clone(),
+                within: WINDOWS_WITHIN,
+                empty: false,
+                middle: None,
+            });
+        };
+        // Nor has it one to tell of, if all there is are dialogs, such as
+        // Chrome's with its terms. Their buttons are told of along with them.
+        let is_dialog = |w: &usize| nodes[*w].info.role == role::DIALOG;
+        let is_button = |i: usize| nodes[i].info.role == role::BUTTON && window(i) == w;
+        if windows.iter().all(is_dialog) && (1..nodes.len()).any(is_button) {
+            return None;
+        }
         return Some(Untold {
             window: nodes[w].obj.clone(),
+            within: WITHIN,
             empty: false,
             middle: middle(w),
         });
@@ -87,6 +107,7 @@ pub(super) fn untold(nodes: &[Walked]) -> Option<Untold> {
     let (page, w) = pages.iter().find(empty)?;
     Some(Untold {
         window: nodes[*w].obj.clone(),
+        within: WITHIN,
         empty: true,
         middle: middle(*page),
     })
@@ -122,10 +143,16 @@ pub(super) struct Waited(HashMap<ObjRef, Instant>);
 
 impl Waited {
     /// Whether to look at the app on `bus` once more, as it does not tell of
-    /// the page in the window `what`, or where the page `what` is. Some windows
-    /// have none (the browser's own task manager), so each is waited for once,
-    /// until it is told of.
-    pub(super) fn look_again(&mut self, bus: &str, what: Option<&ObjRef>, now: Instant) -> bool {
+    /// the page in the window `what`, or where the page `what` is, for up to
+    /// `within`. Some windows have none (the browser's own task manager), so each
+    /// is waited for once, until it is told of.
+    pub(super) fn look_again(
+        &mut self,
+        bus: &str,
+        what: Option<&ObjRef>,
+        within: Duration,
+        now: Instant,
+    ) -> bool {
         self.0.retain(|w, _| w.bus != bus || Some(w) == what);
         let Some(what) = what else {
             return false;
@@ -134,7 +161,7 @@ impl Waited {
             self.0.clear();
         }
         let since = *self.0.entry(what.clone()).or_insert(now);
-        now.duration_since(since) < WITHIN
+        now.duration_since(since) < within
     }
 }
 
@@ -178,7 +205,36 @@ mod tests {
         let empty = |w: &str, x: f64| Some((w.to_string(), true, x + 50.0));
         let none = |w: &str, x: f64| Some((w.to_string(), false, x + 50.0));
         for (what, nodes, want) in [
-            ("no window", vec![APP], None),
+            (
+                "not even a window",
+                vec![APP],
+                Some(("0".into(), false, -1.0)),
+            ),
+            (
+                "a dialog in a window of its own",
+                vec![
+                    APP,
+                    (role::DIALOG, 0, true, "Terms of Service"),
+                    (role::PANEL, 1, false, ""),
+                    (button, 2, false, "Cancel"),
+                ],
+                None,
+            ),
+            (
+                "one that is not told of yet",
+                vec![APP, (role::DIALOG, 0, true, "Terms of Service")],
+                none("1", 1.0),
+            ),
+            (
+                "one over a window without a page yet",
+                vec![
+                    APP,
+                    (frame, 0, false, "Shop"),
+                    (role::DIALOG, 0, true, "Save password?"),
+                    (button, 2, false, "Save"),
+                ],
+                none("2", 2.0),
+            ),
             (
                 "a page with a button",
                 vec![
@@ -266,7 +322,8 @@ mod tests {
             ),
         ] {
             let found = untold(&walk(&nodes));
-            let found = found.map(|u| (u.window.path, u.empty, u.middle.unwrap().x));
+            let x = |u: &Untold| u.middle.map_or(-1.0, |m| m.x);
+            let found = found.map(|u| (u.window.path.clone(), u.empty, x(&u)));
             assert_eq!(found, want, "{what}");
         }
     }
@@ -327,7 +384,7 @@ mod tests {
             (99_500, &chrome, true, true),
         ] {
             let now = start + Duration::from_millis(ms);
-            let told = waited.look_again(&of.bus, missed.then_some(of), now);
+            let told = waited.look_again(&of.bus, missed.then_some(of), WITHIN, now);
             assert_eq!(told, again, "{ms} ms");
         }
     }
