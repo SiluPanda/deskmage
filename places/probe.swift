@@ -46,7 +46,9 @@ func hit(_ of: AXUIElement, _ at: CGPoint) -> AXUIElement? { var el: AXUIElement
 
 if nudge == "at" {
     // What is at the middle of this row, asked again and again: when does the answer change?
-    for (way, of) in [("the app", app), ("the system", all)] {
+    for _ in 0..<60 where page(tree()) == nil { Thread.sleep(forTimeInterval: 0.1) }
+    Thread.sleep(forTimeInterval: 1)
+    for (way, of) in [("the app", app), ("the system", all), ("the app", app), ("the system", all)] {
         guard let row = tree().first(where: { role($0.0) == "AXLink" && name($0.0) == CommandLine.arguments[3] })?.0 else { print("   probe: no such row"); exit(0) }
         let f = frame(row), at = CGPoint(x: f.midX, y: f.midY)
         // Something else first, so that nothing is known of this place.
@@ -81,6 +83,20 @@ func nudgeIt(_ i: Int) {
         case "enhanced": if i == 0 { print("      \(AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue).rawValue)") }
         case "show": if i == 0, let p = page(tree()) { print("      \(AXUIElementPerformAction(p, "AXScrollToVisible" as CFString).rawValue)") }
         case "focus": if i == 0, let p = page(tree()) { print("      \(AXUIElementSetAttributeValue(p, "AXFocused" as CFString, kCFBooleanTrue).rawValue)") }
+        case "wheel0", "wheel1":
+            if i < 2, let e = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: what == "wheel0" ? 0 : i == 0 ? -1 : 1, wheel2: 0, wheel3: 0) { e.location = middle; e.postToPid(running.processIdentifier) }
+        case "view":
+            if i == 0, let v = tree().first(where: { role($0.0) == "AXScrollArea" && frame($0.0).height > 200 })?.0 { print("      \(AXUIElementSetAttributeValue(v, "AXFocused" as CFString, kCFBooleanTrue).rawValue)") }
+        case "viewread":
+            if let v = tree().first(where: { role($0.0) == "AXScrollArea" && frame($0.0).height > 200 })?.0 {
+                var names: CFArray?; AXUIElementCopyAttributeNames(v, &names); for n in names as? [String] ?? [] { _ = get(v, n) }
+                if i == 0 { print("      \((names as? [String] ?? []).joined(separator: " "))") }
+            }
+        case "resize":
+            if i < 2, let w = elements(get(app, "AXWindows")).first { var size = CGSize(width: window.width - (i == 0 ? 1 : 0), height: window.height); if let v = AXValueCreate(.cgSize, &size) { print("      \(AXUIElementSetAttributeValue(w, "AXSize" as CFString, v).rawValue)") } }
+        case "shift":
+            if i == 0 { for down in [true, false] { let e = CGEvent(keyboardEventSource: nil, virtualKey: 56, keyDown: down); e?.flags = down ? .maskShift : []; e?.postToPid(running.processIdentifier) } }
+        case "off": if i == 3 { print("      \(AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse).rawValue)") }
         case "move":
             if let e = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: middle.x + Double(i % 2), y: middle.y), mouseButton: .left) { e.postToPid(running.processIdentifier) }
         default: break
@@ -88,7 +104,8 @@ func nudgeIt(_ i: Int) {
     }
 }
 var last = ""
-for i in 0..<16 {
-    nudgeIt(i); Thread.sleep(forTimeInterval: 0.2)
+for i in 0..<60 {
+    nudgeIt(i); Thread.sleep(forTimeInterval: 0.15)
     let s = state(); if s != last { print("      \(now()) ms: \(s)"); last = s }
+    if now() > 9000 || page(tree()).map({ !elements(get($0, "AXChildren")).isEmpty }) == true { break }
 }

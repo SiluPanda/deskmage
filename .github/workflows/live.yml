@@ -10,7 +10,7 @@ jobs:
     name: probe ${{ matrix.what }} (macos-26)
     runs-on: macos-26
     timeout-minutes: 20
-    strategy: { fail-fast: false, matrix: { what: [chrome, edge] } }
+    strategy: { fail-fast: false, matrix: { what: [chrome] } }
     steps:
       - uses: actions/checkout@v4
       - name: Probe

@@ -24,7 +24,7 @@ import base64, http.server, io, json, os, pathlib, re, shutil, signal, socketser
 if os.environ.get("CI") != "true": sys.exit("only on a machine that is thrown away")
 WIN, MAC = os.name == "nt", sys.platform == "darwin"
 out = pathlib.Path(sys.argv[1]).resolve(); out.mkdir(parents=True, exist_ok=True); programs = [a.split("=", 1) for a in sys.argv[2:]]
-CASES = os.environ.get("CASES", "places,hang,rows,late,moves,bar,secret,over,inner,files").split(","); ONLY = [x for x in os.environ.get("BROWSERS", "").split(",") if x]
+CASES = os.environ.get("CASES", "places,hang,rows,long,late,moves,bar,secret,over,inner,files").split(","); ONLY = [x for x in os.environ.get("BROWSERS", "").split(",") if x]
 # On Linux a browser is ended by the folder of its profile. That has to be one of this run alone: "/tmp" is in the command lines of others, too.
 if not (WIN or MAC) and tempfile.gettempdir().rstrip("/") in ("/tmp", "/var/tmp"): tempfile.tempdir = tempfile.mkdtemp(prefix="places-")
 OWN = tempfile.gettempdir()
@@ -59,7 +59,7 @@ def page(n, kind):
     return f"""<!doctype html><html lang=en><meta charset=utf-8><title>Order a pizza {n}</title><style>{STYLE}</style><b id=fixed>Fixed title</b>
 <h1>Order a pizza</h1><p>Row by row.</p>{'<p style="height:300px">Sign in</p><input type=password id=pw aria-label=Password value=secret>' if kind == "bar" else '<p style="height:260px">Choose first.</p>'}
 <div role=radiogroup aria-label="Pizza crust"><div role=radio tabindex=0 aria-checked=false>Regular crust</div><div role=radio tabindex=0 aria-checked=false>Thin crust</div></div>
-<p id=says>Nothing chosen</p><ul id=rows>{"".join(f'<li><a href="#r{i}">Row {i}</a></li>' for i in range(60))}</ul>
+<p id=says>Nothing chosen</p><ul id=rows>{"".join(f'<li><a href="#r{i}">Row {i}</a></li>' for i in range(2500 if kind == "long" else 60))}</ul>
 <button id=b>Show more</button><p id=more></p>{f'<p style="position:fixed;right:30px;top:280px"><a href="/slow?n={n}">Next page</a></p>' if kind == "link" else ''}
 <script>const N = {n}; for (const r of document.querySelectorAll("[role=radio]")) r.onclick = () => {{ for (const x of document.querySelectorAll("[role=radio]")) x.setAttribute("aria-checked", x == r); says.textContent = "You chose " + r.textContent; }};
 b.onclick = () => {{ {more}; }};{TALK}</script>{f'<img alt=Map width=40 height=40 src="/never/{n}.png">' if kind == "hang" else ''}</html>"""
@@ -153,6 +153,9 @@ def run(program, actions, wait=90):
     i = p.stdout.find("{"); return json.JSONDecoder().raw_decode(p.stdout[i:])[0] if i >= 0 else dict(status="nothing said", error=p.stderr[-300:]), time.time() - t
 def told(r): e = r.get("error") or next((s.get("error") for s in r.get("steps", []) if s.get("error")), None); return str(r.get("status")) + (f": {json.dumps(e, ensure_ascii=False)[:200]}" if e else "")
 def els(r): return (r.get("observation") or {}).get("elements") or []
+def line(x):
+    """Chromium on a Mac has what is out of view as a line at the edge: it is told, and told apart."""
+    f = x.get("frame") or dict(w=9, h=9); return MAC and (f["w"] < 2) != (f["h"] < 2)
 turn, heard, brain = 0, [], None
 def task(program, request, answer, *flags, wait=150):
     """A request, with `answer(turn, text, pictures)` in place of a model."""
@@ -175,7 +178,7 @@ def rows_in(text): return sorted({int(x) for x in re.findall(r'"Row (\d+)[".]', 
 # ---------------------------------------------------------------- the cases
 def compare(r, t):
     """The rows' places as the program has them against the page's own: how many, the largest difference in pixels of the page, and how many of those in view it lacks."""
-    e = {x["label"]: x["frame"] for x in els(r) if x["role"] in ("link", "static_text") and x.get("frame")}; f = e.get("Fixed title"); has = {i: e[f"Row {i}"] for i in range(60) if f"Row {i}" in e}
+    e = {x["label"]: x["frame"] for x in els(r) if x["role"] in ("link", "static_text") and x.get("frame") and not line(x)}; f = e.get("Fixed title"); has = {i: e[f"Row {i}"] for i in range(60) if f"Row {i}" in e}
     if not f or len(has) < 2: return dict(rows=len(has), off=None, lacks=None, fixed=bool(f))
     k = sorted(has); per = (has[k[-1]]["y"] - has[k[0]]["y"]) / max(1, t["rows"][k[-1]][1] - t["rows"][k[0]][1]) or 1
     off = max(abs((has[i]["y"] - f["y"]) / per - (t["rows"][i][1] - t["fixed"][1])) for i in k); inside = [i for i, b in enumerate(t["rows"]) if b[1] >= 24 and b[1] + b[3] <= t["h"]]
@@ -207,6 +210,16 @@ def rows(who, case, name, program):
         bad = len(set(has) ^ set(real)); wrong += bad > 2; log.append(f"{has[0]}-{has[-1]}" if has else "none"); log.append(f"(really {real[0]}-{real[-1]})" if real and bad else ""); return "scroll down" if k <= 3 else "done You are further down now."
     code, said, s = task(program, "scroll down three times", answer, "--planner-prompt", "compact"); lost = [i for i in range(min(seen, default=0), max(seen, default=0)) if i not in seen]
     verdict(who, case, name, "no row is passed over", len(seen) > 8 and not lost, f"{' '.join(x for x in log if x)}; never seen: {lost or 'none'}; code {code}, {s:.1f} s, {said.splitlines()[-1][:330] if said else ''}"); verdict(who, case, name, "each question has the rows on the screen", len(seen) > 8 and not wrong, f"{wrong} of {len([x for x in log if x and x[0] != '('])} not")
+def long(who, case, name, program):
+    """A page of 2,500 rows, scrolled half the way down: has each question the rows that are in view, and no others?"""
+    n = show(who, "long", h=640)
+    if n is None: return verdict(who, case, name, "the page comes", False)
+    js(n, "scrollTo(0, 50000) ?? 1"); time.sleep(2); wrong, log = 0, []
+    def answer(k, text, _):
+        nonlocal wrong
+        has = rows_in(screen(text)); t = js(n, TRUTH); real = [i for i, b in enumerate(t["rows"]) if b[1] + b[3] / 2 >= 24 and b[1] + b[3] / 2 <= t["h"]] if t else []
+        bad = len(set(has) ^ set(real)); wrong += bad > 2 or not real; log.append(f"{len(has)} told, {has[0]}-{has[-1]}" if has else "none"); log.append(f"(really {real[0]}-{real[-1]})" if real else "(nothing is known of the page)"); return "scroll down" if k <= 3 else "done You are further down now."
+    code, said, s = task(program, "scroll down three times", answer, "--planner-prompt", "compact"); verdict(who, case, name, "each question has the rows on the screen of a long page", len(log) >= 8 and not wrong, f"{' '.join(log)}; code {code}, {s:.1f} s, {said.splitlines()[-1][:200] if said else ''}")
 def late(who, case, name, program):
     for kind, label in (("late-text", "Show more"), ("late-wheel", "Show more"), ("link", "Next page")):
         n = show(who, kind)
@@ -315,7 +328,7 @@ def inner(who, case, name, program):
     if n is None: return verdict(who, case, name, "the page comes", False)
     def look(r, what):
         """Just the rows that show in the box? One that is cut off at its edge may be told or not."""
-        t = js(n, INNER) or {}; top, low = t["box"][1], min(t["box"][1] + t["box"][3], t["h"]); has = {int(m[1]) for e in els(r) if (m := re.match(r"Row (\d+)$", str(e.get("label"))))}
+        t = js(n, INNER) or {}; top, low = t["box"][1], min(t["box"][1] + t["box"][3], t["h"]); has = {int(m[1]) for e in els(r) if (m := re.match(r"Row (\d+)$", str(e.get("label")))) and not line(e)}
         whole = [i for i, b in enumerate(t["rows"]) if b[1] >= top and b[1] + b[3] <= low]; some = [i for i, b in enumerate(t["rows"]) if b[1] + b[3] > top - 1 and b[1] < low + 1]
         lacks, more = [i for i in whole if i not in has], sorted(has - set(some)); verdict(who, case, name, what, bool(whole) and not lacks and not more, f"in the box {whole[:1]}-{whole[-1:]}, lacks {lacks or 'none'}, told although out of view {more[:12] or 'none'}{' …' if len(more) > 12 else ''}, {told(r)}"); return t, whole
     link = lambda i: dict(label=f"Row {i}", role="link")
@@ -351,7 +364,7 @@ def probe(who, case, name, program):
     if name != programs[-1][0]: return
     look = lambda *a: say(subprocess.run([os.environ["PROBE"], NAMES[who], *a], capture_output=True, text=True, timeout=120).stdout.rstrip())
     real, programs[-1] = programs[-1], ["none", "/usr/bin/true"]  # show() would look at the page itself
-    for nudge in ("nothing", "app", "system", "read", "manual", "enhanced", "show", "focus", "move", "manual+app", "enhanced+app"):
+    for nudge in ("enhanced", "view", "wheel0", "wheel1", "resize", "shift", "viewread", "enhanced+off", "nothing"):
         if (n := show(who, "hang")) is None: continue
         look(nudge); t = js(n, TRUTH); say(f"      the page itself: {t and t['state']}, {t and len(t['rows'])} rows")
     n = show(who, "over"); js(n, "scrollTo(0, 524) ?? 1"); time.sleep(1.5)
@@ -360,7 +373,7 @@ def probe(who, case, name, program):
 if WIN and os.environ.get("SCALE"): scale_to(int(os.environ["SCALE"]))
 for who in BROWSERS:
     say(f"\n======== {who}")
-    for case, f in (("places", places), ("hang", places), ("rows", rows), ("late", late), ("moves", moves), ("bar", bar), ("secret", secret), ("over", over), ("inner", inner), ("probe", probe)):
+    for case, f in (("places", places), ("hang", places), ("rows", rows), ("long", long), ("late", late), ("moves", moves), ("bar", bar), ("secret", secret), ("over", over), ("inner", inner), ("probe", probe)):
         if case not in CASES: continue
         for name, program in programs:
             try: f(who, case, name, program)
