@@ -6,7 +6,7 @@ use deskmage_core::firewall::is_calculator;
 use deskmage_core::firewall::normalize::label_key;
 use deskmage_core::snapshot::{Element, Role, Snapshot};
 
-use super::{open_list, threw_away, worked};
+use super::{files, open_list, threw_away, worked};
 use crate::planner::Did;
 
 const THROWN: &str = "That is not done: what you filled in was given up with “Cancel”, and nothing \
@@ -17,6 +17,8 @@ const MADE_UP: &str = "That is not done: the calculator does not show this resul
                        and read what it shows.\n";
 const NOT_COUNTED: &str = "That is no answer yet: the request asks how many or how much. Look where \
                            that can be seen, and say the number.\n";
+const NOT_THERE: &str = "That is not done: the folder in front does not show it. Do the step that is \
+                         missing.\n";
 const NOT_SET: &str = "That is not done: the box or switch that the request is about is still as it \
                        was. It gets pressed now.\n";
 
@@ -27,6 +29,7 @@ pub(super) struct Doubts {
     listed: bool,
     made_up: bool,
     not_counted: bool,
+    not_there: bool,
     not_set: bool,
 }
 
@@ -60,6 +63,9 @@ impl Doubts {
         }
         if screen.is_some_and(|s| is_made_up(request, summary, s)) {
             return Some(tell(&mut self.made_up, MADE_UP));
+        }
+        if screen.is_some_and(|s| files::is_not_done(request, did, s)) {
+            return Some(tell(&mut self.not_there, NOT_THERE));
         }
         // It may have a good reason to say no number.
         if !self.not_counted && lacks_the_number(request, summary) {

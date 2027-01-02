@@ -73,7 +73,7 @@ All notable changes to `deskmage` are documented in this file.
 - **Safari opens.** Deskmage could not open Safari on a Mac if it was not running yet: it said that no app
   is called that. macOS keeps Safari apart from the other apps, and only a hidden link is where they are.
 - **Apps by the names that you see.** "Voice Memos" and "Find My" are found, although their files are
-  called "VoiceMemos" and "FindMy".
+  called "VoiceMemos" and "FindMy". "Chrome" is Google Chrome also if you have its beta beside it.
 - **Return is pressed again if it was lost.** When you ask for a reminder, a small window with
   suggestions can come up just as Return is to be pressed. The reminder was written and not kept, and
   the local model said that it was on the list.
@@ -83,7 +83,8 @@ All notable changes to `deskmage` are documented in this file.
 - **Compress, rename and move in the Finder.** Asked to compress one folder, the local model compressed
   the file that happened to be chosen. It opened the field for a new name and closed it again. And it did
   not find out how to move a file. Now Deskmage does the plain steps by itself: it chooses the file
-  that you named, writes the new name, and uses "Copy" and "Move Item Here".
+  that you named, writes the new name, and uses "Copy" and "Move Item Here". And if the folder in front
+  shows that it is not so, "it is done" is not believed.
 - **A wrong answer is not the last word.** If the screen speaks against what the local model says, and it
   says so again, the last line now asks you to check.
 - **A file goes into the folder that you name.** Asked for "a text file called ideas.txt in

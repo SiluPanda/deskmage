@@ -52,7 +52,8 @@ pub fn is_everywhere(name: &str) -> bool {
 /// The names that `name` may stand for, likeliest first: what other systems
 /// call it ("Finder"), or else the only app of `installed` that is called so
 /// but for the spaces ("Voice Memos" is VoiceMemos), or that has those words in
-/// its name ("Chrome").
+/// its name ("Chrome"). Of Google Chrome, Google Chrome Beta and Google
+/// Chrome Canary it is the first, as the others are kinds of it.
 pub fn other_names(name: &str, installed: &[String]) -> Vec<String> {
     let key = label_key(name);
     if key.is_empty() {
@@ -65,8 +66,16 @@ pub fn other_names(name: &str, installed: &[String]) -> Vec<String> {
     let in_one = |s: &str| s.replace(' ', "");
     let is_it = |a: &String| in_one(&label_key(a)) == in_one(&key);
     let it = only(installed.iter().filter(|a| is_it(a)));
-    let it = it.or_else(|| only(installed.iter().filter(|a| in_name(a, &key))));
+    let it = it.or_else(|| plainest(installed.iter().filter(|a| in_name(a, &key)).collect()));
     it.cloned().into_iter().collect()
+}
+
+/// The only one of `all`, or the one whose name all the others begin with.
+fn plainest(all: Vec<&String>) -> Option<&String> {
+    let it = all.iter().min_by_key(|a| a.len())?;
+    let begins = format!("{} ", label_key(it));
+    let is_kind = |a: &&String| a == it || label_key(a).starts_with(&begins);
+    all.iter().all(is_kind).then_some(*it)
 }
 
 fn only<T>(mut all: impl Iterator<Item = T>) -> Option<T> {
@@ -110,6 +119,19 @@ mod tests {
         assert_eq!(other_names("Chr", &mac), [""; 0]);
         assert_eq!(other_names("Photoshop", &mac), [""; 0]);
         assert_eq!(other_names(" ", &mac), [""; 0]);
+    }
+
+    /// GitHub's Macs have Chrome twice, and so has who tries its next version.
+    #[test]
+    fn of_several_kinds_the_plain_one_is_meant() {
+        let two = ["Google Chrome for Testing", "Google Chrome", "Notes"];
+        assert_eq!(other_names("Chrome", &apps(&two)), ["Google Chrome"]);
+        let beta = ["Firefox Nightly", "Google Chrome Beta"];
+        assert_eq!(other_names("Chrome", &apps(&beta)), ["Google Chrome Beta"]);
+        let kinds = apps(&["Google Chrome Beta", "Google Chrome Canary"]);
+        assert_eq!(other_names("Chrome", &kinds), [""; 0], "which of them?");
+        let more = apps(&["Microsoft Word", "Word Counter", "Microsoft Word Beta"]);
+        assert_eq!(other_names("Word", &more), [""; 0], "one is no kind of it");
     }
 
     /// The Mac shows "Voice Memos", "Find My" and "Zoom" below the icons.

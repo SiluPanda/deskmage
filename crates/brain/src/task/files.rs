@@ -7,9 +7,11 @@
 //! - It pressed "Rename", and then Escape, with the field for the new name open.
 //! - To move a file, the Finder has "Copy" in the one folder and "Move Item
 //!   Here" in the other one. The model looked for a way in the first.
+//! - It said that a file was moved that the folder in front did not have.
 //!
-//! So Deskmage does these steps by itself, each once. If one of them leads
-//! nowhere, the rest is left to the model.
+//! So Deskmage does these steps by itself, each once, or twice where a slow
+//! Mac may miss one. If that leads nowhere, the rest is left to the model. And
+//! what the folder in front speaks against is not done ([`is_not_done`]).
 
 use deskmage_core::action::{Action, MouseButton, Target};
 use deskmage_core::firewall::normalize::label_key;
@@ -30,10 +32,7 @@ pub(super) fn step(request: &str, did: &[Did], screen: Option<&Snapshot>) -> Opt
     let screen = screen?;
     let (_, app) = screen.apps.first()?;
     let step = match app.bundle_id.as_deref()? {
-        b if b.eq_ignore_ascii_case(FINDER) => {
-            let shows = app.window_title.as_deref().unwrap_or_default();
-            in_the_finder(&order(request)?, did, screen, shows)
-        }
+        b if b.eq_ignore_ascii_case(FINDER) => in_the_finder(&order(request)?, did, screen),
         b if b.eq_ignore_ascii_case(TEXT_EDIT) => {
             let title = app.window_title.as_deref().unwrap_or_default();
             (wants_plain_text(request) && !title.contains('.') && is_new_and_rich(screen))
@@ -41,11 +40,26 @@ pub(super) fn step(request: &str, did: &[Did], screen: Option<&Snapshot>) -> Opt
         }
         _ => None,
     }?;
-    let tried = did.iter().any(|d| match d {
+    let tried = did.iter().filter(|d| match d {
         Did::Step { action, .. } => is_the_same(action, &step),
         _ => false,
     });
-    (!tried).then_some(step)
+    (tried.count() < times(&step, screen)).then_some(step)
+}
+
+/// How often a step is worth a try. A command is one that may do harm when it
+/// comes twice. What only chooses a file, or shows a folder, does none.
+fn times(step: &Action, screen: &Snapshot) -> usize {
+    let is_row = |t: &Target| {
+        let all = &screen.elements;
+        all.iter()
+            .any(|e| Some(e.token) == t.element && e.role == Role::Row)
+    };
+    match step {
+        Action::Click { .. } | Action::SetValue { .. } => 2,
+        Action::Press { target } if is_row(target) => 2,
+        _ => 1,
+    }
 }
 
 fn is_the_same(a: &Action, b: &Action) -> bool {
@@ -83,12 +97,16 @@ enum Order {
 /// What a request calls a file: "Photos folder" may be a folder that is called
 /// just that, or "Photos".
 #[derive(Debug, PartialEq)]
-struct Called(Vec<String>);
+struct Called {
+    names: Vec<String>,
+    /// The folder that it is in, if that is one of [`PLACES`].
+    at: Option<&'static str>,
+}
 
 impl Called {
     fn read(text: &str) -> Option<Called> {
         const KINDS: [&str; 5] = ["folder", "file", "document", "picture", "image"];
-        let text = without_place(without_article(text));
+        let (text, at) = split_place(without_article(text));
         let mut names = vec![unquoted(text).to_string()];
         let (first, rest) = text.split_once(' ').unwrap_or((text, ""));
         if KINDS.iter().any(|k| first.eq_ignore_ascii_case(k)) {
@@ -101,15 +119,20 @@ impl Called {
             names.push(unquoted(rest).to_string());
         }
         names.retain(|n| !n.is_empty());
-        (!names.is_empty()).then_some(Called(names))
+        (!names.is_empty()).then_some(Called { names, at })
     }
 
     /// Whether `name` is that, and if not, whether it is but for its ending.
     fn is(&self, name: &str) -> (bool, bool) {
         let same = |a: &str, b: &str| a.trim().to_lowercase() == b.trim().to_lowercase();
         let but = ending(name).map(|e| &name[..name.len() - e.len()]);
-        let any = |name: &str| self.0.iter().any(|n| same(n, name));
+        let any = |name: &str| self.names.iter().any(|n| same(n, name));
         (any(name), but.is_some_and(any))
+    }
+
+    fn is_or_so(&self, name: &str) -> bool {
+        let (is, but) = self.is(name);
+        is || but
     }
 }
 
@@ -152,14 +175,15 @@ fn place(s: &str) -> Option<&'static str> {
         .copied()
 }
 
-/// "Photos in Documents" is "Photos".
-fn without_place(s: &str) -> &str {
+/// "Photos in Documents" is "Photos", and where it is.
+fn split_place(s: &str) -> (&str, Option<&'static str>) {
     let ways = [" in ", " from ", " on ", " inside "];
     let cut = ways.iter().filter_map(|w| {
         let at = s.to_ascii_lowercase().rfind(w)?;
-        place(&s[at + w.len()..]).map(|_| at)
+        Some((at, place(&s[at + w.len()..])?))
     });
-    cut.min().map_or(s, |at| s[..at].trim())
+    let cut = cut.min_by_key(|(at, _)| *at);
+    cut.map_or((s, None), |(at, place)| (s[..at].trim(), Some(place)))
 }
 
 fn order(request: &str) -> Option<Order> {
@@ -185,13 +209,14 @@ fn order(request: &str) -> Option<Order> {
         "compress" | "zip" => Some(Order::Compress(Called::read(rest)?)),
         "rename" => {
             let (what, to) = split(&[" to ", " as ", " into "])?;
-            let to = without_place(to.trim());
+            let (to, at) = split_place(to.trim());
             let name = unquoted(to);
             // "to Holiday and open it" says more than a name.
             let more = [" and ", " then ", ", ", "/", ":"];
             let is_plain = name.len() < to.len() || !more.iter().any(|m| to.contains(m));
-            (is_plain && !name.is_empty())
-                .then_some(Order::Rename(Called::read(what)?, name.to_string()))
+            let mut what = Called::read(what)?;
+            what.at = what.at.or(at);
+            (is_plain && !name.is_empty()).then(|| Order::Rename(what, name.to_string()))
         }
         "move" => {
             let (what, to) = split(&[" to ", " into ", " onto "])?;
@@ -201,35 +226,69 @@ fn order(request: &str) -> Option<Order> {
     }
 }
 
-/// The one file that is called so in the list of the window in front.
-fn listed<'a>(screen: &'a Snapshot, called: &Called) -> Option<&'a Element> {
+/// The folder that the window in front shows.
+fn shows(screen: &Snapshot) -> &str {
+    let app = screen.apps.first();
+    app.and_then(|(_, a)| a.window_title.as_deref())
+        .unwrap_or_default()
+}
+
+/// The list of files in the Finder: "list view", "icon view". The list beside it
+/// is the "sidebar".
+fn is_view(e: &Element) -> bool {
+    e.role == Role::List && e.label.trim().to_ascii_lowercase().ends_with(" view")
+}
+
+/// What is in that list.
+fn in_view(screen: &Snapshot) -> impl Iterator<Item = &Element> {
     let all = &screen.elements;
-    // "list view", "icon view"; the list beside it is the "sidebar".
-    let is_view = |e: &Element| {
-        e.role == Role::List && e.label.trim().to_ascii_lowercase().ends_with(" view")
-    };
-    let here = |role: Role| {
-        let of_it = (0..all.len()).filter(move |&i| all[i].role == role);
-        of_it.filter(|&i| upward(all, i).any(|a| is_view(&all[a])))
-    };
-    let only = |role: Role, but: bool| {
-        let is = |i: &usize| match called.is(&all[*i].label) {
+    let here = move |i: &usize| upward(all, *i).any(|a| is_view(&all[a]));
+    (0..all.len()).filter(here).map(move |i| &all[i])
+}
+
+/// The names of the files in it, also of one whose name can be changed now.
+fn names(screen: &Snapshot) -> impl Iterator<Item = &str> {
+    in_view(screen).filter_map(|e| match e.role {
+        Role::Row | Role::Image => Some(&*e.label),
+        Role::TextField => e.value.as_deref(),
+        _ => None,
+    })
+}
+
+/// The one file that is called so in the list of the window in front, unless
+/// the request says that it is in another folder.
+fn listed<'a>(screen: &'a Snapshot, called: &Called) -> Option<&'a Element> {
+    if called.at.is_some_and(|at| !is_place(shows(screen), at)) {
+        return None;
+    }
+    let only = |role: &Role, but: bool| {
+        let is = |e: &&Element| match called.is(&e.label) {
             (it, _) if !but => it,
             (_, it) => it,
         };
-        let mut found = here(role).filter(is);
+        let mut found = in_view(screen).filter(|e| e.role == *role).filter(is);
         found.next().filter(|_| found.next().is_none())
     };
-    let found = [Role::Row, Role::Image]
-        .into_iter()
-        .find_map(|role| only(role.clone(), false).or_else(|| only(role, true)))?;
-    Some(&all[found])
+    [Role::Row, Role::Image]
+        .iter()
+        .find_map(|role| only(role, false).or_else(|| only(role, true)))
 }
 
+/// What shows this folder, in the list beside the files.
+fn way_to(screen: &Snapshot, place: &str) -> Option<Action> {
+    let mut all = screen.elements.iter();
+    let way = all.find(|e| e.role == Role::Row && e.enabled && is_place(&e.label, place))?;
+    Some(Action::Press { target: on(way) })
+}
+
+/// What has no name is meant by where it is alone.
 fn on(e: &Element) -> Target {
-    Target {
-        element: Some(e.token),
-        ..Target::label(&e.label)
+    match e.label.trim() {
+        "" => Target::token(e.token),
+        _ => Target {
+            element: Some(e.token),
+            ..Target::label(&e.label)
+        },
     }
 }
 
@@ -257,16 +316,27 @@ fn choose(e: &Element) -> Action {
     }
 }
 
-/// The next step for `order`, in a window that shows the folder `shows`.
-fn in_the_finder(order: &Order, did: &[Did], screen: &Snapshot, shows: &str) -> Option<Action> {
-    match order {
-        Order::Compress(what) => {
-            let it = listed(screen, what)?;
-            command(screen, &format!("Compress “{}”", it.label.trim())).or_else(|| Some(choose(it)))
+/// The next step for `order`.
+fn in_the_finder(order: &Order, did: &[Did], screen: &Snapshot) -> Option<Action> {
+    // The way to the file, and its command, once the menus name the file.
+    let with = |what: &Called, ready: &str, name: &dyn Fn(&str) -> String| {
+        if let Some(at) = what.at.filter(|at| !is_place(shows(screen), at)) {
+            return way_to(screen, at);
         }
+        let it = listed(screen, what)?;
+        let chosen = format!("{ready} “{}”", it.label.trim());
+        match command(screen, &chosen) {
+            Some(_) => command(screen, &name(&chosen)),
+            None => Some(choose(it)),
+        }
+    };
+    let same = |it: &str| it.to_string();
+    match order {
+        Order::Compress(what) if has_taken(did, "Compress", what) => None,
+        Order::Compress(what) => with(what, "Compress", &same),
         Order::Rename(what, to) => {
             if !has_pressed(did, |l| label_key(l).starts_with("rename")) {
-                return None;
+                return with(what, "Compress", &|_| "Rename".into());
             }
             let mut all = screen.elements.iter();
             let field = all.find(|e| e.role == Role::TextField && e.focused && e.enabled)?;
@@ -277,31 +347,66 @@ fn in_the_finder(order: &Order, did: &[Did], screen: &Snapshot, shows: &str) -> 
             if now == to {
                 return key("Return");
             }
-            let (is, but) = what.is(now);
-            (is || but).then(|| Action::SetValue {
+            what.is_or_so(now).then(|| Action::SetValue {
                 target: on(field),
                 value: to,
             })
         }
         Order::Move(what, to) => {
-            let name = |l: &str| {
-                let it = l.trim().strip_prefix("Copy “")?.strip_suffix('”')?;
-                let (is, but) = what.is(it);
-                (is || but).then_some(())
-            };
-            let is_copied = has_pressed(did, |l| name(l).is_some());
-            if is_place(shows, to) {
-                return command(screen, MOVE_HERE).filter(|_| is_copied);
+            match (has_taken(did, "Copy", what), is_place(shows(screen), to)) {
+                (true, true) => command(screen, MOVE_HERE),
+                (true, false) => way_to(screen, to),
+                (false, here) if here && names(screen).any(|n| what.is_or_so(n)) => None,
+                (false, _) => with(what, "Copy", &same),
             }
-            if is_copied {
-                let mut all = screen.elements.iter();
-                let way =
-                    all.find(|e| e.role == Role::Row && e.enabled && is_place(&e.label, to))?;
-                return Some(Action::Press { target: on(way) });
-            }
-            let it = listed(screen, what)?;
-            command(screen, &format!("Copy “{}”", it.label.trim())).or_else(|| Some(choose(it)))
         }
+    }
+}
+
+/// Whether this command was given for that file: "Copy “plan.txt”".
+fn has_taken(did: &[Did], command: &str, what: &Called) -> bool {
+    let of = |l: &str| {
+        let it = l.trim().strip_prefix(command)?.trim_start();
+        Some(what.is_or_so(it.strip_prefix('“')?.strip_suffix('”')?))
+    };
+    has_pressed(did, |l| of(l) == Some(true))
+}
+
+/// Whether the folder in front shows that the order in `request` is not carried
+/// out. What is further down in a long list may not be told, so a command
+/// that was given for the right file is believed.
+pub(super) fn is_not_done(request: &str, did: &[Did], screen: &Snapshot) -> bool {
+    let app = screen
+        .apps
+        .first()
+        .and_then(|(_, a)| a.bundle_id.as_deref());
+    let is_finder = app.is_some_and(|b| b.eq_ignore_ascii_case(FINDER));
+    if !is_finder || !screen.elements.iter().any(is_view) {
+        return false;
+    }
+    let has = |is: &dyn Fn(&str) -> bool| names(screen).any(is);
+    match order(request) {
+        Some(Order::Compress(what)) => listed(screen, &what).is_some_and(|it| {
+            let (it, zip) = (it.label.trim().to_lowercase(), ".zip");
+            let but = ending(&it).map_or(&*it, |e| &it[..it.len() - e.len()]);
+            let is_of_it = |n: &str| {
+                let n = n.trim().to_lowercase();
+                n.ends_with(zip) && n.starts_with(but)
+            };
+            !has_taken(did, "Compress", &what) && !has(&is_of_it)
+        }),
+        Some(Order::Rename(what, to)) => {
+            let new = Called {
+                names: vec![to],
+                at: None,
+            };
+            listed(screen, &what).is_some() && !has(&|n| new.is_or_so(n))
+        }
+        Some(Order::Move(what, to)) if is_place(shows(screen), to) => {
+            !has_pressed(did, |l| l.trim() == MOVE_HERE) && !has(&|n| what.is_or_so(n))
+        }
+        Some(Order::Move(what, _)) => what.at.is_some() && listed(screen, &what).is_some(),
+        None => false,
     }
 }
 
@@ -404,38 +509,48 @@ mod tests {
 
     #[test]
     fn an_order_for_one_file_is_understood() {
-        let called = |names: &[&str]| Called(names.iter().map(|n| n.to_string()).collect());
+        let called = |names: &[&str], at| Called {
+            names: names.iter().map(|n| n.to_string()).collect(),
+            at,
+        };
+        let (documents, downloads) = (Some("Documents"), Some("Downloads"));
         for (request, want) in [
             (
                 "compress the folder Photos in Documents",
-                Some(Order::Compress(called(&["folder Photos", "Photos"]))),
+                Some(Order::Compress(called(
+                    &["folder Photos", "Photos"],
+                    documents,
+                ))),
             ),
             (
                 "Please zip my Photos folder.",
-                Some(Order::Compress(called(&["Photos folder", "Photos"]))),
+                Some(Order::Compress(called(&["Photos folder", "Photos"], None))),
             ),
             (
                 "rename the folder Summer in Documents to Holiday",
                 Some(Order::Rename(
-                    called(&["folder Summer", "Summer"]),
+                    called(&["folder Summer", "Summer"], documents),
                     "Holiday".into(),
                 )),
             ),
             (
                 "Rename draft.txt to “plan and budget.txt” in my Documents folder, please",
                 Some(Order::Rename(
-                    called(&["draft.txt"]),
+                    called(&["draft.txt"], documents),
                     "plan and budget.txt".into(),
                 )),
             ),
             (
                 "move invoice.pdf from Downloads to Documents",
-                Some(Order::Move(called(&["invoice.pdf"]), "Documents")),
+                Some(Order::Move(
+                    called(&["invoice.pdf"], downloads),
+                    "Documents",
+                )),
             ),
             (
                 "can you move the file called \"to do.txt\" to the desktop?",
                 Some(Order::Move(
-                    called(&["file called \"to do.txt", "to do.txt"]),
+                    called(&["file called \"to do.txt", "to do.txt"], None),
                     "Desktop",
                 )),
             ),
@@ -465,9 +580,16 @@ mod tests {
         let did = [done(it.clone()), done(then)];
         assert_eq!(step(PHOTOS, &did, Some(&other)), None);
         assert_eq!(step(PHOTOS, &did, Some(&chosen)), None);
-        assert_eq!(step(PHOTOS, &[done(it)], Some(&other)), None);
-        // It is not there, or there is more than one.
-        let gone = finder("Downloads", &["budget.txt"], &[]);
+        // A slow Mac may miss the click that chooses it, but not for ever.
+        let missed = step(PHOTOS, &[done(it.clone())], Some(&other));
+        assert_eq!(missed.as_ref().map(told).as_deref(), Some("menu Photos"));
+        let twice = [done(it.clone()), done(it)];
+        assert_eq!(step(PHOTOS, &twice, Some(&other)), None);
+        // It is in another folder, it is not there, or there is more than one.
+        let elsewhere = finder("Downloads", &["Photos"], &[]);
+        let way = step(PHOTOS, &[], Some(&elsewhere));
+        assert_eq!(way.as_ref().map(told).as_deref(), Some("press Documents"));
+        let gone = finder("Documents", &["budget.txt"], &[]);
         assert_eq!(step(PHOTOS, &[], Some(&gone)), None);
         let two = finder("Documents", &["Photos.zip", "Photos.txt"], &[]);
         assert_eq!(step(PHOTOS, &[], Some(&two)), None);
@@ -485,6 +607,7 @@ mod tests {
         let open = |value: &str| {
             let mut s = finder("Documents", &["budget.txt"], &["Rename"]);
             s.elements[0].role = Role::TextField;
+            s.elements[0].label.clear();
             s.elements[0].value = Some(value.into());
             s.elements[0].focused = true;
             s
@@ -516,6 +639,26 @@ mod tests {
         // The field is for something else.
         assert_eq!(says(summer, &pressed, "budget.txt"), None);
         assert_eq!(says(summer, &[], "Summer"), None);
+        // It has no name of its own, and no step may ask for one.
+        let Some(Action::SetValue { target, .. }) = step(summer, &pressed, Some(&open("Summer")))
+        else {
+            panic!("a new name");
+        };
+        assert_eq!((target.label, target.element.is_some()), (None, true));
+    }
+
+    #[test]
+    fn what_is_renamed_is_what_was_named() {
+        const SUMMER: &str = "rename the folder Summer in Documents to Holiday";
+        let files = ["budget.txt", "Summer"];
+        let other = finder("Documents", &files, &["Compress “budget.txt”", "Rename"]);
+        let it = step(SUMMER, &[], Some(&other)).expect("a step");
+        assert_eq!(told(&it), "menu Summer");
+        let chosen = finder("Documents", &files, &["Compress “Summer”", "Rename"]);
+        let then = step(SUMMER, &[done(it.clone())], Some(&chosen)).expect("a step");
+        assert_eq!(told(&then), "press Rename");
+        // Then the field for the name has to be there.
+        assert_eq!(step(SUMMER, &[done(it), done(then)], Some(&chosen)), None);
     }
 
     #[test]
@@ -534,15 +677,64 @@ mod tests {
         let chosen = finder("Downloads", &files, &["Copy “invoice.pdf”"]);
         let there = finder("Documents", &["budget.txt"], &[MOVE_HERE]);
         let moved = finder("Documents", &["budget.txt", "invoice.pdf"], &[MOVE_HERE]);
-        // The way to the first folder is the model's.
-        assert_eq!(next(&not_yet), None);
+        assert_eq!(next(&not_yet).as_deref(), Some("press Downloads"));
         assert_eq!(next(&here).as_deref(), Some("menu invoice.pdf"));
         assert_eq!(next(&chosen).as_deref(), Some("press Copy “invoice.pdf”"));
         assert_eq!(next(&chosen).as_deref(), Some("press Documents"));
         assert_eq!(next(&there).as_deref(), Some("press Move Item Here"));
         assert_eq!(next(&moved), None);
         // Nothing was copied: what would be moved here?
-        assert_eq!(step(MOVE, &[], Some(&there)), None);
+        let first = step(MOVE, &[], Some(&there));
+        assert_eq!(first.as_ref().map(told).as_deref(), Some("press Downloads"));
+        // It is there already.
+        assert_eq!(step(MOVE, &[], Some(&moved)), None);
+    }
+
+    #[test]
+    fn what_the_folder_speaks_against_is_not_done() {
+        let pressed = |label: &str| {
+            done(Action::Press {
+                target: Target::label(label),
+            })
+        };
+        let says = |request: &str, did: &[Did], folder: &str, files: &[&str]| {
+            is_not_done(request, did, &finder(folder, files, &[]))
+        };
+        const MOVE: &str = "move invoice.pdf from Downloads to Documents";
+        assert!(says(MOVE, &[], "Documents", &["budget.txt"]));
+        assert!(says(MOVE, &[], "Downloads", &["a.pdf", "invoice.pdf"]));
+        assert!(!says(MOVE, &[], "Documents", &["a.pdf", "invoice.pdf"]));
+        assert!(!says(MOVE, &[], "Downloads", &["a.pdf"]));
+        assert!(!says(MOVE, &[], "runner", &["invoice.pdf"]));
+        // It may be further down in a long list.
+        let here = [pressed(MOVE_HERE)];
+        assert!(!says(MOVE, &here, "Documents", &["budget.txt"]));
+
+        const SUMMER: &str = "rename the folder Summer in Documents to Holiday";
+        assert!(says(SUMMER, &[], "Documents", &["budget.txt", "Summer"]));
+        assert!(!says(SUMMER, &[], "Documents", &["budget.txt", "Holiday"]));
+        assert!(!says(
+            "rename a to b",
+            &[],
+            "Documents",
+            &["a.txt", "b.txt"]
+        ));
+
+        const PHOTOS: &str = "compress the folder Photos in Documents";
+        let other = [pressed("Compress “budget.txt”")];
+        let files = ["budget.txt", "budget.txt.zip", "Photos"];
+        assert!(says(PHOTOS, &other, "Documents", &files));
+        let right = [pressed("Compress “Photos”")];
+        assert!(!says(PHOTOS, &right, "Documents", &files));
+        assert!(!says(PHOTOS, &[], "Documents", &["Photos", "Photos.zip"]));
+        let text = ["budget.txt", "budget.txt.zip"];
+        assert!(!says("zip budget.txt", &[], "Documents", &text));
+
+        // It wants something else, or another app is in front.
+        assert!(!says("open my Downloads", &[], "Downloads", &["a.pdf"]));
+        let mut page = finder("Documents", &["budget.txt"], &[]);
+        page.apps[0].1.bundle_id = Some("com.apple.Safari".into());
+        assert!(!is_not_done(MOVE, &[], &page));
     }
 
     #[test]
