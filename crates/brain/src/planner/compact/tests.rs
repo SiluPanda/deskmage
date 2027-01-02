@@ -978,6 +978,51 @@ fn the_model_does_not_take_back_the_time_that_was_set() {
     }
 }
 
+/// "Add a trip to my calendar on February 12": with the day chosen, the model pressed
+/// Save at once. The calendar took an event without a name.
+#[tokio::test]
+async fn an_event_gets_a_name_before_it_is_saved() {
+    let inner = Arc::new(ScriptedPlanner::new("small", |req: &PlanRequest| {
+        Ok(match &req.grammar {
+            None => "press 7 \"Save\"\n".into(),
+            Some(_) => "set 2 \"Title\" = \"Trip\"\npress 7 \"Save\"\n".into(),
+        })
+    }));
+    let planner = CompactPlanner::new(inner.clone());
+    let plans = async |form: Arc<Snapshot>| {
+        let req = PlanRequest {
+            system: String::new(),
+            turns: Vec::new(),
+            max_tokens: 4096,
+            task: Some(TaskView {
+                request: "add a trip to my calendar on February 12".into(),
+                screen: Some(form),
+                ..TaskView::default()
+            }),
+            grammar: None,
+        };
+        let reply = planner.plan(&req).await.unwrap().finish().await.unwrap();
+        let plan = parse_plan(&reply.reply.text).unwrap();
+        let ops: Vec<_> = plan.iter().map(Action::op_name).collect();
+        ops.join(" ")
+    };
+    let titled = |title: Option<&str>| {
+        let mut form = (*event_50(None)).clone();
+        form.elements[2].value = title.map(str::to_string);
+        Arc::new(form)
+    };
+    for empty in [None, Some(""), Some(" ")] {
+        assert_eq!(plans(titled(empty)).await, "set_value press", "{empty:?}");
+    }
+    assert_eq!(plans(titled(Some("Trip"))).await, "press");
+    // A form of another app is its own matter.
+    let other = ["static_text", "text_field", "button"];
+    let other = other.iter().zip(["Comment", "Title", "Save"]).enumerate();
+    let other = other.map(|(i, (role, label))| element(i + 5, role, label));
+    assert_eq!(event::nameless(&other.collect::<Vec<_>>()), None);
+    assert_eq!(inner.requests().len(), 7);
+}
+
 /// GNOME's Calendar goes from December 28 to January 5 by way of December of
 /// the next year, and leaves the end of the event there. It ends one for a
 /// whole day on the day before, and starts it there as well.
@@ -2147,4 +2192,210 @@ fn the_grey_days_of_a_little_month_say_their_month() {
     ] {
         assert_eq!(named(&shows(head, &days)), "", "{head} {days:?}");
     }
+}
+
+/// Boxes one in the other, and the texts in the last of them.
+fn boxed(e: &mut Vec<Element>, parent: usize, boxes: &[Rect], texts: &[(&str, Rect)]) -> usize {
+    let mut add = |role: &str, label: &str, frame: Rect, parent: usize| {
+        let parent = u32::try_from(parent).ok();
+        e.push(Element {
+            frame,
+            parent,
+            ..element(e.len(), role, label)
+        });
+        e.len() - 1
+    };
+    let last = boxes
+        .iter()
+        .fold(parent, |parent, frame| add("group", "", *frame, parent));
+    for (text, frame) in texts {
+        add("static_text", text, *frame, last);
+    }
+    last
+}
+
+/// An event of GNOME's Calendar 46 on a page of weeks, which has a box of this
+/// size. What goes on in another week ends 16 points earlier, and begins so.
+fn on_days(e: &mut Vec<Element>, week: usize, at: Rect, name: &str, time: Option<&str>) {
+    let inner = Rect::new(at.x + 9.0, at.y + 4.0, at.w - 13.0, 16.0);
+    let mut texts = vec![(name, Rect::new(inner.x, inner.y, 60.0, 16.0))];
+    texts.extend(time.map(|t| (t, Rect::new(inner.max_x() - 53.0, inner.y, 53.0, 16.0))));
+    boxed(e, week, &[at, at, inner, inner], &texts);
+}
+
+/// The page with all weeks of January 2027 in GNOME's Calendar 46, as it tells of
+/// itself. Each week has its days, and after them what is on these.
+fn weeks_of_january() -> Vec<Element> {
+    let (left, wide, high) = (366.0, 153.5, 150.0);
+    let mut e = (*little_month(&["", "January", ""], &[27..=31, 1..=31, 1..=6]))
+        .clone()
+        .elements;
+    let page = boxed(
+        &mut e,
+        0,
+        &[Rect::new(left, 78.0, 1074.0, 822.0)],
+        &[
+            ("December–January", Rect::new(378.0, 90.0, 579.0, 49.0)),
+            ("2026–2027", Rect::new(957.0, 90.0, 495.0, 49.0)),
+        ],
+    );
+    for (n, day) in ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"]
+        .into_iter()
+        .enumerate()
+    {
+        let x = left + wide * n as f64;
+        boxed(
+            &mut e,
+            page,
+            &[],
+            &[(day, Rect::new(x + 6.0, 127.0, 146.0, 16.0))],
+        );
+    }
+    let mut days = (27..=31).chain(1..=30);
+    for w in 0..5 {
+        let y = 150.0 + high * f64::from(w);
+        let line = Rect::new(left, y, 1074.0, high);
+        let week = boxed(&mut e, page, &[line], &[]);
+        for n in 0..7 {
+            let day = days.next().unwrap().to_string();
+            let x = left + wide * f64::from(n);
+            let cell = Rect::new(x, y, wide, high);
+            let mut texts = vec![(day.as_str(), Rect::new(x + 6.0, y + 6.0, 16.0, 16.0))];
+            if day == "1" {
+                texts.push(("Jan", Rect::new(x + 20.0, y + 6.0, 22.0, 16.0)));
+            }
+            let head = Rect::new(x + 6.0, y + 6.0, 141.0, 16.0);
+            boxed(&mut e, week, &[cell, head], &texts);
+        }
+        // From the first to the last of these days, and where in the week.
+        let mut on = |from: f64, to: f64, line: f64, name: &str, time: Option<&str>| {
+            let x = left + wide * from + 1.0;
+            let (slant, until) = match name {
+                "Holiday" if from == 0.0 => (16.0, 0.0),
+                "Holiday" => (0.0, 16.0),
+                _ => (0.0, 0.0),
+            };
+            let w = wide * (to - from + 1.0) - 3.0 - slant - until;
+            let at = Rect::new(x + slant, y + 28.0 + 26.0 * line, w, 24.0);
+            on_days(&mut e, week, at, name, time);
+        };
+        match w {
+            1 => {
+                on(2.0, 2.0, 1.0, "Dinner with Kim", Some("07:00 pm"));
+                on(0.0, 0.0, 0.0, "Standup", Some("09:30 am"));
+                on(2.0, 2.0, 0.0, "Rent", None);
+                on(5.0, 6.0, 0.0, "Night train", None);
+            }
+            2 => on(5.0, 6.0, 0.0, "Holiday", None),
+            3 => on(0.0, 1.0, 0.0, "Holiday", None),
+            _ => {}
+        }
+    }
+    e
+}
+
+/// Asked for a dinner on Tuesday, a small model said that it is today: that page
+/// lists the days of a week and then its events, and only where these stand tells
+/// which day they are on.
+#[test]
+fn an_event_on_a_page_of_weeks_tells_its_day() {
+    let told = |e: &[Element]| {
+        let days = month::events(e);
+        let mut on: Vec<usize> = days.keys().copied().collect();
+        on.sort_unstable();
+        let on = on.iter().map(|i| format!("{} {}", e[*i].label, days[i]));
+        on.collect::<Vec<_>>().join("\n")
+    };
+    let january = weeks_of_january();
+    let holiday = "Holiday Friday January 15 – Monday January 18";
+    let all = format!(
+        "Dinner with Kim Tuesday January 5\nStandup Sunday January 3\nRent Tuesday January \
+         5\nNight train Friday January 8 – Saturday January 9\n{holiday}\n{holiday}"
+    );
+    assert_eq!(told(&january), all);
+    let calendar = Reading {
+        title: "Calendar".into(),
+        ..Reading::default()
+    };
+    let lines = screen_lines(&january, &calendar).join("\n");
+    let dinner = " static_text \"Dinner with Kim\" =\"Tuesday January 5\"\n";
+    assert!(lines.contains(dinner), "{lines}");
+
+    // The small window that a press on an event opens lies over other days, and so
+    // does the form for a new one.
+    let mut pressed = january.clone();
+    let dinner = pressed.iter().position(|e| e.label == "Dinner with Kim");
+    let around = upward(&pressed, dinner.unwrap()).nth(4).unwrap();
+    let small = Rect::new(547.0, 124.0, 402.0, 255.0);
+    let text = Rect::new(583.0, 358.0, 330.0, 17.0);
+    boxed(&mut pressed, around, &[small, small], &[("Location", text)]);
+    let form = Element {
+        parent: Some(0),
+        frame: Rect::new(403.0, 80.0, 700.0, 772.0),
+        ..element(pressed.len(), "dialog", "")
+    };
+    pressed.push(form);
+    let form = pressed.len() - 1;
+    boxed(&mut pressed, form, &[small], &[("Reminders", text)]);
+    assert_eq!(told(&pressed), all);
+
+    // The one week of its other page, where two are at the same time.
+    let mut week = (*little_month(&["", "January", ""], &[27..=31, 1..=31, 1..=6]))
+        .clone()
+        .elements;
+    let page = boxed(
+        &mut week,
+        0,
+        &[Rect::new(366.0, 78.0, 1074.0, 822.0)],
+        &[("January–February ", Rect::new(378.0, 90.0, 220.0, 49.0))],
+    );
+    let heads = boxed(
+        &mut week,
+        page,
+        &[Rect::new(418.0, 127.0, 1022.0, 40.0)],
+        &[],
+    );
+    for (n, (day, number)) in [
+        ("SUN", "31"),
+        ("MON", "1"),
+        ("TUE", "2"),
+        ("WED", "3"),
+        ("THU", "4"),
+        ("FRI", "5"),
+        ("SAT", "6"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = |y: f64, h: f64| Rect::new(424.0 + 146.0 * n as f64, y, 140.0, h);
+        let texts = [(day, at(127.0, 17.0)), (number, at(144.0, 23.0))];
+        boxed(&mut week, heads, &[at(127.0, 40.0)], &texts);
+    }
+    let hours = boxed(
+        &mut week,
+        page,
+        &[Rect::new(366.0, 198.0, 1074.0, 702.0)],
+        &[("9 AM", Rect::new(372.0, 669.0, 52.0, 121.0))],
+    );
+    for (x, name) in [(1296.0, "Gym"), (1368.0, "Lunch"), (420.0, "Standup")] {
+        let wide = if x < 1000.0 { 144.0 } else { 72.0 };
+        let at = Rect::new(x, 726.0, wide, 58.0);
+        on_days(&mut week, hours, at, name, None);
+    }
+    assert_eq!(
+        told(&week),
+        "Gym Saturday February 6\nLunch Saturday February 6\nStandup Sunday January 31"
+    );
+
+    // Not where it is told already, or where a month is not.
+    let mut other = january.clone();
+    other.retain(|e| e.label != "Add Event");
+    assert_eq!(told(&other), "");
+    let mut nameless = january;
+    for e in &mut nameless {
+        if e.label == "Jan" {
+            e.label = "+2".into();
+        }
+    }
+    assert_eq!(told(&nameless), "");
 }

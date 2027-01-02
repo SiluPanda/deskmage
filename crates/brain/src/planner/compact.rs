@@ -471,6 +471,7 @@ fn screen_lines(elements: &[Element], reading: &Reading) -> Vec<String> {
         .map(|e| one_line(&e.label, MAX_TEXT))
         .collect();
     let days = month::days(elements);
+    let events = month::events(elements);
     let mut last: Option<String> = None;
     let mut nameless = 0usize;
     // Rows and the like that say nothing of their own.
@@ -488,6 +489,7 @@ fn screen_lines(elements: &[Element], reading: &Reading) -> Vec<String> {
             .filter(|_| !secure)
             // A text whose value is what its label already says.
             .filter(|v| e.role != Role::StaticText || one_line(v, MAX_TEXT) != label)
+            .or(events.get(&i).map(String::as_str))
             .map(|v| clean(v, MAX_TEXT));
         let blank = value.as_deref().is_none_or(|v| v.trim().is_empty());
         // A file's name is a field in its row, where it can be renamed.
@@ -2141,6 +2143,8 @@ impl Planner for CompactPlanner {
             }
             event::hide_ends(&mut view.did);
             event::hide_closing(&mut view.did);
+            let nameless = screen.and_then(|s| event::nameless(&s.elements));
+            view.vain.extend(nameless);
             let ask = PlanRequest {
                 system: SYSTEM.into(),
                 turns: vec![Turn::user(user_text(&view, OS))],

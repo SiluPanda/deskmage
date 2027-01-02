@@ -595,6 +595,15 @@ fn weekday_of(word: &str) -> Option<usize> {
     WEEKDAYS.iter().position(|d| d.eq_ignore_ascii_case(word))
 }
 
+/// The weekday that "TUE" or "Tuesday" is for.
+pub(crate) fn begins_a_weekday(word: &str) -> Option<&'static str> {
+    let begins = |day: &&&str| {
+        let start = day.get(..word.len());
+        word.len() >= 3 && start.is_some_and(|s| s.eq_ignore_ascii_case(word))
+    };
+    WEEKDAYS.iter().find(begins).copied()
+}
+
 /// Also of "jan" and "sept".
 pub(crate) fn month_of(word: &str) -> Option<usize> {
     let begins = |month: &str| {

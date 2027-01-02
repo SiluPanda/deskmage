@@ -201,6 +201,18 @@ pub fn steps(elements: &[Element], when: &When) -> Option<Vec<Action>> {
     form.rows(when).or_else(|| form.fields(when))
 }
 
+/// The step that saves a new event that has no name yet, as the model writes
+/// it. Asked for a trip on February 12, a small model saved one without a name
+/// and said that it was in the calendar.
+pub fn nameless(elements: &[Element]) -> Option<String> {
+    let form = Form { elements };
+    form.one(&Role::StaticText, "New Event")?;
+    let title = form.one(&Role::TextField, "Title")?;
+    let save = form.one(&Role::Button, "Save")?;
+    let named = title.value.as_deref().is_some_and(|t| !t.trim().is_empty());
+    (!named).then(|| format!("press {} \"Save\"", save.token.index))
+}
+
 /// Whether `a` would take back the time that was set. The model is asked for
 /// an event without one, and now and then it chooses "All Day" for that.
 pub fn undoes(elements: &[Element], a: &Action, when: &When) -> bool {

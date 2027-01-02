@@ -9,13 +9,19 @@
 //! is shown: a birthday on March 14 went on December 14. Where a request names
 //! the date, [`instead`] tells what to press for it, and [`on_to`] how to go
 //! on from there.
+//!
+//! On a page with all weeks of a month, GNOME's Calendar up to 47 lists the
+//! days of a week and then its events, with no word on which day each of them
+//! is. That is to be seen only. [`events`] tells it.
 
 use std::collections::HashMap;
 
+use deskmage_core::geometry::Rect;
 use deskmage_core::snapshot::{Element, Role};
 
 use super::{interactive, upward};
-use crate::task::days::{Day, MONTHS, length, month_of};
+use crate::task::days::{Day, MONTHS, begins_a_weekday, length, month_of};
+use crate::task::hours;
 
 /// How many elements before the first day the month's own name may be. The
 /// weekdays are in between, and the numbers of the weeks.
@@ -285,4 +291,247 @@ fn shown_on(label: &str) -> Option<(usize, Option<u32>)> {
         [y, month] if year(y).is_some() => Some((month_of(month)?, year(y))),
         _ => None,
     }
+}
+
+/// How far from the edge of its days an event begins or ends that goes on in
+/// another week: its box is cut off there at a slant.
+const SLANT: std::ops::Range<f64> = 16.0..32.0;
+/// An event for whole days is no higher than this. What holds all events is.
+const HIGH: f64 = 48.0;
+
+/// The days of one line of a page of weeks.
+struct Week {
+    days: [(usize, u32); 7],
+    /// Where each of them is.
+    columns: [Rect; 7],
+}
+
+/// An event, or the part of one that is in one week.
+struct Part {
+    /// The element with its name.
+    i: usize,
+    /// The week, and the first and the last day in it.
+    week: usize,
+    from: usize,
+    to: usize,
+    /// Whether it began before, and whether it goes on.
+    began: bool,
+    goes_on: bool,
+}
+
+/// On which day each event is, by the element with its name: "Tuesday January
+/// 5", as the list beside it would say. Of GNOME's Calendar up to 47, whose
+/// events since then say it themselves.
+pub fn events(elements: &[Element]) -> HashMap<usize, String> {
+    let its_own = |e: &Element| e.role == Role::Button && e.label.trim() == "Add Event";
+    if !elements.iter().any(its_own) {
+        return HashMap::new();
+    }
+    let weeks = weeks(elements);
+    let Some(named) = months_of(elements, &weeks) else {
+        return HashMap::new();
+    };
+    let day = |week: usize, n: usize| {
+        let month = MONTHS[named[week][n]];
+        let weekday = weekday(elements, &weeks[week].columns[n]);
+        let weekday = weekday.map_or(String::new(), |w| format!("{w} "));
+        format!("{weekday}{month} {}", weeks[week].days[n].1)
+    };
+    let parts = parts(elements, &weeks);
+    let follows = |a: &Part, b: &Part| {
+        let name = |p: &Part| elements[p.i].label.trim();
+        a.goes_on && b.began && b.week == a.week + 1 && name(a) == name(b)
+    };
+    let tell = |p: &Part| {
+        let (mut first, mut last) = (p, p);
+        while let Some(before) = parts.iter().find(|b| follows(b, first)) {
+            first = before;
+        }
+        while let Some(after) = parts.iter().find(|a| follows(last, a)) {
+            last = after;
+        }
+        let (from, to) = (day(first.week, first.from), day(last.week, last.to));
+        match (first.began, last.goes_on) {
+            (false, false) if from == to => from,
+            (false, false) => format!("{from} – {to}"),
+            (true, false) => format!("until {to}"),
+            (false, true) => format!("from {from} on"),
+            (true, true) => format!("before {from} until after {to}"),
+        }
+    };
+    parts.iter().map(|p| (p.i, tell(p))).collect()
+}
+
+/// The texts with the numbers of seven days, side by side.
+fn weeks(elements: &[Element]) -> Vec<Week> {
+    let number = |e: &Element| {
+        let label = e.label.trim();
+        let day = label.parse().ok().filter(|_| label.len() <= 2);
+        day.filter(|d| e.role == Role::StaticText && (1..=31).contains(d))
+    };
+    let pressed = |i: usize| upward(elements, i).any(|a| interactive(&elements[a].role));
+    let days = elements.iter().enumerate();
+    let days: Vec<(usize, u32)> = days
+        .filter_map(|(i, e)| Some((i, number(e)?)))
+        .filter(|(i, _)| !pressed(*i))
+        .collect();
+    let in_line = |a: usize, b: usize| {
+        let (a, b) = (elements[a].frame, elements[b].frame);
+        (a.y - b.y).abs() <= 2.0 && a.max_x() <= b.x
+    };
+    let after = |a: u32, b: u32| b == a + 1 || a >= 28 && b == 1;
+    let mut out: Vec<Week> = Vec::new();
+    let mut at = 0;
+    while let Some(Ok(seven)) = days.get(at..at + 7).map(<[(usize, u32); 7]>::try_from) {
+        let whole = seven
+            .windows(2)
+            .all(|w| in_line(w[0].0, w[1].0) && after(w[0].1, w[1].1));
+        let goes_on = out.last().is_none_or(|w| after(w.days[6].1, seven[0].1));
+        if whole && goes_on {
+            let columns = columns(elements, &seven.map(|(i, _)| i));
+            out.push(Week {
+                days: seven,
+                columns,
+            });
+            at += 7;
+        } else if out.is_empty() {
+            // The numbers of the weeks may stand before them.
+            at += 1;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// The part of a line that each of seven numbers in it has for itself: what is
+/// around it, and not around the others.
+fn columns(elements: &[Element], seven: &[usize; 7]) -> [Rect; 7] {
+    seven.map(|i| {
+        let others = || seven.iter().filter(move |o| **o != i);
+        let shared = |a: usize| others().any(|o| upward(elements, *o).any(|b| b == a));
+        let own = upward(elements, i).take_while(|a| !shared(*a)).last();
+        elements[own.unwrap_or(i)].frame
+    })
+}
+
+/// The month of each day. Beside the first of a month stands its name, and over
+/// a single week those that it is in.
+fn months_of(elements: &[Element], weeks: &[Week]) -> Option<Vec<[usize; 7]>> {
+    let all: Vec<(usize, u32)> = weeks.iter().flat_map(|w| w.days).collect();
+    let beside = |i: usize| {
+        let same = |e: &&Element| e.parent.is_some() && e.parent == elements[i].parent;
+        elements
+            .iter()
+            .filter(same)
+            .find_map(|e| month_of(e.label.trim()))
+    };
+    let over = || {
+        let months = |e: &Element| {
+            let words = e.label.split(|c: char| !c.is_alphanumeric());
+            let words: Option<Vec<usize>> = words.filter(|w| !w.is_empty()).map(month_of).collect();
+            words?.first().copied()
+        };
+        // Not the one of the little month, which is a button.
+        let free = |i: usize| !upward(elements, i).any(|a| interactive(&elements[a].role));
+        let text =
+            |(i, e): (usize, &Element)| months(e).filter(|_| e.role == Role::StaticText && free(i));
+        elements.iter().enumerate().find_map(text)
+    };
+    let named = all
+        .iter()
+        .enumerate()
+        .find_map(|(n, (i, day))| Some((n, beside(*i).filter(|_| *day == 1)?)));
+    let begins = |upto: usize| all[1..=upto].iter().filter(|(_, d)| *d == 1).count();
+    let first = match named {
+        Some((n, month)) => month + 12 - begins(n).min(12),
+        None if weeks.len() == 1 => over()?,
+        None => return None,
+    };
+    let mut month = first % 12;
+    let mut out = Vec::new();
+    for (w, week) in weeks.iter().enumerate() {
+        out.push([0; 7]);
+        for (n, (_, day)) in week.days.iter().enumerate() {
+            if *day == 1 && (w, n) != (0, 0) {
+                month = (month + 1) % 12;
+            }
+            out[w][n] = month;
+        }
+    }
+    Some(out)
+}
+
+/// The weekday over a column: "TUE".
+fn weekday(elements: &[Element], column: &Rect) -> Option<&'static str> {
+    let over = |e: &&Element| e.role == Role::StaticText && e.frame.y < column.y + column.h;
+    let heads = elements.iter().filter(over).filter_map(|e| {
+        let day = begins_a_weekday(e.label.trim())?;
+        covers(&e.frame, column).then_some((e.frame.y, day))
+    });
+    heads.max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, day)| day)
+}
+
+/// Whether `a` is over `column` from left to right, by half of the narrower one.
+fn covers(a: &Rect, column: &Rect) -> bool {
+    let shared = a.max_x().min(column.max_x()) - a.x.max(column.x);
+    shared > 0.0 && shared >= 0.5 * a.w.min(column.w)
+}
+
+/// The events below the days of each week.
+fn parts(elements: &[Element], weeks: &[Week]) -> Vec<Part> {
+    let of_a_day = |i: usize| {
+        let days = weeks.iter().flat_map(|w| w.days);
+        let mut boxes = days.map(|(d, _)| elements[d].parent);
+        elements[i].parent.is_some() && boxes.any(|b| b == elements[i].parent)
+    };
+    let part = |(i, e): (usize, &Element)| {
+        let text = e.label.trim();
+        if e.role != Role::StaticText || text.is_empty() || hours::shown(text).is_some() {
+            return None;
+        }
+        let around = &elements[e.parent? as usize].frame;
+        let below = |w: &Week| elements[w.days[0].0].frame.max_y() <= around.y + 1.0;
+        let week = weeks.iter().rposition(below)?;
+        let columns = &weeks[week].columns;
+        let mut on = (0..7).filter(|n| covers(around, &columns[*n]));
+        let from = on.next()?;
+        let to = on.next_back().unwrap_or(from);
+        if of_a_day(i) || !is_its_own(elements, i, columns) {
+            return None;
+        }
+        let (left, right) = (columns[from].x, columns[to].max_x());
+        Some(Part {
+            i,
+            week,
+            from,
+            to,
+            began: from == 0 && SLANT.contains(&(around.x - left)),
+            goes_on: to == 6 && SLANT.contains(&(right - around.max_x())),
+        })
+    };
+    elements.iter().enumerate().filter_map(part).collect()
+}
+
+/// Whether the text `i` is written on an event itself, and not on a button, in
+/// a form over the page or in the small window that a press on an event opens.
+fn is_its_own(elements: &[Element], i: usize, columns: &[Rect; 7]) -> bool {
+    let all = columns[6].max_x() - columns[0].x;
+    let mut inner = &elements[i];
+    for (n, a) in upward(elements, i).skip(1).enumerate() {
+        let outer = &elements[a];
+        if interactive(&outer.role) || outer.role == Role::Dialog {
+            return false;
+        }
+        if outer.frame.w > all - 2.0 * SLANT.end && outer.frame.h > HIGH {
+            return n > 0;
+        }
+        let (around, own) = (&outer.frame, &inner.frame);
+        let beside = own.x < around.x - 2.0 || own.max_x() > around.max_x() + 2.0;
+        if beside || own.y < around.y - 2.0 || own.max_y() > around.max_y() + 2.0 {
+            return false;
+        }
+        inner = outer;
+    }
+    false
 }
