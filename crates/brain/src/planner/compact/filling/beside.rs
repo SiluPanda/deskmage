@@ -6,7 +6,7 @@
 //! newsletter has one field or two, and a button of its own. And a button
 //! belongs to the field before it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use deskmage_core::firewall::endings::{self, undoes};
@@ -30,6 +30,10 @@ const MAIL: &str = "email mail correo courriel";
 type Keys = LazyLock<HashSet<String>>;
 
 static NEWS_WORDS: Keys = LazyLock::new(|| keys(NEWS));
+
+/// What is looked up in the midst of a form, with a button for that.
+static LOOKED_UP: Keys =
+    LazyLock::new(|| keys("postcode postcodes postal zip address plz adresse postleitzahl"));
 
 fn keys(words: &str) -> HashSet<String> {
     words.split_whitespace().map(label_key).collect()
@@ -72,21 +76,65 @@ fn is_in_a_button(elements: &[Element], i: usize) -> bool {
     around.any(|a| elements[a].role == Role::Button)
 }
 
-/// Whether the button at `i` is one of the form with `fields`, and not that of
-/// another field. None of them is in view once the form was scrolled on. Then
-/// it is another's if that is right before it.
-pub fn is_theirs(elements: &[Element], fields: &[Field], i: usize) -> bool {
-    let here = page(elements, i);
-    for b in (0..i).rev().filter(|b| page(elements, *b) == here) {
-        let role = &elements[b].role;
-        if is_a_field(role) {
-            return fields.iter().any(|f| is_part_of(elements, b, f));
-        }
-        if fields.is_empty() && matches!(role, Role::Heading | Role::Button | Role::Link) {
-            return true;
+/// Whether the button at `i` is that of a field for a code, and no end of the
+/// form: "Apply" beside "Promo code".
+pub fn is_of_a_code(elements: &[Element], i: usize) -> bool {
+    static APPLIES: Keys =
+        LazyLock::new(|| keys("apply redeem add use check activate validate ok"));
+    static MONEY: Keys = LazyLock::new(|| {
+        keys("promo promotion promotional coupon coupons voucher vouchers discount gift")
+    });
+    static CODE: Keys = LazyLock::new(|| keys("code codes"));
+    /// What is between the field and its button: a caption, a group.
+    const NEAR: usize = 4;
+    let label = label_key(&elements[i].label);
+    let mut words = label.split(' ');
+    let is_plain = words.next().is_some_and(|w| has(w, &APPLIES));
+    let is_plain = is_plain && words.all(|w| has(w, &MONEY) || has(w, &CODE));
+    if !is_plain || elements[i].role != Role::Button {
+        return false;
+    }
+    let before = (0..i).rev().take(NEAR);
+    let Some(field) = before.clone().find(|b| is_a_field(&elements[*b].role)) else {
+        return false;
+    };
+    let caption = field.checked_sub(1).map(|c| &elements[c]);
+    let caption = caption.filter(|c| c.role == Role::StaticText);
+    let names = [Some(&elements[field]), caption];
+    let is = |words: &Keys| names.iter().flatten().any(|e| has(&e.label, words));
+    // A form to apply for a job can end with "Referral code" and "Apply".
+    let ends_later = || {
+        let mut later = elements[i + 1..].iter().filter(|e| e.role == Role::Button);
+        later.any(|e| ending::ends(&e.label) || sends(&e.label))
+    };
+    is(&MONEY) || is(&CODE) && ends_later()
+}
+
+/// For each element, whether a button there is one of the form with `fields`, and
+/// not that of another field. None of them is in view once the form was scrolled
+/// on. Then it is another's if that is right before it.
+pub fn theirs(elements: &[Element], fields: &[Field]) -> Vec<bool> {
+    let mut pages: Vec<Option<usize>> = Vec::with_capacity(elements.len());
+    // What came last in each page that tells.
+    let mut last: HashMap<Option<usize>, bool> = HashMap::new();
+    let mut all = Vec::with_capacity(elements.len());
+    for (i, e) in elements.iter().enumerate() {
+        let here = match e.role {
+            Role::WebArea | Role::Dialog => Some(i),
+            _ => {
+                let around = e.parent.and_then(|p| pages.get(p as usize));
+                around.copied().flatten()
+            }
+        };
+        pages.push(here);
+        all.push(last.get(&here).copied().unwrap_or(true));
+        if is_a_field(&e.role) {
+            last.insert(here, fields.iter().any(|f| is_part_of(elements, i, f)));
+        } else if fields.is_empty() && matches!(e.role, Role::Heading | Role::Button | Role::Link) {
+            last.insert(here, true);
         }
     }
-    true
+    all
 }
 
 /// The button that ends the form with `fields`, by where it is: right after
@@ -105,13 +153,14 @@ pub fn end<'a>(elements: &'a [Element], fields: &[Field]) -> Option<&'a Element>
     let mut found = None;
     // Whether anything but buttons came after that.
     let mut is_apart = false;
+    let of_the_form = theirs(elements, fields);
     for i in after {
         let e = &elements[i];
         match &e.role {
             _ if fields.iter().any(|f| is_part_of(elements, i, f)) => {}
             Role::Heading if last.is_some() => break,
             r if is_a_field(r) && last.is_some() => break,
-            Role::Button if !e.enabled || !is_theirs(elements, fields, i) => {}
+            Role::Button if !e.enabled || !of_the_form[i] || is_of_a_code(elements, i) => {}
             Role::Button if sends(&e.label) => return Some(e),
             Role::Button if may_end(&e.label) => match found {
                 None => (found, is_apart) = (Some(e), false),
@@ -240,9 +289,21 @@ fn parts(elements: &[Element], fields: &[Field]) -> Vec<Part> {
         };
         match e.role {
             Role::Button if part.fields.is_empty() => part = Part::default(),
+            Role::Button if is_of_a_code(elements, i) => {}
             // "Send code" is about the field before it, and not the end.
             Role::Button if has(&e.label, &HashSet::from(["code".into()])) => {}
-            Role::Button if names_a_search(&e.label) => close(&mut part, i, false),
+            Role::Button if names_a_search(&e.label) => {
+                // "Postcode" and "Find address" are a part of an address, which
+                // goes on right after them. A shop is looked for so, too, above
+                // the heading of the form.
+                let its = part.fields.last().map_or("", |n| &*fields[*n].name);
+                let mut next = elements[i + 1..].iter().map(|e| &e.role);
+                let next = next.find(|r| is_a_field(r) || **r == Role::Heading);
+                let goes_on = next.is_some_and(|r| *r != Role::Heading);
+                if !(goes_on && has(its, &LOOKED_UP)) {
+                    close(&mut part, i, false);
+                }
+            }
             Role::Button if ending::ends(&e.label) || sends(&e.label) => {
                 close(&mut part, i, !ending::saves(&e.label));
                 last = None;

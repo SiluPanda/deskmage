@@ -53,11 +53,15 @@ pub(crate) struct Been {
 /// A part of a screen, and what was done to it.
 type Done = (u64, String);
 
+/// Each of these, with how many different things had been done in the task
+/// before the turn that it was done in.
+type Dones = Vec<(Done, usize)>;
+
 /// A screen, exactly as it was, and what was done there.
 #[derive(Default)]
 struct There {
     shows: HashSet<u64>,
-    done: Vec<Done>,
+    done: Dones,
     /// What came to nothing, of the steps that are for no part of it.
     vain: Vec<String>,
 }
@@ -69,6 +73,9 @@ struct Pressed {
     here: Option<usize>,
     /// The parts of the screen that was last looked at, by their numbers.
     parts: Vec<u64>,
+    /// All that was done in the task, on whatever screen. Who copies one number
+    /// after the other comes back to the same button for each.
+    all: HashSet<(Option<u64>, String)>,
 }
 
 impl Pressed {
@@ -90,20 +97,46 @@ impl Pressed {
     }
 
     fn ran(&mut self, steps: &[Did]) {
-        let part = |(n, how)| Some((*self.parts.get(n)?, how));
+        let before = self.all.len();
+        let mut did: HashMap<Done, usize> = HashMap::new();
+        for step in steps {
+            let Did::Step {
+                action,
+                failed: None,
+                idle,
+            } = step
+            else {
+                continue;
+            };
+            let to = done_to(step).and_then(|(n, how)| Some((*self.parts.get(n)?, how)));
+            let line = || {
+                let looks = matches!(**action, Action::Scroll { .. } | Action::WaitFor { .. });
+                step_line(action).filter(|_| !looks)
+            };
+            let new = match &to {
+                Some((part, how)) => Some((Some(*part), how.clone())),
+                None => line().map(|line| (None, line)),
+            };
+            self.all.extend(new.filter(|_| !idle));
+            did.extend(to.map(|to| (to, before)));
+        }
         if let Some(i) = self.here {
-            let did: HashSet<Done> = steps.iter().filter_map(done_to).filter_map(part).collect();
             self.on[i].done.extend(did);
             self.on[i].vain.extend(steps.iter().filter_map(in_vain));
         }
     }
 
     /// The numbers of what the same was done to here so often that it leads
-    /// nowhere.
+    /// nowhere: nothing else was done since, that had not been done before.
     fn for_nothing(&self) -> Vec<usize> {
         let here = self.here.map_or(&[][..], |i| &self.on[i].done);
-        let often = |did| here.iter().filter(|d| *d == did).count() >= OFTEN;
-        let gone: HashSet<u64> = here.iter().filter(|d| often(*d)).map(|d| d.0).collect();
+        let often = |did: &Done| {
+            let same = here.iter().filter(|(d, _)| d == did);
+            let last = same.clone().map(|(_, all)| *all).max();
+            same.count() >= OFTEN && last == Some(self.all.len())
+        };
+        let gone = here.iter().filter(|(d, _)| often(d));
+        let gone: HashSet<u64> = gone.map(|(d, _)| d.0).collect();
         let all = self.parts.iter().enumerate();
         all.filter(|(_, p)| gone.contains(p))
             .map(|(i, _)| i)

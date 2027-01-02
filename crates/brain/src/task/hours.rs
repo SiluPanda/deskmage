@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-use super::days::month_of;
+use super::days::{month_of, ordinal};
 
 /// A time of day.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -254,8 +254,17 @@ fn days_at(w: &[&str]) -> Option<usize> {
     };
     let number = |w: &str| w.parse::<u32>().is_ok();
     let days = number(a) && number(b) && UNTIL.contains(to) && month_of(month).is_some();
-    let dated = rest.first().is_some_and(|w| number(w) && w.len() <= 2);
+    let is_day = |w: &str| number(w) && w.len() <= 2 || ordinal(w).is_some();
+    let dated = rest.first().is_some_and(|w| is_day(w));
     (days && !dated).then_some(from + 4)
+}
+
+/// Is the word at `i` the day of a month, and no hour: "January 15 until 3 pm"?
+fn is_a_day(words: &[&str], i: usize) -> bool {
+    let after_a_month = i > 0 && month_of(words[i - 1]).is_some();
+    let number = words[i].parse::<u32>().is_ok_and(|d| (1..=31).contains(&d));
+    let until = matches!(words.get(i + 1), Some(&"until" | &"till"));
+    after_a_month && number && until
 }
 
 /// When the event is that `request` asks for. `None`: it names no time, or
@@ -279,6 +288,8 @@ pub(crate) fn when(request: &str) -> Option<When> {
         let mut n = 1;
         if quoted[i] {
             // What it is called.
+        } else if is_a_day(&plain, i) {
+            // And what comes next is only when it ends.
         } else if let Some(days) = days_at(&plain[i..]) {
             n = days;
         } else if let Some((words, span)) = span_at(&plain[i..], half) {

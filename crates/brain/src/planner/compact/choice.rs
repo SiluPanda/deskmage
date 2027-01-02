@@ -29,6 +29,14 @@ const NO: &str = "not no non never none nothing without except nicht kein keine 
                   aucun aucune sin ningun ninguno ninguna senza nessun nessuno nessuna sem nenhum \
                   nenhuma niet geen zonder nie bez zadne zaden inte ingen utan ikke uden uten";
 
+/// Words that make something else of what they stand beside: "Extra large" is
+/// not "Large", and "Premium economy" is not "Economy". So is a letter alone.
+const OTHER: &str = "extra super ultra mega mini micro small medium large big xs xxs xl xxl xxxl \
+                     premium plus pro basic lite standard deluxe business first second third self \
+                     former ex non un half semi double twin triple single quadruple junior senior \
+                     vice assistant deputy associate co sub pre post part partly full under over \
+                     step grand great upper lower inner outer left right old used only other";
+
 /// The step that chooses what the last one meant, if its list has that under
 /// another name.
 pub(super) fn instead(view: &TaskView) -> Option<String> {
@@ -135,7 +143,18 @@ fn meant<'a>(wanted: &str, choices: &'a [String]) -> Option<&'a str> {
         &|i| month.is_some() && self::month(&words(all[i])) == month,
         &|i| {
             let has = words(all[i]);
-            is_in(&has, &want) || is_in(&want, &has)
+            let other = |w: &&&str| {
+                let w = label_key(w);
+                w.chars().count() == 1 && !is_a_number(&w) || OTHER.split(' ').any(|o| o == w)
+            };
+            let others = |of: &[&str]| of.iter().filter(other).count();
+            // "Extra Large (XL)" says itself what it is for short.
+            let for_short = all[i].split_once('(').is_some_and(|(_, short)| {
+                let short = short.split(')').next().unwrap_or_default();
+                same_words(&words(short), &want)
+            });
+            let is_part = is_in(&has, &want) || is_in(&want, &has);
+            for_short || is_part && others(&has) == others(&want)
         },
         &|i| {
             let holds = |n| range(all[i]).is_some_and(|(from, to)| (from..=to).contains(&n));
@@ -347,6 +366,17 @@ mod tests {
             ("XL", sizes, Some("Extra Large (XL)")),
             ("a small one", sizes, None),
             ("size", sizes, None),
+            ("Large", sizes, None),
+            ("Large", &["Small", "Medium", "X-Large"], None),
+            ("Economy", &["Premium economy", "Business"], None),
+            ("Premium economy", &["Economy", "Business"], None),
+            ("Employed", &["Self-employed", "Retired"], None),
+            ("Member", &["Former member", "Guest"], None),
+            (
+                "Portland",
+                &["Portland, OR", "Salem, OR"],
+                Some("Portland, OR"),
+            ),
             ("the premium plan", plans, Some("Premium")),
             ("Premium or Basic", plans, None),
             ("Flyers", &["Poster", "Flyer", "Banner"], Some("Flyer")),

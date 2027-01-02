@@ -1768,6 +1768,14 @@ enum Timed {
 /// The time of an event being set in a form ([`event`]).
 struct Timing {
     what: Timed,
+    /// Of which request, and what had been done in its task at the last look:
+    /// another task may ask for the same, and go on where a playbook ended.
+    request: String,
+    did: Vec<Did>,
+    /// How the form writes a day, if it has told.
+    notation: Option<days::Notation>,
+    /// It shows both of the days now.
+    are_set: bool,
     /// Since which of the things that were done, and for how many turns.
     /// `None`: it is set, or the form is gone.
     now: Option<(usize, u32)>,
@@ -2004,25 +2012,48 @@ impl CompactPlanner {
             *timing = None;
             return Ok((None, None));
         };
-        if view.did.is_empty() || timing.as_ref().is_some_and(|t| t.what != what) {
+        // What was done first is left out of a very long list.
+        let is_cut = view.did.len() >= crate::task::MAX_DID;
+        let is_it = |t: &Timing| {
+            let goes_on = is_cut || !view.did.is_empty() && view.did.starts_with(&t.did);
+            t.what == what && t.request == view.request && goes_on
+        };
+        if !timing.as_ref().is_some_and(is_it) {
             *timing = None;
         }
-        let steps = view.screen.as_deref().and_then(|s| match (&when, days) {
-            (Some(when), _) => event::steps(&s.elements, when),
+        let known = timing.as_ref().and_then(|t| t.notation);
+        let its_days = view.screen.as_deref().and_then(|s| match (&when, days) {
+            (Some(when), _) => {
+                let steps = event::steps(&s.elements, when)?;
+                Some(event::Days {
+                    steps,
+                    ..event::Days::default()
+                })
+            }
             (None, days) => {
                 let ((first, last), today) = days?;
-                event::on_days(&s.elements, first, last, today)
+                event::on_days(&s.elements, [first, last], today, known)
             }
         });
-        if steps.is_none() && timing.is_none() {
+        if its_days.is_none() && timing.is_none() {
             return Ok((None, None));
         }
         let t = timing.get_or_insert_with(|| Timing {
             what,
+            request: view.request.clone(),
+            did: Vec::new(),
+            notation: None,
+            are_set: false,
             now: None,
             ours: Vec::new(),
         });
         let done = view.did.len();
+        t.did.clone_from(&view.did);
+        if let Some(days) = &its_days {
+            t.notation = t.notation.or(days.notation);
+            t.are_set = days.are_set;
+        }
+        let steps = its_days.map(|days| days.steps);
         if let Some(steps) = steps.filter(|s| !s.is_empty()) {
             let (_, turns) = t.now.get_or_insert((done, 0));
             *turns += 1;
@@ -2041,8 +2072,7 @@ impl CompactPlanner {
         if let Some((from, _)) = t.now.take() {
             t.ours.push(from..done);
         }
-        // What was done first is left out of a very long list.
-        if done < crate::task::MAX_DID {
+        if !is_cut {
             for ours in t.ours.iter().rev() {
                 view.did.drain(ours.clone());
             }
@@ -2051,7 +2081,8 @@ impl CompactPlanner {
             view.request = when.rest.clone();
         }
         let last = match what {
-            Timed::On(_, last) => Some(last),
+            // The model is to hear nothing of a day that is not there.
+            Timed::On(_, last) => t.are_set.then_some(last),
             Timed::At(..) => None,
         };
         Ok((when, last))

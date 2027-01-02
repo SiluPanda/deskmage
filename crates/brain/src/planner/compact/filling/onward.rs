@@ -13,7 +13,7 @@ use deskmage_core::snapshot::{Element, Role};
 
 use super::super::{Did, TaskView, upward};
 use super::Field;
-use super::beside::{is_part_of, is_theirs};
+use super::beside::{is_part_of, theirs};
 use super::ending;
 use super::pressed::{Pressed, refuses};
 
@@ -213,6 +213,7 @@ pub fn button<'a>(elements: &'a [Element], fields: &[Field], is_sent: bool) -> O
     };
     let after = (from + 1..elements.len()).filter(|i| page(*i) == of);
     let mut found = None;
+    let of_the_form = theirs(elements, fields);
     for i in after {
         let e = &elements[i];
         match e.role {
@@ -220,7 +221,7 @@ pub fn button<'a>(elements: &'a [Element], fields: &[Field], is_sent: bool) -> O
             Role::Heading | Role::Row | Role::Cell if found.is_none() && last.is_some() => {
                 return None;
             }
-            Role::Button if !is_theirs(elements, fields, i) => {}
+            Role::Button if !of_the_form[i] => {}
             Role::Button if fields.iter().any(|f| is_part_of(elements, i, f)) => {}
             Role::Button if ending::ends(&e.label) || firewall::sends(&e.label) => return None,
             Role::Button if found.is_none() && e.enabled && leads_on(&e.label, more) => {

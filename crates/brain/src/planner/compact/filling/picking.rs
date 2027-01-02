@@ -10,6 +10,7 @@
 //! goes step by step does that, and the form goes on once it is closed.
 
 use super::*;
+use crate::task::days::Order;
 
 /// What can have been offered in so many milliseconds, is.
 const OFFERED_WITHIN_MS: u32 = 500;
@@ -39,6 +40,10 @@ pub struct Looking {
     /// What opens it.
     button: String,
     turns: u32,
+    /// The day, and the buttons that were there before.
+    want: String,
+    order: Order,
+    others: Vec<String>,
 }
 
 /// How likely `e` is an entry of a list: 0 is the most. `None`: it is none.
@@ -99,10 +104,14 @@ impl Picking {
         }
         let names: Vec<String> = entries.iter().map(|e| e.label.clone()).collect();
         let name = meant(&self.want, &names).or_else(|| {
-            // "Physio" was typed, and one thing is offered for it.
+            // "Physio" was typed, and one thing is offered for it. But "10" is not
+            // the start of "100".
+            let is_a_number = want.ends_with(|c: char| c.is_ascii_digit());
+            let end = if is_a_number { " " } else { "" };
+            let start = format!(" {want}{end}");
             let mut fits = names
                 .iter()
-                .filter(|n| format!(" {}", label_key(n)).contains(&format!(" {want}")));
+                .filter(|n| format!(" {} ", label_key(n)).contains(&start));
             fits.next()
                 .filter(|_| fits.next().is_none() && !want.is_empty())
                 .map(|n| &**n)
@@ -231,10 +240,17 @@ impl Filling {
             self.learn(f, Known::Failed);
             return false;
         }
+        let Some(Known::Write(want, _)) = self.about(&key(f)).cloned() else {
+            return false;
+        };
+        let buttons = elements.iter().filter(|e| e.role == Role::Button);
         self.looking = Some(Looking {
             key: key(f),
             button: elements[f.at[0]].label.clone(),
             turns: 0,
+            want,
+            order: f.shape.map_or(Order::YearMonthDay, |s| s.order),
+            others: buttons.map(|e| e.label.clone()).collect(),
         });
         true
     }
@@ -251,14 +267,34 @@ impl Filling {
             return true;
         }
         let id = looking.key.clone();
-        let now = if is_open || is_there {
+        // The button shows a day now, and it may be another.
+        let today = self.today.as_deref().and_then(Day::read);
+        let day = |said: &str| {
+            let whole = days::written(said).first().copied();
+            whole.map(|(y, m, d)| (Some(y), m, d)).or_else(|| {
+                let day = days::one(said, today?, None, false)?;
+                Some((None, day.month as u32 + 1, day.day))
+            })
+        };
+        let new = elements.iter().filter(|e| e.role == Role::Button);
+        let new = new.filter(|e| !looking.others.contains(&e.label));
+        let shown: Vec<_> = new.filter_map(|e| day(&e.label)).collect();
+        let is_another = days::in_order(&looking.want, looking.order).is_some_and(|(y, m, d)| {
+            let is = |(year, month, day): &(Option<u32>, u32, u32)| {
+                (*month, *day) == (m, d) && year.is_none_or(|year| year == y)
+            };
+            !shown.is_empty() && !shown.iter().any(is)
+        });
+        let now = if is_open || is_there || is_another {
             Known::Failed
         } else {
             Known::Set
         };
         self.looking = None;
-        if let Some(known) = self.about(&id) {
+        let its = self.known.iter_mut().find(|(_, key, _)| *key == id);
+        if let Some((name, _, known)) = its {
             *known = now;
+            self.wrong.extend(is_another.then(|| name.clone()));
         }
         false
     }
@@ -271,12 +307,18 @@ impl Filling {
             if self.about(&id) != Some(&mut Known::Set) {
                 continue;
             }
-            let Some(at) = self.counted.iter().position(|(k, _)| *k == id) else {
+            let Some(at) = self.counted.iter().position(|(k, ..)| *k == id) else {
                 continue;
             };
-            let (_, want) = self.counted.remove(at);
-            if f.holds.as_deref() != Some(&*want) {
-                self.learn(f, Known::Write(want, 1));
+            let (_, want, tries) = self.counted.remove(at);
+            if f.holds.as_deref() == Some(want.trim()) {
+                continue;
+            }
+            if tries < TRIES {
+                self.learn(f, Known::Write(want, tries));
+            } else {
+                self.learn(f, Known::Failed);
+                self.wrong.push(f.name.clone());
             }
         }
     }

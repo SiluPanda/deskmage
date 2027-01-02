@@ -118,6 +118,22 @@ pub(crate) fn asks_for_a_day(word: &str) -> bool {
     WORDS.contains(&word) || word.ends_with("datum")
 }
 
+/// Whether a button with this name, as a key, is to choose a day: "Choose date",
+/// "Start date", "Pick a day". Not "Export data", "Sort by date" or "Day".
+pub(crate) fn chooses_a_day(name: &str) -> bool {
+    const CHOOSES: [&str; 5] = ["choose", "pick", "select", "pick a", "set"];
+    const NOT: [&str; 12] = [
+        "sort", "by", "up", "update", "export", "import", "delete", "filter", "group", "copy",
+        "save", "clear",
+    ];
+    let words: Vec<&str> = name.split(' ').collect();
+    let has = |of: &[&str]| words.iter().any(|w| of.contains(w));
+    let is_date = |w: &&str| asks_for_a_day(w) && !matches!(*w, "day" | "data" | "dato" | "dia");
+    let names_it = words.iter().any(is_date) || name == "data";
+    let days = has(&["day", "data", "dia"]) && has(&CHOOSES);
+    words.len() <= 4 && !has(&NOT) && (names_it || days)
+}
+
 /// Whether an app or a page with `word` in its name, as a key, is a calendar.
 pub(crate) fn is_a_calendar(word: &str) -> bool {
     const WORDS: [&str; 6] = [
@@ -171,6 +187,8 @@ pub(crate) fn span(request: &str, today: &str) -> Option<(Day, Day)> {
         let n = ordinal(n).or_else(|| n.parse().ok());
         Some((1 + the, n.filter(|n| (1..=31).contains(n))?))
     };
+    let names_a_month =
+        |w: &str| ordinal(&plain(w)).is_none() && plain(w) != "the" && w.parse::<u32>().is_err();
     let has_a_number = |d: &Named| d.said.contains(|c: char| c.is_ascii_digit());
     let named = all(&said.join(" "), today);
     let (first, last) = match &named[..] {
@@ -178,8 +196,11 @@ pub(crate) fn span(request: &str, today: &str) -> Option<(Day, Day)> {
         // not.
         [a, b] if goes_on(a.at + a.words) && b.at == a.at + a.words + 1 => {
             let weekday = WEEKDAYS.iter().any(|w| b.said.contains(w));
+            let names_a_month = b.said.contains('/') || b.said.split(' ').any(names_a_month);
             let last = a.day.first(|d| match weekday && !has_a_number(b) {
                 true => d.weekday == b.day.weekday,
+                // "From March 15 to the 18th" names no month again.
+                false if !names_a_month => d.day == b.day.day,
                 false => (d.month, d.day) == (b.day.month, b.day.day),
             });
             (a.day, last?)
@@ -188,16 +209,46 @@ pub(crate) fn span(request: &str, today: &str) -> Option<(Day, Day)> {
         [a] if goes_on(a.at + a.words) && has_a_number(a) => {
             let at = a.at + a.words + 1;
             let (n, day) = number(at)?;
-            let ends = said[at + n - 1].ends_with([',', '.', ';', ':', '!', '?']);
-            let next = words.get(at + n).map_or("for", String::as_str);
-            if !ends && !AFTER.contains(&next) && !CALLED.contains(&next) {
+            // "January 15 until 2" is until two o'clock.
+            let is_hour = matches!(words[at - 1].as_str(), "until" | "till") && day <= 12;
+            let is_day = ordinal(&words[at + n - 1]).is_some();
+            if !is_day && (day <= a.day.day && words[at - 1] != "to" || is_hour) {
                 return None;
             }
-            (a.day, a.day.first(|d| d.day == day)?)
+            // "March 3-5, 2028"
+            let next = words.get(at + n).map_or("for", String::as_str);
+            let year = next
+                .parse()
+                .ok()
+                .filter(|y: &u32| (1900..=2100).contains(y));
+            let ends = said[at + n - 1].ends_with([',', '.', ';', ':', '!', '?']);
+            if year.is_none() && !ends && !AFTER.contains(&next) && !CALLED.contains(&next) {
+                return None;
+            }
+            let is_first = |d: &Day| {
+                (d.month, d.day) == (a.day.month, a.day.day) && year.is_none_or(|y| d.year == y)
+            };
+            let first = today.first(is_first)?;
+            (first, first.first(|d| d.day == day)?)
         }
         // "15 to 18 January"
         [b] if has_a_number(b) && b.at >= 2 && goes_on(b.at - 1) => {
             let (_, day) = number(b.at - 2)?;
+            // But "dinner for 4 to January 20" and "Quiz 2 - January 20" have
+            // another number there, and "3 to 5 January 15th" are hours.
+            let is_day = ordinal(&words[b.at - 2]).is_some();
+            let is_from = b.at >= 3 && matches!(words[b.at - 3].as_str(), "from" | "between");
+            let day_first = b.said.starts_with(|c: char| c.is_ascii_digit());
+            let after = words.get(b.at + b.words);
+            let is_dated = after.is_some_and(|w| {
+                ordinal(w)
+                    .or_else(|| w.parse().ok())
+                    .is_some_and(|d| d <= 31)
+            });
+            let is_before = is_from || day < b.day.day;
+            if is_dated || !(is_day || is_from || day_first) || !is_before {
+                return None;
+            }
             (b.day.last(|d| d.day == day)?, b.day)
         }
         _ => return None,
@@ -315,7 +366,8 @@ pub(crate) fn written_months(text: &str) -> Vec<(u32, u32)> {
 }
 
 /// `request` with a date in place of "in a month": a small model finds no day
-/// in those words, whatever it is told beside them.
+/// in those words, whatever it is told beside them. Not in what is quoted, nor
+/// in a text that is to be written: "a mail to Ben: see you in a month".
 pub fn dated(request: &str, today: &str) -> Option<String> {
     let today = Day::read(today)?;
     let mut words: Vec<String> = request.split_whitespace().map(String::from).collect();
@@ -323,6 +375,26 @@ pub fn dated(request: &str, today: &str) -> Option<String> {
         let mut said = words[d.at..d.at + d.words].iter().map(|w| plain(w));
         said.any(|w| matches!(w.as_str(), "month" | "months"))
     };
+    let mark = |c: char| matches!(c, '"' | '“' | '”' | '„' | '«' | '»');
+    let marks = |upto: usize| {
+        words[..upto]
+            .iter()
+            .flat_map(|w| w.chars())
+            .filter(|c| mark(*c))
+    };
+    let is_written = |d: &Named| {
+        const WRITES: [&str; 14] = [
+            "mail", "email", "message", "note", "text", "write", "reply", "tell", "say", "says",
+            "saying", "post", "comment", "letter",
+        ];
+        let colon = words[..d.at].iter().position(|w| w.ends_with(':'));
+        let before = &words[..colon.map_or(0, |at| at + 1)];
+        let mut before = before.iter().map(|w| plain(w));
+        before.any(|w| WRITES.contains(&w.as_str()))
+            || marks(d.at).count() % 2 == 1
+            || words[d.at..d.at + d.words].iter().any(|w| w.contains(mark))
+    };
+    let far = |d: &Named| far(d) && !is_written(d);
     let far: Vec<Named> = all(request, today).into_iter().filter(far).collect();
     for Named {
         at, words: n, day, ..
@@ -567,7 +639,7 @@ fn month_and_day_in_digits(word: &str, before: &str, after: &str) -> Option<(usi
     };
     let real = (1..=12).contains(&month) && day >= 1 && word != "24/7";
     let real = real && day <= length(month as usize - 1, 2028);
-    real.then_some((month as usize - 1, day))
+    real.then(|| (month as usize - 1, day))
 }
 
 /// The day that `said` names, in whatever language and without a year: "3rd of
@@ -731,7 +803,7 @@ fn month_and_day(w: &[&str], is_a_day: bool) -> Option<(usize, usize, u32)> {
 }
 
 /// Of "3rd", 3.
-fn ordinal(word: &str) -> Option<u32> {
+pub(super) fn ordinal(word: &str) -> Option<u32> {
     let ends = ["st", "nd", "rd", "th"];
     let n = ends.iter().find_map(|e| word.strip_suffix(e))?;
     n.parse().ok().filter(|n| (1..=31).contains(n))
@@ -900,6 +972,15 @@ pub(crate) enum Order {
     MonthDayYear,
     DayMonthYear,
     YearMonthDay,
+}
+
+impl Day {
+    /// Whether `text` is what GNOME's Calendar calls this day in the days that
+    /// come next: "This Friday".
+    pub(crate) fn is_this(self, text: &str, today: Day) -> bool {
+        let named = text.trim().strip_prefix("This ").and_then(weekday_of);
+        named == Some(self.weekday) && (2..=7).any(|n| today.after(n) == self)
+    }
 }
 
 impl Notation {
@@ -1502,6 +1583,16 @@ mod tests {
         ] {
             assert_eq!(dated(request, TODAY), None, "{request}");
         }
+        for request in [
+            "make a folder called \"Renew in a month\"",
+            "write a mail to Ben: see you in a month",
+            "make a note called “in a month”",
+        ] {
+            assert_eq!(dated(request, TODAY), None, "{request}");
+        }
+        assert!(dated("new event: dentist in a month", TODAY).is_some());
+        // No month has the number 0.
+        assert!(dates("set the score to 0/15", TODAY).is_none());
         assert_eq!(dated("in a month", "what the system says"), None);
     }
 
@@ -1549,6 +1640,37 @@ mod tests {
             assert_eq!(on(request).as_deref(), Some(holiday), "{request}");
             // These are no times of a day.
             assert_eq!(super::super::hours::when(request), None, "{request}");
+        }
+        for (request, want) in [
+            (
+                "Conference March 3-5, 2028",
+                "March 3, 2028 – March 5, 2028",
+            ),
+            (
+                "skiing from March 15 to the 18th",
+                "March 15, 2027 – March 18, 2027",
+            ),
+            ("Conference March 3-5 2028", "March 3, 2028 – March 5, 2028"),
+            (
+                "Conference on January 15 until the 2nd",
+                "January 15, 2027 – February 2, 2027",
+            ),
+        ] {
+            assert_eq!(on(request).as_deref(), Some(want), "{request}");
+        }
+        // Another number than that of a day, or an hour.
+        for request in [
+            "add dinner for 4 to January 20",
+            "add Physics quiz 3 to January 20",
+            "add Lecture 5 to January 20 in my calendar",
+            "new event: Quiz 2 - January 20",
+            "add a meeting to my calendar from 3 to 5 January 15th",
+            "add a meeting to my calendar from 3 to 5 January 15",
+            "add Lunch with Sam to my calendar on January 15 until 2",
+            "block January 15 until 5 for the workshop",
+            "a meeting on January 5 until 8",
+        ] {
+            assert_eq!(on(request), None, "{request}");
         }
         for (request, want) in [
             // The Sunday after that Friday, and not the coming one.

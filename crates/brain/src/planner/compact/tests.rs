@@ -8,6 +8,8 @@ use crate::planner::mock::ScriptedPlanner;
 use crate::stream::parse_plan;
 use crate::task::been::Been;
 
+mod wild;
+
 fn element(i: usize, role: &str, label: &str) -> Element {
     Element {
         token: ElementToken::new(7, u32::try_from(i).unwrap()),
@@ -988,7 +990,7 @@ async fn an_event_ends_on_the_last_day_that_was_named() {
         first.after(n - 1)
     };
     let told = |form: &Snapshot, [first, last, today]: [Day; 3]| {
-        let steps = event::on_days(&form.elements, first, last, today)?;
+        let steps = event::on_days(&form.elements, [first, last], today, None)?.steps;
         let told = steps.iter().map(|a| {
             let (verb, target, value) = match a {
                 Action::Press { target } => ("press", target, String::new()),
@@ -1043,7 +1045,7 @@ async fn an_event_ends_on_the_last_day_that_was_named() {
             rows(["Tomorrow"; 2], Some((1, "01/02/27"))),
             "set 15 = 01/04/27; press 15; press Title",
         ),
-        (rows(["Tomorrow", "01/04/27"], None), ""),
+        (rows(["Tomorrow", "This Monday"], None), ""),
     ] {
         assert_eq!(told(&form, soon).as_deref(), Some(steps));
     }
@@ -1075,6 +1077,19 @@ async fn an_event_ends_on_the_last_day_that_was_named() {
     ] {
         assert_eq!(told(&form, days).as_deref(), Some(steps));
     }
+    // On January 2, this is that day, or February 1 as others write it.
+    let swapped = [day(32), day(36), day(2)];
+    let form = fields("1/2/27", "1/2/27");
+    assert_eq!(told(&form, swapped).as_deref(), Some(""));
+    let set = |form: &Snapshot, known| {
+        let days = event::on_days(&form.elements, [day(32), day(36)], day(2), known).unwrap();
+        (days.steps.len(), days.are_set, days.notation)
+    };
+    assert_eq!(set(&form, None), (0, false, None));
+    // Unless it has told before how it writes them.
+    let known = crate::task::days::Notation::of("1/15/27", day(15));
+    assert_eq!(set(&form, known), (5, false, known));
+    assert_eq!(set(&fields("2/1/27", "2/5/27"), known), (0, true, known));
     // No form for a new event.
     assert_eq!(told(&mail(), days), None);
 
@@ -1126,6 +1141,62 @@ async fn an_event_ends_on_the_last_day_that_was_named() {
         }));
     }
     assert_eq!(inner.requests().len(), 1);
+}
+
+/// A task that a playbook began has done something before it asks for the first
+/// time. That is not what the task before it did about the same days.
+#[tokio::test]
+async fn the_steps_for_an_event_are_those_of_this_task() {
+    let inner = Arc::new(ScriptedPlanner::new("small", |_: &PlanRequest| {
+        Ok("done Holiday is in the calendar on January 15.\n".into())
+    }));
+    let planner = CompactPlanner::new(inner.clone());
+    let did = |name: &str| Did::Step {
+        action: Box::new(Action::Press {
+            target: Target::label(name),
+        }),
+        failed: None,
+        idle: false,
+    };
+    let form = event_46(true, ["01/15/27"; 2], None, false);
+    let gone = screen("Calendar", vec![element(0, "window", "Calendar")]);
+    let said = async |screen: &Arc<Snapshot>, did: Vec<Did>| {
+        let req = PlanRequest {
+            system: String::new(),
+            turns: Vec::new(),
+            max_tokens: 4096,
+            task: Some(TaskView {
+                request: "add Holiday to my calendar from January 15 to January 18".into(),
+                screen: Some(screen.clone()),
+                today: Some("Friday, January 1, 2027".into()),
+                did,
+                ..TaskView::default()
+            }),
+            grammar: None,
+        };
+        let reply = planner.plan(&req).await.unwrap().finish().await.unwrap();
+        reply.reply.text
+    };
+    let before: Vec<Did> = ["a", "b", "c", "d", "e"].map(did).into();
+    assert!(said(&form, before.clone()).await.contains("Ends"));
+    let after = [before, vec![did("Ends"), did("Title")]].concat();
+    // Nobody saw that the end is right.
+    let end = said(&gone, after).await;
+    assert_eq!(
+        end.trim(),
+        "Done: Holiday is in the calendar on January 15."
+    );
+    // The next task, with fewer steps and with others.
+    for did in [
+        vec![did("x")],
+        ["v", "w", "x", "y", "z", "v", "w"].map(did).into(),
+    ] {
+        let steps = did.len();
+        said(&gone, did).await;
+        let asked = inner.requests().last().unwrap().clone();
+        let asked = format!("{:?}", asked.turns);
+        assert_eq!(asked.matches("- press ").count(), steps, "{asked}");
+    }
 }
 
 /// "Add a trip to my calendar on February 12": with the day chosen, the model pressed
@@ -2572,8 +2643,19 @@ fn an_event_on_a_page_of_weeks_tells_its_day() {
 
     // Not where it is told already, or where a month is not.
     let mut other = january.clone();
-    other.retain(|e| e.label != "Add Event");
+    let add = other.iter_mut().find(|e| e.label == "Add Event").unwrap();
+    add.label = "New Event".into();
     assert_eq!(told(&other), "");
+    // In a web page, all is told as it is there.
+    let mut page = january.clone();
+    page[1].role = Role::WebArea;
+    assert_eq!(told(&page), "");
+    assert_eq!(month::behind_the_head(&page).len(), 0);
+    // An event whose name is a number is no day.
+    let mut numbered = january.clone();
+    let rent = numbered.iter_mut().find(|e| e.label == "Rent").unwrap();
+    rent.label = "30".into();
+    assert_eq!(told(&numbered), all.replace("Rent", "30"));
     let mut nameless = january;
     for e in &mut nameless {
         if e.label == "Jan" {

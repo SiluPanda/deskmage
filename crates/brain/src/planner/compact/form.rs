@@ -81,6 +81,8 @@ pub struct Field {
     /// What is around all of those boxes.
     pub group: Option<usize>,
     pub name: String,
+    /// Which of the fields of that name it is. The first is 0.
+    pub nth: usize,
     /// What the form says about it besides.
     pub hint: String,
     /// Whether the form says that it needs this.
@@ -112,6 +114,7 @@ impl Field {
             at: vec![at],
             group: None,
             name,
+            nth: 0,
             hint: String::new(),
             must,
             optional: is_optional(label),
@@ -133,7 +136,7 @@ impl Field {
     }
 
     /// Adds to what is said about it.
-    fn say(&mut self, more: &str) {
+    pub fn say(&mut self, more: &str) {
         self.optional |= is_optional(more);
         self.shape = self.shape.or_else(|| Notation::asked(more));
         // "Required", and nothing else.
@@ -814,15 +817,23 @@ impl<'a> Reader<'a> {
                 break;
             }
         }
-        let is_free = |n: &usize| self.elements[*n].enabled;
-        (at.len() > 1).then(|| (self.choices(at.into_iter().filter(is_free).collect()), end))
+        let all = at.len();
+        at.retain(|n| self.elements[*n].enabled);
+        // Where none is free, there is nothing to choose.
+        (all > 1 && !at.is_empty()).then(|| (self.choices(at), end))
     }
 
     /// The field that the buttons `at` answer.
     fn choices(&self, at: Vec<usize>) -> Field {
         let names = at.iter().map(|i| self.elements[*i].label.clone());
         let takes = Takes::One(names.collect());
-        Field::made(at, takes, By::Buttons)
+        // One that is chosen would be given up by another press.
+        let is_on = |e: &&Element| e.selected || matches!(e.value.as_deref(), Some("1" | "true"));
+        let on = at.iter().map(|i| &self.elements[*i]).find(is_on);
+        let holds = on.map(|e| e.label.clone());
+        let mut f = Field::made(at, takes, By::Buttons);
+        f.holds = holds;
+        f
     }
 
     /// The question that `i` holds together with a button for each choice. What
@@ -1505,6 +1516,7 @@ pub fn steps(elements: &[Element], field: &Field, want: &str) -> Vec<Action> {
             let times = usize::try_from(by.unsigned_abs().min(MOST)).unwrap_or(0);
             return vec![press(field.at[usize::from(by > 0)]); times];
         }
+        (By::Buttons, _) if shows(want) => return Vec::new(),
         (By::Buttons, Takes::One(of)) => {
             let chosen = chosen(of, want).into_iter().take(1);
             return chosen.map(|n| press(field.at[n])).collect();

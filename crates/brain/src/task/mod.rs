@@ -65,7 +65,7 @@ use crate::unsent::{says_not_to_send, sending, unquoted};
 use crate::voice::JpegOptions;
 use crate::voice::tools::batch_response;
 
-mod agreed;
+pub(crate) mod agreed;
 pub(crate) mod been;
 pub(crate) mod days;
 pub(crate) mod empty;
@@ -2405,7 +2405,7 @@ fn way_to_save(request: &str, did: &[Did], screen: &Snapshot) -> Option<String> 
         .iter()
         .any(|e| listed(e) && e.parent == way.parent && e.selected);
     let new = way.enabled && !way.selected && !has_pressed(did, |l| l == way.label);
-    (chosen && new).then(|| format!("Press “{}”.", way.label))
+    (chosen && new).then(|| format!("Press “{}”.", truncate(&way.label, 80)))
 }
 
 /// Is this an entry in the list beside the files?
@@ -2556,7 +2556,8 @@ fn where_a_day_is_chosen(screen: &Snapshot) -> Option<Vec<&str>> {
     });
     let asks = |e: &Element| match &e.role {
         Role::Other(role) if role.contains("date") => true,
-        Role::Button | Role::MenuButton | Role::PopUpButton | Role::ComboBox => {
+        Role::Button => days::chooses_a_day(&label_key(&e.label)),
+        Role::MenuButton | Role::PopUpButton | Role::ComboBox => {
             has(&e.label, days::asks_for_a_day)
         }
         role => role.is_text_input() && has(&e.label, days::asks_for_a_day),

@@ -361,9 +361,12 @@ pub fn events(elements: &[Element]) -> HashMap<usize, String> {
     parts.iter().map(|p| (p.i, tell(p))).collect()
 }
 
+/// Whether this is GNOME's Calendar. A calendar in a web page can have such a
+/// button, too, and has its days in another way.
 fn is_its_own_app(elements: &[Element]) -> bool {
     let add = |e: &Element| e.role == Role::Button && e.label.trim() == "Add Event";
-    elements.iter().any(add)
+    let is_a_page = |e: &Element| e.role == Role::WebArea;
+    elements.iter().any(add) && !elements.iter().any(is_a_page)
 }
 
 /// What lies behind the head of that page. Once it was turned, one more week is
@@ -431,11 +434,10 @@ fn weeks(elements: &[Element]) -> Vec<Week> {
                 columns,
             });
             at += 7;
-        } else if out.is_empty() {
-            // The numbers of the weeks may stand before them.
-            at += 1;
         } else {
-            break;
+            // The numbers of the weeks may stand before them, and an event can
+            // be called "30".
+            at += 1;
         }
     }
     out

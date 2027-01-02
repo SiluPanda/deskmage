@@ -3104,6 +3104,345 @@ fn a_choice_can_be_a_button() {
     assert_eq!(done[2..], ["press 10:30", "press Window"]);
 }
 
+/// A page that is busy just then does not take one of the fields. The next look
+/// wrote the second guest's name in the first guest's field.
+#[test]
+fn two_fields_of_one_name_keep_what_is_theirs() {
+    let form = |first: &str, email: &str, second: &str| {
+        page(
+            "Book a room",
+            &format!(
+                r#"
+        static_text "First name"
+        text_field "First name"{first}
+        static_text "Email"
+        text_field "Email"{email}
+        static_text "First name"
+        text_field "First name"{second}
+        button "Save"
+"#
+            ),
+        )
+    };
+    let mut play = Play::new("fill in the form: Anna, anna@example.com, and Ben");
+    let asked = play.question(&form("", "", ""));
+    assert_eq!(asked, ["1. First name", "2. Email", "3. First name"]);
+    let done = play.answer("1: Anna\n2: anna@example.com\n3: Ben", |s| {
+        s.starts_with("Email")
+            .then(|| StepError::Shifted("it moved".into()))
+    });
+    assert_eq!(done, ["First name = Anna", "Email = anna@example.com"]);
+    let now = form(" = \"Anna\"", "", "");
+    let target = now.elements[7].token;
+    let Some(Next::Say(steps)) = play.at(&now, None) else {
+        panic!("it goes on");
+    };
+    let steps: Vec<Action> = steps
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let told = steps.iter().filter_map(|a| match a {
+        Action::SetValue { target, value } => Some((target.element.unwrap(), &**value)),
+        _ => None,
+    });
+    let told: Vec<_> = told.collect();
+    assert_eq!(
+        told,
+        [(now.elements[5].token, "anna@example.com"), (target, "Ben")]
+    );
+}
+
+/// The fields of the second guest come into view, and are not those that are
+/// filled in.
+#[test]
+fn a_field_of_the_same_name_further_down_is_another() {
+    let numbered = |mut page: Arc<Snapshot>, from: u64| {
+        let all = &mut Arc::make_mut(&mut page).elements;
+        all.iter_mut().for_each(|e| e.identity += from);
+        page
+    };
+    let guest = |n: u64, name: &str, email: &str, end: &str| {
+        let lines = format!(
+            r#"
+        heading "Guest {n}"
+        static_text "First name"
+        text_field "First name"{name}
+        static_text "Email"
+        text_field "Email"{email}
+        static_text "Phone"
+        text_field "Phone"
+{end}"#
+        );
+        numbered(page("Book a room", &lines), n * 100)
+    };
+    let mut play = Play::new("fill in the form: Anna, a@example.com, and Ben, b@example.com");
+    play.question(&guest(1, "", "", ""));
+    play.answer("1: Anna\n2: a@example.com\n3: -", |_| None);
+    let set = guest(1, " = \"Anna\"", " = \"a@example.com\"", "");
+    assert_eq!(play.steps(&set, None), ["scroll"]);
+    let asked = play.question(&guest(2, "", "", "        button \"Save\"\n"));
+    assert_eq!(
+        asked,
+        [
+            "1. First name (number 2 of this name)",
+            "2. Email (number 2 of this name)"
+        ]
+    );
+    // Up there, all is as it was.
+    play.answer("1: Ben\n2: b@example.com", |_| None);
+    let end = play.at_the_bottom(&set);
+    assert!(end.contains("Filled in 4 fields"), "{end}");
+}
+
+/// "Request a demo" is at the top of the page, too.
+#[test]
+fn the_button_that_ends_a_form_is_the_one_below_it() {
+    let screen = page(
+        "Demo",
+        r#"
+        button "Request a demo"
+        heading "Tell us about you"
+        text_field "Name"
+        text_field "Email"
+        text_field "Company"
+        button "Request a demo"
+"#,
+    );
+    let mut play = Play::new("fill in the form and submit it: Ann Lee, ann@example.com, Fern Ltd");
+    play.question(&screen);
+    play.answer("1: Ann Lee\n2: ann@example.com\n3: Fern Ltd", |_| None);
+    loop {
+        let Some(Next::Say(step)) = play.at(&screen, None) else {
+            panic!("it goes on");
+        };
+        match serde_json::from_str::<Action>(step.trim()).unwrap() {
+            Action::Press { target } => {
+                break assert_eq!(target.element, Some(screen.elements[7].token));
+            }
+            action => play.view.did.push(Did::Step {
+                action: Box::new(action),
+                failed: None,
+                idle: true,
+            }),
+        }
+    }
+}
+
+/// "Apply" is for the code, and what comes after it is of the same form.
+#[test]
+fn a_code_has_a_button_of_its_own() {
+    for (code, apply) in [
+        ("Promo code", "Apply"),
+        ("Gift card", "Redeem"),
+        ("Postcode", "Search"),
+    ] {
+        let screen = page(
+            "Checkout",
+            &format!(
+                r#"
+        text_field "Name"
+        text_field "Email"
+        text_field "Phone"
+        text_field "{code}"
+        button "{apply}"
+        text_field "Company"
+        button "Submit"
+"#
+            ),
+        );
+        let request = "fill in the form and submit it: Ann Lee, ann@example.com, Fern Ltd";
+        let mut play = Play::new(request);
+        assert_eq!(play.question(&screen).len(), 5, "{code}");
+        play.answer(
+            "1: Ann Lee\n2: ann@example.com\n3: -\n4: -\n5: Fern Ltd",
+            |_| None,
+        );
+        assert_eq!(play.at_the_bottom(&screen), "press Submit", "{code}");
+    }
+    // A shop is looked for above the form.
+    let screen = page(
+        "Order",
+        r#"
+        text_field "Postcode"
+        button "Search"
+        heading "Your order"
+        text_field "Name"
+        text_field "Email"
+        text_field "Phone"
+        button "Submit"
+"#,
+    );
+    let mut play = Play::new("fill in the form and submit it: Ann Lee, ann@example.com");
+    assert_eq!(play.question(&screen).len(), 3);
+    // Here it is what ends the form.
+    let screen = page(
+        "Job",
+        r#"
+        text_field "Name"
+        text_field "Email"
+        text_field "Referral code"
+        button "Apply"
+"#,
+    );
+    let mut play = Play::new("fill in the form and submit it: Ann Lee, ann@example.com");
+    play.question(&screen);
+    play.answer("1: Ann Lee\n2: ann@example.com\n3: -", |_| None);
+    assert_eq!(play.at_the_bottom(&screen), "press Apply");
+}
+
+/// What a page shows in the end is what counts.
+#[test]
+fn a_number_or_a_day_that_is_another_is_not_sent() {
+    let guests = |n: &str| {
+        own(&format!(
+            r#"
+        static_text "Guests"
+        button "−"
+        static_text "{n}"
+        button "+"
+        button "Book a table"
+"#
+        ))
+    };
+    let request = "fill in the form and submit it: Ann Lee, ann@example.com, 12 people";
+    let mut play = Play::new(request);
+    play.question(&guests("1"));
+    let done = play.answer("1: Ann Lee\n2: ann@example.com\n3: 12", |_| None);
+    assert_eq!(done.len(), 13);
+    // It takes ten at the most, and does not say so.
+    assert_eq!(play.steps(&guests("10"), None), ["press +", "press +"]);
+    let end = play.at_the_bottom(&guests("10"));
+    assert!(
+        end.starts_with("Question: I filled in 2 fields, but \"Guests\" does not show"),
+        "{end}"
+    );
+
+    let arrival = |shows: &str| {
+        own(&format!(
+            r#"
+        static_text "Arrival"
+        button "{shows}"
+        button "Send request"
+"#
+        ))
+    };
+    for (shows, sent) in [
+        ("January 5, 2027", false),
+        ("May 5, 2027", true),
+        ("Wed 5 May", true),
+        ("Your day", true),
+    ] {
+        let mut play =
+            Play::new("fill in the form and send it: Ann Lee, ann@example.com, 5 May 2027");
+        play.view.today = Some("Friday, January 1, 2027".into());
+        play.question(&arrival("Choose a date"));
+        play.answer("1: Ann Lee\n2: ann@example.com\n3: 5 May 2027", |_| None);
+        assert_eq!(play.at(&arrival("Choose a date"), None), None);
+        let end = play.at_the_bottom(&arrival(shows));
+        assert_eq!(end == "press Send request", sent, "{shows}: {end}");
+    }
+}
+
+/// "10" is not "100", and "1" is none of "10 guests".
+#[test]
+fn a_number_in_a_list_is_that_number() {
+    let screen = |shows: &str, entries: &[&str]| {
+        let entries: String = entries
+            .iter()
+            .map(|e| format!("          row \"{e}\"\n"))
+            .collect();
+        let list = if entries.is_empty() {
+            String::new()
+        } else {
+            format!("        list \"\"\n{entries}")
+        };
+        own(&format!(
+            "        static_text \"Amount\"\n        button \"{shows}\"\n{list}"
+        ))
+    };
+    let mut play = Play::new("fill in the form: Ann Lee, ann@example.com, 10");
+    play.question(&screen("Choose…", &[]));
+    play.answer("1: Ann Lee\n2: ann@example.com\n3: 10", |_| None);
+    assert_eq!(play.steps(&screen("Choose…", &[]), None), ["press Choose…"]);
+    let asked = play.question(&screen("Choose…", &["25", "50", "100", "250"]));
+    assert_eq!(asked, ["1. Amount: - / 25 / 50 / 100 / 250"]);
+}
+
+/// On a day that is full, none of the times can be chosen.
+#[test]
+fn times_that_are_all_taken_are_no_choice() {
+    let mut screen = own(r#"
+        static_text "Phone"
+        text_field "Phone"
+        static_text "Time"
+        button "09:00"
+        button "10:30"
+        button "Reserve"
+"#);
+    let taken = |e: &&mut Element| e.label.starts_with(char::is_numeric);
+    let all = &mut Arc::make_mut(&mut screen).elements;
+    all.iter_mut().filter(taken).for_each(|e| e.enabled = false);
+    let mut play = Play::new("fill in the form: Ann Lee, ann@example.com, half past ten");
+    assert_eq!(play.question(&screen).len(), 3);
+    let all = &mut Arc::make_mut(&mut screen).elements;
+    all.iter_mut().filter(taken).last().unwrap().enabled = true;
+    let mut play = Play::new("fill in the form: Ann Lee, ann@example.com, half past ten");
+    assert_eq!(play.question(&screen)[3..], ["4. Time: 10:30"]);
+}
+
+/// A page without a title was taken for the one with the form again and again.
+#[test]
+fn a_form_is_looked_for_in_a_page_without_a_title() {
+    for title in ["", "Contact"] {
+        let mut screen = page(
+            title,
+            r#"
+        scroll_area "Contact"
+          heading "Contact"
+          static_text "Write to us, or call."
+          text_field "Name"
+"#,
+        );
+        let all = &mut Arc::make_mut(&mut screen).elements;
+        for (i, y, high) in [
+            (1, 0.0, 600.0),
+            (2, 0.0, 3000.0),
+            (3, 10.0, 20.0),
+            (4, 40.0, 20.0),
+            (5, 70.0, 20.0),
+        ] {
+            (all[i].frame.y, all[i].frame.h) = (y, high);
+        }
+        let mut play = Play::new("fill in the contact form: Ann Lee, ann@example.com");
+        play.at(&screen, None);
+    }
+}
+
+/// What is chosen already stays so: another press would give it up.
+#[test]
+fn a_choice_that_is_made_is_not_pressed_again() {
+    let screen = own(r#"
+        static_text "Time"
+        button "09:00"
+        button "10:30" = "1"
+        group "Seat"
+          static_text "Seat"
+          button "Window" !
+          button "Aisle"
+"#);
+    let mut play = Play::new("fill in the form: Ann Lee, ann@example.com, half past ten, aisle");
+    assert_eq!(play.question(&screen).len(), 4);
+    let done = play.answer("1: Ann Lee\n2: ann@example.com\n3: 10:30\n4: Aisle", |_| {
+        None
+    });
+    assert_eq!(done[2..], ["press Aisle"]);
+    let end = play.at_the_bottom(&screen);
+    assert!(
+        end.contains("Filled in 4 fields") || end.contains("filled in 4 fields"),
+        "{end}"
+    );
+}
+
 /// A calendar of the page is for the model that goes step by step. The form goes
 /// on once that is closed.
 #[test]

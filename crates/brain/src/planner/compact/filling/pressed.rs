@@ -138,6 +138,7 @@ impl Pressed {
                 || is_menu(r, &["menu", "menu_bar"])
         };
         let mut said: Vec<String> = Vec::new();
+        let mut keys: Vec<String> = Vec::new();
         for i in (0..now.len()).filter(|i| new.contains(i)) {
             let text = one_line(&now[i].label, usize::MAX);
             let key = label_key(&text);
@@ -146,8 +147,9 @@ impl Pressed {
                 && is_in(now, i, |r| is_page(r) || *r == Role::Dialog)
                 && !is_in(now, i, of_something_else);
             // A text is often in something that is called like it.
-            if counts && !key.is_empty() && !said.iter().any(|s| label_key(s).contains(&key)) {
+            if counts && !key.is_empty() && !keys.iter().any(|k| k.contains(&key)) {
                 said.push(text);
+                keys.push(key);
             }
         }
         said

@@ -11,6 +11,7 @@ fn parts(text: &str, headings: &[&str]) -> Vec<String> {
 
 fn asks(name: &str, hint: &str) -> Field {
     Field {
+        nth: 0,
         at: vec![0],
         group: None,
         name: name.into(),

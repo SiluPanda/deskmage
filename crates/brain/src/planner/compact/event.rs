@@ -204,13 +204,28 @@ pub fn steps(elements: &[Element], when: &When) -> Option<Vec<Action>> {
 
 /// The same for an event on all days from `first` to `last`. The model chooses
 /// the day on which an event starts, and then saves it: "Holiday from January 15
-/// to January 18" was one on January 15.
-pub fn on_days(elements: &[Element], first: Day, last: Day, today: Day) -> Option<Vec<Action>> {
+/// to January 18" was one on January 15. `known`: how this form writes a day, if
+/// it has told before.
+pub fn on_days(
+    elements: &[Element],
+    days: [Day; 2],
+    today: Day,
+    known: Option<Notation>,
+) -> Option<Days> {
     let form = Form { elements };
     form.one(&Role::StaticText, "New Event")?;
-    let days = [first, last];
-    form.rows_on(days, today)
-        .or_else(|| form.fields_on(days, today))
+    form.rows_on(days, today, known)
+        .or_else(|| form.fields_on(days, today, known))
+}
+
+/// What is to be done about the days of an event.
+#[derive(Debug, Default)]
+pub struct Days {
+    pub steps: Vec<Action>,
+    /// How the form writes a day, if that can be told.
+    pub notation: Option<Notation>,
+    /// The form shows both days.
+    pub are_set: bool,
 }
 
 /// The hint for a model that would save an event without a name. Only told to
@@ -424,7 +439,7 @@ impl<'a> Form<'a> {
     }
 
     /// The form with rows that open: inside is a field for the day.
-    fn rows_on(&self, days: [Day; 2], today: Day) -> Option<Vec<Action>> {
+    fn rows_on(&self, days: [Day; 2], today: Day, known: Option<Notation>) -> Option<Days> {
         let rows = [
             self.one(&Role::Row, "Starts")?,
             self.one(&Role::Row, "Ends")?,
@@ -447,11 +462,20 @@ impl<'a> Form<'a> {
         });
         let shown: Vec<&str> = shown.collect();
         // How it writes a day, it tells as soon as it shows one of these.
-        let notation = written_as(&shown, days, today);
+        let notation = known.or_else(|| written_as(&shown, days, today));
         let is = |text: &str, day: Day| match text.trim() {
             "Today" => day == today,
             "Tomorrow" => day == today.after(1),
-            text => notation.is_some_and(|n| n.write(day) == text),
+            text => day.is_this(text, today) || notation.is_some_and(|n| n.write(day) == text),
+        };
+        let are_set =
+            (rows.iter().zip(days)).all(|(row, day)| told(row).any(|e| is(&e.label, day)));
+        let to_do = |steps: Vec<Action>| {
+            Some(Days {
+                steps,
+                notation,
+                are_set,
+            })
         };
         for (row, day) in rows.into_iter().zip(days) {
             let right = told(row).any(|e| is(&e.label, day));
@@ -459,33 +483,33 @@ impl<'a> Form<'a> {
             let title = self.one(&Role::TextField, "Title");
             match field(row) {
                 None if right => {}
-                None => return Some(vec![press(head)]),
+                None => return to_do(vec![press(head)]),
                 // It is closed again, as in [`Form::row`].
                 Some(_) if right => {
-                    return Some(std::iter::once(head).chain(title).map(press).collect());
+                    return to_do(std::iter::once(head).chain(title).map(press).collect());
                 }
                 // What is written there is read when the cursor leaves it.
                 Some(field) => {
                     let Some(notation) = notation else {
-                        return Some(Vec::new());
+                        return to_do(Vec::new());
                     };
                     let mut steps = vec![set(field, notation.write(day)), press(field)];
                     steps.extend(title.map(press));
-                    return Some(steps);
+                    return to_do(steps);
                 }
             }
         }
-        Some(Vec::new())
+        to_do(Vec::new())
     }
 
     /// The form with a field for each of the two days.
-    fn fields_on(&self, days: [Day; 2], today: Day) -> Option<Vec<Action>> {
+    fn fields_on(&self, days: [Day; 2], today: Day, known: Option<Notation>) -> Option<Days> {
         self.one(&Role::RadioButton, "Time Slot")?;
         let field = |name| self.one(&Role::TextField, name);
         let fields = [field("Start Date")?, field("End Date")?];
         let shown = fields.map(|e| e.value.as_deref().unwrap_or_default());
-        let Some(notation) = written_as(&shown, days, today) else {
-            return Some(Vec::new());
+        let Some(notation) = known.or_else(|| written_as(&shown, days, today)) else {
+            return Some(Days::default());
         };
         let mut steps = Vec::new();
         // What is written in a field is not read while the cursor is there.
@@ -498,10 +522,15 @@ impl<'a> Form<'a> {
             }
             steps.extend([set(field, text), press(field)]);
         }
+        let are_set = steps.is_empty();
         if let Some(title) = field("Title").filter(|_| unread || !steps.is_empty()) {
             steps.push(press(title));
         }
-        Some(steps)
+        Some(Days {
+            steps,
+            notation: Some(notation),
+            are_set,
+        })
     }
 
     /// The part of a row that is always there, and opens the rest.
@@ -573,11 +602,15 @@ impl<'a> Form<'a> {
     }
 }
 
-/// How the form writes a day, if it shows one of these.
+/// How the form writes a day, if it shows one of these. On January 2, "1/2/27"
+/// is that day, or February 1 with the day first: that tells nothing, if it is
+/// to be February 1.
 fn written_as(shown: &[&str], days: [Day; 2], today: Day) -> Option<Notation> {
     let known = [days[0], days[1], today];
-    let mut all = shown.iter().flat_map(|t| known.map(|d| (t, d)));
-    all.find_map(|(text, day)| Notation::of(text, day))
+    let all = shown.iter().flat_map(|t| known.map(|d| (t, d)));
+    let mut all = all.filter_map(|(text, day)| Notation::of(text, day));
+    let first = all.next()?;
+    all.all(|n| n.order == first.order).then_some(first)
 }
 
 /// Whether it is the second half of the day.
