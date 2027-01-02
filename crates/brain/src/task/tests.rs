@@ -573,6 +573,7 @@ fn the_way_leads_to_the_folder_to_save_in() {
 #[test]
 fn return_is_pressed_again_while_the_words_are_still_in_the_field() {
     let mut s = snapshot("Reminders");
+    s.apps[0].1.bundle_id = Some("com.apple.reminders".into());
     s.elements = vec![
         element(Role::Cell, "Incomplete"),
         element(Role::TextField, ""),
@@ -632,6 +633,10 @@ fn return_is_pressed_again_while_the_words_are_still_in_the_field() {
     let mut taken = s.clone();
     taken.elements[1].value = Some(String::new());
     assert!(return_again(&did, Some(&taken)).is_none());
+    // Elsewhere, the model looks again.
+    let mut endeavour = s.clone();
+    endeavour.apps[0].1.bundle_id = Some("org.gnome.Todo".into());
+    assert!(return_again(&did, Some(&endeavour)).is_none());
     // In a page, a browser may offer something else there.
     let mut page = s.clone();
     page.elements[0] = element(Role::WebArea, "");

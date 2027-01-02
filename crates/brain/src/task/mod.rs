@@ -2568,10 +2568,17 @@ fn to_the_folder(request: &str, did: &[Did], screen: Option<&Snapshot>) -> Optio
 }
 
 /// Return once more, if the screen changed just as it was to be pressed: some
-/// apps open a small window then that offers to complete what was written. The
-/// words are still in the field, and nothing came of them. A small model said
-/// that the reminder was on the list, which was gone with the app.
+/// apps of the Mac open a small window then that offers to complete what was
+/// written. The words are still in the field, and nothing came of them. A small
+/// model said that the reminder was on the list, which was gone with the app.
+/// In other apps the model gets to look again: Endeavour had got the words in
+/// the field for a new task, where an old one was to be ticked.
 fn return_again(did: &[Did], screen: Option<&Snapshot>) -> Option<Action> {
+    let screen = screen?;
+    let (_, app) = screen.apps.first()?;
+    if !app.bundle_id.as_deref()?.starts_with("com.apple.") {
+        return None;
+    }
     let [.., wrote, refused] = did else {
         return None;
     };
@@ -2595,7 +2602,7 @@ fn return_again(did: &[Did], screen: Option<&Snapshot>) -> Option<Action> {
         return None;
     };
     let words = words(wrote).filter(|w| !w.trim().is_empty())?;
-    let all = &screen?.elements;
+    let all = &screen.elements;
     let is_field = |e: &Element| matches!(e.role, Role::TextField | Role::TextArea);
     let holds = |e: &Element| is_field(e) && e.focused && e.value.as_deref() == Some(words);
     let at = all.iter().position(holds)?;

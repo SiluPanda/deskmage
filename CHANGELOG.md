@@ -74,7 +74,7 @@ All notable changes to `deskmage` are documented in this file.
   is called that. macOS keeps Safari apart from the other apps, and only a hidden link is where they are.
 - **Apps by the names that you see.** "Voice Memos" and "Find My" are found, although their files are
   called "VoiceMemos" and "FindMy". "Chrome" is Google Chrome also if you have its beta beside it.
-- **Return is pressed again if it was lost.** When you ask for a reminder, a small window with
+- **Return is pressed again if a Mac app lost it.** When you ask for a reminder, a small window with
   suggestions can come up just as Return is to be pressed. The reminder was written and not kept, and
   the local model said that it was on the list.
 - **"ideas.txt" is a text file on a Mac.** TextEdit begins with rich text. A new file that you had asked
