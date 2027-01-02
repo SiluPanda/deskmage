@@ -17,7 +17,7 @@ use deskmage_core::action::{Action, MouseButton, Target};
 use deskmage_core::firewall::normalize::label_key;
 use deskmage_core::snapshot::{Element, Role, Snapshot};
 
-use super::{PLACES, has_pressed, is_place};
+use super::{PLACES, has_pressed, is_place, worked};
 use crate::planner::Did;
 use crate::planner::compact::upward;
 
@@ -104,6 +104,13 @@ struct Called {
 }
 
 impl Called {
+    fn only(name: String) -> Called {
+        Called {
+            names: vec![name],
+            at: None,
+        }
+    }
+
     fn read(text: &str) -> Option<Called> {
         const KINDS: [&str; 5] = ["folder", "file", "document", "picture", "image"];
         let (text, at) = split_place(without_article(text));
@@ -372,34 +379,79 @@ fn has_taken(did: &[Did], command: &str, what: &Called) -> bool {
     has_pressed(did, |l| of(l) == Some(true))
 }
 
+/// What to say once the folder in front shows that the order in `request` is
+/// carried out. With the file moved and in front of it, a small model began again.
+pub(super) fn is_done(request: &str, did: &[Did], screen: Option<&Snapshot>) -> Option<String> {
+    /// The Finder asks when a file of that name is there already.
+    const ASKS: [&str; 3] = ["Replace", "Keep Both", "Stop"];
+    let screen = screen.filter(|s| is_finder(s))?;
+    let asks = |e: &Element| {
+        e.role == Role::Dialog
+            || e.role == Role::Button && ASKS.iter().any(|a| e.label.trim() == *a)
+    };
+    if screen.elements.iter().any(asks) {
+        return None;
+    }
+    let named = |is: &dyn Fn(&str) -> bool| {
+        let mut files = in_view(screen).filter(|e| matches!(e.role, Role::Row | Role::Image));
+        let it = files.find(|e| is(e.label.trim()))?;
+        Some(it.label.trim().to_string())
+    };
+    match order(request)? {
+        Order::Compress(what) if has_taken(did, "Compress", &what) => {
+            let it = listed(screen, &what)?.label.trim().to_lowercase();
+            let zip = named(&|n| is_zip_of(n, &it))?;
+            Some(format!("“{zip}” is there."))
+        }
+        Order::Rename(what, to) => {
+            let is_here = what.at.is_none_or(|at| is_place(shows(screen), at));
+            let wrote = worked(did).any(|a| matches!(a, Action::SetValue { .. }));
+            if !is_here || !wrote || names(screen).any(|n| what.is_or_so(n)) {
+                return None;
+            }
+            let new = Called::only(to);
+            let it = named(&|n| new.is_or_so(n))?;
+            Some(format!("It is called “{it}” now."))
+        }
+        Order::Move(what, to) if is_place(shows(screen), to) => {
+            let moved =
+                has_taken(did, "Copy", &what) && has_pressed(did, |l| l.trim() == MOVE_HERE);
+            let it = named(&|n| what.is_or_so(n)).filter(|_| moved)?;
+            Some(format!("“{it}” is in “{to}” now."))
+        }
+        _ => None,
+    }
+}
+
+fn is_finder(screen: &Snapshot) -> bool {
+    let app = screen.apps.first();
+    app.and_then(|(_, a)| a.bundle_id.as_deref())
+        .is_some_and(|b| b.eq_ignore_ascii_case(FINDER))
+}
+
+/// Is that what "Compress" makes of `it`? "Photos.zip", or "Photos 2.zip" if
+/// there was one. `it` is in lower case.
+fn is_zip_of(name: &str, it: &str) -> bool {
+    let but = ending(it).map_or(it, |e| &it[..it.len() - e.len()]);
+    let name = name.trim().to_lowercase();
+    name.ends_with(".zip") && name.starts_with(but)
+}
+
 /// Whether the folder in front shows that the order in `request` is not carried
 /// out. What is further down in a long list may not be told, so a command
 /// that was given for the right file is believed.
 pub(super) fn is_not_done(request: &str, did: &[Did], screen: &Snapshot) -> bool {
-    let app = screen
-        .apps
-        .first()
-        .and_then(|(_, a)| a.bundle_id.as_deref());
-    let is_finder = app.is_some_and(|b| b.eq_ignore_ascii_case(FINDER));
-    if !is_finder || !screen.elements.iter().any(is_view) {
+    if !is_finder(screen) || !screen.elements.iter().any(is_view) {
         return false;
     }
     let has = |is: &dyn Fn(&str) -> bool| names(screen).any(is);
     match order(request) {
         Some(Order::Compress(what)) => listed(screen, &what).is_some_and(|it| {
-            let (it, zip) = (it.label.trim().to_lowercase(), ".zip");
-            let but = ending(&it).map_or(&*it, |e| &it[..it.len() - e.len()]);
-            let is_of_it = |n: &str| {
-                let n = n.trim().to_lowercase();
-                n.ends_with(zip) && n.starts_with(but)
-            };
-            !has_taken(did, "Compress", &what) && !has(&is_of_it)
+            let it = it.label.trim().to_lowercase();
+            !has_taken(did, "Compress", &what) && !has(&|n| is_zip_of(n, &it))
         }),
         Some(Order::Rename(what, to)) => {
-            let new = Called {
-                names: vec![to],
-                at: None,
-            };
+            let new = Called::only(to);
             listed(screen, &what).is_some() && !has(&|n| new.is_or_so(n))
         }
         Some(Order::Move(what, to)) if is_place(shows(screen), to) => {
@@ -688,6 +740,56 @@ mod tests {
         assert_eq!(first.as_ref().map(told).as_deref(), Some("press Downloads"));
         // It is there already.
         assert_eq!(step(MOVE, &[], Some(&moved)), None);
+    }
+
+    #[test]
+    fn what_the_folder_shows_is_done() {
+        let pressed = |label: &str| {
+            done(Action::Press {
+                target: Target::label(label),
+            })
+        };
+        let says = |request: &str, did: &[Did], s: &Snapshot| is_done(request, did, Some(s));
+        const MOVE: &str = "move invoice.pdf from Downloads to Documents";
+        let there = finder("Documents", &["budget.txt", "invoice.pdf"], &[]);
+        let moved = [pressed("Copy “invoice.pdf”"), pressed(MOVE_HERE)];
+        let told = "“invoice.pdf” is in “Documents” now.";
+        assert_eq!(says(MOVE, &moved, &there).as_deref(), Some(told));
+        // It was there before, it is not there yet, or the Finder has a question.
+        assert_eq!(says(MOVE, &moved[..1], &there), None);
+        let not_yet = finder("Documents", &["budget.txt"], &[]);
+        assert_eq!(says(MOVE, &moved, &not_yet), None);
+        let mut asks = there.clone();
+        asks.elements[1].role = Role::Button;
+        asks.elements[1].label = "Keep Both".into();
+        assert_eq!(says(MOVE, &moved, &asks), None);
+
+        const PHOTOS: &str = "compress the folder Photos in Documents";
+        let zip = finder("Documents", &["Photos", "Photos.zip"], &[]);
+        let did = [pressed("Compress “Photos”")];
+        let told = "“Photos.zip” is there.";
+        assert_eq!(says(PHOTOS, &did, &zip).as_deref(), Some(told));
+        assert_eq!(says(PHOTOS, &[], &zip), None);
+        let before = finder("Documents", &["budget.txt", "Photos"], &[]);
+        assert_eq!(says(PHOTOS, &did, &before), None);
+
+        const SUMMER: &str = "rename the folder Summer in Documents to Holiday";
+        let did = [
+            pressed("Rename"),
+            done(Action::SetValue {
+                target: Target::default(),
+                value: "Holiday".into(),
+            }),
+        ];
+        let new = finder("Documents", &["budget.txt", "Holiday"], &[]);
+        let told = "It is called “Holiday” now.";
+        assert_eq!(says(SUMMER, &did, &new).as_deref(), Some(told));
+        assert_eq!(says(SUMMER, &did[..1], &new), None);
+        let both = finder("Documents", &["Holiday", "Summer"], &[]);
+        assert_eq!(says(SUMMER, &did, &both), None);
+        let elsewhere = finder("Downloads", &["Holiday"], &[]);
+        assert_eq!(says(SUMMER, &did, &elsewhere), None);
+        assert_eq!(says("open Documents", &did, &new), None);
     }
 
     #[test]

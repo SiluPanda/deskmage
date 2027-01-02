@@ -84,7 +84,7 @@ All notable changes to `deskmage` are documented in this file.
   the file that happened to be chosen. It opened the field for a new name and closed it again. And it did
   not find out how to move a file. Now Deskmage does the plain steps by itself: it chooses the file
   that you named, writes the new name, and uses "Copy" and "Move Item Here". And if the folder in front
-  shows that it is not so, "it is done" is not believed.
+  shows that it is not so, "it is done" is not believed. If it shows that it is so, the task ends there.
 - **A wrong answer is not the last word.** If the screen speaks against what the local model says, and it
   says so again, the last line now asks you to check.
 - **A file goes into the folder that you name.** Asked for "a text file called ideas.txt in

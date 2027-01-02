@@ -231,6 +231,7 @@ fn the_prompt_is_the_one_the_model_was_trained_on() {
             text: None,
             entries: Vec::new(),
             next: None,
+            ends: None,
             vain: Vec::new(),
         };
         let text = user_text(&view, c["os"].as_str().unwrap());

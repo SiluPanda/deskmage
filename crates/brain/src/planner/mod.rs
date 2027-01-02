@@ -152,6 +152,8 @@ pub struct TaskView {
     pub entries: Vec<(ElementToken, Vec<String>)>,
     /// The next step, if that is known without a model.
     pub next: Option<Action>,
+    /// What to tell the user, if the screen shows that all is done.
+    pub ends: Option<String>,
     /// What came to nothing on this very screen, and would once more: steps
     /// without a target, as they are written in the history.
     pub vain: Vec<String>,

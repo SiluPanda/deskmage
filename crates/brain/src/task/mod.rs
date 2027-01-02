@@ -889,6 +889,7 @@ impl<'a> Task<'a> {
                     .or_else(|| files::step(request, &did, shown.as_deref()))
                     .or_else(|| to_the_folder(request, &did, shown.as_deref()))
                     .or_else(|| searching.back(request, &did, shown.as_deref())),
+                ends: files::is_done(request, &did, shown.as_deref()),
                 vain: shown.as_ref().map(|_| been.in_vain()).unwrap_or_default(),
             };
             if shown.is_some() && planner.lists(&view) {

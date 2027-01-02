@@ -457,6 +457,7 @@ async fn play(number: u64, begin: &[Element]) {
             text: dice.once_in(4).then(|| says(&mut dice, &all).into()),
             entries: entries(&mut dice, &all),
             next: None,
+            ends: None,
             vain: been.in_vain(),
         };
         let told = user_text(&view, dice.of(&["Linux", "macOS", "Windows"]));

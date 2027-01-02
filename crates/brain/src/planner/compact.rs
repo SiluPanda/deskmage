@@ -2304,7 +2304,9 @@ impl Planner for CompactPlanner {
             let wrong = self.misplaced(view).or_else(|| plain::undone(view));
             let screen = view.screen.as_deref();
             let small = screen.and_then(|s| event::close(&s.elements, &view.did));
-            let known = filled.or_else(|| view.next.as_ref().or(small.as_ref()).map(json));
+            let ends = || Some(format!("Done: {}\n", view.ends.as_deref()?));
+            let known = filled.or_else(ends);
+            let known = known.or_else(|| view.next.as_ref().or(small.as_ref()).map(json));
             let known = known.or_else(|| choice::instead(view));
             let known = known.or_else(|| self.turn_on(view));
             let mut known = known.or_else(|| self.change(view));
