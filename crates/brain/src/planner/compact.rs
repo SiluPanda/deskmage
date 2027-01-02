@@ -1404,6 +1404,18 @@ impl Translator {
             },
         };
         let filled = self.filled.take();
+        let s = match s {
+            Step::Set(n, new) => {
+                let empty = find(elements, &n).map(|e| field_in(elements, e).unwrap_or(e));
+                let has = empty.and_then(|e| to_be_changed(elements, e, &new, &self.request));
+                let n = has.map_or(n, |e| Named {
+                    index: e.token.index as usize,
+                    label: e.label.clone(),
+                });
+                Step::Set(n, new)
+            }
+            s => s,
+        };
         if let Step::Set(n, _) = &s {
             let to = find(elements, n).map(|e| field_in(elements, e).unwrap_or(e));
             self.filled = to.filter(|e| typed_into(e)).map(field);
@@ -1535,6 +1547,51 @@ fn named(e: &Element) -> Target {
         label: label.filter(|l| !l.trim().is_empty() && l.chars().count() <= MAX_LABEL_LEN),
         ..Target::default()
     }
+}
+
+/// The field that `request` is about, where the model writes `new` into an empty
+/// one of the same name: "Change Nina's phone number to 555 0100". An address
+/// book has one more field for each number that is there, and she had two then.
+fn to_be_changed<'a>(
+    elements: &'a [Element],
+    empty: &Element,
+    new: &str,
+    request: &str,
+) -> Option<&'a Element> {
+    const CHANGES: [&str; 5] = ["change", "update", "correct", "replace", "fix"];
+    /// It is to have more than one, or this is about a certain one of them.
+    const MORE: [&str; 11] = [
+        "add",
+        "another",
+        "also",
+        "both",
+        "other",
+        "second",
+        "third",
+        "additional",
+        "extra",
+        "last",
+        "empty",
+    ];
+    let request = label_key(request);
+    let request = request.strip_prefix("please ").unwrap_or(&request);
+    let mut words = request.split(' ');
+    let changes = words.next().is_some_and(|w| CHANGES.contains(&w));
+    let (name, new) = (label_key(&empty.label), label_key(new));
+    let says = !new.is_empty() && request.contains(&format!(" to {new}"));
+    let is_blank = |e: &Element| e.value.as_deref().is_none_or(|v| v.trim().is_empty());
+    if !changes || !says || words.any(|w| MORE.contains(&w)) || name.is_empty() {
+        return None;
+    }
+    if !typed_into(empty) || !is_blank(empty) {
+        return None;
+    }
+    let window = |e: &Element| outermost(elements, e.token.index as usize);
+    let mut others = elements.iter().filter(|e| {
+        typed_into(e) && !is_blank(e) && label_key(&e.label) == name && window(e) == window(empty)
+    });
+    let has = others.next().filter(|_| others.next().is_none())?;
+    (label_key(has.value.as_deref()?) != new).then_some(has)
 }
 
 /// How a date is to be written in the field at `i`, if that is said in its name
@@ -2271,7 +2328,7 @@ impl Planner for CompactPlanner {
             }
             event::hide_ends(&mut view.did);
             event::hide_closing(&mut view.did);
-            let nameless = screen.and_then(|s| event::nameless(&s.elements));
+            let nameless = screen.and_then(|s| event::nameless(&s.elements, &view.request));
             let again = nameless.is_some().then(|| {
                 let hints = view.hint.iter().map(String::as_str);
                 let hints: Vec<&str> = hints.chain([event::NAME_IT]).collect();
@@ -2281,7 +2338,7 @@ impl Planner for CompactPlanner {
                 };
                 vec![Turn::user(user_text(&told, OS))]
             });
-            view.vain.extend(nameless);
+            view.vain.extend(nameless.into_iter().flatten());
             let ask = PlanRequest {
                 system: SYSTEM.into(),
                 turns: vec![Turn::user(user_text(&view, OS))],

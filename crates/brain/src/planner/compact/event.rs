@@ -317,16 +317,23 @@ pub struct Days {
 /// do something else, it asked what to call the trip.
 pub const NAME_IT: &str = "Fill in “Title”.";
 
-/// The step that saves a new event that has no name yet, as the model writes
-/// it. Asked for a trip on February 12, a small model saved one without a name
-/// and said that it was in the calendar.
-pub fn nameless(elements: &[Element]) -> Option<String> {
+/// The steps that save a new event which has no name yet, and that give it up,
+/// as the model writes them. Asked for a trip on February 12, a small model
+/// saved one without a name and said that it was in the calendar. Another one
+/// pressed "Cancel" as soon as the form was there, and opened it again.
+pub fn nameless(elements: &[Element], request: &str) -> Option<Vec<String>> {
     let form = Form { elements };
     form.one(&Role::StaticText, "New Event")?;
     let title = form.one(&Role::TextField, "Title")?;
     let save = form.one(&Role::Button, "Save")?;
     let named = title.value.as_deref().is_some_and(|t| !t.trim().is_empty());
-    (!named).then(|| format!("press {} \"Save\"", save.token.index))
+    if named {
+        return None;
+    }
+    let line = |b: &Element| format!("press {} \"{}\"", b.token.index, b.label);
+    let cancel = form.one(&Role::Button, "Cancel");
+    let cancel = cancel.filter(|_| !request.to_lowercase().contains("cancel"));
+    Some([save].into_iter().chain(cancel).map(line).collect())
 }
 
 /// Whether `a` would take back the time that was set. The model is asked for

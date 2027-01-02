@@ -1351,6 +1351,49 @@ fn a_time_goes_into_the_boxes_for_the_hour_and_the_minute() {
     assert_eq!(told(&other, 1, "645"), None);
 }
 
+/// "Change Nina's phone number": the new one went into the empty field that an
+/// address book has for one more, and she had two.
+#[tokio::test]
+async fn what_is_to_be_changed_is_not_added() {
+    let contact = |phones: &[&str]| {
+        let mut all = vec![element(0, "window", "Editing Nina Berg")];
+        all.push(element(1, "text_field", "Full name"));
+        for (i, phone) in phones.iter().enumerate() {
+            let mut field = element(i + 2, "text_field", "Add phone number");
+            field.value = Some((*phone).into());
+            all.push(field);
+        }
+        for e in &mut all[1..] {
+            e.parent = Some(0);
+        }
+        screen("Contacts", all)
+    };
+    const CHANGE: &str = "change Nina Berg's phone number to 555 0100";
+    for (request, phones, field) in [
+        (CHANGE, &["555 0111", ""][..], 2),
+        (
+            "Please update her number to 555 0100.",
+            &["555 0111", ""],
+            2,
+        ),
+        (
+            "add 555 0100 to Nina Berg's phone numbers",
+            &["555 0111", ""],
+            3,
+        ),
+        ("change her second number to 555 0100", &["555 0111", ""], 3),
+        // Which of them, nobody knows.
+        (CHANGE, &["555 0111", "", "555 0122"], 3),
+        (CHANGE, &["555 0100", ""], 3),
+        (CHANGE, &["", ""], 3),
+    ] {
+        let asked = Asked::new(request, "set 3 \"Add phone number\" = \"555 0100\"");
+        let said = asked.says(&contact(phones), &[]).await;
+        let want = format!("\"ref\":\"s7:{field}\"");
+        assert!(said.contains(&want), "{request} {phones:?}: {said}");
+    }
+}
+
 /// "15 March 2027" became "15/03/2027" in a field that says "mm/dd/yyyy".
 #[tokio::test]
 async fn a_date_is_written_as_the_page_says() {
@@ -1487,7 +1530,14 @@ async fn an_event_gets_a_name_before_it_is_saved() {
     let other = ["static_text", "text_field", "button"];
     let other = other.iter().zip(["Comment", "Title", "Save"]).enumerate();
     let other = other.map(|(i, (role, label))| element(i + 5, role, label));
-    assert_eq!(event::nameless(&other.collect::<Vec<_>>()), None);
+    assert_eq!(event::nameless(&other.collect::<Vec<_>>(), ""), None);
+    // One that gives it up at once begins over and over.
+    let mut form = (*event_50(None)).clone();
+    form.elements.push(element(8, "button", "Cancel"));
+    let lines = |request: &str| event::nameless(&form.elements, request).unwrap();
+    let both = ["press 7 \"Save\"", "press 8 \"Cancel\""];
+    assert_eq!(lines("add a trip to my calendar"), both);
+    assert_eq!(lines("open a new event, then cancel it"), both[..1]);
     assert_eq!(inner.requests().len(), 7);
 }
 
