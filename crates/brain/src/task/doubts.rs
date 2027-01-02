@@ -1,11 +1,12 @@
 //! What speaks against it when a planner says that a task is done, as far as that
 //! can be told without a model. It hears each of these once.
 
+use deskmage_core::action::Action;
 use deskmage_core::firewall::is_calculator;
 use deskmage_core::firewall::normalize::label_key;
 use deskmage_core::snapshot::{Role, Snapshot};
 
-use super::{open_list, threw_away};
+use super::{open_list, threw_away, worked};
 use crate::planner::Did;
 
 const THROWN: &str = "That is not done: what you filled in was given up with “Cancel”, and nothing \
@@ -16,6 +17,8 @@ const MADE_UP: &str = "That is not done: the calculator does not show this resul
                        and read what it shows.\n";
 const NOT_COUNTED: &str = "That is no answer yet: the request asks how many or how much. Look where \
                            that can be seen, and say the number.\n";
+const NOT_SET: &str = "That is not done: the box or switch that the request is about is still as it \
+                       was. Press it.\n";
 
 /// What was told already.
 #[derive(Default)]
@@ -24,6 +27,7 @@ pub(super) struct Doubts {
     listed: bool,
     made_up: bool,
     not_counted: bool,
+    not_set: bool,
 }
 
 pub(super) enum Doubt {
@@ -59,6 +63,12 @@ impl Doubts {
         if !self.not_counted && lacks_the_number(request, summary) {
             return Some(tell(&mut self.not_counted, NOT_COUNTED));
         }
+        // Once it has pressed something, this could make it press a box again.
+        let only_opened =
+            worked(did).all(|a| matches!(a, Action::OpenApp { .. } | Action::Navigate { .. }));
+        if !self.not_set && only_opened && screen.is_some_and(|s| is_as_it_was(request, s)) {
+            return Some(tell(&mut self.not_set, NOT_SET));
+        }
         None
     }
 }
@@ -79,6 +89,81 @@ fn is_made_up(request: &str, summary: &str, screen: &Snapshot) -> bool {
         .peekable();
     // What goes with a result that is there may be worked out from it.
     !shown.is_empty() && told.peek().is_some() && !told.any(|n| shown.iter().any(|s| n.is(s)))
+}
+
+/// Whether the one box or switch that `request` wants on is off, or the other way
+/// round. Told to tick the first checkbox of a page, a small model said at once
+/// that it is on.
+fn is_as_it_was(request: &str, screen: &Snapshot) -> bool {
+    const ON: [&str; 6] = [
+        "tick ",
+        "check ",
+        "turn on ",
+        "switch on ",
+        "enable ",
+        "activate ",
+    ];
+    const OFF: [&str; 7] = [
+        "untick ",
+        "uncheck ",
+        "turn off ",
+        "switch off ",
+        "disable ",
+        "deactivate ",
+        "clear ",
+    ];
+    const KINDS: [&str; 6] = [
+        "checkbox",
+        "check box",
+        "tick box",
+        "box",
+        "switch",
+        "toggle",
+    ];
+    /// More than this one is wanted, or something after it.
+    const MORE: [&str; 9] = [
+        "and", "then", "all", "every", "both", "if", "unless", "except", "until",
+    ];
+    let key = label_key(request);
+    let key = key.strip_prefix("please ").unwrap_or(&key);
+    let after = |verbs: &[&str]| verbs.iter().find_map(|v| key.strip_prefix(v));
+    let (what, wanted) = match (after(&ON), after(&OFF)) {
+        (Some(what), _) => (what, true),
+        (_, Some(what)) => (what, false),
+        _ => return false,
+    };
+    if what.split(' ').any(|w| MORE.contains(&w)) {
+        return false;
+    }
+    let what = what.strip_prefix("the ").unwrap_or(what);
+    let boxes: Vec<_> = screen
+        .elements
+        .iter()
+        .filter(|e| e.role == Role::CheckBox)
+        .collect();
+    let in_order = ["first ", "second ", "third "];
+    let nth = in_order.iter().enumerate().find_map(|(n, word)| {
+        let kind = what.strip_prefix(word)?;
+        KINDS.contains(&kind).then_some(n)
+    });
+    let it = match nth {
+        Some(n) => boxes.get(n).copied(),
+        None => {
+            let is_it = |label: &str| {
+                let label = label_key(label);
+                let rest = what.strip_prefix(&*label).map(str::trim_start);
+                !label.is_empty() && rest.is_some_and(|r| r.is_empty() || KINDS.contains(&r))
+            };
+            let mut named = boxes.iter().filter(|e| is_it(&e.label));
+            named.next().filter(|_| named.next().is_none()).copied()
+        }
+    };
+    let is_on = it.and_then(|e| match e.value.as_deref()? {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    });
+    is_on.is_some_and(|on| on != wanted)
 }
 
 /// A number as it is written, which may be read in two ways: "1,764".
@@ -209,6 +294,57 @@ mod tests {
             apps: vec![(ElementSource::Ax, app)],
             elements: shows.iter().map(element).collect(),
         }
+    }
+
+    /// "Tick the first checkbox": "It is on." Neither was.
+    #[test]
+    fn a_box_that_is_still_off_is_not_ticked() {
+        let page = calculator(
+            "com.google.Chrome",
+            &[
+                (Role::CheckBox, "", Some("0")),
+                (Role::StaticText, "checkbox 1", None),
+                (Role::CheckBox, "", Some("1")),
+                (Role::CheckBox, "Notifications", Some("0")),
+                (Role::CheckBox, "Wi-Fi", Some("1")),
+                (Role::CheckBox, "Mixed", None),
+            ],
+        );
+        for (request, want) in [
+            ("Tick the first checkbox", true),
+            ("please check the first box", true),
+            ("turn on notifications", true),
+            ("Turn off Wi-Fi.", true),
+            ("untick the second checkbox", true),
+            ("tick the second checkbox", false),
+            ("untick the first checkbox", false),
+            ("turn on Wi-Fi", false),
+            ("enable mixed", false),
+            ("tick the fifth checkbox", false),
+            // More is wanted than this one, or it is about something else.
+            ("turn on notifications and Bluetooth", false),
+            ("turn on notifications for Mail", false),
+            ("check the first box of chocolates", false),
+            ("tell me if notifications are on", false),
+        ] {
+            assert_eq!(is_as_it_was(request, &page), want, "{request}");
+        }
+        let mut doubts = Doubts::default();
+        let mut hears = |did: &[Did]| {
+            let doubt = doubts.about("Tick the first checkbox", "It is on.", did, Some(&page));
+            matches!(doubt, Some(Doubt::Again(NOT_SET)))
+        };
+        let press = Did::Step {
+            action: Box::new(Action::Key {
+                combo: "Space".parse().unwrap(),
+                target: None,
+            }),
+            failed: None,
+            idle: false,
+        };
+        assert!(!hears(&[press]));
+        assert!(hears(&[]));
+        assert!(!hears(&[]));
     }
 
     #[test]
