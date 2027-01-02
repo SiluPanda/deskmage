@@ -44,7 +44,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-26]
-        what: ["mac24 new 1", "mac24 new 2", "mac24 plain 1", "mac24 plain 2", "apps new"]
+        what: ["mac24 new 3", "mac24 plain 3", "mac24 new 1", "mac24 plain 1", "apps new"]
     steps: &trial
       - name: Keep line endings as committed
         if: runner.os == 'Windows'

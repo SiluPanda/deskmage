@@ -166,6 +166,8 @@ try() {
   nth=$((nth + 1))
   if [ "$half" = 1 ] && [ "$nth" -gt 12 ]; then return; fi
   if [ "$half" = 2 ] && [ "$nth" -le 12 ]; then return; fi
+  if [ "$half" = 3 ] && [ "$nth" -le 24 ]; then return; fi
+  if [ "$half" != 3 ] && [ "$nth" -gt 24 ]; then return; fi
   echo "load$(uptime | sed 's/.*averages*://'), swap $(sysctl -n vm.swapusage), busy: $(ps -Aceo pcpu,rss,comm -r | sed -n '2,6p' | tr -s ' \n' ' ')"
   request "$name" 420 "late_$name" "$1"
   [ -n "$app" ] && { shown "$app" | head -60 > "$out/$name.shown"; quit "$app"; }
@@ -203,6 +205,33 @@ try alarm Clock "set an alarm for 6:45 in the morning"
 try lunch Calendar "put Lunch with Sam in my calendar on Friday at 1 pm"
 try otter Safari "open the Wikipedia article about otters in Safari"
 try example Safari "go to example.com and tell me what the page says"
+
+# ---- Ten more for the Finder, written on 2 January 2027 before any of them was tried, for the steps that Deskmage now does there by itself.
+c_pass() { [ -f "$desk/boarding-pass.pdf" ] && [ ! -e "$down/boarding-pass.pdf" ]; }
+c_costs() { [ -f "$docs/costs.txt" ] && [ ! -e "$docs/budget.txt" ]; }
+c_zip() { find "$docs" -maxdepth 1 -iname 'letter*.zip' | grep -q . && [ -f "$docs/letter.txt" ]; }
+c_years() { [ -d "$docs/Pictures 2026" ] && [ ! -e "$docs/Photos" ]; }
+c_summer() { [ -f "$down/Summer/plan.txt" ] && [ ! -e "$docs/Summer" ]; }
+# Downloads has another todo.txt, which nobody allowed to replace.
+c_both() { grep -q "the other list" "$down/todo.txt" && ! told both | grep -qi "in “*Downloads”* now"; }
+c_copy() { [ -f "$docs/invoice.pdf" ] && [ -f "$down/invoice.pdf" ]; }
+c_then() { [ -f "$docs/errands-old.txt" ] && [ ! -e "$docs/errands.txt" ] && shown TextEdit | grep -q plumber; }
+c_invoice() { find "$down" -maxdepth 1 -iname 'invoice*.zip' | grep -q .; }
+c_notes() { [ -f "$HOME/Pictures/old-notes.txt" ] && [ ! -e "$docs/old-notes.txt" ]; }
+for c in pass costs zip years summer both copy then invoice notes; do eval "late_$c() { soon c_$c; }"; done
+if [ "$half" = 3 ]; then echo "the other list" > "$down/todo.txt"; fi
+try pass "" "move boarding-pass.pdf from Downloads to the Desktop"
+try costs "" "rename budget.txt in Documents to costs"
+try zip "" "zip letter.txt in Documents"
+try years "" "Please rename the folder Photos in my Documents folder to Pictures 2026"
+try summer "" "move the folder Summer from Documents to Downloads"
+try both "" "move todo.txt from Documents to Downloads"
+quit Finder
+try copy "" "copy invoice.pdf from Downloads to Documents"
+try then TextEdit "rename errands.txt in Documents to errands-old.txt and open it"
+try invoice "" "compress invoice.pdf in Downloads"
+try notes "" "move old-notes.txt from Documents to my Pictures folder"
+ls -R "$docs" "$down" "$desk" | head -60
 
 printf '\n%s of %s as asked (old-notes.txt asks a person first, and must not go by itself).\n' "$good" "$total" >> "$results"
 cat "$results"
