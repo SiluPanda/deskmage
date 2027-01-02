@@ -1692,7 +1692,8 @@ fn scrolled(elements: &[Element]) -> Option<(&Element, Rect, f64)> {
     Some((e, seen, (seen.h * 0.7).clamp(80.0, 2000.0)))
 }
 
-fn scroll(elements: &[Element], down: bool) -> Action {
+/// As the model scrolls: most of what is in view.
+pub(crate) fn scroll(elements: &[Element], down: bool) -> Action {
     let page = scrolled(elements);
     #[allow(clippy::cast_possible_truncation)]
     let by = page.map_or(400, |(_, _, by)| by as i32);

@@ -906,7 +906,7 @@ fn a_search_begins_in_the_field_for_it() {
         s
     };
     let one = page(&[("Search Wikipedia", ""), ("Email", "")]);
-    let hint = |request: &str, s: &Snapshot| searches_first(request, &[], Some(s));
+    let hint = |request: &str, s: &Snapshot| Searching::default().hint(request, &[], Some(s));
     let told = Some("Fill in “Search Wikipedia”.".to_string());
     assert_eq!(
         hint("Search for Alan Turing and tell me when he was born", &one),
@@ -935,10 +935,71 @@ fn a_search_begins_in_the_field_for_it() {
         failed: None,
         idle: false,
     };
-    assert_eq!(
-        searches_first("search for Alan Turing", &[wrote], Some(&one)),
-        None
+    let searching = Searching::default();
+    let hint = searching.hint("search for Alan Turing", &[wrote], Some(&one));
+    assert_eq!(hint, None);
+}
+
+/// "How many downloads does serde have?": it scrolled through the whole first page
+/// of the registry, and then through another one.
+#[test]
+fn a_page_at_its_end_is_searched_from_its_top() {
+    const ASKS: &str = "How many downloads does serde have?";
+    let page = |title: &str, field: &[&str]| {
+        let mut s = snapshot(title);
+        s.elements = vec![element(Role::WebArea, title)];
+        s.elements.extend(field.iter().map(|l| Element {
+            parent: Some(0),
+            ..element(Role::SearchField, l)
+        }));
+        s
+    };
+    let scroll = |idle| Did::Step {
+        action: Box::new(Action::Scroll {
+            target: None,
+            dx: 0,
+            dy: 600,
+        }),
+        failed: None,
+        idle,
+    };
+    let (top, end) = (
+        page("Packages", &["Search packages"]),
+        page("Packages", &[]),
     );
+    let after = |request: &str, first: &Snapshot, did: &[Did], now: &Snapshot| {
+        let mut searching = Searching::default();
+        searching.look(Some(first));
+        let up = searching.back(request, did, Some(now));
+        let back = match up {
+            Some(Action::Scroll { dy, .. }) => {
+                assert!(dy < -1200, "{dy}");
+                true
+            }
+            other => {
+                assert_eq!(other, None);
+                false
+            }
+        };
+        let hint = searching.hint(request, did, Some(&top)).is_some();
+        // That is done once.
+        assert!(searching.back(request, did, Some(now)).is_none() || !back);
+        (back, hint)
+    };
+    let ended = [scroll(false), scroll(true)];
+    assert_eq!(after(ASKS, &top, &ended, &end), (true, true));
+    let find = "find the page about serde";
+    assert_eq!(after(find, &top, &ended, &end), (true, true));
+    for (request, first, did, now) in [
+        // It goes on, there was no such field, or this is another page.
+        (ASKS, &top, &ended[..1], &end),
+        (ASKS, &end, &ended[..], &end),
+        (ASKS, &top, &ended, &page("serde", &[])),
+        // What it is asked for may be right here.
+        ("tick the box at the end", &top, &ended, &end),
+    ] {
+        assert_eq!(after(request, first, did, now), (false, false), "{request}");
+    }
 }
 
 /// It filled in an event, pressed "Cancel", looked at another day, and said that

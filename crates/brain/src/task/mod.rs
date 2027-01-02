@@ -74,6 +74,7 @@ mod doubts;
 pub(crate) mod empty;
 pub(crate) mod hours;
 mod page;
+mod searching;
 #[cfg(test)]
 mod tests;
 
@@ -81,6 +82,7 @@ use agreed::Agreed;
 use been::Been;
 use doubts::{Doubt, Doubts};
 use empty::Forms;
+use searching::Searching;
 
 /// The answer a "done" check is asked about.
 const DONE: &str = "done";
@@ -772,6 +774,7 @@ impl<'a> Task<'a> {
         let mut next: Option<Action> = None;
         let mut saving = false;
         let mut doubts = Doubts::default();
+        let mut searching = Searching::default();
         // The last plan, and how often in a row it came to nothing.
         let mut last_plan: Vec<String> = Vec::new();
         let mut same = 0u32;
@@ -853,11 +856,12 @@ impl<'a> Task<'a> {
                 did.drain(..did.len() - MAX_DID);
             }
             let request_now = in_dates(request, today.as_deref(), shown.as_deref());
+            searching.look(shown.as_deref());
             let own_hint = hint
                 .take()
                 .or_else(|| way_there(request, &did, shown.as_deref()))
                 .or_else(|| in_the_open_list(request, &did, shown.as_deref()))
-                .or_else(|| searches_first(request, &did, shown.as_deref()));
+                .or_else(|| searching.hint(request, &did, shown.as_deref()));
             let left = shown
                 .as_ref()
                 .map(|s| been.without_what_led_nowhere(s, own_hint.as_deref()))
@@ -879,7 +883,8 @@ impl<'a> Task<'a> {
                 entries: Vec::new(),
                 next: next
                     .take()
-                    .or_else(|| to_the_folder(request, &did, shown.as_deref())),
+                    .or_else(|| to_the_folder(request, &did, shown.as_deref()))
+                    .or_else(|| searching.back(request, &did, shown.as_deref())),
                 vain: shown.as_ref().map(|_| been.in_vain()).unwrap_or_default(),
             };
             if shown.is_some() && planner.lists(&view) {
@@ -2307,35 +2312,6 @@ fn in_the_open_list(request: &str, did: &[Did], screen: Option<&Snapshot>) -> Op
         .iter()
         .all(|(key, other)| std::ptr::eq(*other, *e) || key != longest && longest.contains(key));
     is_one.then(|| format!("Press “{}”.", e.label.trim()))
-}
-
-/// The field of a page to begin with, if `request` says to search there for
-/// something, and nothing was written yet. A small model scrolled through all of
-/// Wikipedia's first page for "Search for Alan Turing".
-fn searches_first(request: &str, did: &[Did], screen: Option<&Snapshot>) -> Option<String> {
-    let key = label_key(request);
-    let polite = ["please ", "can you ", "could you "];
-    let key = polite
-        .iter()
-        .fold(&*key, |k, p| k.strip_prefix(p).unwrap_or(k));
-    let says = [
-        "search for ",
-        "look up ",
-        "search the site for ",
-        "search this site for ",
-    ];
-    if !says.iter().any(|s| key.starts_with(s)) || worked(did).any(|a| words(a).is_some()) {
-        return None;
-    }
-    let all = &screen?.elements;
-    let in_page = |i: usize| upward(all, i).any(|a| all[a].role == Role::WebArea);
-    let mut fields = all.iter().enumerate().filter(|(i, e)| {
-        let writes = matches!(e.role, Role::TextField | Role::SearchField | Role::ComboBox);
-        writes && e.enabled && names_a_search(&e.label) && in_page(*i)
-    });
-    let (_, field) = fields.next().filter(|_| fields.next().is_none())?;
-    let is_empty = field.value.as_deref().is_none_or(|v| v.trim().is_empty());
-    is_empty.then(|| format!("Fill in “{}”.", field.label.trim()))
 }
 
 /// Whether what was filled in last was thrown away: "Cancel" was pressed after

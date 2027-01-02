@@ -40,7 +40,8 @@ All notable changes to `deskmage` are documented in this file.
 - **Small things on web pages that stopped the local model.** Told that a list has no such entry, it
   tried the same one until the task was given up: now it has to do something else. It opened a list
   and said that the entry was chosen: now it hears that the list is still open. A date is written the
-  way that the page asks for it ("mm/dd/yyyy"). "Search for …" begins in the page's search field.
+  way that the page asks for it ("mm/dd/yyyy"). "Search for …" begins in the page's search field, and
+  a question that a page has not answered by its end goes back to that field.
 - **An app that is not there is not opened again and again.** "Write a note" made the local model
   look for an app called Notes until the task was given up, with a text editor open in front of it.
 - **Forms with two fields of the same name.** A form for two guests asks twice for a "First name".
