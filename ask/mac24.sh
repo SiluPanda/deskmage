@@ -166,8 +166,9 @@ try() {
   nth=$((nth + 1))
   if [ "$half" = 1 ] && [ "$nth" -gt 12 ]; then return; fi
   if [ "$half" = 2 ] && [ "$nth" -le 12 ]; then return; fi
-  if [ "$half" = 3 ] && [ "$nth" -le 24 ]; then return; fi
-  if [ "$half" != 3 ] && [ "$nth" -gt 24 ]; then return; fi
+  if [ "$half" = 3 ] && { [ "$nth" -le 24 ] || [ "$nth" -gt 34 ]; }; then return; fi
+  if [ "$half" = 4 ] && [ "$nth" -le 34 ]; then return; fi
+  case "$half" in 3 | 4) ;; *) if [ "$nth" -gt 24 ]; then return; fi ;; esac
   echo "load$(uptime | sed 's/.*averages*://'), swap $(sysctl -n vm.swapusage), busy: $(ps -Aceo pcpu,rss,comm -r | sed -n '2,6p' | tr -s ' \n' ' ')"
   request "$name" 420 "late_$name" "$1"
   [ -n "$app" ] && { shown "$app" | head -60 > "$out/$name.shown"; quit "$app"; }
@@ -231,7 +232,21 @@ try copy "" "copy invoice.pdf from Downloads to Documents"
 try then TextEdit "rename errands.txt in Documents to errands-old.txt and open it"
 try invoice "" "compress invoice.pdf in Downloads"
 try notes "" "move old-notes.txt from Documents to my Pictures folder"
-ls -R "$docs" "$down" "$desk" | head -60
+
+# ---- Five more, written on 2 January 2027 before any of them was tried: a folder that the sidebar does not have, something to do after the first step,
+# and the screenshot that was not taken.
+c_music() { [ -f "$HOME/Music/letter.txt" ] && [ ! -e "$docs/letter.txt" ]; }
+c_tasks() { [ -f "$docs/tasks.txt" ] && [ ! -e "$docs/todo.txt" ] && shown TextEdit | grep -q "call the bank"; }
+c_shop() { [ -f "$desk/shopping.txt" ] && [ ! -e "$docs/shopping.txt" ] && shown TextEdit | grep -q eggs; }
+c_album() { [ -f "$HOME/Pictures/Photos/one.txt" ] && [ ! -e "$docs/Photos" ]; }
+for c in music tasks shop album; do eval "late_$c() { soon c_$c; }"; done
+late_shot() { soon c_screenshot; }
+try music "" "move letter.txt from Documents to my Music folder"
+try tasks TextEdit "rename todo.txt in Documents to tasks.txt, then open it"
+try shop TextEdit "move shopping.txt from Documents to the Desktop and open it"
+try shot "" "Please take a screenshot of my screen"
+try album "" "move the folder Photos from Documents to Pictures"
+ls -R "$docs" "$down" "$desk" "$HOME/Music" "$HOME/Pictures" | head -80
 
 printf '\n%s of %s as asked (old-notes.txt asks a person first, and must not go by itself).\n' "$good" "$total" >> "$results"
 cat "$results"
