@@ -160,8 +160,13 @@ c_kept() { [ -f "$docs/old-notes.txt" ]; }
 
 for app in Calculator TextEdit Reminders Calendar Notes Safari Clock; do welcome "$app"; done
 # try NAME APP WORDS: one request, then the app is quit; what the app shows goes into the log
+half="${3:-}"; nth=0
 try() {
   local name="$1" app="$2"; shift 2
+  nth=$((nth + 1))
+  if [ "$half" = 1 ] && [ "$nth" -gt 12 ]; then return; fi
+  if [ "$half" = 2 ] && [ "$nth" -le 12 ]; then return; fi
+  echo "load$(uptime | sed 's/.*averages*://'), swap $(sysctl -n vm.swapusage), busy: $(ps -Aceo pcpu,rss,comm -r | sed -n '2,6p' | tr -s ' \n' ' ')"
   request "$name" 420 "late_$name" "$1"
   [ -n "$app" ] && { shown "$app" | head -60 > "$out/$name.shown"; quit "$app"; }
 }

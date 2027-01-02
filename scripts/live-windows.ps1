@@ -81,6 +81,8 @@ function Invoke-Request([string]$Name, [int]$Seconds, [scriptblock]$Check, [stri
     $took = [int]((Get-Date) - $began).TotalSeconds
     Start-Sleep 2
     Save-Screen (Join-Path $Out "$Name.jpg")
+    # A page may still be loading.
+    for ($i = 0; $i -lt 15 -and -not (& $Check); $i++) { Start-Sleep 2 }
     $ok = if (& $Check) { "yes" } else { "no" }
     $script:total++
     if ($ok -eq "yes") { $script:good++ }
