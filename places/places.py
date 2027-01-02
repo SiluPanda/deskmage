@@ -25,6 +25,10 @@ if os.environ.get("CI") != "true": sys.exit("only on a machine that is thrown aw
 WIN, MAC = os.name == "nt", sys.platform == "darwin"
 out = pathlib.Path(sys.argv[1]).resolve(); out.mkdir(parents=True, exist_ok=True); programs = [a.split("=", 1) for a in sys.argv[2:]]
 CASES = os.environ.get("CASES", "places,hang,rows,late,moves,bar,secret,over,inner,files").split(","); ONLY = [x for x in os.environ.get("BROWSERS", "").split(",") if x]
+# On Linux a browser is ended by the folder of its profile. That has to be one of this run alone: "/tmp" is in the command lines of others, too.
+if not (WIN or MAC) and tempfile.gettempdir().rstrip("/") in ("/tmp", "/var/tmp"): tempfile.tempdir = tempfile.mkdtemp(prefix="places-")
+OWN = tempfile.gettempdir()
+
 def say(*a): print(*a, flush=True)
 
 # ---------------------------------------------------------------- the pages
@@ -113,7 +117,7 @@ def command(who, url, w, h):
 def end(who):
     if WIN: subprocess.run(["taskkill", "/f", "/t", "/im", PROCS[who] + ".exe"], capture_output=True)
     elif MAC: subprocess.run(["pkill", "-x", PROCS[who]], capture_output=True)
-    else: subprocess.run(["pkill", "-9", "-f", tempfile.gettempdir()], capture_output=True)  # (linux.sh gives each run a folder of its own)
+    else: subprocess.run(["pkill", "-9", "-f", OWN], capture_output=True)
     time.sleep(2)
 pages = 0
 def js(n, code, wait=12):
@@ -240,6 +244,13 @@ def moves(who, case, name, program):
             return f'set {m[1]} "Search books" = "atlas"\nkey Return' if m and not there and k < 4 else "done Here are the results."
         code_, said, s = task(program, "search for atlas", answer, "--planner-prompt", "compact"); end_ = js(n, "says.textContent")
         verdict(who, case, name, f"Return follows the field ({kind})", end_ == "Results for atlas" and len(seen) <= (3 if "gap" in kind else 2), f"{end_!r}, {len(seen)} questions, the field had {seen}, code {code_}, {s:.1f} s, {said.splitlines()[-1][:330] if said else ''}")
+def in_frame(i):
+    """How much green (the field) and blue (its thick frame) there is from the first line of the frame to the last. A Mac's own window button and Dock are green, too."""
+    w, h = i.size; d = list(i.getdata()); is_blue = lambda c: c[2] > 170 and c[0] < 110 and c[1] < 110
+    lines = [(y, xs) for y in range(h) if len(xs := [x for x in range(w) if is_blue(d[y * w + x])]) >= 150]
+    if not lines: return 0, 0
+    left, right = lines[0][1][0], lines[0][1][-1]; inside = [d[y * w + x] for y in range(lines[0][0], lines[-1][0] + 1) for x in range(left, right + 1)]
+    return sum(c[1] > 170 and c[0] < 110 and c[2] < 110 for c in inside), sum(map(is_blue, inside))
 def bar(who, case, name, program):
     try: from PIL import Image
     except ImportError: return say("   no Pillow: the pictures are not looked at")
@@ -250,7 +261,7 @@ def bar(who, case, name, program):
         t = js(n, "(() => { const b = pw.getBoundingClientRect(); return [b.x, b.y, b.width, b.height, innerHeight]; })()"); g = b = 0
         for p in pictures:
             i = Image.open(io.BytesIO(p)).convert("RGB"); (out / f"{who}-{name}-bar-{k}.jpg").write_bytes(p)
-            for red, green, blue in i.getdata(): g += green > 170 and red < 110 and blue < 110; b += blue > 170 and red < 110 and green < 110
+            more = in_frame(i); g += more[0]; b += more[1]
         shares.append((len(pictures), g, b, t and round(t[1]))); return ['{"op": "scroll", "target": {"label": "Regular crust"}, "dy": 250}', '{"op": "scroll", "target": {"label": "Regular crust"}, "dy": -150}', "Done: you are further down now."][min(k, 3) - 1]
     code, said, s = task(program, "scroll down a little", answer, "--planner-prompt", "full")
     for k, (many, g, b, y) in enumerate(shares): verdict(who, case, name, f"the password is black in picture {k + 1}", many > 0 and b > 200 and g < b * .02, f"green {g}, blue frame {b}, field at {y}, {many} picture(s)")
@@ -266,7 +277,7 @@ def secret(who, case, name, program):
         g = b = 0
         for p in pictures:
             i = Image.open(io.BytesIO(p)).convert("RGB"); (out / f"{who}-{name}-secret-{k}.jpg").write_bytes(p)
-            for red, green, blue in i.getdata(): g += green > 170 and red < 110 and blue < 110; b += blue > 170 and red < 110 and green < 110
+            more = in_frame(i); g += more[0]; b += more[1]
         got.append((len(pictures), g, b))
         if k < len(where): js(n, where[k][1]); time.sleep(1.5); return '{"op": "wait_for", "any": [{"element_exists": {"label": "Sign in"}}], "timeout_ms": 1000}'
         return "Done: that is your account."
