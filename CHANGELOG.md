@@ -94,7 +94,7 @@ All notable changes to `deskmage` are documented in this file.
   A folder that the Finder's sidebar lacks, as it may be with Pictures, is opened from your home
   folder.
 - **A screenshot on a Mac.** The local model sometimes pressed Cmd+Shift+S, which takes none there, and
-  said that it was taken. Now Deskmage presses Cmd+Shift+3 for it.
+  said that it was taken. Now Deskmage opens the Screenshot app for it.
 - **A wrong answer is not the last word.** If the screen speaks against what the local model says, and it
   says so again, the last line now asks you to check.
 - **A file goes into the folder that you name.** Asked for "a text file called ideas.txt in

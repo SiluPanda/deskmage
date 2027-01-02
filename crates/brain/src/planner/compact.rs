@@ -647,17 +647,17 @@ pub const OS: &str = if cfg!(target_os = "macos") {
     "Linux"
 };
 
-/// Win+Shift+S takes a screenshot on Windows. With Cmd on a Mac, the Finder opens
-/// another folder, and other apps save. A small model pressed that, and said that
-/// the screenshot was taken.
-fn for_a_screenshot(combo: KeyCombo, request: &str, os: &str) -> KeyCombo {
+/// Whether these keys are to take a screenshot on a Mac. Win+Shift+S does on
+/// Windows. With Cmd on a Mac, the Finder opens another folder, and other apps
+/// save. Cmd+Shift+3 is for the system, which gets no keys that go to one app. A
+/// small model pressed them, and said that the screenshot was taken.
+fn for_a_screenshot(combo: &KeyCombo, request: &str, os: &str) -> bool {
     let low = request.to_lowercase();
     let wants_one = ["screenshot", "screen shot"]
         .iter()
         .any(|w| low.contains(w));
-    let meant = (os == "macOS" && wants_one && combo.to_string() == "cmd+shift+s")
-        .then(|| "cmd+shift+3".parse().ok());
-    meant.flatten().unwrap_or(combo)
+    let keys = ["cmd+shift+s", "cmd+shift+3"];
+    os == "macOS" && wants_one && keys.contains(&combo.to_string().as_str())
 }
 
 /// The app in front, and its page if it is a browser that is driven: that is
@@ -1496,8 +1496,11 @@ impl Translator {
             },
             // A modifier makes it a shortcut, which is for the window.
             Step::Key(k) => match k.parse().or_else(|_| k.trim_matches('"').parse()) {
+                Ok(combo) if for_a_screenshot(&combo, &self.request, OS) => Action::OpenApp {
+                    name: "Screenshot".into(),
+                },
                 Ok(combo) => {
-                    let combo = for_a_screenshot(combo, &self.request, OS);
+                    let combo: KeyCombo = combo;
                     Action::Key {
                         combo,
                         target: filled.filter(|_| combo.mods.is_empty()),

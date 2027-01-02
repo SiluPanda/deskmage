@@ -3029,15 +3029,15 @@ fn an_event_on_a_page_of_weeks_tells_its_day() {
 }
 
 #[test]
-fn a_screenshot_on_a_mac_has_its_own_keys() {
+fn a_screenshot_on_a_mac_is_not_taken_with_keys() {
     for (keys, request, os, want) in [
-        ("cmd+shift+s", "take a screenshot", "macOS", "cmd+shift+3"),
-        ("cmd+shift+s", "Screen shot, please", "macOS", "cmd+shift+3"),
-        ("cmd+shift+4", "take a screenshot", "macOS", "cmd+shift+4"),
-        ("cmd+shift+s", "save it as plan", "macOS", "cmd+shift+s"),
-        ("cmd+shift+s", "take a screenshot", "Windows", "cmd+shift+s"),
+        ("cmd+shift+s", "take a screenshot", "macOS", true),
+        ("cmd+shift+3", "Screen shot, please", "macOS", true),
+        ("cmd+shift+s", "save it as plan", "macOS", false),
+        ("cmd+c", "copy the screenshot", "macOS", false),
+        ("cmd+shift+s", "take a screenshot", "Windows", false),
     ] {
-        let combo = for_a_screenshot(keys.parse().unwrap(), request, os);
-        assert_eq!(combo.to_string(), want, "{keys} for {request:?} on {os}");
+        let is = for_a_screenshot(&keys.parse().unwrap(), request, os);
+        assert_eq!(is, want, "{keys} for {request:?} on {os}");
     }
 }
