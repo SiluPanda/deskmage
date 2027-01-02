@@ -37,8 +37,8 @@ use windows::core::PCWSTR;
 
 use crate::hook::{KeyWatch, SYNTHETIC_TAG, mouse_event};
 use crate::keys::{
-    COMES_WITHIN, Late, PIXELS_PER_NOTCH, TextUnit, comes_late, is_extended, key_event_allowed,
-    key_vk, keys_allowed, pointer_allowed, text_units, vertical_wheel_units, wheel_units,
+    COMES_WITHIN, Late, TextUnit, Turns, comes_late, is_extended, key_event_allowed, key_vk,
+    keys_allowed, notch_goes, pointer_allowed, text_units, vertical_wheel_units, wheel_units,
 };
 use crate::screen::VirtualDesktop;
 
@@ -283,7 +283,9 @@ impl PlatformInput for WinInput {
     }
 
     fn post_scroll(&self, at: Point, dx: i32, dy: i32) -> PlatformResult<()> {
-        self.post_wheel(at, dx, dy, PIXELS_PER_NOTCH)
+        let lines = super::system::wheel_lines();
+        let scale = super::system::scale_at(at);
+        self.post_wheel(at, dx, dy, notch_goes(Turns::Other, lines, scale, None))
     }
 
     fn post_wheel(&self, at: Point, dx: i32, dy: i32, click: f64) -> PlatformResult<()> {

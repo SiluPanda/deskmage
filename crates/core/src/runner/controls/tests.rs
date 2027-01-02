@@ -106,6 +106,10 @@ struct Ways {
     boxes: Boxes,
     /// Only the edge of a date is in view, until one of its parts has the focus.
     edge: bool,
+    /// Its list has the next entry where one was seen, or chooses that.
+    next: Option<Next>,
+    /// The box for a number goes up to that.
+    most: Option<f64>,
 }
 
 impl Ways {
@@ -153,6 +157,12 @@ enum Fields {
     /// A text field that is only typed into, and that leaves out most letters.
     /// Those of a date are in a group of their own.
     Linux,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Next {
+    IsThere,
+    IsChosen,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -212,6 +222,8 @@ const MAC: Ways = Ways {
     fields: Fields::Mac,
     boxes: Boxes::Tell,
     edge: false,
+    next: None,
+    most: None,
 };
 /// Chrome and Edge on Windows.
 const WINDOWS: Ways = Ways {
@@ -647,7 +659,10 @@ impl Page {
             OTHERS.. => (self.others().elements, self.others().app),
             _ => (self.elements(true), self.app()),
         };
-        let e = all.into_iter().find(|e| e.handle.0 == h)?;
+        let mut e = all.into_iter().find(|e| e.handle.0 == h)?;
+        if h > MENU && h < OTHERS && self.its.next == Some(Next::IsThere) {
+            e.label = ENTRIES[(h - MENU) as usize % ENTRIES.len()].into();
+        }
         Some(LiveElement {
             role: e.role,
             label: e.label,
@@ -700,7 +715,8 @@ impl Page {
             BOX => s.boxed ^= !self.its.stuck,
             YES | NO => (s.yes, s.no) = (h == YES, h == NO),
             h if h > MENU && open => {
-                s.country = ENTRIES[(h - MENU - 1) as usize].into();
+                let next = u64::from(self.its.next == Some(Next::IsChosen));
+                s.country = ENTRIES[(h - MENU - 1 + next) as usize].into();
                 s.gone = self.its.closes.map(|t| Instant::now() + t);
             }
             _ => {}
@@ -802,8 +818,13 @@ impl PlatformAccessibility for Page {
                     self.state.lock().unwrap().name = v;
                 }
                 ElementOp::SetValue(v) if h.0 == HOURS && self.its.fields == Fields::Windows => {
-                    let fits = v.parse::<f64>().is_ok();
-                    self.state.lock().unwrap().hours = if fits { v } else { String::new() };
+                    let n = v.parse::<f64>().ok();
+                    let v = match (n, self.its.most) {
+                        (Some(n), Some(most)) if n > most => most.to_string(),
+                        (Some(_), _) => v,
+                        (None, _) => String::new(),
+                    };
+                    self.state.lock().unwrap().hours = v;
                 }
                 ElementOp::SetValue(v) => match self.its.set {
                     Told::Lie => {}
@@ -814,7 +835,11 @@ impl PlatformAccessibility for Page {
                         self.state.lock().unwrap().volume = v.parse().unwrap();
                     }
                     Told::Text if h.0 == LIST => self.state.lock().unwrap().country = v,
-                    Told::Text if h.0 == HOURS => self.state.lock().unwrap().hours = v,
+                    Told::Text if h.0 == HOURS => {
+                        let over = |most: &f64| v.parse::<f64>().is_ok_and(|n| n > *most);
+                        let most = self.its.most.filter(over).map(|most| most.to_string());
+                        self.state.lock().unwrap().hours = most.unwrap_or(v);
+                    }
                     _ => return Err(PlatformError::unsupported("a value")),
                 },
                 _ => return Err(PlatformError::unsupported("it does not do that")),
@@ -1331,6 +1356,30 @@ async fn a_list_without_the_entry_names_those_that_it_has() {
         let (_, e) = Page::new(its);
         let nothing = error(&set(&e, ExecMode::Auto, "Country", value).await);
         assert_eq!(nothing, format!("this opens {says}"), "{value}");
+    }
+}
+
+/// A list may use its rows for other entries while it is looked at, and a page may
+/// choose another one than was pressed.
+#[tokio::test(start_paused = true)]
+async fn another_entry_is_not_taken_for_the_one_that_was_asked_for() {
+    for its in [MAC, WINDOWS, OWN, LINUX, CLICKED] {
+        for mode in [ExecMode::Auto, ExecMode::Drive] {
+            let next = Some(Next::IsThere);
+            let (page, e) = Page::new(Ways { next, ..its });
+            let why = error(&set(&e, mode, "Country", "Brazil").await);
+            assert!(why.contains("\"Brazil\" became \"Delete\""), "{why}");
+            assert_eq!(page.state.lock().unwrap().country, "Austria");
+
+            let next = Some(Next::IsChosen);
+            let (page, e) = Page::new(Ways { next, ..its });
+            let why = error(&set(&e, mode, "Country", "Brazil").await);
+            assert_eq!(
+                why,
+                "this entry was pressed, and the list shows another one"
+            );
+            assert_eq!(page.state.lock().unwrap().country, "Delete");
+        }
     }
 }
 
@@ -1851,6 +1900,59 @@ async fn a_box_for_a_number_gets_only_that() {
     let done = set(&e, ExecMode::Auto, "Name", "6 years").await;
     assert_eq!(done, BatchStatus::Completed);
     assert_eq!(page.state.lock().unwrap().name, "6 years");
+}
+
+/// One that goes up to 60 has another number than it was to have.
+#[tokio::test(start_paused = true)]
+async fn a_box_for_a_number_that_takes_less_is_not_set() {
+    let mac = Ways {
+        set: Told::Text,
+        ..MAC
+    };
+    for its in [mac, WINDOWS] {
+        let most = Some(60.0);
+        let (page, e) = Page::new(Ways { most, ..its });
+        for mode in [ExecMode::Auto, ExecMode::Drive] {
+            let done = set(&e, mode, "Hours a week", "40").await;
+            assert_eq!(done, BatchStatus::Completed);
+            let no = error(&set(&e, mode, "Hours a week", "200").await);
+            assert_eq!(no, "it shows another number now");
+            assert_eq!(page.state.lock().unwrap().hours, "60");
+        }
+    }
+}
+
+/// What a box for a number has been given, and what it shows then.
+#[test]
+fn a_number_is_told_by_what_is_shown() {
+    for (text, was, now, right) in [
+        ("200", "40", "200", true),
+        ("200", "40", "200.00", true),
+        ("200", "40", "1,200", false),
+        ("200", "40", "100", false),
+        ("200", "40", "40", false),
+        ("200", "40", "", false),
+        // It shows fewer digits.
+        ("3.14159", "", "3.14", true),
+        ("3.14159", "", "3.15", false),
+        ("2.5", "", "3", false),
+        ("0.1", "", "0.10000000149011612", true),
+        ("$1,200", "", "1200", true),
+        ("$1,200", "1200", "1200", true),
+        // Parts of a date, in words and not.
+        ("3", "1", "March", true),
+        ("March", "1", "3", true),
+        ("March", "3", "3", true),
+        ("pm", "1", "2", true),
+        // No number, and it has the one that it had.
+        ("two", "5", "5", false),
+        ("two", "5", "2", true),
+        ("", "5", "", true),
+        ("", "5", "5", false),
+    ] {
+        let why = not_the_number(text, was, now);
+        assert_eq!(why.is_none(), right, "{text:?}, {was:?}, {now:?}: {why:?}");
+    }
 }
 
 /// Some sliders take a number, and some say so and stay where they are. The
@@ -2414,6 +2516,37 @@ fn names_are_compared_strictly() {
         ("Rust", None),
     ] {
         assert_eq!(id(want), Ok(is), "{want}");
+    }
+    // Where the one that is asked for is not there, another one is not it.
+    for (have, want, is) in [
+        ("C", "C++", false),
+        ("C++", "C", false),
+        ("C#", "C", false),
+        ("A-", "A+", false),
+        ("A", "A*", false),
+        ("GMT+2", "GMT-2", false),
+        ("GMT\u{2212}2", "gmt-2", true),
+        ("> 50", "< 50", false),
+        ("$50", "€50", false),
+        ("-5", "5", false),
+        ("1\u{2013}5 people", "1-5 people", true),
+        ("Check-in", "check in", true),
+        ("-- Please select --", "Please select", true),
+        ("-- 1-5 people --", "1-5 people", true),
+        ("50 %", "50", true),
+        ("50", "50%", false),
+        ("Large*", "large", true),
+        ("Bachelor’s degree", "Bachelors degree", false),
+        ("United States (US)", "united states us", true),
+        ("Côte d’Ivoire", "Cote d'Ivoire", true),
+    ] {
+        let list = [RawSnapshot {
+            source: ElementSource::Ax,
+            app: AppContext::default(),
+            elements: vec![el(1, Role::List, "", None), el(2, Role::Row, have, Some(0))],
+        }];
+        let found = called_so(&come(&list, &[]), want).unwrap().is_some();
+        assert_eq!(found, is, "{want:?} for {have:?}");
     }
     let twice = StepError::Ambiguous {
         label: "Other".into(),

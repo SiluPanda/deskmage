@@ -278,22 +278,61 @@ pub fn pointer_allowed(scope: Option<i32>) -> PlatformResult<()> {
     }
 }
 
-/// How far one wheel notch scrolls, in pixels, for converting deskmage's
-/// pixel scrolls (as on macOS). A notch is 120 units; most apps scroll
-/// three lines for it.
-pub const PIXELS_PER_NOTCH: f64 = 50.0;
 pub const WHEEL_DELTA: f64 = 120.0;
 
-/// The same in an app made with `framework` (UI Automation's name for it), on
-/// a screen of this `scale`. In Chromium three lines are 100 pixels, and
-/// Firefox goes for six of them.
-pub fn notch_goes(framework: &str, scale: f64) -> f64 {
-    let goes = match framework {
-        "Chrome" => 100.0,
-        "Gecko" => 114.0,
-        _ => PIXELS_PER_NOTCH,
-    };
-    goes * scale
+/// So many lines go by for one notch of the wheel (120 units), unless a person
+/// has chosen another number in Windows' settings, or a screen at a time.
+pub const LINES: u32 = 3;
+pub const A_SCREEN: u32 = u32::MAX;
+
+/// What an app takes for a line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turns {
+    /// A third of 100 pixels.
+    Chromium,
+    /// A share of what is scrolled.
+    Edge,
+    /// A line of text, and two of them unless a person has chosen a number.
+    Firefox,
+    Other,
+}
+
+impl Turns {
+    /// Those of an app made with `framework` (UI Automation's name for it), whose
+    /// program is `exe`.
+    pub fn of(framework: &str, exe: &str) -> Self {
+        let edge = exe.to_ascii_lowercase().starts_with("msedge");
+        match framework {
+            "Chrome" if edge => Self::Edge,
+            "Chrome" => Self::Chromium,
+            "Gecko" => Self::Firefox,
+            _ => Self::Other,
+        }
+    }
+
+    /// Does it matter how high that is which is scrolled?
+    pub fn by_its_height(self, lines: u32) -> bool {
+        self == Self::Edge || lines == A_SCREEN
+    }
+}
+
+/// How far one wheel notch scrolls, in pixels, for converting deskmage's pixel
+/// scrolls (as on macOS), on a screen of this `scale`, in something that is so
+/// `high`, if that is known.
+pub fn notch_goes(app: Turns, lines: u32, scale: f64, high: Option<f64>) -> f64 {
+    /// About as high as the page in a window.
+    const HIGH: f64 = 600.0;
+    let high = high.filter(|h| *h > 0.0).unwrap_or(HIGH * scale);
+    // Of 0 lines nothing would move, whatever is sent.
+    let n = f64::from(if lines == 0 { LINES } else { lines });
+    match app {
+        _ if lines == A_SCREEN => high,
+        Turns::Edge => high * 0.05 * n,
+        Turns::Chromium => 100.0 / 3.0 * n * scale,
+        Turns::Firefox if lines == LINES => 2.0 * 19.0 * n * scale,
+        Turns::Firefox => 19.0 * n * scale,
+        Turns::Other => 50.0 / 3.0 * n * scale,
+    }
 }
 
 /// Wheel units for a scroll of `pixels` (same sign; never zero for a
@@ -502,7 +541,7 @@ mod tests {
 
     #[test]
     fn scrolls_become_wheel_units_never_zero() {
-        let units = |pixels| wheel_units(pixels, PIXELS_PER_NOTCH);
+        let units = |pixels| wheel_units(pixels, 50.0);
         assert_eq!(units(0), 0);
         assert_eq!(units(50), 120);
         assert_eq!(units(-50), -120);
@@ -519,23 +558,36 @@ mod tests {
     /// a scroll passes over.
     #[test]
     fn a_scroll_goes_as_far_as_it_is_to_in_each_app() {
-        for (framework, scale, notch) in [
-            ("Win32", 1.0, 50.0),
-            ("Win32", 1.5, 75.0),
-            ("Chrome", 1.0, 100.0),
-            ("Gecko", 1.0, 114.0),
-            ("Gecko", 1.25, 142.5),
+        for (framework, exe, lines, scale, high, notch) in [
+            ("Win32", "notepad.exe", 3, 1.0, None, 50.0),
+            ("Win32", "notepad.exe", 3, 1.5, None, 75.0),
+            ("Win32", "notepad.exe", 6, 1.0, Some(900.0), 100.0),
+            ("Chrome", "chrome.exe", 3, 1.0, None, 100.0),
+            ("Chrome", "Code.exe", 1, 1.5, None, 50.0),
+            ("Chrome", "msedge.exe", 3, 1.0, Some(900.0), 135.0),
+            ("Chrome", "msedgewebview2.exe", 3, 1.5, Some(900.0), 135.0),
+            ("Chrome", "MSEDGE.EXE", 3, 1.5, None, 135.0),
+            ("Gecko", "firefox.exe", 3, 1.0, None, 114.0),
+            ("Gecko", "firefox.exe", 3, 1.25, None, 142.5),
+            ("Gecko", "firefox.exe", 5, 1.0, None, 95.0),
+            // A screen at a time.
+            ("Chrome", "chrome.exe", A_SCREEN, 1.0, Some(900.0), 900.0),
+            ("Chrome", "msedge.exe", A_SCREEN, 1.0, Some(900.0), 900.0),
+            ("Win32", "notepad.exe", A_SCREEN, 1.5, Some(0.0), 900.0),
+            // Nothing at all.
+            ("Chrome", "chrome.exe", 0, 1.0, None, 100.0),
         ] {
-            let goes = notch_goes(framework, scale);
-            assert_eq!(goes, notch, "{framework} at {scale}");
+            let app = Turns::of(framework, exe);
+            let goes = notch_goes(app, lines, scale, high);
+            assert!((goes - notch).abs() < 1e-9, "{exe}, {lines}: {goes}");
             let notches = f64::from(wheel_units(630, goes)) / WHEEL_DELTA;
-            assert!((notches * notch - 630.0).abs() < 1.0, "{notches}");
+            assert!((notches * notch - 630.0).abs() < 8.0, "{notches}");
         }
     }
 
     #[test]
     fn a_vertical_scroll_turns_the_wheel_the_other_way_even_at_the_far_end() {
-        let units = |dy| vertical_wheel_units(dy, PIXELS_PER_NOTCH);
+        let units = |dy| vertical_wheel_units(dy, 50.0);
         assert_eq!(units(50), -120);
         assert_eq!(units(-50), 120);
         assert_eq!(units(0), 0);

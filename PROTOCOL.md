@@ -149,8 +149,15 @@ element may be anywhere, if all that has a name in that page is still the same o
 order as far as it is in sight. This is not so for a step that a person must approve, nor for the
 element that the last step of any batch used: what that did may show only now.
 
+A field, a box to tick or a list may be made anew, or move, when the steps of the batch before it
+fill in something else. Its ref then stays good if it is the only one of its role and name, before
+and now, in the same part of the page and under the same heading. Another object in its place must
+also be within 150 points of it, between the same two controls. This is not so once a step of the
+batch did more than fill something in, such as press a button or Return.
+
 An element that is out of sight by then is scrolled into view before the pointer goes to it. Where
-its app does not do that, the step fails with `out_of_sight`.
+its app does not do that, the step fails with `out_of_sight`. If it moves on just before the click,
+the step is judged anew, or fails with `shifted`.
 
 It never clicks remembered coordinates. Each `observe` starts a new generation, so
 while a batch runs (this session's or another's) `observe` is refused with `busy`: a

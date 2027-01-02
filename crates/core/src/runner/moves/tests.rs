@@ -1,3 +1,4 @@
+use std::sync::atomic::AtomicU64;
 use std::sync::{Mutex, OnceLock};
 
 use super::*;
@@ -5,13 +6,13 @@ use crate::action::MouseButton;
 use crate::events::AxNotification;
 use crate::gate::DenyAllGate;
 use crate::input::recording::{Posted, RecordingInput};
-use crate::platform::PlatformFuture;
+use crate::platform::{MouseEventKind, PlatformFuture};
 
 const fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
 
-/// What becomes of a page when a field of it is filled in.
+/// What becomes of a page when something in it is used.
 type Change = fn(&mut Vec<RawElement>);
 
 /// What a browser does to bring one of them into view, and maybe to the middle,
@@ -28,6 +29,8 @@ struct Page {
     /// It stands still for so long half way.
     halts: Mutex<Duration>,
     change: Option<Change>,
+    /// That comes of this one of it.
+    by: AtomicU64,
     /// A look has what begins above that.
     sight: Mutex<f64>,
     /// The browser says that something changed.
@@ -39,6 +42,10 @@ struct Page {
     asked: AtomicUsize,
     /// It does nothing with an element itself: that takes the pointer.
     by_pointer: AtomicBool,
+    /// Its app says of these that they are out of sight.
+    hidden: Mutex<Vec<u64>>,
+    /// It was asked so often what is at a place when this becomes of it.
+    later: Mutex<Option<(usize, Change)>>,
 }
 
 fn part(id: u64, role: Role, label: &str, y: f64) -> RawElement {
@@ -81,6 +88,7 @@ impl Page {
             scrolls,
             halts: Mutex::default(),
             change,
+            by: AtomicU64::new(4),
             sight: Mutex::new(600.0),
             tells,
             router: OnceLock::new(),
@@ -88,6 +96,8 @@ impl Page {
             brings: Mutex::default(),
             asked: AtomicUsize::default(),
             by_pointer: AtomicBool::default(),
+            hidden: Mutex::default(),
+            later: Mutex::default(),
         })
     }
 
@@ -170,7 +180,8 @@ impl PlatformAccessibility for Page {
             _ => {}
         }
         self.done.lock().unwrap().push(e.label.clone());
-        if let Some(change) = self.change.filter(|_| h.0 == 4) {
+        let by = self.by.load(Ordering::SeqCst);
+        if let Some(change) = self.change.filter(|_| h.0 == by) {
             change(&mut all);
             if self.tells {
                 self.has_changed();
@@ -190,6 +201,13 @@ impl PlatformAccessibility for Page {
         let all = self.now();
         let hit = all.iter().rev().find(|e| e.frame.contains(at));
         let hit = hit.map(|e| e.handle);
+        let mut later = self.later.lock().unwrap();
+        if let Some((n, change)) = *later {
+            *later = n.checked_sub(1).map(|n| (n, change));
+            if n == 0 {
+                change(&mut self.all.lock().unwrap());
+            }
+        }
         Box::pin(async move {
             match hit {
                 Some(h) => self.read_live(h).await.map(Some),
@@ -204,6 +222,10 @@ impl PlatformAccessibility for Page {
         let does = self.brings.lock().unwrap().unwrap();
         let done = does(&mut all, i, clear);
         Box::pin(async move { Ok(done) })
+    }
+    fn out_of_sight(&self, h: NativeHandle) -> PlatformFuture<'_, bool> {
+        let hidden = self.hidden.lock().unwrap().contains(&h.0);
+        Box::pin(async move { Ok(hidden) })
     }
     fn frontmost(&self) -> PlatformFuture<'_, AppContext> {
         Box::pin(async { Ok(self.app()) })
@@ -418,6 +440,58 @@ async fn a_field_that_a_page_moves_or_makes_anew_is_still_filled_in() {
     }
 }
 
+/// There may be another field of that name, and what was planned was not for it.
+#[tokio::test(start_paused = true)]
+async fn another_field_of_the_same_name_is_left_alone() {
+    // The page is scrolled: what was there is below it now, and what looks the
+    // same in its place is for another address.
+    let another_block: Change = |all| {
+        let its = all[3..8].iter().cloned().map(|mut e| {
+            e.identity += 40;
+            e.handle.0 += 40;
+            e
+        });
+        let its: Vec<RawElement> = its.collect();
+        for e in &mut all[3..] {
+            e.frame.y += 600.0;
+        }
+        all.splice(3..3, its);
+    };
+    // A button may lead on to another page, whatever that is made of.
+    let (name, next) = (("Name", 4), ("Next", 8));
+    let cases: [(Change, (&str, u64), Step, bool); 8] = [
+        (another_block, name, ("Email", set), false),
+        (another_block, name, ("Newsletter", press), false),
+        (no_hint, name, ("Email", set), true),
+        (anew, name, ("Email", set), true),
+        (no_hint, next, ("Email", set), false),
+        (anew, next, ("Email", set), false),
+        (anew, next, ("Newsletter", press), false),
+        (no_hint, ("Newsletter", 7), ("Email", set), true),
+    ];
+    for (i, (change, (by, id), step, goes)) in cases.into_iter().enumerate() {
+        for tells in [true, false] {
+            let page = Page::new((ms(0), ms(1), 0.0), Some(change), tells);
+            page.by.store(id, Ordering::SeqCst);
+            let first = (
+                by,
+                if by == "Name" { set } else { press } as fn(Target) -> Action,
+            );
+            let (status, _) = run(&page, &[first, step]).await;
+            let done = page.done.lock().unwrap().clone();
+            assert_eq!(status == BatchStatus::Completed, goes, "{i}: {status:?}");
+            assert_eq!(done.len(), 1 + usize::from(goes), "{i}: {done:?}");
+        }
+    }
+    // Nor after a Return, which may have sent the first answer.
+    let enter = |target: Target| Action::Type {
+        text: "Ann\n".into(),
+        clear_first: false,
+        target: Some(target),
+    };
+    assert!(!only_fills_in(&enter(Target::default()), None));
+}
+
 /// What becomes of the page while a model thinks, the step that it plans, and
 /// whether that is done.
 type Case = (Change, &'static str, fn(Target) -> Action, bool);
@@ -610,7 +684,7 @@ async fn pointed(
     screen: Rect,
     meanwhile: Change,
 ) -> (BatchStatus, Vec<Point>) {
-    use crate::platform::MouseEventKind::{Down, Move};
+    use MouseEventKind::{Down, Move};
     let input = Arc::new(RecordingInput {
         screens: vec![screen],
         ..RecordingInput::default()
@@ -759,6 +833,10 @@ async fn what_holds_something_cuts_it_off() {
             vec![Window, ScrollArea, menu(), ScrollArea, MenuItem],
             vec![3],
         ),
+        (vec![Window, Role::List, Row], vec![0, 1]),
+        (vec![Window, WebArea, Role::Table, Row], vec![1, 0, 2]),
+        // The list of a box hangs out with its entries.
+        (vec![Window, WebArea, ComboBox, Role::List, Row], vec![]),
     ] {
         let page = Page::new((ms(0), ms(1), 0.0), None, true);
         let each = around.iter().zip(0_u32..).map(|(role, i)| RawElement {
@@ -773,5 +851,134 @@ async fn what_holds_something_cuts_it_off() {
         let edges = e.edges(ElementSource::Ax, &live);
         let edges: Vec<_> = edges.iter().map(|(h, _)| h.0 - 1).collect();
         assert_eq!(edges, cuts, "{around:?}");
+    }
+}
+
+/// A part of a page that scrolls by itself is not told as such. What is scrolled
+/// out of it has a place on the page, where something else is: its app says that
+/// it is out of sight, or has a line for it at the edge.
+#[tokio::test(start_paused = true)]
+async fn what_was_scrolled_out_of_a_part_of_a_page_is_brought_back() {
+    let screen = Rect::new(0.0, 0.0, 800.0, 600.0);
+    let nothing: Change = |_| {};
+    let brings: Brings = |all, _, _| {
+        // It had been under the text below the list.
+        all.retain(|e| e.identity != 70);
+        let next = all.iter_mut().find(|e| e.identity == 8).unwrap();
+        next.frame = Rect::new(20.0, 300.0, 400.0, 20.0);
+        true
+    };
+    let does_not: Brings = |_, _, _| false;
+    for (line, over, brings, y, asked) in [
+        // It lies under something else there.
+        (false, true, brings, Some(310.0), 1),
+        (true, true, brings, Some(310.0), 1),
+        (false, true, does_not, None, 2),
+        (true, true, does_not, None, 2),
+        // Its app may be wrong: it is what is seen there.
+        (false, false, does_not, Some(190.0), 0),
+    ] {
+        let how: [(ExecMode, Step); 2] = [
+            (ExecMode::Drive, ("Next", click)),
+            (ExecMode::Auto, ("Next", press)),
+        ];
+        for step in how {
+            let page = Page::new((ms(0), ms(1), 0.0), None, true);
+            {
+                let mut all = page.all.lock().unwrap();
+                match line {
+                    true => all[7].frame.h = 1.0,
+                    false => page.hidden.lock().unwrap().push(8),
+                }
+                if over {
+                    all.push(part(70, Role::StaticText, "Terms and conditions", 180.0));
+                }
+            }
+            *page.brings.lock().unwrap() = Some(brings);
+            page.by_pointer.store(true, Ordering::SeqCst);
+            let back = page.clone();
+            let (status, places) = pointed(&page, step, screen, nothing).await;
+            let case = format!("{line}, {over}: {status:?}");
+            let place = y.map(|y| Point::new(220.0, y));
+            assert_eq!(places, Vec::from_iter(place), "{case}");
+            assert_eq!(back.asked.load(Ordering::SeqCst), asked, "{case}");
+        }
+    }
+}
+
+/// A page goes on moving after it was asked where a button is: that is asked
+/// again right before the click. Once the page rests it is clicked there.
+#[tokio::test(start_paused = true)]
+async fn a_click_goes_where_its_target_is_by_then() {
+    let screen = Rect::new(0.0, 0.0, 800.0, 600.0);
+    let nothing: Change = |_| {};
+    let a_hair: Change = |all| {
+        for e in &mut all[3..] {
+            e.frame.y += 3.0;
+        }
+    };
+    // That is how often it is asked what is at the place, and then it is clicked.
+    for n in 0..2 {
+        for (later, y) in [(an_ad as Change, 280.0), (a_hair, 190.0)] {
+            let page = Page::new((ms(0), ms(1), 0.0), None, false);
+            *page.later.lock().unwrap() = Some((n, later));
+            let step: (ExecMode, Step) = (ExecMode::Drive, ("Next", click));
+            let (status, places) = pointed(&page, step, screen, nothing).await;
+            assert_eq!(places, [Point::new(220.0, y)], "{n}: {status:?}");
+            assert!(page.later.lock().unwrap().is_none());
+        }
+    }
+}
+
+/// A page that is scrolled to what is dragged takes along what that goes to.
+#[tokio::test(start_paused = true)]
+async fn a_drag_goes_where_its_end_is_once_the_page_was_scrolled() {
+    let brings: Brings = |all, i, _| {
+        scrolled_to(all, i, 300.0);
+        true
+    };
+    let renames: Brings = |all, i, _| {
+        scrolled_to(all, i, 300.0);
+        let to = all.iter_mut().find(|e| e.identity == 7).unwrap();
+        to.label = "Trash".into();
+        true
+    };
+    for (brings, goes) in [(brings, true), (renames, false)] {
+        let page = Page::new((ms(0), ms(1), 0.0), None, false);
+        down_to(&mut page.all.lock().unwrap(), 700.0);
+        *page.sight.lock().unwrap() = 1_000.0;
+        *page.brings.lock().unwrap() = Some(brings);
+        let input = Arc::new(RecordingInput {
+            screens: vec![Rect::new(0.0, 0.0, 800.0, 600.0)],
+            ..RecordingInput::default()
+        });
+        let e = engine_with(&page, input.clone());
+        let screen = e.observe().await.unwrap();
+        let token = |name: &str| {
+            let it = screen.elements.iter().find(|e| e.label == name);
+            Target::token(it.unwrap().token)
+        };
+        let drag = Action::Drag {
+            from: token("Next"),
+            to: token("Newsletter"),
+            modifiers: Vec::new(),
+            duration_ms: 50,
+        };
+        let batch = Batch {
+            id: None,
+            mode: ExecMode::Drive,
+            actions: vec![drag],
+        };
+        let status = e.run_batch(batch, None, None).await.status;
+        assert_eq!(status == BatchStatus::Completed, goes, "{status:?}");
+        let places = input.posted().into_iter().filter_map(|p| match p {
+            Posted::Mouse(m) => match m.kind {
+                MouseEventKind::Down(_) | MouseEventKind::Up(_) => Some(m.at.y),
+                _ => None,
+            },
+            _ => None,
+        });
+        let went = if goes { vec![310.0, 280.0] } else { vec![] };
+        assert_eq!(places.collect::<Vec<f64>>(), went);
     }
 }

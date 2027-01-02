@@ -468,6 +468,13 @@ pub trait PlatformAccessibility: Send + Sync {
         Box::pin(async { Ok(false) })
     }
 
+    /// Does its app say that the element is out of sight, as it is once what it
+    /// is in was scrolled? Not all that scrolls is told as such. `false`, also
+    /// if it says nothing of it.
+    fn out_of_sight(&self, _handle: NativeHandle) -> PlatformFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
+
     /// What gets a click at `at` instead of the element, if its app knows all
     /// that it draws, and what lies over what: a page does, down to an empty
     /// box that no accessibility tells of. `None`: nothing, as far as is

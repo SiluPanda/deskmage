@@ -812,7 +812,7 @@ pub struct Engine {
     /// What may have opened the menu on the screen, of any batch.
     opener: Mutex<Option<Opener>>,
     /// What the last step that did something was for, of any batch.
-    used: Mutex<Option<(ElementSource, u64)>>,
+    used: Mutex<Used>,
     /// Nothing was done since the last observation.
     looked: AtomicBool,
     /// Text was put in a field since the last observation.
@@ -1057,6 +1057,10 @@ impl KeysGoTo {
 }
 
 /// Per-batch state.
+/// What a step was for: what its plan means, what its page has for that by now
+/// and what gets a click on it, such as the link in a row.
+type Used = Vec<(ElementSource, u64)>;
+
 struct Run {
     id: String,
     /// How the current step runs.
@@ -1136,7 +1140,10 @@ struct Run {
     /// What the current step can do with an element of a role.
     fits: fn(&Role) -> Fit,
     /// What the last input went to, where that is known.
-    used: Option<(ElementSource, u64)>,
+    used: Used,
+    /// A step before this one did more than fill something in
+    /// ([`moves::only_fills_in`]).
+    led_on: bool,
     /// The field that the last step filled in, and what it has now.
     wrote: Option<(ElementToken, String)>,
     /// The screen is not what it was when the current step was planned, but
@@ -1368,9 +1375,10 @@ fn not_the_number(text: &str, was: &str, now: &str) -> Option<&'static str> {
     let is = match (digits(text), digits(now)) {
         _ if text.trim().is_empty() => number(now).is_none(),
         // It may have a word for a number, as for a month, and a number for a
-        // word, as for the half of the day.
+        // word, as for the half of the day. Any other word is nothing to it, and
+        // what it shows then is what was there.
         (true, false) => !now.trim().is_empty(),
-        (false, true) => true,
+        (false, true) => controls::is_a_part_in_words(text) || number(now) != number(was),
         _ => controls::is_the_number(text, now),
     };
     let why = match number(now) {
@@ -1491,7 +1499,7 @@ impl Run {
     /// than `el`? Then the plan knew that the screen would change. The same
     /// `key` of a calculator may come twice.
     fn goes_on_with(&self, el: &Element, key: bool) -> bool {
-        self.inputs > 0 && (key || self.used != Some((el.source, el.identity)))
+        self.inputs > 0 && (key || !self.used.contains(&(el.source, el.identity)))
     }
 
     fn emit(&self, e: BatchEvent) {
@@ -4081,6 +4089,15 @@ impl Engine {
         b.wheel_goes(handle).await.ok().flatten()
     }
 
+    /// What the pointer is over, if an app says so: that gets a turn of the wheel
+    /// which is for nothing else.
+    async fn under_the_pointer(&self) -> Option<Resolved> {
+        let point = self.input.backend().cursor_position().ok()?;
+        let live = self.primary.hit_test(point).await.ok()??;
+        let there = controls::found(self.primary_source, live);
+        Some(Resolved { point, ..there })
+    }
+
     /// Is `t` sure to show at once what a key does to it?
     async fn draws_at_once(&self, t: &Resolved) -> bool {
         match (t.backend_handle(), self.backend(t.source)) {
@@ -5707,12 +5724,34 @@ impl Engine {
             if let Some((t, cover)) = first {
                 self.point_at(run, index, t, cover).await?;
             }
+            for t in places {
+                if self.has_left(t).await {
+                    run.again = true;
+                    let e = format!("{} is moving", t.live.as_ref().map_or("it".into(), called));
+                    return Err(refused(index, StepError::Shifted(e)));
+                }
+            }
             // Else a person took the mouse just now. Once it is given back,
             // all may be different.
             if self.has_the_mouse(judged) {
                 return Ok(());
             }
         }
+    }
+
+    /// Is `t` no longer where the pointer goes for it? A page may go on moving
+    /// after it was asked where that is, and what comes there then may take no
+    /// click, so that nothing tells that it got one.
+    async fn has_left(&self, t: &Resolved) -> bool {
+        let (Some(live), Some(app)) = (&t.live, self.backend(t.source)) else {
+            return false;
+        };
+        // That is a place beside it, which was chosen for it.
+        if t.place().is_none() || !live.frame.contains(t.point) {
+            return false;
+        }
+        let now = app.read_live(live.handle).await;
+        now.is_ok_and(|l| !l.frame.is_empty() && !l.frame.contains(t.point))
     }
 
     /// Bring the pointer to `t`, which something covers that cannot be
@@ -6051,7 +6090,11 @@ impl Engine {
                     Ok(None)
                 }
                 Action::Scroll { dx, dy, .. } => {
-                    let marks = match target {
+                    let under = match target {
+                        Some(_) => None,
+                        None => self.under_the_pointer().await,
+                    };
+                    let marks = match target.or(under.as_ref()) {
                         Some(t) => self.landmarks(run, t).await,
                         None => Vec::new(),
                     };
@@ -6086,7 +6129,10 @@ impl Engine {
                         }
                         None => {
                             let at = self.input.backend().cursor_position()?;
-                            self.input.scroll(at, *dx, *dy, None)?;
+                            if let Some(t) = &under {
+                                click = self.wheel_goes(t).await;
+                            }
+                            self.input.scroll(at, *dx, *dy, click)?;
                         }
                     }
                     let far = moves::goes(*dx, *dy, click);
@@ -6485,18 +6531,26 @@ impl Engine {
             false => Beyond::Text,
         };
         let target = match action.target() {
-            Some(t) => match self.resolve_until_stopped(run, t, beyond).await {
-                Some(Ok(r)) => Some(r),
-                Some(Err(e)) => match self.still_there(run, action, t, &e).await {
-                    Some(r) => Some(r),
-                    None => return stop_with(run, err_end(e), None, String::new()),
-                },
-                None => {
-                    let cause = self.abort_cause(run);
-                    let end = StepEnd::Stop(BatchStatus::Aborted { cause });
-                    return stop_with(run, end, None, String::new());
+            Some(t) => {
+                let stop = run.cancel.clone();
+                let found = match self.resolve_until_stopped(run, t, beyond).await {
+                    Some(Err(e)) => tokio::select! {
+                        biased;
+                        () = stop.cancelled() => None,
+                        there = self.still_there(run, action, t, &e) => Some(there.ok_or(e)),
+                    },
+                    found => found,
+                };
+                match found {
+                    Some(Ok(r)) => Some(r),
+                    Some(Err(e)) => return stop_with(run, err_end(e), None, String::new()),
+                    None => {
+                        let cause = self.abort_cause(run);
+                        let end = StepEnd::Stop(BatchStatus::Aborted { cause });
+                        return stop_with(run, end, None, String::new());
+                    }
                 }
-            },
+            }
             None => None,
         };
         let number = target.as_ref().and_then(|t| controls::numbered(action, t));
@@ -6564,15 +6618,25 @@ impl Engine {
             }
             t => t,
         };
+        let mut scrolled = false;
         let target = match target {
             Some(t) if t.source != ElementSource::Cdp && goes_to_it(action, run.mode, &t) => {
+                let place = |t: &Resolved| t.live.as_ref().map(|l| l.frame);
+                let was = place(&t);
                 match self.in_sight(run, index, action, t).await {
-                    Ok(t) => Some(t),
+                    Ok(t) => {
+                        scrolled = place(&t) != was;
+                        Some(t)
+                    }
                     Err(end) => return stop_with(run, end, None, String::new()),
                 }
             }
             t => t,
         };
+        let planned = action.target().and_then(|t| self.was(t.element?));
+        let mut used = Used::from_iter(planned.map(|(_, e, _)| (e.source, e.identity)));
+        let its = |t: &Resolved| Some((t.source, t.live.as_ref()?.identity));
+        used.extend(target.as_ref().and_then(its));
         // From here on, a click is what it lands on.
         let mut target = match target {
             Some(t)
@@ -6609,7 +6673,11 @@ impl Engine {
         }
         let drop_target = match action {
             Action::Drag { to, .. } => {
-                match self.resolve_until_stopped(run, to, Beyond::Text).await {
+                let found = match self.resolve_until_stopped(run, to, Beyond::Text).await {
+                    Some(Err(e)) if scrolled => Some(self.moved_along(to, &e).await.ok_or(e)),
+                    found => found,
+                };
+                match found {
                     Some(Ok(r)) if r.place().is_none() => {
                         return stop_with(run, err_end(r.nowhere()), None, String::new());
                     }
@@ -7005,10 +7073,14 @@ impl Engine {
                     run.since = seq_before;
                     self.last_input.store(seq_before, Ordering::SeqCst);
                     run.inputs += 1;
-                    run.used = target
-                        .as_ref()
-                        .and_then(|t| Some((t.source, t.live.as_ref()?.identity)));
-                    *self.used.lock().unwrap_or_else(|e| e.into_inner()) = run.used;
+                    used.extend(target.as_ref().and_then(its));
+                    self.used
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone_from(&used);
+                    run.used = used;
+                    let live = target.as_ref().and_then(|t| t.live.as_ref());
+                    run.led_on |= !moves::only_fills_in(action, live);
                     run.wrote = all_it_wrote(action);
                     run.settled_since = None;
                     let before = run.moving.take();
@@ -7278,7 +7350,8 @@ impl Engine {
             stirred: false,
             keys: false,
             fits: |_| Fit::Yes,
-            used: None,
+            used: Used::new(),
+            led_on: false,
             wrote: None,
             amid: None,
             looked: None,
@@ -10531,7 +10604,13 @@ mod page_backend_tests {
     /// passes over nobody sees.
     #[tokio::test(start_paused = true)]
     async fn the_wheel_turns_as_far_as_this_app_needs() {
-        for goes in [None, Some(120.0)] {
+        // Or for whatever the pointer is over.
+        let (files, over) = (|| Some(Target::label("Files")), || None);
+        let of: [fn() -> Option<Target>; 2] = [files, over];
+        for (goes, of) in [None, Some(120.0)]
+            .into_iter()
+            .flat_map(|g| of.map(|of| (g, of)))
+        {
             for mode in [ExecMode::Auto, ExecMode::Drive] {
                 let (desk, input) = two_windows();
                 *desk.click.lock().unwrap() = goes;
@@ -10540,7 +10619,7 @@ mod page_backend_tests {
                 let e = engine_of(&desk, &input, Arc::new(DenyAllGate));
                 e.observe().await.unwrap();
                 let scroll = Action::Scroll {
-                    target: Some(Target::label("Files")),
+                    target: of(),
                     dx: 0,
                     dy: 100,
                 };

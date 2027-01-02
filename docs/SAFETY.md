@@ -77,16 +77,25 @@ breaks.
 **Acting on the right thing**
 
 - **Targets must still be what the agent saw.** An element token from an old snapshot,
-  or an element that moved or changed, is rejected. There are three exceptions. Text that
-  deskmage filled in itself may push things aside: what moved then still counts if
-  everything with a name is the same, and in the same order. And a step may change another
-  part of the screen than the next step of the same plan is about, like a press on a day in
-  a calendar before one on "Add Event". The next step then goes on if its element and all
-  beside it are what they were, and no window or menu came up. The same goes for a screen
-  that changes by itself while a model thinks, and a web page that goes on loading then may
-  push things aside as well: what moved still counts if everything with a name in that page
-  is the same. A Red step never goes on: you are asked about it only on the screen it was
-  planned on.
+  or an element that moved or changed, is rejected. There are four exceptions:
+  - Text that deskmage filled in itself may push things aside. What moved then still counts
+    if everything with a name is the same, and in the same order.
+  - A step may change another part of the screen than the next step of the same plan is
+    about, like a press on a day in a calendar before one on "Add Event". The next step then
+    goes on if its element and all beside it are what they were, and no window or menu came
+    up. The same goes for a screen that changes by itself while a model thinks. A web page
+    that goes on loading then may push things aside as well: what moved still counts if
+    everything with a name in that page is the same.
+  - Many pages make the rest of a form anew once a field in it is filled in. The next field
+    of the same plan then still counts if it is the only one of its name, before and now, in
+    the same part of the page and under the same heading. If it is not the very same object,
+    it must also be close to where it was, and between the same two controls. This is for
+    what takes an answer, as a field, a box to tick or a list. It is not for buttons, and
+    not once a step of the plan did more than fill something in.
+  - To scroll, it is enough that the part of the window is still there.
+
+  A Red step never goes on: you are asked about it only on the screen it was planned on. If
+  what it is about is out of sight, that is scrolled into view before you are asked.
 - **Text goes to the field it was judged for.** If the focus moves just before the keys,
   the step is judged again. Words are never typed into a button, where a space would press
   it. The first keys of a plan go to the field and the app that had the keyboard when the

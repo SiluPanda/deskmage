@@ -34,7 +34,7 @@ fn not_taken(why: &str) -> StepError {
 }
 
 /// A stand-in for what the engine found by itself.
-fn found(source: ElementSource, live: LiveElement) -> Resolved {
+pub(super) fn found(source: ElementSource, live: LiveElement) -> Resolved {
     Resolved {
         source,
         point: live.frame.center(),
@@ -181,11 +181,25 @@ pub(super) fn number_shown(l: &LiveElement) -> Option<&str> {
     l.value.as_deref().or(l.input_type.as_ref().map(|_| ""))
 }
 
-/// Does such a box show `value` as `shown`? It may have a unit next to it.
+/// Does such a box show `value` as `shown`? It may have a unit next to it, and
+/// fewer digits after the point.
 pub(super) fn is_the_number(value: &str, shown: &str) -> bool {
     let number = |s: &str| s.trim().parse::<f64>().ok();
-    let has = number(shown).or_else(|| number(&only_number(shown)?));
-    shows_as(value, shown) || number(value).is_some_and(|n| Some(n) == has)
+    let plain = |s: &str| number(s).map(|_| s.trim().to_string());
+    let is = || {
+        let (n, has) = (number(value)?, plain(shown).or_else(|| only_number(shown))?);
+        let off = (tidy(number(&has)?) - tidy(n)).abs();
+        let digits = has.split_once('.').map_or(0, |(_, after)| after.len());
+        let half = 0.5 / 10_f64.powi(digits.min(6) as i32);
+        Some(off < 1e-9 || digits > 0 && off <= half * 1.001)
+    };
+    shows_as(value, shown) || is() == Some(true)
+}
+
+/// Is `text` a word that a part of a date or of a time has a number for?
+pub(super) fn is_a_part_in_words(text: &str) -> bool {
+    let is = |part| typed_alone(part, text, true).is_some();
+    is(Part::Month) || is(Part::Half)
 }
 
 // ---------------------------------------------------------------- sliders
@@ -383,13 +397,48 @@ impl Opened {
     }
 }
 
+/// Does `have` have the signs that `want` has? "C++" is not "C", nor is "GMT+2"
+/// "GMT-2". It may have a unit or a mark that nobody asked for, as in "50 %" and
+/// "Large*". A dash is no sign between two letters, nor around a name.
+fn same_signs(have: &str, want: &str) -> bool {
+    let signs = |name: &str| {
+        let dash = |c: char| matches!(c, '-' | '\u{2010}'..='\u{2015}' | '\u{2212}');
+        let name: Vec<char> = name.chars().filter(|c| !c.is_whitespace()).collect();
+        let name = match (name.first(), name.last()) {
+            (Some(a), Some(b)) if name.len() > 1 && dash(*a) && dash(*b) => {
+                let inside = |c: &&[char]| c.iter().all(|c| !dash(*c));
+                let parts = name.split(|c| dash(*c)).filter(|p| !p.is_empty());
+                parts.filter(inside).collect::<Vec<_>>().join(&'-')
+            }
+            _ => name,
+        };
+        let letter = |i: usize| name.get(i).is_some_and(|c| c.is_alphabetic());
+        let (mut kept, mut marks) = (String::new(), String::new());
+        for (i, c) in name.iter().enumerate() {
+            match c {
+                c if dash(*c) => {
+                    if !(i > 0 && letter(i - 1) && letter(i + 1)) {
+                        kept.push('-');
+                    }
+                }
+                '+' | '#' | '<' | '>' | '=' | '≤' | '≥' => kept.push(*c),
+                '%' | '*' | '°' | '$' | '€' | '£' | '¥' => marks.push(*c),
+                _ => {}
+            }
+        }
+        (kept, marks)
+    };
+    let (has, wants) = (signs(have), signs(want));
+    has.0 == wants.0 && wants.1.chars().all(|c| has.1.contains(c))
+}
+
 /// The entry that is called `want`: exactly so, or else but for capitals and
-/// spaces, or for all that is no letter.
+/// spaces, or for all that is no letter and no sign ([`same_signs`]).
 fn called_so<'a>(entries: &[Entry<'a>], want: &str) -> Result<Option<Entry<'a>>, StepError> {
     let ways: [fn(&str, &str) -> bool; 3] = [
         |have, want| have.trim() == want.trim(),
         same_name,
-        |have, want| label_key(have) == label_key(want),
+        |have, want| label_key(have) == label_key(want) && same_signs(have, want),
     ];
     let by = |is: fn(&str, &str) -> bool| -> Vec<Entry<'a>> {
         let its = entries.iter().filter(|x| is(&x.e.label, want));
@@ -1044,26 +1093,26 @@ impl Engine {
         let Some(l) = t.live.as_ref() else {
             return Ok(());
         };
-        let counts = l.takes_a_number();
-        let was = match counts {
-            true => number_shown(l),
-            false => l.value.as_deref(),
-        };
-        let Some(was) = was else {
+        if l.takes_a_number() {
+            // It may take another one for this: the most that it goes up to, say.
+            let Some(was) = number_shown(l) else {
+                return Ok(());
+            };
+            let wrong = |l: &LiveElement| not_the_number(value, was, number_shown(l)?);
+            let is = |l: &LiveElement| wrong(l).is_none();
+            let now = self.read_until(run, t, SHOWS_WITHIN, is).await;
+            let why = now.as_ref().and_then(wrong);
+            return why.map_or(Ok(()), |why| Err(not_taken(why)));
+        }
+        let Some(was) = l.value.as_deref() else {
             return Ok(());
         };
         // One that is empty may never tell what is in it, and one that shows it
         // in its own way shows no other text now.
-        let tells = match counts {
-            true => !is_the_number(value, was),
-            false => {
-                let short = !was.trim().is_empty() && was.len() <= SHORT;
-                l.role.is_text_input() && short && !shows_as(value, was)
-            }
-        };
+        let short = !was.trim().is_empty() && was.len() <= SHORT;
+        let tells = l.role.is_text_input() && short && !shows_as(value, was);
         let edits = l.role == Role::TextArea && l.app.url.is_some() && !told(l).is_empty();
-        // A box for a number tells that it is empty.
-        let edits = (edits || counts) && !value.trim().is_empty();
+        let edits = edits && !value.trim().is_empty();
         if !tells && !edits {
             return Ok(());
         }
@@ -1072,10 +1121,7 @@ impl Engine {
         let is = |l: &LiveElement| !old(l) && !gone(l);
         let now = self.read_until(run, t, SHOWS_WITHIN, is).await;
         match now {
-            Some(l) if gone(&l) => Err(not_taken(match counts {
-                true => shows_none(value),
-                false => NOT_SHOWN,
-            })),
+            Some(l) if gone(&l) => Err(not_taken(NOT_SHOWN)),
             Some(l) if old(&l) => Err(not_taken(OLD_VALUE)),
             _ => Ok(()),
         }
@@ -1462,11 +1508,16 @@ impl Engine {
         // One may show another name for what is chosen, or not tell.
         let was = t.live.as_ref();
         let stays = |l: &LiveElement| was.is_some_and(|w| w.value == l.value && w.label == l.label);
-        if shown.is_some_and(|l| l.value.is_some() && !is(&l) && stays(&l)) {
-            let e = "this entry was pressed, and the list stays as it was";
-            return Err(fail(not_taken(e)));
-        }
-        Ok(())
+        let another = |l: &LiveElement| {
+            let others = all.iter().filter(|x| !same_name(&x.e.label, name));
+            others.into_iter().any(|x| shows(l, &x.e.label))
+        };
+        let why = match shown.filter(|l| l.value.is_some() && !is(l)) {
+            Some(l) if stays(&l) => "this entry was pressed, and the list stays as it was",
+            Some(l) if another(&l) => "this entry was pressed, and the list shows another one",
+            _ => return Ok(()),
+        };
+        Err(fail(not_taken(why)))
     }
 
     /// Open the list `t`: what was on the screen before, and what is now.
@@ -1606,6 +1657,11 @@ impl Engine {
         let source = x.of.source;
         let backend = self.backend(source).ok_or(StepError::NoBackend(source))?;
         let live = backend.read_live(x.e.handle).await?;
+        // A list may use its rows again, for other entries.
+        if live.identity != x.e.identity || label_key(&live.label) != label_key(&x.e.label) {
+            let e = format!("entry {:?} became {:?}", x.e.label, live.label);
+            return Err(StepError::Shifted(e));
+        }
         if !live.enabled {
             return Err(StepError::Disabled);
         }

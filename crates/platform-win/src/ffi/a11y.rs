@@ -621,6 +621,9 @@ struct Uia {
     page: uia::PageToCome,
     /// The pages of each app made with Chromium, by its process.
     shown: Shown<i32, NativeHandle>,
+    /// An app may have them from another process, as those with a WebView2 do:
+    /// that of each such app, by the process of its pages.
+    shown_in: HashMap<i32, i32>,
     generation: u64,
     jobs: mpsc::Sender<Job>,
     subs: Vec<Subscription>,
@@ -683,6 +686,7 @@ impl Uia {
             unnamed: uia::Handles::default(),
             page: uia::PageToCome::default(),
             shown: Shown::default(),
+            shown_in: HashMap::new(),
             generation: 0,
             jobs,
             subs: Vec::new(),
@@ -808,9 +812,11 @@ impl Uia {
         }
     }
 
-    /// Has the pages that the app `pid` was last seen to show look where
-    /// everything in them is, unless they did that within `fresh`.
+    /// Has the pages that the app `pid` was last seen to show, or that this process
+    /// shows in an app, look where everything in them is, unless they did that
+    /// within `fresh`.
     fn ask_pages(&mut self, pid: i32, fresh: Duration) {
+        let pid = self.shown_in.get(&pid).copied().unwrap_or(pid);
         if let Some(pages) = self.shown.to_ask(&pid, fresh) {
             self.ask(&pages);
         }
@@ -955,6 +961,12 @@ impl Uia {
                 pages.push((looked, el.clone()));
                 if !n.in_firefox {
                     asked.insert(elements.len());
+                    if let Some(its) = ids(&el).1.filter(|its| *its != pid) {
+                        if self.shown_in.len() > 256 {
+                            self.shown_in.clear();
+                        }
+                        self.shown_in.insert(its, pid);
+                    }
                 }
             }
             let idx = elements.len() as u32;
@@ -1386,6 +1398,24 @@ impl Uia {
         Err(PlatformError::unsupported(
             "scroll: nothing around the element scrolls that way, so the wheel is used",
         ))
+    }
+
+    /// How high that is, around `el`, which scrolls up and down, if something
+    /// says so.
+    fn scrolls_in(&self, el: &IUIAutomationElement) -> Option<f64> {
+        let mut at = el.clone();
+        for _ in 0..MAX_DEPTH {
+            let p = pattern_of::<IUIAutomationScrollPattern>(&at, pattern::SCROLL);
+            // SAFETY: getters on a live pattern and its element, and a walker
+            // call on that.
+            unsafe {
+                if p.is_some_and(|p| p.CurrentVerticallyScrollable().is_ok_and(|b| b.as_bool())) {
+                    return at.CurrentBoundingRectangle().ok().map(|r| rect_of(r).h);
+                }
+                at = self.walker.GetParentElement(&at).ok()?;
+            }
+        }
+        None
     }
 
     fn raise(&self, el: &IUIAutomationElement) -> PlatformResult<()> {
@@ -2164,13 +2194,29 @@ impl PlatformAccessibility for WinAccessibility {
         })
     }
 
-    fn wheel_goes(&self, handle: NativeHandle) -> PlatformFuture<'_, Option<f64>> {
+    fn out_of_sight(&self, handle: NativeHandle) -> PlatformFuture<'_, bool> {
         self.worker.call(move |u| {
             let el = u.element(handle)?;
             // SAFETY: a getter on a live element.
-            let place = in_time(unsafe { el.CurrentBoundingRectangle() })?;
-            let scale = place.map_or(1.0, |r| system::scale_at(rect_of(r).center()));
-            Ok(Some(keys::notch_goes(&toolkit(&el).1, scale)))
+            let now = in_time(unsafe { el.CurrentIsOffscreen() })?;
+            Ok(now.is_some_and(|b| b.as_bool()))
+        })
+    }
+
+    fn wheel_goes(&self, handle: NativeHandle) -> PlatformFuture<'_, Option<f64>> {
+        self.worker.call(move |u| {
+            let el = u.element(handle)?;
+            // SAFETY: getters on a live element.
+            let (place, pid) = unsafe { (el.CurrentBoundingRectangle(), el.CurrentProcessId()) };
+            let scale = in_time(place)?.map_or(1.0, |r| system::scale_at(rect_of(r).center()));
+            let exe = in_time(pid)?.and_then(system::process_exe);
+            let app = keys::Turns::of(&toolkit(&el).1, exe.as_deref().unwrap_or_default());
+            let lines = system::wheel_lines();
+            let high = match app.by_its_height(lines) {
+                true => u.scrolls_in(&el),
+                false => None,
+            };
+            Ok(Some(keys::notch_goes(app, lines, scale, high)))
         })
     }
 

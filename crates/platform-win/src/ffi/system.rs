@@ -34,7 +34,8 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    SW_RESTORE, SetForegroundWindow, ShowWindowAsync,
+    SPI_GETWHEELSCROLLLINES, SW_RESTORE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow,
+    ShowWindowAsync, SystemParametersInfoW,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
@@ -74,6 +75,22 @@ pub fn scale_at(at: Point) -> f64 {
         GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut x, &mut y).is_ok()
     };
     crate::screen::dpi_scale(if ok { x } else { 96 })
+}
+
+/// How many lines the wheel turns for each notch, as a person has chosen in
+/// Windows' settings ([`crate::keys::A_SCREEN`]: a whole screen).
+pub fn wheel_lines() -> u32 {
+    let mut lines = crate::keys::LINES;
+    // SAFETY: this query writes one UINT, into `lines`, during the call.
+    let asked = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWHEELSCROLLLINES,
+            0,
+            Some((&raw mut lines).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    asked.map_or(crate::keys::LINES, |()| lines)
 }
 
 /// Today's date where the user is, written out.

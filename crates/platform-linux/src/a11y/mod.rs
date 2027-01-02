@@ -4501,6 +4501,20 @@ impl PlatformAccessibility for LinuxAccessibility {
         })
     }
 
+    fn out_of_sight(&self, handle: NativeHandle) -> PlatformFuture<'_, bool> {
+        Box::pin(async move {
+            let obj = self.object(handle)?;
+            let inner = self.inner.clone();
+            self.bus
+                .run(async move {
+                    let conn = inner.conn().await?;
+                    let now = states(&conn, &obj).await.map(|s| !s.on_screen());
+                    inner.told(&obj.bus, now)
+                })
+                .await
+        })
+    }
+
     fn wheel_goes(&self, handle: NativeHandle) -> PlatformFuture<'_, Option<f64>> {
         Box::pin(async move {
             let obj = self.object(handle)?;

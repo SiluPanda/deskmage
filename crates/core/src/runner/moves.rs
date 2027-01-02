@@ -93,7 +93,7 @@ fn some_within(
     let mut high = 0.0_f64;
     let all = all.inspect(|(_, frame)| high = high.max(frame.h));
     let mut its: Vec<(NativeHandle, Rect)> = all
-        .filter(|(_, f)| f.w > 0.0 && f.h > 0.0 && f.h * 2.0 < area.h && area.contains(f.center()))
+        .filter(|(_, f)| !is_a_line(f) && f.h * 2.0 < area.h && area.contains(f.center()))
         .collect();
     its.sort_by(|(_, a), (_, b)| a.center().y.total_cmp(&b.center().y));
     let last = its.len().saturating_sub(1);
@@ -114,13 +114,10 @@ fn the(l: &LiveElement) -> String {
     }
 }
 
-/// Is the middle of `f`, `at`, in view in `edge`? Chromium on a Mac has what is
-/// not as a line at the end of its page.
-fn shows(edge: &Rect, f: &Rect, at: Point) -> bool {
-    let ends = |from: f64, to: f64, there: f64| (there - from).min(to - there) < LINE;
-    let line = f.h < LINE && ends(edge.y, edge.max_y(), at.y)
-        || f.w < LINE && ends(edge.x, edge.max_x(), at.x);
-    edge.contains(at) && !line
+/// Chromium on a Mac has a line, at the edge of what scrolls, for each thing that
+/// is out of sight there. It stays when the rest moves.
+fn is_a_line(f: &Rect) -> bool {
+    f.w < LINE || f.h < LINE
 }
 
 /// Is it there to hold what somebody fills in or chooses?
@@ -143,6 +140,17 @@ fn fills_in_or_presses(action: &Action) -> bool {
     }
 }
 
+/// Does the step, done `on` this, only fill something in? It does not lead on to
+/// another part of the app then, which may ask for something of the same name.
+pub(super) fn only_fills_in(action: &Action, on: Option<&LiveElement>) -> bool {
+    match action {
+        Action::SetValue { .. } | Action::Focus { .. } => true,
+        Action::Type { text, .. } => !text.contains(['\n', '\r']),
+        Action::Key { combo, .. } => combo.key == Key::Named(NamedKey::Tab),
+        a => fills_in_or_presses(a) && on.is_some_and(|l| holds_an_answer(&l.role)),
+    }
+}
+
 /// So is what `t` says of the element `l` right?
 fn is_what_it_says(t: &Target, l: &LiveElement) -> bool {
     let (is, want) = (label_key(&l.label), t.label.as_deref().map(label_key));
@@ -156,10 +164,9 @@ impl Engine {
     /// What the ref in `t` stands for, although it is void or the element is
     /// not where it was (`e`). A scroll is for whatever part of the window it
     /// was, wherever that is now. And what a step fills in may be somewhere else,
-    /// or another object, once an earlier step of the plan has filled in something
-    /// else: it is the only one of its role and name, as it was before, and
-    /// nothing came up over the page. For a button all this is not enough: it
-    /// may do something else by now. The first step of a plan is another matter
+    /// or another object, once earlier steps of the plan have filled in something
+    /// else ([`Self::moved_or_anew`]). For a button that is not enough: it may do
+    /// something else by now. The first step of a plan is another matter
     /// ([`Self::as_it_was`]).
     pub(super) async fn still_there(
         &self,
@@ -174,7 +181,7 @@ impl Engine {
             .filter(|_| void || matches!(e, StepError::Shifted(_)))?;
         let (source, live) = match action {
             Action::Scroll { .. } => self.same_object(token).await?,
-            a if fills_in_or_presses(a) => match self.only_one_called(run, token).await {
+            a if fills_in_or_presses(a) => match self.moved_or_anew(run, token).await {
                 Some(one) => one,
                 None => self.as_it_was(run, token).await?,
             },
@@ -184,18 +191,24 @@ impl Engine {
             return None;
         }
         run.amid = Some(e.clone());
-        Some(Resolved {
-            source,
-            point: live.frame.center(),
-            live: Some(live),
-            recognized: None,
-            described: None,
-            blind: false,
-        })
+        Some(controls::found(source, live))
+    }
+
+    /// Where a drag goes `to`, after its page was scrolled to what is dragged: the
+    /// same object is not where it was (`e`) then.
+    pub(super) async fn moved_along(&self, to: &Target, e: &StepError) -> Option<Resolved> {
+        let token = to.element.filter(|_| matches!(e, StepError::Shifted(_)))?;
+        let (_, el, _) = self.was(token)?;
+        let (source, live) = self.same_object(token).await?;
+        let same = label_key(&live.label) == label_key(&el.label);
+        (same && is_what_it_says(to, &live)).then(|| controls::found(source, live))
     }
 
     /// What `token` stood for when the screen was last looked at.
-    fn was(&self, token: ElementToken) -> Option<(Arc<Snapshot>, Element, NativeHandle)> {
+    pub(super) fn was(
+        &self,
+        token: ElementToken,
+    ) -> Option<(Arc<Snapshot>, Element, NativeHandle)> {
         let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
         let (el, handle) = reg.known(token)?;
         Some((reg.current()?, el, handle))
@@ -208,44 +221,44 @@ impl Engine {
         (live.role == el.role && live.identity == el.identity).then_some((el.source, live))
     }
 
-    /// The only thing with the role and the name of what `token` stood for, if
-    /// that was the only one, too.
-    async fn only_one_called(
+    /// What `token` stood for, if it is to hold an answer and the steps of the
+    /// plan so far did nothing but fill in something else. Their page may have
+    /// moved it then, or made it anew
+    /// ([`SnapshotRegistry::moved_or_anew`]). One of the same name may be another
+    /// one all the same: it is not taken while the one that was meant is still
+    /// there, out of sight, say.
+    async fn moved_or_anew(
         &self,
         run: &Run,
         token: ElementToken,
     ) -> Option<(ElementSource, LiveElement)> {
-        let (screen, el, _) = self.was(token)?;
-        let name = label_key(&el.label);
-        if name.is_empty() || !holds_an_answer(&el.role) || !run.goes_on_with(&el, false) {
+        let (_, el, handle) = self.was(token)?;
+        if run.led_on || !holds_an_answer(&el.role) || !run.goes_on_with(&el, false) {
             return None;
         }
-        let is_it = |source: ElementSource, role: &Role, label: &str| {
-            source == el.source && *role == el.role && label_key(label) == name
-        };
-        let before = screen.elements.iter();
-        if before
-            .filter(|e| is_it(e.source, &e.role, &e.label))
-            .count()
-            != 1
-        {
-            return None;
-        }
+        let app = self.backend(el.source)?;
+        // A look may end the handles of those before it.
+        let itself = app.read_live(handle).await;
         let parts = self.raw_snapshot().await.ok()?;
-        {
+        let (handle, identity) = {
             let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-            if reg.has_something_over_it(&parts) {
-                return None;
-            }
+            let (_, now) = reg.moved_or_anew(token, &parts)?;
+            (now.handle, now.identity)
+        };
+        let is_it = |l: &LiveElement, identity: u64| {
+            l.identity == identity
+                && l.role == el.role
+                && label_key(&l.label) == label_key(&el.label)
+        };
+        let gone = match &itself {
+            Ok(l) => !is_it(l, el.identity),
+            Err(e) => *e == PlatformError::ElementGone,
+        };
+        if identity != el.identity && !gone {
+            return None;
         }
-        let now = parts.iter().flat_map(|p| {
-            let its = p.elements.iter();
-            its.filter(|e| is_it(p.source, &e.role, &e.label))
-        });
-        let now: Vec<&RawElement> = now.collect();
-        let [one] = now[..] else { return None };
-        let live = self.backend(el.source)?.read_live(one.handle).await.ok()?;
-        is_it(el.source, &live.role, &live.label).then_some((el.source, live))
+        let live = app.read_live(handle).await.ok()?;
+        is_it(&live, identity).then_some((el.source, live))
     }
 
     /// What `token` stood for, if no step has come between the look and this one
@@ -259,8 +272,10 @@ impl Engine {
         token: ElementToken,
     ) -> Option<(ElementSource, LiveElement)> {
         let (screen, el, handle) = self.was(token)?;
-        let used = *self.used.lock().unwrap_or_else(|e| e.into_inner());
-        let again = used == Some((el.source, el.identity)) && !screen.is_key(&el);
+        let again = {
+            let used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+            used.contains(&(el.source, el.identity)) && !screen.is_key(&el)
+        };
         if run.inputs > 0 || again || el.label.trim().is_empty() {
             return None;
         }
@@ -292,9 +307,10 @@ impl Engine {
     }
 
     /// What cuts off what is in it, around `l` and up to its window, each with
-    /// where it was at the last look. A menu hangs out of its window, and so do
-    /// the entries of a box to choose from. In a page, a menu or a dialog is a
-    /// part of that.
+    /// where it was at the last look. A long list may be what scrolls, and has
+    /// all of its rows in it if not. A menu hangs out of its window, and so do
+    /// the entries of a box to choose from, which has a list for them. In a
+    /// page, a menu or a dialog is a part of that.
     fn edges(&self, source: ElementSource, l: &LiveElement) -> Vec<(NativeHandle, Rect)> {
         let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
         let Some(screen) = reg.current().filter(|_| l.identity != 0) else {
@@ -305,7 +321,7 @@ impl Engine {
         let first = screen.elements.iter().find(its).and_then(around);
         let all: Vec<_> = std::iter::successors(first, |e| around(e)).collect();
         let page = all.iter().rposition(|e| e.role == Role::WebArea);
-        let mut edges = Vec::new();
+        let (mut edges, mut lists) = (Vec::new(), Vec::new());
         for (i, e) in all.into_iter().enumerate() {
             let in_page = page.is_some_and(|p| i < p);
             let window = is_a_window(&e.role) && !in_page;
@@ -314,7 +330,11 @@ impl Engine {
                 _ => is_layer(&e.role) && !window && !in_page,
             };
             if hangs {
+                lists.clear();
                 break;
+            }
+            if matches!(e.role, Role::List | Role::Table) {
+                lists.extend(reg.handle_of(e).map(|h| (h, e.frame)));
             }
             if window || matches!(e.role, Role::WebArea | Role::ScrollArea) {
                 edges.extend(reg.handle_of(e).map(|h| (h, e.frame)));
@@ -323,12 +343,14 @@ impl Engine {
                 break;
             }
         }
+        edges.extend(lists);
         edges
     }
 
-    /// Why the pointer cannot meet `t` at its place: no screen shows that, or
-    /// what `t` is in ends before it. Where the app says that `t` is there, it
-    /// is. Not each one tells right how large all around it is.
+    /// Why the pointer cannot meet `t` at its place: no screen shows that, its app
+    /// says that it is out of sight, or what it is in ends before it. Where the
+    /// app says that `t` is there, it is. Not each one tells right how large all
+    /// around it is.
     pub(super) async fn unseen(&self, t: &Resolved) -> Option<StepError> {
         let at = t.place()?;
         let hidden = || StepError::OutOfSight(t.live.as_ref().map_or("it".into(), the));
@@ -339,13 +361,16 @@ impl Engine {
         }
         let live = t.live.as_ref().filter(|_| t.source != ElementSource::Cdp)?;
         let app = self.backend(t.source)?;
+        if is_a_line(&live.frame) || matches!(app.out_of_sight(live.handle).await, Ok(true)) {
+            return (!self.is_there(t, at).await).then(hidden);
+        }
         for (handle, then) in self.edges(t.source, live) {
-            if shows(&then, &live.frame, at) {
+            if then.contains(at) {
                 continue;
             }
             // It may have been moved since, or made larger.
             let now = app.read_live(handle).await.ok()?.frame;
-            if !now.is_empty() && !shows(&now, &live.frame, at) {
+            if !now.is_empty() && !now.contains(at) {
                 return (!self.is_there(t, at).await).then(hidden);
             }
         }
@@ -406,7 +431,8 @@ impl Engine {
         let scrolls = matches!(action, Action::Scroll { .. });
         if let Some(point) = self.rest_of(&t).await {
             let rest = Resolved { point, ..t.clone() };
-            if scrolls || self.landing(rest.clone()).await.is_ok() {
+            let seen = || async { self.unseen(&rest).await.is_none() };
+            if scrolls || seen().await && self.landing(rest.clone()).await.is_ok() {
                 return Ok(rest);
             }
         }
@@ -414,9 +440,13 @@ impl Engine {
             // The app may do that without the pointer, wherever it is.
             return Ok(t);
         }
-        self.wait_resumed(run, index).await?;
         let mut t = t;
         for clear in [false, true] {
+            self.wait_resumed(run, index).await?;
+            if run.cancel.is_cancelled() {
+                let cause = self.abort_cause(run);
+                return Err(StepEnd::Stop(BatchStatus::Aborted { cause }));
+            }
             let (Some(live), Some(app)) = (&t.live, self.backend(t.source)) else {
                 break;
             };
@@ -472,8 +502,16 @@ impl Engine {
         };
         let mut marks = Vec::new();
         for handle in inside {
-            if let Ok(l) = app.read_box(handle).await {
-                marks.push(Landmark::new(t.source, handle, l.frame));
+            let now = tokio::select! {
+                biased;
+                () = run.cancel.cancelled() => break,
+                now = app.read_live(handle) => now,
+            };
+            match now {
+                Ok(l) => marks.push(Landmark::new(t.source, handle, l.frame)),
+                // It has no time for any of them.
+                Err(PlatformError::Timeout(_)) => break,
+                Err(_) => {}
             }
         }
         marks
@@ -494,7 +532,12 @@ impl Engine {
                 () = run.cancel.cancelled() => return,
                 () = tokio::time::sleep_until(next) => {}
             }
-            if !self.move_on(&mut marks).await {
+            let moves = tokio::select! {
+                biased;
+                () = run.cancel.cancelled() => return,
+                moves = self.move_on(&mut marks) => moves,
+            };
+            if !moves {
                 rests += 1;
                 let there = |m: &Landmark| m.went() >= far * ALL_THE_WAY;
                 let rested = match marks.is_empty() || marks.iter().any(there) {
@@ -515,7 +558,7 @@ impl Engine {
     }
 
     /// Is any of `marks` somewhere else than before, or gone? They have their
-    /// new places then.
+    /// new places then. None is left if their app has no time to tell.
     async fn move_on(&self, marks: &mut Vec<Landmark>) -> bool {
         let before = marks.len();
         let mut moved = false;
@@ -524,10 +567,14 @@ impl Engine {
             let Some(app) = self.backend(m.source) else {
                 continue;
             };
-            if let Ok(l) = app.read_box(m.handle).await {
-                moved |= !l.frame.approx_eq(&m.at, 0.5);
-                m.at = l.frame;
-                still.push(m);
+            match app.read_live(m.handle).await {
+                Ok(l) => {
+                    moved |= !l.frame.approx_eq(&m.at, 0.5);
+                    m.at = l.frame;
+                    still.push(m);
+                }
+                Err(PlatformError::Timeout(_)) => return false,
+                Err(_) => {}
             }
         }
         moved |= still.len() < before;

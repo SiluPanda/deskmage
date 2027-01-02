@@ -31,11 +31,11 @@ use thiserror::Error;
 use crate::events::AxNotification;
 use crate::firewall::is_calculator;
 use crate::firewall::normalize::label_key;
-use crate::geometry::Rect;
+use crate::geometry::{Point, Rect};
 use crate::menus::in_closed_menu;
 use crate::offers::in_offers;
 use crate::token::ElementToken;
-use crate::under::is_layer;
+use crate::under::{is_a_window, is_layer, takes_clicks};
 
 /// The most of a value that a snapshot keeps, in characters.
 pub const MAX_VALUE: usize = 20_000;
@@ -849,6 +849,100 @@ impl Around {
     }
 }
 
+/// What a snapshot and a fresh look both have of an element.
+struct Item<'a> {
+    role: &'a Role,
+    label: &'a str,
+    frame: Rect,
+    identity: u64,
+    parent: Option<usize>,
+}
+
+impl<'a> From<&'a Element> for Item<'a> {
+    fn from(e: &'a Element) -> Self {
+        Self {
+            role: &e.role,
+            label: &e.label,
+            frame: e.frame,
+            identity: e.identity,
+            parent: e.parent.map(|p| p as usize),
+        }
+    }
+}
+
+impl<'a> From<&'a RawElement> for Item<'a> {
+    fn from(e: &'a RawElement) -> Self {
+        Self {
+            role: &e.role,
+            label: &e.label,
+            frame: e.frame,
+            identity: e.identity,
+            parent: e.parent.map(|p| p as usize),
+        }
+    }
+}
+
+/// Where something is in its page, or else in its window, by the names of what
+/// is around it there.
+struct Spot {
+    /// That page or window.
+    top: Option<u64>,
+    /// What it is in there, if that has a name: the innermost first.
+    within: Vec<(Role, String)>,
+    /// The last heading before it.
+    under: Option<String>,
+    /// The next controls with a name before it and after it.
+    beside: [Option<(Role, String)>; 2],
+    at: Point,
+}
+
+impl Spot {
+    fn of(all: &[Item<'_>], i: usize) -> Self {
+        let up = |k: usize| all[k].parent.filter(|p| *p < k);
+        let around = |k: usize| std::iter::successors(up(k), |k| up(*k));
+        let top_of = |k: usize| {
+            let first = |is: fn(&Role) -> bool| around(k).find(|k| is(all[*k].role));
+            first(|r| *r == Role::WebArea).or_else(|| first(is_a_window))
+        };
+        let top = top_of(i);
+        let named = |k: usize| {
+            let name = label_key(all[k].label);
+            (!name.is_empty()).then(|| (all[k].role.clone(), name))
+        };
+        let control = |k: &usize| takes_clicks(all[*k].role) && top_of(*k) == top;
+        let in_it = |k: &usize| around(*k).any(|k| k == i);
+        let heads = |k: &usize| *all[*k].role == Role::Heading && top_of(*k) == top;
+        let after = (i + 1..all.len()).filter(|k| control(k) && !in_it(k));
+        Self {
+            top: top.map(|k| all[k].identity),
+            within: around(i)
+                .take_while(|k| Some(*k) != top)
+                .filter_map(named)
+                .collect(),
+            under: (0..i).rev().filter(heads).find_map(named).map(|(_, n)| n),
+            beside: [
+                (0..i).rev().filter(control).find_map(named),
+                after.into_iter().find_map(named),
+            ],
+            at: all[i].frame.center(),
+        }
+    }
+
+    /// May what was here be what is at `now`, if its page moved it? It is in the
+    /// same parts of that, and under the same heading, as far as that is in sight.
+    /// If it is another object (`anew`), there may be another one of its name
+    /// further down: then it is also between the same two controls, and near.
+    fn goes_on_at(&self, now: &Self, anew: bool) -> bool {
+        let under = match (&self.under, &now.under) {
+            (Some(was), Some(is)) => was == is,
+            (None, None) => true,
+            _ => !anew,
+        };
+        let near = || self.at.distance(now.at) <= NEAR && self.beside == now.beside;
+        self.top == now.top && self.within == now.within && under && (!anew || near())
+    }
+}
+
 /// What a UI change invalidates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InvalidationScope {
@@ -902,6 +996,10 @@ pub struct Resolved {
 /// How far (in points) an element may be from where it was and count as in
 /// the same place.
 const SAME_PLACE: f64 = 2.0;
+
+/// What a page makes anew while it is filled in is not further from where it was:
+/// a line or two come or go above it.
+const NEAR: f64 = 150.0;
 
 /// Hard cap on elements per snapshot (keeps observation and diffing bounded).
 pub const MAX_ELEMENTS: usize = 20_000;
@@ -1213,6 +1311,50 @@ impl SnapshotRegistry {
         Some(unseen)
     }
 
+    /// The element of `token`, and what a fresh look (`parts`) has for it, once a
+    /// step has filled in something else: a page may have moved it then, or made
+    /// it anew. It is the only one of its role and name in both, in the same page
+    /// or window, at the same address and in the same place there
+    /// ([`Spot::goes_on_at`]), and no window, dialog or menu came up. If it is
+    /// another object, the one that was meant may still be there, and out of
+    /// sight: that is to be found out.
+    pub fn moved_or_anew<'a>(
+        &self,
+        token: ElementToken,
+        parts: &'a [RawSnapshot],
+    ) -> Option<(Element, &'a RawElement)> {
+        let (e, _) = self.known(token)?;
+        let snap = self.current.as_deref()?;
+        let name = label_key(&e.label);
+        if name.is_empty() || self.came_up(snap, parts) {
+            return None;
+        }
+        let is_it = |source: ElementSource, role: &Role, label: &str| {
+            source == e.source && *role == e.role && label_key(label) == name
+        };
+        let was = snap.elements.iter();
+        let was = was.filter(|x| is_it(x.source, &x.role, &x.label));
+        let mut is = parts.iter().flat_map(|p| {
+            let all = p.elements.iter().enumerate();
+            all.filter(|(_, x)| is_it(p.source, &x.role, &x.label))
+                .map(move |(i, _)| (p, i))
+        });
+        let (p, i) = is.next()?;
+        if was.count() != 1 || is.next().is_some() {
+            return None;
+        }
+        let here = |(source, a): &(ElementSource, AppContext)| {
+            *source == p.source && a.pid == p.app.pid && a.url == p.app.url
+        };
+        let was: Vec<Item<'_>> = snap.elements.iter().map(Item::from).collect();
+        let is: Vec<Item<'_>> = p.elements.iter().map(Item::from).collect();
+        let now = &p.elements[i];
+        let anew = now.identity == 0 || now.identity != e.identity;
+        let was = Spot::of(&was, token.index as usize);
+        let goes_on = was.goes_on_at(&Spot::of(&is, i), anew);
+        (snap.apps.iter().any(here) && goes_on).then_some((e, now))
+    }
+
     /// An element as the current snapshot has it, if its token is void by
     /// now, and the error that says so. Not one of another page.
     pub fn voided(&self, token: ElementToken) -> Option<(Element, TokenError)> {
@@ -1236,13 +1378,6 @@ impl SnapshotRegistry {
         };
         let handle = self.handle_of(&e)?;
         Some((e, handle))
-    }
-
-    /// Does a fresh look have a window, a dialog or a menu that the current
-    /// snapshot has not?
-    pub fn has_something_over_it(&self, parts: &[RawSnapshot]) -> bool {
-        let snap = self.current.as_deref();
-        snap.is_none_or(|s| self.came_up(s, parts))
     }
 
     /// How often something was voided so far, for [`Self::reaffirm`].
@@ -1655,7 +1790,7 @@ mod tests {
                 let same = reg.reaffirm(&look, n, typed) == Reaffirmed::Same;
                 assert_eq!(same, typing);
                 assert_eq!(reg.resolve(save).is_ok(), typing);
-                assert_eq!(reg.has_something_over_it(&look), !typing);
+                assert_eq!(reg.came_up(&reg.current().unwrap(), &look), !typing);
             }
         }
         // It goes, and its entries with it.
@@ -2074,6 +2209,123 @@ mod tests {
         let look = [part(now)];
         assert_eq!(reg.untouched(edit, &look), None);
         assert!(reg.untouched(add, &look).is_some());
+    }
+
+    /// A page that asks for two addresses, and shows the first.
+    fn order() -> Vec<RawElement> {
+        let mut all = vec![
+            raw(10, Role::Window, "Shop", None),
+            raw(11, Role::WebArea, "Your order", Some(0)),
+            raw(12, Role::Heading, "Billing address", Some(1)),
+            raw(13, Role::Group, "Person", Some(1)),
+            raw(14, Role::TextField, "Name", Some(3)),
+            raw(15, Role::StaticText, "Please tell us your name", Some(3)),
+            raw(16, Role::TextField, "Street", Some(3)),
+            raw(17, Role::Button, "Clear", Some(6)),
+            raw(18, Role::TextField, "City", Some(3)),
+        ];
+        for (e, y) in all.iter_mut().zip([0.0, 0.0, 20.0, 50.0]) {
+            e.frame = Rect::new(0.0, y, 400.0, 20.0);
+        }
+        for (e, k) in all.iter_mut().skip(4).zip(1..) {
+            e.frame = Rect::new(0.0, 50.0 + f64::from(k) * 30.0, 400.0, 20.0);
+        }
+        all
+    }
+
+    /// What a page has moved, or made anew, is found again, and nothing else of
+    /// that name.
+    #[test]
+    fn a_field_is_found_again_only_in_its_place() {
+        type Change = fn(&mut Vec<RawElement>);
+        let no_hint: Change = |v| {
+            v.remove(5);
+            v[6].parent = Some(5);
+            for e in &mut v[5..] {
+                e.frame.y -= 30.0;
+            }
+        };
+        let street = ElementToken::new(1, 6);
+        let found = |reg: &SnapshotRegistry, look: &[RawSnapshot]| {
+            let (was, is) = reg.moved_or_anew(street, look)?;
+            assert_eq!((was.token, was.identity), (street, 16));
+            Some(is.identity)
+        };
+        // Whether the same object is found, and another one of that name there.
+        let changes: [(&str, bool, bool, Change); 15] = [
+            ("nothing else", true, true, |_| {}),
+            ("the heading is out of sight", true, false, |v| {
+                v[2].label.clear();
+            }),
+            ("there is another heading", false, false, |v| {
+                v[2].label = "Shipping address".into();
+            }),
+            ("a heading came before it", false, false, |v| {
+                v[4].role = Role::Heading;
+            }),
+            ("it is in another group", false, false, |v| {
+                v[3].label = "Company".into();
+            }),
+            ("it is another page", false, false, |v| v[1].identity = 50),
+            ("the page is called something else", true, true, |v| {
+                v[1].label = "(1) Your order".into();
+            }),
+            ("another control comes before it", true, false, |v| {
+                v[4].label = "Number".into();
+            }),
+            ("another control comes after it", true, false, |v| {
+                v.last_mut().unwrap().label = "Country".into();
+            }),
+            ("another text comes before it", true, true, |v| {
+                v.push(raw(40, Role::StaticText, "Thank you, Ann", Some(3)));
+            }),
+            ("it is far from there", true, false, |v| {
+                for e in &mut v[2..] {
+                    e.frame.y += 400.0;
+                }
+            }),
+            ("there are two", false, false, |v| {
+                v.push(raw(41, Role::TextField, "Street", Some(3)));
+            }),
+            ("it has another name", false, false, |v| {
+                v.iter_mut()
+                    .filter(|e| e.label == "Street")
+                    .for_each(|e| e.label = "Road".into());
+            }),
+            ("it is something else", false, false, |v| {
+                v.iter_mut()
+                    .filter(|e| e.label == "Street")
+                    .for_each(|e| e.role = Role::CheckBox);
+            }),
+            ("a dialog came up", false, false, |v| {
+                v.push(raw(42, Role::Dialog, "Leave this page?", Some(1)));
+            }),
+        ];
+        let mut reg = SnapshotRegistry::new();
+        reg.install(vec![part(order())]).unwrap();
+        for (what, same, another, change) in changes {
+            for (anew, goes) in [(false, same), (true, another)] {
+                let mut now = order();
+                no_hint(&mut now);
+                change(&mut now);
+                if anew {
+                    let it = now.iter_mut().find(|e| e.identity == 16).unwrap();
+                    (it.identity, it.handle) = (60, NativeHandle(60));
+                }
+                let is = if anew { 60 } else { 16 };
+                let look = [part(now)];
+                let found = found(&reg, &look);
+                assert_eq!(found, goes.then_some(is), "{what}, {anew}");
+            }
+        }
+        // At another address all may look the same.
+        let mut look = [part(order())];
+        assert_eq!(found(&reg, &look), Some(16));
+        look[0].app.url = Some("https://shop.example.com/2".into());
+        assert_eq!(found(&reg, &look), None);
+        let all = InvalidationScope::Source(ElementSource::Sim);
+        reg.invalidate(all, InvalidationCause::CdpNavigated);
+        assert_eq!(found(&reg, &[part(order())]), None);
     }
 
     #[test]
