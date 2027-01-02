@@ -1143,6 +1143,214 @@ async fn an_event_ends_on_the_last_day_that_was_named() {
     assert_eq!(inner.requests().len(), 1);
 }
 
+/// "Rent on the 3rd" was saved on today, the 2nd, and a small model that read
+/// "Today" in the form for tomorrow's dentist gave it up.
+#[test]
+fn an_event_is_on_the_one_day_that_was_named() {
+    let today = Day::read("Saturday, January 2, 2027").unwrap();
+    let form = |whole_day, shows: [&str; 2], open: Option<(usize, [&str; 4])>| {
+        let of = open.map(|(i, [_, h, m, half])| (["Starts", "Ends"][i], [h, m, half]));
+        let mut form = (*event_46(whole_day, shows, of, false)).clone();
+        for e in &mut form.elements {
+            if e.value.as_deref() == Some("12/28/26") {
+                e.value = open.map(|(_, [date, ..])| date.to_string());
+            }
+        }
+        form
+    };
+    let steps = |form: &Snapshot, days: usize, request: Option<&str>| {
+        let when = request.map(|r| hours::when(r).unwrap());
+        let day = today.after(days);
+        let steps = event::on_one(&form.elements, day, when.as_ref(), today, None)?.steps;
+        let told = steps.iter().map(|a| {
+            let (verb, target, value) = match a {
+                Action::Press { target } => ("press", target, String::new()),
+                Action::SetValue { target, value } => ("set", target, format!(" = {value}")),
+                other => panic!("{other:?}"),
+            };
+            let i = target.element.unwrap().index;
+            let name = target.label.clone().unwrap_or(i.to_string());
+            format!("{verb} {name}{value}")
+        });
+        Some(told.collect::<Vec<_>>().join("; "))
+    };
+    let all_day = ["12", "00", "AM"];
+    let midnight = |date| [date, all_day[0], all_day[1], all_day[2]];
+    for (shows, open, want) in [
+        (["Today"; 2], None, Some("press Starts")),
+        (
+            ["Today"; 2],
+            Some((0, midnight("01/02/27"))),
+            Some("set 11 = 01/03/27; press 11; press Title"),
+        ),
+        (
+            ["Tomorrow"; 2],
+            Some((0, midnight("01/03/27"))),
+            Some("press Starts; press Title"),
+        ),
+        (["Tomorrow"; 2], None, Some("")),
+        // The end did not come along.
+        (["Tomorrow", "Today"], None, Some("press Ends")),
+        // The model chose that.
+        (["This Friday"; 2], None, None),
+    ] {
+        let form = form(true, shows, open);
+        assert_eq!(steps(&form, 1, None).as_deref(), want, "{shows:?}");
+    }
+    // On the 2nd of January, 02/01/27 is the first of February, or today.
+    assert_eq!(steps(&form(true, ["Today"; 2], None), 30, None), None);
+
+    let ten = "add Dentist tomorrow at 10 am to my calendar";
+    let night = "add Shift tomorrow at 11 pm to my calendar";
+    for (request, whole_day, shows, open, want) in [
+        (ten, true, ["Today"; 2], None, "press All Day; press Starts"),
+        (
+            ten,
+            false,
+            ["Today, 12:00 am"; 2],
+            Some((0, midnight("01/02/27"))),
+            "set 11 = 01/03/27; press 11; press Title",
+        ),
+        (
+            ten,
+            false,
+            ["Tomorrow, 12:00 am"; 2],
+            Some((0, midnight("01/03/27"))),
+            "set 12 = 10",
+        ),
+        (
+            ten,
+            false,
+            ["Tomorrow, 10:00 am", "Tomorrow, 11:00 am"],
+            Some((0, ["01/03/27", "10", "00", "AM"])),
+            "press Starts; press Title",
+        ),
+        (
+            ten,
+            false,
+            ["Tomorrow, 10:00 am", "Tomorrow, 11:00 am"],
+            None,
+            "",
+        ),
+        (
+            night,
+            false,
+            ["Tomorrow, 11:00 pm", "Tomorrow, 12:00 am"],
+            None,
+            "press Ends",
+        ),
+        (
+            night,
+            false,
+            ["Tomorrow, 11:00 pm", "This Monday, 12:00 am"],
+            None,
+            "",
+        ),
+    ] {
+        let form = form(whole_day, shows, open);
+        let told = steps(&form, 1, Some(request));
+        assert_eq!(told.as_deref(), Some(want), "{request}: {shows:?}");
+    }
+    // The form with fields is the model's.
+    assert_eq!(steps(&event_50(None), 1, None), None);
+    assert_eq!(
+        steps(&event_50(Some(["10:00", "11:00"])), 1, Some(ten)),
+        None
+    );
+}
+
+/// "Rent is in the calendar on January 3", and the page had it on the 2nd.
+#[tokio::test]
+async fn an_event_on_another_day_of_the_page_is_not_done() {
+    let january = |name: &str| {
+        let mut e = weeks_of_january();
+        for e in e.iter_mut().filter(|e| e.label == "Rent") {
+            e.label = name.into();
+        }
+        screen("Calendar", e)
+    };
+    let did = [
+        "press 1 \"Add Event\"",
+        "set 1 \"Title\" = \"Rent\"",
+        "press 4 \"Save\"",
+    ];
+    for (day, request, right) in [
+        ("5th", "add Rent to my calendar on the 5th", true),
+        ("6th", "add Rent to my calendar on the 6th", false),
+    ] {
+        let asked = Asked::new(request, "done It is there.");
+        asked.says(&january("Something"), &[]).await;
+        let said = asked.says(&january("Rent"), &did).await;
+        let wrong = "Question: The calendar has \"Rent\" for Tuesday January 5, which is not what \
+                     you asked for. Please correct it there.\n";
+        assert_eq!(said == wrong, !right, "{day}: {said}");
+        assert_eq!(said == "Done: It is there.\n", right, "{said}");
+    }
+}
+
+/// "Wake me up at 6:45": the form in GNOME's Clocks has two boxes without a name.
+#[test]
+fn a_time_goes_into_the_boxes_for_the_hour_and_the_minute() {
+    let form = |half: Option<&str>| {
+        let mut e = vec![
+            element(0, "dialog", "New Alarm"),
+            element(1, "text_field", ""),
+            element(2, "static_text", "∶"),
+            element(3, "text_field", ""),
+            element(4, "text_field", "Name"),
+            element(5, "button", "Add"),
+        ];
+        e[1].value = Some("04".into());
+        e[3].value = Some("10".into());
+        if let Some(half) = half {
+            e.insert(4, element(4, "button", half));
+            for (i, e) in e.iter_mut().enumerate() {
+                e.token = element(i, "button", "").token;
+            }
+        }
+        e
+    };
+    let told = |elements: &[Element], at: usize, value: &str| {
+        let a = Action::SetValue {
+            target: super::named(&elements[at]),
+            value: value.into(),
+        };
+        let steps = clock::in_boxes(elements, &a)?;
+        let told = steps.iter().map(|a| match a {
+            Action::SetValue { target, value } => {
+                format!("{} = {value}", target.element.unwrap().index)
+            }
+            Action::Press { target } => format!("press {}", target.element.unwrap().index),
+            other => panic!("{other:?}"),
+        });
+        Some(told.collect::<Vec<_>>().join("; "))
+    };
+    for (half, at, value, want) in [
+        (None, 1, "645", Some("1 = 06; 3 = 45")),
+        (None, 1, "6:45", Some("1 = 06; 3 = 45")),
+        (None, 3, "18:45", Some("1 = 18; 3 = 45")),
+        (None, 1, "6:45 pm", Some("1 = 18; 3 = 45")),
+        (Some("AM"), 1, "6:45 pm", Some("1 = 06; 3 = 45; press 4")),
+        (Some("PM"), 1, "18:45", Some("1 = 06; 3 = 45")),
+        (Some("PM"), 1, "6:45", Some("1 = 06; 3 = 45")),
+        // The hour alone, and the name.
+        (None, 1, "6", None),
+        (None, 1, "06", None),
+        (None, 1, "999", None),
+        (None, 4, "6:45", None),
+    ] {
+        assert_eq!(
+            told(&form(half), at, value).as_deref(),
+            want,
+            "{half:?} {value}"
+        );
+    }
+    // Two numbers that are no time.
+    let mut other = form(None);
+    other[2].label = "x".into();
+    assert_eq!(told(&other, 1, "645"), None);
+}
+
 /// A task that a playbook began has done something before it asks for the first
 /// time. That is not what the task before it did about the same days.
 #[tokio::test]

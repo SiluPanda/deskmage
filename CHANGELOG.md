@@ -21,6 +21,15 @@ All notable changes to `deskmage` are documented in this file.
   only.
 - **An event that ends at 3 pm does not begin at 3 am.** "Conference on January 15 until 3 pm" was
   read as from 3 in the morning to 3 in the afternoon.
+- **What was cancelled is not done.** The local model filled in an event, pressed "Cancel", and said
+  that it was in the calendar. Now Deskmage tells it that nothing was saved, and if it still says so,
+  the task ends as not confirmed.
+- **An event goes on the day you named.** In GNOME's Calendar up to 47, "Rent on the 3rd" could be
+  saved on today. Deskmage now sets that day in the form itself, as it does with the time. If the
+  calendar shows the event on another day in the end, it says so.
+- **A time in two boxes.** Apps for alarms have one box for the hour and one for the minute, often
+  without a name. A small model wrote "645" in the first one. Deskmage now puts 06 and 45 where they
+  belong, and sets AM or PM where there is a button for it.
 - **Forms with two fields of the same name.** A form for two guests asks twice for a "First name".
   When one of its fields had to be filled in again, the second name could land in the first field,
   and further down on a long page the second one was taken for the first. Now each is a field of its

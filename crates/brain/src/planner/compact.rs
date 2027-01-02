@@ -62,6 +62,7 @@ use crate::task::hours::{self, Time, When};
 use crate::task::place_among_files;
 
 mod choice;
+mod clock;
 mod event;
 mod filling;
 pub(crate) mod form;
@@ -1195,6 +1196,8 @@ struct Translator {
     when: Option<When>,
     /// The last day of it, if that was not the model either.
     last: Option<Day>,
+    /// It was saved.
+    is_made: bool,
     /// What is asked for.
     request: String,
     reading: Reading,
@@ -1214,6 +1217,7 @@ impl Translator {
             .and_then(|s| just_filled(&s.elements, did.last()?));
         Translator {
             filled,
+            is_made: event::made(did).is_some(),
             screen,
             line: String::new(),
             steps: 0,
@@ -1351,6 +1355,10 @@ impl Translator {
                     self.day = Some(a);
                     return;
                 }
+                if let Some(steps) = clock::in_boxes(elements, &a) {
+                    out.extend(steps.iter().map(json));
+                    return;
+                }
                 out.push_str(&json(&a));
                 out.extend(event::end_too(elements, &a).iter().map(json));
             }
@@ -1483,7 +1491,8 @@ impl Translator {
                 if let Some(wrong) = &self.wrong {
                     return prose("Question: ", wrong);
                 }
-                let d = hours::as_made(d, &self.request, self.when.as_ref());
+                let when = self.when.as_ref().filter(|_| self.is_made);
+                let d = hours::as_made(d, &self.request, when);
                 return prose("Done: ", &days::as_made(d, self.last));
             }
             Step::Ask(q) => {
@@ -1761,7 +1770,7 @@ impl Listener {
 enum Timed {
     /// When it starts, and ends.
     At(Time, Option<Time>),
-    /// Its first and its last day, if it is on more than one.
+    /// Its first and its last day, which can be the same.
     On(Day, Day),
 }
 
@@ -1821,7 +1830,7 @@ fn something_else(vain: &[String]) -> String {
 }
 
 /// So many turns may go into one form.
-const MAX_TIMING: u32 = 12;
+const MAX_TIMING: u32 = 16;
 
 /// How many turns a small model may take. Most are a single step: a folder
 /// that is made, and a file that is moved into it, are twelve, and then it has
@@ -1987,14 +1996,17 @@ impl CompactPlanner {
         let mut before = lock(&self.before);
         let Some(made) = event::made(&view.did) else {
             if let Some(events) = event::on_page(elements) {
-                *before = events.into_iter().map(str::to_string).collect();
+                let events = events.into_iter().map(str::to_string);
+                *before = events.chain(event::on_weeks(elements)).collect();
             } else if view.did.is_empty() {
                 before.clear();
             }
             return None;
         };
         let when = hours::when(&view.request);
-        event::misplaced(elements, &before, &made, when.as_ref())
+        let day = view.today.as_deref();
+        let day = day.and_then(|t| days::only(&view.request, t));
+        event::misplaced(elements, &before, &made, when.as_ref(), day)
     }
 
     /// The steps that set the time of a new event, or its days, if it is time
@@ -2008,6 +2020,9 @@ impl CompactPlanner {
         let days = today.and_then(|t| Some((days::span(&view.request, t)?, Day::read(t)?)));
         let what = when.as_ref().map(|w| Timed::At(w.start, w.end));
         let what = what.or_else(|| days.map(|((first, last), _)| Timed::On(first, last)));
+        let one = today.filter(|_| days.is_none());
+        let one = one.and_then(|t| Some((days::only(&view.request, t)?, Day::read(t)?)));
+        let what = what.or_else(|| one.map(|(day, _)| Timed::On(day, day)));
         let Some(what) = what else {
             *timing = None;
             return Ok((None, None));
@@ -2022,7 +2037,12 @@ impl CompactPlanner {
             *timing = None;
         }
         let known = timing.as_ref().and_then(|t| t.notation);
+        let set_day = |s: &Snapshot| {
+            let (day, today) = one?;
+            event::on_one(&s.elements, day, when.as_ref(), today, known)
+        };
         let its_days = view.screen.as_deref().and_then(|s| match (&when, days) {
+            _ if let Some(days) = set_day(s) => Some(days),
             (Some(when), _) => {
                 let steps = event::steps(&s.elements, when)?;
                 Some(event::Days {
@@ -2060,6 +2080,7 @@ impl CompactPlanner {
             if *turns > MAX_TIMING {
                 let what = match what {
                     Timed::At(start, _) => format!("the time {start}"),
+                    Timed::On(first, last) if first == last => format!("the day {last}"),
                     Timed::On(_, last) => format!("{last} as the last day"),
                 };
                 return Err(format!(
@@ -2082,7 +2103,7 @@ impl CompactPlanner {
         }
         let last = match what {
             // The model is to hear nothing of a day that is not there.
-            Timed::On(_, last) => t.are_set.then_some(last),
+            Timed::On(first, last) => (t.are_set && first != last).then_some(last),
             Timed::At(..) => None,
         };
         Ok((when, last))

@@ -32,11 +32,13 @@ use std::time::{Duration, Instant};
 
 use deskmage_core::action::{Action, Batch, ExecMode, MAX_BATCH_LEN, MouseButton, Target};
 use deskmage_core::decide::{Choice, DecisionGate, Question, QuestionKind};
+use deskmage_core::firewall::endings::may_end;
 use deskmage_core::firewall::normalize::label_key;
 use deskmage_core::firewall::{
-    RiskTier, Sending, is_file_manager, is_for_a_person, is_terminal, names_terminal,
+    RiskTier, Sending, is_file_manager, is_for_a_person, is_terminal, names_a_search,
+    names_terminal, sends,
 };
-use deskmage_core::keys::Key;
+use deskmage_core::keys::{Key, NamedKey};
 use deskmage_core::playbook::{
     Args, Drift, Playbook, PlaybookStore, Recorder, Replay, ReplayOutcome, replay, slug_of,
 };
@@ -767,6 +769,8 @@ impl<'a> Task<'a> {
         // was to save.
         let mut next: Option<Action> = None;
         let mut saving = false;
+        // It was told once that what it filled in is gone.
+        let mut thrown = false;
         // The last plan, and how often in a row it came to nothing.
         let mut last_plan: Vec<String> = Vec::new();
         let mut same = 0u32;
@@ -1041,6 +1045,19 @@ impl<'a> Task<'a> {
                         };
                     }
                     Said::Done(summary) => {
+                        if threw_away(request, &did) {
+                            if thrown {
+                                return TaskOutcome::Unconfirmed {
+                                    summary,
+                                    p_done: None,
+                                };
+                            }
+                            thrown = true;
+                            pending.push_str(THROWN);
+                            did.push(Did::NotDone);
+                            screen = now;
+                            continue;
+                        }
                         if !saving && let Some(step) = not_saved(request, &did, shown.as_deref()) {
                             saving = true;
                             pending.push_str(&told_to_save(&step));
@@ -1303,7 +1320,17 @@ impl<'a> Task<'a> {
             if completed
                 && let Some(summary) = said.as_ref().and_then(|(text, _)| claims_done(text))
             {
-                if !saving && let Some(step) = not_saved(request, &did, after.as_deref()) {
+                if threw_away(request, &did) {
+                    if thrown {
+                        return TaskOutcome::Unconfirmed {
+                            summary,
+                            p_done: None,
+                        };
+                    }
+                    thrown = true;
+                    pending.push_str(THROWN);
+                    did.push(Did::NotDone);
+                } else if !saving && let Some(step) = not_saved(request, &did, after.as_deref()) {
                     saving = true;
                     pending.push_str(&told_to_save(&step));
                     next = Some(step);
@@ -2234,6 +2261,56 @@ pub(crate) fn not_saved(request: &str, did: &[Did], screen: Option<&Snapshot>) -
 }
 
 const SAVE: &str = "Save";
+
+/// For a planner that reads the conversation.
+const THROWN: &str = "That is not done: what you filled in was given up with “Cancel”, and nothing \
+                      was saved. Do it again, and save it.\n";
+
+/// Whether what was filled in last was thrown away: "Cancel" was pressed after
+/// it, and nothing was filled in or sent since. A small model said of such an
+/// event that it was in the calendar.
+pub(crate) fn threw_away(request: &str, did: &[Did]) -> bool {
+    const GIVES_UP: [&str; 4] = ["cancel", "discard", "discard changes", "don t save"];
+    let is_wanted = |w: &str| {
+        ["cancel", "discard", "undo", "abort"]
+            .iter()
+            .any(|g| w.starts_with(g))
+    };
+    if label_key(request).split(' ').any(is_wanted) {
+        return false;
+    }
+    let (mut is_filled, mut is_gone) = (false, false);
+    for a in worked(did) {
+        let label = pressed(a).and_then(|t| t.label.as_deref()).map(label_key);
+        let target = match a {
+            Action::SetValue { target, .. } => target.label.as_deref(),
+            _ => None,
+        };
+        if words(a).is_some() {
+            // What is looked for is not kept anywhere.
+            let searches = target.is_some_and(names_a_search);
+            (is_filled, is_gone) = (is_filled || !searches, is_gone && searches);
+        } else if label.as_deref().is_some_and(|l| GIVES_UP.contains(&l)) {
+            (is_filled, is_gone) = (false, is_gone || is_filled);
+        } else if saves(a) || is_press_on(a, "save") {
+            (is_filled, is_gone) = (false, false);
+        } else if is_filled {
+            // "Add" and Return end a form that something is in. Elsewhere they
+            // may open one.
+            const KEEPS: [&str; 8] = [
+                "add", "create", "ok", "done", "apply", "update", "insert", "finish",
+            ];
+            let keeps = |l: &str| KEEPS.contains(&l.split(' ').next().unwrap_or_default());
+            let ends = label
+                .as_deref()
+                .is_some_and(|l| keeps(l) || may_end(l) || sends(l));
+            let enters = matches!(a, Action::Key { combo, .. }
+                if combo.key == Key::Named(NamedKey::Return));
+            is_filled = !ends && !enters;
+        }
+    }
+    is_gone
+}
 
 /// The only button that is called "Save".
 pub(crate) fn save_button(elements: &[Element]) -> Option<&Element> {

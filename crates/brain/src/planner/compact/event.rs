@@ -22,8 +22,8 @@ use deskmage_core::action::{Action, Target};
 use deskmage_core::keys::KeyCombo;
 use deskmage_core::snapshot::{Element, Role};
 
-use super::{Did, named, typed_into, upward};
-use crate::task::days::{Day, Notation};
+use super::{Did, month, named, typed_into, upward};
+use crate::task::days::{Day, MONTHS, Notation, begins_a_weekday};
 use crate::task::hours::{Time, When, shown};
 
 /// What a step was that worked.
@@ -139,20 +139,36 @@ pub fn on_page(elements: &[Element]) -> Option<Vec<&str>> {
     Some(events.map(|e| e.label.as_str()).collect())
 }
 
+/// The same on a page of weeks, which tells the day by where an event is
+/// ([`month::events`]): "Rent", and on the next line "Saturday January 2".
+pub fn on_weeks(elements: &[Element]) -> impl Iterator<Item = String> + '_ {
+    let days = month::events(elements).into_iter();
+    days.map(|(i, day)| format!("{}\n{day}", elements[i].label.trim()))
+}
+
 /// What is wrong, if the calendar does not have the event that was `made` where
-/// it was to go. `before` are the events that were there already.
+/// it was to go. `before` are the events that were there already. `day`: the one
+/// that it was to be on.
 pub fn misplaced(
     elements: &[Element],
     before: &[String],
     made: &Made,
     when: Option<&When>,
+    day: Option<Day>,
 ) -> Option<String> {
-    let new = on_page(elements)?.into_iter().filter(|e| {
-        let was_there = before.iter().any(|b| b == e);
+    let all: Vec<String> = on_page(elements)?.into_iter().map(str::to_string).collect();
+    let all: Vec<String> = all.into_iter().chain(on_weeks(elements)).collect();
+    let new = all.iter().filter(|e| {
+        let was_there = before.contains(e);
         !was_there && e.lines().next() == Some(made.title.as_str())
     });
     let places: Vec<&str> = new.filter_map(|e| e.lines().nth(1)).collect();
-    let right = places.iter().any(|at| made.is_at(at, when));
+    let right = places
+        .iter()
+        .any(|at| match at.split(' ').next().and_then(begins_a_weekday) {
+            Some(_) => day.is_none_or(|d| is_on(at, d)),
+            None => made.is_at(at, when),
+        });
     places.first().filter(|_| !right).map(|at| {
         format!(
             "The calendar has \"{}\" for {at}, which is not what you asked for. Please correct it \
@@ -160,6 +176,12 @@ pub fn misplaced(
             made.title
         )
     })
+}
+
+/// Whether `at`, as [`on_weeks`] has it, is `day`.
+fn is_on(at: &str, day: Day) -> bool {
+    let day = format!("{} {}", MONTHS[day.month], day.day);
+    at.split_once(' ').is_some_and(|(_, at)| at == day)
 }
 
 impl Made {
@@ -214,8 +236,71 @@ pub fn on_days(
 ) -> Option<Days> {
     let form = Form { elements };
     form.one(&Role::StaticText, "New Event")?;
-    form.rows_on(days, today, known)
+    form.rows_on(days, today, known, None)
         .or_else(|| form.fields_on(days, today, known))
+}
+
+/// The same for an event on `day` alone, where the form begins on today: a small
+/// model that did not see the day there cancelled it, or saved an event on today.
+/// With the time in `when`, if it has one. `None`: that is left to the model, as
+/// it is in the form with fields.
+pub fn on_one(
+    elements: &[Element],
+    day: Day,
+    when: Option<&When>,
+    today: Day,
+    known: Option<Notation>,
+) -> Option<Days> {
+    let form = Form { elements };
+    form.one(&Role::StaticText, "New Event")?;
+    let starts = form.one(&Role::Row, "Starts")?;
+    let shown = form.told(starts).map(|e| day_of(&e.label));
+    let is_on = |text: &str| {
+        let is =
+            |d: Day| d == today && text == "Today" || known.is_some_and(|n| n.write(d) == text);
+        text == "Tomorrow" && day == today.after(1)
+            || day.is_this(text, today)
+            || is(today)
+            || is(day)
+    };
+    // 01/01/27 does not tell which is the month, and 02/01/27 can be today.
+    let of = |d: Day| (d.day, d.month as u32 + 1);
+    let (now, then) = (of(today), of(day));
+    let is_unclear = known.is_none() && (now.0 == now.1 || then == (now.1, now.0));
+    if day == today || is_unclear || !shown.clone().any(is_on) {
+        return None;
+    }
+    let steps = match when {
+        Some(when) => Some(form.rows(when)?),
+        None => None,
+    };
+    // It is one with a time first: until then, no row has a place for that.
+    if let Some(steps) = steps.clone().filter(|_| form.is_for_a_whole_day()) {
+        return Some(Days {
+            steps,
+            ..Days::default()
+        });
+    }
+    // It lasts an hour, if nothing else is said.
+    let is_late = |w: &When| w.end.is_none() && w.start.hour == 23;
+    let last = match when.is_some_and(is_late) {
+        true => day.after(1),
+        false => day,
+    };
+    let days = form.rows_on([day, last], today, known, when)?;
+    match steps {
+        Some(steps) if days.steps.is_empty() => Some(Days { steps, ..days }),
+        _ => Some(days),
+    }
+}
+
+/// The day of "Tomorrow, 10:00 am".
+fn day_of(told: &str) -> &str {
+    let (day, time) = told.rsplit_once(", ").unwrap_or((told, ""));
+    match shown(time) {
+        Some(_) => day.trim(),
+        None => told.trim(),
+    }
 }
 
 /// What is to be done about the days of an event.
@@ -438,16 +523,32 @@ impl<'a> Form<'a> {
         Some(steps)
     }
 
-    /// The form with rows that open: inside is a field for the day.
-    fn rows_on(&self, days: [Day; 2], today: Day, known: Option<Notation>) -> Option<Days> {
+    /// What the part of a row that is always there says beside its name.
+    fn told(&self, row: &'a Element) -> impl Iterator<Item = &'a Element> + Clone + use<'a> {
+        let texts = self.inside(self.head(row));
+        let texts = texts.filter(|e| e.role == Role::StaticText && e.label != row.label);
+        texts.collect::<Vec<_>>().into_iter()
+    }
+
+    fn is_for_a_whole_day(&self) -> bool {
+        let on = |e: &Element| e.label.trim() == "All Day" && e.value.as_deref() == Some("1");
+        self.all().any(on)
+    }
+
+    /// The form with rows that open: inside is a field for the day. `when`: what
+    /// [`Form::row`] sets after that, and closes the row.
+    fn rows_on(
+        &self,
+        days: [Day; 2],
+        today: Day,
+        known: Option<Notation>,
+        when: Option<&When>,
+    ) -> Option<Days> {
         let rows = [
             self.one(&Role::Row, "Starts")?,
             self.one(&Role::Row, "Ends")?,
         ];
-        let told = |row: &'a Element| {
-            let texts = self.inside(self.head(row));
-            texts.filter(|e| e.role == Role::StaticText && e.label != row.label)
-        };
+        let told = |row| self.told(row);
         let field = |row: &Element| {
             let date = |e: &&Element| {
                 let value = e.value.as_deref().unwrap_or_default();
@@ -458,12 +559,12 @@ impl<'a> Form<'a> {
         };
         let shown = rows.iter().flat_map(|row| {
             let value = field(row).and_then(|e| e.value.as_deref());
-            told(row).map(|e| e.label.as_str()).chain(value)
+            told(row).map(|e| day_of(&e.label)).chain(value)
         });
         let shown: Vec<&str> = shown.collect();
         // How it writes a day, it tells as soon as it shows one of these.
         let notation = known.or_else(|| written_as(&shown, days, today));
-        let is = |text: &str, day: Day| match text.trim() {
+        let is = |text: &str, day: Day| match day_of(text) {
             "Today" => day == today,
             "Tomorrow" => day == today.after(1),
             text => day.is_this(text, today) || notation.is_some_and(|n| n.write(day) == text),
@@ -477,13 +578,15 @@ impl<'a> Form<'a> {
                 are_set,
             })
         };
-        for (row, day) in rows.into_iter().zip(days) {
+        let timed = [when.is_some(), when.is_some_and(|w| w.end.is_some())];
+        for ((row, day), is_timed) in rows.into_iter().zip(days).zip(timed) {
             let right = told(row).any(|e| is(&e.label, day));
             let head = self.head(row);
             let title = self.one(&Role::TextField, "Title");
             match field(row) {
                 None if right => {}
                 None => return to_do(vec![press(head)]),
+                Some(_) if right && is_timed => {}
                 // It is closed again, as in [`Form::row`].
                 Some(_) if right => {
                     return to_do(std::iter::once(head).chain(title).map(press).collect());

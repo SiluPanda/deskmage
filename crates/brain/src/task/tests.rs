@@ -828,6 +828,70 @@ fn the_same_steps_are_not_done_a_third_time() {
     }
 }
 
+/// It filled in an event, pressed "Cancel", looked at another day, and said that
+/// the event was in the calendar.
+#[test]
+fn what_was_given_up_is_not_done() {
+    let step = |line: &str| {
+        let (verb, what) = line.split_once(' ').unwrap();
+        let action = match verb {
+            "press" => Action::Press {
+                target: Target::label(what),
+            },
+            "key" => Action::Key {
+                combo: what.parse().unwrap(),
+                target: None,
+            },
+            _ => Action::SetValue {
+                target: Target::label(verb),
+                value: what.into(),
+            },
+        };
+        Did::Step {
+            action: Box::new(action),
+            failed: None,
+            idle: false,
+        }
+    };
+    let gone = |request: &str, steps: &[&str]| {
+        let did: Vec<Did> = steps.iter().map(|s| step(s)).collect();
+        threw_away(request, &did)
+    };
+    let dentist = "add an event called Dentist tomorrow at 10 am to my calendar";
+    let filled = ["press Add Event", "Title Dentist", "press Cancel"];
+    for (more, want) in [
+        (&[][..], true),
+        (&["press 3", "press Search Events"], true),
+        (&["press Add Event"], true),
+        (&["press Add Event", "Title Dentist", "press Save"], false),
+        (&["press Add Event", "Title Dentist", "key Return"], false),
+        (&["press New", "Title Dentist", "press Add"], false),
+        (&["press Add Event", "Title Dentist"], false),
+        (&["press Save"], false),
+        (&["Search dentist"], true),
+    ] {
+        let steps = [&filled[..], more].concat();
+        assert_eq!(gone(dentist, &steps), want, "{more:?}");
+    }
+    // The first one is there, and the second one is not.
+    let two = ["Title Gym", "press Save", "Title Swim", "press Discard"];
+    assert!(gone("add Gym and Swim to my calendar", &two));
+    for (request, steps) in [
+        ("cancel my meeting", &filled[..]),
+        ("what is Ben's number?", &["Search Ben", "press Cancel"]),
+        (
+            "is there a dentist in my calendar?",
+            &["press Add Event", "press Cancel"],
+        ),
+        (
+            "add Gym to my calendar",
+            &["Title Gym", "press Add", "press Cancel"],
+        ),
+    ] {
+        assert!(!gone(request, steps), "{request}");
+    }
+}
+
 /// "change Oslo to Bergen and save it" was said to be done with the change.
 #[test]
 fn a_file_that_was_to_be_saved_is_saved() {

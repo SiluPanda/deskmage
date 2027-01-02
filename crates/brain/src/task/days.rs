@@ -156,6 +156,51 @@ pub(crate) fn dates(request: &str, today: &str) -> Option<(Day, Vec<Day>)> {
     (!days.is_empty()).then_some((today, days))
 }
 
+/// The day of something that `request` asks for, if it names that one and no
+/// other: "on the 3rd", "tomorrow at 10 am", "in two weeks".
+pub(crate) fn only(request: &str, today: &str) -> Option<Day> {
+    /// Words before a day that it is not on: "three days before Friday".
+    const NOT_ON: [&str; 16] = [
+        "before",
+        "after",
+        "until",
+        "till",
+        "by",
+        "since",
+        "every",
+        "each",
+        "from",
+        "to",
+        "through",
+        "thru",
+        "starting",
+        "beginning",
+        "ending",
+        "except",
+    ];
+    /// Words for what lasts longer than a day, or comes again.
+    const LONGER: [&str; 16] = [
+        "days", "nights", "week", "weeks", "weekend", "month", "months", "year", "years", "every",
+        "each", "daily", "weekly", "monthly", "yearly", "annually",
+    ];
+    let today = Day::read(today)?;
+    let said: Vec<&str> = request.split_whitespace().collect();
+    let words: Vec<String> = said.iter().map(|w| plain(w)).collect();
+    let [named] = &all(request, today)[..] else {
+        return None;
+    };
+    let (from, to) = (named.at, named.at + named.words);
+    let is = |i: usize, of: &[&str]| of.contains(&words[i].as_str());
+    let before = (0..from).rev().find(|i| !is(*i, &["the", "on"]));
+    let is_longer = (0..words.len()).any(|i| !(from..to).contains(&i) && is(i, &LONGER));
+    // "Write Friday's talk", and what stands in quotes.
+    let quotes = |w: &&str| w.matches(['"', '“', '”', '«', '»']).count();
+    let is_of = said[from..to].iter().any(|w| w.contains(['\'', '’']));
+    let is_quoted = said[..from].iter().map(quotes).sum::<usize>() % 2 == 1;
+    let is_it = !named.gone && !before.is_some_and(|i| is(i, &NOT_ON));
+    (is_it && !is_longer && !is_of && !is_quoted).then_some(named.day)
+}
+
 /// The first and the last day of something that `request` asks for, if it is on
 /// more than one: "from January 15 to January 18", "January 15-18", "the 15th
 /// until the 18th".
@@ -1089,6 +1134,43 @@ mod tests {
 
     /// What has been is told as it was, and digits only where they can be one
     /// day.
+    #[test]
+    fn the_one_day_that_something_is_on_is_known() {
+        const TODAY: &str = "Saturday, January 2, 2027";
+        let on = |request: &str| only(request, TODAY).map(|d| (d.month + 1, d.day));
+        for (request, day) in [
+            ("add Rent to my calendar on the 3rd", (1, 3)),
+            (
+                "add an event called Dentist tomorrow at 10 am to my calendar",
+                (1, 3),
+            ),
+            ("put Brunch with Leo in my calendar next Sunday", (1, 10)),
+            ("add a checkup to my calendar in two weeks", (1, 16)),
+            ("add a meeting with Ben on Monday from 2 to 3:30 pm", (1, 4)),
+            ("add a concert to my calendar on Nov 20", (11, 20)),
+            ("put \"Gym\" in my calendar on Friday", (1, 8)),
+        ] {
+            let said = on(request);
+            let sunday = request.contains("next Sunday") && said.is_some();
+            assert!(said == Some(day) || sunday, "{request}: {said:?}");
+        }
+        for request in [
+            "add a reminder to my calendar three days before January 15",
+            "add a trip to my calendar for two weeks on January 15",
+            "add Rent to my calendar on the 3rd of every month",
+            "add a holiday from January 15 to January 18",
+            "add a holiday from January 15",
+            "add gym every Friday",
+            "add Lunch on Friday and Dinner on Saturday",
+            "put \"Talk on January 15\" in my calendar",
+            "put \u{201c}Talk on January 15\u{201d} in my calendar",
+            "add Prepare Friday\u{2019}s talk to my calendar",
+            "add Lunch with Sam to my calendar",
+        ] {
+            assert_eq!(on(request), None, "{request}");
+        }
+    }
+
     #[test]
     fn a_day_that_has_been_is_the_last_one() {
         for (request, told) in [
