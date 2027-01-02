@@ -47,7 +47,7 @@ use deskmage_core::runner::{
     StepReport,
 };
 use deskmage_core::snapshot::{
-    AppContext, ChangedFields, Element, Role, Snapshot, SnapshotDelta, diff,
+    AppContext, ChangedFields, Element, Role, Snapshot, SnapshotDelta, TokenError, diff,
 };
 use deskmage_core::sovereignty::AbortCause;
 use serde::Serialize;
@@ -885,6 +885,7 @@ impl<'a> Task<'a> {
                 entries: Vec::new(),
                 next: next
                     .take()
+                    .or_else(|| return_again(&did, shown.as_deref()))
                     .or_else(|| files::step(request, &did, shown.as_deref()))
                     .or_else(|| to_the_folder(request, &did, shown.as_deref()))
                     .or_else(|| searching.back(request, &did, shown.as_deref())),
@@ -2563,6 +2564,46 @@ fn to_the_folder(request: &str, did: &[Did], screen: Option<&Snapshot>) -> Optio
         pressed(action).and_then(|t| t.label.as_deref()) == Some(&*way.label)
     });
     (!tried).then_some(step)
+}
+
+/// Return once more, if the screen changed just as it was to be pressed: some
+/// apps open a small window then that offers to complete what was written. The
+/// words are still in the field, and nothing came of them. A small model said
+/// that the reminder was on the list, which was gone with the app.
+fn return_again(did: &[Did], screen: Option<&Snapshot>) -> Option<Action> {
+    let [.., wrote, refused] = did else {
+        return None;
+    };
+    let Did::Step {
+        action: wrote,
+        failed: None,
+        ..
+    } = wrote
+    else {
+        return None;
+    };
+    let Did::Step {
+        action: refused,
+        failed: Some(StepError::Token(TokenError::Invalidated { .. })),
+        ..
+    } = refused
+    else {
+        return None;
+    };
+    let Action::Key { combo, .. } = &**refused else {
+        return None;
+    };
+    let words = words(wrote).filter(|w| !w.trim().is_empty())?;
+    let all = &screen?.elements;
+    let is_field = |e: &Element| matches!(e.role, Role::TextField | Role::TextArea);
+    let holds = |e: &Element| is_field(e) && e.focused && e.value.as_deref() == Some(words);
+    let at = all.iter().position(holds)?;
+    // What a browser offers there may be what Return would take.
+    let plain = combo.key == Key::Named(NamedKey::Return) && combo.mods.is_empty();
+    (plain && !in_page(all, at)).then_some(Action::Key {
+        combo: *combo,
+        target: None,
+    })
 }
 
 /// Is this an entry in the list beside the files?

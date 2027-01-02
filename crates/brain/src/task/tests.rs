@@ -1,8 +1,10 @@
 //! The task loop's pieces that need no engine. The loop itself runs on
 //! the simulated desktop in `crates/bench/tests/task.rs`.
 
+use deskmage_core::events::AxNotification;
 use deskmage_core::playbook::{FORMAT, Param, PlayStep, Stats};
 use deskmage_core::runner::StepError;
+use deskmage_core::snapshot::InvalidationCause;
 use deskmage_core::token::ElementToken;
 
 use super::*;
@@ -565,6 +567,76 @@ fn the_way_leads_to_the_folder_to_save_in() {
     let mut reads = home.clone();
     reads.elements.pop();
     assert_eq!(way(IDEAS, &[], &reads), None);
+}
+
+/// Return came to nothing, since a window came up at that moment.
+#[test]
+fn return_is_pressed_again_while_the_words_are_still_in_the_field() {
+    let mut s = snapshot("Reminders");
+    s.elements = vec![
+        element(Role::Cell, "Incomplete"),
+        element(Role::TextField, ""),
+    ];
+    s.elements[0].focused = true;
+    s.elements[1].focused = true;
+    s.elements[1].value = Some("Water the plants".into());
+    s.elements[1].token = ElementToken::new(7, 1);
+    let step = |action: Action, failed: Option<StepError>| Did::Step {
+        action: Box::new(action),
+        failed,
+        idle: false,
+    };
+    let wrote = || {
+        let action = Action::SetValue {
+            target: Target::token(ElementToken::new(7, 1)),
+            value: "Water the plants".into(),
+        };
+        step(action, None)
+    };
+    let changed = || {
+        StepError::Token(TokenError::Invalidated {
+            token: ElementToken::new(6, 1),
+            cause: InvalidationCause::Ax(AxNotification::WindowCreated),
+        })
+    };
+    let key = |name: &str, failed| {
+        let combo = name.parse().unwrap();
+        step(
+            Action::Key {
+                combo,
+                target: None,
+            },
+            failed,
+        )
+    };
+    let did = [wrote(), key("Return", Some(changed()))];
+    let Some(Action::Key { combo, .. }) = return_again(&did, Some(&s)) else {
+        panic!("no step");
+    };
+    assert_eq!(combo.to_string(), "Return");
+    // Once. Not if it was pressed, or refused for another reason.
+    for did in [
+        vec![
+            wrote(),
+            key("Return", Some(changed())),
+            key("Return", Some(changed())),
+        ],
+        vec![wrote(), key("Return", None)],
+        vec![wrote(), key("Return", Some(StepError::Disabled))],
+        vec![wrote(), key("cmd+s", Some(changed()))],
+        vec![key("Return", Some(changed()))],
+    ] {
+        assert!(return_again(&did, Some(&s)).is_none(), "{did:?}");
+    }
+    // The field is empty again: it was taken.
+    let mut taken = s.clone();
+    taken.elements[1].value = Some(String::new());
+    assert!(return_again(&did, Some(&taken)).is_none());
+    // In a page, a browser may offer something else there.
+    let mut page = s.clone();
+    page.elements[0] = element(Role::WebArea, "");
+    page.elements[1].parent = Some(0);
+    assert!(return_again(&did, Some(&page)).is_none());
 }
 
 /// A form that is filled in and still open: what was pressed last did nothing,

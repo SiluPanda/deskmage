@@ -749,6 +749,16 @@ async fn app_identity_does_not_depend_on_launch_services() {
     assert!(matches!(gone, Err(PlatformError::NotFound(_))), "{gone:?}");
 }
 
+/// Safari is no item of /Applications that is not hidden, and every Mac has it.
+#[tokio::test(flavor = "multi_thread")]
+async fn safari_is_among_the_installed_apps() {
+    let names = MacAccessibility::new().installed().await.unwrap();
+    for name in ["Calculator", "Finder", "Safari", "Terminal"] {
+        let of_it = names.iter().filter(|n| *n == name).count();
+        assert_eq!(of_it, 1, "{name}: {names:?}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_field_is_targeted_by_the_caption_it_shares_its_label_with() {
     if skip_desktop_test() {

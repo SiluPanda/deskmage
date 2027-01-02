@@ -70,6 +70,13 @@ All notable changes to `deskmage` are documented in this file.
   often shows "Cancel" or "Undo" for some seconds. A newer local model pressed that right after the
   step you had approved, and then said that it was done. The local model no longer gets to see such a
   button, unless you ask for it: "delete it, then undo that".
+- **Safari opens.** Deskmage could not open Safari on a Mac if it was not running yet: it said that no app
+  is called that. macOS keeps Safari apart from the other apps, and only a hidden link is where they are.
+- **Apps by the names that you see.** "Voice Memos" and "Find My" are found, although their files are
+  called "VoiceMemos" and "FindMy".
+- **Return is pressed again if it was lost.** When you ask for a reminder, a small window with
+  suggestions can come up just as Return is to be pressed. The reminder was written and not kept, and
+  the local model said that it was on the list.
 - **"ideas.txt" is a text file on a Mac.** TextEdit begins with rich text. A new file that you had asked
   for as "ideas.txt" was saved as "ideas.txt.rtf", and the local model said that it was done. Now
   Deskmage makes the new document plain text first.

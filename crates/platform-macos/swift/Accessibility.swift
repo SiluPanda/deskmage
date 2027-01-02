@@ -2191,6 +2191,9 @@ private func perform(
 private let appDirectories = [
     "/Applications", "/Applications/Utilities", "/System/Applications",
     "/System/Applications/Utilities", NSHomeDirectory() + "/Applications",
+    // Safari is updated apart from the system. What stands for it in
+    // /Applications is a hidden link, which is not among the items there.
+    "/System/Cryptexes/App/System/Applications",
 ]
 
 /// The apps in those folders, and in the folders inside them that are not

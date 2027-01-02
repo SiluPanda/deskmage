@@ -50,8 +50,9 @@ pub fn is_everywhere(name: &str) -> bool {
 }
 
 /// The names that `name` may stand for, likeliest first: what other systems
-/// call it ("Finder"), or else the only app of `installed` with those words
-/// in its name ("Chrome").
+/// call it ("Finder"), or else the only app of `installed` that is called so
+/// but for the spaces ("Voice Memos" is VoiceMemos), or that has those words in
+/// its name ("Chrome").
 pub fn other_names(name: &str, installed: &[String]) -> Vec<String> {
     let key = label_key(name);
     if key.is_empty() {
@@ -61,9 +62,15 @@ pub fn other_names(name: &str, installed: &[String]) -> Vec<String> {
         let others = names.iter().filter(|n| label_key(n) != key);
         return others.map(|n| n.to_string()).collect();
     }
-    let mut with_it = installed.iter().filter(|a| in_name(a, &key));
-    let only = with_it.next().filter(|_| with_it.next().is_none());
-    only.cloned().into_iter().collect()
+    let in_one = |s: &str| s.replace(' ', "");
+    let is_it = |a: &String| in_one(&label_key(a)) == in_one(&key);
+    let it = only(installed.iter().filter(|a| is_it(a)));
+    let it = it.or_else(|| only(installed.iter().filter(|a| in_name(a, &key))));
+    it.cloned().into_iter().collect()
+}
+
+fn only<T>(mut all: impl Iterator<Item = T>) -> Option<T> {
+    all.next().filter(|_| all.next().is_none())
 }
 
 /// At most [`MAX_NAMED`] of `installed`: those that share a word with
@@ -103,6 +110,24 @@ mod tests {
         assert_eq!(other_names("Chr", &mac), [""; 0]);
         assert_eq!(other_names("Photoshop", &mac), [""; 0]);
         assert_eq!(other_names(" ", &mac), [""; 0]);
+    }
+
+    /// The Mac shows "Voice Memos", "Find My" and "Zoom" below the icons.
+    #[test]
+    fn a_name_is_known_without_its_spaces() {
+        let mac = apps(&[
+            "FindMy",
+            "Photo Booth",
+            "TextEdit",
+            "VoiceMemos",
+            "Voice Memos Helper",
+            "zoom.us",
+        ]);
+        assert_eq!(other_names("Voice Memos", &mac), ["VoiceMemos"]);
+        assert_eq!(other_names("find my", &mac), ["FindMy"]);
+        assert_eq!(other_names("Photobooth", &mac), ["Photo Booth"]);
+        assert_eq!(other_names("Text Edit", &mac), ["TextEdit"]);
+        assert_eq!(other_names("Zoom", &mac), ["zoom.us"]);
     }
 
     #[test]
