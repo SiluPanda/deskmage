@@ -2043,6 +2043,54 @@ fn a_bar_above_the_page_does_not_hide_that() {
     }
 }
 
+/// From half a year ahead on, a page without its year was taken for the one before
+/// today. The calendar was no longer turned, and a concert in November went to July.
+#[test]
+fn a_page_is_turned_over_all_the_months_on_the_way() {
+    let today = Day::read("Saturday, January 2, 2027").unwrap();
+    let on = |request: &str| days::dates(request, "Saturday, January 2, 2027").unwrap().1[0];
+    let concert = on("a concert on Nov 20");
+    // What the calendar has over its weeks, if it tells more than the month.
+    let page = |month: usize, over: &[&str]| {
+        let days = [1..=days::length(month, 2027), 1..=7];
+        let mut s = (*little_month(&["", days::MONTHS[month], ""], &days)).clone();
+        for text in over {
+            s.elements
+                .push(element(s.elements.len(), "static_text", text));
+        }
+        s
+    };
+    let left =
+        |s: &Snapshot, to: Day| month::on_to(&s.elements, today, to).map(|t| (t.button, t.times));
+    for m in 0..10 {
+        let weeks = format!("{}–{}", days::MONTHS[(m + 11) % 12], days::MONTHS[m]);
+        let year = if m == 0 { "2026–2027" } else { "2027" };
+        for over in [vec![], vec![weeks.as_str(), year]] {
+            assert_eq!(
+                left(&page(m, &over), concert),
+                Some((3, 10 - m)),
+                "{m} {over:?}"
+            );
+        }
+    }
+    for over in [vec![], vec!["October–November", "2027"]] {
+        assert_eq!(left(&page(10, &over), concert), None, "{over:?}");
+    }
+    // Before today, and after the day.
+    assert_eq!(left(&page(11, &[]), concert), Some((3, 11)));
+    assert_eq!(
+        left(&page(5, &[]), on("the dentist on April 3")),
+        Some((1, 2))
+    );
+    // Those of another year, as the calendar tells. A year by itself may be any.
+    assert_eq!(
+        left(&page(10, &["November", "2026"]), concert),
+        Some((3, 12))
+    );
+    assert_eq!(left(&page(7, &["July–August", "2026"]), concert), None);
+    assert_eq!(left(&page(10, &["Photos", "2026"]), concert), None);
+}
+
 /// The little month of GNOME's Calendar 46 has two buttons called "2" in
 /// December, and only the order they are in tells which is January's.
 #[test]

@@ -38,6 +38,10 @@ All notable changes to `deskmage` are documented in this file.
 - **A file goes into the folder that you name.** Asked for "a text file called ideas.txt in
   Documents", the local model sometimes saved it where the dialog happened to start, and said that it
   was in Documents. Now it is told what leads to your folder, as it was for new folders before.
+- **A date more than half a year ahead gets into the right month.** The little month in GNOME's
+  Calendar does not say its year. On the way from January to November, Deskmage took July for the
+  one of last year, stopped there, and "a concert on Nov 20" went to July 20. It said that it was in
+  the calendar on November 20. Now it goes by the year over the weeks, or else by the way.
 - **A form is no longer sent before it is filled in.** Asked to "apply for the job as …", the
   local model pressed "Apply now" first, then filled in the fields, and pressed it again. Now a
   step that sends something in a web page or a dialog waits while fields of its form are empty,

@@ -86,7 +86,7 @@ pub fn instead(elements: &[Element], i: usize, today: Day, dates: &[Day]) -> Opt
         // Which of them?
         return None;
     };
-    let away = away(pressed.page, today, *to);
+    let away = away(elements, pressed.page, today, *to);
     if pressed.is(away, to.day) {
         return None;
     }
@@ -105,7 +105,7 @@ pub fn instead(elements: &[Element], i: usize, today: Day, dates: &[Day]) -> Opt
 pub fn on_to(elements: &[Element], today: Day, to: Day) -> Option<Paging> {
     let shown = days(elements);
     let page = shown.values().next()?.page;
-    let away = away(page, today, to);
+    let away = away(elements, page, today, to);
     let there = shown.values().any(|s| s.page != page || s.is(away, to.day));
     if there {
         return None;
@@ -113,19 +113,54 @@ pub fn on_to(elements: &[Element], today: Day, to: Day) -> Option<Paging> {
     turn(elements, page, away, to)
 }
 
-/// How many months it is from a page to the one with the day `to`. Without
-/// its year, a page is taken for the one that is wanted, or else for the
-/// nearest to today.
-fn away((month, year, _): Page, today: Day, to: Day) -> i64 {
+/// How many months it is from a page to the one with the day `to`. A page that
+/// does not say its year is of one that is told beside it. Else it is taken for
+/// the one that is wanted, for one on the way there from today, or for the
+/// nearest to today: on the way from January to November, July was taken for
+/// the one before, and a concert went there.
+fn away(elements: &[Element], (month, year, _): Page, today: Day, to: Day) -> i64 {
     let count = |year: u32, month: usize| i64::from(year) * 12 + month as i64;
     let (wanted, now) = (count(to.year, to.month), count(today.year, today.month));
-    let near = (today.year - 1..=today.year + 1).map(|y| count(y, month));
+    let on_the_way = now.min(wanted)..=now.max(wanted);
+    let told = years(elements);
+    let near = |told: &[u32]| {
+        let years =
+            (today.year - 1..=today.year + 1).filter(|y| told.is_empty() || told.contains(y));
+        let all = years.map(|y| count(y, month));
+        all.min_by_key(|n| (!on_the_way.contains(n), (n - now).abs()))
+    };
     let shown = match year {
         Some(y) => count(y, month),
-        None if month == to.month => wanted,
-        None => near.min_by_key(|n| (n - now).abs()).unwrap_or(now),
+        None => match near(&told).filter(|_| !told.is_empty()) {
+            Some(shown) => shown,
+            None if month == to.month => wanted,
+            None => near(&[]).unwrap_or(now),
+        },
     };
     wanted - shown
+}
+
+/// The years that are told beside names of months: GNOME's Calendar has "June–July"
+/// and "2027" over the weeks, and nothing but "July" over its little month.
+fn years(elements: &[Element]) -> Vec<u32> {
+    fn words(e: &Element) -> Vec<&str> {
+        let all = e.label.split(|c: char| !c.is_alphanumeric());
+        all.filter(|w| !w.is_empty()).collect()
+    }
+    let year = |w: &&str| w.parse().ok().filter(|_| w.len() == 4);
+    let months = |e: &Element| {
+        let words = words(e);
+        !words.is_empty() && words.iter().all(|w| month_of(w).is_some())
+    };
+    let mut out = Vec::new();
+    for (i, e) in elements.iter().enumerate() {
+        let all: Option<Vec<u32>> = words(e).iter().map(year).collect();
+        let beside = &elements[i.saturating_sub(1)..(i + 2).min(elements.len())];
+        if beside.iter().any(months) {
+            out.extend(all.unwrap_or_default());
+        }
+    }
+    out
 }
 
 fn turn(elements: &[Element], page: Page, away: i64, to: Day) -> Option<Paging> {
