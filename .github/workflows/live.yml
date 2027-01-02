@@ -1,22 +1,161 @@
 name: Live
-on:
-  push:
-    branches: ["live/**"]
-permissions:
-  contents: read
-  actions: read
+# Throwaway: what is new since 0.3.7, on real desktops: pages that move, that are scrolled, or that never finish loading, and the wheel. "old" is 0.3.7 as it is out.
+on: { push: { branches: ["live/**"] } }
+# The add-on under test lies in a draft, which only a token that may write can read.
+permissions: { contents: write, actions: read }
+env: { CARGO_INCREMENTAL: 0, CARGO_PROFILE_RELEASE_LTO: "off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16", AWS_LC_SYS_PREBUILT_NASM: "1", RUST_TOOLCHAIN: "1.100.1", PYTHONIOENCODING: utf-8, PYTHONUTF8: "1", ADDON: "988336813", ADDON_SIZE: "96_661_376", ADDON_SHA: "026795fbfd5b606835d15ede6e66b0752d8204b143ebb1399afcde06f4541ee5" }
 jobs:
-  probe:
-    name: probe ${{ matrix.what }} (macos-26)
-    runs-on: macos-26
-    timeout-minutes: 20
-    strategy: { fail-fast: false, matrix: { what: [chrome] } }
+  unit:
+    name: all unit tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy: { fail-fast: false, matrix: { os: [macos-latest, ubuntu-latest, windows-latest] } }
     steps:
+      - name: Keep line endings as committed
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
-      - name: Probe
+      - name: What the tests need on Linux
+        if: runner.os == 'Linux'
         run: |
-          python3 -m pip install -q --break-system-packages pillow; swiftc -O -o places/probe places/probe.swift; mkdir results; cd places
-          CASES=probe SETTLE=5 PROBE="$PWD/probe" BROWSERS="${{ matrix.what }}" python3 places.py out new=/usr/bin/true 2>&1 | tee ../results/result.txt
+          sudo apt-get update -qq; sudo apt-get install -y -qq --no-install-recommends fonts-dejavu-core bubblewrap > /dev/null
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0; fi
+      - name: Test
+        shell: bash
+        env:
+          DESKMAGE_SKIP_DESKTOP_TESTS: ${{ runner.os == 'macOS' && 'a hosted runner is a shared virtual Mac with no speaker' || '' }}
+          DESKMAGE_REQUIRE_SANDBOX: ${{ runner.os == 'Linux' && '1' || '' }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal && rustup default "$RUST_TOOLCHAIN"
+          cargo test --workspace --locked --no-fail-fast
+  build-mac:
+    name: build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy: { matrix: { os: [macos-26] } }
+    steps: &build
+      - name: Keep line endings as committed
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Build
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal && rustup default "$RUST_TOOLCHAIN"
+          mkdir bin; x=$([ "$RUNNER_OS" = Windows ] && echo .exe || true)
+          # "plain" is the new one as it is, for the published add-on; "new" wants the add-on under test.
+          for name in $([ "$RUNNER_OS" = Linux ] && echo plain || true) new old; do
+            if [ "$name" = old ]; then
+              git fetch -q --depth 1 origin refs/tags/v0.3.7; rm -rf crates; git checkout -q FETCH_HEAD -- crates Cargo.toml Cargo.lock
+              [ ! -e crates/core/src/places.rs ]
+            fi
+            if [ "$name" = new ]; then
+              perl -pi -e "s/48_344_960/$ADDON_SIZE/; s/f95311f0b6486174aafddb5d30e3db1b2441c8dce4a40e114599dff6e0092470/$ADDON_SHA/" crates/brain/src/models/catalog.rs
+              grep -c "$ADDON_SHA" crates/brain/src/models/catalog.rs
+            fi
+            cargo build --release --locked -p deskmage-cli
+            cp "target/release/deskmage$x" "bin/deskmage-$name$x"; "bin/deskmage-$name$x" --version
+          done
+      - uses: actions/upload-artifact@v4
+        with: { name: "bin-${{ matrix.os }}", path: bin }
+  mac:
+    needs: build-mac
+    name: ${{ matrix.what }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26]
+        what: ["real", "places chrome", "places edge", "before chrome", "forms 0 6", "forms 6 12", "mac24 new", "guard", "press 112 20", "apps new", "places safari", "places firefox"]
+    steps: &trial
+      - name: Keep line endings as committed
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: "bin-${{ matrix.os }}", path: bin }
+      - name: Let the runner watch and post input events
+        if: runner.os == 'macOS'
+        run: |
+          for service in kTCCServiceListenEvent kTCCServicePostEvent; do
+            sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" "
+              CREATE TEMP TABLE t AS SELECT * FROM access WHERE service = 'kTCCServiceAccessibility'
+                AND client IN ('/bin/bash', '/opt/hca/hosted-compute-agent');
+              UPDATE t SET service = '$service';
+              INSERT OR REPLACE INTO access SELECT * FROM t;"
+          done
+          swiftc -O -o ask/play ask/play.swift; swiftc -O -o places/showing places/showing.swift
+      - name: A desktop
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq; sudo apt-get install -y -qq --no-install-recommends xvfb openbox at-spi2-core dbus-x11 scrot libglib2.0-bin gsettings-desktop-schemas dconf-gsettings-backend > /dev/null
+      - name: The trial
+        shell: bash
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          set -o pipefail; read -r what a b <<< "${{ matrix.what }}"; mkdir -p results; x=; at="$PWD/bin"; run=(env)
+          case "$RUNNER_OS" in
+            Windows) x=.exe; at="$(cygpath -w "$at")\\" ;;
+            Linux) at="$at/"; run=(dbus-run-session -- bash "$PWD/lost/desk.sh") ;;
+            macOS) at="$at/" ;;
+          esac
+          chmod +x bin/* lost/fake/llama-server; py="$(command -v python3 || command -v python)"
+          both=("new=${at}deskmage-new$x"); if [ "$what" = before ]; then both=("old=${at}deskmage-old$x" "${both[@]}"); fi
+          if [ "$what" = press ] && [ "$RUNNER_OS" != Windows ]; then export PATH="$PWD/lost/fake:$PATH"; fi
+          case "$what" in
+            guard | there) ;;
+            places | before | files) "$py" -m pip install -q --break-system-packages pillow || "$py" -m pip install -q pillow ;;
+            *) export DESKMAGE_MODELS="$PWD/models-new"; mkdir -p "$DESKMAGE_MODELS/deskmage-e2b"; if [ "$RUNNER_OS" = Windows ]; then export DESKMAGE_MODELS="$(cygpath -w "$DESKMAGE_MODELS")"; fi
+               gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$ADDON" > models-new/deskmage-e2b/deskmage-e2b.gguf; ls -l models-new/deskmage-e2b
+               "bin/deskmage-new$x" models pull --yes 2>&1 | tail -3 ;;
+          esac
+          case "$what" in
+            places) cd places; if [ "$RUNNER_OS" = macOS ]; then export SHOWING="$PWD/showing"; fi; BROWSERS="$a" SCALE="$b" "${run[@]}" "$py" places.py out "${both[@]}" ;;
+            before) cd places; if [ "$RUNNER_OS" = macOS ]; then export SHOWING="$PWD/showing"; fi; CASES=long,boxes BROWSERS="$a" "${run[@]}" "$py" places.py out "${both[@]}" ;;
+            files) cd places; CASES=files BROWSERS=none SCALE="$a" "${run[@]}" "$py" places.py out "${both[@]}" ;;
+            there) cd places; "${run[@]}" "$py" there.py out "${both[@]}" ;;
+            guard) cd ask; "${run[@]}" "$py" guard.py 30 "${both[@]}" ;;
+            real) cd ask; "${run[@]}" "$py" real.py 40 "${both[@]}" ;;
+            press) cd lost; KINDS=now,late,below,nothing,leave,send,later,flyer "${run[@]}" "$py" press.py "$a" "$b" "${both[@]}" ;;
+            forms) cd osforms; BIN="${at}deskmage-new$x" SET=blind LIMIT=900 "${run[@]}" "$py" osforms.py "$a" "$b" ;;
+            mac24) bash ask/mac24.sh ask/out "${at}deskmage-$a" ;;
+            apps) if [ "$RUNNER_OS" = macOS ]; then scripts/live-macos.sh apps "${at}deskmage-$a"; else powershell -File scripts/live-windows.ps1 -Out apps -Deskmage "${at}deskmage-$a$x"; fi ;;
+          esac 2>&1 | tee "$GITHUB_WORKSPACE/results/result.txt"
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: "probe-${{ matrix.what }}", path: results }
+        with: { name: "${{ matrix.os }}-${{ strategy.job-index }}", path: "results\nask/out\nlost/out\nosforms/out\nplaces/out\napps" }
+  build-linux:
+    name: build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy: { matrix: { os: [ubuntu-24.04] } }
+    steps: *build
+  linux:
+    needs: build-linux
+    name: ${{ matrix.what }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04]
+        what: ["guard", "real", "forms 0 12", "places chrome", "places firefox", "before chrome"]
+    steps: *trial
+  build-windows:
+    name: build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy: { matrix: { os: [windows-latest] } }
+    steps: *build
+  windows:
+    needs: build-windows
+    name: ${{ matrix.what }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+        what: ["real", "forms 0 12", "apps new", "places chrome", "places firefox", "before chrome"]
+    steps: *trial

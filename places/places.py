@@ -24,7 +24,7 @@ import base64, http.server, io, json, os, pathlib, re, shutil, signal, socketser
 if os.environ.get("CI") != "true": sys.exit("only on a machine that is thrown away")
 WIN, MAC = os.name == "nt", sys.platform == "darwin"
 out = pathlib.Path(sys.argv[1]).resolve(); out.mkdir(parents=True, exist_ok=True); programs = [a.split("=", 1) for a in sys.argv[2:]]
-CASES = os.environ.get("CASES", "places,hang,rows,long,late,moves,bar,secret,over,inner,files").split(","); ONLY = [x for x in os.environ.get("BROWSERS", "").split(",") if x]
+CASES = os.environ.get("CASES", "places,hang,rows,long,boxes,late,moves,bar,secret,over,inner,files").split(","); ONLY = [x for x in os.environ.get("BROWSERS", "").split(",") if x]
 # On Linux a browser is ended by the folder of its profile. That has to be one of this run alone: "/tmp" is in the command lines of others, too.
 if not (WIN or MAC) and tempfile.gettempdir().rstrip("/") in ("/tmp", "/var/tmp"): tempfile.tempdir = tempfile.mkdtemp(prefix="places-")
 OWN = tempfile.gettempdir()
@@ -54,6 +54,9 @@ def page(n, kind):
     if kind == "inner": return f"""<!doctype html><html lang=en><meta charset=utf-8><title>Toppings {n}</title><style>{STYLE} #box{{height:330px;width:420px;overflow:auto;border:1px solid #333;margin-top:20px}}</style><b id=fixed>Fixed title</b>
 <h1>Choose toppings</h1><p>In the box.</p><div id=box tabindex=0 role=region aria-label="All toppings"><ul id=rows>{"".join(f'<li><a href="#r{i}">Row {i}</a></li>' + ('<li><label><input type=checkbox id=extra> Extra cheese</label></li>' if i == 24 else '') for i in range(60))}</ul></div>
 <p style="height:1600px">The rest of the page.</p><script>const N = {n};{TALK}</script></html>"""
+    if kind == "boxes": return f"""<!doctype html><html lang=en><meta charset=utf-8><title>Your stay {n}</title><style>{STYLE}</style><h1>How was your stay?</h1>
+<fieldset><legend>Was it quiet?</legend><label><input type=radio name=q id=yes> Yes</label> <label><input type=radio name=q id=no> No</label></fieldset>
+<p><label><input type=checkbox id=news checked> Newsletter</label></p><p><label><input type=checkbox id=sms> Messages</label></p><p><input id=more aria-label="Anything else?"></p><script>const N = {n};{TALK}</script></html>"""
     wait = {"late-text": "Loading…", "late-wheel": "<span role=progressbar style='display:inline-block;width:20px;height:20px;border:3px solid #999;border-radius:50%'></span>"}.get(kind, "")
     more = f"more.innerHTML = `{wait}`; setTimeout(() => more.innerHTML = '<b>There are 37 books</b>', 3000)" if wait else "more.innerHTML = '<b>Here is more</b>'"
     return f"""<!doctype html><html lang=en><meta charset=utf-8><title>Order a pizza {n}</title><style>{STYLE}</style><b id=fixed>Fixed title</b>
@@ -210,6 +213,17 @@ def rows(who, case, name, program):
         bad = len(set(has) ^ set(real)); wrong += bad > 2; log.append(f"{has[0]}-{has[-1]}" if has else "none"); log.append(f"(really {real[0]}-{real[-1]})" if real and bad else ""); return "scroll down" if k <= 3 else "done You are further down now."
     code, said, s = task(program, "scroll down three times", answer, "--planner-prompt", "compact"); lost = [i for i in range(min(seen, default=0), max(seen, default=0)) if i not in seen]
     verdict(who, case, name, "no row is passed over", len(seen) > 8 and not lost, f"{' '.join(x for x in log if x)}; never seen: {lost or 'none'}; code {code}, {s:.1f} s, {said.splitlines()[-1][:330] if said else ''}"); verdict(who, case, name, "each question has the rows on the screen", len(seen) > 8 and not wrong, f"{wrong} of {len([x for x in log if x and x[0] != '('])} not")
+def boxes(who, case, name, program):
+    """Is the model told of each box whether it is on, in the first question and after it ticked some?"""
+    n = show(who, "boxes")
+    if n is None: return verdict(who, case, name, "the page comes", False)
+    saw, times = [], [time.time()]
+    def answer(k, text, _):
+        lines = re.findall(r'^(\d+) (?:radio_button|check_box) "(Yes|No|Newsletter|Messages)"(?: ="([^"]*)")?', screen(text), re.M); saw.append({b: v for _, b, v in lines}); times.append(time.time()); at = {b: i for i, b, _ in lines}
+        return f'press {at["No"]} "No"\npress {at["Messages"]} "Messages"' if k == 1 and {"No", "Messages"} <= set(at) else "done It is filled in."
+    code, said, s = task(program, "quiet no, and tick Messages", answer, "--planner-prompt", "compact"); after = js(n, "[yes, no, news, sms].map(x => x.checked ? '1' : '0').join('')"); took = " ".join(f"{b - a:.1f}" for a, b in zip(times, times[1:]))
+    told_ = ["".join(x.get(b, "-") or "?" for b in ("Yes", "No", "Newsletter", "Messages")) for x in saw]; more = f"told {told_} (? = nothing said), the page has {after}, asked after {took} s, code {code}, {s:.1f} s, {said.splitlines()[-1][:200] if said else ''}"
+    verdict(who, case, name, "the model knows which boxes are on", told_[:1] == ["0010"], more); verdict(who, case, name, "the boxes get ticked", after == "0111", more); verdict(who, case, name, "the model knows that they are on now", told_[1:2] == ["0111"], more)
 def long(who, case, name, program):
     """A page of 2,500 rows, scrolled half the way down: has each question the rows that are in view, and no others?"""
     n = show(who, "long", h=640)
@@ -373,7 +387,7 @@ def probe(who, case, name, program):
 if WIN and os.environ.get("SCALE"): scale_to(int(os.environ["SCALE"]))
 for who in BROWSERS:
     say(f"\n======== {who}")
-    for case, f in (("places", places), ("hang", places), ("rows", rows), ("long", long), ("late", late), ("moves", moves), ("bar", bar), ("secret", secret), ("over", over), ("inner", inner), ("probe", probe)):
+    for case, f in (("places", places), ("hang", places), ("rows", rows), ("long", long), ("boxes", boxes), ("late", late), ("moves", moves), ("bar", bar), ("secret", secret), ("over", over), ("inner", inner), ("probe", probe)):
         if case not in CASES: continue
         for name, program in programs:
             try: f(who, case, name, program)
