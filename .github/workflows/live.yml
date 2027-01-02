@@ -98,7 +98,7 @@ jobs:
             press) cd lost; KINDS=now,late,below,nothing,leave,send,later,flyer "${run[@]}" "$py" press.py "$a" "$b" "${both[@]}" ;;
             forms) cd osforms; BIN="${at}deskmage-new$x" SET=blind LIMIT=900 "${run[@]}" "$py" osforms.py "$a" "$b" ;;
             mac24) bash ask/mac24.sh ask/out "${at}deskmage-$a" "$b" ;;
-            apps) if [ "$RUNNER_OS" = macOS ]; then scripts/live-macos.sh apps "${at}deskmage-$a"; else powershell -File scripts/live-windows.ps1 -Out apps -Deskmage "${at}deskmage-$a$x"; fi ;;
+            apps) if [ "$RUNNER_OS" = macOS ]; then bash ask/names.sh "${at}deskmage-$a"; scripts/live-macos.sh apps "${at}deskmage-$a"; else powershell -File scripts/live-windows.ps1 -Out apps -Deskmage "${at}deskmage-$a$x"; fi ;;
           esac 2>&1 | tee "$GITHUB_WORKSPACE/results/result.txt"
       - uses: actions/upload-artifact@v4
         if: always()
