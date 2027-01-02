@@ -150,7 +150,7 @@ c_divide() { { told divide; shown Calculator; } | grep -qw 135; }
 c_scientific() { shown Calculator | grep -qiE '^(sin|sine|cos|cosine|tan|tangent)$'; }
 c_plants() { [ "$(rows '*reminders*/Data-*.sqlite' "select count(*) from ZREMCDREMINDER where ZTITLE like '%water the plants%'")" -gt 0 ]; }
 c_done() { [ "$(rows '*reminders*/Data-*.sqlite' "select count(*) from ZREMCDREMINDER where ZTITLE like '%water the plants%' and ZCOMPLETED = 1")" -gt 0 ]; }
-c_packing() { [ "$(rows '*/NoteStore.sqlite' "select count(*) from ZICCLOUDSYNCINGOBJECT where (ZTITLE1 like '%packing%' or ZSNIPPET like '%packing%') and (ZTITLE1 || ' ' || coalesce(ZSNIPPET, '')) like '%charger%'")" -gt 0 ]; }
+c_packing() { shown Notes | tr '\n' ' ' | grep -i 'packing' | grep -i 'passport' | grep -i 'charger' | grep -qi 'socks'; }  # its database keeps only the first lines
 c_timer() { shown Clock | grep -qE '(^|[^0-9])0?[45][:.][0-5][0-9]([^0-9]|$)|[45] min'; }
 c_alarm() { shown Clock | grep -q "6:45"; }
 c_lunch() { shown Calendar | grep -qi "lunch with sam.*$friday at 1:00"; }

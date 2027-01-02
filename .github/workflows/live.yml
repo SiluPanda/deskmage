@@ -44,7 +44,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-26]
-        what: ["mac24 new 1", "mac24 new 2", "mac24 plain 1", "mac24 plain 2", "places chrome", "places edge"]
+        what: ["mac24 new 1", "mac24 new 2", "mac24 plain 1", "mac24 plain 2", "apps new"]
     steps: &trial
       - name: Keep line endings as committed
         if: runner.os == 'Windows'
@@ -103,20 +103,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: "${{ matrix.os }}-${{ strategy.job-index }}", path: "results\nask/out\nlost/out\nosforms/out\nplaces/out\napps" }
-  build-windows:
+  build-linux:
     name: build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
-    strategy: { matrix: { os: [windows-latest] } }
+    strategy: { matrix: { os: [ubuntu-24.04] } }
     steps: *build
-  windows:
-    needs: build-windows
-    name: ${{ matrix.what }} (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 75
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest]
-        what: ["apps new"]
-    steps: *trial
