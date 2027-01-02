@@ -2407,7 +2407,9 @@ fn says_send(label: &str) -> bool {
         let has = |words: &[&str]| words.iter().any(|p| contains_phrase(f, p));
         let is_a_post = || {
             let rest = A_POST.iter().find_map(|p| f.strip_prefix(p));
-            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+            // But "Blog post: Post" posts it.
+            let only_names_it = |rest: &str| rest.is_empty() || rest.starts_with(' ');
+            rest.is_some_and(|rest| only_names_it(rest) && !contains_phrase(rest, "post"))
         };
         let other = |p: &&&str| **p != "post" || !has(THE_POST) && !is_a_post();
         let mut words = SEND_WORDS.iter().filter(other);

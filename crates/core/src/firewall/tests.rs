@@ -968,6 +968,7 @@ fn the_post_is_no_order_to_post() {
         "Post now",
         "Send by post",
         "Publish blog post",
+        "Blog post: Post",
         "Send blog post",
         "Post comment",
         "P o s t",

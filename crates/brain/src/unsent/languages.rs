@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use super::{Gap, Word, is};
+use super::{Gap, Word, before_the_answers, is};
 
 /// What a language calls it.
 struct Language {
@@ -651,9 +651,32 @@ pub(super) fn sign(words: &[Word], spoken: &Spoken) -> Option<&'static str> {
 
 /// Does a clause of `words` order to send something?
 pub(super) fn orders(words: &[Word]) -> bool {
-    let orders = |l: &Language| l.clauses(words).iter().any(|c| l.orders(c));
+    let orders = |l: &Language| {
+        let clauses = l.clauses(words);
+        // "I want to book, but only show me what there is"
+        let asked = before_the_answers(words).iter().any(|w| w.asks);
+        let asks = asked || clauses.iter().any(|c| l.has(c, l.hints).is_some());
+        let is_wish = |c: &[String]| {
+            WISHES
+                .split_whitespace()
+                .any(|w| c.first().is_some_and(|c| c == w))
+        };
+        clauses.iter().any(|c| l.orders(c) && !(asks && is_wish(c)))
+    };
     Spoken::of(words).languages().any(orders)
 }
+
+/// "I want", "I need"
+const WISHES: &str = "quiero quisiera necesito queremos quero queria preciso gostaria";
+
+/// How and where something is done is a question, and no order to do it.
+const HOW: &str = "como donde cuando onde quando comment ou quand wie wo wann come dove hoe waar \
+                   wanneer hur var nar jak gdzie kiedy nasil nerede bagaimana dimana kapan";
+
+/// What one writes down somewhere: "registre o nome"
+const WRITTEN_DOWN: &str = "nome nombre telefone telefono numero email correo endereco direccion data datas fecha \
+                            dados datos valor valores codigo idade edad hora horario resultado resultados \
+                            mano mao hoja folha planilha";
 
 /// An order to send something is short. This is about how long.
 const ORDER: usize = 40;
@@ -771,8 +794,24 @@ impl Language {
             let at = |w| self.find(clause, w).is_some_and(|(at, _)| at == 0);
             one_of.split(' ').any(at)
         };
-        let ends =
-            || self.has(clause, self.order).is_some() && self.has(clause, self.fill).is_none();
+        let is_one_of = |w: &String, all: &str| all.split_whitespace().any(|a| a == w);
+        let mut first = clause.iter().skip(1).take(3);
+        if clause.first().is_some_and(|w| w.starts_with("regist"))
+            && first.any(|w| is_one_of(w, WRITTEN_DOWN))
+        {
+            return false;
+        }
+        let asked = || {
+            let how = clause.iter().position(|w| is_one_of(w, HOW));
+            let orders = self.order.split(' ');
+            let mut orders = orders.filter_map(|w| self.find(clause, w).map(|(at, _)| at));
+            how.is_none_or(|how| orders.any(|at| at < how))
+        };
+        let ends = || {
+            self.has(clause, self.order).is_some()
+                && self.has(clause, self.fill).is_none()
+                && asked()
+        };
         begins(self.order) || begins(self.please) && ends()
     }
 

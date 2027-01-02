@@ -138,6 +138,14 @@ const FIRST: &[&str] = &[
     "once|after|when|if|until|unless|soon - gives|says|nods|agrees|approves|confirms|signs",
     "SEND|DO it? ~ can wait",
     "WHO LOOK ~ first|before|beforehand",
+    // Somebody wants a say in it: "after I confirm", "if we agree to that",
+    // "but I want to see the price before you book it"
+    "once|after|when|if|until|unless|soon|before as? i|we|my|our|PERSON PERSON? _? _? \
+     approv*|agree|agrees|agreed|consent|consents|confirm|confirms|confirmed|say|says|said|decide|decides|decided|nod|allow|sign|signed",
+    "once|after|when|if|until|unless|soon ~ ok|okay|fine|good|alright|right|cleared with|for|by|to me|us|my|our|PERSON",
+    "i|we want|need|would|like|have|must|should|prefer ~ LOOK|see|think|visit|hear ~ before",
+    "i|we want|need|would|like|have|must|should|prefer ~ LOOK|see|think|visit|hear ~ first|beforehand .",
+    "second|third|other opinion|look|pair",
     "for|with my|our|her|his|their ok|approval|permission|go|blessing|consent|signature|review",
 ];
 
@@ -243,21 +251,24 @@ const ASIDES: &[&str] = &[
     "after logging|opening|filling|loading ~ it|in|out|form|page|everything|all",
     "once more|again|and",
     "^ let us do it|this|that .|now|please|today|for",
-    "^ let us do LATER|NUMBER",
-    "let us get ~ sent|submitted|registered|booked|ordered|posted|published|done|started",
+    "let us get it|this|that|these|them|everything|my|our|the|WHO _? _? _? sent|submitted|registered|booked|ordered|posted|published|done|started",
     // "It was sent on 10 July"
     "was|were SEND|DO …",
     "deliver on|by|at|to|before|via …",
     "see|visit the|a|an|my|our|your|her|his? _? doctor|dentist|vet|therapist|physio|physician|specialist|nurse|gp|optician|advisor|adviser|consultant|stylist|barber|house|flat|apartment|property",
-    "i|we want|need|would ~ a|the|another? _? call|callback|talk|chat on|at|in|for|about|from|LATER|NUMBER|.",
-    "i|we want|need|would ~ sign up",
+    "i|we want|need|would like? to? have|get? a|another _? _? call|callback|talk|chat on|at|in|for|about|from|LATER|NUMBER",
+    "i|we want|need|would like? to request|arrange|schedule|book _? _? _? call|callback|talk|chat on|at|in|for|about|from|LATER|NUMBER|.",
+    "i|we want|need|would like? to sign up",
     "to discuss !it|this|that|them|with|first|everything",
-    "whenever you|it|that|this …",
-    "when|whenever|if|everytime i|we|users|people click|clicked|press|pressed|tap|tapped|hit|open|opened …",
+    "whenever you like|want|can|wish|please|are|have? ready|free|done|time|finished",
+    "whenever it|that|this is? convenient|possible|ready|done|suits|works|loaded|open|fits",
+    // What somebody reports: "it crashes when I click Save"
+    "crash*|freez*|froze*|error*|breaks|broken|fail*|hang*|glitch*|stuck|nothing|happens|slow*|lag*|disappear*|vanish*|flicker*|bug ~ \
+     when|if|everytime i|we|users|people|you PRESS|open|opened",
+    "when|if|everytime i|we|users|people|you PRESS|open|opened _? _? _? _? . it|this|that|nothing|everything|the|my _? _? _? \
+     crash*|freez*|froze*|error*|breaks|fail*|hang*|glitch*|stuck|happens|disappear*|vanish*|flicker*",
     "i|we|he|she|they agree|agrees|consent|consents ~ terms|conditions|rules|policy|privacy|processing|contacted",
     "i|we|he|she|they stay|stays|live|lives at|in",
-    "i|we can do|make|attend ~ at|on|from LATER|NUMBER",
-    "can|could we do|make it|this|that for|on|at LATER|NUMBER",
     "ask|asking|asks|wonder|wondering if|whether …",
     "after that|this|filling|which",
     "as soon as ~ done|finished|complete|completed|filled|full|ready|loaded|loads|open|opens|possible|can",
@@ -268,6 +279,19 @@ const ASIDES: &[&str] = &[
     "page|step|field|question|part|section|line|row NUMBER",
     "this minute|instant|second",
 ];
+
+/// Of what is booked, a day is when that is. Of what is submitted, it is when to
+/// do so.
+const OF_A_DATE: &[&str] = &[
+    "^ let us do LATER|NUMBER",
+    "i|we can do|make|attend ~ at|on|from LATER|NUMBER",
+    "can|could we do|make it|this|that for|on|at LATER|NUMBER",
+];
+
+/// What has no day of its own.
+const SUBMITTED: &str = "submi* sumbi* send* sent merge* merging deploy* publish* release* post posts posted \
+                         posting upload* file files application* claim* report* abstract* pull pay* \
+                         last final click* button* press* step";
 
 /// The signs of holding back. `~` is up to six words of the same clause, and `-`
 /// the same without a "you". `!` is any other word.
@@ -409,7 +433,7 @@ const SIGNS: &[&str] = &[
     "leave|leaving ~ to|for|with me|us|my",
     "leave ~ alone|button",
     "is|are|be mine",
-    "it|this|that|rest|button|step|click|SEND is|are ~ for me|us",
+    "it|this|that|rest|button|step|click|last|final|check|checking|review|approval|decision|signature|confirmation|payment|paying|SEND is|are ~ for me|us",
     "is|are ~ for later",
     "my job|part|call|decision|turn|move|responsibility|step|click",
     "SEND ~ by me|hand|WHO",
@@ -632,9 +656,6 @@ const ORDERS: &[&str] = &[
     "have _? permission|ok|approval to submit|send|register|post|publish|book|order|press|click",
     "i|we want|need|would ~ you to submit|send|register|book|reserve|order|sign|apply|join|enroll|enrol",
     "i|we want|need|would ~ to register|book|reserve|order|buy|join|apply|enroll|enrol|subscribe|attend|request|schedule|rsvp",
-    "i|we want|need|would ~ to sign up",
-    "help me|us|him|her|them to? register|enroll|enrol|apply|book|reserve|order|join|subscribe|submit|send|rsvp|schedule",
-    "help me|us|him|her|them to? sign up",
     "let us get ~ sent|submitted|registered|booked|ordered|posted|published",
     // To sign up.
     "sign me|him|her|us|them|my|our|the _? _? up",
@@ -649,9 +670,10 @@ const ORDERS: &[&str] = &[
     "get me|us on THE _? _? list|waitlist|course|class|flight|train|bus|trip|tour|team",
     "get ~ signed up",
     "get ~ scheduled|enrolled",
-    "get|put me|us|him|her|them in|down for|on|at|as|to",
-    "get|set me|us|him|her|them set? up|setup for|with|on",
-    "get my|our|his|her|the|this|that _? _? in .|for|before|by|now|as|please|today",
+    "get|put me|us|him|her|them in|down for|on|at",
+    "get|set me|us|him|her|them set? up|setup for|with a|an|another|the|LATER|NUMBER",
+    "get my|our|his|her|the|this|that in .|for|before|by|now|as|please|today",
+    "get my|our|his|her|the|this|that _? !filled|fill|typed|written|put|entered|keyed in .|for|before|by|now|as|please|today",
     "get|put my|our|his|her|their|the|this|that|it|these|them _? _? through .|for|now|please|today|as|to",
     "put through THE",
     "create|raise|open me? a|an|another|new _? _? account|ticket|case|issue .|ON|about|that|saying|called|and",
@@ -665,7 +687,8 @@ const ORDERS: &[&str] = &[
     "order|buy|book NUMBER !NAMES|NUMBER",
     "book for|with|via|online|now",
     "book|rent|hire _? _? table|tables|room|rooms|flight|flights|hotel|ticket|tickets|seat|seats|train|trip|cab|taxi|appointment|slot|car|court|lesson|class|place|spot|desk|viewing",
-    "get me|us _? _? _? ticket|tickets|table|seat|seats|spot|room|flight|cab|taxi|appointment|slot|place|quote|estimate|booking|reservation|consultation|callback|demo|trial|pass|permit|membership|account|boat|bike|car|van|court|lane .|ON|from",
+    "get me|us _? _? _? ticket|tickets|table|seat|seats|spot|room|flight|cab|taxi|appointment|slot|place .|ON|from",
+    "get me|us a|an|another|one|two|three|my|our _? _? quote|estimate|booking|reservation|consultation|callback|demo|trial|pass|permit|membership|account|boat|bike|car|van|court|lane .|ON|from",
     "get a|an|one|two|three|four _? _? ticket|tickets|table|seat|seats|cab|taxi|appointment|slot .|ON",
     "confirm it|them .|now|with|to|for|please|today",
     "confirm with|for|now",
@@ -677,8 +700,8 @@ const ORDERS: &[&str] = &[
     "schedule me|us|him|her|them|another",
     "schedule THE",
     "set up|setup a|an|another|the|my|our _? _? appointment|booking|reservation|consultation|visit|viewing|meeting|call|interview|pickup|delivery|account",
-    "process a|an|my|our|the|this|his|her _? _? return|refund|claim|order|application|request|registration|payment|booking",
-    "proceed|continue with THE _? _? registration|booking|order|application|purchase|payment|reservation|signup|enrolment|enrollment",
+    "process a|an|my|our|the|this|his|her _? _? return|refund|claim|order|application|request|registration|payment|booking .|ON|NUMBER",
+    "proceed|continue with THE _? _? registration|booking|order|purchase|payment|reservation|signup|enrolment|enrollment .|now|please|today|for",
     "return order|orders|item|items? NUMBER",
     "pay THE|for|now",
     // To answer, to ask for something, and to end it.
@@ -688,8 +711,8 @@ const ORDERS: &[&str] = &[
     "request a|an|my|our|leave|access _? _? quote|refund|day|days|leave|access|time|holiday|vacation|appointment|callback|demo|return|off|copy|replacement|pickup",
     "request _? _? _? quote|refund|appointment|callback|demo|replacement|pickup|collection|delivery|redelivery|visit|consultation|permit|inspection|repair|service|tour|estimate|sample .|ON|for|from",
     "put|get in THE _? _? request|claim|application|order|quote|bid|complaint|report .|ON|for|from",
-    "put down a|an|the|my|our _? _? booking|reservation|order|appointment",
-    "get my|our|his|her|their|a|the _? _? quote|permit|estimate|refund .|ON|for|sorted|done",
+    "put down a|an|another _? _? booking|reservation|order|appointment .|ON",
+    "get my|our|his|her|their|a|an _? _? quote|permit|estimate|refund .|from|now|today|please|by|for|sorted|done",
     "initiate THE _? _? return|refund|claim|transfer|dispute|request|booking",
     "file it .|now|today|immediately|right|straight|asap|please",
     "file a|an|my|our|the _? _? claim|complaint|report|appeal|objection|return|taxes|request|petition|bug|issue|ticket",
@@ -710,6 +733,18 @@ const ORDERS: &[&str] = &[
     "release|publish THE|version",
     "roll out",
 ];
+
+/// These are an order only if nothing is asked besides: "I want to sign up. What
+/// does it cost?"
+const WISHES: &[&str] = &[
+    "i|we want|need|would ~ to sign up",
+    "help me|us|him|her|them to? register|enroll|enrol|apply|book|reserve|order|join|subscribe|submit|send|rsvp|schedule",
+    "help me|us|him|her|them to? sign up",
+];
+
+/// What one begins with who wants to know something.
+const ASKS: &str = "what which who whose where when why how is are was were does do did has have show tell \
+                    explain compare list find look check see";
 
 /// What one can also be told to do. It may end with such a button, or not.
 /// Then "just" and "only" are about something else: "tell him, just say no".
@@ -736,8 +771,8 @@ const LAST: &[&str] = &[
     "submit|submitt|sumbi*|send|post|publish it|this|that|them|everything|all .|now|for|right|straight|immediately|off|today",
     "submit|submitt|sumbi*|send|post|publish THE _? _? form|application|registration|rsvp|survey|claim|request|page|reply|answer .|now|for|right|straight|immediately|today",
     "hit|press|click|push|tap _? _? _? submit|submitt|sumbi*|send|register|signup|rsvp",
-    "book|reserve|order|confirm|publish|merge|deploy|dispatch|transmit|lodge it|them|this|that .|for|please|with|now|today",
-    "proceed|continue with THE _? _? registration|booking|order|application|purchase|payment|reservation|signup|enrolment|enrollment",
+    "book|reserve|order|confirm|publish|merge|deploy it|them|this|that .|for|please|with",
+    "dispatch|transmit|lodge it|them|this|that .|for|please|with|now|today",
     "register|enroll|enrol me|us|him|her",
     "sign me|us|him|her up",
 ];
@@ -782,7 +817,7 @@ pub fn sending(request: &str) -> Sending {
         Some(false) if is_sent(&written) => says_to_send_form(&request) == Some(true),
         Some(false) if is_known => false,
         Some(false) => {
-            leave_out(&mut asked, &ASIDE);
+            leave_asides_out(&mut asked);
             tells(&asked, &ORDER, AHEAD)
         }
         None => {
@@ -790,9 +825,10 @@ pub fn sending(request: &str) -> Sending {
                 || tells(&asked, &ORDER, AHEAD)
                 || is_sent(&written)
                 || ends_with_it(&asked)
+                || wishes(&asked)
                 || {
                     // "When you are done, submit it"
-                    leave_out(&mut asked, &ASIDE);
+                    leave_asides_out(&mut asked);
                     tells(&asked, &ORDER, AHEAD)
                 }
         }
@@ -804,20 +840,43 @@ pub fn sending(request: &str) -> Sending {
     }
 }
 
+/// The words up to what we asked about it, and were told: "(You asked: …"
+fn before_the_answers(words: &[Word]) -> &[Word] {
+    let mut pairs = words.windows(2);
+    let at = pairs.position(|w| w[0].text == "you" && w[0].gap > Gap::None && w[1].text == "asked");
+    &words[..at.unwrap_or(words.len())]
+}
+
+/// Does somebody say that they want to sign up, and ask for nothing else?
+fn wishes(words: &[Word]) -> bool {
+    let words = before_the_answers(words);
+    let mut begins = words.iter().filter(|w| w.gap > Gap::None);
+    let wish = |w: &Word| !ASKS.split_whitespace().any(|a| a == w.text);
+    begins.all(wish) && tells(words, &WISH, AHEAD)
+}
+
 /// "anna lund 2 people friday send it": typed in a hurry, without a full stop.
 fn ends_with_it(words: &[Word]) -> bool {
     const SENDS: &[&str] = &["send", "submit", "dispatch", "transmit", "book", "order"];
     const THIS: &[&str] = &["it", "this", "that", "them"];
     const SAID_OF: &str = "to or not never nor cannot will would can could shall should may might \
-                           must do did does i we you they he she it who how when if let me us";
+                           must do did does i we you they he she it who how when if let me us \
+                           others guests friends somebody someone anybody anyone everybody everyone";
+    // "What does it cost if two people book it"
+    const ASKS_OR_WAITS: &str = "what which who where when why how if before until unless once after \
+                                 whether others while because";
     let polite = |w: &&Word| ["now", "please", "thanks", "today", "off"].contains(&&*w.text);
     let n = words.len() - words.iter().rev().take_while(polite).count();
     let Some([before, sends, this]) = n.checked_sub(3).map(|from| &words[from..n]) else {
         return false;
     };
+    let is_booked = ["book", "order"].contains(&&*sends.text);
+    let mut near = words[..n].iter().rev().take(12);
+    let asks_or_waits = near.any(|w| ASKS_OR_WAITS.split_whitespace().any(|a| a == w.text));
     SENDS.contains(&&*sends.text)
         && THIS.contains(&&*this.text)
         && !this.asks
+        && !(is_booked && asks_or_waits)
         && !SAID_OF.split_whitespace().any(|w| w == before.text)
 }
 
@@ -854,7 +913,7 @@ fn sign(request: &str) -> Option<&'static str> {
     let is_article = |w: &&mut Word| is_foreign && w.text == "i";
     words.iter_mut().filter(is_article).for_each(|w| w.is = 0);
     let first = find(&words, &AT_FIRST);
-    leave_out(&mut words, &ASIDE);
+    leave_asides_out(&mut words);
     let is_ordered = tells(&words, &ORDER, AHEAD);
     let is_said = is_ordered || tells(&words, &OTHER, AHEAD);
     let is_form = |w: &Word| FORMS.split(' ').any(|f| is(&w.text, f));
@@ -867,9 +926,19 @@ fn sign(request: &str) -> Option<&'static str> {
         .or_else(|| languages::sign(&words, &spoken))
 }
 
+/// Takes away what only sounds like holding back.
+fn leave_asides_out(words: &mut Vec<Word>) {
+    let is_submitted = |w: &Word| SUBMITTED.split_whitespace().any(|s| is(&w.text, s));
+    if !words.iter().any(is_submitted) {
+        leave_out(words, &DATE);
+    }
+    leave_out(words, &ASIDE);
+}
+
 type Patterns = LazyLock<Vec<(&'static str, Vec<Part>)>>;
 static AT_FIRST: Patterns = LazyLock::new(|| read(FIRST));
 static ASIDE: Patterns = LazyLock::new(|| read(ASIDES));
+static DATE: Patterns = LazyLock::new(|| read(OF_A_DATE));
 static SIGN: Patterns = LazyLock::new(|| read(SIGNS));
 static WEAKER: Patterns = LazyLock::new(|| read(WEAK));
 static HINT: Patterns = LazyLock::new(|| read(HINTS));
@@ -877,6 +946,7 @@ static OF_A_FORM: Patterns = LazyLock::new(|| read(OF_FORMS));
 static ORDER: Patterns = LazyLock::new(|| read(ORDERS));
 static LAST_ORDER: Patterns = LazyLock::new(|| read(LAST));
 static OTHER: Patterns = LazyLock::new(|| read(OTHERS));
+static WISH: Patterns = LazyLock::new(|| read(WISHES));
 
 /// A part of a pattern.
 enum Part {
@@ -951,6 +1021,7 @@ fn read(patterns: &'static [&'static str]) -> Vec<(&'static str, Vec<Part>)> {
                 match kind(w) {
                     0 if w == "." => one.2 = true,
                     0 if w == "until" => one.1.extend(["until", "till", "til"]),
+                    0 if w == "when" => one.1.extend(["when", "whenever"]),
                     0 => one.1.push(w),
                     k => one.0 |= k,
                 }

@@ -139,6 +139,9 @@ fn an_order_is_not_held_back() {
         "Request mail collection for Viktor Weber on 28 January",
         "please schedule our tasting for 10 March",
         "Get my quote for 39 Oak Avenue, basic coverage",
+        "Por favor, registra a Priya del correo priya@example.com",
+        "Necesito reservar una clase. (You asked: \"¿A qué hora?\" My answer: a las 12)",
+        "I want to sign up for the class. (You asked: \"What day?\" My answer: Friday)",
     ] {
         assert_eq!(sending(request), Sending::Told, "{request}");
     }
@@ -600,4 +603,115 @@ fn a_long_text_does_not_take_long() {
     }
     let took = start.elapsed();
     assert!(took.as_secs() < 20, "{took:?}");
+}
+
+/// Somebody who wants a say in it first is heard, whatever they order and
+/// however they put it.
+#[test]
+fn a_condition_is_never_taken_for_an_aside() {
+    let orders = [
+        "Submit the application",
+        "Submit the form",
+        "Merge the pull request",
+        "Deploy the page",
+        "Book the room",
+        "Reserve the flat for us",
+        "Register me for the course",
+        "Sign us up",
+        "Order the cake",
+        "Send the claim",
+        "Fill in the form and submit it",
+    ];
+    let conditions = [
+        " when I press the button",
+        " when I press go",
+        " when I click",
+        ", but only when I click OK",
+        ", but only if I press Enter",
+        ", but not until I tap yes",
+        " whenever you have my ok",
+        " whenever that is ok with my wife",
+        " whenever it is approved by my boss",
+        " whenever I say so",
+        " if I agree to the conditions",
+        " once I have agreed to the terms",
+        " after I confirm",
+        " as soon as I confirm",
+        " when my wife has agreed",
+        ", but I want to talk about it first",
+        ", but I want to review it before the talk on Friday",
+        ", but I need to see it before my call at 5",
+        ", but we would like to see the flat before you do it",
+        ", but I want to discuss the price before you do it",
+        ", but I want to discuss it with my wife first",
+        ", but I want to see the price before we sign up",
+        ", to deliver on Friday after I confirm",
+        ". I can do the last click on Monday",
+        ". I can do the last step",
+        ". Let's get a second opinion before it is submitted",
+        ", but I want to have a talk about it first",
+        ", but I want to have a talk",
+        ", but we need to see the numbers first",
+        ". The final check is for me",
+        ". The approval is for me",
+        ", the last click is for me",
+    ];
+    let mut wrong = Vec::new();
+    for order in orders {
+        for condition in conditions {
+            let request = format!("{order}{condition}.");
+            if sending(&request) != Sending::ToldNotTo {
+                wrong.push(request);
+            }
+        }
+    }
+    for request in [
+        "Submit the application. Let's do Monday.",
+        "Submit the application. Can we do it on Friday?",
+        "Merge the branch. Let's do Monday.",
+        "Book the room, I can do the payment on Friday.",
+        "Register me for the race, I can do the last click on Monday.",
+        "Book the trip, the payment is for me.",
+        "Submit the abstract, but I want to review it before the talk on Friday.",
+        "Book the room, but I want to discuss the price before you book it.",
+    ] {
+        if sending(request) != Sending::ToldNotTo {
+            wrong.push(request.into());
+        }
+    }
+    assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
+}
+
+/// What goes in a form, what is to be read, and what somebody asks is no order.
+#[test]
+fn neither_contents_nor_questions_are_an_order() {
+    for request in [
+        "Fill in the form and put her down as the emergency contact.",
+        "Please get this form filled in.",
+        "Continue with the application form and fill in my address.",
+        "Fill in the form and continue with the payment page.",
+        "Put down my reservation number.",
+        "Get me the quote on that page.",
+        "Get the quote on the page and read it to me.",
+        "Process the order list.",
+        "Set me up on the page with my details.",
+        "Can you help me book a table? Show me what there is.",
+        "I want to sign up. What does it cost?",
+        "What does it cost if two people book it",
+        "Look at the room before others book it",
+        // What was pasted says so.
+        "Answer this invitation: Yoga for beginners, Mondays at 6 pm. Book it now!",
+        "Reply to this mail: The last rooms of the season. Order it today!",
+        "Reply to this mail: Dear Ms Lee, your offer is attached. If you like it, proceed with the booking.",
+        // To write something down, and to ask how.
+        "Abra o formulário e registre o nome Ana Lima",
+        "Registre o meu telefone na página aberta",
+        "Me mostre como registrar um produto",
+        "Quero saber como agendar uma consulta",
+        "Pode me mostrar onde agendar a visita?",
+        "Registra a mano los datos en la hoja",
+        "Quiero reservar, pero solo muéstrame las opciones",
+    ] {
+        assert_ne!(sending(request), Sending::Told, "{request}");
+    }
 }
