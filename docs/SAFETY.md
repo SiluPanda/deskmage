@@ -17,6 +17,7 @@ breaks.
     says "Send" counts as sending. On Linux and Windows, Alt and a letter press a button
     too, and which one cannot be told, so that always asks. The Delete key asks unless it
     takes away text: in a list it deletes files, messages or appointments;
+  - what a dialog says: "Replace" and "Yes" ask where a file is there already;
   - for terminals, the command line a Return would execute, with all that was typed, also
     what does not show yet. The command is found behind any prompt, and read as bash, zsh
     and fish do, or as PowerShell and Windows' old prompt. If the line cannot be read from its

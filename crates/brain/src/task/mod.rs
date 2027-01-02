@@ -70,6 +70,7 @@ use crate::voice::tools::batch_response;
 pub(crate) mod agreed;
 pub(crate) mod been;
 pub(crate) mod days;
+mod doubts;
 pub(crate) mod empty;
 pub(crate) mod hours;
 mod page;
@@ -78,6 +79,7 @@ mod tests;
 
 use agreed::Agreed;
 use been::Been;
+use doubts::{Doubt, Doubts};
 use empty::Forms;
 
 /// The answer a "done" check is asked about.
@@ -769,10 +771,7 @@ impl<'a> Task<'a> {
         // was to save.
         let mut next: Option<Action> = None;
         let mut saving = false;
-        // It was told once that what it filled in is gone.
-        let mut thrown = false;
-        // And that the list it opened is still open.
-        let mut listed = false;
+        let mut doubts = Doubts::default();
         // The last plan, and how often in a row it came to nothing.
         let mut last_plan: Vec<String> = Vec::new();
         let mut same = 0u32;
@@ -1051,25 +1050,20 @@ impl<'a> Task<'a> {
                         };
                     }
                     Said::Done(summary) => {
-                        if threw_away(request, &did) {
-                            if thrown {
+                        match doubts.about(request, &summary, &did, shown.as_deref()) {
+                            Some(Doubt::Again(told)) => {
+                                pending.push_str(told);
+                                did.push(Did::NotDone);
+                                screen = now;
+                                continue;
+                            }
+                            Some(Doubt::Stays) => {
                                 return TaskOutcome::Unconfirmed {
                                     summary,
                                     p_done: None,
                                 };
                             }
-                            thrown = true;
-                            pending.push_str(THROWN);
-                            did.push(Did::NotDone);
-                            screen = now;
-                            continue;
-                        }
-                        if !listed && open_list(&did, shown.as_deref()).is_some() {
-                            listed = true;
-                            pending.push_str(LISTED);
-                            did.push(Did::NotDone);
-                            screen = now;
-                            continue;
+                            None => {}
                         }
                         if !saving && let Some(step) = not_saved(request, &did, shown.as_deref()) {
                             saving = true;
@@ -1333,19 +1327,15 @@ impl<'a> Task<'a> {
             if completed
                 && let Some(summary) = said.as_ref().and_then(|(text, _)| claims_done(text))
             {
-                if threw_away(request, &did) {
-                    if thrown {
-                        return TaskOutcome::Unconfirmed {
-                            summary,
-                            p_done: None,
-                        };
-                    }
-                    thrown = true;
-                    pending.push_str(THROWN);
-                    did.push(Did::NotDone);
-                } else if !listed && open_list(&did, after.as_deref()).is_some() {
-                    listed = true;
-                    pending.push_str(LISTED);
+                let doubt = doubts.about(request, &summary, &did, after.as_deref());
+                if let Some(Doubt::Stays) = doubt {
+                    return TaskOutcome::Unconfirmed {
+                        summary,
+                        p_done: None,
+                    };
+                }
+                if let Some(Doubt::Again(told)) = doubt {
+                    pending.push_str(told);
                     did.push(Did::NotDone);
                 } else if !saving && let Some(step) = not_saved(request, &did, after.as_deref()) {
                     saving = true;
@@ -2278,13 +2268,6 @@ pub(crate) fn not_saved(request: &str, did: &[Did], screen: Option<&Snapshot>) -
 }
 
 const SAVE: &str = "Save";
-
-/// For a planner that reads the conversation.
-const THROWN: &str = "That is not done: what you filled in was given up with “Cancel”, and nothing \
-                      was saved. Do it again, and save it.\n";
-
-const LISTED: &str = "That is not done: the list that you opened is still open, and nothing in it was \
-                      chosen. Press the entry that is meant.\n";
 
 /// The entries of the list that the last step opened, if it is still open. A
 /// small model opened one and said that "Option 2" was chosen.

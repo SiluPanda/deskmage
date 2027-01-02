@@ -27,6 +27,10 @@ All notable changes to `deskmage` are documented in this file.
 - **What was cancelled is not done.** The local model filled in an event, pressed "Cancel", and said
   that it was in the calendar. Now Deskmage tells it that nothing was saved, and if it still says so,
   the task ends as not confirmed.
+- **A result comes from the calculator.** The local model typed "1764√", which is no sum for GNOME's
+  calculator, and said "1764√ = 42". Now Deskmage looks whether the calculator shows such a number.
+  If it does not, the model has to work it out, or the task ends as not confirmed. And an answer to
+  "how many" that has no number in it is sent back once.
 - **An event goes on the day you named.** In GNOME's Calendar up to 47, "Rent on the 3rd" could be
   saved on today. Deskmage now sets that day in the form itself, as it does with the time. If the
   calendar shows the event on another day in the end, it says so.
