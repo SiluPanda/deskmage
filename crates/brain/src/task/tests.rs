@@ -1058,7 +1058,8 @@ fn a_page_at_its_end_is_searched_from_its_top() {
                 false
             }
         };
-        let hint = searching.hint(request, did, Some(&top)).is_some();
+        let shows = if back { &top } else { now };
+        let hint = searching.hint(request, did, Some(shows)).is_some();
         // That is done once.
         assert!(searching.back(request, did, Some(now)).is_none() || !back);
         (back, hint)
@@ -1077,6 +1078,132 @@ fn a_page_at_its_end_is_searched_from_its_top() {
     ] {
         assert_eq!(after(request, first, did, now), (false, false), "{request}");
     }
+}
+
+/// On the sites of React and Vue it scrolled until its turns were over, and the
+/// button that opens the search was in sight all the time.
+#[test]
+fn a_page_with_a_search_is_not_only_scrolled() {
+    let page = |has: &[(Role, &str, &str)]| {
+        let mut s = snapshot("React");
+        let bar = element(Role::TextField, "Address and search bar");
+        s.elements = vec![bar, element(Role::WebArea, "React")];
+        s.elements.extend(has.iter().map(|(role, l, v)| Element {
+            parent: Some(1),
+            value: Some((*v).into()),
+            ..element(role.clone(), l)
+        }));
+        s
+    };
+    let scroll = |dy| Did::Step {
+        action: Box::new(Action::Scroll {
+            target: None,
+            dx: 0,
+            dy,
+        }),
+        failed: None,
+        idle: false,
+    };
+    let button = page(&[
+        (Role::Link, "Learn", ""),
+        (Role::Button, "Search Ctrl K", ""),
+    ]);
+    let field = page(&[(Role::ComboBox, "Search docs", "")]);
+    let looks: Vec<Did> = (0..8).map(|_| scroll(600)).collect();
+    const FIND: &str = "Find the page about useEffect";
+    const ASKS: &str = "Which version is the newest?";
+    let opens = |request: &str, did: &[Did], s: &Snapshot| {
+        let mut searching = Searching::default();
+        let step = searching.open(request, did, Some(s))?;
+        // Once, and then the field is to be filled in.
+        assert_eq!(searching.open(request, did, Some(s)), None);
+        assert!(searching.hint(request, did, Some(&field)).is_some());
+        match step {
+            Action::Press { target } => target.label,
+            other => panic!("{other:?}"),
+        }
+    };
+    let pressed = Some("Search Ctrl K".to_string());
+    assert_eq!(opens(FIND, &looks[..4], &button), pressed);
+    assert_eq!(opens(ASKS, &looks, &button), pressed);
+    for (request, did, s) in [
+        (FIND, &looks[..3], &button),
+        // The answer may be far down in a long text.
+        (ASKS, &looks[..7], &button),
+        ("tick the box at the end", &looks[..], &button),
+        // There is a field for it, or nothing.
+        (FIND, &looks[..], &field),
+        (FIND, &looks[..], &page(&[(Role::Link, "Search tips", "")])),
+    ] {
+        assert_eq!(opens(request, did, s), None, "{request}");
+    }
+    let up = [scroll(600), scroll(600), scroll(600), scroll(-600)];
+    assert_eq!(opens(FIND, &up, &button), None);
+    let hint = |did: &[Did]| Searching::default().hint(FIND, did, Some(&field));
+    assert_eq!(hint(&looks[..3]), None);
+    let told = Some("Fill in “Search docs”.".to_string());
+    assert_eq!(hint(&looks[..4]), told);
+}
+
+/// It wrote "free will" into the field of an encyclopedia, and then scrolled.
+#[test]
+fn what_is_looked_for_is_sent_off() {
+    let page = |fields: &[(&str, &str, u32)]| {
+        let mut s = snapshot("Encyclopedia");
+        s.elements = vec![element(Role::WebArea, "Encyclopedia")];
+        for _ in 0..2 {
+            let form = element(Role::Group, "");
+            s.elements.push(Element {
+                parent: Some(0),
+                ..form
+            });
+        }
+        s.elements.extend(fields.iter().map(|(l, v, form)| Element {
+            parent: Some(*form),
+            value: Some((*v).into()),
+            ..element(Role::TextField, l)
+        }));
+        s
+    };
+    let wrote = |failed| Did::Step {
+        action: Box::new(Action::SetValue {
+            target: Target::label("Search SEP"),
+            value: "free will".into(),
+        }),
+        failed,
+        idle: false,
+    };
+    let mut searching = Searching::default();
+    let mut enter = |request: &str, did: &[Did], s: &Snapshot| {
+        let step = searching.enter(request, did, Some(s))?;
+        match step {
+            Action::Key { combo, target } => {
+                Some((combo.to_string(), target.and_then(|t| t.label).unwrap()))
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    const WHO: &str = "Who wrote the entry on free will?";
+    let did = [wrote(None)];
+    let full = page(&[("Search SEP", "free will", 1), ("Email", "", 2)]);
+    for (request, did, s) in [
+        ("write free will in the field", &did[..], &full),
+        (WHO, &[], &full),
+        (WHO, &did, &page(&[("Search SEP", "", 1)])),
+        (WHO, &did, &page(&[("Name", "free will", 1)])),
+        // Something else may be asked beside it.
+        (
+            WHO,
+            &did,
+            &page(&[("Search jobs", "free will", 1), ("Where", "", 1)]),
+        ),
+    ] {
+        assert_eq!(enter(request, did, s), None, "{request}");
+    }
+    let sent = Some(("Return".to_string(), "Search SEP".to_string()));
+    assert_eq!(enter(WHO, &did, &full), sent);
+    // Once for these words.
+    assert_eq!(enter(WHO, &did, &full), None);
 }
 
 /// It filled in an event, pressed "Cancel", looked at another day, and said that

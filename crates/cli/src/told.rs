@@ -297,11 +297,17 @@ impl<W: Write> Teller<W> {
     }
 }
 
-/// `s` as a sentence of its own.
+/// `s` as a sentence of its own. "invoice.pdf" and "ana@example.com" stay as they
+/// are at its start.
 fn sentence(s: &str) -> String {
-    let mut chars = s.trim().chars();
+    let s = s.trim();
+    let first = s.split_whitespace().next().unwrap_or_default();
+    let first = first.trim_end_matches(['.', ',', ':', ';', '!', '?']);
+    let is_a_name = first.contains(['.', '@', '/', '_']);
+    let mut chars = s.chars();
     let mut out: String = match chars.next() {
-        Some(c) => c.to_uppercase().chain(chars).collect(),
+        Some(c) if !is_a_name => c.to_uppercase().chain(chars).collect(),
+        Some(_) => s.to_string(),
         None => return String::new(),
     };
     if !out.ends_with(['.', '!', '?', '…', '”']) {
@@ -322,6 +328,23 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+
+    #[test]
+    fn a_name_at_the_start_of_a_sentence_stays_as_it_is() {
+        for (said, want) in [
+            ("the form is sent", "The form is sent."),
+            ("7.3.11", "7.3.11."),
+            (
+                "invoice.pdf is in Documents",
+                "invoice.pdf is in Documents.",
+            ),
+            ("ana@example.com", "ana@example.com."),
+            ("done. All is set", "Done. All is set."),
+            ("", ""),
+        ] {
+            assert_eq!(sentence(said), want);
+        }
+    }
 
     fn step(op: &'static str, doing: &str, outcome: StepOutcome) -> BatchEvent {
         BatchEvent::Step(StepReport {

@@ -80,6 +80,12 @@ All notable changes to `deskmage` are documented in this file.
 - **"ideas.txt" is a text file on a Mac.** TextEdit begins with rich text. A new file that you had asked
   for as "ideas.txt" was saved as "ideas.txt.rtf", and the local model said that it was done. Now
   Deskmage makes the new document plain text first.
+- **A site's search gets used.** Looking for a page, the local model often only scrolled, with the
+  search in sight all the time. Or it wrote the words into the search field and scrolled on. Now, after
+  a few looks further down, Deskmage opens the search by itself. And it presses Return when the words
+  are in the field.
+- **Names stay as they are.** "ana@example.com" and "invoice.pdf" got a capital letter at the start of
+  the last line.
 - **Compress, rename and move in the Finder.** Asked to compress one folder, the local model compressed
   the file that happened to be chosen. It opened the field for a new name and closed it again. And it did
   not find out how to move a file. Now Deskmage does the plain steps by itself: it chooses the file

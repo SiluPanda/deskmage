@@ -888,7 +888,9 @@ impl<'a> Task<'a> {
                     .or_else(|| return_again(&did, shown.as_deref()))
                     .or_else(|| files::step(request, &did, shown.as_deref()))
                     .or_else(|| to_the_folder(request, &did, shown.as_deref()))
-                    .or_else(|| searching.back(request, &did, shown.as_deref())),
+                    .or_else(|| searching.enter(request, &did, shown.as_deref()))
+                    .or_else(|| searching.back(request, &did, shown.as_deref()))
+                    .or_else(|| searching.open(request, &did, shown.as_deref())),
                 ends: files::is_done(request, &did, shown.as_deref()),
                 vain: shown.as_ref().map(|_| been.in_vain()).unwrap_or_default(),
             };
