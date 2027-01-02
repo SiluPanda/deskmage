@@ -647,6 +647,19 @@ pub const OS: &str = if cfg!(target_os = "macos") {
     "Linux"
 };
 
+/// Win+Shift+S takes a screenshot on Windows. With Cmd on a Mac, the Finder opens
+/// another folder, and other apps save. A small model pressed that, and said that
+/// the screenshot was taken.
+fn for_a_screenshot(combo: KeyCombo, request: &str, os: &str) -> KeyCombo {
+    let low = request.to_lowercase();
+    let wants_one = ["screenshot", "screen shot"]
+        .iter()
+        .any(|w| low.contains(w));
+    let meant = (os == "macOS" && wants_one && combo.to_string() == "cmd+shift+s")
+        .then(|| "cmd+shift+3".parse().ok());
+    meant.flatten().unwrap_or(combo)
+}
+
 /// The app in front, and its page if it is a browser that is driven: that is
 /// a part of its own, and names itself.
 fn in_front(screen: Option<&Snapshot>) -> (Option<&AppContext>, Option<&AppContext>) {
@@ -1484,7 +1497,7 @@ impl Translator {
             // A modifier makes it a shortcut, which is for the window.
             Step::Key(k) => match k.parse().or_else(|_| k.trim_matches('"').parse()) {
                 Ok(combo) => {
-                    let combo: KeyCombo = combo;
+                    let combo = for_a_screenshot(combo, &self.request, OS);
                     Action::Key {
                         combo,
                         target: filled.filter(|_| combo.mods.is_empty()),

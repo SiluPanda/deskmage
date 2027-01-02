@@ -3027,3 +3027,17 @@ fn an_event_on_a_page_of_weeks_tells_its_day() {
     }
     assert_eq!(told(&nameless), "");
 }
+
+#[test]
+fn a_screenshot_on_a_mac_has_its_own_keys() {
+    for (keys, request, os, want) in [
+        ("cmd+shift+s", "take a screenshot", "macOS", "cmd+shift+3"),
+        ("cmd+shift+s", "Screen shot, please", "macOS", "cmd+shift+3"),
+        ("cmd+shift+4", "take a screenshot", "macOS", "cmd+shift+4"),
+        ("cmd+shift+s", "save it as plan", "macOS", "cmd+shift+s"),
+        ("cmd+shift+s", "take a screenshot", "Windows", "cmd+shift+s"),
+    ] {
+        let combo = for_a_screenshot(keys.parse().unwrap(), request, os);
+        assert_eq!(combo.to_string(), want, "{keys} for {request:?} on {os}");
+    }
+}

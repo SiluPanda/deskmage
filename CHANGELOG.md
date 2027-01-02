@@ -85,6 +85,10 @@ All notable changes to `deskmage` are documented in this file.
   not find out how to move a file. Now Deskmage does the plain steps by itself: it chooses the file
   that you named, writes the new name, and uses "Copy" and "Move Item Here". And if the folder in front
   shows that it is not so, "it is done" is not believed. If it shows that it is so, the task ends there.
+  A folder that the Finder's sidebar lacks, as it may be with Pictures, is opened from your home
+  folder.
+- **A screenshot on a Mac.** The local model sometimes pressed Cmd+Shift+S, which takes none there, and
+  said that it was taken. Now Deskmage presses Cmd+Shift+3 for it.
 - **A wrong answer is not the last word.** If the screen speaks against what the local model says, and it
   says so again, the last line now asks you to check.
 - **A file goes into the folder that you name.** Asked for "a text file called ideas.txt in
