@@ -1237,6 +1237,30 @@ async fn a_small_model_is_told_when_it_was_here_before() {
     assert!(prompts[2].contains(told), "{}", prompts[2]);
 }
 
+/// The app itself opened the days of a form, and when the form was there again, a
+/// small model read that it had been here before and had done so.
+#[tokio::test(start_paused = true)]
+async fn what_was_done_without_the_model_is_not_told_as_its_own() {
+    for (unasked, told) in [(0..0, true), (0..1, false)] {
+        let r = ready().await;
+        let press = |row| format!(r#"{{"op":"press","target":{{"label":"{row}","role":"row"}}}}"#);
+        let replies = [press("Trip ideas"), press("Groceries"), "Done: no".into()];
+        let planner = ScriptedPlanner::replies("planner", replies).unasked(unasked);
+        let cfg = config();
+        let secrets = Args::new();
+        let task = Task {
+            planner: Some(&planner),
+            ..Task::new(&r.engine, &cfg, &secrets)
+        };
+        let report = task.run("which note has the phone number?").await;
+        assert!(report.is_done(), "{report:#?}");
+        let prompts: Vec<String> = planner.requests().iter().map(last_user_text).collect();
+        assert_eq!(prompts.len(), 3);
+        let here = "You were here before. From here you did: press \"Trip ideas\".";
+        assert_eq!(prompts[2].contains(here), told, "{}", prompts[2]);
+    }
+}
+
 /// The pages of a month are turned without asking the model, so that takes
 /// none of its turns.
 #[tokio::test(start_paused = true)]

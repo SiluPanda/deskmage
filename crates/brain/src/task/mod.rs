@@ -911,9 +911,11 @@ impl<'a> Task<'a> {
             // What the planner said, for the conversation and the report,
             // and why it stopped.
             let mut said = None;
+            let mut asked = true;
             match ran.plan {
                 Some(Ok(PlanTurn { outcome, .. })) => {
-                    if outcome.asked {
+                    asked = outcome.asked;
+                    if asked {
                         report.usage.planner(&outcome.usage);
                         tr.model = Some(outcome.model.clone());
                     } else {
@@ -1157,7 +1159,10 @@ impl<'a> Task<'a> {
                     idle: unchanged && changes(a) || lost == Some(i),
                 });
             }
-            been.ran(&did[before..]);
+            // What was done without the model is no turn that it took.
+            if asked {
+                been.ran(&did[before..]);
+            }
             let asked_about =
                 |s: &StepReport| s.tier == Some(RiskTier::Red) && s.outcome == StepOutcome::Done;
             if result.steps.iter().any(asked_about) {

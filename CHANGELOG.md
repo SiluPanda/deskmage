@@ -48,11 +48,12 @@ All notable changes to `deskmage` are documented in this file.
   15 to 18 January" is no longer taken for the hours from 15:00 to 18:00.
 - **An event gets a name before it is saved.** Asked for "a trip on February 12", the local model
   once chose the day and pressed Save in GNOME's Calendar, with the title empty. Such an answer is
-  not carried out now, and the model is asked for another step first.
+  not carried out now: the model is told to fill in the title first.
 - **Deskmage knows on which day an event is.** Asked "when is my dinner with Kim?", the local model
   named the wrong day: GNOME's Calendar up to version 47 shows a dinner on a Tuesday, but tells other
   programs only its name and its time. Now Deskmage goes by where the event stands on the page, in
-  the month and in the week, and also for a holiday that goes on in the next week.
+  the month and in the week, and also for a holiday that goes on in the next week. What lies hidden
+  behind the head of the month is left out.
 - **A form is no longer sent before it is filled in.** Asked to "apply for the job as …", the
   local model pressed "Apply now" first, then filled in the fields, and pressed it again. Now a
   step that sends something in a web page or a dialog waits while fields of its form are empty,

@@ -213,6 +213,10 @@ pub fn on_days(elements: &[Element], first: Day, last: Day, today: Day) -> Optio
         .or_else(|| form.fields_on(days, today))
 }
 
+/// The hint for a model that would save an event without a name. Only told to
+/// do something else, it asked what to call the trip.
+pub const NAME_IT: &str = "Fill in “Title”.";
+
 /// The step that saves a new event that has no name yet, as the model writes
 /// it. Asked for a trip on February 12, a small model saved one without a name
 /// and said that it was in the calendar.

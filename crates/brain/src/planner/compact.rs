@@ -472,6 +472,7 @@ fn screen_lines(elements: &[Element], reading: &Reading) -> Vec<String> {
         .collect();
     let days = month::days(elements);
     let events = month::events(elements);
+    let hidden = month::behind_the_head(elements);
     let mut last: Option<String> = None;
     let mut nameless = 0usize;
     // Rows and the like that say nothing of their own.
@@ -479,7 +480,7 @@ fn screen_lines(elements: &[Element], reading: &Reading) -> Vec<String> {
     let mut shown: Vec<Line> = Vec::new();
     for (i, e) in elements.iter().enumerate() {
         // The line above the elements says which app it is.
-        if e.role == Role::Application || behind(i) {
+        if e.role == Role::Application || behind(i) || hidden.contains(&i) {
             continue;
         }
         let label = labels[i].clone();
@@ -1838,11 +1839,13 @@ impl CompactPlanner {
     /// Asks the model for the next steps. An answer that begins with what came
     /// to nothing here is asked for once more, and has to begin with something
     /// else: at the end of a page, a small model scrolled on until its task was
-    /// given up. Comes with what was read of the answer so far.
+    /// given up. `again` is the question for then, if it is another one. Comes
+    /// with what was read of the answer so far.
     async fn ask(
         &self,
-        ask: PlanRequest,
+        mut ask: PlanRequest,
         vain: &[String],
+        again: Option<Vec<Turn>>,
     ) -> Result<(String, PlanReply), PlannerError> {
         let mut reply = self.inner.plan(&ask).await?;
         let mut begins = String::new();
@@ -1860,11 +1863,9 @@ impl CompactPlanner {
         }
         // The model stops writing, and can be asked again.
         drop(reply);
-        let other = PlanRequest {
-            grammar: Some(Grammar::Steps(something_else(vain))),
-            ..ask
-        };
-        Ok((String::new(), self.inner.plan(&other).await?))
+        ask.turns = again.unwrap_or(ask.turns);
+        ask.grammar = Some(Grammar::Steps(something_else(vain)));
+        Ok((String::new(), self.inner.plan(&ask).await?))
     }
 
     /// The next steps for a form that is to be filled in, or the question
@@ -2178,6 +2179,15 @@ impl Planner for CompactPlanner {
             event::hide_ends(&mut view.did);
             event::hide_closing(&mut view.did);
             let nameless = screen.and_then(|s| event::nameless(&s.elements));
+            let again = nameless.is_some().then(|| {
+                let hints = view.hint.iter().map(String::as_str);
+                let hints: Vec<&str> = hints.chain([event::NAME_IT]).collect();
+                let told = TaskView {
+                    hint: Some(hints.join(" ")),
+                    ..view.clone()
+                };
+                vec![Turn::user(user_text(&told, OS))]
+            });
             view.vain.extend(nameless);
             let ask = PlanRequest {
                 system: SYSTEM.into(),
@@ -2186,7 +2196,7 @@ impl Planner for CompactPlanner {
                 task: None,
                 grammar: None,
             };
-            let (begins, reply) = self.ask(ask, &view.vain).await?;
+            let (begins, reply) = self.ask(ask, &view.vain, again).await?;
             let PlanReply {
                 mut text,
                 outcome,

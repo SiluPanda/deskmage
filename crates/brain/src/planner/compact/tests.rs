@@ -1135,7 +1135,15 @@ async fn an_event_gets_a_name_before_it_is_saved() {
     let inner = Arc::new(ScriptedPlanner::new("small", |req: &PlanRequest| {
         Ok(match &req.grammar {
             None => "press 7 \"Save\"\n".into(),
-            Some(_) => "set 2 \"Title\" = \"Trip\"\npress 7 \"Save\"\n".into(),
+            Some(_) => {
+                let Turn::User(parts) = &req.turns[0] else {
+                    panic!("no question");
+                };
+                let told = crate::planner::joined_text(parts);
+                let hint = "\nHint: It is Friday. Fill in “Title”.\nScreen: ";
+                assert!(told.contains(hint), "{told}");
+                "set 2 \"Title\" = \"Trip\"\npress 7 \"Save\"\n".into()
+            }
         })
     }));
     let planner = CompactPlanner::new(inner.clone());
@@ -1146,6 +1154,7 @@ async fn an_event_gets_a_name_before_it_is_saved() {
             max_tokens: 4096,
             task: Some(TaskView {
                 request: "add a trip to my calendar on February 12".into(),
+                hint: Some("It is Friday.".into()),
                 screen: Some(form),
                 ..TaskView::default()
             }),
@@ -2470,6 +2479,30 @@ fn an_event_on_a_page_of_weeks_tells_its_day() {
     let lines = screen_lines(&january, &calendar).join("\n");
     let dinner = " static_text \"Dinner with Kim\" =\"Tuesday January 5\"\n";
     assert!(lines.contains(dinner), "{lines}");
+
+    // Once the page was turned, a week is left behind its head, without its days.
+    let mut turned = january.clone();
+    let week = |name: &str| {
+        let i = january.iter().position(|e| e.label == name).unwrap();
+        let wide = |a: &usize| january[*a].frame.w == 1074.0 && january[*a].frame.h == 150.0;
+        upward(&january, i).find(wide).unwrap()
+    };
+    for hidden in [week("Jan"), week("Standup")] {
+        for (i, e) in turned.iter_mut().enumerate() {
+            let number = e.label == "Jan" || e.label.parse::<u32>().is_ok();
+            if number && upward(&january, i).any(|a| a == hidden) {
+                e.label.clear();
+            }
+        }
+    }
+    assert_eq!(told(&turned), "");
+    let lines = screen_lines(&turned, &calendar).join("\n");
+    for gone in ["Dinner with Kim", "Standup", "Rent", "07:00 pm"] {
+        assert!(!lines.contains(gone), "{gone}: {lines}");
+    }
+    for there in ["Holiday", "SUN", "December–January", " \"10\"", "Add Event"] {
+        assert!(lines.contains(there), "{there}: {lines}");
+    }
 
     // The small window that a press on an event opens lies over other days, and so
     // does the form for a new one.

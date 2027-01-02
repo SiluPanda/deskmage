@@ -14,7 +14,7 @@
 //! days of a week and then its events, with no word on which day each of them
 //! is. That is to be seen only. [`events`] tells it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use deskmage_core::geometry::Rect;
 use deskmage_core::snapshot::{Element, Role};
@@ -323,8 +323,7 @@ struct Part {
 /// 5", as the list beside it would say. Of GNOME's Calendar up to 47, whose
 /// events since then say it themselves.
 pub fn events(elements: &[Element]) -> HashMap<usize, String> {
-    let its_own = |e: &Element| e.role == Role::Button && e.label.trim() == "Add Event";
-    if !elements.iter().any(its_own) {
+    if !is_its_own_app(elements) {
         return HashMap::new();
     }
     let weeks = weeks(elements);
@@ -360,6 +359,44 @@ pub fn events(elements: &[Element]) -> HashMap<usize, String> {
         }
     };
     parts.iter().map(|p| (p.i, tell(p))).collect()
+}
+
+fn is_its_own_app(elements: &[Element]) -> bool {
+    let add = |e: &Element| e.role == Role::Button && e.label.trim() == "Add Event";
+    elements.iter().any(add)
+}
+
+/// What lies behind the head of that page. Once it was turned, one more week is
+/// kept there, and what is on it still says that it is on the screen: without a
+/// day, and where nothing of it can be pressed.
+pub fn behind_the_head(elements: &[Element]) -> HashSet<usize> {
+    let weeks = match is_its_own_app(elements) {
+        true => weeks(elements),
+        false => Vec::new(),
+    };
+    let way = |i: usize| upward(elements, i).collect::<Vec<usize>>();
+    let [first, second, ..] = weeks.as_slice() else {
+        return HashSet::new();
+    };
+    let other = way(second.days[0].0);
+    let around_both = way(first.days[0].0).into_iter().find(|a| other.contains(a));
+    let Some(page) = around_both else {
+        return HashSet::new();
+    };
+    // The line of the page that something is in.
+    let line = |i: usize| {
+        let way = way(i);
+        let n = way.iter().position(|a| *a == page)?;
+        Some(way[n.checked_sub(1)?])
+    };
+    let shown: Vec<usize> = weeks.iter().filter_map(|w| line(w.days[0].0)).collect();
+    let size = |i: usize| (elements[i].frame.w, elements[i].frame.h);
+    let is_a_week = |l: usize| {
+        let ((w, h), (wide, high)) = (size(l), size(shown[0]));
+        (w - wide).abs() <= 3.0 && (h - high).abs() <= 3.0
+    };
+    let hidden = |i: &usize| line(*i).is_some_and(|l| !shown.contains(&l) && is_a_week(l));
+    (0..elements.len()).filter(hidden).collect()
 }
 
 /// The texts with the numbers of seven days, side by side.
