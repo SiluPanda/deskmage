@@ -224,7 +224,8 @@ pub enum TaskOutcome {
         /// shows it, that is in here, and what to look at.
         summary: String,
         /// How sure the check was that it is done, if that is what does not
-        /// see it. (The advice budget is spent then.)
+        /// see it. (The advice budget is spent then.) 0 if Deskmage saw on the
+        /// screen that it is not, and the planner said so again.
         #[serde(skip_serializing_if = "Option::is_none")]
         p_done: Option<f64>,
     },
@@ -1071,7 +1072,7 @@ impl<'a> Task<'a> {
                             Some(Doubt::Stays) => {
                                 return TaskOutcome::Unconfirmed {
                                     summary,
-                                    p_done: None,
+                                    p_done: Some(0.0),
                                 };
                             }
                             None => {}
@@ -1342,7 +1343,7 @@ impl<'a> Task<'a> {
                 if let Some(Doubt::Stays) = doubt {
                     return TaskOutcome::Unconfirmed {
                         summary,
-                        p_done: None,
+                        p_done: Some(0.0),
                     };
                 }
                 if let Some(Doubt::Again(told)) = doubt {

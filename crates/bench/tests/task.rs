@@ -1326,6 +1326,46 @@ async fn what_was_to_be_saved_is_saved_before_it_is_done() {
     assert!(last.contains(&did), "{last}");
 }
 
+/// It hears that it gave up what it had filled in, and says again that it is
+/// done. Then the user must not read only that.
+#[tokio::test(start_paused = true)]
+async fn what_a_small_model_says_against_the_screen_is_not_the_last_word() {
+    let r = ready().await;
+    let small = Arc::new(ScriptedPlanner::new("small", |req| {
+        let text = last_user_text(req);
+        let press = |what: &str| {
+            let n = number_of(&text, &format!("button \"{what}\""));
+            format!("press {} \"{what}\"", n.expect("the button"))
+        };
+        Ok(if text.contains("\n- press \"Cancel\"") {
+            "done Anna has it.".into()
+        } else if text.contains("\n- set") {
+            press("Cancel")
+        } else if text.contains("\n- press \"Share\"") {
+            let n = number_of(&text, "text_area \"Note body\"").expect("the note");
+            format!("set {n} \"Note body\" = \"Buy milk\"")
+        } else {
+            press("Share")
+        })
+    }));
+    let planner = CompactPlanner::new(small.clone());
+    let cfg = config();
+    let secrets = Args::new();
+    let task = Task {
+        planner: Some(&planner),
+        ..Task::new(&r.engine, &cfg, &secrets)
+    };
+    let report = task.run("write Buy milk for Anna").await;
+    let want = TaskOutcome::Unconfirmed {
+        summary: "Anna has it.".into(),
+        p_done: Some(0.0),
+    };
+    assert_eq!(report.outcome, want, "{report:#?}");
+    let last = last_user_text(small.requests().last().expect("a question"));
+    let heard = "- done -> failed: the screen does not show it\n";
+    assert!(last.contains(heard), "{last}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_small_model_that_repeats_a_step_that_failed_is_stopped() {
     let r = ready().await;
