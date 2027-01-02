@@ -656,6 +656,26 @@ private let pageLook = DispatchTimeInterval.milliseconds(100)
 /// along with that.
 private let pageAsk = DispatchTimeInterval.seconds(1)
 
+/// Do `body` while the window of `app` in front is a point narrower. Of a page
+/// that has not come all the way, Chromium on a Mac may not even say that
+/// there is one, so that nothing in it can be asked for. It tells of it as soon
+/// as something in it changes, and with the window its size does. (Neither the
+/// focus nor the wheel makes it tell, nor what a screen reader asks for.)
+private func whileNarrower(_ app: AXUIElement, _ body: () -> Void) {
+    guard let window = asElement(copyAttr(app, "AXFocusedWindow")) ?? asElement(copyAttr(app, "AXMainWindow")),
+        asBool(copyAttr(window, "AXFullScreen")) != true, settable(window, "AXSize"),
+        let size = asSize(copyAttr(window, "AXSize")), size.width > 100
+    else { return }
+    func set(_ width: CGFloat) {
+        var now = CGSize(width: width, height: size.height)
+        guard let v = AXValueCreate(.cgSize, &now) else { return }
+        _ = AXUIElementSetAttributeValue(window, "AXSize" as CFString, v)
+    }
+    set(size.width - 1)
+    defer { set(size.width) }
+    body()
+}
+
 /// Tells a waiting thread that something changed in an app.
 private final class Changes {
     private let happened = DispatchSemaphore(value: 0)
@@ -787,10 +807,22 @@ public func od_ax_snapshot(
             // It has only just been asked: its page comes in a moment.
             let changes = Changes(in: pid)
             var asks = now + pageAsk
+            var resized = false
             while found?.pageIsThere != true, DispatchTime.now() < deadline {
-                if let at = found?.inPage, DispatchTime.now() >= asks {
-                    var hit: AXUIElement?
-                    _ = AXUIElementCopyElementAtPosition(app, Float(at.x), Float(at.y), &hit)
+                if DispatchTime.now() >= asks {
+                    if let at = found?.inPage {
+                        var hit: AXUIElement?
+                        _ = AXUIElementCopyElementAtPosition(app, Float(at.x), Float(at.y), &hit)
+                    } else if !resized, isChromium(pid) {
+                        resized = true
+                        whileNarrower(app) {
+                            _ = awaits(pid, within: fieldWait) {
+                                (found, err) = look()
+                                return found?.pageIsThere == true
+                            }
+                        }
+                        continue
+                    }
                     asks = .now() + pageAsk
                 }
                 changes.wait(until: min(deadline, .now() + pageLook))
@@ -1452,7 +1484,32 @@ public func od_ax_hit_test(_ x: Double, _ y: Double, _ len: UnsafeMutablePointer
     }
     var pid: pid_t = 0
     AXUIElementGetPid(el, &pid)
-    return reply(from: pid, len) { live(el) }
+    let top = asPageSays(pid, el) {
+        var now: AXUIElement?
+        let err = AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(x), Float(y), &now)
+        return err == .success ? now : nil
+    }
+    AXUIElementGetPid(top, &pid)
+    return reply(from: pid, len) { live(top) }
+}
+
+/// A page in Chromium answers within so long what is at a point in it. (It took
+/// 16 ms at most on a slow Mac.)
+private let pageAnswers = DispatchTimeInterval.milliseconds(80)
+
+/// What is at a point where `pid` said at first that `hit` is. In a page
+/// Chromium guesses at first, by where everything is: then it may say what is
+/// under something that floats there. It asks the page meanwhile, and says what
+/// that answered to who asks `again`.
+private func asPageSays(_ pid: pid_t, _ hit: AXUIElement, _ again: () -> AXUIElement?) -> AXUIElement {
+    guard isChromium(pid), webArea(around: hit) != nil else { return hit }
+    var top = hit
+    _ = awaits(pid, within: pageAnswers) {
+        guard let now = again(), !CFEqual(now, hit) else { return false }
+        top = now
+        return true
+    }
+    return top
 }
 
 /// The element `handle`, then what holds it, up to its window or (a menu)
@@ -1649,12 +1706,14 @@ private func click(_ el: AXUIElement, pid: pid_t, right: Bool = false, clicks: I
         guard let now = frame() else { return AXError.actionUnsupported.rawValue }
         at = now
     }
-    func isThere() -> Int32 {
+    func hitTest() -> AXUIElement? {
         var hit: AXUIElement?
-        guard
-            AXUIElementCopyElementAtPosition(appElement(pid), Float(at.midX), Float(at.midY), &hit) == .success,
-            let hit
-        else { return covered }
+        let err = AXUIElementCopyElementAtPosition(appElement(pid), Float(at.midX), Float(at.midY), &hit)
+        return err == .success ? hit : nil
+    }
+    func isThere() -> Int32 {
+        guard let first = hitTest() else { return covered }
+        let hit = asPageSays(pid, first, hitTest)
         let inside = isIn(hit, el)
         if inside.throughControl { return occupied }
         // A hit test may stop at what holds the element. Of a line at the
@@ -1663,7 +1722,7 @@ private func click(_ el: AXUIElement, pid: pid_t, right: Bool = false, clicks: I
     }
     var there = isThere()
     if there != 0, isPage {
-        // Chromium guesses at first, and asks the page meanwhile.
+        // It may have been on its way there.
         _ = awaits(pid, within: fieldWait) {
             if let now = frame() { at = now }
             there = isThere()
