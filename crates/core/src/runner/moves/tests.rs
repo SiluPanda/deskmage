@@ -8,6 +8,8 @@ use crate::gate::DenyAllGate;
 use crate::input::recording::{Posted, RecordingInput};
 use crate::platform::{MouseEventKind, PlatformFuture};
 
+mod rows;
+
 const fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }

@@ -24,6 +24,7 @@
 mod controls;
 mod forms;
 mod moves;
+mod rows;
 
 pub use controls::are_a_date;
 pub use forms::{FormCheck, page_or_dialog};
@@ -752,6 +753,8 @@ struct SceneSpec<'a> {
     /// Return presses a default button: this source is asked for it, with
     /// the element in focus and the app that gets the keys.
     button: Option<(ElementSource, Option<NativeHandle>, Option<i32>)>,
+    /// What tells the target from the others of its name.
+    which: Option<&'a rows::Which>,
 }
 
 /// What a step was judged by, besides its target. Where a person has had the
@@ -3366,12 +3369,17 @@ impl Engine {
                 .map(|b| live_identity(src, &b)),
             None => None,
         };
+        let beside = match (spec.which, target_live) {
+            (Some(which), Some(live)) => self.beside(live, which).await?,
+            _ => Vec::new(),
+        };
         Ok(Scene {
             front,
             focused: focused.map(|(src, l)| live_identity(src, &l)),
             drop,
             terminal,
             button,
+            beside,
         })
     }
 
@@ -6941,6 +6949,18 @@ impl Engine {
         {
             return stop_with(run, err_end(void), tier, reason);
         }
+        // The same button may be in another row by now.
+        let which = target
+            .as_ref()
+            .and_then(|t| self.which(action, t, verdict.requires_confirmation()));
+        let live = target.as_ref().and_then(|t| t.live.as_ref());
+        let beside = match (&which, live) {
+            (Some(which), Some(live)) => match self.beside(live, which).await {
+                Ok(says) => says,
+                Err(e) => return stop_with(run, err_end(e), tier, reason),
+            },
+            _ => Vec::new(),
+        };
         // Where the step lands, as judged.
         let spec = SceneSpec {
             front: target.is_none() || run.mode == ExecMode::Drive,
@@ -6949,6 +6969,7 @@ impl Engine {
             breaks,
             drop: drop_target.as_ref(),
             button: returns.then_some((focus_source, near, app.pid)),
+            which: which.as_ref(),
         };
         let mut scene = Scene {
             front: spec.front.then(|| Scene::app(&front)),
@@ -6961,6 +6982,7 @@ impl Engine {
             button: default_button
                 .as_ref()
                 .map(|b| live_identity(focus_source, b)),
+            beside,
         };
         if verdict.requires_confirmation() {
             // The approval binds that, too.

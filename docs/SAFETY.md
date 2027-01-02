@@ -107,6 +107,11 @@ breaks.
   deskmage asks what would get a click at that place. If that is another control, a
   tooltip, a window that stays on top or a message of the desktop, it waits a moment for
   that to go. If it does not go, the step fails and says what covers the target.
+- **The same row, or no press.** A list may use a row again for something else. So for a
+  control that is there more than once, such as the "Delete" of each row, deskmage looks just
+  before the step at what stands beside it. If that is not what it was, the step fails. And
+  what stood there is part of what you approve: if it changes while the card waits, your yes
+  does not count for the other row.
 - **No click where nothing can be seen.** A page may push its target out of view just then,
   or a window may hang out of the screen. The app is asked to scroll the target into view. If
   it does not, the step fails. The pointer is never sent to a place that no screen shows: the

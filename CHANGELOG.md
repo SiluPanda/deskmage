@@ -13,6 +13,18 @@ All notable changes to `deskmage` are documented in this file.
 
 ### Fixed
 
+- **"Delete" stays in its row.** Many apps make only as many rows of a list as there is room for, and
+  use them again for others when the list moves. The "Delete" that Deskmage had looked at, or that you
+  had said yes to, could belong to another row by the time it was pressed. Now Deskmage looks once
+  more at what stands beside a button that is there more than once. If that is something else, it does
+  not press, or asks you again. We found this by reading the code, and tried it with made-up lists
+  only.
+- **An event that ends at 3 pm does not begin at 3 am.** "Conference on January 15 until 3 pm" was
+  read as from 3 in the morning to 3 in the afternoon.
+- **Forms with two fields of the same name.** A form for two guests asks twice for a "First name".
+  When one of its fields had to be filled in again, the second name could land in the first field,
+  and further down on a long page the second one was taken for the first. Now each is a field of its
+  own.
 - **A password field in a floating dialog is black in screenshots.** Deskmage blacks out password
   fields before a model gets a screenshot. On Linux and on a Mac it missed those in a part of a web
   page that is out of view itself. A dialog that floats over a page can belong to such a part, and

@@ -58,6 +58,7 @@ pub mod platform;
 pub mod playbook;
 pub mod privacy;
 pub mod protocol;
+pub mod rows;
 pub mod runner;
 pub mod secret;
 pub mod shadow;

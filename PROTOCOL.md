@@ -159,6 +159,10 @@ An element that is out of sight by then is scrolled into view before the pointer
 its app does not do that, the step fails with `out_of_sight`. If it moves on just before the click,
 the step is judged anew, or fails with `shifted`.
 
+A control whose name is there more than once, such as the "Delete" of each row, is held
+to what stands beside it, too: if a list has used its row for something else since, the
+step fails with `shifted`, and an approval for the one row does not count for the other.
+
 It never clicks remembered coordinates. Each `observe` starts a new generation, so
 while a batch runs (this session's or another's) `observe` is refused with `busy`: a
 new generation would make the refs the batch is acting on stale. A batch observes

@@ -72,6 +72,9 @@ pub struct Scene {
     pub terminal: Option<TerminalLine>,
     /// Return: the window's default button, which it presses.
     pub button: Option<TargetIdentity>,
+    /// What is beside the target and tells it from the others of its name: each
+    /// row of a list may have a “Delete”. Or the heading over the only one.
+    pub beside: Vec<String>,
 }
 
 impl Scene {
