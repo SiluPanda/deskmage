@@ -181,7 +181,7 @@ def rows_in(text): return sorted({int(x) for x in re.findall(r'"Row (\d+)[".]', 
 # ---------------------------------------------------------------- the cases
 def compare(r, t):
     """The rows' places as the program has them against the page's own: how many, the largest difference in pixels of the page, and how many of those in view it lacks."""
-    e = {x["label"]: x["frame"] for x in els(r) if x["role"] in ("link", "static_text") and x.get("frame") and not line(x)}; f = e.get("Fixed title"); has = {i: e[f"Row {i}"] for i in range(60) if f"Row {i}" in e}
+    e = {x["label"]: x["frame"] for x in els(r) if x["role"] in ("link", "static_text") and x.get("frame") and not line(x)}; f = e.get("Fixed title"); has = {i: e[f"Row {i}"] for i in range(60) if f"Row {i}" in e and (not MAC or t["rows"][i][1] >= 0)}  # of one that is cut off at the top, a Mac tells what is left
     if not f or len(has) < 2: return dict(rows=len(has), off=None, lacks=None, fixed=bool(f))
     k = sorted(has); per = (has[k[-1]]["y"] - has[k[0]]["y"]) / max(1, t["rows"][k[-1]][1] - t["rows"][k[0]][1]) or 1
     off = max(abs((has[i]["y"] - f["y"]) / per - (t["rows"][i][1] - t["fixed"][1])) for i in k); inside = [i for i, b in enumerate(t["rows"]) if b[1] >= 24 and b[1] + b[3] <= t["h"]]
