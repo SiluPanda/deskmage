@@ -1,10 +1,10 @@
 //! What speaks against it when a planner says that a task is done, as far as that
 //! can be told without a model. It hears each of these once.
 
-use deskmage_core::action::Action;
+use deskmage_core::action::{Action, Target};
 use deskmage_core::firewall::is_calculator;
 use deskmage_core::firewall::normalize::label_key;
-use deskmage_core::snapshot::{Role, Snapshot};
+use deskmage_core::snapshot::{Element, Role, Snapshot};
 
 use super::{open_list, threw_away, worked};
 use crate::planner::Did;
@@ -18,7 +18,7 @@ const MADE_UP: &str = "That is not done: the calculator does not show this resul
 const NOT_COUNTED: &str = "That is no answer yet: the request asks how many or how much. Look where \
                            that can be seen, and say the number.\n";
 const NOT_SET: &str = "That is not done: the box or switch that the request is about is still as it \
-                       was. Press it.\n";
+                       was. It gets pressed now.\n";
 
 /// What was told already.
 #[derive(Default)]
@@ -33,6 +33,8 @@ pub(super) struct Doubts {
 pub(super) enum Doubt {
     /// The planner gets to hear it, and goes on.
     Again(&'static str),
+    /// The same, and the step that is missing is plain.
+    Do(&'static str, Box<Action>),
     /// It has heard it, and says the same again. Nobody can confirm that.
     Stays,
 }
@@ -66,8 +68,15 @@ impl Doubts {
         // Once it has pressed something, this could make it press a box again.
         let only_opened =
             worked(did).all(|a| matches!(a, Action::OpenApp { .. } | Action::Navigate { .. }));
-        if !self.not_set && only_opened && screen.is_some_and(|s| is_as_it_was(request, s)) {
-            return Some(tell(&mut self.not_set, NOT_SET));
+        let as_it_was = screen.filter(|_| only_opened);
+        if let Some(it) = as_it_was.and_then(|s| still_as_it_was(request, s)) {
+            let step = Action::Press {
+                target: Target::token(it.token),
+            };
+            return Some(match std::mem::replace(&mut self.not_set, true) {
+                true => Doubt::Stays,
+                false => Doubt::Do(NOT_SET, Box::new(step)),
+            });
         }
         None
     }
@@ -91,10 +100,10 @@ fn is_made_up(request: &str, summary: &str, screen: &Snapshot) -> bool {
     !shown.is_empty() && told.peek().is_some() && !told.any(|n| shown.iter().any(|s| n.is(s)))
 }
 
-/// Whether the one box or switch that `request` wants on is off, or the other way
+/// The one box or switch that `request` wants on, if it is off, or the other way
 /// round. Told to tick the first checkbox of a page, a small model said at once
-/// that it is on.
-fn is_as_it_was(request: &str, screen: &Snapshot) -> bool {
+/// that it is on, and said so again when it heard that it is not.
+fn still_as_it_was<'a>(request: &str, screen: &'a Snapshot) -> Option<&'a Element> {
     const ON: [&str; 6] = [
         "tick ",
         "check ",
@@ -130,10 +139,10 @@ fn is_as_it_was(request: &str, screen: &Snapshot) -> bool {
     let (what, wanted) = match (after(&ON), after(&OFF)) {
         (Some(what), _) => (what, true),
         (_, Some(what)) => (what, false),
-        _ => return false,
+        _ => return None,
     };
     if what.split(' ').any(|w| MORE.contains(&w)) {
-        return false;
+        return None;
     }
     let what = what.strip_prefix("the ").unwrap_or(what);
     let boxes: Vec<_> = screen
@@ -147,7 +156,7 @@ fn is_as_it_was(request: &str, screen: &Snapshot) -> bool {
         KINDS.contains(&kind).then_some(n)
     });
     let it = match nth {
-        Some(n) => boxes.get(n).copied(),
+        Some(n) => *boxes.get(n)?,
         None => {
             let is_it = |label: &str| {
                 let label = label_key(label);
@@ -155,15 +164,11 @@ fn is_as_it_was(request: &str, screen: &Snapshot) -> bool {
                 !label.is_empty() && rest.is_some_and(|r| r.is_empty() || KINDS.contains(&r))
             };
             let mut named = boxes.iter().filter(|e| is_it(&e.label));
-            named.next().filter(|_| named.next().is_none()).copied()
+            *named.next().filter(|_| named.next().is_none())?
         }
     };
-    let is_on = it.and_then(|e| match e.value.as_deref()? {
-        "1" => Some(true),
-        "0" => Some(false),
-        _ => None,
-    });
-    is_on.is_some_and(|on| on != wanted)
+    let other = if wanted { "0" } else { "1" };
+    (it.enabled && it.value.as_deref() == Some(other)).then_some(it)
 }
 
 /// A number as it is written, which may be read in two ways: "1,764".
@@ -266,7 +271,7 @@ fn lacks_the_number(request: &str, summary: &str) -> bool {
 mod tests {
     use super::*;
     use deskmage_core::geometry::Rect;
-    use deskmage_core::snapshot::{AppContext, Element, ElementSource};
+    use deskmage_core::snapshot::{AppContext, ElementSource};
     use deskmage_core::token::ElementToken;
 
     fn calculator(id: &str, shows: &[(Role, &str, Option<&str>)]) -> Snapshot {
@@ -327,12 +332,16 @@ mod tests {
             ("check the first box of chocolates", false),
             ("tell me if notifications are on", false),
         ] {
-            assert_eq!(is_as_it_was(request, &page), want, "{request}");
+            assert_eq!(still_as_it_was(request, &page).is_some(), want, "{request}");
         }
         let mut doubts = Doubts::default();
         let mut hears = |did: &[Did]| {
             let doubt = doubts.about("Tick the first checkbox", "It is on.", did, Some(&page));
-            matches!(doubt, Some(Doubt::Again(NOT_SET)))
+            match doubt {
+                Some(Doubt::Do(NOT_SET, step)) if matches!(*step, Action::Press { .. }) => "press",
+                Some(Doubt::Stays) => "stays",
+                _ => "",
+            }
         };
         let press = Did::Step {
             action: Box::new(Action::Key {
@@ -342,9 +351,10 @@ mod tests {
             failed: None,
             idle: false,
         };
-        assert!(!hears(&[press]));
-        assert!(hears(&[]));
-        assert!(!hears(&[]));
+        assert_eq!(hears(&[press]), "");
+        assert_eq!(hears(&[]), "press");
+        // It was not pressed, for whatever reason, and is no more on than before.
+        assert_eq!(hears(&[]), "stays");
     }
 
     #[test]

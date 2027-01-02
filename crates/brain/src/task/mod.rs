@@ -1062,6 +1062,12 @@ impl<'a> Task<'a> {
                                 screen = now;
                                 continue;
                             }
+                            Some(Doubt::Do(told, step)) => {
+                                pending.push_str(told);
+                                next = Some(*step);
+                                screen = now;
+                                continue;
+                            }
                             Some(Doubt::Stays) => {
                                 return TaskOutcome::Unconfirmed {
                                     summary,
@@ -1342,6 +1348,9 @@ impl<'a> Task<'a> {
                 if let Some(Doubt::Again(told)) = doubt {
                     pending.push_str(told);
                     did.push(Did::NotDone);
+                } else if let Some(Doubt::Do(told, step)) = doubt {
+                    pending.push_str(told);
+                    next = Some(*step);
                 } else if !saving && let Some(step) = not_saved(request, &did, after.as_deref()) {
                     saving = true;
                     pending.push_str(&told_to_save(&step));

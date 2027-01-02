@@ -231,7 +231,8 @@ All notable changes to `deskmage` are documented in this file.
   This goes for Edge and apps made with Electron, too.
 - **"Loading…" is waited for.** A page can answer a press with "Loading…", "Please wait" or a wheel,
   and the model took that for all there is. Now Deskmage looks again until it is gone, for up to
-  eight seconds. On Linux and Windows it did not know such a wheel at all.
+  eight seconds. On Linux and Windows it did not know such a wheel at all. In Firefox on a Mac and on
+  Windows, it still does not know one without a name.
 - **Return in a search that makes suggestions.** Wikipedia and others put a new field where the
   search was, as soon as something is written in it. Return then failed with "the screen changed".
   Now it goes to the new field, if that has the same name and what was written. The step waits up to
