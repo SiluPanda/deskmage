@@ -13,6 +13,8 @@ const MAX_DAYS: usize = 3;
 /// How far ahead a day is looked for: the next 29th of February can be
 /// eight years away.
 const REACH: usize = 9 * 366;
+/// How many days something lasts at most.
+const MOST: usize = 366;
 
 const WEEKDAYS: [&str; 7] = [
     "Monday",
@@ -136,6 +138,103 @@ pub(crate) fn dates(request: &str, today: &str) -> Option<(Day, Vec<Day>)> {
     let mut days: Vec<Day> = to_come.map(|d| d.day).collect();
     days.dedup();
     (!days.is_empty()).then_some((today, days))
+}
+
+/// The first and the last day of something that `request` asks for, if it is on
+/// more than one: "from January 15 to January 18", "January 15-18", "the 15th
+/// until the 18th".
+pub(crate) fn span(request: &str, today: &str) -> Option<(Day, Day)> {
+    const UNTIL: [&str; 6] = ["to", "until", "till", "through", "thru", "bis"];
+    /// What is moved from one day to another is not there in between.
+    const MOVES: [&str; 7] = [
+        "move",
+        "moved",
+        "change",
+        "reschedule",
+        "shift",
+        "postpone",
+        "push",
+    ];
+    /// What can follow "January 15 to 18", as well as [`AFTER`].
+    const CALLED: [&str; 6] = ["as", "called", "named", "titled", "on", "off"];
+    let today = Day::read(today)?;
+    let said: Vec<&str> = request.split_whitespace().flat_map(ends_of).collect();
+    let words: Vec<String> = said.iter().map(|w| plain(w)).collect();
+    if words.iter().any(|w| MOVES.contains(&w.as_str())) {
+        return None;
+    }
+    let goes_on = |i: usize| words.get(i).is_some_and(|w| UNTIL.contains(&w.as_str()));
+    // "18" and "the 18th", and how many words that are.
+    let number = |i: usize| {
+        let the = usize::from(words.get(i)? == "the");
+        let n = words.get(i + the)?;
+        let n = ordinal(n).or_else(|| n.parse().ok());
+        Some((1 + the, n.filter(|n| (1..=31).contains(n))?))
+    };
+    let has_a_number = |d: &Named| d.said.contains(|c: char| c.is_ascii_digit());
+    let named = all(&said.join(" "), today);
+    let (first, last) = match &named[..] {
+        // The one day comes after the other, also where the coming Friday does
+        // not.
+        [a, b] if goes_on(a.at + a.words) && b.at == a.at + a.words + 1 => {
+            let weekday = WEEKDAYS.iter().any(|w| b.said.contains(w));
+            let last = a.day.first(|d| match weekday && !has_a_number(b) {
+                true => d.weekday == b.day.weekday,
+                false => (d.month, d.day) == (b.day.month, b.day.day),
+            });
+            (a.day, last?)
+        }
+        // "January 15 to 18", and not "January 5 - 12 people are coming".
+        [a] if goes_on(a.at + a.words) && has_a_number(a) => {
+            let at = a.at + a.words + 1;
+            let (n, day) = number(at)?;
+            let ends = said[at + n - 1].ends_with([',', '.', ';', ':', '!', '?']);
+            let next = words.get(at + n).map_or("for", String::as_str);
+            if !ends && !AFTER.contains(&next) && !CALLED.contains(&next) {
+                return None;
+            }
+            (a.day, a.day.first(|d| d.day == day)?)
+        }
+        // "15 to 18 January"
+        [b] if has_a_number(b) && b.at >= 2 && goes_on(b.at - 1) => {
+            let (_, day) = number(b.at - 2)?;
+            (b.day.last(|d| d.day == day)?, b.day)
+        }
+        _ => return None,
+    };
+    let days = std::iter::successors(Some(first), |d| Some(d.next()));
+    let far = days.take(MOST).position(|d| d == last)?;
+    (!first.is_gone(today) && far > 0).then_some((first, last))
+}
+
+/// What a small model says of an event that it made, with the day until which it
+/// is, if the model did not set that (`last`).
+pub(crate) fn as_made(said: String, last: Option<Day>) -> String {
+    let Some(last) = last else {
+        return said;
+    };
+    let day = format!("{} {}", MONTHS[last.month], last.day);
+    match said.contains(&day) {
+        true => said,
+        false => format!("{said} It is until {day}."),
+    }
+}
+
+/// "15-18" as "15 to 18". Not "3-day", and not "2027-01-15".
+fn ends_of(word: &str) -> Vec<&str> {
+    const DASHES: [char; 3] = ['-', '–', '—'];
+    let is_one = |w: &str| {
+        let plain = plain(w);
+        let day = ordinal(&plain).or_else(|| plain.parse().ok());
+        day.is_some_and(|d| d <= 31) || plain.contains('/')
+    };
+    match word.split_once(DASHES) {
+        Some(("", "")) => vec!["to"],
+        Some((a, b)) if is_one(a) && (is_one(b) || month_of(&plain(b)).is_some()) => {
+            vec![a, "to", b]
+        }
+        _ => vec![word],
+    }
 }
 
 /// The day that `text` names in words, as "January 12" and "Friday" do, in the
@@ -741,6 +840,10 @@ impl Day {
         }
     }
 
+    fn is_gone(self, today: Day) -> bool {
+        (self.year, self.month, self.day) < (today.year, today.month, today.day)
+    }
+
     fn before(self, days: usize) -> Day {
         (0..days).fold(self, |d, _| d.previous())
     }
@@ -751,7 +854,7 @@ impl Day {
         days.take(REACH).find(is)
     }
 
-    fn after(self, days: usize) -> Day {
+    pub fn after(self, days: usize) -> Day {
         (0..days).fold(self, |d, _| d.next())
     }
 
@@ -803,7 +906,7 @@ impl Notation {
     /// The one of a field that shows `today` as `text`. `None`: it shows
     /// something else, or it cannot be told (is 5/5/27 the day or the month
     /// first?).
-    fn of(text: &str, today: Day) -> Option<Notation> {
+    pub fn of(text: &str, today: Day) -> Option<Notation> {
         // Nobody begins with a year of two digits.
         let kinds = [
             (Order::MonthDayYear, false),
@@ -860,7 +963,7 @@ impl Notation {
         })
     }
 
-    fn write(self, day: Day) -> String {
+    pub fn write(self, day: Day) -> String {
         // The first month is 0.
         self.digits(day.year, day.month as u32 + 1, day.day)
     }
@@ -1415,5 +1518,84 @@ mod tests {
         );
         assert_eq!(days("tomorrow, and on Sunday"), ["December 27, 2026"]);
         assert_eq!(days("a note"), [""; 0]);
+    }
+
+    /// "Holiday from January 15 to January 18" was one on January 15.
+    #[test]
+    fn something_can_be_on_more_than_one_day() {
+        let today = "Friday, January 1, 2027";
+        let on = |request: &str| {
+            let (a, b) = span(request, today)?;
+            Some(format!("{a} – {b}"))
+        };
+        let holiday = "January 15, 2027 – January 18, 2027";
+        for request in [
+            "add Holiday to my calendar from January 15 to January 18",
+            "add a holiday from Jan 15 until Jan 18 to my calendar",
+            "put Holiday in my calendar, January 15 - January 18.",
+            "Holiday January 15–January 18",
+            "Holiday Jan 15-18",
+            "block January 15-18 for the holiday",
+            "add Holiday from January 15 to 18",
+            "add Holiday from January 15th through the 18th, please",
+            "add Holiday from the 15th to the 18th",
+            "new event: 15-18 January: Holiday",
+            "a holiday from 15 to 18 January",
+            "a holiday from the 15th to the 18th of January",
+            "a holiday from 15 January to 18 January",
+            "a holiday from 1/15 to 1/18",
+            "a holiday from 1/15-1/18",
+        ] {
+            assert_eq!(on(request).as_deref(), Some(holiday), "{request}");
+            // These are no times of a day.
+            assert_eq!(super::super::hours::when(request), None, "{request}");
+        }
+        for (request, want) in [
+            // The Sunday after that Friday, and not the coming one.
+            (
+                "a trip from Friday to Sunday",
+                "January 8, 2027 – January 10, 2027",
+            ),
+            (
+                "a trip from tomorrow until Friday",
+                "January 2, 2027 – January 8, 2027",
+            ),
+            (
+                "skiing from December 30 to January 2",
+                "December 30, 2027 – January 2, 2028",
+            ),
+            (
+                "skiing from December 30 to 2",
+                "December 30, 2027 – January 2, 2028",
+            ),
+        ] {
+            assert_eq!(on(request).as_deref(), Some(want), "{request}");
+        }
+        for request in [
+            "add a trip to my calendar on February 12",
+            "add a 3-day trip on February 12",
+            "move Holiday from January 15 to January 18",
+            "a meeting on January 15 from 9 to 5",
+            "a meeting on January 5, 9-12",
+            "lunch on January 5 - 12 people are coming",
+            "a meeting on Friday to talk about January 18",
+            "a concert on 2027-01-15",
+            "flowers by January 15 and January 18",
+            "what do I have from 9 to 5?",
+        ] {
+            assert_eq!(on(request), None, "{request}");
+        }
+        let last = span("Holiday Jan 15-18", today).map(|d| d.1);
+        let said = "Holiday is in the calendar on January 15.";
+        for (said, want) in [
+            (said, format!("{said} It is until January 18.")),
+            (
+                "Holiday is from January 15 to January 18.",
+                "Holiday is from January 15 to January 18.".into(),
+            ),
+        ] {
+            assert_eq!(as_made(said.into(), last), want);
+        }
+        assert_eq!(as_made(said.into(), None), said);
     }
 }

@@ -7,6 +7,8 @@
 
 use std::fmt;
 
+use super::days::month_of;
+
 /// A time of day.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Time {
@@ -243,6 +245,19 @@ pub(crate) fn as_made(said: String, request: &str, when: Option<&When>) -> Strin
     }
 }
 
+/// Of "from 15 to 18 January", how many words that is: these are days, and no
+/// hours. In "from 3 to 5 January 15" they are.
+fn days_at(w: &[&str]) -> Option<usize> {
+    let from = usize::from(w.first() == Some(&"from"));
+    let [a, to, b, month, rest @ ..] = w.get(from..)? else {
+        return None;
+    };
+    let number = |w: &str| w.parse::<u32>().is_ok();
+    let days = number(a) && number(b) && UNTIL.contains(to) && month_of(month).is_some();
+    let dated = rest.first().is_some_and(|w| number(w) && w.len() <= 2);
+    (days && !dated).then_some(from + 4)
+}
+
 /// When the event is that `request` asks for. `None`: it names no time, or
 /// more than one.
 pub(crate) fn when(request: &str) -> Option<When> {
@@ -264,6 +279,8 @@ pub(crate) fn when(request: &str) -> Option<When> {
         let mut n = 1;
         if quoted[i] {
             // What it is called.
+        } else if let Some(days) = days_at(&plain[i..]) {
+            n = days;
         } else if let Some((words, span)) = span_at(&plain[i..], half) {
             let not_at = i > 0 && NOT_AT.contains(&plain[i - 1]);
             if not_at || found.replace((i..i + words, span)).is_some() {

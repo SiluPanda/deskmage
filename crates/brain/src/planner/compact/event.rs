@@ -23,6 +23,7 @@ use deskmage_core::keys::KeyCombo;
 use deskmage_core::snapshot::{Element, Role};
 
 use super::{Did, named, typed_into, upward};
+use crate::task::days::{Day, Notation};
 use crate::task::hours::{Time, When, shown};
 
 /// What a step was that worked.
@@ -199,6 +200,17 @@ pub fn steps(elements: &[Element], when: &When) -> Option<Vec<Action>> {
     // The form for an event that is there already has other words on top.
     form.one(&Role::StaticText, "New Event")?;
     form.rows(when).or_else(|| form.fields(when))
+}
+
+/// The same for an event on all days from `first` to `last`. The model chooses
+/// the day on which an event starts, and then saves it: "Holiday from January 15
+/// to January 18" was one on January 15.
+pub fn on_days(elements: &[Element], first: Day, last: Day, today: Day) -> Option<Vec<Action>> {
+    let form = Form { elements };
+    form.one(&Role::StaticText, "New Event")?;
+    let days = [first, last];
+    form.rows_on(days, today)
+        .or_else(|| form.fields_on(days, today))
 }
 
 /// The step that saves a new event that has no name yet, as the model writes
@@ -407,6 +419,87 @@ impl<'a> Form<'a> {
         Some(steps)
     }
 
+    /// The form with rows that open: inside is a field for the day.
+    fn rows_on(&self, days: [Day; 2], today: Day) -> Option<Vec<Action>> {
+        let rows = [
+            self.one(&Role::Row, "Starts")?,
+            self.one(&Role::Row, "Ends")?,
+        ];
+        let told = |row: &'a Element| {
+            let texts = self.inside(self.head(row));
+            texts.filter(|e| e.role == Role::StaticText && e.label != row.label)
+        };
+        let field = |row: &Element| {
+            let date = |e: &&Element| {
+                let value = e.value.as_deref().unwrap_or_default();
+                let parts: Vec<&str> = value.split(['/', '.', '-']).collect();
+                typed_into(e) && parts.len() == 3 && parts.iter().all(|n| n.parse::<u32>().is_ok())
+            };
+            self.inside(row).find(date)
+        };
+        let shown = rows.iter().flat_map(|row| {
+            let value = field(row).and_then(|e| e.value.as_deref());
+            told(row).map(|e| e.label.as_str()).chain(value)
+        });
+        let shown: Vec<&str> = shown.collect();
+        // How it writes a day, it tells as soon as it shows one of these.
+        let notation = written_as(&shown, days, today);
+        let is = |text: &str, day: Day| match text.trim() {
+            "Today" => day == today,
+            "Tomorrow" => day == today.after(1),
+            text => notation.is_some_and(|n| n.write(day) == text),
+        };
+        for (row, day) in rows.into_iter().zip(days) {
+            let right = told(row).any(|e| is(&e.label, day));
+            let head = self.head(row);
+            let title = self.one(&Role::TextField, "Title");
+            match field(row) {
+                None if right => {}
+                None => return Some(vec![press(head)]),
+                // It is closed again, as in [`Form::row`].
+                Some(_) if right => {
+                    return Some(std::iter::once(head).chain(title).map(press).collect());
+                }
+                // What is written there is read when the cursor leaves it.
+                Some(field) => {
+                    let Some(notation) = notation else {
+                        return Some(Vec::new());
+                    };
+                    let mut steps = vec![set(field, notation.write(day)), press(field)];
+                    steps.extend(title.map(press));
+                    return Some(steps);
+                }
+            }
+        }
+        Some(Vec::new())
+    }
+
+    /// The form with a field for each of the two days.
+    fn fields_on(&self, days: [Day; 2], today: Day) -> Option<Vec<Action>> {
+        self.one(&Role::RadioButton, "Time Slot")?;
+        let field = |name| self.one(&Role::TextField, name);
+        let fields = [field("Start Date")?, field("End Date")?];
+        let shown = fields.map(|e| e.value.as_deref().unwrap_or_default());
+        let Some(notation) = written_as(&shown, days, today) else {
+            return Some(Vec::new());
+        };
+        let mut steps = Vec::new();
+        // What is written in a field is not read while the cursor is there.
+        let mut unread = false;
+        for (field, day) in fields.into_iter().zip(days) {
+            let text = notation.write(day);
+            if field.value.as_deref() == Some(text.as_str()) {
+                unread |= field.focused;
+                continue;
+            }
+            steps.extend([set(field, text), press(field)]);
+        }
+        if let Some(title) = field("Title").filter(|_| unread || !steps.is_empty()) {
+            steps.push(press(title));
+        }
+        Some(steps)
+    }
+
     /// The part of a row that is always there, and opens the rest.
     fn head(&self, row: &'a Element) -> &'a Element {
         let same = |e: &&Element| e.role == Role::Row && e.label == row.label;
@@ -474,6 +567,13 @@ impl<'a> Form<'a> {
         steps.extend(half);
         steps
     }
+}
+
+/// How the form writes a day, if it shows one of these.
+fn written_as(shown: &[&str], days: [Day; 2], today: Day) -> Option<Notation> {
+    let known = [days[0], days[1], today];
+    let mut all = shown.iter().flat_map(|t| known.map(|d| (t, d)));
+    all.find_map(|(text, day)| Notation::of(text, day))
 }
 
 /// Whether it is the second half of the day.

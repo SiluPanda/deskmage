@@ -1192,6 +1192,8 @@ struct Translator {
     /// The time of the event that was made, if it was not the model that set
     /// it.
     when: Option<When>,
+    /// The last day of it, if that was not the model either.
+    last: Option<Day>,
     /// What is asked for.
     request: String,
     reading: Reading,
@@ -1219,6 +1221,7 @@ impl Translator {
             dates: None,
             turned: None,
             when: None,
+            last: None,
             request: String::new(),
             reading: Reading::default(),
             day: None,
@@ -1239,6 +1242,10 @@ impl Translator {
             request,
             ..self
         }
+    }
+
+    fn until(self, last: Option<Day>) -> Self {
+        Translator { last, ..self }
     }
 
     /// As the texts on the screen were read for the model.
@@ -1476,7 +1483,7 @@ impl Translator {
                     return prose("Question: ", wrong);
                 }
                 let d = hours::as_made(d, &self.request, self.when.as_ref());
-                return prose("Done: ", &d);
+                return prose("Done: ", &days::as_made(d, self.last));
             }
             Step::Ask(q) => {
                 self.ended = true;
@@ -1748,10 +1755,18 @@ impl Listener {
     }
 }
 
+/// What the form for a new event is to have that the model does not fill in.
+#[derive(Clone, Copy, PartialEq)]
+enum Timed {
+    /// When it starts, and ends.
+    At(Time, Option<Time>),
+    /// Its first and its last day, if it is on more than one.
+    On(Day, Day),
+}
+
 /// The time of an event being set in a form ([`event`]).
 struct Timing {
-    /// What is being set: when it starts, and ends.
-    time: (Time, Option<Time>),
+    what: Timed,
     /// Since which of the things that were done, and for how many turns.
     /// `None`: it is set, or the form is gone.
     now: Option<(usize, u32)>,
@@ -1973,26 +1988,36 @@ impl CompactPlanner {
         event::misplaced(elements, &before, &made, when.as_ref())
     }
 
-    /// The steps that set the time of a new event, if it is time for that.
-    /// Once it is set, `view` is changed to one of a request that names none,
-    /// and nothing is said of these steps: the model was never shown any.
-    fn timed(&self, view: &mut TaskView) -> Result<Option<When>, String> {
+    /// The steps that set the time of a new event, or its days, if it is time
+    /// for that. Once it is set, `view` is changed to one of a request that
+    /// names no time, and nothing is said of these steps: the model was never
+    /// shown any.
+    fn timed(&self, view: &mut TaskView) -> Result<(Option<When>, Option<Day>), String> {
         let mut timing = lock(&self.timing);
-        let Some(when) = hours::when(&view.request) else {
+        let when = hours::when(&view.request);
+        let today = view.today.as_deref();
+        let days = today.and_then(|t| Some((days::span(&view.request, t)?, Day::read(t)?)));
+        let what = when.as_ref().map(|w| Timed::At(w.start, w.end));
+        let what = what.or_else(|| days.map(|((first, last), _)| Timed::On(first, last)));
+        let Some(what) = what else {
             *timing = None;
-            return Ok(None);
+            return Ok((None, None));
         };
-        let time = (when.start, when.end);
-        if view.did.is_empty() || timing.as_ref().is_some_and(|t| t.time != time) {
+        if view.did.is_empty() || timing.as_ref().is_some_and(|t| t.what != what) {
             *timing = None;
         }
-        let screen = view.screen.as_deref();
-        let steps = screen.and_then(|s| event::steps(&s.elements, &when));
+        let steps = view.screen.as_deref().and_then(|s| match (&when, days) {
+            (Some(when), _) => event::steps(&s.elements, when),
+            (None, days) => {
+                let ((first, last), today) = days?;
+                event::on_days(&s.elements, first, last, today)
+            }
+        });
         if steps.is_none() && timing.is_none() {
-            return Ok(None);
+            return Ok((None, None));
         }
         let t = timing.get_or_insert_with(|| Timing {
-            time,
+            what,
             now: None,
             ours: Vec::new(),
         });
@@ -2001,10 +2026,13 @@ impl CompactPlanner {
             let (_, turns) = t.now.get_or_insert((done, 0));
             *turns += 1;
             if *turns > MAX_TIMING {
-                let start = when.start;
+                let what = match what {
+                    Timed::At(start, _) => format!("the time {start}"),
+                    Timed::On(_, last) => format!("{last} as the last day"),
+                };
                 return Err(format!(
-                    "Question: This form does not take the time {start} from me. Please set it \
-                     there, and save the event.\n"
+                    "Question: This form does not take {what} from me. Please set it there, and \
+                     save the event.\n"
                 ));
             }
             return Err(steps.iter().map(json).collect());
@@ -2018,8 +2046,14 @@ impl CompactPlanner {
                 view.did.drain(ours.clone());
             }
         }
-        view.request = when.rest.clone();
-        Ok(Some(when))
+        if let Some(when) = &when {
+            view.request = when.rest.clone();
+        }
+        let last = match what {
+            Timed::On(_, last) => Some(last),
+            Timed::At(..) => None,
+        };
+        Ok((when, last))
     }
 
     /// The steps that go on turning to the page of the day that the model
@@ -2113,7 +2147,7 @@ impl Planner for CompactPlanner {
             let known = known.or_else(|| choice::instead(view));
             let known = known.or_else(|| self.turn_on(view));
             let mut known = known.or_else(|| self.change(view));
-            let (mut view, mut when) = (view.clone(), None);
+            let (mut view, mut when) = (view.clone(), (None, None));
             if known.is_none() {
                 match self.timed(&mut view) {
                     Ok(set) => when = set,
@@ -2162,7 +2196,8 @@ impl Planner for CompactPlanner {
             let dates = today.and_then(|t| days::dates(&view.request, t));
             let mut steps = Translator::new(view.screen.clone(), &view.did)
                 .on(dates)
-                .at(when, &asked)
+                .at(when.0, &asked)
+                .until(when.1)
                 .read(reading(&view))
                 .write(plain::wanted(&view))
                 .but(wrong);

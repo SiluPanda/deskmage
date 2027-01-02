@@ -42,6 +42,10 @@ All notable changes to `deskmage` are documented in this file.
   Calendar does not say its year. On the way from January to November, Deskmage took July for the
   one of last year, stopped there, and "a concert on Nov 20" went to July 20. It said that it was in
   the calendar on November 20. Now it goes by the year over the weeks, or else by the way.
+- **An event from one day to another gets its last day.** "Add Holiday to my calendar from January 15
+  to January 18" made an event on January 15, and the local model said that it was done. Now the form
+  in GNOME's Calendar gets both days, also from "January 15-18" and "from Friday to Sunday". And "from
+  15 to 18 January" is no longer taken for the hours from 15:00 to 18:00.
 - **An event gets a name before it is saved.** Asked for "a trip on February 12", the local model
   once chose the day and pressed Save in GNOME's Calendar, with the title empty. Such an answer is
   not carried out now, and the model is asked for another step first.

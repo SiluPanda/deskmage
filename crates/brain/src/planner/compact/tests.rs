@@ -978,6 +978,156 @@ fn the_model_does_not_take_back_the_time_that_was_set() {
     }
 }
 
+/// "Holiday from January 15 to January 18" was one on January 15, and Deskmage said
+/// that it was done. The steps in the form with rows are as they went in GNOME's
+/// Calendar 46.
+#[tokio::test]
+async fn an_event_ends_on_the_last_day_that_was_named() {
+    let day = |n: usize| {
+        let first = Day::read("Friday, January 1, 2027").unwrap();
+        first.after(n - 1)
+    };
+    let told = |form: &Snapshot, [first, last, today]: [Day; 3]| {
+        let steps = event::on_days(&form.elements, first, last, today)?;
+        let told = steps.iter().map(|a| {
+            let (verb, target, value) = match a {
+                Action::Press { target } => ("press", target, String::new()),
+                Action::SetValue { target, value } => ("set", target, format!(" = {value}")),
+                other => panic!("{other:?}"),
+            };
+            let i = target.element.unwrap().index;
+            let name = target.label.clone().unwrap_or(i.to_string());
+            format!("{verb} {name}{value}")
+        });
+        Some(told.collect::<Vec<_>>().join("; "))
+    };
+    // A row that is open has the day that it shows in a field, too.
+    let rows = |shows: [&str; 2], open: Option<(usize, &str)>| {
+        let midnight = ["12", "00", "AM"];
+        let name = open.map(|(i, _)| (["Starts", "Ends"][i], midnight));
+        let mut form = (*event_46(true, shows, name, false)).clone();
+        for e in &mut form.elements {
+            if e.value.as_deref() == Some("12/28/26") {
+                e.value = open.map(|(_, date)| date.to_string());
+            }
+        }
+        form
+    };
+    let days = [day(15), day(18), day(1)];
+    let (both, done) = (["01/15/27"; 2], ["01/15/27", "01/18/27"]);
+    for (form, steps) in [
+        (rows(both, None), "press Ends"),
+        (
+            rows(both, Some((1, "01/15/27"))),
+            "set 15 = 01/18/27; press 15; press Title",
+        ),
+        // Closed again, as the model knows it.
+        (rows(done, Some((1, "01/18/27"))), "press Ends; press Title"),
+        (rows(done, None), ""),
+        // Without the first day, which the model had not chosen.
+        (rows(["Today"; 2], None), "press Starts"),
+        // January 1 does not tell how it writes a day.
+        (rows(["Today"; 2], Some((0, "01/01/27"))), ""),
+        // As other countries write it.
+        (
+            rows(["15.01.2027"; 2], Some((1, "15.01.2027"))),
+            "set 15 = 18.01.2027; press 15; press Title",
+        ),
+    ] {
+        assert_eq!(told(&form, days).as_deref(), Some(steps));
+    }
+    let soon = [day(2), day(4), day(1)];
+    for (form, steps) in [
+        (rows(["Tomorrow"; 2], None), "press Ends"),
+        (
+            rows(["Tomorrow"; 2], Some((1, "01/02/27"))),
+            "set 15 = 01/04/27; press 15; press Title",
+        ),
+        (rows(["Tomorrow", "01/04/27"], None), ""),
+    ] {
+        assert_eq!(told(&form, soon).as_deref(), Some(steps));
+    }
+
+    // The form with fields, which begins on today.
+    let fields = |start: &str, end: &str| {
+        let mut form = (*event_50(None)).clone();
+        for e in &mut form.elements {
+            match e.label.as_str() {
+                "Start Date" => e.value = Some(start.into()),
+                "End Date" => e.value = Some(end.into()),
+                _ => {}
+            }
+        }
+        form
+    };
+    let days = [day(15), day(18), day(2)];
+    for (form, steps) in [
+        (
+            fields("1/2/27", "1/2/27"),
+            "set Start Date = 1/15/27; press Start Date; set End Date = 1/18/27; press End Date; \
+             press Title",
+        ),
+        (
+            fields("1/15/27", "1/15/27"),
+            "set End Date = 1/18/27; press End Date; press Title",
+        ),
+        (fields("1/15/27", "1/18/27"), ""),
+    ] {
+        assert_eq!(told(&form, days).as_deref(), Some(steps));
+    }
+    // No form for a new event.
+    assert_eq!(told(&mail(), days), None);
+
+    // The model is asked once that is done, and reads nothing of it.
+    let inner = Arc::new(ScriptedPlanner::new("small", |req: &PlanRequest| {
+        let asked = format!("{:?}", req.turns);
+        assert!(!asked.contains("Ends"), "{asked}");
+        Ok("done Holiday is in the calendar on January 15.\n".into())
+    }));
+    let planner = CompactPlanner::new(inner.clone());
+    let mut did = vec![Did::Step {
+        action: Box::new(Action::Observe {}),
+        failed: None,
+        idle: false,
+    }];
+    let gone = screen("Calendar", vec![element(0, "window", "Calendar")]);
+    for (form, steps) in [
+        (rows(both, None), 1),
+        (rows(both, Some((1, "01/15/27"))), 3),
+        (rows(done, Some((1, "01/18/27"))), 2),
+        ((*gone).clone(), 0),
+    ] {
+        let req = PlanRequest {
+            system: String::new(),
+            turns: Vec::new(),
+            max_tokens: 4096,
+            task: Some(TaskView {
+                request: "add Holiday to my calendar from January 15 to January 18".into(),
+                screen: Some(Arc::new(form)),
+                today: Some("Friday, January 1, 2027".into()),
+                did: did.clone(),
+                ..TaskView::default()
+            }),
+            grammar: None,
+        };
+        let reply = planner.plan(&req).await.unwrap().finish().await.unwrap();
+        let text = reply.reply.text;
+        if steps == 0 {
+            let said = "Done: Holiday is in the calendar on January 15. It is until January 18.";
+            assert_eq!(text.trim(), said);
+            continue;
+        }
+        let plan = parse_plan(&text).unwrap();
+        assert_eq!(plan.len(), steps, "{text}");
+        did.extend(plan.into_iter().map(|a| Did::Step {
+            action: Box::new(a),
+            failed: None,
+            idle: false,
+        }));
+    }
+    assert_eq!(inner.requests().len(), 1);
+}
+
 /// "Add a trip to my calendar on February 12": with the day chosen, the model pressed
 /// Save at once. The calendar took an event without a name.
 #[tokio::test]
