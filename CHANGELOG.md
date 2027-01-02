@@ -70,6 +70,15 @@ All notable changes to `deskmage` are documented in this file.
   often shows "Cancel" or "Undo" for some seconds. A newer local model pressed that right after the
   step you had approved, and then said that it was done. The local model no longer gets to see such a
   button, unless you ask for it: "delete it, then undo that".
+- **"ideas.txt" is a text file on a Mac.** TextEdit begins with rich text. A new file that you had asked
+  for as "ideas.txt" was saved as "ideas.txt.rtf", and the local model said that it was done. Now
+  Deskmage makes the new document plain text first.
+- **Compress, rename and move in the Finder.** Asked to compress one folder, the local model compressed
+  the file that happened to be chosen. It opened the field for a new name and closed it again. And it did
+  not find out how to move a file. Now Deskmage does the plain steps by itself: it chooses the file
+  that you named, writes the new name, and uses "Copy" and "Move Item Here".
+- **A wrong answer is not the last word.** If the screen speaks against what the local model says, and it
+  says so again, the last line now asks you to check.
 - **A file goes into the folder that you name.** Asked for "a text file called ideas.txt in
   Documents", the local model sometimes saved it where the dialog happened to start, and said that it
   was in Documents. Now Deskmage opens your folder in the dialog itself.
