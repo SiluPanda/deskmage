@@ -1543,6 +1543,28 @@ private func isIn(_ el: AXUIElement, _ outer: AXUIElement) -> (yes: Bool, throug
     return (false, false)
 }
 
+/// The part of `frame`, which is where `el` is, that shows in what it is in:
+/// Safari has a page be as long as all that is in it, and its middle far below
+/// the window. All of it, if none does.
+private func showing(_ frame: CGRect, of el: AXUIElement) -> CGRect {
+    var shown = frame
+    var at = asElement(copyAttr(el, "AXParent"))
+    for _ in 0..<96 {
+        guard let e = at else { break }
+        let (v, err) = copyMany(e, ["AXRole", "AXParent", "AXPosition", "AXSize"])
+        guard err == .success else { break }
+        let role = asString(v[0])
+        if role == "AXScrollArea" || role == "AXWindow", let p = asPoint(v[2]), let s = asSize(v[3]),
+            s.width > 0, s.height > 0
+        {
+            shown = shown.intersection(CGRect(origin: p, size: s))
+        }
+        if role == "AXWindow" { break }
+        at = asElement(v[1])
+    }
+    return shown.isEmpty ? frame : shown
+}
+
 /// Click `el` with mouse events sent to its app alone: the pointer stays
 /// where it is and no window comes forward. For what accessibility has no
 /// action for, and only if the app itself says that `el` is what is there:
@@ -2029,9 +2051,10 @@ private func perform(
         guard let p = asPoint(copyAttr(el, "AXPosition")), let s = asSize(copyAttr(el, "AXSize")) else {
             return AXError.cannotComplete.rawValue
         }
-        // A scroll-wheel event addressed to the app at the element's center:
-        // no pointer movement, no activation.
-        return postScroll(x: p.x + s.width / 2, y: p.y + s.height / 2, dx: dx, dy: dy, pid: entry.pid) == 0 ? 0 : AXError.failure.rawValue
+        // A scroll-wheel event addressed to the app, in the middle of what shows
+        // of the element: no pointer movement, no activation.
+        let at = showing(CGRect(origin: p, size: s), of: el)
+        return postScroll(x: at.midX, y: at.midY, dx: dx, dy: dy, pid: entry.pid) == 0 ? 0 : AXError.failure.rawValue
     case .raise:
         let window = asElement(copyAttr(el, "AXWindow")) ?? el
         let err = AXUIElementPerformAction(window, "AXRaise" as CFString)

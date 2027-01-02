@@ -229,6 +229,9 @@ All notable changes to `deskmage` are documented in this file.
   the same part of the page again, a click could go to where a button was before, and in a
   screenshot the black bar could miss the password field. Now Deskmage asks Chrome before it looks.
   This goes for Edge and apps made with Electron, too.
+- **Scrolling a page in Safari.** Told to scroll the page itself, Deskmage aimed at its middle, which
+  in Safari is that of the whole page, often far below the window. Then nothing moved, and the step
+  failed. Now it aims at the middle of what shows.
 - **"Loading…" is waited for.** A page can answer a press with "Loading…", "Please wait" or a wheel,
   and the model took that for all there is. Now Deskmage looks again until it is gone, for up to
   eight seconds. On Linux and Windows it did not know such a wheel at all. In Firefox on a Mac and on
