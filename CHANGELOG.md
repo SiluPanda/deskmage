@@ -31,6 +31,13 @@ All notable changes to `deskmage` are documented in this file.
 - **A bar above a page does not hide the page.** With "Google Chrome isn't your default browser"
   above it, the local model saw that bar on Linux and nothing else, and "Fill in this form: …" found
   no form.
+- **What you said yes to stays done.** When an app deletes a contact or a page sends a message, it
+  often shows "Cancel" or "Undo" for some seconds. A newer local model pressed that right after the
+  step you had approved, and then said that it was done. The local model no longer gets to see such a
+  button, unless you ask for it: "delete it, then undo that".
+- **A file goes into the folder that you name.** Asked for "a text file called ideas.txt in
+  Documents", the local model sometimes saved it where the dialog happened to start, and said that it
+  was in Documents. Now it is told what leads to your folder, as it was for new folders before.
 - **A form is no longer sent before it is filled in.** Asked to "apply for the job as …", the
   local model pressed "Apply now" first, then filled in the fields, and pressed it again. Now a
   step that sends something in a web page or a dialog waits while fields of its form are empty,

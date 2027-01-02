@@ -435,6 +435,124 @@ fn the_way_leads_to_the_folder_that_a_new_one_goes_into() {
     assert_eq!(way_there(trip, &[], None), None);
 }
 
+#[test]
+fn a_request_names_the_folder_to_save_in() {
+    for (request, place) in [
+        (
+            "make a text file called ideas.txt in Documents that says Paint the fence",
+            Some("Documents"),
+        ),
+        (
+            "write buy milk in a new document and save it as list on the desktop",
+            Some("Desktop"),
+        ),
+        (
+            "Save this to my downloads folder, please.",
+            Some("Downloads"),
+        ),
+        (
+            "type \"see you in Music\" and save it as plan.txt in Pictures",
+            Some("Pictures"),
+        ),
+        (
+            "save it in Documents, and call it Plan. It is in Documents then",
+            Some("Documents"),
+        ),
+        // That may be what the file says.
+        ("make a note that says meet me in Pictures", None),
+        ("write I am in Music, and then print it", None),
+        (
+            "make a text file called a.txt that says I am in Music class",
+            None,
+        ),
+        (
+            "save a copy of the file in Downloads to Documents",
+            Some("Documents"),
+        ),
+        // Which one?
+        ("save it in Downloads and in Documents", None),
+        ("save it as Documents", None),
+        ("save it in Projects", None),
+        ("save it", None),
+    ] {
+        assert_eq!(saved_in(request), place, "{request}");
+    }
+}
+
+/// The dialogs to save in begin somewhere, which may not be the folder that was
+/// named. What leads there is beside the files.
+#[test]
+fn the_way_leads_to_the_folder_to_save_in() {
+    const IDEAS: &str = "make a text file called ideas.txt in Documents that says Paint";
+    const DESKTOP: &str = "save this on the desktop as ideas.txt";
+    let list = || Role::Other("list".into());
+    // As GTK tells it. Each with what it is in.
+    let parts = [
+        (Role::Dialog, "Save As", None),
+        (list(), "", Some(0)),
+        (Role::Row, "Open your personal folder", Some(1)),
+        (Role::Image, "Home", Some(2)),
+        (
+            Role::Row,
+            "Open the contents of your desktop in a folder",
+            Some(1),
+        ),
+        (Role::Group, "", Some(4)),
+        (Role::Image, "Desktop", Some(5)),
+        (Role::Row, "/home/demo/Documents", Some(1)),
+        (Role::Image, "Documents", Some(7)),
+        (list(), "", Some(0)),
+        (
+            Role::Row,
+            "Pictures /home/demo/Pictures /home/demo/Pictures 00∶08",
+            Some(9),
+        ),
+        (Role::Cell, "Pictures", Some(10)),
+        (Role::StaticText, "Pictures", Some(11)),
+        (Role::TextField, "Name", Some(0)),
+        (Role::Button, "Save", Some(0)),
+    ];
+    let dialog = |chosen: usize| {
+        let mut s = snapshot("Save As");
+        s.apps[0].1.bundle_id = Some("org.gnome.TextEditor".into());
+        let part = |(r, l, up): &(Role, &str, Option<u32>)| {
+            let mut e = element(r.clone(), l);
+            e.parent = *up;
+            e
+        };
+        s.elements = parts.iter().map(part).collect();
+        s.elements[chosen].selected = true;
+        s
+    };
+    let pressed = |label: &str| Did::Step {
+        action: Box::new(Action::Press {
+            target: Target::label(label),
+        }),
+        failed: None,
+        idle: false,
+    };
+    let home = dialog(2);
+    let to = |place: &str| Some(format!("Press “{place}”."));
+    let way = |request: &str, did: &[Did], s: &Snapshot| way_there(request, did, Some(s));
+    assert_eq!(way(IDEAS, &[], &home), to("/home/demo/Documents"));
+    assert_eq!(
+        way(DESKTOP, &[], &home),
+        to("Open the contents of your desktop in a folder")
+    );
+    // It is there, or was sent there.
+    assert_eq!(way(IDEAS, &[], &dialog(7)), None);
+    assert_eq!(way(DESKTOP, &[], &dialog(4)), None);
+    assert_eq!(way(IDEAS, &[pressed("/home/demo/Documents")], &home), None);
+    // A press among the files opens nothing. And it may be there already.
+    assert_eq!(way("save it in Pictures", &[], &home), None);
+    assert_eq!(way(IDEAS, &[], &dialog(13)), None);
+    // No folder was named, or nothing is saved here.
+    assert_eq!(way("save it as ideas.txt", &[], &home), None);
+    let mut reads = home.clone();
+    reads.elements.pop();
+    assert_eq!(way(IDEAS, &[], &reads), None);
+}
+
 /// A form that is filled in and still open: what was pressed last did nothing,
 /// however much the fields have changed.
 #[test]

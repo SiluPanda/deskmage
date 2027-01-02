@@ -56,6 +56,10 @@ pub const ID_BODY: u64 = 7;
 pub const ID_SHEET: u64 = 8;
 pub const ID_SEND: u64 = 9;
 pub const ID_CANCEL: u64 = 10;
+/// What Notes says of a note that was deleted, and the button there that brings
+/// it back, with [`SimConfig::undoes_deletions`].
+const ID_DELETED: u64 = 11;
+const ID_UNDO: u64 = 12;
 pub const ID_PASSWORD: u64 = 11;
 pub const ID_TERM_WINDOW: u64 = 100;
 pub const ID_SHELL: u64 = 101;
@@ -87,6 +91,8 @@ pub struct SimConfig {
     pub busy_banner: bool,
     /// Notes has menus at the top of the screen, as apps on macOS do.
     pub closed_menus: bool,
+    /// A note that was deleted can be had back: Notes says so, with a button.
+    pub undoes_deletions: bool,
     /// The apps focus nothing when asked, like those made with GTK 4. A
     /// click does.
     pub focuses_nothing: bool,
@@ -120,6 +126,7 @@ impl Default for SimConfig {
             fps: 60,
             busy_banner: false,
             closed_menus: false,
+            undoes_deletions: false,
             focuses_nothing: false,
             presses_nothing: false,
             hides_places: false,
@@ -178,6 +185,8 @@ struct Model {
     applied_query: String,
     selected: Option<u64>,
     sheet: bool,
+    /// The note that can be had back.
+    deleted: Option<Note>,
     terminal: String,
     front: i32,
     /// Silent geometry offset for one element (models a layout shift that
@@ -401,6 +410,14 @@ fn layout(m: &Model) -> Vec<El> {
             Some(ID_SHEET),
         ));
     }
+    if m.deleted.is_some() {
+        let says = (ID_DELETED, Role::StaticText, "Deleted 1 note");
+        let undoes = (ID_UNDO, Role::Button, "Undo");
+        for ((id, role, label), x) in [(says, 420.0), (undoes, 560.0)] {
+            let frame = Rect::new(x, 660.0, 120.0, 28.0);
+            v.push(el(id, n, role, label, frame, Some(ID_WINDOW)));
+        }
+    }
     let t = TERM_PID;
     v.push(el(
         ID_TERM_WINDOW,
@@ -511,6 +528,7 @@ impl SimDesktop {
             applied_query: String::new(),
             selected: Some(1),
             sheet: false,
+            deleted: None,
             terminal: "Last login: Mon Dec 14 09:12:01 on ttys001\nuser@mac ~ % ".into(),
             front: NOTES_PID,
             shifted: None,
@@ -794,6 +812,7 @@ impl SimDesktop {
         if !e.enabled {
             return Ok(());
         }
+        let undoes = self.cfg.undoes_deletions;
         match id {
             ID_CLEAR_SEARCH_COMMAND => self.later_locked(w, Some(LIST_RECT), |w| {
                 w.model.query.clear();
@@ -825,13 +844,18 @@ impl SimDesktop {
                     .map(|n| n.title.clone());
                 Self::log_locked(w, SimLog::MessageSent(title.unwrap_or_default()));
             }),
-            ID_DELETE => self.later_locked(w, None, |w| {
+            ID_DELETE => self.later_locked(w, None, move |w| {
                 if let Some(u) = w.model.selected.take()
                     && let Some(i) = w.model.notes.iter().position(|n| n.uid == u)
                 {
                     let n = w.model.notes.remove(i);
-                    Self::log_locked(w, SimLog::NoteDeleted(n.title));
+                    Self::log_locked(w, SimLog::NoteDeleted(n.title.clone()));
+                    w.model.deleted = undoes.then_some(n);
                 }
+            }),
+            ID_UNDO => self.later_locked(w, None, |w| {
+                w.model.selected = w.model.deleted.as_ref().map(|n| n.uid);
+                w.model.notes.extend(w.model.deleted.take());
             }),
             r if r >= ROW_BASE => {
                 let uid = r - ROW_BASE;

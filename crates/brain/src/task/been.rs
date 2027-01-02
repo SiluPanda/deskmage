@@ -356,7 +356,7 @@ impl Been {
 
 /// Makes a part of the screen say nothing. Such a part is not shown, and the
 /// others keep their numbers.
-fn silence(e: &mut Element) {
+pub(super) fn silence(e: &mut Element) {
     e.label.clear();
     e.value = None;
     e.enabled = false;

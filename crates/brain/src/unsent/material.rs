@@ -170,7 +170,7 @@ fn begins_a_letter(text: &str) -> bool {
 
 /// `request` without what it quotes, if that is a sentence: a letter that says
 /// "please send this back" does not say so to us.
-pub(super) fn unquoted(request: &str) -> String {
+pub(crate) fn unquoted(request: &str) -> String {
     let mut parts = request.split(['"', '“', '”', '„', '«', '»']);
     let mut rest = parts.next().unwrap_or_default().to_string();
     while let Some(quoted) = parts.next() {

@@ -34,7 +34,7 @@ use deskmage_core::action::{Action, Batch, ExecMode, MAX_BATCH_LEN, MouseButton,
 use deskmage_core::decide::{Choice, DecisionGate, Question, QuestionKind};
 use deskmage_core::firewall::normalize::label_key;
 use deskmage_core::firewall::{
-    Sending, is_file_manager, is_for_a_person, is_terminal, names_terminal,
+    RiskTier, Sending, is_file_manager, is_for_a_person, is_terminal, names_terminal,
 };
 use deskmage_core::keys::Key;
 use deskmage_core::playbook::{
@@ -61,10 +61,11 @@ use crate::planner::{
     prompt, stream_plan,
 };
 use crate::stream::PumpError;
-use crate::unsent::{says_not_to_send, sending};
+use crate::unsent::{says_not_to_send, sending, unquoted};
 use crate::voice::JpegOptions;
 use crate::voice::tools::batch_response;
 
+mod agreed;
 pub(crate) mod been;
 pub(crate) mod days;
 pub(crate) mod empty;
@@ -73,6 +74,7 @@ mod page;
 #[cfg(test)]
 mod tests;
 
+use agreed::Agreed;
 use been::Been;
 use empty::Forms;
 
@@ -774,6 +776,7 @@ impl<'a> Task<'a> {
         let mut opened: Vec<Action> = Vec::new();
         // The screens so far, for the one that is there again.
         let mut been = Been::default();
+        let mut agreed = Agreed::default();
         // What was filled in, for the forms that the steps send.
         let forms = Arc::new(Forms::default());
         // Whether a terminal in front is only where the request was typed.
@@ -850,7 +853,8 @@ impl<'a> Task<'a> {
                 .or_else(|| way_there(request, &did, shown.as_deref()));
             let left = shown
                 .as_ref()
-                .map(|s| been.without_what_led_nowhere(s, own_hint.as_deref()));
+                .map(|s| been.without_what_led_nowhere(s, own_hint.as_deref()))
+                .map(|s| agreed.without_a_way_back(s, request));
             let mut view = TaskView {
                 request: request_now.clone(),
                 today: today.clone(),
@@ -1154,6 +1158,11 @@ impl<'a> Task<'a> {
                 });
             }
             been.ran(&did[before..]);
+            let asked_about =
+                |s: &StepReport| s.tier == Some(RiskTier::Red) && s.outcome == StepOutcome::Done;
+            if result.steps.iter().any(asked_about) {
+                agreed.done(now.clone());
+            }
             if attempts.len() > 12 {
                 attempts.drain(..attempts.len() - 12);
             }
@@ -2315,6 +2324,20 @@ const PLACES: &[&str] = &[
     "Videos",
 ];
 
+/// Whether something is called what one of [`PLACES`] is. Also "Documents -
+/// File Explorer", "Documents — Dolphin" and "Documents (pinned)".
+fn is_place(name: &str, place: &str) -> bool {
+    let (n, rest) = name.split_at_checked(place.len()).unwrap_or_default();
+    n.eq_ignore_ascii_case(place)
+        && (rest.is_empty() || [" - ", " — ", " ("].iter().any(|s| rest.starts_with(s)))
+}
+
+/// Was something pressed that is called so?
+fn has_pressed(did: &[Did], is: impl Fn(&str) -> bool) -> bool {
+    let label = |a| pressed(a).and_then(|t| t.label.as_deref());
+    worked(did).filter_map(label).any(is)
+}
+
 /// What leads to the folder that a new one goes into ("make a new folder
 /// called Trip in Documents"), while the file manager shows another. A small
 /// model may make it right where it is, and say that it is done.
@@ -2322,28 +2345,16 @@ fn way_there(request: &str, did: &[Did], screen: Option<&Snapshot>) -> Option<St
     let screen = screen?;
     let (_, app) = screen.apps.first()?;
     if !is_file_manager(app) {
-        return None;
+        return way_to_save(request, did, screen);
     }
     let place = new_folder_in(request)?;
-    // Also "Documents - File Explorer", "Documents — Dolphin" and "Documents
-    // (pinned)".
-    let is = |name: &str| {
-        let (n, rest) = name.split_at_checked(place.len()).unwrap_or_default();
-        n.eq_ignore_ascii_case(place)
-            && (rest.is_empty() || [" - ", " — ", " ("].iter().any(|s| rest.starts_with(s)))
-    };
-    let been = |d: &Did| match d {
-        Did::Step { action, failed, .. } => {
-            failed.is_none() && pressed(action).is_some_and(|t| t.label.as_deref().is_some_and(is))
-        }
-        _ => false,
-    };
+    let is = |name: &str| is_place(name, place);
     // The Finder without a window is the desktop.
     let shows = match app.window_title.as_deref().unwrap_or_default() {
         "" => place == "Desktop",
         title => is(title),
     };
-    if shows || did.iter().any(been) {
+    if shows || has_pressed(did, is) {
         return None;
     }
     let way = screen.elements.iter().find(|e| {
@@ -2360,6 +2371,96 @@ fn way_there(request: &str, did: &[Did], screen: Option<&Snapshot>) -> Option<St
         "Press"
     };
     Some(format!("{how} “{}”.", way.label))
+}
+
+/// What leads to the folder that a file is to be saved in ("make a text file
+/// called ideas.txt in Documents"), while another one is chosen beside it. A
+/// small model may save it there, and say that it is in the right one.
+fn way_to_save(request: &str, did: &[Did], screen: &Snapshot) -> Option<String> {
+    let all = &screen.elements;
+    let saves = |e: &Element| e.role == Role::Button && e.label.trim().eq_ignore_ascii_case(SAVE);
+    if !all.iter().any(saves) {
+        return None;
+    }
+    let place = saved_in(request)?;
+    // GTK calls a folder by its path, and the desktop "Open the contents of
+    // your desktop in a folder", with its name on the picture.
+    let is = |name: &str| is_place(name.rsplit('/').next().unwrap_or(name), place);
+    let says = |i: usize, e: &Element| {
+        let on_it = matches!(e.role, Role::Image | Role::StaticText) && is(&e.label);
+        let mut up = upward(all, i).skip(1);
+        let row = |a: usize| listed(&all[a]);
+        let held_by = up.find(|&a| row(a) || all[a].role == Role::Cell);
+        held_by.filter(|&a| on_it && row(a))
+    };
+    let by_what_it_says: Vec<usize> = (0..all.len()).filter_map(|i| says(i, &all[i])).collect();
+    let leads = |i: &usize| listed(&all[*i]) && (is(&all[*i].label) || by_what_it_says.contains(i));
+    let way = &all[(0..all.len()).find(leads)?];
+    let chosen = all
+        .iter()
+        .any(|e| listed(e) && e.parent == way.parent && e.selected);
+    let new = way.enabled && !way.selected && !has_pressed(did, |l| l == way.label);
+    (chosen && new).then(|| format!("Press “{}”.", way.label))
+}
+
+/// Is this an entry in the list beside the files?
+fn listed(e: &Element) -> bool {
+    match &e.role {
+        Role::Row => true,
+        Role::Other(r) => r == "tree_item",
+        _ => false,
+    }
+}
+
+/// Which of [`PLACES`] a request wants a file saved in: "save it in my
+/// Documents folder", "a text file called ideas.txt on the desktop that says".
+/// None, if it names two, or if the place may be a part of what the file says.
+fn saved_in(request: &str) -> Option<&'static str> {
+    const IN: &[&str] = &[
+        "in", "into", "inside", "within", "on", "onto", "to", "under",
+    ];
+    const SAYS: &[&str] = &["says", "say", "saying", "reads", "write", "type"];
+    const FILE: &[&str] = &["save", "file", "document"];
+    // "Meet me in Music class" names no folder.
+    const THEN: &[&str] = &[
+        "folder",
+        "directory",
+        "and",
+        "then",
+        "that",
+        "which",
+        "with",
+        "as",
+        "called",
+        "named",
+        "saying",
+        "please",
+    ];
+    let request = unquoted(request);
+    let words = plain_words(&request);
+    let ends = |w: &str| w.ends_with(['.', ',', ';', ':', '!', '?', ')']);
+    let mut found = None;
+    // Is this a word of what the file says?
+    let mut in_the_text = false;
+    for (i, said) in request.split_whitespace().enumerate() {
+        let word = words[i].as_str();
+        in_the_text = SAYS.contains(&word) || in_the_text && !FILE.contains(&word);
+        let Some(place) = PLACES.iter().find(|p| p.eq_ignore_ascii_case(word)) else {
+            continue;
+        };
+        let mut before = words[..i].iter().map(String::as_str).rev();
+        let before = before.find(|w| !["my", "the", "your"].contains(w));
+        let after = words.get(i + 1).map(String::as_str);
+        let goes_on = after.is_none_or(|w| THEN.contains(&w)) || ends(said);
+        if in_the_text || !goes_on || !before.is_some_and(|w| IN.contains(&w)) {
+            continue;
+        }
+        if found.is_some_and(|f| f != *place) {
+            return None;
+        }
+        found = Some(*place);
+    }
+    found
 }
 
 /// Whether `e` is one of the files and folders in the middle of a file

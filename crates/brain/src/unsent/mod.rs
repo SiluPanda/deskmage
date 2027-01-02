@@ -23,8 +23,8 @@ use std::sync::LazyLock;
 
 use deskmage_core::firewall::Sending;
 use languages::Spoken;
-pub(crate) use material::letter;
-use material::{apart, is_sent, pasted, unquoted};
+use material::{apart, is_sent, pasted};
+pub(crate) use material::{letter, unquoted};
 
 use crate::planner::compact::says_to_send_form;
 

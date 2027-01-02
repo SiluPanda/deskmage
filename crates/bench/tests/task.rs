@@ -870,6 +870,50 @@ async fn a_small_model_that_goes_to_and_fro_has_to_try_something_else() {
     }
 }
 
+/// A person said yes to the deletion, so a small model does not get the button
+/// that takes it back, unless that is what it was asked for.
+#[tokio::test(start_paused = true)]
+async fn a_small_model_does_not_take_back_what_a_person_said_yes_to() {
+    for (request, stays_deleted) in [
+        ("delete this note", true),
+        ("delete this note, then undo that", false),
+    ] {
+        let sim = SimConfig {
+            undoes_deletions: true,
+            ..SimConfig::default()
+        };
+        let approves = Arc::new(ScriptedGate::new([Scripted::Approve]));
+        let mut r = Rig::new(sim, EngineConfig::default(), approves);
+        r.start_frames();
+        r.wait_frames(2).await;
+        let all = r.sim.note_titles();
+        let small = Arc::new(ScriptedPlanner::new("small", |req| {
+            let text = last_user_text(req);
+            let deleted = text.contains("press \"Delete\"");
+            let button = if deleted { "Undo" } else { "Delete" };
+            let there = number_of(&text, &format!("button \"{button}\""));
+            Ok(match there.filter(|_| !text.contains("press \"Undo\"")) {
+                Some(n) => format!("press {n} \"{button}\""),
+                None => "done That is done.".into(),
+            })
+        }));
+        let planner = CompactPlanner::new(small.clone());
+        let (cfg, secrets) = (config(), Args::new());
+        let task = Task {
+            planner: Some(&planner),
+            ..Task::new(&r.engine, &cfg, &secrets)
+        };
+        let report = task.run(request).await;
+        let prompts: Vec<String> = small.requests().iter().map(last_user_text).collect();
+        let prompts = prompts.join("\n\n");
+        assert!(report.is_done(), "{report:#?}\n{prompts}");
+        assert!(prompts.contains("\"Deleted 1 note\""), "{prompts}");
+        let left = r.sim.note_titles().len();
+        let want = all.len() - usize::from(stays_deleted);
+        assert_eq!(left, want, "{request}\n{prompts}");
+    }
+}
+
 /// At the end of a page there is nothing more to scroll to. A small model that
 /// goes on all the same is asked for something else, and is not given up.
 #[tokio::test(start_paused = true)]
