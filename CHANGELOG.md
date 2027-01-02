@@ -232,10 +232,19 @@ All notable changes to `deskmage` are documented in this file.
 - **Scrolling a page in Safari.** Told to scroll the page itself, Deskmage aimed at its middle, which
   in Safari is that of the whole page, often far below the window. Then nothing moved, and the step
   failed. Now it aims at the middle of what shows.
+- **Long pages in Chrome on a Mac.** There, Chrome tells of a page from its beginning to its end,
+  wherever you are in it, and the local model has room for the first part only. So on a long page it
+  always saw the beginning, however far it had scrolled, and far down in a very long one Deskmage saw
+  nothing of what shows. Now what shows comes first. This goes for Edge, too.
+- **Boxes that are ticked, in Chrome on a Mac.** Chrome says whether a box is ticked only while a
+  screen reader runs. Deskmage asked for that when it was told to set one, but not when it looked at
+  the page. So the model was told of boxes without their state, and in one of our tests it chose "Yes"
+  where the request said "no". Now Deskmage asks when it first sees boxes in a page, which takes
+  about two seconds. This goes for Edge, too.
 - **"Loading…" is waited for.** A page can answer a press with "Loading…", "Please wait" or a wheel,
   and the model took that for all there is. Now Deskmage looks again until it is gone, for up to
-  eight seconds. On Linux and Windows it did not know such a wheel at all. In Firefox on a Mac and on
-  Windows, it still does not know one without a name.
+  eight seconds. On Linux and Windows it did not know such a wheel at all. In Safari, and in Firefox
+  on a Mac and on Windows, it still does not know one without a name.
 - **Return in a search that makes suggestions.** Wikipedia and others put a new field where the
   search was, as soon as something is written in it. Return then failed with "the screen changed".
   Now it goes to the new field, if that has the same name and what was written. The step waits up to

@@ -1624,6 +1624,7 @@ mod tests {
             (4, "it looked in the long text before the page's end"),
             (8, "it went on looking"),
             (16, "what was found late was not put where it belongs"),
+            (32, "a line at the edge was taken for what shows"),
         ];
         for (bit, what) in expect {
             assert_eq!(bits & bit, bit, "{what} ({bits:#b})");

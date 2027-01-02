@@ -539,6 +539,68 @@ fn a_reply_that_was_cut_off_loses_its_last_line() {
     assert_eq!(cut("done The meeting is"), "Done: The meeting is\n");
 }
 
+/// Chromium on a Mac tells of all that is in a page, and has what is out of view
+/// as a line at the edge. The model saw the beginning of a long page, however far
+/// it had scrolled.
+#[test]
+fn of_a_long_page_the_model_sees_what_is_in_view() {
+    // The rows `from` to `from + 15` of a page of `all` are in view.
+    let told = |all: usize, from: usize, app: &str| {
+        let mut e = vec![
+            element(0, "window", "Shop"),
+            element(1, "web_area", "Shoes"),
+        ];
+        e[1].parent = Some(0);
+        e[1].frame = Rect::new(0.0, 100.0, 1000.0, 600.0);
+        for i in 0..all {
+            let mut row = element(2 + i, "link", &format!("Shoe {i}"));
+            row.parent = Some(1);
+            row.frame = match i {
+                _ if i < from => Rect::new(20.0, 100.0, 200.0, 1.0),
+                _ if i < from + 15 => {
+                    Rect::new(20.0, 100.0 + 40.0 * (i - from) as f64, 200.0, 40.0)
+                }
+                _ => Rect::new(20.0, 699.0, 200.0, 1.0),
+            };
+            e.push(row);
+        }
+        // A box that the page has drawn itself.
+        let mut own = element(2 + all, "check_box", "Only red ones");
+        own.parent = Some(1);
+        own.frame = Rect::new(500.0, 300.0, 1.0, 1.0);
+        e.push(own);
+        if app == "Files" {
+            e[1].role = Role::from_name("group");
+        }
+        let view = TaskView {
+            request: "find the red shoes".into(),
+            screen: Some(screen(app, e)),
+            ..TaskView::default()
+        };
+        let all = user_text(&view, "macOS");
+        let rows: Vec<usize> = all
+            .lines()
+            .filter_map(|l| {
+                l.split_once("link \"Shoe ")?
+                    .1
+                    .strip_suffix('"')?
+                    .parse()
+                    .ok()
+            })
+            .collect();
+        assert!(all.contains("check_box \"Only red ones\""), "{all}");
+        (rows, all.contains("more elements not shown"))
+    };
+    assert_eq!(told(400, 0, "Google Chrome"), ((0..15).collect(), false));
+    assert_eq!(
+        told(400, 200, "Google Chrome"),
+        ((200..215).collect(), false)
+    );
+    // A short one is told of whole, and what is no page is left as it was.
+    assert_eq!(told(60, 20, "Google Chrome"), ((0..60).collect(), false));
+    assert_eq!(told(400, 200, "Files"), ((0..159).collect(), true));
+}
+
 /// A model sees a part of a long text, and writes that part anew. The rest of
 /// the text was gone after that.
 #[test]

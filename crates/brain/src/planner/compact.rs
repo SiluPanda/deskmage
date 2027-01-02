@@ -235,6 +235,14 @@ pub(crate) fn in_page(elements: &[Element], i: usize) -> bool {
     upward(elements, i).any(|a| elements[a].role == Role::WebArea)
 }
 
+/// Is it out of view in its page? Chromium on a Mac tells of that, too: each is
+/// a line there, at the edge of what scrolls. What has no size at all, or next to
+/// none, may be a box that the page has drawn in another way.
+fn out_of_view(elements: &[Element], i: usize) -> bool {
+    let f = elements[i].frame;
+    (f.w < 2.0) != (f.h < 2.0) && in_page(elements, i)
+}
+
 /// Does what is in this row, cell, heading or group say all that it says, with
 /// a control among it? An entry of a list in a page says what its link says.
 fn said_inside(elements: &[Element], labels: &[String], i: usize) -> bool {
@@ -446,8 +454,9 @@ impl Line {
 /// The elements, one per line under their index. Of windows that are not in
 /// front only the title is told (of nameless ones everything: they may be
 /// menus). Elements that say nothing or lie behind a dialog are left out. Past
-/// the limits, so are those whose words stand in another line as well, and then
-/// those least likely to matter for the task: a last line says how many.
+/// the limits, so are those whose words stand in another line as well and those
+/// out of view, and then those least likely to matter for the task: a last line
+/// says how many.
 fn screen_lines(elements: &[Element], reading: &Reading) -> Vec<String> {
     let want = words(&reading.task);
     let (windows, front) = windows(elements, &reading.title);
@@ -589,7 +598,7 @@ fn screen_lines(elements: &[Element], reading: &Reading) -> Vec<String> {
     }
     let long: usize = shown.iter().map(Line::len).sum();
     if shown.len() > MAX_LINES || long > MAX_SCREEN {
-        shown.retain(|l| !l.twice);
+        shown.retain(|l| !l.twice && !out_of_view(elements, l.i));
     }
     let total = shown.len() + nameless.saturating_sub(MAX_NAMELESS);
     let mut order: Vec<(usize, usize)> = Vec::new();

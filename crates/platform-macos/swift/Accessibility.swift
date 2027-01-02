@@ -799,6 +799,17 @@ public func od_ax_snapshot(
         }
         if found?.pageIsThere == true, isChromium(pid) { pageMissed.with { $0[pid] = nil } }
     }
+    if let first = found, asksForBoxes(pid, first) {
+        // It makes its tree of the page anew for that, and is some time without one.
+        let deadline = DispatchTime.now() + allWithin
+        let changes = Changes(in: pid)
+        while found.map({ !$0.pageIsThere || $0.boxesAreSilent }) ?? true, DispatchTime.now() < deadline {
+            changes.wait(until: min(deadline, .now() + pageLook))
+            if let found, found.boxesAreSilent, found.boxes.allSatisfy({ isSilent($0.element) }) { continue }
+            (found, err) = look()
+        }
+        if let found, found.pageIsThere, found.boxesAreSilent { tellsNoMore(pid) }
+    }
     var walks = 1
     while isChromium(pid), let pages = found?.pages {
         let known = shownPages.with { all in
@@ -861,6 +872,14 @@ private struct Walk {
     var middles: [CGPoint] = []
     var inside: [Int] = []
 
+    /// The boxes to tick in its pages (a few stand for all), and whether none
+    /// of them says if it is on.
+    var boxes: [(element: AXUIElement, value: String?)] {
+        let all = inside.lazy.map { records[$0] }.filter { boxRoles.contains($0.info.role) }
+        return all.prefix(8).map { ($0.element, nonEmpty($0.info.value)) }
+    }
+    var boxesAreSilent: Bool { !boxes.isEmpty && boxes.allSatisfy { $0.value == nil } }
+
     /// The pages, if they show anything.
     var pages: Pages? {
         guard !middles.isEmpty, let last = inside.indices.last else { return nil }
@@ -912,7 +931,7 @@ struct OutOfView<Node> {
             for node in part.inside.prefix(reads) {
                 reads -= 1
                 guard let (frame, inside) = read(node) else { continue }
-                if !frame.isEmpty, frame.intersects(part.clip) {
+                if !frame.isEmpty, !isALine(frame), frame.intersects(part.clip) {
                     shows.append(node)
                 } else {
                     add(
@@ -926,6 +945,16 @@ struct OutOfView<Node> {
         return nil
     }
 }
+
+/// Chromium has what is out of view in a page as a line at the edge of what scrolls: as
+/// wide or as high as it is, and nothing the other way.
+func isALine(_ f: CGRect) -> Bool { (f.width < 2) != (f.height < 2) }
+
+/// Of so many of them a look tells, for who knows their names. More would leave no room
+/// for what shows in a long page.
+private let linesTold = 1000
+/// After so many of them it reads no further.
+private let linesRead = 10_000
 
 /// So much is read of that in each look.
 private let readsOutOfView = 120
@@ -980,6 +1009,7 @@ private func walk(_ windows: [AXUIElement], _ scope: WalkScope) -> Walk {
     let visibleOnly = scope.visibleOnly
     var outOfView = OutOfView(reads: readsOutOfView, read: placeOf)
     var inTurn = true
+    var lines = 0
     while true {
         guard let item = stack.popLast() else {
             guard let (part, shows) = outOfView.next() else { break }
@@ -1000,7 +1030,15 @@ private func walk(_ windows: [AXUIElement], _ scope: WalkScope) -> Walk {
             if err == .cannotComplete { out.missed = true }
             continue
         }
-        let visible = info.frame.width <= 0 || info.frame.height <= 0 || info.frame.intersects(item.clip)
+        var visible = info.frame.width <= 0 || info.frame.height <= 0 || info.frame.intersects(item.clip)
+        if visible, item.inPage, isALine(info.frame) {
+            lines += 1
+            visible = lines <= linesTold
+            if lines > linesRead {
+                out.truncated = true
+                break
+            }
+        }
         if visibleOnly && !visible {
             if item.inPage, info.role == "AXGroup", item.depth < scope.depth, let parent = item.parent {
                 outOfView.add(
@@ -1283,8 +1321,9 @@ private let toldAll = Locked<[pid_t: DispatchTime]>([:])
 private let tellNoMore = Locked<Set<pid_t>>([])
 /// How long an app may take for it. Chromium waits two seconds by itself.
 private let allWithin = DispatchTimeInterval.seconds(5)
-/// It is taken back when nothing needed it for this long.
-private let allFor = DispatchTimeInterval.seconds(20)
+/// It is taken back when nothing needed it for this long. The app makes its
+/// pages' trees anew then, and a card can wait for its answer for two minutes.
+private let allFor = DispatchTimeInterval.seconds(150)
 
 /// Have `pid` tell all it knows, for a while.
 private func askForAll(_ pid: pid_t) {
@@ -1320,6 +1359,32 @@ private let takenBackAtTheEnd: Void = {
     }
 }()
 
+/// `pid` was asked for all, and that did not make it tell more.
+private func tellsNoMore(_ pid: pid_t) {
+    tellNoMore.with { _ = $0.insert(pid) }
+    takeBack(pid)
+}
+
+private let boxRoles: Set<String> = ["AXCheckBox", "AXRadioButton"]
+
+/// Is `box` there, and does not say whether it is on?
+private func isSilent(_ box: AXUIElement) -> Bool {
+    let (v, err) = copyMany(box, ["AXValue"])
+    return err != .invalidUIElement && nonEmpty(asString(v[0])) == nil
+}
+
+/// Are there boxes in the page of a browser made with Chromium, seen in
+/// `walk`, that do not say whether they are on? Then it is asked for all, and
+/// that goes on while there are any. Not an app made with Electron: it may
+/// take this for a screen reader, and look different from then on.
+private func asksForBoxes(_ pid: pid_t, _ walk: Walk) -> Bool {
+    guard isChromium(pid), !tellNoMore.with({ $0.contains(pid) }), !walk.boxes.isEmpty,
+        walk.page.flatMap(pageAddress) != nil
+    else { return false }
+    if walk.boxesAreSilent || toldAll.with({ $0[pid] != nil }) { askForAll(pid) }
+    return walk.boxesAreSilent
+}
+
 /// Read a box that did not say whether it is ticked. A page in Chromium says
 /// so only where all is asked for.
 @_cdecl("od_ax_read_box")
@@ -1331,10 +1396,7 @@ public func od_ax_read_box(_ handle: UInt64, _ len: UnsafeMutablePointer<Int>?) 
     func isGone() -> Bool { copyMany(entry.element, ["AXRole"]).1 == .invalidUIElement }
     if isChromium(pid), !tellNoMore.with({ $0.contains(pid) }), !says() {
         askForAll(pid)
-        if !awaits(pid, within: allWithin, { says() || isGone() }) {
-            tellNoMore.with { _ = $0.insert(pid) }
-            takeBack(pid)
-        }
+        if !awaits(pid, within: allWithin, { says() || isGone() }) { tellsNoMore(pid) }
     }
     return od_ax_read(handle, len)
 }
@@ -2499,7 +2561,8 @@ public func od_test_secure_walk() -> Int32 {
 /// shows in a part that does not is found, with its place in the walk; 2 so is
 /// what is further down in there, but nothing without a size; 4 it looks nearest
 /// to the top of the tree first, and there in what comes last; 8 it stops after so
-/// many; 16 what was found late is put where it belongs.
+/// many; 16 what was found late is put where it belongs; 32 a line at the edge, as
+/// Chromium has them, shows nothing.
 @_cdecl("od_test_out_of_view")
 public func od_test_out_of_view() -> Int32 {
     let view = CGRect(x: 0, y: 0, width: 100, height: 100)
@@ -2530,6 +2593,10 @@ public func od_test_out_of_view() -> Int32 {
     if far.next() == nil, far.reads == 0 { bits |= 8 }
     // 0 [1 [2], 3, 4 in the place between], and another window.
     if inOrder([nil, 0, 1, 0, 0, nil, 4], [0, 0, 0, 2, 1, 1, 0]) == [0, 1, 2, 4, 6, 3, 5] { bits |= 16 }
+    let (edge, dot) = (CGRect(x: 0, y: 99, width: 50, height: 1), CGRect(x: 0, y: 50, width: 1, height: 1))
+    var lines = pages([1: (edge, [2, 3]), 2: (edge, []), 3: (dot, [])])
+    lines.add(part([1]))
+    if let (at, found) = lines.next(), found == [3], at.depth == 4, lines.next() == nil { bits |= 32 }
     return bits
 }
 
