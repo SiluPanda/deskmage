@@ -212,6 +212,12 @@ fn read_cached(el: &IUIAutomationElement) -> Node {
     }
 }
 
+/// Does it say that it is not on the screen?
+fn is_offscreen(el: &IUIAutomationElement) -> bool {
+    // SAFETY: a getter of a property cached on a live element.
+    unsafe { el.CachedIsOffscreen().is_ok_and(|b| b.as_bool()) }
+}
+
 /// A group in a page may be a date or a time. Firefox, and Chromium of a time,
 /// say so only by what is in it.
 fn may_be_a_date(of: &Node) -> bool {
@@ -913,11 +919,23 @@ impl Uia {
         let (mut filled, mut tabs) = (false, false);
         // Those of Chromium.
         let mut asked = HashSet::new();
-        let mut stack: Vec<(IUIAutomationElement, Option<u32>, u32)> =
-            windows.iter().rev().map(|w| (w.clone(), None, 0)).collect();
-        while let Some((el, parent, depth)) = stack.pop() {
+        // Each element, what it is in, how deep, and where that is.
+        let mut stack: Vec<(IUIAutomationElement, Option<u32>, u32, uia::Where)> = windows
+            .iter()
+            .rev()
+            .map(|w| (w.clone(), None, 0, uia::Where::Window))
+            .collect();
+        while let Some((el, parent, depth, place)) = stack.pop() {
             if elements.len() >= MAX_ELEMENTS {
                 break;
+            }
+            if place.is_looked_through() && scope.visible_only && is_offscreen(&el) {
+                // Most of a page does not show, and nothing else is read of it.
+                if depth < max_depth {
+                    let inside = cached_children(&el).into_iter().rev();
+                    stack.extend(inside.map(|kid| (kid, parent, depth + 1, uia::Where::Hidden)));
+                }
+                continue;
             }
             let mut n = read_cached(&el);
             let kids = cached_children(&el);
@@ -927,14 +945,14 @@ impl Uia {
             }
             if parent.is_some() {
                 let tell = match scope.visible_only {
-                    true => uia::tells(n.offscreen, &n.frame),
+                    true => uia::tells(place, n.offscreen, &n.frame),
                     false => uia::Tell::All,
                 };
                 match tell {
                     uia::Tell::All => {}
                     uia::Tell::Inside if depth < max_depth => {
                         let inside = kids.into_iter().rev();
-                        stack.extend(inside.map(|kid| (kid, parent, depth + 1)));
+                        stack.extend(inside.map(|kid| (kid, parent, depth + 1, place)));
                         continue;
                     }
                     uia::Tell::Inside | uia::Tell::Nothing => continue,
@@ -997,8 +1015,9 @@ impl Uia {
                 parent,
             });
             if depth < max_depth {
+                let place = place.inside(n.control_type, n.in_a_page);
                 for kid in kids.into_iter().rev() {
-                    stack.push((kid, Some(idx), depth + 1));
+                    stack.push((kid, Some(idx), depth + 1, place));
                 }
             }
         }

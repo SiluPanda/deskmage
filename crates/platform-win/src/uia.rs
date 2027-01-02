@@ -492,13 +492,47 @@ pub enum Tell {
     Nothing,
 }
 
+/// Where a walk comes by an element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Where {
+    /// In a window, and in no page.
+    Window,
+    Page,
+    /// In a list of a page to choose from. What does not show there is closed.
+    List,
+    /// In something of a page that does not show. A dialog, a notice about
+    /// cookies or a button to chat floats over its page, and does all the same.
+    Hidden,
+}
+
+impl Where {
+    /// Is what does not show here looked through for what does?
+    pub fn is_looked_through(self) -> bool {
+        matches!(self, Self::Page | Self::Hidden)
+    }
+
+    /// Where that is which is in an element of this kind that is told of.
+    pub fn inside(self, control_type: i32, in_a_page: bool) -> Self {
+        match self {
+            Self::Window if control_type == control::DOCUMENT && in_a_page => Self::Page,
+            Self::Page | Self::Hidden if control_type == control::COMBO_BOX => Self::List,
+            Self::Hidden => Self::Page,
+            _ => self,
+        }
+    }
+}
+
 /// Newer toolkits say that a menu's pop-up is off the screen, and give it no
 /// frame, while its commands are there to be clicked. What is scrolled away
-/// or covered has a frame, or its parts say the same.
-pub fn tells(offscreen: bool, frame: &Rect) -> Tell {
-    match (offscreen, frame.w <= 0.0 || frame.h <= 0.0) {
+/// or covered has a frame, or its parts say the same. And an empty part of a page
+/// is no use to anybody where the page is not on the screen.
+pub fn tells(place: Where, offscreen: bool, frame: &Rect) -> Tell {
+    let no_size = frame.w <= 0.0 || frame.h <= 0.0;
+    match (offscreen, no_size) {
+        (false, true) if place == Where::Hidden => Tell::Inside,
         (false, _) => Tell::All,
         (true, true) => Tell::Inside,
+        (true, false) if place.is_looked_through() => Tell::Inside,
         (true, false) => Tell::Nothing,
     }
 }
@@ -983,11 +1017,36 @@ mod tests {
         }
     }
 
+    /// A button to chat in the end of a page, which is below the window.
+    #[test]
+    fn what_floats_over_a_page_is_told_wherever_it_is_in_that() {
+        let place = Rect::new(900.0, 700.0, 120.0, 40.0);
+        let none = Rect::default();
+        let page = Where::Window.inside(control::DOCUMENT, true);
+        assert_eq!(page, Where::Page);
+        assert_eq!(tells(page, true, &place), Tell::Inside, "the end of it");
+        let end = Where::Hidden;
+        assert!(page.is_looked_through() && end.is_looked_through());
+        assert_eq!(tells(end, true, &place), Tell::Inside);
+        assert_eq!(tells(end, false, &none), Tell::Inside, "an empty line");
+        assert_eq!(tells(end, false, &place), Tell::All, "the button");
+        assert_eq!(end.inside(control::GROUP, true), Where::Page);
+
+        // What a closed list offers does not show.
+        let list = page.inside(control::COMBO_BOX, true);
+        assert_eq!(tells(list, true, &place), Tell::Nothing);
+        assert_eq!(list.inside(control::LIST, true), list);
+        // Nor does what was scrolled away in a window.
+        assert_eq!(Where::Window.inside(control::LIST, false), Where::Window);
+        assert!(!list.is_looked_through() && !Where::Window.is_looked_through());
+    }
+
     /// The menu of a file in File Explorer (Windows 11, Server 2025).
     #[test]
     fn the_commands_of_a_menu_are_told_and_its_key_tips_are_not() {
         let place = Rect::new(350.0, 368.0, 316.0, 32.0);
         let none = Rect::default();
+        let tells = |offscreen, frame| tells(Where::Window, offscreen, frame);
         assert_eq!(tells(true, &none), Tell::Inside, "the pop-up");
         assert_eq!(tells(false, &place), Tell::All, "a command");
         assert_eq!(tells(false, &none), Tell::All);

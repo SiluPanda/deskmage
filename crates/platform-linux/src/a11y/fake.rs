@@ -11,6 +11,7 @@ use zbus::message::Header;
 use zbus::{OwnedObjectPath, fdo};
 
 use super::roles::{States, role, state};
+use super::showing::{COLLECTION, Rule};
 use super::{
     ACCESSIBLE, ACTION, APPLICATION, COMPONENT, COORD_SCREEN, COORD_WINDOW, DOCUMENT,
     EDITABLE_TEXT, NULL_PATH, REGISTRY, ROOT_PATH, SELECTION, TEXT, VALUE, shell,
@@ -758,6 +759,39 @@ impl Component {
     }
 }
 
+pub struct Collection(pub Shared);
+
+#[zbus::interface(name = "org.a11y.atspi.Collection")]
+impl Collection {
+    /// Each object that has all of the states in the rule, before what is in it.
+    fn get_matches(
+        &self,
+        rule: Rule,
+        sort: u32,
+        count: i32,
+        traverse: bool,
+        #[zbus(header)] h: Header<'_>,
+    ) -> fdo::Result<Vec<(String, OwnedObjectPath)>> {
+        on(&self.0, key(&h), COLLECTION, |d, k| {
+            let (states, kind, ..) = rule;
+            assert_eq!((kind, sort, traverse), (1, 1, true));
+            let states = states.iter().map(|w| *w as u32).collect::<Vec<u32>>();
+            let asked = States::from_words(&states);
+            let asked: Vec<u32> = (0..64).filter(|s| asked.has(*s)).collect();
+            let (mut found, mut to_do) = (Vec::new(), vec![k.clone()]);
+            while let Some(k) = to_do.pop() {
+                let node = &d.nodes[&k];
+                if asked.iter().all(|s| node.states.contains(s)) {
+                    found.push(wire(&k));
+                }
+                to_do.extend(node.children.iter().rev().cloned());
+            }
+            found.truncate(usize::try_from(count).unwrap());
+            Ok(found)
+        })
+    }
+}
+
 pub struct Action(pub Shared);
 
 #[zbus::interface(name = "org.a11y.atspi.Action")]
@@ -1054,6 +1088,7 @@ pub fn serve<'a>(
         .serve_at_fallback(at, Accessible(desktop.clone()))
         .serve_at_fallback(at, Application(desktop.clone()))
         .serve_at_fallback(at, Component(desktop.clone()))
+        .serve_at_fallback(at, Collection(desktop.clone()))
         .serve_at_fallback(at, Action(desktop.clone()))
         .serve_at_fallback(at, Text(desktop.clone()))
         .serve_at_fallback(at, EditableText(desktop.clone()))

@@ -322,6 +322,13 @@ when it was clicked:
   accessibility there.
 - Double-clicks, right-clicks, drag-and-drop, and scrolling by most of a page.
 
+In January 2027, 20 public web pages in Chrome 159 and in Firefox 162, each scrolled down by one to
+three screens: what 0.3.7 sees of them against what Deskmage sees now. It asks the browser for all
+that shows in the page, in one question, and reads that. Nothing that 0.3.7 saw was missing. There was
+more on 4 of the pages in Chrome and on 10 in Firefox. Of an article of Wikipedia, 0.3.7 saw nothing in
+either. A look took 0.26 s in Chrome, where 0.3.7 took 0.25 s, and 0.2 s in Firefox, where it took
+0.16 s.
+
 ### Run live on KDE
 
 On Ubuntu 26.04 with KDE Plasma 6.6, on virtual screens, everyday requests to the small local model,

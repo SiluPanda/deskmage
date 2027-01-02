@@ -13,6 +13,16 @@ All notable changes to `deskmage` are documented in this file.
 
 ### Fixed
 
+- **Pages that were empty after a scroll.** One screen down in an article of Wikipedia, Deskmage saw
+  the browser and nothing of the article. The outer part of such a page is only as high as the
+  window, and the text goes on below it. Once that part was scrolled away, Deskmage did not look
+  into it. Now it does, on Linux and on Windows. In Firefox on Linux it had also missed much of the
+  Rust package registry, of BBC News and of the Internet Archive, as parts that only hold others can
+  have no size there.
+- **What floats over a page is seen.** A dialog, a notice about cookies and a button to chat were
+  missed if they belong to a part of the page that is out of view, such as its end. Now they are
+  told of, and can be pressed, on Linux and on Windows. On Linux, a look takes about as long as
+  before, and a third of the time at a page with very many parts one below the other.
 - **A form is no longer sent before it is filled in.** Asked to "apply for the job as …", the
   local model pressed "Apply now" first, then filled in the fields, and pressed it again. Now a
   step that sends something in a web page or a dialog waits while fields of its form are empty,

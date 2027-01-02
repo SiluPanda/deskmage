@@ -79,6 +79,7 @@ pub mod layout;
 mod open;
 pub mod roles;
 pub mod shell;
+mod showing;
 mod untold;
 
 #[cfg(test)]
@@ -1080,6 +1081,10 @@ struct Next {
     /// It is in an open list of one. Chromium says of what reaches out of
     /// the page there that it is not on the screen.
     in_list: bool,
+    /// Its page has told of all that shows in it.
+    told: bool,
+    /// As how manieth it is in what it is in.
+    rank: usize,
     above: Above,
 }
 
@@ -1093,9 +1098,16 @@ async fn walk_tree(conn: &Connection, root: ObjRef, reach: Reach<'_>) -> Platfor
         view: reach.at,
         in_page: reach.at.is_some(),
         in_list: false,
+        told: false,
+        rank: 0,
         above: Above::default(),
     }];
     let mut depth = 0u32;
+    // What shows in the pages that it came by, what it left out of these, and as
+    // how manieth each of its objects is in another one.
+    let (mut pages, mut shows) = (Vec::new(), HashSet::new());
+    let (mut left_out, mut ranks) = (showing::LeftOut::new(), Vec::new());
+    let mut rounds = 0;
     'walk: while !level.is_empty() {
         let expand = depth < reach.max_depth;
         let mut next = Vec::new();
@@ -1108,7 +1120,9 @@ async fn walk_tree(conn: &Connection, root: ObjRef, reach: Reach<'_>) -> Platfor
             for (i, node) in chunk.iter().cloned().enumerate() {
                 let conn = conn.clone();
                 let Reach {
+                    max,
                     visible_only,
+                    at,
                     probe_beyond,
                     reads,
                     ..
@@ -1120,6 +1134,8 @@ async fn walk_tree(conn: &Connection, root: ObjRef, reach: Reach<'_>) -> Platfor
                         view,
                         in_page,
                         in_list,
+                        told,
+                        rank,
                         above,
                     } = node;
                     let mut info = read_node(&conn, &obj, reads).await;
@@ -1139,20 +1155,38 @@ async fn walk_tree(conn: &Connection, root: ObjRef, reach: Reach<'_>) -> Platfor
                             && (in_view || is_page(n, in_page, reads))
                     };
                     let open = !visible_only || parent.is_none() || info.as_ref().is_ok_and(shown);
-                    let kids = if info.is_ok() && open && (expand || probe_beyond) {
-                        Some(children(&conn, &obj).await)
-                    } else {
-                        None
+                    let kids = async {
+                        match info.is_ok() && open && (expand || probe_beyond) {
+                            true => Some(children(&conn, &obj).await),
+                            false => None,
+                        }
                     };
+                    let tells = (reads.chromium || reads.gecko)
+                        && visible_only
+                        && at.is_none()
+                        && !in_page
+                        && open
+                        && info
+                            .as_ref()
+                            .is_ok_and(|n| n.role == role::DOCUMENT_WEB && n.extents.is_some());
+                    let shows = async {
+                        match tells {
+                            true => showing::all(&conn, &obj, max).await,
+                            false => None,
+                        }
+                    };
+                    let (kids, shows) = tokio::join!(kids, shows);
                     let node = Next {
                         obj,
                         parent,
                         view,
                         in_page,
                         in_list,
+                        told,
+                        rank,
                         above,
                     };
-                    (i, node, info, open, kids)
+                    (i, node, info, open, kids, shows)
                 });
             }
             let mut got = Vec::with_capacity(chunk.len());
@@ -1165,7 +1199,7 @@ async fn walk_tree(conn: &Connection, root: ObjRef, reach: Reach<'_>) -> Platfor
                 walk.miss(depth);
             }
             got.sort_by_key(|r| r.0);
-            for (_, node, info, open, kids) in got {
+            for (_, node, info, open, kids, shown) in got {
                 let info = match info {
                     Ok(i) => i,
                     Err(e) if node.parent.is_none() => return Err(e),
@@ -1176,6 +1210,9 @@ async fn walk_tree(conn: &Connection, root: ObjRef, reach: Reach<'_>) -> Platfor
                     }
                 };
                 if !open {
+                    if let Some(parent) = node.parent.filter(|_| node.told) {
+                        left_out.insert(node.obj, (parent, node.rank));
+                    }
                     continue;
                 }
                 if walk.nodes.len() >= reach.max {
@@ -1183,6 +1220,7 @@ async fn walk_tree(conn: &Connection, root: ObjRef, reach: Reach<'_>) -> Platfor
                     break 'walk;
                 }
                 let idx = walk.nodes.len() as u32;
+                ranks.push(node.rank);
                 let inside = reach.in_view.and_then(|popups| {
                     view_inside(&info, node.view, node.in_page, popups, reach.reads)
                 });
@@ -1196,6 +1234,16 @@ async fn walk_tree(conn: &Connection, root: ObjRef, reach: Reach<'_>) -> Platfor
                 });
                 let in_list = node.in_list
                     || reach.reads.chromium && layout::is_a_list(&walk.nodes, idx as usize);
+                let told = node.told || shown.is_some();
+                if let Some(all) = shown {
+                    shows.extend(all.iter().cloned());
+                    pages.push(showing::Page {
+                        view: inside,
+                        shows: all,
+                    });
+                }
+                // Who wants to know whether anything was left out reads it all.
+                let only_what_shows = told && !in_list && !reach.probe_beyond;
                 match kids {
                     None | Some(Err(PlatformError::ElementGone)) => {}
                     Some(Err(_)) => walk.miss(depth + 1),
@@ -1205,31 +1253,64 @@ async fn walk_tree(conn: &Connection, root: ObjRef, reach: Reach<'_>) -> Platfor
                         }
                     }
                     Some(Ok(kids)) => {
-                        next.extend(kids.into_iter().filter(|k| seen.insert(k.clone())).map(
-                            |obj| Next {
+                        for (rank, obj) in kids.into_iter().enumerate() {
+                            if only_what_shows && !shows.contains(&obj) {
+                                left_out.entry(obj).or_insert((idx, rank));
+                                continue;
+                            }
+                            if !seen.insert(obj.clone()) {
+                                continue;
+                            }
+                            next.push(Next {
                                 obj,
                                 parent: Some(idx),
                                 view: inside,
                                 in_page,
                                 in_list,
+                                told,
+                                rank,
                                 above: node.above,
-                            },
-                        ))
+                            });
+                        }
                     }
                 }
             }
         }
         level = next;
         depth += 1;
+        if level.is_empty() && depth <= reach.max_depth && rounds < showing::ROUNDS {
+            rounds += 1;
+            let (nodes, coords) = (&walk.nodes, reach.reads.coords());
+            let rest = showing::rest(conn, &mut pages, nodes, &seen, &left_out, coords).await;
+            let up = |i: u32| walk.nodes[i as usize].parent;
+            let level_of = |i: u32| std::iter::successors(Some(i), |i| up(*i)).count() as u32;
+            depth = rest
+                .iter()
+                .map(|m| level_of(m.parent))
+                .min()
+                .unwrap_or(depth);
+            level.extend(rest.into_iter().map(|m| Next {
+                obj: m.obj,
+                parent: Some(m.parent),
+                view: m.view,
+                in_page: true,
+                in_list: false,
+                told: true,
+                rank: m.rank,
+                above: Above::default(),
+            }));
+            seen.extend(level.iter().map(|n| n.obj.clone()));
+        }
     }
-    walk.nodes = as_read(walk.nodes);
+    walk.nodes = as_read(walk.nodes, &ranks);
     Ok(walk)
 }
 
 /// The objects of a walk as a person reads them: each one, then what is in
-/// it. (The walk itself goes level by level, which is faster.) Without
-/// this, a button's text or a field's caption is far away from it.
-fn as_read(nodes: Vec<Walked>) -> Vec<Walked> {
+/// it, each there by its rank. (The walk itself goes level by level, which is
+/// faster.) Without this, a button's text or a field's caption is far away from
+/// it.
+fn as_read(nodes: Vec<Walked>, ranks: &[usize]) -> Vec<Walked> {
     let mut inside: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
     let mut to_do: Vec<usize> = Vec::new();
     for (i, n) in nodes.iter().enumerate() {
@@ -1239,6 +1320,7 @@ fn as_read(nodes: Vec<Walked>) -> Vec<Walked> {
         }
     }
     for (n, kids) in nodes.iter().zip(&mut inside) {
+        kids.sort_by_key(|k| ranks[*k]);
         if matches!(n.info.role, role::LIST | role::LIST_BOX) {
             from_the_top(&nodes, kids);
         }

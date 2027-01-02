@@ -15,6 +15,7 @@ use super::apps::{DesktopApp, Installed};
 use super::fake::{self, Desktop, Node, Shared, UNLISTED};
 use super::open::{Launch, Want};
 use super::roles::{role, state};
+use super::showing::COLLECTION;
 use super::*;
 use crate::dbus::testing::pair;
 use crate::dbus::{BusThread, next_message};
@@ -2563,7 +2564,7 @@ fn browser(d: &mut Desktop, k: f64, (x, y): (i32, i32), (w, h): (i32, i32)) {
     add(3, &p(1), panel);
     let px = |v: i32| (f64::from(v) * k).round() as i32;
     let at = |n: Node, l: i32, t: i32, w: i32, h: i32| n.at(px(x + l), px(y + t), px(w), px(h));
-    let page = Node::new(role::DOCUMENT_WEB, "Shop");
+    let page = Node::new(role::DOCUMENT_WEB, "Shop").with(COLLECTION);
     add(4, &p(3), at(page, 10, 153, w - 20, h - 166));
     add(5, &p(4), at(button("Go"), 40, 300, 80, 30));
     if k > 1.0 {
@@ -2665,6 +2666,119 @@ async fn what_has_scrolled_in_a_page_is_seen_where_it_is() {
     }
 }
 
+/// A page with things that float over it, in Chrome or in Firefox: a notice and
+/// a dialog in what has no size, and a button and a field for a password in the
+/// end of the page, which is below the window. `tells`: the app tells in one
+/// answer what shows.
+fn page_under_things(chromium: bool, tells: bool) -> Shared {
+    let mut d = Desktop::new();
+    browser(&mut d, 1.0, (0, 0), (1000, 800));
+    if !chromium {
+        d.chromium.clear();
+        d.gecko.push(BROWSER.into());
+    }
+    if !tells {
+        d.node(BROWSER, &p(4))
+            .interfaces
+            .retain(|i| *i != COLLECTION);
+    }
+    let out = |node: Node| node.without(state::SHOWING);
+    let mut add = |n: u32, parent: u32, node: Node| d.add(BROWSER, &p(n), &p(parent), node);
+    let section = || Node::new(role::SECTION, "");
+    let button = |name, x, y| Node::new(role::BUTTON, name).at(x, y, 120, 30);
+    add(10, 4, out(section()));
+    add(11, 10, button("Accept cookies", 300, 700));
+    add(12, 4, section().at(20, 340, 900, 100));
+    add(13, 12, button("Add to cart", 40, 360));
+    add(14, 4, out(section().at(20, 1900, 900, 300)));
+    add(15, 14, out(button("Older orders", 40, 1950)));
+    add(16, 14, out(section()));
+    add(
+        17,
+        16,
+        Node::new(role::DIALOG, "Sign in").at(300, 300, 400, 300),
+    );
+    let field = Node::new(role::PASSWORD_TEXT, "Password").at(320, 400, 200, 24);
+    add(18, 17, field.text("hunter2"));
+    add(19, 17, out(section()));
+    add(20, 19, button("Log in", 320, 440));
+    add(21, 14, button("Chat with us", 800, 740));
+    // It says so of what is empty, too.
+    add(27, 14, Node::new(role::SECTION, "Top of the page"));
+    // Chrome says of what is chosen in a closed list that it shows, and that the
+    // list does not.
+    add(
+        22,
+        4,
+        Node::new(role::COMBO_BOX, "Size").at(40, 410, 200, 24),
+    );
+    add(23, 22, out(Node::new(role::MENU, "").at(40, 410, 200, 24)));
+    add(24, 23, out(section()));
+    let choice = |name| Node::new(role::MENU_ITEM, name).at(40, 410, 200, 24);
+    add(25, 24, choice("Large"));
+    add(26, 23, choice("Any size"));
+    d.shared()
+}
+
+/// What floats over a page shows, whatever it is in. It is told where a person
+/// who reads the page comes by it, and a password in it is masked.
+#[tokio::test]
+async fn what_floats_over_a_page_is_told_wherever_it_is_in_that() {
+    for chromium in [true, false] {
+        let desk = page_under_things(chromium, true);
+        let (ax, _server) = backend(&desk, None);
+        let s = ax.snapshot(&visible()).await.unwrap().remove(0);
+        let page = s.elements.iter().position(|e| e.role == Role::WebArea);
+        let names: Vec<&str> = s.elements[page.unwrap()..]
+            .iter()
+            .map(|e| e.label.as_str())
+            .filter(|n| !n.is_empty())
+            .collect();
+        let all = [
+            "Shop",
+            "Go",
+            "Accept cookies",
+            "Add to cart",
+            "Sign in",
+            "Password",
+            "Log in",
+            "Chat with us",
+            "Size",
+        ];
+        assert_eq!(names, all, "{chromium}");
+        let parent = |name: &str| {
+            let up = find(&s, name).parent.unwrap() as usize;
+            s.elements[up].label.as_str()
+        };
+        for (name, holder) in [
+            ("Accept cookies", "Shop"),
+            ("Sign in", "Shop"),
+            ("Log in", "Sign in"),
+            ("Chat with us", "Shop"),
+        ] {
+            assert_eq!(parent(name), holder, "{name}");
+        }
+        let hidden = ax.secure_fields(SCREEN, true).await.unwrap();
+        assert!(hidden.contains(&find(&s, "Password").frame), "{hidden:?}");
+    }
+}
+
+/// Of a page whose app tells what shows in it, nothing else is asked. An app that
+/// does not tell is asked for each of its objects, as before.
+#[tokio::test]
+async fn only_what_shows_in_a_page_is_read() {
+    for (tells, asked) in [(true, false), (false, true)] {
+        let desk = page_under_things(true, tells);
+        let (ax, _server) = backend(&desk, None);
+        let below = (BROWSER.to_string(), p(14));
+        desk.lock().unwrap().nodes.get_mut(&below).unwrap().broken = true;
+        let s = ax.snapshot(&visible()).await.unwrap().remove(0);
+        assert!(s.elements.iter().any(|e| e.label == "Add to cart"));
+        let was_asked = desk.lock().unwrap().silent.contains(&below);
+        assert_eq!(was_asked, asked, "{tells}");
+    }
+}
+
 /// A page in which something always moves is read only so often.
 #[tokio::test]
 async fn a_page_that_never_rests_is_seen_all_the_same() {
@@ -2718,7 +2832,7 @@ async fn the_first_look_at_firefox_knows_where_everything_is() {
             let mut d = desk.lock().unwrap();
             d.gecko.push(APP.into());
             let page = Node::new(role::DOCUMENT_WEB, "Courses").at(100, 130, 400, 270);
-            d.add(APP, &p(41), &p(2), page);
+            d.add(APP, &p(41), &p(2), page.with(COLLECTION));
             let button = Node::new(role::BUTTON, "Next").at(180, 200, 80, 30);
             d.add(APP, &p(42), &p(41), button);
             let field = Node::new(role::PASSWORD_TEXT, "Password").at(180, 300, 200, 24);
